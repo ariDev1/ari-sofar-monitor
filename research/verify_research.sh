@@ -45,6 +45,8 @@ RUN_TEST_SOFAR_FEEDBACK=0
 RUN_TEST_CHANNEL_TRANSITION=0
 RUN_TEST_FAVOURABLE=0
 RUN_FAVOURABLE=0
+RUN_TEST_REPRODUCTION=0
+RUN_REPRODUCTION=0
 RUN_CHANNEL_EVIDENCE=0
 RUN_TEST_INVENTORY=0
 RUN_TEST_FIRMWARE=0
@@ -88,6 +90,7 @@ enable_public() {
   RUN_TEST_SOFAR_FEEDBACK=1
   RUN_TEST_CHANNEL_TRANSITION=1
   RUN_TEST_FAVOURABLE=1
+  RUN_TEST_REPRODUCTION=1
   RUN_TEST_INVENTORY=1
   RUN_TEST_FIRMWARE=1
   RUN_TEST_COMPARE=1
@@ -111,6 +114,7 @@ enable_all() {
   RUN_LABOR_MODE4=1
   RUN_CHANNEL_EVIDENCE=1
   RUN_FAVOURABLE=1
+  RUN_REPRODUCTION=1
 }
 
 if [[ $# -eq 0 ]]; then
@@ -151,9 +155,11 @@ while [[ $# -gt 0 ]]; do
       RUN_TEST_SOFAR_FEEDBACK=1
       RUN_TEST_CHANNEL_TRANSITION=1
       RUN_TEST_FAVOURABLE=1
+      RUN_TEST_REPRODUCTION=1
       RUN_TEST_INVENTORY=1
       RUN_TEST_COMPARE=1
       RUN_FAVOURABLE=1
+      RUN_REPRODUCTION=1
       RUN_MEASUREMENT_BASIC=1
       RUN_CORRELATIONS=1
       RUN_PASSIVE_MIN=1
@@ -258,6 +264,9 @@ if [[ "$MODE_CHANGED" = 1 ]]; then
       research/measurement/analyze_favourable_charging_20261223.py)
         RUN_TEST_FAVOURABLE=1; RUN_FAVOURABLE=1 ;;
       research/measurement/test_favourable_charging_20261223.py) RUN_TEST_FAVOURABLE=1 ;;
+      research/measurement/analyze_ari_reproduction_20261223.py)
+        RUN_TEST_REPRODUCTION=1; RUN_REPRODUCTION=1 ;;
+      research/measurement/test_ari_reproduction_20261223.py) RUN_TEST_REPRODUCTION=1 ;;
       research/measurement/compare_grid_intervals.py|research/measurement/test_compare_grid_intervals.py)
         RUN_TEST_COMPARE=1
         ;;
@@ -367,6 +376,9 @@ if [ "$RUN_TEST_CHANNEL_TRANSITION" = 1 ]; then
 fi
 if [ "$RUN_TEST_FAVOURABLE" = 1 ]; then
   PYTHONPYCACHEPREFIX="$TMP/pycache" python3 research/measurement/test_favourable_charging_20261223.py
+fi
+if [ "$RUN_TEST_REPRODUCTION" = 1 ]; then
+  PYTHONPYCACHEPREFIX="$TMP/pycache" python3 research/measurement/test_ari_reproduction_20261223.py
 fi
 if [ "$RUN_TEST_INVENTORY" = 1 ]; then
   PYTHONPYCACHEPREFIX="$TMP/pycache" python3 research/measurement/test_control_restriction_inventory.py
@@ -1023,6 +1035,49 @@ print('  favourable-charging observation reproducibility checks passed')
 PYFAV
   else
     echo "  skipped favourable-charging observation check: private bundles not present"
+  fi
+fi
+
+if [ "$RUN_REPRODUCTION" = 1 ]; then
+  REPRO_BUNDLE="$EVIDENCE_ROOT/observation-20261223T2115Z-ari-reproduction"
+  FAV_REF_BUNDLE="$EVIDENCE_ROOT/observation-20261223T2031Z-ari-favourable-charging"
+  if [ -f "$REPRO_BUNDLE/SHA256SUMS" ] && [ -f "$FAV_REF_BUNDLE/SHA256SUMS" ]; then
+    echo "[reproduction-20261223] Preserved-evidence restoration and direct re-apply reproduction"
+    (cd "$REPRO_BUNDLE" && sha256sum -c SHA256SUMS >/dev/null)
+    python3 research/measurement/analyze_ari_reproduction_20261223.py \
+      --evidence-root "$EVIDENCE_ROOT" \
+      --bundle observation-20261223T2115Z-ari-reproduction \
+      --reference-bundle observation-20261223T2031Z-ari-favourable-charging \
+      --output-dir "$TMP/reproduction" >/dev/null
+    python3 - "$TMP/reproduction/summary.json" <<'PYREPRO'
+import json, sys
+j = json.load(open(sys.argv[1]))
+assert j['contract'] == 'ari_reproduction_20261223_v1'
+assert j['read_only'] is True and j['physical_control'] is False
+a = j['assessment']
+assert a['mode_between_sessions'] == '3'
+assert a['restoration_mode_unchanged'] is True
+assert a['new_session_physical_command_count'] == 1
+assert a['new_session_high_blo_command_count'] == 0
+assert a['battery_returned_to_zero_power_state'] is True
+assert a['zero_schedule_battery_power_all_zero'] is True
+assert a['battery_restored_to_100w_after_apply'] is True
+assert a['idle_battery_power_cycle_count'] == 76
+el = j['transition']['elapsed']
+assert abs(el['restore_readback_to_apply_readback_s'] - 70.666) < 1e-3
+assert abs(el['restore_readback_to_zero_battery_s'] - 2.35) < 1e-3
+assert abs(el['apply_readback_to_100w_battery_s'] - 2.416) < 1e-3
+assert abs(el['prior_high_blo_readback_to_new_apply_s'] - 2871.796) < 1e-2
+w = j['windows']
+assert w['reference_settled_120s']['metrics']['battery1_power']['mean'] == 100.0
+assert w['reproduction_settled_120s']['metrics']['battery1_power']['mean'] == 100.0
+assert w['zero_schedule_idle']['metrics']['battery1_power']['mean'] == 0.0
+assert j['emonio_snapshot']['covers_new_reproduction_2115z'] is False
+assert j['emonio_snapshot']['last_record_utc'].startswith('2026-12-23T20:53:08')
+print('  restoration/direct-reapply reproduction checks passed')
+PYREPRO
+  else
+    echo "  skipped restoration/direct-reapply reproduction check: private bundles not present"
   fi
 fi
 

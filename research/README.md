@@ -35,6 +35,7 @@ Detailed topic conclusions, source maps and unresolved questions remain in
 - [Reviewed matched-feedback findings 2026-12-23](../docs/research/sofar_feedback_findings.md)
 - [Battery converter channel state machine and ARI transition 2026-12-23](../docs/research/battery-converter-channel-state-machine-20261223.md)
 - [Favourable ARI charging operating point 2026-12-23 ~20:31 UTC](../docs/research/favourable-charging-operating-point-20261223.md)
+- [ARI Passive charging reproduction after restoration and schedule-only re-apply 2026-12-23 ~21:15 UTC](../docs/research/ari-passive-reproduction-restoration-20261223.md)
 - [ARI supported-command control authority 2026-12-22](../docs/research/ari-supported-command-control-authority-20261222.md)
 - [State-specific authority correction and V112351 migration reassessment (§9.22)](../docs/research/ari-labor-internal-power-regulation-dc-bus.md)
 - [ARI physical execution of the supervised 100 W charging preset 2026-12-22](../docs/research/ari-charging-preset-physical-execution-20261222.md) (historical report; also §9.24; presets removed in §9.27)
@@ -90,6 +91,8 @@ python3 research/measurement/analyze_ari_charging_preset.py --help
 python3 research/measurement/test_ari_charging_preset.py
 python3 research/measurement/test_labor_mode4_physical.py
 python3 research/measurement/analyze_labor_mode4_physical.py --help
+python3 research/measurement/analyze_ari_reproduction_20261223.py --help
+python3 research/measurement/test_ari_reproduction_20261223.py
 python3 research/firmware/assess_v112351_migration.py --help
 python3 research/measurement/analyze_pcc_balance.py --help
 python3 research/firmware/disasm_range.py --help

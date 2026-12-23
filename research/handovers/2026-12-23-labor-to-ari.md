@@ -191,6 +191,44 @@ publication; both RS485 gateways remain running.
   optional separately authorized reset/low-vs-trigger reproducibility test.
   No inverter command, service restart or DC-supply change was made by this
   research.
+- **Separate reproduction case (~21:15 UTC, 2026-12-23):** report
+  [ARI Passive charging reproduction after restoration and schedule-only
+  re-apply](../../docs/research/ari-passive-reproduction-restoration-20261223.md),
+  analyzer/test `research/measurement/analyze_ari_reproduction_20261223.py` /
+  `test_ari_reproduction_20261223.py`, preserved private bundle
+  `.private-evidence/observation-20261223T2115Z-ari-reproduction` (20:48–21:20
+  UTC export; 2,273 cycles, 121,610 measurements; full audit/System Log
+  snapshots, 102 recovery snapshots, Emonio snapshot through 20:53:08 UTC;
+  SHA-256 verified). Old session restored only `0x1187/6` to `[0,0,0]` at
+  `21:13:54.709725` with raw request `… 00 00 00 00 00 00 75 10`; **mode stayed
+  3**, no mode write; software session ended `21:13:54.862898`. Battery was
+  first observed `0.0 W` at `21:13:57.059723` (+2.350 s) and stayed zero in
+  all 76 samples (67.585 s) to apply; `21:14:00–21:15:00` inverter AC
+  `+5.82 W`, PCC raw `−54.18 W`, `0x04AF` `+60.45 W`, DC bus `675.92 V`,
+  battery current `0.01 A`, voltage `397.38 V`, temp 7 °C. New session
+  `c45a1ec0…` started `21:14:39.756966`; its only physical command at
+  `21:15:05.376713` (readback `21:15:05.375970`) wrote `[65535,65436,0,100,0,400]`
+  directly (`Gdes=−100, Blo=100, Bup=400`), **no high-Blo command**; last
+  high-Blo (`250 W` at `20:27:13.580223`) was 2,871.796 s (47m51.8s) earlier;
+  restore→apply 70.666 s; first `+100 W` sample `21:15:07.791942` (+2.416 s);
+  all 160 settled `21:15:15–21:17:15` samples `+100.0 W` (`0.26 A`, `399.94 V`,
+  SOC 70 %, 7 °C); follow-up bundle
+  `.private-evidence/observation-20261223T2115Z-ari-reproduction-followup-20261223T212307Z`
+  extends all 456 additional cycles through `21:23:04.376` at +100 W with no
+  new commands and session still in progress (≥476.6 s continuous).
+  Equal 120 s windows match reference (+100 W battery,
+  inverter `−82.84` vs `−79.94 W`, PCC import `157.10` vs `153.56 W`, DC bus
+  `673.57` vs `674.05 V`, Qcalc `7327` vs `7369 var`, PF ~0.021, residual
+  `+17.16` vs `+20.06 W`); Emonio recording ends `20:53:08` and does not cover
+  new case; no net gain claimed. **Hypothesis qualification:** high-Blo
+  remains sufficient but not required for every restored re-apply; either
+  hidden activation state survived schedule `0/0/0` for ≥47.9 min in mode 3,
+  or direct `0/0/0 → −100/100/400` step triggers tracking. Mode transitions
+  remain confirmed reset context; schedule `0/0/0` alone did not prevent
+  re-tracking; permanent latch vs long hysteresis vs direct-step trigger is
+  unresolved. No inverter command, service restart, Emonio fetch or DC-supply
+  change was made by this research; operator's active session was not
+  interrupted.
 
 ## 2. Workstation-specific configuration / EMS / commissioning checklist for ARI
 

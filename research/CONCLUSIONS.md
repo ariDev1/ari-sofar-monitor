@@ -3,6 +3,78 @@
 This is a concise index of current conclusions; authoritative derivations,
 addresses and evidence classifications remain in `docs/research/`.
 
+## Passive charging reproduction after restoration (~21:15 UTC, 2026-12-23)
+
+Full separate-case report:
+[`docs/research/ari-passive-reproduction-restoration-20261223.md`](../docs/research/ari-passive-reproduction-restoration-20261223.md);
+analyzer/test `research/measurement/analyze_ari_reproduction_20261223.py` /
+`test_ari_reproduction_20261223.py`.
+
+- **Preserved private evidence:** read-only SHA-256-verified bundle
+  `.private-evidence/observation-20261223T2115Z-ari-reproduction` (telemetry
+  20:48–21:20 UTC export: 2,273 cycles, 121,610 measurements, 19,336 blocks,
+  6,229 auxiliary snapshots, 10,430 auxiliary blocks/10,414 values; full
+  control-audit/system-log SQLite snapshots; 102 recovery snapshots; config/
+  state copies; Emonio snapshot 241 `VALID` rows through 20:53:08 UTC).
+  No inverter command, restoration, service restart or Emonio fetch was made
+  by this investigation; the active operator session was not interrupted.
+- **Exact restoration and re-apply (all immediate FC03 readbacks matched):**
+  old session `4b4960c1…` restored `0x1187/6` from
+  `−100/100/400` to raw `[0,0,0,0,0,0]` at readback `21:13:54.709725 UTC`
+  (request `… 00 00 00 00 00 00 00 00 00 00 00 00 75 10`; response
+  `… F5 1E`), and ended `21:13:54.862898 UTC`. **No mode write occurred;
+  mode stayed 3 Passive throughout** (auxiliary readbacks `[3]`). New
+  session `c45a1ec0…` started `21:14:39.756966 UTC`; its only physical
+  command at `21:15:05.376713 UTC` (readback `21:15:05.375970`) wrote
+  `0x1187/6` directly to `[65535,65436,0,100,0,400]`
+  (`Gdes=−100, Blo=100, Bup=400`; request
+  `01 10 11 87 00 06 0C FF FF FF 9C 00 00 00 64 00 00 01 90 AD D3`),
+  with **no high-`Blo` command** in the new session.
+- **Elapsed / physical return:** restore readback→new session start 45.047 s;
+  restore readback→new apply readback 70.666 s; last high-`Blo` (`Blo=250` at
+  `20:27:13.580223`)→new apply 2,871.796 s (47 min 51.8 s). Battery power
+  was first observed `0.0 W` at `21:13:57.059723` (+2.350 s; first sample
+  after restore +0.463 s was still old +100 W) and stayed exactly `0.0 W` in
+  all 76 samples (span 67.585 s) until apply. During `21:14:00–21:15:00`
+  inverter AC was `+5.82 W` mean, PCC raw `−54.18 W`, `0x04AF` `+60.45 W`,
+  battery current `0.01 A`, voltage `397.38 V`, DC bus `675.92 V`,
+  temperature `7 °C`; the inverter genuinely returned to a zero-battery/
+  low-power state. After apply, first post-apply sample (+0.432 s) was 0 W,
+  first `+100 W` sample was `21:15:07.791942` (+2.416 s), and all 160 samples
+  in `21:15:15–21:17:15` were `+100.0 W` (`0.26 A`, `399.94 V`, SOC 70 %,
+  temp 7 °C). Follow-up private bundle
+  `.private-evidence/observation-20261223T2115Z-ari-reproduction-followup-20261223T212307Z`
+  extends continuous `+100.0 W` through `21:23:04.376 UTC` (456 cycles, all
+  +100 W, no new physical commands, mode 3, session still in progress): at
+  least 476.6 s / 7m56.6s continuous from first post-apply +100 W sample.
+- **Quantitative reproduction:** equal 120 s windows reference
+  `20:28:00–20:30:00` vs reproduction `21:15:15–21:17:15`: battery `+100 W`
+  both; inverter `−82.84` vs `−79.94 W`; PCC import `157.10` vs `153.56 W`;
+  `0x04AF` `74.20` vs `73.63 W`; DC bus `673.57` vs `674.05 V`; grid V
+  `224.89/222.70/226.39` vs `224.80/224.44/226.71 V`; PCC currents
+  `10.96/10.79/10.87` vs `10.96/10.86/10.90 A`; calculated reactive magnitude
+  `7327` vs `7369 var`; PF ~`0.021` both; battery temp/SOC `7 °C`/70 % both;
+  residual `P_bat+P_inv−P_pv` `+17.16` vs `+20.06 W` (full reference settled
+  window `+13.40 W`). No net energy gain established; Emonio recording ends
+  `20:53:08 UTC` and does not cover the new transition.
+- **Hypothesis update (qualifies earlier high-`Blo` claim):** high-`Blo`
+  remains a verified sufficient trigger in the original session, but is **not
+  necessary for every re-apply** after schedule-only restoration in mode 3.
+  Either a latent activation/history state survived schedule `0/0/0`,
+  software session end/start and 70.7 s idle for ≥47.9 min while mode 3
+  remained, or the direct simultaneous `0/0/0 → −100/100/400` step itself
+  activates tracking. Schedule `0/0/0` alone did **not** prevent immediate
+  re-tracking; mode transitions (0/4/3) remain the confirmed reset context.
+  No short (<48 min) retention decay was observed; permanent-until-mode-change
+  latch vs long time constant vs direct-step trigger and hidden DS/channel
+  state remain unresolved. Proposed discriminating test (not executed): fresh
+  mode-3 entry after mode transition with direct `−100/100/400` without prior
+  high-`Blo`, compared with post-high-`Blo` direct write and varied zero dwell.
+  Distinction preserved: software session state changed; physical mode 3 and
+  regulation history persisted; restoration verified only `0x1187/6=0/0/0`.
+
+## Favourable ARI charging operating point at ~2026-12-23 20:31 UTC
+
 ## Favourable ARI charging operating point at ~2026-12-23 20:31 UTC
 
 Full report: [`docs/research/favourable-charging-operating-point-20261223.md`](../docs/research/favourable-charging-operating-point-20261223.md);
@@ -41,7 +113,13 @@ analyzer/test `research/measurement/analyze_favourable_charging_20261223.py`
   low-branch Blo100/Gdes −50…+50 gave +4.4…+12.1 W; 20:27:13 Blo250/Gdes−100
   triggered (~+218 W transient), Blo160→~+165 W, then 20:27:44 Blo100 held
   +100 W. Mode 0/4/3 transitions and schedule 0/0/0 reset tracked states to
-  low branch (Dec23 17:20/17:25 and pre-20:27 history). Final schedule alone
+  low branch (Dec23 17:20/17:25 and pre-20:27 history). **Reproducibility
+  follow-up (~21:15 UTC; see separate report above):** schedule-only
+  0/0/0 restoration while mode stayed 3 did not prevent immediate +100 W
+  re-tracking on direct re-apply without a new high-Blo; the earlier
+  "schedule 0/0/0 resets" wording is qualified (mode transitions are the
+  best-supported reset context, and direct-step activation is an alternative).
+  Final schedule alone
   is not sufficient; hidden DS/channel latch remains not directly readable.
 - **Emonio/SOFAR discrepancy:** operator 20:31 snapshot P +18.8642 W,
   Q −8701.7881 var, S 8701.8438 VA, PF 0.0022 vs SOFAR PCC −170 W raw →

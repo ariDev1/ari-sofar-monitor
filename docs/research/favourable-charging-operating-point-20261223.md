@@ -25,6 +25,23 @@ configuration remain outside Git.
 > source explanation for the 20:31 observation and must not be assumed
 > connected in future investigations.
 
+> **Reproducibility follow-up (2026-12-23 ~21:15 UTC):** see
+> [ARI Passive charging reproduction after restoration and schedule-only re-apply
+> 2026-12-23 ~21:15 UTC](ari-passive-reproduction-restoration-20261223.md).
+> The previous successful mode-3 `−100/100/400` schedule was restored to
+> `0/0/0` while mode stayed 3; the inverter returned to battery `0.0 W` for
+> 76 samples (70.7 s), then a new software session directly re-applied
+> `−100/100/400` with **no high-`Blo` command** and battery returned to
+> `+100.0 W` within ~2.4 s. This qualifies the earlier high-`Blo`/schedule-zero
+> reset statement: high-`Blo` remains a sufficient trigger, but is not
+> required for every restored re-apply; either a hidden activation state
+> survived schedule-only restoration in mode 3 for up to 47.9 min, or the
+> direct `0/0/0 → −100/100/400` step itself activates tracking. Mode
+> transitions remain the confirmed reset context; exact retention/latch
+> mechanism is unresolved. The separate reproduction report and preserved
+> bundle supersede the earlier claim that schedule `0/0/0` alone resets the
+> tracked state.
+
 Related authoritative documents:
 
 - [ARI/Labor internal power regulation, DC-bus diagnostics and PCC/fallback review](ari-labor-internal-power-regulation-dc-bus.md)
