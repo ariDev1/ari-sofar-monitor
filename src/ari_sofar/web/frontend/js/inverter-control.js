@@ -381,6 +381,24 @@ function verifiedActualMode(payload, manual) {
   return null;
 }
 
+const MODE_DESCRIPTION =
+    "Selects the overall energy management strategy; Passive enables the atomic Gdes/Blo/Bup schedule; " +
+    "Peak Shaving shows the compact threshold settings area.";
+
+// The Labor LCD establishes the buy label only. Report the two stored
+// register pairs independently, never a draft, a photo value or a default.
+function laborPeakObservation(peak) {
+  function reading(key) {
+    const field = peak?.fields?.find(item => item.key === key);
+    if (!Number.isInteger(field?.actual)) return "unavailable";
+    const when = field.actual_observed_at ? formatTimestamp(field.actual_observed_at)
+      : "time unknown";
+    return `${field.actual} W (${when})`;
+  }
+  return `Last read · Register 0x1130 ${reading("peak_shaving_threshold_1_w")} · ` +
+    `Register 0x1132 ${reading("peak_shaving_threshold_2_w")}`;
+}
+
 function modeLabel(value) {
   if (value === null || value === undefined || !Number.isFinite(Number(value))) return "Unverified";
   const number = Number(value);
@@ -1262,9 +1280,7 @@ function mountSkeleton() {
   const modeApply = el("button", {type: "button", className: "control-apply", id: "control-mode-apply"}, "Apply mode");
   const modeVerified = el("span", {className: "control-verified", id: "control-mode-verified"}, "Verified: —");
   const modeDescription = el("p", {className: "control-target-desc control-mode-desc",
-    id: "control-mode-description"},
-    "Selects the overall energy management strategy; Passive enables the atomic Gdes/Blo/Bup schedule; " +
-    "Peak Shaving shows the compact threshold settings area.");
+    id: "control-mode-description"}, MODE_DESCRIPTION);
   modeRow.append(modeSelect, modeApply);
   const scheduleHint = el("span", {className: "control-inline-hint", id: "control-schedule-hint", hidden: true}, "");
   const modeNote = el("p", {className: "control-note control-note-compact", id: "control-mode-availability", hidden: true}, "");
@@ -3332,6 +3348,13 @@ function renderSettings(payload, manual, session) {
   const modeDraft = state.modeDraft !== null ? state.modeDraft : verifiedMode;
   const selectedMode = [0, 3, 4].includes(Number(modeDraft)) ? Number(modeDraft) : 0;
   const peakControlForMode = payload.peak_shaving_control || {};
+  const laborLCD = payload.device_id === "inverter_lab" &&
+    payload.firmware === "V112351" && payload.protocol_version === "01.08";
+  const lcdOnly = laborLCD && selectedMode === 4;
+  e.modeSelect.querySelector('option[value="4"]').disabled = laborLCD;
+  sameText(e.modeDescription, !laborLCD ? MODE_DESCRIPTION
+    : verifiedMode === 4 ? laborPeakObservation(peakControlForMode)
+    : "Peak Shaving is set on the Labor inverter LCD.");
   const peakModeThresholds = session?.current_verified_values ||
     peakControlForMode.current_verified || peakControlForMode.actual || {};
   const peakModeThresholdsConfigured = [
@@ -3342,11 +3365,12 @@ function renderSettings(payload, manual, session) {
   });
   const peakModeThresholdsRequired = selectedMode === 4 &&
     !peakModeThresholdsConfigured;
-  const modeApplyReason = peakModeThresholdsRequired
+  const modeApplyReason = lcdOnly ? "Peak Shaving · LCD control only · Priority Buy power shown in kW"
+    : peakModeThresholdsRequired
     ? "Apply threshold settings first." : applyBlockReason;
   e.modeSelect.value = String(selectedMode);
   e.modeSelect.disabled = !canControl;
-  e.modeApply.disabled = Boolean(!canControl || peakModeThresholdsRequired);
+  e.modeApply.disabled = Boolean(!canControl || lcdOnly || peakModeThresholdsRequired);
   e.modeApply.title = modeApplyReason ||
     (canControl ? "Apply selected operating mode" : "Control is unavailable.");
   sameText(e.modeActual, verifiedMode === null
@@ -3357,6 +3381,10 @@ function renderSettings(payload, manual, session) {
   sameText(e.modeVerified, pendingMode
     ? `Verified: ${modeLabel(verifiedMode)} (${verifiedMode}) · proposed ${modeLabel(state.modeDraft)} (${state.modeDraft}) pending apply`
     : `Verified: ${verifiedMode === null ? "unverified" : `${modeLabel(verifiedMode)} (${verifiedMode})`}`);
+  if (laborLCD && verifiedMode === 4 && !pendingMode && !session) {
+    const observed = parameterByKey(payload, "energy_storage_mode").actual_observed_at;
+    sameText(e.modeVerified, `Last mode observation · ${observed ? formatTimestamp(observed) : "time unknown"}`);
+  }
   e.modeVerified.dataset.pending = String(pendingMode);
   if (e.modeNote) {
     sameText(e.modeNote, modeApplyReason || "");
@@ -3369,7 +3397,7 @@ function renderSettings(payload, manual, session) {
 
   // Peak Shaving compact area (reused mode selector; resolved import/export labels).
   const peak = payload.peak_shaving_control || {};
-  const peakVisible = Boolean(selectedMode === 4 || Number(verifiedMode) === 4);
+  const peakVisible = !laborLCD && Boolean(selectedMode === 4 || Number(verifiedMode) === 4);
   const peakCapability = capabilityFunction(payload, "peak_shaving_thresholds") || {};
   const peakGatewayOk = (peak.gateway_capability_available ??
     peakCapability.gateway_capability_available) === true;

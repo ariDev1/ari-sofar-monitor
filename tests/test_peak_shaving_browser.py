@@ -665,3 +665,51 @@ def test_peak_shaving_independent_threshold_edits_and_active_mode_message_browse
             browser.close()
     finally:
         service["stop"]()
+
+
+def test_labor_lcd_peak_observation_and_device_switch(tmp_path):
+    playwright = pytest.importorskip("playwright.sync_api")
+    service = _start_control_service(tmp_path)
+    lab = service["lab"].id
+    _seed_energy_storage_mode(service["production"], lab, 4)
+    _seed_energy_storage_mode(service["production"], service["home"].id, 0)
+    try:
+        with playwright.sync_playwright() as tool:
+            browser = tool.chromium.launch()
+            page = browser.new_page(viewport={"width": 980, "height": 940})
+            writes = []
+            page.on("request", lambda req: writes.append(req.url)
+                    if req.method == "POST" and "/control/" in req.url else None)
+            _open_control_workspace(page, service)
+            page.locator("#device-select").select_option(lab)
+            page.wait_for_function("""() => document.querySelector(
+                '#control-mode-actual').textContent === 'Peak Shaving (4)'""",
+                timeout=15000)
+            desc = page.locator("#control-mode-description")
+            assert "Register 0x1130 unavailable" in desc.inner_text()
+            assert "LCD control only" in page.locator(
+                "#control-mode-availability").inner_text()
+            assert "100 W" not in desc.inner_text()
+            assert page.locator("#control-mode-apply").is_disabled()
+            assert page.locator("#control-peak-shaving-block").is_hidden()
+            assert page.locator("#control-schedule-block").is_hidden()
+            option = page.locator('#control-mode-select option[value="4"]')
+            assert option.is_disabled()
+            _seed_peak_thresholds(service["production"], lab, 0, 100)
+            page.wait_for_function("""() => document.querySelector(
+                '#control-mode-description').textContent.includes('100 W')""",
+                timeout=15000)
+            assert "Register 0x1130 0 W" in desc.inner_text()
+            assert "Register 0x1132 100 W" in desc.inner_text()
+            assert "UTC" in desc.inner_text()
+            _assert_no_page_overflow(page)
+            page.locator("#device-select").select_option(service["home"].id)
+            page.wait_for_function("""() => document.querySelector(
+                '#control-mode-actual').textContent === 'Self-use (0)'""",
+                timeout=15000)
+            assert option.is_enabled()
+            assert "Register 0x1130" not in desc.inner_text()
+            assert not writes
+            browser.close()
+    finally:
+        service["stop"]()

@@ -803,3 +803,57 @@ part of this correction.
   disabled threshold Apply and class-B restoration retaining configured values.
 - Existing Peak Shaving, interactive control, recovery, gateway capability and
   supporting control suites remain passing; research validation passes.
+
+## 13. §9.33 Labor LCD Peak Shaving observation (2026-12-23)
+
+The operator selected Peak Shaving on the Labor inverter (V112351,
+protocol 01.08) using the inverter LCD and reported a response similar to
+Self-use. The LCD photograph shows **Priority Buy power 000.1 kW** (100 W)
+in the editor. It establishes the displayed value only. Neither a factory
+default nor a saved threshold pair can be inferred. The separate Viewer
+image does not show the mode register. Mode attribution rests on the
+operator's report. No synchronized FC03 readback of `0x1110` or `0x1130/4`
+accompanies the images.
+
+### Snapshot
+
+The Labor Viewer image shows provisional telemetry around 10:19 UTC.
+The latest history plot sample is 10:18:57 UTC. Individual readings may
+have different acquisition times.
+
+| Quantity | Reported value |
+|---|---|
+| Grid PCC active power | 0 W total, 0 W on each phase |
+| Grid current L1/L2/L3 | 7.39 / 7.32 / 7.00 A |
+| Inverter AC | −30 W total, phases +30 / −50 / 0 W |
+| AC LOAD/EPS | +200 W provisional |
+| Battery | +40 W charging, 405.7 V, +0.12 A, SOC 80% |
+| PV1 / PV2 | 41.3 / 99.9 V, both 0.00 A and 0 W |
+| DC bus | 681.6 V, stale by 71.9 s, excluded from comparison |
+
+Preserve the reported total and individual phase values separately. Their
+sum differs from the total by 10 W. Battery V × I is about +49 W. Neither
+calculation replaces the displayed measurements. The snapshot shares the
+direction of Labor's 22 December capacitor-only Self-use observation
+(positive reported charging, negative inverter AC, near-zero reported PCC).
+One sample cannot establish equal regulation, sustained charging or physical
+energy balance. The LOAD configuration at capture was not independently
+verified.
+
+### Conditional firmware explanation
+
+Section 8.1 documents that opening the LCD editor copies the first stored
+word and seeds the second at 100 W. If the earlier stored pair was still
+[0, 0] and the operator confirmed without editing, the predicted pair is
+[0, 100] W. The Mode 4 runtime builder would then supply P4 = 100 and
+P5 = 0. Neither strict test (P4 > 100, P5 < −100) passes. This could
+explain limited intervention at this operating point. It does not establish
+a fallback to Self-use or identify which register the photographed label
+represents. A configuration readback from the same interval would distinguish
+this hypothesis from other stored settings.
+
+For Labor, present Mode 4 as observable via existing telemetry and controlled
+on the LCD. Distinguish the two timestamped register pairs from the LCD
+editor value. Missing evidence stays unavailable. This observation does not
+commission Mode 4 or threshold writes on Labor. No private images are
+included in Git.
