@@ -31,6 +31,7 @@ Detailed topic conclusions, source maps and unresolved questions remain in
 - [Labor Self-use phase control and matched ARI zero-PV comparison 2026-12-22](../docs/research/labor-selfuse-phase-control-and-ari-comparison-20261222.md)
 - [Register `0x04AF` origin, control relevance and 2026-12-23 ARI DC-supported condition](../docs/research/register-0x04af-origin-control-relevance-20261223.md)
 - [V120005 Self-use conditional branch `0x15A2` 2026-12-23](../docs/research/selfuse-conditional-branch-0x15a2-20261223.md)
+- [V120005 vs V112351 DS regulation sign regions, internal variables and control options 2026-12-23](../docs/research/ds-regulation-sign-regions-20261223.md)
 - [ARI supported-command control authority 2026-12-22](../docs/research/ari-supported-command-control-authority-20261222.md)
 - [State-specific authority correction and V112351 migration reassessment (§9.22)](../docs/research/ari-labor-internal-power-regulation-dc-bus.md)
 - [ARI physical execution of the supervised 100 W charging preset 2026-12-22](../docs/research/ari-charging-preset-physical-execution-20261222.md) (historical report; also §9.24; presets removed in §9.27)
@@ -76,6 +77,8 @@ python3 research/measurement/analyze_control_authority.py --help
 python3 research/measurement/analyze_state_specific_authority.py --help
 python3 research/measurement/analyze_ari_live_operating_point.py --help
 python3 research/measurement/test_ari_live_operating_point.py
+python3 research/measurement/analyze_ds_regulation_regions.py --help
+python3 research/measurement/test_ds_regulation_regions.py
 python3 research/measurement/analyze_ari_charging_preset.py --help
 python3 research/measurement/test_ari_charging_preset.py
 python3 research/measurement/test_labor_mode4_physical.py

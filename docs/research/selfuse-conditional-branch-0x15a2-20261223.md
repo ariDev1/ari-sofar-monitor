@@ -16,6 +16,8 @@ This report follows commit `c22add7` and does not repeat the completed
 
 Reusable offline analyzer: `research/measurement/analyze_selfuse_conditional_branch.py`;
 synthetic test: `research/measurement/test_selfuse_conditional_branch.py`.
+Follow-up DS sign-region/internal-variable/control analysis from the 70-point
+comparison: [V120005 vs V112351 DS regulation sign regions](ds-regulation-sign-regions-20261223.md).
 
 ## 1. Executive findings
 

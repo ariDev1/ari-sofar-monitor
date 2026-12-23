@@ -7050,3 +7050,28 @@ effect of every static path, timeout seconds/restoration physics, hidden DS
 state, Bup post-trigger zero-PV, zero-PV Q/PF active decoupling, independent
 calibrated AC/PCC/DC energy balance, exact SVG/grid-code behavior. No
 production change, physical write, deployment or service restart.
+
+**2026-12-23 DS sign-region / internal-variable follow-up.** The 70/441
+synthetic sign-difference grid was decomposed exactly and extended to the
+variable/control questions in
+[`ds-regulation-sign-regions-20261223.md`](ds-regulation-sign-regions-20261223.md)
+(analyzer `research/measurement/analyze_ds_regulation_regions.py`). Under the
+zero-feedback baseline `V120 final_arg=clamp(x-2y,±Pmax)` and
+`V112=clamp(2(x-y),±Pmax)`; **40** points are strict opposite directions
+(`1<x/y<2`, `y!=0`) and **30** are boundary zero-vs-nonzero (`x=y` or
+`x=2y`). The difference is the V120/V112 offset-recurrence coefficient on
+`x`, not absolute/per-phase/filter/hysteresis arithmetic (which affect inputs
+or transients). `3B7/3BD/3C4/3C5/3C6` origins/units/updaters are tabulated;
+only `3B7@00` has a close Modbus proxy (`0x0485`), while `3B7@02` and the
+hidden pages/flags cannot be reconstructed or bounded from existing Modbus
+telemetry. Historical ARI (`x` proxy +74 W, discharge) and Labor Phase C
+(`x` proxy -60 W, charge) already have opposite `x` signs, so their opposite
+battery directions do not uniquely implicate the 70-point divergence; at
+ARI's positive `x` the strict-divergence region predicts the opposite
+(charge) direction. Passive `Blo=50/100/200/Bup=400` gives charge-side
+`final_arg` in `[-400,-Blo]` across the full synthetic grid in both versions
+(conditional on the default helper branch), physically supported by current
+ARI Passive `0/200/400` (+200 W) and Labor `0/50/400` (+44.33 W). Supported
+external EMS route: mode 3 Passive with reviewed `Blo=100` target and
+independent AC/DC metering; no config selector reproduces V112 internals;
+V112 migration remains NO-GO.

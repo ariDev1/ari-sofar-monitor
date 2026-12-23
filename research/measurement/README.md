@@ -25,6 +25,7 @@ under `.private-evidence/` (ignored by Git).
 | `analyze_labor_mode4_physical.py` | §9.35 read-only reconstruction of 2026-12-23 Labor physical mode/schedule experiment: actual FC16 requests/FC03 readbacks, timings, ordered restoration, mode timeline, stable telemetry windows and Peak-vs-Self-use / Passive comparisons; keeps LCD display, physical and virtual-bench evidence distinct; synthetic test `test_labor_mode4_physical.py` | Private handover bundle `labor-handover-evidence-20261223T141459Z` (`telemetry/labor/`, `audit/control-audit.sqlite`); no device/network access |
 | `control_restriction_inventory.py` | Offline static inventory of current control numerical bounds, their source lines, effective Passive bounds under EMS limit presets, and cross-layer contradiction checks; synthetic test `test_control_restriction_inventory.py` | Repository source tree only; no device, service, database, network or private evidence |
 | `analyze_selfuse_conditional_branch.py` | Offline numerical comparison of V120005 Self-use conditional branch `0x15A2` vs V112351 and both DS laws using preserved historical ARI/Labor windows, current DC-supported Passive mode/schedule and post-restore Self-use bundle; synthetic test `test_selfuse_conditional_branch.py` | Preserved `experiment-20261219T102453Z-production-snapshot`, `experiment-20261221T201645Z-labor-passive-vs-ari-passive-20261221T202713Z`, `ari-dc-supported-20261223T1635Z-1645Z`, `ari-dc-supported-selfuse-postrestore-20261223T1649Z-1657Z`; no live database/device/network access |
+| `analyze_ds_regulation_regions.py` | Offline DS `87BA5`/`88507` sign-region math: exact closed forms, 70/441 decomposition (40 strict + 30 boundary), `3BD@16` sensitivity, Passive `Blo=50/100/200/Bup=400` control sweep, and conditional map of preserved ARI/Labor windows onto `x=3B7@00` proxy regions; synthetic test `test_ds_regulation_regions.py` | Same preserved historical/current bundles as above plus documented Labor Phase C means; optional private read only, no live database/device/network access |
 
 
 Every script accepts explicit paths:
@@ -63,6 +64,9 @@ python3 research/measurement/analyze_selfuse_phase_asymmetry.py \
   --output-dir /tmp/research-output --ari-snapshot .private-evidence/experiment-20261219T102453Z-production-snapshot
 python3 research/measurement/analyze_control_authority.py \
   --evidence-root .private-evidence --output-dir /tmp/research-output/control-authority
+python3 research/measurement/analyze_ds_regulation_regions.py \
+  --evidence-root .private-evidence --output /tmp/research-output/ds-regions.json
+python3 research/measurement/test_ds_regulation_regions.py
 ```
 
 Defaults point to repository-relative `.private-evidence/` locations and write

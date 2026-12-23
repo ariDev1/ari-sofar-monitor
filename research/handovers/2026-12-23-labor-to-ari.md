@@ -98,6 +98,20 @@ publication; both RS485 gateways remain running.
   explicit authorization one supervised Passive `Blo=100 W/Bup=400 W/Gdes=0`
   interaction test with exact restoration; later zero-PV validation only after
   a viable solution is identified and DC removal is explicitly authorized.
+- **2026-12-23 DS sign-region follow-up:** [DS regulation sign regions and
+  internal variables](../../docs/research/ds-regulation-sign-regions-20261223.md)
+  decomposes the 70/441 sign-difference points into 40 strict (`1<x/y<2`) and
+  30 boundary (`x=y`/`x=2y`); root cause is the DS offset-recurrence `x`
+  coefficient, not `abs(P2)`/per-phase/filtering/hysteresis. `3B7@00` is
+  approximated by `0x0485`; `3B7@02` and `3BD/3C4/3C5/3C6` are unobservable in
+  Modbus telemetry. Historical ARI/Labor have opposite `x` proxy signs
+  (+74 W vs -60 W), so opposite battery directions do not prove the 70-point
+  divergence; ARI's positive `x` strict-divergence region predicts V120
+  charge (opposite historical discharge). Passive `Blo=50/100/200/Bup=400`
+  forces charge-side output across the synthetic grid and physically matches
+  current ARI +200 W and Labor +44 W; the recommended supported EMS route is
+  Passive mode3 `Gdes=0/Blo=100/Bup=400` with independent AC/DC metering.
+  Q/PF/UBS/`0x1069` do not select the V112 law; V112 migration remains NO-GO.
 
 ## 2. Workstation-specific configuration / EMS / commissioning checklist for ARI
 

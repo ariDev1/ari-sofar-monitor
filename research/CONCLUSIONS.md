@@ -3,6 +3,66 @@
 This is a concise index of current conclusions; authoritative derivations,
 addresses and evidence classifications remain in `docs/research/`.
 
+## V120005 vs V112351 DS regulation sign regions (2026-12-23)
+
+Full report: [`docs/research/ds-regulation-sign-regions-20261223.md`](../docs/research/ds-regulation-sign-regions-20261223.md);
+offline analyzer/test `research/measurement/analyze_ds_regulation_regions.py`
+/ `test_ds_regulation_regions.py`.
+
+- **Exact 70/441 decomposition:** under the baseline synthetic conditions
+  (zero feedback, default flags, scale zero, Self-use symmetric ±Pmax),
+  `V120 final_arg = clamp(x - 2y, ±Pmax)` and
+  `V112 final_arg = clamp(2(x - y), ±Pmax)`; model matches 441/441. Strict
+  opposite directions require `1 < x/y < 2` (`y != 0`): **40/441 (9.07%)**
+  points (20 y>0 V120 charge/V112 discharge; 20 y<0 V120 discharge/V112
+  charge). The other **30/441 (6.80%)** are boundaries: `x=y` 20 points
+  (V112 zero, V120 nonzero), `x=2y` 10 points (V120 zero, V112 nonzero).
+  Raw difference is `-x`. Root cause is DS offset-recurrence coefficient on
+  `x` (V120 base includes `x`, V112 does not), not `absf32` P2 (DM input),
+  per-phase logic, filters or hysteresis, which affect inputs/transients.
+- **Internal variables:** `3B7@00` `x` is total P1+CAN (`10*i16(0.1*...)`,
+  10 W quant), approximate/direct proxy in reported `0x0485`; `3B7@02` `y`
+  is `P1-P2_eff+CAN+K` (V112 `|P2_i|`, `K` clamped `0x1069`) and is not
+  reconstructible from Modbus telemetry; `3B7@06/@08` (`z`/`w`, V112 `w=0`)
+  and `3BD@16/@18` (`b>=0`/signed `c` from hidden channel `0xEF46`/states)
+  are unexposed; `3C4` packet enable/flag/count/offset fields, `3C5` flags
+  (`3C5@22` bits6/7/9, `F15A/F15E`, per-channel arrays) and `3C6` ramps
+  (`@00/@02/@04`, reset ±22000; P4/P5=0 Passive; F26 latch; status bytes)
+  are DS-local RAM, not Modbus; only Passive schedule inputs are known from
+  readback and hidden state/flags can override.
+- **Historical/current mapping (conditional):** only `x` proxy is measured.
+  Historical ARI Self-use 08:47/09:25 `x` +75.55/+73.95 W with battery
+  -64.45/-51.69 W discharge; V120 discharge requires `y<x/2` (37.77/36.97),
+  while strict divergence interval `(x/2,x)` would predict V120 charge/
+  V112 discharge (opposite observed). Labor Phase C documented `x` -59.64 W,
+  battery +77.67 W charge; V112 charge requires `y>-59.64`; divergence
+  `(-59.64,-29.82)` matches Labor direction but is not uniquely implied.
+  Opposite `x` signs alone already give opposite output signs under either
+  law at `y≈0`, so historical opposite battery directions do not prove the
+  70-point divergence. Passive L12/Labor 0/50/400 and current Passive
+  0/200/400 (+200 W) are bound-dominated; ARI S1 +10.8 W contradicts default
+  Passive -50, proving hidden channel/flag/plant state matters. Current
+  DC-supported post-restore Self-use (+90.59 W battery, x +75.59 W, PV1 193 W)
+  is not zero-PV; V120 charge needs y>37.79 (divergence `(37.79,75.59)` V120
+  charge/V112 discharge consistent) or y>75.59 common.
+- **Control/external EMS:** synthetic Passive `Blo=50/100/200, Bup=400`
+  returns charge-side `final_arg` in `[-400,-Blo]` across all 441 grid points
+  in both versions (default helper branch; mixed feedback too), conditional
+  on hidden flags/channel state; current ARI Passive 0/200/400 +200 W and
+  Labor 0/50/400 +44.33 W physically support it. Supported external EMS can
+  functionally reproduce Labor/V112 charging behavior using mode 3 Passive
+  with reviewed `Blo=100` target and closed-loop independent AC/DC metering,
+  but cannot set V112 internal law/residual/`abs(P2)`/hidden state without
+  firmware change. No supported Q/PF/UBS/`0x1069` selector reproduces V112;
+  do not write `0x4051`/`0x4052`; V112351 migration remains NO-GO.
+- **Decisive next experiment (proposal, not executed):** one supervised
+  authorized ARI Passive mode3 `Gdes=0, Blo=100, Bup=400` with DC supply
+  still connected, synchronized independent 3-phase AC/PCC and DC input/
+  battery metering, hold ≥5 min settled, verify sustained ~100 W battery
+  with accounted grid active energy, then restore exact `0/0/0` + mode0.
+  Zero-PV validation only after a viable solution and explicit DC-removal
+  authorization.
+
 ## V120005 Self-use conditional branch 0x15A2 (2026-12-23)
 
 Full report: [`docs/research/selfuse-conditional-branch-0x15a2-20261223.md`](../docs/research/selfuse-conditional-branch-0x15a2-20261223.md);
