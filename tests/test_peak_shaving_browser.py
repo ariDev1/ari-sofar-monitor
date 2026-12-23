@@ -9,7 +9,8 @@ from test_interactive_control_browser import (
     _authorize_ui, _open_control_workspace, _start_control_service,
 )
 from test_peak_shaving_control import (
-    _enable_peak_class_b, _gateway_probe_with_peak, _seed_peak_thresholds,
+    FakePeakModeClient, _enable_peak_class_b, _gateway_probe_with_peak,
+    _seed_peak_thresholds,
 )
 from test_unbalanced_support_physical import _seed_energy_storage_mode
 
@@ -485,6 +486,148 @@ def test_passive_mode_precise_review_refusal_and_stale_peak_proposal_browser(
             assert "mode 4 requires explicit allowed_values [0,3,4]" in message
             assert "prerequisites not met" not in message.lower()
             assert service["fake_client"].writes == [(0x1110, [3])]
+            assert errors == []
+            page.close()
+            browser.close()
+    finally:
+        service["stop"]()
+
+
+def test_peak_shaving_independent_threshold_edits_and_active_mode_message_browser(
+        tmp_path):
+    playwright = pytest.importorskip("playwright.sync_api")
+    service = _start_control_service(tmp_path, with_template=True)
+    _seed_energy_storage_mode(service["production"], service["home"].id, 0)
+    _seed_peak_thresholds(service["production"], service["home"].id, 200, 200)
+    _enable_peak_class_b(service["manager"], "ARI-DEC-PEAK-20261222")
+    service["manager"].gateway_command_capability_probe = (
+        _gateway_probe_with_peak())
+    fake = FakePeakModeClient(200, 200)
+    service["manager"].allow_peak_shaving_threshold_writes = True
+    service["manager"].physical_client_factory = lambda _auth: fake
+    service["fake_client"] = fake
+    try:
+        with playwright.sync_playwright() as tool:
+            browser = tool.chromium.launch()
+            page = browser.new_page(viewport={"width": 1024, "height": 1024})
+            errors = []
+            page.on("pageerror", lambda error: errors.append(str(error)))
+            page.on("console", lambda message: errors.append(message.text)
+                    if message.type == "error" else None)
+            _open_control_workspace(page, service)
+            page.locator("#control-authorize-open").click()
+            page.locator("#control-auth-modal").wait_for(
+                state="visible", timeout=5000)
+            page.locator("#control-authorize-ack").check()
+            page.locator("#control-auth-peak-shaving").check()
+            page.locator("#control-auth-max-commands").fill("8")
+            page.locator("#control-auth-duration").fill("20")
+            page.locator("#control-authorize-start").click()
+            page.wait_for_function("""() => document.getElementById(
+                'control-status-badge')?.textContent?.trim() === 'Session active'""",
+                timeout=20000)
+            page.wait_for_timeout(300)
+
+            # Import-only edit: leave the second input untouched.
+            page.locator("#control-mode-select").select_option("4")
+            page.wait_for_function(
+                "() => !document.getElementById('control-peak-shaving-block').hidden",
+                timeout=5000)
+            first = page.locator("#control-peak-threshold-1-value")
+            second = page.locator("#control-peak-threshold-2-value")
+            assert first.input_value() == "200"
+            assert second.input_value() == "200"
+            first.fill("100")
+            page.locator("#control-peak-apply").click()
+            page.wait_for_function(
+                "() => (document.getElementById('control-message')?.textContent "
+                "|| '').includes('Persistent Peak Shaving Import limit 100 W / "
+                "Export limit 200 W applied and verified')",
+                timeout=20000)
+            assert fake.writes == [(0x1130, [0, 100, 0, 200])]
+            assert fake.registers[0x1130] == [0, 100, 0, 200]
+
+            # Export-only edit later in the same session preserves Import 100 W.
+            page.locator("#control-mode-select").select_option("4")
+            page.wait_for_function(
+                "() => !document.getElementById('control-peak-shaving-block').hidden",
+                timeout=5000)
+            assert first.input_value() == "100"
+            assert second.input_value() == "200"
+            second.fill("300")
+            page.locator("#control-peak-apply").click()
+            page.wait_for_function(
+                "() => (document.getElementById('control-message')?.textContent "
+                "|| '').includes('Persistent Peak Shaving Import limit 100 W / "
+                "Export limit 300 W applied and verified')",
+                timeout=20000)
+            assert fake.writes == [
+                (0x1130, [0, 100, 0, 200]),
+                (0x1130, [0, 100, 0, 300])]
+            assert fake.registers[0x1130] == [0, 100, 0, 300]
+
+            # Mode 4 activation after thresholds are configured in Self-use.
+            page.locator("#control-mode-select").select_option("4")
+            page.wait_for_function(
+                "() => !document.getElementById('control-peak-shaving-block').hidden",
+                timeout=5000)
+            page.locator("#control-mode-apply").click()
+            page.wait_for_function(
+                "() => (document.getElementById('control-message')?.textContent "
+                "|| '').includes('Mode 4 · Peak Shaving applied and verified')",
+                timeout=20000)
+            assert fake.writes[-1] == (0x1110, [4])
+            assert fake.registers[0x1110] == [4]
+
+            # Active Peak Shaving: concise explanation, inputs remain editable,
+            # and threshold Apply is disabled without transmitting anything.
+            page.wait_for_function("""() => (document.getElementById(
+                'control-peak-status')?.textContent || '').includes(
+                'Switch to Self-use before changing thresholds.')""",
+                timeout=5000)
+            peak = page.locator("#control-peak-shaving-block")
+            assert "Switch to Self-use before changing thresholds." in (
+                page.locator("#control-peak-status").inner_text())
+            assert page.locator("#control-peak-apply").is_disabled()
+            assert first.is_enabled() and second.is_enabled()
+            first.fill("110")
+            page.wait_for_timeout(200)
+            assert fake.writes[-1] == (0x1110, [4])
+            first.fill("100")
+
+            # Classification-B restoration returns to Self-use and retains the
+            # configured thresholds; no second threshold write occurs.
+            result = page.evaluate("""async () => {
+              const headers = {'Content-Type': 'application/json'};
+              const restored = await (await fetch(
+                '/api/v1/ems/devices/inverter_home/control/restore',
+                {method: 'POST', headers,
+                 body: JSON.stringify({recovery_wait_s: 0})})).json();
+              const ended = await (await fetch(
+                '/api/v1/ems/devices/inverter_home/control/session/end',
+                {method: 'POST', headers,
+                 body: JSON.stringify({revoke_authorization: true})})).json();
+              return {restored, ended};
+            }""")
+            restored = result["restored"]
+            assert restored["request_status"] == "success", restored
+            assert restored["restoration_verified"] is True
+            assert [step["kind"] for step in
+                    restored["restoration_steps"]] == ["operating_mode"]
+            assert restored["persistent_thresholds_retained"] is True
+            assert restored["original_threshold_values"] == {
+                "peak_shaving_threshold_1_w": 200,
+                "peak_shaving_threshold_2_w": 200}
+            assert restored["retained_threshold_values"] == {
+                "peak_shaving_threshold_1_w": 100,
+                "peak_shaving_threshold_2_w": 300}
+            assert result["ended"]["request_status"] == "success"
+            assert fake.writes == [
+                (0x1130, [0, 100, 0, 200]),
+                (0x1130, [0, 100, 0, 300]),
+                (0x1110, [4]),
+                (0x1110, [0])]
+            assert not service["auth_path"].exists()
             assert errors == []
             page.close()
             browser.close()

@@ -7685,6 +7685,8 @@ class InteractiveControlManager:
             with self._lock:
                 proposed = dict(session["proposed"])
                 original_snapshot = dict(session["original"])
+                current_snapshot = dict(
+                    session.get("current_verified") or original_snapshot)
             errors = []
             for key, raw_value in values.items():
                 spec = PARAMETER_BY_KEY.get(key)
@@ -7818,7 +7820,7 @@ class InteractiveControlManager:
                         "error_message": "; ".join(errors),
                         "errors": errors, "state": self.state(device_id)}
             changed = {key: value for key, value in proposed.items()
-                       if value != original_snapshot.get(key)}
+                       if value != current_snapshot.get(key)}
             with self._lock:
                 session["proposed"] = proposed
                 session["last_review"] = None
@@ -8266,7 +8268,8 @@ class InteractiveControlManager:
             set(FEED_IN_LIMIT_KEYS))
         only_remote_on_off = bool(changes) and set(changes) == {
             REMOTE_ON_OFF_FIELD}
-        only_peak_shaving = bool(changes) and set(changes) == set(PEAK_SHAVING_KEYS)
+        only_peak_shaving = bool(changes) and set(changes).issubset(
+            set(PEAK_SHAVING_KEYS))
         exact_unbalanced = bool(
             physical_authorization is not None and only_unbalanced and
             physical_authorization.has_scope(

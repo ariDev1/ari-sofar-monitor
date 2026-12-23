@@ -2044,10 +2044,13 @@ def test_standard_passive_authorization_with_persistent_thresholds_and_stale_pea
                 json={})).json()
             assert peak_review["review"]["executable"] is False
             assert peak_review["review"]["non_executable_reasons"] == [
-                "Proposal must contain exactly one reviewed command: "
-                "Passive schedule, operating mode, or Unbalanced Support."]
+                "Active authorization lacks the exact 0x1130/4 Peak Shaving "
+                "thresholds block scope."]
             assert peak_review["review"]["status_reason"] == (
                 peak_review["review"]["non_executable_reasons"][0])
+            assert [item["command_type"] for item in
+                    peak_review["review"]["commands"]] == [
+                PEAK_SHAVING_COMMAND_TYPE]
 
             # Requesting Passive 3 while that hidden threshold change remained
             # produced a mixed-proposal refusal. The backend reports the exact
@@ -2138,3 +2141,127 @@ def test_standard_passive_authorization_with_persistent_thresholds_and_stale_pea
         finally:
             await client.close()
     asyncio.run(run())
+
+
+def test_peak_shaving_preflight_independent_changes_and_contradiction_rejection(
+        tmp_path):
+    from copy import deepcopy
+    from ari_sofar.command.unbalanced_support import (
+        evaluate_peak_shaving_thresholds_preflight,
+        load_physical_command_authorization,
+    )
+    app, home, production, manager, fake, auth_path = _service(
+        tmp_path, first=500, second=600, gate=True)
+    authorization = load_physical_command_authorization(auth_path)
+    evidence = read_persisted_control_evidence(production, home.id)
+    frame = manager._fresh_frame_for_physical(home)
+    base = dict(
+        frame=frame, evidence=evidence, device_id=home.id,
+        firmware="V120005", protocol_version="01.36",
+        gateway_channel="inverter_1", authorization=authorization,
+        original_value={"peak_shaving_threshold_1_w": 500,
+                        "peak_shaving_threshold_2_w": 600},
+        proposed_value={"peak_shaving_threshold_1_w": 510,
+                        "peak_shaving_threshold_2_w": 600},
+        current_value={"peak_shaving_threshold_1_w": 500,
+                       "peak_shaving_threshold_2_w": 600},
+        changes={
+            "peak_shaving_threshold_1_w": {"original": 500,
+                                           "proposed": 510},
+        },
+        action="apply", physical_threshold_writes_enabled=True)
+    import_only = evaluate_peak_shaving_thresholds_preflight(**base)
+    assert import_only["ready"] is True, import_only
+    assert import_only["state_tracking"]["proposed"] == {
+        "peak_shaving_threshold_1_w": 510,
+        "peak_shaving_threshold_2_w": 600}
+
+    export_only = evaluate_peak_shaving_thresholds_preflight(**{
+        **base,
+        "proposed_value": {"peak_shaving_threshold_1_w": 500,
+                           "peak_shaving_threshold_2_w": 610},
+        "changes": {
+            "peak_shaving_threshold_2_w": {"original": 600,
+                                           "proposed": 610},
+        }})
+    assert export_only["ready"] is True, export_only
+
+    both = evaluate_peak_shaving_thresholds_preflight(**{
+        **base,
+        "proposed_value": {"peak_shaving_threshold_1_w": 510,
+                           "peak_shaving_threshold_2_w": 610},
+        "changes": {
+            "peak_shaving_threshold_1_w": {"original": 500,
+                                           "proposed": 510},
+            "peak_shaving_threshold_2_w": {"original": 600,
+                                           "proposed": 610},
+        }})
+    assert both["ready"] is True, both
+
+    no_change = evaluate_peak_shaving_thresholds_preflight(**{
+        **base, "changes": {}})
+    assert no_change["ready"] is False
+    assert "no_peak_shaving_thresholds_change" in no_change["blocker_codes"]
+
+    incomplete = evaluate_peak_shaving_thresholds_preflight(**{
+        **base,
+        "proposed_value": {"peak_shaving_threshold_1_w": 510}})
+    assert incomplete["ready"] is False
+    assert "peak_shaving_threshold_values_not_allowed" in incomplete[
+        "blocker_codes"]
+
+    # The unchanged threshold must be preserved from verified current state,
+    # and a changed-field entry must agree with the complete proposed block.
+    contradictory_missing_key = evaluate_peak_shaving_thresholds_preflight(**{
+        **base,
+        "proposed_value": {"peak_shaving_threshold_1_w": 510,
+                           "peak_shaving_threshold_2_w": 610}})
+    assert contradictory_missing_key["ready"] is False
+    assert "peak_shaving_thresholds_change_set_contradiction" in (
+        contradictory_missing_key["blocker_codes"])
+    contradictory_entry = evaluate_peak_shaving_thresholds_preflight(**{
+        **base,
+        "changes": {
+            "peak_shaving_threshold_1_w": {"original": 500,
+                                           "proposed": 599},
+        }})
+    assert contradictory_entry["ready"] is False
+    assert "peak_shaving_thresholds_change_set_contradiction" in (
+        contradictory_entry["blocker_codes"])
+    contradictory_original = evaluate_peak_shaving_thresholds_preflight(**{
+        **base,
+        "changes": {
+            "peak_shaving_threshold_1_w": {"original": 501,
+                                           "proposed": 510},
+        }})
+    assert contradictory_original["ready"] is False
+    assert "peak_shaving_thresholds_change_set_contradiction" in (
+        contradictory_original["blocker_codes"])
+
+    # Stale/different persisted readback is still refused before any write.
+    stale_evidence = deepcopy(evidence)
+    stale_evidence["configuration_readback"][
+        "peak_shaving_threshold_1_w"]["value"] = 550
+    stale = evaluate_peak_shaving_thresholds_preflight(**{
+        **base, "evidence": stale_evidence})
+    assert stale["ready"] is False
+    assert "persisted_peak_shaving_thresholds_mismatch" in stale[
+        "blocker_codes"]
+
+    # Recovery/restoration may also change only one threshold; the complete
+    # atomic target still contains both original values.
+    restore_one = evaluate_peak_shaving_thresholds_preflight(**{
+        **base,
+        "action": "restore",
+        "current_value": {"peak_shaving_threshold_1_w": 510,
+                          "peak_shaving_threshold_2_w": 600},
+        "proposed_value": {"peak_shaving_threshold_1_w": 500,
+                           "peak_shaving_threshold_2_w": 600},
+        "changes": {
+            "peak_shaving_threshold_1_w": {"original": 510,
+                                           "proposed": 500},
+        }})
+    assert restore_one["ready"] is True, restore_one
+    assert restore_one["state_tracking"]["proposed"] == {
+        "peak_shaving_threshold_1_w": 500,
+        "peak_shaving_threshold_2_w": 600}

@@ -3512,7 +3512,9 @@ function renderSettings(payload, manual, session) {
         peakReason = "Writes unavailable.";
       }
     } else if (Number(verifiedMode) !== 0) {
-      peakReason = "Switch to verified Self-use mode before applying thresholds.";
+      peakReason = Number(verifiedMode) === 4
+        ? "Switch to Self-use before changing thresholds."
+        : "Switch to verified Self-use mode before applying thresholds.";
     }
     e.peakApply.disabled = Boolean(peakReason);
     e.peakApply.title = peakReason ||

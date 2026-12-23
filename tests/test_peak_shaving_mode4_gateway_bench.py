@@ -13,6 +13,7 @@ import pytest
 from aiohttp.test_utils import TestClient, TestServer
 
 from ari_sofar.command.bench_slave import VirtualSerialBench
+from ari_sofar.command.unbalanced_support import PEAK_SHAVING_COMMAND_TYPE
 from ari_sofar.control.audit import ControlAuditStore
 from ari_sofar.control.simulated_transport import SimulatedRegisterBank
 from ari_sofar.gateway.config import load_gateway_config
@@ -25,7 +26,7 @@ from test_peak_shaving_control import (
 )
 from test_unbalanced_support_physical import (
     DummyOwnership, RecordingAcquisitionControl, _gateway_config_files,
-    _http, _make_physical_service, _seed_zero_schedule,
+    _http, _make_physical_service, _seed_zero_schedule, _write_authorization,
 )
 
 
@@ -454,6 +455,470 @@ def test_mode4_valid_original_class_b_incident_restore_retains_thresholds(
                             "peak_shaving_threshold_2_w": 300}
                     finally:
                         audit.close()
+                    ended = await (await client.post(
+                        f"/api/v1/ems/devices/{home.id}/control/session/end",
+                        json={"revoke_authorization": True})).json()
+                    assert ended["request_status"] == "success", ended
+                finally:
+                    await client.close()
+
+            asyncio.run(run())
+        finally:
+            stop_gateway()
+
+
+def _configure_mode4_bench_service(
+        tmp_path, gateway_port, *, first=200, second=200,
+        class_b=True, auth=None):
+    app, home, lab, production = _make_physical_service(tmp_path)
+    _seed_zero_schedule(production, home.id)
+    _seed_peak_thresholds(production, home.id, first, second)
+    runtime = app[RUNTIME]
+    manager = runtime.interactive_control
+    settings = runtime.settings
+    devices = []
+    for device in settings.devices:
+        if device.id == "inverter_home":
+            updates = {"port": gateway_port}
+            if class_b:
+                updates.update(
+                    control_peak_shaving_persistent_configuration_accepted=True,
+                    control_peak_shaving_decision_reference=(
+                        "ARI-DEC-PEAK-20261222"))
+            device = replace(device, **updates)
+        devices.append(device)
+    runtime.settings = replace(settings, devices=tuple(devices))
+    auth_path = auth or _peak_b_authorization(tmp_path)
+    auth_data = json.loads(auth_path.read_text())
+    auth_data["gateway_port"] = gateway_port
+    auth_path.write_text(json.dumps(auth_data))
+    auth_path.chmod(0o600)
+    manager.physical_authorization_path = auth_path
+    manager.physical_client_factory = None
+    manager.physical_post_write_wait_s = 0.0
+    manager.physical_apply_recovery_wait_s = 0.0
+    manager.allow_peak_shaving_threshold_writes = False
+
+    def probe(_device):
+        status_code, status_payload = _http(
+            gateway_port, "GET", "/v1/status", token="read-token")
+        assert status_code == 200
+        return {
+            "status": status_payload, "probe_status": "ok",
+            "observed_at": datetime.now(timezone.utc).isoformat(),
+            "error": None,
+        }
+
+    manager.gateway_command_capability_probe = probe
+    runtime.ownership = DummyOwnership()
+    runtime.controls[home.id] = RecordingAcquisitionControl()
+    return app, home, production, manager, auth_path
+
+
+def test_peak_shaving_independent_threshold_edits_virtual_serial_gateway_bench(
+        tmp_path):
+    pytest.importorskip("serial")
+    bank = SimulatedRegisterBank(
+        peak_shaving_profile="V120005",
+        registers={0x1130: 0, 0x1131: 0, 0x1132: 0, 0x1133: 0, 0x1110: 0})
+    bank.set_peak_shaving(0x1130, 200, 200)
+    with VirtualSerialBench(slave_id=1, register_bank=bank) as bench:
+        config_path, _, _, _ = _gateway_config_files(
+            tmp_path, rules=_proposed_ari_rules())
+        text = config_path.read_text().replace(
+            "/dev/serial/by-id/usb-TEST-COMMAND-if00-port0",
+            bench.slave_path)
+        config_path.write_text(text)
+        config = load_gateway_config(config_path)
+        gateway_port, stop_gateway = _start_gateway(config)
+        try:
+            app, home, production, manager, auth_path = \
+                _configure_mode4_bench_service(
+                    tmp_path, gateway_port, first=200, second=200)
+
+            async def run():
+                client = TestClient(TestServer(app))
+                await client.start_server()
+                try:
+                    state = await (await client.get(
+                        f"/api/v1/ems/devices/{home.id}/control")).json()
+                    assert state["peak_shaving_control"]["actual"] == {
+                        "peak_shaving_threshold_1_w": 200,
+                        "peak_shaving_threshold_2_w": 200}
+                    session = await (await client.post(
+                        f"/api/v1/ems/devices/{home.id}/control/session",
+                        json={"operator": "bench-operator",
+                              "experiment_id": "peak-independent-9-32"})).json()
+                    assert session["request_status"] == "success", session
+                    audit_id = session["session"]["audit_session_id"]
+
+                    async def propose_review_apply(values, label):
+                        proposed = await (await client.post(
+                            f"/api/v1/ems/devices/{home.id}/control/propose",
+                            json={"values": values})).json()
+                        assert proposed["request_status"] == "success", (
+                            label, proposed)
+                        reviewed = await (await client.post(
+                            f"/api/v1/ems/devices/{home.id}/control/review",
+                            json={})).json()
+                        return proposed, reviewed
+
+                    # Import-only change: unchanged export 200 W is preserved in
+                    # the complete atomic four-word FC16 command.
+                    proposed, reviewed = await propose_review_apply(
+                        {"peak_shaving_threshold_1_w": 100}, "import-only")
+                    assert proposed["changed_values"] == {
+                        "peak_shaving_threshold_1_w": 100}
+                    assert proposed["proposed_values"][
+                        "peak_shaving_threshold_2_w"] == 200
+                    review = reviewed["review"]
+                    assert review["executable"] is True, (
+                        review["non_executable_reasons"])
+                    assert review["changes"] == {
+                        "peak_shaving_threshold_1_w": {
+                            "original": 200, "proposed": 100,
+                            "captured_original": 200}}
+                    command = review["commands"][0]
+                    assert command["command_type"] == PEAK_SHAVING_COMMAND_TYPE
+                    assert command["register_width"] == 4
+                    assert command["raw_encoded_words"] == [0, 100, 0, 200]
+                    applied = await (await client.post(
+                        f"/api/v1/ems/devices/{home.id}/control/apply",
+                        json={"recovery_wait_s": 0})).json()
+                    assert applied["request_status"] == "success", applied
+                    assert applied["readback"]["raw_words"] == [0, 100, 0, 200]
+                    assert applied["readback"]["match"] is True
+                    assert applied["readback"]["decoded"] == {
+                        "peak_shaving_threshold_1_w": 100,
+                        "peak_shaving_threshold_2_w": 200}
+                    assert applied["current_verified_values"][
+                        "peak_shaving_threshold_1_w"] == 100
+                    assert applied["current_verified_values"][
+                        "peak_shaving_threshold_2_w"] == 200
+                    assert bank.get_peak_shaving_thresholds() == (100, 200)
+
+                    # Export-only edit later in the same session preserves the
+                    # newly verified import threshold 100 W.
+                    proposed, reviewed = await propose_review_apply(
+                        {"peak_shaving_threshold_2_w": 300}, "export-only")
+                    assert proposed["changed_values"] == {
+                        "peak_shaving_threshold_2_w": 300}
+                    review = reviewed["review"]
+                    assert review["executable"] is True, (
+                        review["non_executable_reasons"])
+                    command = review["commands"][0]
+                    assert command["raw_encoded_words"] == [0, 100, 0, 300]
+                    applied = await (await client.post(
+                        f"/api/v1/ems/devices/{home.id}/control/apply",
+                        json={"recovery_wait_s": 0})).json()
+                    assert applied["request_status"] == "success", applied
+                    assert applied["readback"]["raw_words"] == [0, 100, 0, 300]
+                    assert applied["readback"]["decoded"] == {
+                        "peak_shaving_threshold_1_w": 100,
+                        "peak_shaving_threshold_2_w": 300}
+                    assert bank.get_peak_shaving_thresholds() == (100, 300)
+
+                    # Both thresholds changed simultaneously remains allowed.
+                    proposed, reviewed = await propose_review_apply(
+                        {"peak_shaving_threshold_1_w": 150,
+                         "peak_shaving_threshold_2_w": 350}, "both")
+                    assert proposed["changed_values"] == {
+                        "peak_shaving_threshold_1_w": 150,
+                        "peak_shaving_threshold_2_w": 350}
+                    review = reviewed["review"]
+                    assert review["executable"] is True, (
+                        review["non_executable_reasons"])
+                    assert review["commands"][0]["raw_encoded_words"] == [
+                        0, 150, 0, 350]
+                    applied = await (await client.post(
+                        f"/api/v1/ems/devices/{home.id}/control/apply",
+                        json={"recovery_wait_s": 0})).json()
+                    assert applied["request_status"] == "success", applied
+                    assert bank.get_peak_shaving_thresholds() == (150, 350)
+                    threshold_writes = [
+                        item["parsed_request"]["words"]
+                        for item in bench.slave.requests
+                        if item.get("parsed_request", {}).get(
+                            "function_code") == 16
+                        and item["parsed_request"].get("register_address") ==
+                        0x1130]
+                    assert threshold_writes == [
+                        [0, 100, 0, 200],
+                        [0, 100, 0, 300],
+                        [0, 150, 0, 350]]
+
+                    # Neither changed: review reports no changes and Apply
+                    # performs no write.
+                    proposed, reviewed = await propose_review_apply(
+                        {"peak_shaving_threshold_1_w": 150,
+                         "peak_shaving_threshold_2_w": 350}, "unchanged")
+                    assert proposed["changed_values"] == {}
+                    assert reviewed["review"]["status"] == "no_changes"
+                    assert reviewed["review"]["executable"] is False
+                    assert reviewed["review"]["commands"] == []
+                    unchanged = await (await client.post(
+                        f"/api/v1/ems/devices/{home.id}/control/apply",
+                        json={"recovery_wait_s": 0})).json()
+                    assert unchanged["request_status"] == "failure"
+                    assert unchanged["executed"] is False
+                    assert unchanged["physical_transmission"] is False
+                    assert bank.get_peak_shaving_thresholds() == (150, 350)
+
+                    # Mixed threshold + mode command is refused before any write.
+                    proposed, reviewed = await propose_review_apply(
+                        {"peak_shaving_threshold_1_w": 120,
+                         "energy_storage_mode": 4}, "mixed")
+                    assert proposed["request_status"] == "success"
+                    mixed_review = reviewed["review"]
+                    assert mixed_review["executable"] is False
+                    assert mixed_review["non_executable_reasons"] == [
+                        "Proposal must contain exactly one reviewed command: "
+                        "Passive schedule, operating mode, or Unbalanced Support."]
+                    mixed_apply = await (await client.post(
+                        f"/api/v1/ems/devices/{home.id}/control/apply",
+                        json={"recovery_wait_s": 0})).json()
+                    assert mixed_apply["request_status"] == "failure"
+                    assert mixed_apply["physical_transmission"] is False
+                    assert bank.get_peak_shaving_thresholds() == (150, 350)
+                    assert bank.get_u16(0x1110) == 0
+
+                    # Clear the mixed proposal, then configure mode 4 after
+                    # thresholds are verified in Self-use.
+                    reset = await (await client.post(
+                        f"/api/v1/ems/devices/{home.id}/control/propose",
+                        json={"values": {
+                            "energy_storage_mode": 0,
+                            "peak_shaving_threshold_1_w": 150,
+                            "peak_shaving_threshold_2_w": 350}})).json()
+                    assert reset["request_status"] == "success", reset
+                    assert reset["changed_values"] == {}
+                    proposed, reviewed = await propose_review_apply(
+                        {"energy_storage_mode": 4}, "mode4")
+                    assert reviewed["review"]["executable"] is True, (
+                        reviewed["review"]["non_executable_reasons"])
+                    assert reviewed["review"]["commands"][0][
+                        "raw_encoded_words"] == [4]
+                    mode_applied = await (await client.post(
+                        f"/api/v1/ems/devices/{home.id}/control/apply",
+                        json={"recovery_wait_s": 0})).json()
+                    assert mode_applied["request_status"] == "success", (
+                        mode_applied)
+                    assert mode_applied["readback"]["raw_words"] == [4]
+                    assert bank.get_u16(0x1110) == 4
+                    assert bank.get_peak_shaving_thresholds() == (150, 350)
+
+                    # Threshold edit while Peak Shaving mode 4 is active is
+                    # refused by preflight; no threshold write is transmitted.
+                    proposed, reviewed = await propose_review_apply(
+                        {"peak_shaving_threshold_1_w": 120}, "mode4-refuse")
+                    refused = await (await client.post(
+                        f"/api/v1/ems/devices/{home.id}/control/apply",
+                        json={"recovery_wait_s": 0})).json()
+                    assert refused["request_status"] == "failure"
+                    assert refused["physical_transmission"] is False
+                    assert "peak_shaving_thresholds_require_self_use_mode_order" in {
+                        item["code"] for item in refused.get("blockers", [])}
+                    assert bank.get_peak_shaving_thresholds() == (150, 350)
+                    assert bank.get_u16(0x1110) == 4
+
+                    # Classification-B restoration restores original mode only
+                    # and intentionally retains configured thresholds.
+                    restored = await (await client.post(
+                        f"/api/v1/ems/devices/{home.id}/control/restore",
+                        json={"recovery_wait_s": 0})).json()
+                    assert restored["request_status"] == "success", restored
+                    assert restored["restoration_verified"] is True
+                    assert [step["kind"] for step in
+                            restored["restoration_steps"]] == ["operating_mode"]
+                    assert restored["persistent_thresholds_retained"] is True
+                    assert restored["original_threshold_values"] == {
+                        "peak_shaving_threshold_1_w": 200,
+                        "peak_shaving_threshold_2_w": 200}
+                    assert restored["retained_threshold_values"] == {
+                        "peak_shaving_threshold_1_w": 150,
+                        "peak_shaving_threshold_2_w": 350}
+                    assert restored["readback"]["raw_words"] == [0]
+                    assert bank.get_u16(0x1110) == 0
+                    assert bank.get_peak_shaving_thresholds() == (150, 350)
+                    assert [
+                        item["parsed_request"]["words"]
+                        for item in bench.slave.requests
+                        if item.get("parsed_request", {}).get(
+                            "function_code") == 16
+                        and item["parsed_request"].get("register_address") ==
+                        0x1130] == threshold_writes
+
+                    audit = ControlAuditStore(
+                        tmp_path / "ari-sofar-control-audit.sqlite")
+                    try:
+                        assert audit.verify_chain(audit_id) is True
+                        retained = [
+                            item["payload"] for item in
+                            audit.physical_events(audit_id)
+                            if item["event_type"] ==
+                            "persistent_peak_shaving_thresholds_retained"]
+                        assert retained
+                        assert retained[-1]["retained_thresholds"] == {
+                            "peak_shaving_threshold_1_w": 150,
+                            "peak_shaving_threshold_2_w": 350}
+                    finally:
+                        audit.close()
+                    ended = await (await client.post(
+                        f"/api/v1/ems/devices/{home.id}/control/session/end",
+                        json={"revoke_authorization": True})).json()
+                    assert ended["request_status"] == "success", ended
+                    assert not auth_path.exists()
+                finally:
+                    await client.close()
+
+            asyncio.run(run())
+        finally:
+            stop_gateway()
+
+
+def test_standard_passive_virtual_serial_gateway_bench_without_peak_authorization(
+        tmp_path):
+    pytest.importorskip("serial")
+    bank = SimulatedRegisterBank(
+        peak_shaving_profile="V120005",
+        registers={0x1130: 0, 0x1131: 0, 0x1132: 0, 0x1133: 0,
+                   0x1110: 0})
+    bank.set_peak_shaving(0x1130, 200, 200)
+    with VirtualSerialBench(slave_id=1, register_bank=bank) as bench:
+        config_path, _, _, _ = _gateway_config_files(
+            tmp_path, rules=_proposed_ari_rules())
+        text = config_path.read_text().replace(
+            "/dev/serial/by-id/usb-TEST-COMMAND-if00-port0",
+            bench.slave_path)
+        config_path.write_text(text)
+        config = load_gateway_config(config_path)
+        gateway_port, stop_gateway = _start_gateway(config)
+        try:
+            auth_path = _write_authorization(
+                tmp_path,
+                authorization_id="standard-passive-bench-9-32",
+                allowed_commands=[
+                    {"kind": "operating_mode",
+                     "register_address": 0x1110, "width": 1,
+                     "function_code": 16, "allowed_values": [0, 3]},
+                    {"kind": "passive_schedule",
+                     "register_address": 0x1187, "width": 6,
+                     "function_code": 16,
+                     "gdes_min_w": -500, "gdes_max_w": 400,
+                     "blo_min_w": -200, "blo_max_w": 400,
+                     "bup_min_w": 0, "bup_max_w": 400,
+                     "require_blo_le_bup": True}])
+            auth_data = json.loads(auth_path.read_text())
+            auth_data["max_commands"] = 20
+            auth_data["max_session_duration_s"] = 3600
+            auth_path.write_text(json.dumps(auth_data))
+            auth_path.chmod(0o600)
+            app, home, production, manager, auth_path = \
+                _configure_mode4_bench_service(
+                    tmp_path, gateway_port, first=200, second=200,
+                    class_b=True, auth=auth_path)
+
+            async def run():
+                client = TestClient(TestServer(app))
+                await client.start_server()
+                try:
+                    state = await (await client.get(
+                        f"/api/v1/ems/devices/{home.id}/control")).json()
+                    assert state["peak_shaving_control"]["available"] is False
+                    assert state["peak_shaving_control"]["actual"] == {
+                        "peak_shaving_threshold_1_w": 200,
+                        "peak_shaving_threshold_2_w": 200}
+                    session = await (await client.post(
+                        f"/api/v1/ems/devices/{home.id}/control/session",
+                        json={"operator": "bench-operator",
+                              "experiment_id": "passive-bench-9-32"})).json()
+                    assert session["request_status"] == "success", session
+
+                    proposed = await (await client.post(
+                        f"/api/v1/ems/devices/{home.id}/control/propose",
+                        json={"values": {"energy_storage_mode": 3}})).json()
+                    assert proposed["request_status"] == "success", proposed
+                    reviewed = await (await client.post(
+                        f"/api/v1/ems/devices/{home.id}/control/review",
+                        json={})).json()
+                    assert reviewed["review"]["executable"] is True, (
+                        reviewed["review"]["non_executable_reasons"])
+                    applied = await (await client.post(
+                        f"/api/v1/ems/devices/{home.id}/control/apply",
+                        json={"recovery_wait_s": 0})).json()
+                    assert applied["request_status"] == "success", applied
+                    assert bank.get_u16(0x1110) == 3
+                    assert bank.get_peak_shaving_thresholds() == (200, 200)
+
+                    proposed = await (await client.post(
+                        f"/api/v1/ems/devices/{home.id}/control/propose",
+                        json={"values": {"gdes_w": -100, "blo_w": 100,
+                                         "bup_w": 400}})).json()
+                    assert proposed["request_status"] == "success", proposed
+                    reviewed = await (await client.post(
+                        f"/api/v1/ems/devices/{home.id}/control/review",
+                        json={})).json()
+                    assert reviewed["review"]["executable"] is True, (
+                        reviewed["review"]["non_executable_reasons"])
+                    applied = await (await client.post(
+                        f"/api/v1/ems/devices/{home.id}/control/apply",
+                        json={"recovery_wait_s": 0})).json()
+                    assert applied["request_status"] == "success", applied
+                    assert bank.read_words(0x1187, 6) == [
+                        0xFFFF, 0xFF9C, 0, 100, 0, 400]
+                    assert bank.get_peak_shaving_thresholds() == (200, 200)
+
+                    # A Peak Shaving edit without the explicit authorization
+                    # scope stays refused and never writes 0x1130/4.
+                    proposed = await (await client.post(
+                        f"/api/v1/ems/devices/{home.id}/control/propose",
+                        json={"values": {
+                            "peak_shaving_threshold_1_w": 100}})).json()
+                    assert proposed["request_status"] == "success", proposed
+                    reviewed = await (await client.post(
+                        f"/api/v1/ems/devices/{home.id}/control/review",
+                        json={})).json()
+                    peak_review = reviewed["review"]
+                    assert peak_review["executable"] is False
+                    assert peak_review["non_executable_reasons"] == [
+                        "Active authorization lacks the exact 0x1130/4 Peak "
+                        "Shaving thresholds block scope."]
+                    refused = await (await client.post(
+                        f"/api/v1/ems/devices/{home.id}/control/apply",
+                        json={"recovery_wait_s": 0})).json()
+                    assert refused["request_status"] == "failure"
+                    assert refused["physical_transmission"] is False
+                    assert bank.get_peak_shaving_thresholds() == (200, 200)
+                    assert not any(
+                        item.get("parsed_request", {}).get("function_code") == 16
+                        and item["parsed_request"].get("register_address") ==
+                        0x1130
+                        for item in bench.slave.requests)
+
+                    # Reset the refused threshold proposal and restore the
+                    # standard Passive schedule and mode normally.
+                    reset = await (await client.post(
+                        f"/api/v1/ems/devices/{home.id}/control/propose",
+                        json={"values": {
+                            "peak_shaving_threshold_1_w": 200,
+                            "peak_shaving_threshold_2_w": 200}})).json()
+                    assert reset["request_status"] == "success", reset
+                    restored = await (await client.post(
+                        f"/api/v1/ems/devices/{home.id}/control/restore",
+                        json={"recovery_wait_s": 0})).json()
+                    assert restored["request_status"] == "success", restored
+                    assert restored["restoration_verified"] is True
+                    assert [step["kind"] for step in
+                            restored["restoration_steps"]] == [
+                        "passive_schedule", "operating_mode"]
+                    assert bank.get_u16(0x1110) == 0
+                    assert bank.read_words(0x1187, 6) == [0] * 6
+                    assert bank.get_peak_shaving_thresholds() == (200, 200)
+                    assert not any(
+                        item.get("parsed_request", {}).get("function_code") == 16
+                        and item["parsed_request"].get("register_address") ==
+                        0x1130
+                        for item in bench.slave.requests)
                     ended = await (await client.post(
                         f"/api/v1/ems/devices/{home.id}/control/session/end",
                         json={"revoke_authorization": True})).json()

@@ -4139,14 +4139,17 @@ def evaluate_peak_shaving_thresholds_preflight(
         block("physical_target_identity_mismatch",
               "Physical command target device_id and firmware must be configured")
 
-    unexpected = sorted(set(changes) - set(PEAK_SHAVING_FIELDS))
+    change_map = changes if isinstance(changes, Mapping) else {}
+    unexpected = sorted(set(change_map) - set(PEAK_SHAVING_FIELDS))
     if unexpected:
         block("only_peak_shaving_thresholds_change_permitted",
               "Physical execution refuses because other parameters also changed: " +
               ", ".join(unexpected), changed_parameters=unexpected)
-    if not set(PEAK_SHAVING_FIELDS).issubset(changes):
+    changed_fields = set(change_map) & set(PEAK_SHAVING_FIELDS)
+    if not changed_fields:
         block("no_peak_shaving_thresholds_change",
-              "No proposed complete atomic 0x1130/4 threshold change is present")
+              "No proposed 0x1130/4 threshold field change is present; change "
+              "either threshold or both, with the complete atomic block")
     last_verified = original_value if current_value is None else current_value
     for label, value in (("original", original_value),
                          ("last_verified_applied", last_verified),
@@ -4171,6 +4174,59 @@ def evaluate_peak_shaving_thresholds_preflight(
             else:
                 block("peak_shaving_threshold_values_not_allowed",
                       f"{label} 0x1130/4 values invalid: {reason}")
+    if isinstance(proposed_value, Mapping) and \
+            isinstance(last_verified, Mapping):
+        for field in PEAK_SHAVING_FIELDS:
+            proposed_field = proposed_value.get(field)
+            current_field = last_verified.get(field)
+            if field not in changed_fields:
+                if proposed_field != current_field:
+                    block(
+                        "peak_shaving_thresholds_change_set_contradiction",
+                        "Proposed 0x1130/4 block changes a threshold that is "
+                        "missing from the changed-field set; the complete atomic "
+                        "command must preserve the unchanged threshold from the "
+                        "verified current state",
+                        field=field, proposed=proposed_field,
+                        last_verified_applied=current_field)
+                continue
+            change_entry = change_map.get(field)
+            if proposed_field == current_field:
+                block(
+                    "peak_shaving_thresholds_change_set_contradiction",
+                    "Changed-field set lists a 0x1130/4 threshold whose proposed "
+                    "value equals the last verified state",
+                    field=field, proposed=proposed_field,
+                    last_verified_applied=current_field)
+            if isinstance(change_entry, Mapping):
+                if "original" in change_entry and \
+                        change_entry.get("original") != current_field:
+                    block(
+                        "peak_shaving_thresholds_change_set_contradiction",
+                        "Changed-field original value contradicts last verified "
+                        "0x1130/4 threshold state",
+                        field=field, change_original=change_entry.get("original"),
+                        last_verified_applied=current_field)
+                if "proposed" in change_entry and \
+                        change_entry.get("proposed") != proposed_field:
+                    block(
+                        "peak_shaving_thresholds_change_set_contradiction",
+                        "Changed-field proposed value contradicts proposed "
+                        "0x1130/4 threshold block",
+                        field=field, change_proposed=change_entry.get("proposed"),
+                        proposed=proposed_field)
+                if "captured_original" in change_entry and \
+                        isinstance(original_value, Mapping) and \
+                        change_entry.get("captured_original") != \
+                        original_value.get(field):
+                    block(
+                        "peak_shaving_thresholds_change_set_contradiction",
+                        "Changed-field captured original value contradicts "
+                        "captured original 0x1130/4 threshold block",
+                        field=field,
+                        change_captured_original=change_entry.get(
+                            "captured_original"),
+                        captured_original=original_value.get(field))
     if isinstance(proposed_value, Mapping) and \
             validate_peak_shaving_values(proposed_value)[0]:
         scope = authorization.scope_for(PEAK_SHAVING_ADDRESS, PEAK_SHAVING_WIDTH) \
