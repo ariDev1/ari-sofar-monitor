@@ -227,8 +227,11 @@ def test_repeated_mode_and_schedule_operations_with_stale_readback_and_temp_pass
                 json={"operator": "test-op", "experiment_id": "repeat-baseline"})).json()
             assert started["request_status"] == "success", started
 
-            # 3 -> 0 without persisted diagnostics updating: stale evidence is
-            # a warning; the fresh gateway pre-write readback still verifies.
+            # §9.31 persists the verified immediate FC03 operating-mode readback
+            # as authoritative telemetry and session evidence. After the first
+            # verified 0->3 write, older seeded persisted mode 0 is superseded,
+            # so the next preflight sees persisted/current mode 3 and must not
+            # emit the obsolete stale-persisted-evidence warning.
             _refresh_telemetry_timestamps(production, home.id)
             first = await _apply_values(client, home, {"energy_storage_mode": 3})
             assert first["request_status"] == "success", first
@@ -246,8 +249,16 @@ def test_repeated_mode_and_schedule_operations_with_stale_readback_and_temp_pass
             _refresh_telemetry_timestamps(production, home.id)
             switched = await _apply_values(client, home, {"energy_storage_mode": 0})
             assert switched["request_status"] == "success", switched
-            assert "persisted_operating_mode_evidence_stale" in {
-                item["code"] for item in switched["preflight"].get("warnings", [])}
+            preflight = switched["preflight"]
+            warning_codes = {item["code"] for item in preflight.get("warnings", [])}
+            assert "persisted_operating_mode_evidence_stale" not in warning_codes
+            assert "persisted_operating_mode_mismatch" not in preflight.get(
+                "blocker_codes", [])
+            tracking = preflight["state_tracking"]
+            assert tracking["immutable_original"] == 0
+            assert tracking["last_verified_applied"] == 3
+            assert tracking["current_physical_observed"] == 3
+            assert tracking["persisted_observed"] == 3
             assert switched["verification_record"][
                 "verified_operating_mode_before"] == 3
             assert switched["verification_record"][
@@ -302,6 +313,57 @@ def test_repeated_mode_and_schedule_operations_with_stale_readback_and_temp_pass
         finally:
             await client.close()
     asyncio.run(run())
+
+
+def test_operating_mode_preflight_retains_stale_persisted_evidence_warning(
+        tmp_path):
+    """Without an authoritative readback, older persisted mode evidence warns.
+
+    §9.31 persists immediate verified readbacks as authoritative telemetry, so
+    the commissioning workflow above intentionally no longer emits the old stale
+    warning. This focused case preserves the legacy persisted-evidence path:
+    stale persisted mode 0 is a warning (not silent acceptance or mismatch
+    blocker) when the live frame still confirms last verified mode 3, while the
+    mandatory fresh gateway pre-write readback remains required.
+    """
+    from copy import deepcopy
+    from dataclasses import replace
+    from datetime import datetime, timedelta, timezone
+
+    from ari_sofar.command.unbalanced_support import (
+        evaluate_operating_mode_preflight, load_physical_command_authorization,
+    )
+    from ari_sofar.control.evidence import read_persisted_control_evidence
+
+    app, home, production, manager, _fake_client, auth_path = _control_service(tmp_path)
+    _refresh_telemetry_timestamps(production, home.id)
+    authorization = load_physical_command_authorization(auth_path)
+    frame = manager._fresh_frame_for_physical(home)
+    evidence = deepcopy(read_persisted_control_evidence(production, home.id))
+    now = datetime.now(timezone.utc)
+    stale_at = (now - timedelta(seconds=30)).isoformat()
+    evidence["configuration_readback"]["energy_management_mode"] = {
+        "value": 0, "observed_at": stale_at, "kind": "persisted_stale",
+        "raw_address": 0x1110, "raw_words": [0],
+    }
+    frame.measurements["energy_management_mode"] = replace(
+        frame.measurements["energy_management_mode"],
+        value=3, raw_value=3, quality="valid",
+        observed_at=(now - timedelta(seconds=1)).isoformat())
+    result = evaluate_operating_mode_preflight(
+        frame=frame, evidence=evidence, device_id=home.id,
+        firmware="V120005", protocol_version="01.36",
+        gateway_channel="inverter_1", authorization=authorization,
+        original_value=0, proposed_value=0,
+        changes={"energy_storage_mode": {"original": 0, "proposed": 0}},
+        current_value=3, current_verified_at=now.isoformat(), action="apply")
+    warning_codes = {item["code"] for item in result.get("warnings", [])}
+    assert "persisted_operating_mode_evidence_stale" in warning_codes
+    assert "persisted_operating_mode_mismatch" not in result["blocker_codes"]
+    assert result["state_tracking"]["persisted_observed"] == 0
+    assert result["state_tracking"]["current_physical_observed"] == 3
+    assert result["state_tracking"]["last_verified_applied"] == 3
+    assert result["state_tracking"]["immutable_original"] == 0
 
 
 def test_restore_only_renewal_after_switch_to_self_use_includes_temp_passive_step(tmp_path):

@@ -708,6 +708,12 @@ this correction.
 - Existing expired authorization/recovery renewal, command-budget reservation,
   readback mismatch/uncertain-write reconciliation, ARI/Labor isolation,
   manual-control workflows and browser suites revalidated.
+- Software commissioning baseline regression updated for §9.31 authoritative
+  mode evidence: after a verified mode write the persisted immediate FC03
+  readback supersedes older seeded mode telemetry (no obsolete stale warning),
+  while a separate focused preflight case retains meaningful stale-persisted
+  mode warning coverage when no authoritative readback exists; stale Passive
+  schedule warning coverage remains unchanged.
 - Browser checks verify disabled Mode Apply + `Apply threshold settings first.`
   and one-shot acquisition-status synchronization without extra polling.
 
