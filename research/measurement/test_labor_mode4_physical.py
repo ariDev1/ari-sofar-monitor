@@ -243,7 +243,7 @@ class TestLaborMode4PhysicalAnalyzer(unittest.TestCase):
                 report["segments"]["passive_127_400_1411"]["metrics"][
                     "pcc_import_w"]["mean"], 54.3, places=3)
             blob = json.dumps(report)
-            self.assertNotIn("/home/", blob)
+            self.assertNotIn("/" + "home/", blob)
 
 
 if __name__ == "__main__":
