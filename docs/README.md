@@ -8,6 +8,7 @@ and cleanup history remain available from Git tags/history (e.g. `v0.9.2`,
 ## Start here
 
 - [AGENTS.md](../AGENTS.md) — concise agent entry point, invariants and commands.
+- [Development and testing workflow](testing-workflow.md) — risk-based change-to-check matrix, selective research validation and full-regression triggers.
 - [Version-controlled research directory](../research/README.md) — methodology, reusable models/scripts, conclusions and ARI/Labor workstation sync procedure.
 - [Architecture](architecture.md) — runtime boundaries, source ownership, data flow and invariants.
 - [README](../README.md) — installation, operation, CLI, backup and security overview.
@@ -63,26 +64,23 @@ and cleanup history remain available from Git tags/history (e.g. `v0.9.2`,
 
 ## Test entry points
 
+The default workflow is change-based; see [testing-workflow.md](testing-workflow.md)
+for the change-to-check matrix and full-regression triggers.
+
 ```bash
-scripts/test.sh fast                                  # fast control/config smoke subset (~6 s)
-scripts/test.sh control                               # control/auth/physical synthetic suite (~1 min)
+scripts/test.sh changed                               # default: docs/research/targeted affected tests
+scripts/test.sh docs                                  # docs: git diff --check + relative-link check
+scripts/test.sh research                              # affected research checks (add --all for complete reproduction)
+scripts/test.sh fast                                  # explicit control/config smoke subset (~3 s)
+scripts/test.sh control                               # explicit control/auth/physical synthetic suite (~50 s)
 scripts/test.sh targeted tests/test_interactive_control.py
 scripts/test.sh unit                                  # non-browser regression
-scripts/test.sh full                                  # full regression + browser (xdist when installed)
-.venv/bin/python -m pytest -q                         # full regression + browser tests
-.venv/bin/python -m pytest -q tests/test_ems_research.py tests/test_regulation_probe.py
-.venv/bin/python -m pytest -q tests/test_ems_core.py tests/test_ems_runtime.py tests/test_ems_cross_process.py tests/test_ems_browser.py
-.venv/bin/python -m pytest -q tests/test_compact_console_browser.py
-.venv/bin/python -m pytest -q tests/test_control_phase4.py
-.venv/bin/python -m pytest -q tests/test_command_phase5.py
-.venv/bin/python -m pytest -q tests/test_command_phase6.py
-.venv/bin/python -m pytest -q tests/test_modbus_rtu.py tests/test_remote_rtu.py
-.venv/bin/python -m pytest -q tests/test_modbus_rtu.py tests/test_remote_rtu.py
-.venv/bin/python -m pytest -q tests/test_acquisition.py tests/test_flexible_communication.py
-.venv/bin/python -m pytest -q tests/test_web.py tests/test_storage.py
-.venv/bin/python -m pytest -q tests/test_lifecycle.py  # accelerated synthetic lifecycle/deployment checks
-.venv/bin/python -m pytest -q tests/test_browser.py   # browser/theme subset
+scripts/test.sh full                                  # full regression + browser (full triggers only; xdist when installed)
 ```
+
+Use the subsystem test names in the task map above with `scripts/test.sh targeted`;
+do not run the full suite by default. `scripts/test.sh changed` selects the
+affected test files automatically from changed/untracked files.
 
 ## Historical material
 

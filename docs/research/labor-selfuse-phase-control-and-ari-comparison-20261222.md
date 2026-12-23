@@ -573,7 +573,7 @@ python3 research/models/simulate_ds_passive.py --self-use
 python3 research/models/test_selfuse_invariants.py
 
 # Full focused research validation (includes private-evidence analyzers if present)
-bash research/verify_research.sh
+bash research/verify_research.sh --all
 
 # Optional direct analyzer invocation over preserved private evidence:
 python3 research/measurement/analyze_selfuse_phase_asymmetry.py \

@@ -10,7 +10,7 @@ publication; both RS485 gateways remain running.
 ## 1. Completed research and evidence today
 
 - **Physical Labor V112351 evidence** preserved and reconstructed in
-  [Labor physical Peak Shaving / Passive / Self-use experiment 2026-12-23](../docs/research/labor-mode4-physical-20261223.md)
+  [Labor physical Peak Shaving / Passive / Self-use experiment 2026-12-23](../../docs/research/labor-mode4-physical-20261223.md)
   (private evidence bundle: `.private-evidence/labor-handover-evidence-20261223T141459Z`,
   archive `.private-evidence/labor-to-ari-handover-20261223T142721Z.tar.gz`,
   archive SHA-256 `b3ebec639e3a00474a32f2610b71346aa3a37718f65a997ef704193981436d02`).

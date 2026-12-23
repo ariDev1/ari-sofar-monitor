@@ -234,5 +234,5 @@ python3 research/models/adaptive_ems_controller.py --scenarios
 python3 research/models/test_adaptive_ems_controller.py
 python3 research/measurement/analyze_ari_manual_dec22.py --help
 python3 research/measurement/test_ari_manual_dec22.py
-bash research/verify_research.sh
+bash research/verify_research.sh --all
 ```

@@ -45,10 +45,14 @@ Detailed topic conclusions, source maps and unresolved questions remain in
 Run from the repository root with Python 3.12:
 
 ```bash
-bash research/verify_research.sh
+bash research/verify_research.sh                 # affected changed-file checks only
+bash research/verify_research.sh --public        # all synthetic/public checks
+bash research/verify_research.sh --all           # all public + available private-evidence checks
 ```
 
-Or run individual tools:
+`--changed` is the default and skips unrelated preserved-evidence analyses;
+`--all` is for complete research reproduction (and can take roughly two minutes
+with the preserved R/C/Self-use evidence). You can also run individual tools:
 
 ```bash
 python3 research/models/simulate_ds_passive.py --extended
@@ -92,6 +96,7 @@ active research branch as part of normal task completion. Committing and
 pushing research documentation/tools is **research publication**, not
 production deployment: it does not authorize service restarts, firmware or
 inverter changes, gateway reconfiguration or deployment. Research-only
-changes use focused validation (see `verify_research.sh`, documentation checks
-and `git diff --check`), not necessarily the full application regression
-suite.
+changes use focused validation (`verify_research.sh` defaults to affected
+changed-file checks; `--public`/`--all` are explicit, plus documentation checks
+and `git diff --check`), not the full application regression suite. See
+[`docs/testing-workflow.md`](../docs/testing-workflow.md).

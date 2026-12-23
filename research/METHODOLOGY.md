@@ -107,8 +107,10 @@ Keep these registers explicitly separate in every report:
   explicit evidence paths so they are not tied to one workstation path.
 - Keep generated outputs out of Git unless they are small deterministic model
   outputs or sanitized summaries; never commit raw captures.
-- Run focused checks appropriate to the change: Python compile checks, model
-  reproduction (`research/verify_research.sh`), documentation links,
+- Run focused checks appropriate to the change: Python compile checks for
+  changed scripts, affected model/analyzer reproduction
+  (`research/verify_research.sh` defaults to changed-file selection; use
+  `--all` only for complete reproduction), documentation links,
   `git diff --check`, and targeted unit/integration/browser tests only when
   application source changed.
 - Do not weaken tests, suppress failures or modify acceptance criteria to

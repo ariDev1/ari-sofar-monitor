@@ -912,7 +912,7 @@ python3 research/measurement/analyze_labor_rc_experiment.py \
   --plots-dir .private-evidence/experiment-20261222T112700Z-labor-selfuse-rc-load/analysis/plots
 
 # Focused research validation (includes this script's assertions when evidence exists)
-bash research/verify_research.sh
+bash research/verify_research.sh --all
 ```
 
 Note: the analysis script is deterministic for a fixed evidence bundle and

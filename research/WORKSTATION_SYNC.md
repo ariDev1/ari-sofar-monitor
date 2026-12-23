@@ -32,13 +32,16 @@ independent operations.
    third-party binaries/dependencies.
 5. **Validate focused research changes.**
    ```bash
-   bash research/verify_research.sh
+   bash research/verify_research.sh --changed
    git diff --check
+   python3 scripts/verify_docs.py
    git status --short
    ```
-   Optionally verify documentation links. Run targeted application tests only
-   if application source changed; a research-only change does not require the
-   full application regression suite.
+   `--changed` validates only affected models/analyzers/dependencies; use
+   `bash research/verify_research.sh --all` when complete preserved-evidence
+   reproduction is required. Run targeted application tests only if application
+   source changed; a research-only change does not require the full application
+   regression suite (see [`docs/testing-workflow.md`](../docs/testing-workflow.md)).
 6. **Commit and publish research** with descriptive logical commit(s):
    ```bash
    git add <explicit-files>
@@ -61,7 +64,7 @@ Git is for research docs/tools, not raw evidence. If raw experimental evidence
 must move between workstations, transfer it separately through an approved
 private channel into `.private-evidence/` with its SHA-256 manifest; never add
 it to Git. The receiving workstation re-verifies hashes and runs
-`research/verify_research.sh` plus available offline reproduction checks.
+`research/verify_research.sh --all` plus available offline reproduction checks.
 
 ## Production boundary
 

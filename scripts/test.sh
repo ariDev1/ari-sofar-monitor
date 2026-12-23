@@ -5,10 +5,20 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PY="${PYTHON:-$ROOT/.venv/bin/python}"
-mode="${1:-fast}"
+mode="${1:-changed}"
 if [[ $# -gt 0 ]]; then shift; fi
 
 case "$mode" in
+  changed)
+    exec "$PY" "$ROOT/scripts/changed_checks.py" "$@"
+    ;;
+  docs)
+    git diff --check
+    exec "$PY" "$ROOT/scripts/verify_docs.py" "$@"
+    ;;
+  research)
+    exec bash "$ROOT/research/verify_research.sh" "$@"
+    ;;
   fast)
     # Fast control/config smoke subset (no browser/server lifecycle).
     exec "$PY" -m pytest -q \
@@ -43,7 +53,7 @@ case "$mode" in
     exec "$PY" -m pytest -q "$@"
     ;;
   *)
-    echo "Usage: scripts/test.sh {fast|control|targeted <pytest args>|unit|full} [pytest args]" >&2
+    echo "Usage: scripts/test.sh {changed|docs|research|fast|control|targeted <pytest args>|unit|full} [args]" >&2
     exit 2
     ;;
 esac

@@ -212,5 +212,5 @@ substitute for a missing active/grid command axis.
 python3 research/measurement/analyze_control_authority.py \
   --evidence-root .private-evidence --output-dir /tmp/control-authority
 python3 research/measurement/test_control_authority.py
-bash research/verify_research.sh
+bash research/verify_research.sh --all
 ```

@@ -554,5 +554,6 @@ existing authorized Inverter Control workflow.
   `tests/test_ems_supervised_regulation.py`,
   `tests/test_supervision_integration.py`, `tests/test_emonio_independence.py`,
   `tests/test_control_response_browser.py` and
-  `tests/test_capability_completion_browser.py` plus the full regression and
-  browser acceptance suites.
+  `tests/test_capability_completion_browser.py`; full regression and browser
+  acceptance remain release/main-integration/broad-change triggers under
+  [testing-workflow](testing-workflow.md), not a default for every small edit.

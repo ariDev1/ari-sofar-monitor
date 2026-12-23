@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
-# Focused validation for research-only changes. No device, service, database or
-# network access. Uses a temporary directory for generated files/bytecode.
+# Focused offline validation for research-only changes. No device, service,
+# database or network access. Generated files/bytecode use a temporary dir.
+#
+# Default: --changed validates only checks affected by changed/untracked files.
+# --all validates every public check and every available private-evidence
+# reproduction. --public runs all synthetic/public checks without private data.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -8,22 +12,256 @@ cd "$ROOT"
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 
-echo "[1/8] Python compile check"
-PYTHONPYCACHEPREFIX="$TMP/pycache" python3 -m compileall -q research
+usage() {
+  cat <<'USAGE'
+Usage: research/verify_research.sh [--changed|--all|--public|--models|--measurement|--firmware] [--base REF]
 
-echo "[2/8] Offline DS/Self-use model deterministic checks"
-python3 research/models/simulate_ds_passive.py --extended > "$TMP/extended.txt"
-cmp "$TMP/extended.txt" research/models/expected/simulate_ds_passive_extended_output.txt
-python3 research/models/simulate_ds_passive.py --active-feedback > "$TMP/active.txt"
-cmp "$TMP/active.txt" research/models/expected/active_feedback_output.txt
-python3 research/models/simulate_ds_passive.py --passive-minimum > "$TMP/minimum.txt"
-cmp "$TMP/minimum.txt" research/models/expected/passive_minimum_output.txt
-python3 research/models/simulate_ds_passive.py --self-use > "$TMP/selfuse.txt"
-cmp "$TMP/selfuse.txt" research/models/expected/selfuse_output.txt
+  --changed       (default) validate only checks affected by changed files
+  --base REF      with --changed, include committed changes since merge-base(REF, HEAD)
+  --all           run all public and available private-evidence checks
+  --public        run all deterministic/synthetic checks, no private evidence
+  --models        run offline model reproduction and invariant tests
+  --measurement   run measurement analyzer synthetic/private reproductions
+  --firmware      run firmware helper tests and migration reproduction
+USAGE
+}
 
-echo "[2b/8] Control restriction inventory and cross-layer checks"
-python3 research/measurement/control_restriction_inventory.py > "$TMP/control_restriction_inventory.json"
-python3 - "$TMP/control_restriction_inventory.json" <<'PYINV'
+RUN_MODELS_DS=0
+RUN_INVENTORY=0
+RUN_TEST_DS=0
+RUN_TEST_SELFUSE=0
+RUN_TEST_ADAPTIVE=0
+RUN_TEST_PEAK=0
+RUN_TEST_CONTROL_AUTHORITY=0
+RUN_TEST_STATE_AUTHORITY=0
+RUN_TEST_LIVE=0
+RUN_TEST_PRESET=0
+RUN_TEST_HISTORICAL=0
+RUN_TEST_MANUAL=0
+RUN_TEST_LABOR_MODE4=0
+RUN_TEST_INVENTORY=0
+RUN_TEST_FIRMWARE=0
+RUN_TEST_COMPARE=0
+RUN_MEASUREMENT_BASIC=0
+RUN_CORRELATIONS=0
+RUN_PASSIVE_MIN=0
+RUN_LABOR_RC=0
+RUN_SELFUSE=0
+RUN_CONTROL_AUTHORITY=0
+RUN_STATE_AUTHORITY=0
+RUN_FIRMWARE_MIGRATION=0
+RUN_LIVE=0
+RUN_PRESET=0
+RUN_HISTORICAL=0
+RUN_MANUAL=0
+RUN_ADAPTIVE_REPLAY=0
+RUN_LABOR_MODE4=0
+COMPILE_ALL=0
+MODE_CHANGED=0
+BASE_REF=""
+CHANGED_RESEARCH_PY=()
+
+enable_public() {
+  COMPILE_ALL=1
+  RUN_MODELS_DS=1
+  RUN_INVENTORY=1
+  RUN_TEST_DS=1
+  RUN_TEST_SELFUSE=1
+  RUN_TEST_ADAPTIVE=1
+  RUN_TEST_PEAK=1
+  RUN_TEST_CONTROL_AUTHORITY=1
+  RUN_TEST_STATE_AUTHORITY=1
+  RUN_TEST_LIVE=1
+  RUN_TEST_PRESET=1
+  RUN_TEST_HISTORICAL=1
+  RUN_TEST_MANUAL=1
+  RUN_TEST_LABOR_MODE4=1
+  RUN_TEST_INVENTORY=1
+  RUN_TEST_FIRMWARE=1
+  RUN_TEST_COMPARE=1
+}
+
+enable_all() {
+  enable_public
+  RUN_MEASUREMENT_BASIC=1
+  RUN_CORRELATIONS=1
+  RUN_PASSIVE_MIN=1
+  RUN_LABOR_RC=1
+  RUN_SELFUSE=1
+  RUN_CONTROL_AUTHORITY=1
+  RUN_STATE_AUTHORITY=1
+  RUN_FIRMWARE_MIGRATION=1
+  RUN_LIVE=1
+  RUN_PRESET=1
+  RUN_HISTORICAL=1
+  RUN_MANUAL=1
+  RUN_ADAPTIVE_REPLAY=1
+  RUN_LABOR_MODE4=1
+}
+
+if [[ $# -eq 0 ]]; then
+  set -- --changed
+fi
+while [[ $# -gt 0 ]]; do
+  arg="$1"
+  shift
+  case "$arg" in
+    --changed) MODE_CHANGED=1 ;;
+    --base)
+      [[ $# -gt 0 ]] || { echo "--base requires a git ref" >&2; usage >&2; exit 2; }
+      BASE_REF="$1"; MODE_CHANGED=1; shift
+      ;;
+    --base=*) BASE_REF="${arg#--base=}"; MODE_CHANGED=1 ;;
+    --all) enable_all ;;
+    --public|--deterministic) enable_public ;;
+    --models)
+      COMPILE_ALL=1
+      RUN_MODELS_DS=1
+      RUN_TEST_DS=1
+      RUN_TEST_SELFUSE=1
+      RUN_TEST_ADAPTIVE=1
+      RUN_TEST_PEAK=1
+      ;;
+    --measurement)
+      COMPILE_ALL=1
+      RUN_INVENTORY=1
+      RUN_TEST_CONTROL_AUTHORITY=1
+      RUN_TEST_STATE_AUTHORITY=1
+      RUN_TEST_LIVE=1
+      RUN_TEST_PRESET=1
+      RUN_TEST_HISTORICAL=1
+      RUN_TEST_MANUAL=1
+      RUN_TEST_LABOR_MODE4=1
+      RUN_TEST_INVENTORY=1
+      RUN_TEST_COMPARE=1
+      RUN_MEASUREMENT_BASIC=1
+      RUN_CORRELATIONS=1
+      RUN_PASSIVE_MIN=1
+      RUN_LABOR_RC=1
+      RUN_SELFUSE=1
+      RUN_CONTROL_AUTHORITY=1
+      RUN_STATE_AUTHORITY=1
+      RUN_LIVE=1
+      RUN_PRESET=1
+      RUN_HISTORICAL=1
+      RUN_MANUAL=1
+      RUN_ADAPTIVE_REPLAY=1
+      RUN_LABOR_MODE4=1
+      ;;
+    --firmware)
+      COMPILE_ALL=1
+      RUN_TEST_FIRMWARE=1
+      RUN_FIRMWARE_MIGRATION=1
+      ;;
+    -h|--help) usage; exit 0 ;;
+    *) echo "Unknown option: $arg" >&2; usage >&2; exit 2 ;;
+  esac
+done
+
+if [[ "$MODE_CHANGED" = 1 ]]; then
+  DIFF_REF="HEAD"
+  if [[ -n "$BASE_REF" ]]; then
+    DIFF_REF="$(git merge-base "$BASE_REF" HEAD 2>/dev/null)" || {
+      echo "Cannot resolve merge-base($BASE_REF, HEAD)" >&2
+      exit 2
+    }
+    [[ -n "$DIFF_REF" ]] || { echo "Cannot resolve merge-base($BASE_REF, HEAD)" >&2; exit 2; }
+  fi
+  while IFS= read -r rel; do
+    [[ -z "$rel" ]] && continue
+    if [[ "$rel" == *.py && -f "$rel" ]]; then
+      CHANGED_RESEARCH_PY+=("$rel")
+    fi
+    case "$rel" in
+      research/verify_research.sh)
+        enable_public
+        ;;
+      research/models/simulate_ds_passive.py|research/models/expected/simulate_ds_passive_*|research/models/test_ds_passive_invariants.py|research/models/test_selfuse_invariants.py)
+        RUN_MODELS_DS=1; RUN_TEST_DS=1; RUN_TEST_SELFUSE=1
+        ;;
+      research/models/adaptive_ems_controller.py)
+        RUN_TEST_ADAPTIVE=1; RUN_ADAPTIVE_REPLAY=1
+        ;;
+      research/models/test_adaptive_ems_controller.py)
+        RUN_TEST_ADAPTIVE=1
+        ;;
+      research/models/simulate_peak_shaving.py|research/models/test_peak_shaving_invariants.py)
+        RUN_TEST_PEAK=1
+        ;;
+      research/measurement/control_restriction_inventory.py|research/measurement/test_control_restriction_inventory.py)
+        RUN_INVENTORY=1; RUN_TEST_INVENTORY=1
+        ;;
+      research/measurement/compare_pcc_windows.py|research/measurement/analyze_pcc_balance.py|research/measurement/analyze_timing.py)
+        RUN_MEASUREMENT_BASIC=1
+        ;;
+      research/measurement/analyze_pcc_correlations.py) RUN_CORRELATIONS=1 ;;
+      research/measurement/analyze_passive_minimum.py) RUN_PASSIVE_MIN=1 ;;
+      research/measurement/analyze_labor_rc_experiment.py) RUN_LABOR_RC=1 ;;
+      research/measurement/analyze_selfuse_phase_asymmetry.py) RUN_SELFUSE=1 ;;
+      research/measurement/analyze_control_authority.py)
+        RUN_CONTROL_AUTHORITY=1; RUN_TEST_CONTROL_AUTHORITY=1
+        ;;
+      research/measurement/test_control_authority.py) RUN_TEST_CONTROL_AUTHORITY=1 ;;
+      research/measurement/analyze_state_specific_authority.py)
+        RUN_STATE_AUTHORITY=1; RUN_TEST_STATE_AUTHORITY=1
+        ;;
+      research/measurement/test_state_specific_authority.py) RUN_TEST_STATE_AUTHORITY=1 ;;
+      research/measurement/analyze_ari_live_operating_point.py)
+        RUN_LIVE=1; RUN_TEST_LIVE=1
+        ;;
+      research/measurement/test_ari_live_operating_point.py) RUN_TEST_LIVE=1 ;;
+      research/measurement/analyze_ari_charging_preset.py)
+        RUN_PRESET=1; RUN_TEST_PRESET=1
+        ;;
+      research/measurement/test_ari_charging_preset.py) RUN_TEST_PRESET=1 ;;
+      research/measurement/analyze_ari_historical_replay.py)
+        RUN_HISTORICAL=1; RUN_TEST_HISTORICAL=1
+        ;;
+      research/measurement/test_ari_historical_replay.py) RUN_TEST_HISTORICAL=1 ;;
+      research/measurement/analyze_ari_manual_dec22.py)
+        RUN_MANUAL=1; RUN_TEST_MANUAL=1
+        ;;
+      research/measurement/test_ari_manual_dec22.py) RUN_TEST_MANUAL=1 ;;
+      research/measurement/analyze_labor_mode4_physical.py)
+        RUN_LABOR_MODE4=1; RUN_TEST_LABOR_MODE4=1
+        ;;
+      research/measurement/test_labor_mode4_physical.py) RUN_TEST_LABOR_MODE4=1 ;;
+      research/measurement/compare_grid_intervals.py|research/measurement/test_compare_grid_intervals.py)
+        RUN_TEST_COMPARE=1
+        ;;
+      research/firmware/assess_v112351_migration.py)
+        RUN_TEST_FIRMWARE=1; RUN_FIRMWARE_MIGRATION=1
+        ;;
+      research/firmware/*.py) RUN_TEST_FIRMWARE=1 ;;
+      research/*) : ;;
+    esac
+  done < <({ git diff --name-only "$DIFF_REF" 2>/dev/null || true; git ls-files --others --exclude-standard; } | sort -u)
+fi
+
+if [ "$COMPILE_ALL" = 1 ]; then
+  echo "[compile] Python compile check"
+  PYTHONPYCACHEPREFIX="$TMP/pycache" python3 -m compileall -q research
+elif [ "${#CHANGED_RESEARCH_PY[@]}" -gt 0 ]; then
+  echo "[compile] Changed research Python files"
+  PYTHONPYCACHEPREFIX="$TMP/pycache" python3 -m py_compile "${CHANGED_RESEARCH_PY[@]}"
+fi
+
+if [ "$RUN_MODELS_DS" = 1 ]; then
+  echo "[models] Offline DS/Self-use model deterministic checks"
+  python3 research/models/simulate_ds_passive.py --extended > "$TMP/extended.txt"
+  cmp "$TMP/extended.txt" research/models/expected/simulate_ds_passive_extended_output.txt
+  python3 research/models/simulate_ds_passive.py --active-feedback > "$TMP/active.txt"
+  cmp "$TMP/active.txt" research/models/expected/active_feedback_output.txt
+  python3 research/models/simulate_ds_passive.py --passive-minimum > "$TMP/minimum.txt"
+  cmp "$TMP/minimum.txt" research/models/expected/passive_minimum_output.txt
+  python3 research/models/simulate_ds_passive.py --self-use > "$TMP/selfuse.txt"
+  cmp "$TMP/selfuse.txt" research/models/expected/selfuse_output.txt
+fi
+
+if [ "$RUN_INVENTORY" = 1 ]; then
+  echo "[inventory] Control restriction inventory and cross-layer checks"
+  python3 research/measurement/control_restriction_inventory.py > "$TMP/control_restriction_inventory.json"
+  python3 - "$TMP/control_restriction_inventory.json" <<'PYINV'
 import json, sys
 j = json.load(open(sys.argv[1]))
 assert j["contract"] == "control_restriction_inventory_v1"
@@ -42,26 +280,59 @@ assert checks["peak_mode4_reviewed_dual_identity_present"]["value"] is True
 assert checks["gateway_schedule_abs_cap_wider_than_reviewed_envelope"]["value"] is True
 print("  control restriction inventory checks passed")
 PYINV
+fi
 
-echo "[3/8] Verified helper/array/allocator and Self-use invariant tests"
-PYTHONPYCACHEPREFIX="$TMP/pycache" python3 research/models/test_ds_passive_invariants.py
-PYTHONPYCACHEPREFIX="$TMP/pycache" python3 research/models/test_selfuse_invariants.py
-PYTHONPYCACHEPREFIX="$TMP/pycache" python3 research/models/test_adaptive_ems_controller.py
-PYTHONPYCACHEPREFIX="$TMP/pycache" python3 research/models/test_peak_shaving_invariants.py
-PYTHONPYCACHEPREFIX="$TMP/pycache" python3 research/measurement/test_control_authority.py
-PYTHONPYCACHEPREFIX="$TMP/pycache" python3 research/measurement/test_state_specific_authority.py
-PYTHONPYCACHEPREFIX="$TMP/pycache" python3 research/measurement/test_ari_live_operating_point.py
-PYTHONPYCACHEPREFIX="$TMP/pycache" python3 research/measurement/test_ari_charging_preset.py
-PYTHONPYCACHEPREFIX="$TMP/pycache" python3 research/measurement/test_ari_historical_replay.py
-PYTHONPYCACHEPREFIX="$TMP/pycache" python3 research/measurement/test_ari_manual_dec22.py
-PYTHONPYCACHEPREFIX="$TMP/pycache" python3 research/measurement/test_labor_mode4_physical.py
-PYTHONPYCACHEPREFIX="$TMP/pycache" python3 research/measurement/test_control_restriction_inventory.py
-PYTHONPYCACHEPREFIX="$TMP/pycache" python3 research/firmware/test_migration_assessment.py
+if [ "$RUN_TEST_DS" = 1 ]; then
+  echo "[tests] Model/measurement/firmware synthetic invariant tests"
+  PYTHONPYCACHEPREFIX="$TMP/pycache" python3 research/models/test_ds_passive_invariants.py
+fi
+if [ "$RUN_TEST_SELFUSE" = 1 ]; then
+  PYTHONPYCACHEPREFIX="$TMP/pycache" python3 research/models/test_selfuse_invariants.py
+fi
+if [ "$RUN_TEST_ADAPTIVE" = 1 ]; then
+  PYTHONPYCACHEPREFIX="$TMP/pycache" python3 research/models/test_adaptive_ems_controller.py
+fi
+if [ "$RUN_TEST_PEAK" = 1 ]; then
+  PYTHONPYCACHEPREFIX="$TMP/pycache" python3 research/models/test_peak_shaving_invariants.py
+fi
+if [ "$RUN_TEST_CONTROL_AUTHORITY" = 1 ]; then
+  PYTHONPYCACHEPREFIX="$TMP/pycache" python3 research/measurement/test_control_authority.py
+fi
+if [ "$RUN_TEST_STATE_AUTHORITY" = 1 ]; then
+  PYTHONPYCACHEPREFIX="$TMP/pycache" python3 research/measurement/test_state_specific_authority.py
+fi
+if [ "$RUN_TEST_LIVE" = 1 ]; then
+  PYTHONPYCACHEPREFIX="$TMP/pycache" python3 research/measurement/test_ari_live_operating_point.py
+fi
+if [ "$RUN_TEST_PRESET" = 1 ]; then
+  PYTHONPYCACHEPREFIX="$TMP/pycache" python3 research/measurement/test_ari_charging_preset.py
+fi
+if [ "$RUN_TEST_HISTORICAL" = 1 ]; then
+  PYTHONPYCACHEPREFIX="$TMP/pycache" python3 research/measurement/test_ari_historical_replay.py
+fi
+if [ "$RUN_TEST_MANUAL" = 1 ]; then
+  PYTHONPYCACHEPREFIX="$TMP/pycache" python3 research/measurement/test_ari_manual_dec22.py
+fi
+if [ "$RUN_TEST_COMPARE" = 1 ]; then
+  PYTHONPYCACHEPREFIX="$TMP/pycache" python3 research/measurement/test_compare_grid_intervals.py
+fi
+if [ "$RUN_TEST_LABOR_MODE4" = 1 ]; then
+  PYTHONPYCACHEPREFIX="$TMP/pycache" python3 research/measurement/test_labor_mode4_physical.py
+fi
+if [ "$RUN_TEST_INVENTORY" = 1 ]; then
+  PYTHONPYCACHEPREFIX="$TMP/pycache" python3 research/measurement/test_control_restriction_inventory.py
+fi
+if [ "$RUN_TEST_FIRMWARE" = 1 ]; then
+  PYTHONPYCACHEPREFIX="$TMP/pycache" python3 research/firmware/test_migration_assessment.py
+fi
 
-echo "[4/8] Measurement analyzers (only if preserved private evidence exists)"
 EVIDENCE_ROOT="${RESEARCH_EVIDENCE_ROOT:-$ROOT/.private-evidence}"
-if [ -d "$EVIDENCE_ROOT/experiment-20261219T102453Z-production-snapshot" ] && \
-   [ -d "$EVIDENCE_ROOT/experiment-20261221T201645Z-labor-passive-vs-ari-passive-20261221T202713Z" ]; then
+if [ "$RUN_MEASUREMENT_BASIC" = 1 ] || [ "$RUN_CORRELATIONS" = 1 ] || [ "$RUN_PASSIVE_MIN" = 1 ]; then
+  echo "[measurement] Preserved-evidence measurement analyzers (when relevant data exists)"
+fi
+if [ "$RUN_MEASUREMENT_BASIC" = 1 ]; then
+  if [ -d "$EVIDENCE_ROOT/experiment-20261219T102453Z-production-snapshot" ] && \
+     [ -d "$EVIDENCE_ROOT/experiment-20261221T201645Z-labor-passive-vs-ari-passive-20261221T202713Z" ]; then
   python3 research/measurement/compare_pcc_windows.py \
     --evidence-root "$EVIDENCE_ROOT" --output-dir "$TMP/measurement" >/dev/null
   python3 research/measurement/analyze_pcc_balance.py \
@@ -77,14 +348,26 @@ assert abs(j['ARI_L12_20261219']['summary']['active_power_load_system_reported']
 assert j['LABOR_C_20261221']['checks']['system_load_zero_fraction'] == 1.0
 print('  measurement reproducibility checks passed')
 PY
+  else
+    echo "  skipped: preserved private evidence directories not present under $EVIDENCE_ROOT"
+  fi
+fi
+
+if [ "$RUN_CORRELATIONS" = 1 ]; then
   if [ -d "$EVIDENCE_ROOT/experiment-20261219T144857Z-state-dependent-passive" ]; then
     python3 research/measurement/analyze_pcc_correlations.py \
       --data-dir "$EVIDENCE_ROOT/experiment-20261219T144857Z-state-dependent-passive" \
       --output-dir "$TMP/correlations" >/dev/null
     test -s "$TMP/correlations/pcc_correlation_sync_summary.json"
-    echo "  correlation analyzer smoke check passed"
+  else
+    echo "  skipped correlation analyzer: E3 state-dependent evidence directory not present"
   fi
-  if [ -d "$EVIDENCE_ROOT/experiment-20261219T085229Z-090729Z" ]; then
+fi
+
+if [ "$RUN_PASSIVE_MIN" = 1 ]; then
+  if [ -d "$EVIDENCE_ROOT/experiment-20261219T102453Z-production-snapshot" ] && \
+     [ -d "$EVIDENCE_ROOT/experiment-20261221T201645Z-labor-passive-vs-ari-passive-20261221T202713Z" ] && \
+     [ -d "$EVIDENCE_ROOT/experiment-20261219T085229Z-090729Z" ]; then
     python3 research/measurement/analyze_passive_minimum.py \
       --evidence-root "$EVIDENCE_ROOT" --output-dir "$TMP/measurement" >/dev/null
     python3 - "$TMP/measurement/passive_minimum_premise.json" <<'PY2'
@@ -106,13 +389,12 @@ assert s1['window']['gaps_over_5s'] == 0 and l12['window']['gaps_over_5s'] == 0
 print('  passive-minimum premise reproducibility checks passed')
 PY2
   else
-    echo "  skipped passive-minimum reconstruction: E1 evidence directory not present"
+    echo "  skipped passive-minimum reconstruction: required evidence directories not present"
   fi
-else
-  echo "  skipped: preserved private evidence directories not present under $EVIDENCE_ROOT"
 fi
 
-if [ -d "$EVIDENCE_ROOT/experiment-20261222T112700Z-labor-selfuse-rc-load" ]; then
+if [ "$RUN_LABOR_RC" = 1 ]; then
+  if [ -d "$EVIDENCE_ROOT/experiment-20261222T112700Z-labor-selfuse-rc-load" ]; then
   echo "[5/8] Optional private-evidence: 2026-12-22 Labor R/C/Self-use preservation + analysis"
   (cd "$EVIDENCE_ROOT/experiment-20261222T112700Z-labor-selfuse-rc-load" && sha256sum -c SHA256SUMS >/dev/null)
   python3 research/measurement/analyze_labor_rc_experiment.py \
@@ -139,6 +421,14 @@ assert j['auxiliary']['mode_summary'] == {'distinct_values': [0], 'n': 36}
 assert not j['auxiliary']['fault_summary']['nonzero_words']
 print('  Labor R/C experiment reproducibility checks passed')
 PY2
+  else
+    echo "  skipped Labor R/C experiment: bundle not present"
+  fi
+fi
+
+if [ "$RUN_SELFUSE" = 1 ]; then
+  if [ -d "$EVIDENCE_ROOT/experiment-20261222T112700Z-labor-selfuse-rc-load" ]; then
+    echo "[selfuse] Preserved-evidence Self-use phase/headroom/ARI comparison"
   ARI_ARGS=()
   if [ -d "$EVIDENCE_ROOT/experiment-20261219T102453Z-production-snapshot" ]; then
     ARI_ARGS+=(--ari-snapshot "$EVIDENCE_ROOT/experiment-20261219T102453Z-production-snapshot")
@@ -211,14 +501,18 @@ PY3
   if [ -d "$EVIDENCE_ROOT/experiment-20261219T102453Z-production-snapshot" ]; then
     test -s "$TMP/selfuse/plots/08_labor_vs_ari_zero_pv_selfuse.svg"
   fi
+  else
+    echo "  skipped Self-use phase/asymmetry: Labor R/C bundle not present"
+  fi
 fi
 
-if [ -f "$EVIDENCE_ROOT/experiment-20261221T201645Z-labor-passive-vs-ari-passive-20261221T202713Z/control-audit-snapshot.sqlite" ] && \
-   [ -d "$EVIDENCE_ROOT/experiment-20261222T112700Z-labor-selfuse-rc-load" ] && \
-   [ -d "$EVIDENCE_ROOT/experiment-20261219T102453Z-production-snapshot" ] && \
-   [ -d "$EVIDENCE_ROOT/experiment-20261219T144857Z-state-dependent-passive" ] && \
-   [ -d "$EVIDENCE_ROOT/experiment-20261221T201645Z-labor-passive-vs-ari-passive-20261221T202713Z" ]; then
-  echo "[6/8] Optional private-evidence: ARI supported-command control-authority identification"
+if [ "$RUN_CONTROL_AUTHORITY" = 1 ]; then
+  echo "[control-authority] Preserved-evidence control-authority identification"
+  if [ -f "$EVIDENCE_ROOT/experiment-20261221T201645Z-labor-passive-vs-ari-passive-20261221T202713Z/control-audit-snapshot.sqlite" ] && \
+     [ -d "$EVIDENCE_ROOT/experiment-20261222T112700Z-labor-selfuse-rc-load" ] && \
+     [ -d "$EVIDENCE_ROOT/experiment-20261219T102453Z-production-snapshot" ] && \
+     [ -d "$EVIDENCE_ROOT/experiment-20261219T144857Z-state-dependent-passive" ] && \
+     [ -d "$EVIDENCE_ROOT/experiment-20261221T201645Z-labor-passive-vs-ari-passive-20261221T202713Z" ]; then
   python3 research/measurement/analyze_control_authority.py \
     --evidence-root "$EVIDENCE_ROOT" \
     --output-dir "$TMP/control-authority" \
@@ -293,14 +587,16 @@ PY4
   cmp "$TMP/control-authority/plots/01_battery_vs_reported_pcc_reachable_region.svg" docs/research/assets/ari-control-authority-20261222/01_battery_vs_reported_pcc_reachable_region.svg
   cmp "$TMP/control-authority/plots/02_control_authority_sensitivity_matrix.svg" docs/research/assets/ari-control-authority-20261222/02_control_authority_sensitivity_matrix.svg
   cmp "$TMP/control-authority/plots/03_q_step_active_power_and_currents.svg" docs/research/assets/ari-control-authority-20261222/03_q_step_active_power_and_currents.svg
-else
-  echo "  skipped control-authority private-evidence checks: required audit/Dec22 bundles not present"
+  else
+    echo "  skipped control-authority private-evidence checks: required audit/Dec22 bundles not present"
+  fi
 fi
 
-echo "[7/8] Optional private-evidence: state-specific authority correction + firmware migration reassessment"
-if [ -f "$EVIDENCE_ROOT/experiment-20261221T201645Z-labor-passive-vs-ari-passive-20261221T202713Z/control-audit-snapshot.sqlite" ] && \
-   [ -d "$EVIDENCE_ROOT/experiment-20261219T102453Z-production-snapshot" ] && \
-   [ -d "$EVIDENCE_ROOT/experiment-20261219T144857Z-state-dependent-passive" ]; then
+if [ "$RUN_STATE_AUTHORITY" = 1 ]; then
+  echo "[state-authority] Preserved-evidence state-specific authority correction"
+  if [ -f "$EVIDENCE_ROOT/experiment-20261221T201645Z-labor-passive-vs-ari-passive-20261221T202713Z/control-audit-snapshot.sqlite" ] && \
+     [ -d "$EVIDENCE_ROOT/experiment-20261219T102453Z-production-snapshot" ] && \
+     [ -d "$EVIDENCE_ROOT/experiment-20261219T144857Z-state-dependent-passive" ]; then
   python3 research/measurement/analyze_state_specific_authority.py \
     --evidence-root "$EVIDENCE_ROOT" \
     --output-dir "$TMP/state-specific" \
@@ -352,13 +648,16 @@ print('  state-specific authority correction checks passed')
 PY5
   test -s "$TMP/state-specific/plots/04_state_specific_sensitivity_matrices.svg"
   cmp "$TMP/state-specific/plots/04_state_specific_sensitivity_matrices.svg" docs/research/assets/ari-control-authority-20261222/04_state_specific_sensitivity_matrices.svg
-else
-  echo "  skipped state-specific authority evidence checks: required bundles not present"
+  else
+    echo "  skipped state-specific authority evidence checks: required bundles not present"
+  fi
 fi
 
-if [ -f "$EVIDENCE_ROOT/firmware-compatibility-20261219/firmware_package_manifest.json" ] && \
-   [ -f "$EVIDENCE_ROOT/firmware-compatibility-20261219/firmware_inventory.json" ] && \
-   [ -d "$EVIDENCE_ROOT/firmware-analysis-20261222/firmware" ]; then
+if [ "$RUN_FIRMWARE_MIGRATION" = 1 ]; then
+  echo "[firmware] Preserved-evidence firmware migration reassessment"
+  if [ -f "$EVIDENCE_ROOT/firmware-compatibility-20261219/firmware_package_manifest.json" ] && \
+     [ -f "$EVIDENCE_ROOT/firmware-compatibility-20261219/firmware_inventory.json" ] && \
+     [ -d "$EVIDENCE_ROOT/firmware-analysis-20261222/firmware" ]; then
   python3 research/firmware/assess_v112351_migration.py \
     --manifest "$EVIDENCE_ROOT/firmware-compatibility-20261219/firmware_package_manifest.json" \
     --inventory "$EVIDENCE_ROOT/firmware-compatibility-20261219/firmware_inventory.json" \
@@ -390,12 +689,14 @@ print('  firmware migration compatibility checks passed')
 PY6
   cmp "$TMP/firmware-migration/firmware_migration_compatibility_matrix.csv" docs/research/assets/ari-migration-20261222/firmware_migration_compatibility_matrix.csv
   cmp "$TMP/firmware-migration/sofar_v112351_support_inquiry.txt" docs/research/assets/ari-migration-20261222/sofar_v112351_support_inquiry.txt
-else
-  echo "  skipped firmware migration evidence checks: required manifest/inventory/firmware root not present"
+  else
+    echo "  skipped firmware migration evidence checks: required manifest/inventory/firmware root not present"
+  fi
 fi
 
-if compgen -G "$EVIDENCE_ROOT/ari-live-operating-point-*" >/dev/null; then
-  echo "[7b/8] Optional private-evidence: ARI live operating-point analysis"
+if [ "$RUN_LIVE" = 1 ]; then
+  echo "[live] Preserved-evidence ARI live operating-point analysis"
+  if compgen -G "$EVIDENCE_ROOT/ari-live-operating-point-*" >/dev/null; then
   LIVE_ARGS=()
   for b in "$EVIDENCE_ROOT"/ari-live-operating-point-*; do
     if [ -f "$b/telemetry/cycles.jsonl.gz" ]; then
@@ -416,10 +717,12 @@ assert 'state_interval_labor_comparisons' in j
 print('  ARI live operating-point analysis smoke check passed')
 PY7
   fi
-else
-  echo "  skipped ARI live operating-point smoke check: bundle not present"
+  else
+    echo "  skipped ARI live operating-point smoke check: bundle not present"
+  fi
 fi
 
+if [ "$RUN_PRESET" = 1 ]; then
 PRESET_BUNDLE="$EVIDENCE_ROOT/ari-preset-physical-execution-20261222T153458Z"
 SUPP_BUNDLE="$EVIDENCE_ROOT/ari-supplemental-window-20261222T150000Z-151600Z-20261222T153631Z"
 if [ -f "$PRESET_BUNDLE/telemetry/cycles.jsonl.gz" ] && \
@@ -464,7 +767,9 @@ PY7C
 else
   echo "  skipped ARI charging-preset smoke check: bundle not present"
 fi
+fi
 
+if [ "$RUN_HISTORICAL" = 1 ]; then
 if [ -f "$PRESET_BUNDLE/telemetry/cycles.jsonl.gz" ] && \
    [ -f "$PRESET_BUNDLE/audit/control-audit.sqlite" ] && \
    [ -f "$SUPP_BUNDLE/telemetry/cycles.jsonl.gz" ] && \
@@ -491,11 +796,14 @@ PY7D
 else
   echo "  skipped ARI historical chronology smoke check: bundles not present"
 fi
+fi
 
-MANUAL_B1="$EVIDENCE_ROOT/latest-manual-experiments-20261222T20261222T175123Z"
-MANUAL_B2="$EVIDENCE_ROOT/latest-manual-experiments-20261222T20261222T182332Z-post-edad858"
-if [ -d "$MANUAL_B1" ] && [ -d "$MANUAL_B2" ]; then
-  echo "[7e/8] Optional private-evidence: latest Dec22 manual experiments + adaptive EMS shadow replay"
+if [ "$RUN_MANUAL" = 1 ] || [ "$RUN_ADAPTIVE_REPLAY" = 1 ]; then
+  MANUAL_B1="$EVIDENCE_ROOT/latest-manual-experiments-20261222T20261222T175123Z"
+  MANUAL_B2="$EVIDENCE_ROOT/latest-manual-experiments-20261222T20261222T182332Z-post-edad858"
+  if [ -d "$MANUAL_B1" ] && [ -d "$MANUAL_B2" ]; then
+    if [ "$RUN_MANUAL" = 1 ]; then
+      echo "[manual] Preserved-evidence latest Dec22 manual experiments"
   python3 research/measurement/analyze_ari_manual_dec22.py \
     --bundle "$MANUAL_B1" --bundle "$MANUAL_B2" \
     --output "$TMP/manual-dec22.json" >/dev/null
@@ -521,6 +829,9 @@ lab = j["labor_passive_50w"]
 assert len(lab) == 2 and abs(lab[1]["pcc_import_w"]["mean"]) <= 0.01
 print("  latest manual experiment analysis checks passed")
 PY8
+    fi
+    if [ "$RUN_ADAPTIVE_REPLAY" = 1 ]; then
+      echo "[adaptive] Preserved-evidence adaptive EMS shadow replay"
   python3 research/models/adaptive_ems_controller.py --replay-evidence \
     "$MANUAL_B1" "$MANUAL_B2" --output "$TMP/shadow-replay.json" >/dev/null
   python3 - "$TMP/shadow-replay.json" <<'PY8B'
@@ -532,10 +843,13 @@ assert j["observer_agreements_passive"] > 100
 assert j["contract"] == "adaptive_ems_shadow_replay_v1"
 print("  adaptive EMS shadow replay sweep passed")
 PY8B
-else
-  echo "  skipped latest manual experiment/adaptive EMS checks: bundles not present"
+    fi
+  else
+    echo "  skipped latest manual experiment/adaptive EMS checks: bundles not present"
+  fi
 fi
 
+if [ "$RUN_LABOR_MODE4" = 1 ]; then
 LABOR_HANDOVER_BUNDLE="$EVIDENCE_ROOT/labor-handover-evidence-20261223T141459Z"
 if [ -f "$LABOR_HANDOVER_BUNDLE/SHA256SUMS" ] && \
    [ -f "$LABOR_HANDOVER_BUNDLE/audit/control-audit.sqlite" ] && \
@@ -577,8 +891,9 @@ PY9
 else
   echo "  skipped Labor physical handover bundle check: bundle not present"
 fi
+fi
 
-echo "[8/8] Research script path hygiene check"
+echo "[hygiene] Research script path hygiene check"
 if grep -RInE '/home/|/Users/|192\.168\.|Downloads' research --exclude='verify_research.sh'; then
   echo "ERROR: workstation-specific path detected in research/" >&2
   exit 1

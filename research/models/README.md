@@ -91,7 +91,8 @@ python3 research/models/test_peak_shaving_invariants.py
 ```
 
 Deterministic expected outputs are checked into `expected/` and compared by
-`research/verify_research.sh`.
+`research/verify_research.sh` (default changed-file selection runs only affected
+model outputs/tests; `--models`/`--public`/`--all` are explicit broader modes).
 
 ## Assumptions and limits
 

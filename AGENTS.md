@@ -22,29 +22,68 @@ Local-first read-only SOFAR HYD monitor: Python 3.12/aiohttp, SQLite schema v9, 
 
 ```bash
 .venv/bin/python -m pip install -e '.[test,solarman,rtu]'
-.venv/bin/python -m pytest -q                         # full suite; only for triggers below
-.venv/bin/python -m pytest -q tests/test_modbus_rtu.py tests/test_remote_rtu.py
-.venv/bin/python -m compileall -q src tests tools scripts && git diff --check
+scripts/test.sh changed                     # default: checks/tests selected from changed files
+scripts/test.sh changed --base origin/main  # branch validation incl. committed changes
+scripts/test.sh docs                        # docs-only: git diff --check + relative-link check
+scripts/test.sh research                    # affected research checks; --all/--public/--models/--measurement/--firmware
+scripts/test.sh targeted tests/test_modbus_rtu.py tests/test_remote_rtu.py
+scripts/test.sh fast                        # explicit control/config smoke subset (~3 s)
+scripts/test.sh control                     # explicit control/auth/physical synthetic suite (~50 s)
+scripts/test.sh full                        # full regression + browser; ONLY for triggers below
 ```
 
 Use isolated temp databases and fake serial/loopback gateway fixtures. Never touch production config/databases/services, real serial ports, inverters/loggers or Omarchy; never restart production services.
 
 ## Risk-based testing policy
 
-The full regression suite is not the default for every development task, commit,
-push or research deployment. Avoid repeatedly executing the entire suite after
-small changes.
+The default is `scripts/test.sh changed` (also `scripts/test.sh` with no
+arguments). It inspects `git diff HEAD` plus untracked files, compiles only
+changed Python files, runs relevant documentation/research checks, and selects
+the affected pytest files. The full regression suite is not the default for
+every development task, commit, push or research deployment. Do not repeatedly
+execute the entire suite after small changes.
+
+Start with `git status --short` and `git diff --name-only HEAD`. Use the task →
+authority → tests map in `docs/README.md` and read only the mapped source, topic
+doc and focused tests; do not scan all docs/tests or re-read docs already read in
+the same session. See `docs/testing-workflow.md` for the change-to-check matrix.
 
 Default development workflow:
 
 1. Identify changed files and affected functionality.
-2. Select relevant unit, integration and browser tests by subsystem.
-3. Include directly affected dependencies and contracts.
-4. Run `compileall` where Python/package files are applicable.
-5. Run `git diff --check`.
-6. Report the selected tests, rationale and results in the final response.
+2. Run `scripts/test.sh changed` (or select the smallest sufficient subset with
+   `scripts/test.sh targeted`/`docs`/`research`).
+3. Include directly affected dependencies and contracts; run affected browser
+   component tests only when UI/frontend changed.
+4. Compile changed Python files and run `git diff --check` where applicable.
+5. Report the selected checks, rationale and results in the final response.
 
-Run the complete regression suite only for:
+Specific change classes:
+
+- Read-only investigations require no application regression when no code
+  changed.
+- Documentation-only changes require `scripts/test.sh docs` (`git diff --check`
+  and relative-link consistency); no pytest or Python compile.
+- Research model changes validate the affected model reproduction and invariant
+  tests plus directly affected dependencies via `scripts/test.sh research`
+  (default changed-selection; use `--public`/`--all` only when complete
+  reproduction is actually required).
+- Research-only changes do not require the application regression suite. A
+  normal research edit runs only affected research groups; unrelated expensive
+  preserved-evidence analyses are skipped.
+- UI changes validate the affected browser components selected for the changed
+  frontend files; backend-only changes do not need browser suites.
+- Physical control changes must always retain all relevant safety,
+  authorization, transport, restoration and failure-handling regression
+  coverage; the changed selector includes that safety set, with full suite
+  additional only for the triggers below.
+- Do not repeat successful tests when neither the relevant source code nor its
+  dependencies have changed (including when later edits are docs-only).
+- Do not weaken existing tests, remove coverage, suppress failures or modify
+  acceptance criteria to reduce runtime. Preserve all existing safety
+  invariants and acceptance criteria.
+
+Run the complete regression suite (`scripts/test.sh full`) only for:
 
 - Official releases.
 - Integration into `main`.
@@ -52,29 +91,15 @@ Run the complete regression suite only for:
 - Broad cross-cutting changes with uncertain impact.
 - Explicit operator requests.
 
-In addition:
-
-- Physical control changes must always receive appropriate safety,
-  authorization, transport, restoration and failure-handling regression
-  coverage (targeted plus full suite only when the changes are broad/cross-cutting
-  or otherwise fall under the triggers above).
-- Documentation-only changes do not require Python regression; still check
-  `git diff --check` and documentation links where applicable.
-- Do not repeat successful tests when neither the relevant source code nor its
-  dependencies have changed.
-- Do not weaken existing tests, remove coverage, suppress failures or modify
-  acceptance criteria to reduce runtime.
-- Preserve all existing safety invariants and acceptance criteria.
-
 ## Workflow and publication
 
-Inspect `git status`; edit the smallest authoritative module(s); update focused tests and one authoritative doc when a contract changes; apply the risk-based testing policy above and report the selected tests; preserve compatibility wrappers/legacy config.
+Inspect `git status`; edit the smallest authoritative module(s); update focused tests and one authoritative doc when a contract changes; apply the risk-based testing policy above and report the selected checks; preserve compatibility wrappers/legacy config.
 
 ### Research publication (Git)
 
 - Completed research findings, `docs/research/` updates and reusable research tools/models in `research/` must be committed and pushed to the active research branch (`research/external-energy-management` unless the owner changes it) as part of normal task completion, using descriptive logical commits.
 - Research publication and production deployment are independent operations. Committing/pushing research docs or tools does not authorize deployment, service restart, firmware/inverter changes, electrical modification or gateway reconfiguration.
-- Research-only changes require appropriate focused validation (for example `bash research/verify_research.sh`, Python compile checks for changed scripts, documentation/link checks and `git diff --check`), not a full application regression suite.
+- Research-only changes require appropriate focused validation (`bash research/verify_research.sh` defaults to affected changed-file checks; use `--all` only for complete research reproduction, plus changed-script compile/link checks and `git diff --check`), not a full application regression suite.
 - Before reconciling workstations, back up modified/untracked research documents outside Git, preserve findings from both sides and never force-push or rewrite published history/tags. Review and stage explicit files individually; never blindly stage directories.
 - Keep credentials/authorization files/tokens, production configs, private databases, raw experimental evidence, manufacturer firmware binaries/disassembly dumps, personal/device-identifying details and third-party binaries/dependencies outside Git. Follow `research/WORKSTATION_SYNC.md`.
 

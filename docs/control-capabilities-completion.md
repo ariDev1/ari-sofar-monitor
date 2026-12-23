@@ -182,8 +182,11 @@ Added focused tests:
   endpoints, configuration, runtime history/tasks and UI/chart integration,
   while preserving the generic CHINT meter API and offline recorded adapter.
 
-Existing control/EMS/command/browser contracts were preserved; the full
-regression suite is run before publication/deployment as requested.
+Existing control/EMS/command/browser contracts were preserved; affected
+control/EMS/browser checks validate changes, while the full regression suite is
+reserved for [testing-workflow](testing-workflow.md) triggers (release, `main`
+integration, major architectural or broad uncertain changes, explicit operator
+request).
 
 ## 8. Remaining limitations and deliberate blocks
 

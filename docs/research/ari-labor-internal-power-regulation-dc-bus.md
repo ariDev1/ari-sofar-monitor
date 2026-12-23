@@ -5274,8 +5274,8 @@ PCC discrepancy remains a separate DM/CHINT reporting-boundary issue
   channel selection).
 * Deterministic expected outputs:
   `research/models/expected/{simulate_ds_passive_extended_output.txt,active_feedback_output.txt,passive_minimum_output.txt}`;
-  `research/verify_research.sh` checks all three, runs the invariant tests,
-  and when preserved private evidence exists re-runs
+  `research/verify_research.sh --public` checks all three and runs the
+  invariant tests; `--all` also re-runs, when preserved private evidence exists,
   `analyze_passive_minimum.py` and asserts the reconstructed S1/S2/L12/Labor
   means and schedule readbacks.
 * **Next decisive evidence:** read-only runtime capture of internal DS

@@ -1000,8 +1000,9 @@ semantic palette:
   preserved.
 * Verification covers 100 % browser zoom at 1024×1024, 1280×800 and 1920×1080
   in Dark, Light and Instrument themes, with screenshots captured outside Git
-  in `/tmp/opencode/readability-*.png`; the full regression suite is run
-  before publication. No physical writes are performed during interface
+  in `/tmp/opencode/readability-*.png`. Affected control/browser regression
+  checks validate changes; full regression follows
+  [testing-workflow](testing-workflow.md) triggers. No physical writes are performed during interface
   verification; Labor and delta capacitors remain untouched.
 
 
