@@ -22,7 +22,7 @@ application version is in `pyproject.toml`; topic details are indexed in
 | CLI/CHINT | `cli.py`, `chint/` | Operator commands; independent passive CHINT receive-only evidence path |
 | Lifecycle/deployment | `lifecycle.py`, `revision.py`, root `start/stop/restart/status/update-sofar-monitor.sh` | Single lifecycle manager: systemd-user/standalone detection, graceful ownership-checked shutdown, restoration-safe restart/update, immutable per-revision runtime/frontend snapshots, previous-build recovery, running vs local/upstream revision reporting |
 | External EMS research | `ems_research.py`, `tools/ems_diagnostic.py`, `registers/sofar_hyd_g3_ems_research.toml` | Disabled-by-default read-only external-control catalogue/probe; exclusive ownership; separate evidence DB; no write path |
-| EMS research runtime | `ems/*`, `config.ems.example.toml`, lightweight Viewer recording drawer | Transport-free normalized frames/validation/strategies/constraints/simulator/shadow/replay/recording lifecycle with cross-process session locks; separate research DB; read-only history/session API plus authenticated software-only recording start/stop; minimal recording drawer/REC indicator; no physical write path, disabled by default |
+| EMS research runtime | `ems/*`, `config.ems.example.toml` | Transport-free normalized frames/validation/strategies/constraints/simulator/shadow/replay engine with cross-process session locks; separate research DB and independent retention; read-only historical/inspection APIs and offline replay; dedicated Viewer recording UI and recording endpoints removed; no physical write path, disabled by default |
 
 ## Configuration and communication selection
 

@@ -12,7 +12,6 @@
   <link rel="stylesheet" href="/static/css/science.css?v=0.9.2.5">
   <link rel="stylesheet" href="/static/css/control.css?v=0.9.2.5">
   <link rel="stylesheet" href="/static/css/system-log.css?v=0.9.2.5">
-  <link rel="stylesheet" href="/static/css/research-recording.css?v=0.9.2.5">
   <link rel="stylesheet" href="/static/css/capabilities.css?v=0.9.2.5">
   <script type="module" src="/static/js/app.js?v=0.9.2.5"></script>
 </head>
@@ -40,16 +39,19 @@
     </div>
     <nav class="utility-controls" aria-label="Evidence utilities">
       <button type="button" class="utility-button control-open-button" id="control-open" aria-expanded="false" aria-controls="inverter-control-panel" title="Toggle integrated inverter control panel"><small>Inverter Control</small><strong id="control-summary">Selected inverter</strong></button>
-      <button type="button" class="utility-button research-recording-button" data-open="research-recording" id="research-recording-open" aria-controls="research-recording-panel" title="Operator-controlled EMS research recording; software-only, no physical inverter control and no acquisition change"><small>Research</small><strong id="research-recording-summary">Inactive</strong></button>
-      <button type="button" class="utility-button" data-open="diagnostics" title="Communication and acquisition diagnostics"><small>Diagnostics</small><strong id="diag-summary">No data</strong></button>
-      <button type="button" class="utility-button" data-open="activity" id="activity-open" title="Read-only ARI/Labor audit, physical command and observed-state history; opening or exporting performs no device write"><small>Activity Log</small><strong id="activity-summary">Sessions &amp; commands</strong></button>
-      <button type="button" class="utility-button" id="system-log-open" aria-controls="system-log-panel" aria-expanded="false" title="Persistent real-time System Log console; read-only and no device requests"><small>System Log</small><strong id="system-log-summary">Live console</strong></button>
-      <button type="button" class="utility-button" data-open="raw" title="Original stored register words"><small>Raw registers</small><strong id="raw-summary">No block</strong></button>
-      <button type="button" class="utility-button" data-open="export" title="Export stored raw, decoded or calculated measurements"><small>Data export</small><strong>CSV / JSONL</strong></button>
+      <button type="button" class="utility-button console-group-toggle" popovertarget="console-monitoring" title="Monitoring options"><small>Monitoring ▾</small><strong>Diagnostics · Energy · Meter</strong></button>
+      <div class="console-options" popover="auto" id="console-monitoring">
+        <button type="button" class="utility-button" data-open="diagnostics" title="Communication and acquisition diagnostics"><small>Diagnostics</small><strong id="diag-summary">No data</strong></button>
+        <button type="button" class="utility-button" data-open="energy-counters" title="Stored counter readings, not power integration"><small>Energy counters</small><strong>Stored readings</strong></button>
+        <button type="button" class="utility-button" data-open="meter" title="Independent CHINT DTSU666 passive observations; no meter interface is opened by the browser or service"><small>CHINT meter</small><strong id="meter-summary">Checking…</strong></button>
+      </div>
+      <button type="button" class="utility-button" id="system-log-open" aria-controls="system-log-panel" aria-expanded="false" title="Persistent real-time System Log console; read-only and no device requests"><small>Log</small><strong id="system-log-summary">Live console</strong></button>
+      <button type="button" class="utility-button console-group-toggle" popovertarget="console-tools" title="Tools options"><small>Tools ▾</small><strong>Raw · Export</strong></button>
+      <div class="console-options" popover="auto" id="console-tools">
+        <button type="button" class="utility-button" data-open="raw" title="Original stored register words"><small>Raw registers</small><strong id="raw-summary">No block</strong></button>
+        <button type="button" class="utility-button" data-open="export" title="Export stored raw, decoded or calculated measurements"><small>Data export</small><strong>CSV / JSONL</strong></button>
+      </div>
       <button type="button" class="utility-button" data-open="settings" title="Measurement storage and stored settings snapshots; opening this view does not read the device"><small>Settings</small><strong id="settings-summary">Storage &amp; snapshots</strong></button>
-      <button type="button" class="utility-button" data-open="energy-counters" title="Stored counter readings, not power integration"><small>Energy counters</small><strong>Stored readings</strong></button>
-      <button type="button" class="utility-button" data-open="meter" title="Independent CHINT DTSU666 passive observations; no meter interface is opened by the browser or service"><small>CHINT meter</small><strong id="meter-summary">Checking…</strong></button>
-      <button type="button" id="research-recording-indicator" class="rec-indicator" data-open="research-recording" aria-controls="research-recording-panel" aria-expanded="false" aria-label="Research recording active" title="Research recording active" hidden><span class="rec-dot" aria-hidden="true"></span><span class="rec-label">REC</span><span id="research-recording-elapsed" class="rec-time">00:00:00</span></button>
       <button id="theme-toggle" class="theme-toggle" type="button" aria-label="Theme: DARK. Switch to LIGHT" title="Theme: DARK · Next: LIGHT">
         <svg viewBox="0 0 24 24" width="22" height="22" fill="none" aria-hidden="true" focusable="false">
           <circle cx="12" cy="12" r="8" stroke="currentColor" stroke-width="1.7"/>
@@ -211,6 +213,7 @@
       <div class="syslog-title"><strong>System Log</strong><span id="system-log-status" role="status" aria-live="polite">Initializing…</span></div>
       <div class="syslog-head-actions">
         <span id="system-log-pending" class="syslog-pending" role="status" aria-live="polite" hidden></span>
+        <button type="button" class="utility-button" data-open="activity" id="activity-open" title="Read-only ARI/Labor audit, physical command and observed-state history; opening or exporting performs no device write"><small>Activity Log</small><strong id="activity-summary">Sessions &amp; commands</strong></button>
         <button type="button" id="system-log-collapse" aria-expanded="true" title="Collapse the System Log while keeping live event reception active">Collapse</button>
         <button type="button" id="system-log-expand" aria-pressed="false" title="Expand the System Log to the full workspace; press again or Escape to restore">Expand</button>
         <button type="button" id="system-log-close" title="Hide the System Log panel; event recording continues">Close</button>
@@ -230,23 +233,32 @@
         </div>
       </details>
       <label class="syslog-control"><span>Category</span><select id="system-log-category" aria-label="System Log category filter"><option value="">All categories</option></select></label>
-      <label class="syslog-control"><span>Source</span><select id="system-log-source" aria-label="System Log source filter"><option value="">All sources</option></select></label>
+      <button type="button" class="console-group-toggle" popovertarget="console-filters" title="Filters options">Filters ▾</button>
+      <div class="console-options" popover="auto" id="console-filters">
+        <label class="syslog-control"><span>Source</span><select id="system-log-source" aria-label="System Log source filter"><option value="">All sources</option></select></label>
+        <label class="syslog-control"><span>From (local)</span><input id="system-log-start" type="datetime-local" step="0.001" aria-label="System Log start local time"></label>
+        <label class="syslog-control"><span>To (local)</span><input id="system-log-end" type="datetime-local" step="0.001" aria-label="System Log end local time"></label>
+      </div>
       <label class="syslog-control syslog-search"><span>Search</span><input id="system-log-search" type="search" placeholder="Message, event, register…" aria-label="Search System Log"></label>
-      <label class="syslog-control"><span>From (local)</span><input id="system-log-start" type="datetime-local" step="0.001" aria-label="System Log start local time"></label>
-      <label class="syslog-control"><span>To (local)</span><input id="system-log-end" type="datetime-local" step="0.001" aria-label="System Log end local time"></label>
       <div class="syslog-toolbar-actions">
         <button type="button" id="system-log-follow" aria-pressed="true" title="Live follow: automatically show newest events when at the bottom">Live Follow</button>
         <button type="button" id="system-log-pause" title="Pause only the browser display; backend event recording stays active">Pause display</button>
         <button type="button" id="system-log-resume" disabled title="Resume browser display and reveal buffered events">Resume display</button>
         <button type="button" id="system-log-latest" title="Scroll to the newest event and clear pending indicator">Jump to latest</button>
-        <button type="button" id="system-log-clear" title="Clear only visible rows in this browser; stored events and audit evidence are untouched">Clear visible log</button>
-        <button type="button" id="system-log-refresh" title="Reload filtered history from the local service; no device request">Reload</button>
-        <button type="button" id="system-log-load-older" title="Load older historical events using the current filters">Load older</button>
-        <button type="button" id="system-log-copy-event" disabled title="Copy the selected structured event as JSON">Copy selected event</button>
-        <button type="button" id="system-log-copy-entries" disabled title="Copy selected/checked entries as JSON">Copy selected entries</button>
-        <button type="button" id="system-log-export-txt" title="Export currently filtered history as plain text">Export TXT</button>
-        <button type="button" id="system-log-export-csv" title="Export currently filtered history as CSV">Export CSV</button>
-        <button type="button" id="system-log-export-jsonl" title="Export currently filtered history as JSONL">Export JSONL</button>
+        <button type="button" class="console-group-toggle" popovertarget="console-more" title="More options">More ▾</button>
+        <div class="console-options" popover="auto" id="console-more">
+          <button type="button" id="system-log-clear" title="Clear only visible rows in this browser; stored events and audit evidence are untouched">Clear visible log</button>
+          <button type="button" id="system-log-refresh" title="Reload filtered history from the local service; no device request">Reload</button>
+          <button type="button" id="system-log-load-older" title="Load older historical events using the current filters">Load older</button>
+          <button type="button" id="system-log-copy-event" disabled title="Copy the selected structured event as JSON">Copy selected event</button>
+          <button type="button" id="system-log-copy-entries" disabled title="Copy selected/checked entries as JSON">Copy selected entries</button>
+        </div>
+        <button type="button" class="console-group-toggle" popovertarget="console-export" title="Export options">Export ▾</button>
+        <div class="console-options" popover="auto" id="console-export">
+          <button type="button" id="system-log-export-txt" title="Export currently filtered history as plain text">Export TXT</button>
+          <button type="button" id="system-log-export-csv" title="Export currently filtered history as CSV">Export CSV</button>
+          <button type="button" id="system-log-export-jsonl" title="Export currently filtered history as JSONL">Export JSONL</button>
+        </div>
       </div>
       <details class="syslog-storage" id="system-log-storage">
         <summary id="system-log-storage-summary" title="Read-only storage overview: database, WAL/SHM, filesystem, retention and estimates">Storage overview</summary>
@@ -294,91 +306,6 @@
     <button type="button" id="activity-next" disabled title="Next page">Next</button>
   </div>
   <div id="activity-body" class="drawer-body activity-body" aria-live="polite"></div>
-</aside>
-<aside class="drawer research-recording-drawer" id="research-recording-panel" data-drawer="research-recording" hidden aria-label="Research recording">
-  <header><span>Research recording · software-only research</span><button data-close type="button">Close</button></header>
-  <div id="research-recording-body" class="drawer-body research-recording-body">
-    <section class="rr-card rr-state-card" aria-label="Recording state">
-      <div class="rr-row rr-state-row">
-        <span class="rr-label">Recording state</span>
-        <strong id="rr-state" class="rr-state-badge" data-state="inactive">Inactive</strong>
-      </div>
-      <p id="rr-message" class="rr-message" role="status" aria-live="polite">Loading recording status…</p>
-      <p class="rr-scope-note">Software-only research recording: no physical inverter commands and no interruption to normal measurement acquisition.</p>
-    </section>
-    <section class="rr-card rr-config-card" aria-labelledby="rr-config-title">
-      <div class="rr-card-head"><h3 id="rr-config-title">Recording configuration</h3><span id="rr-config-hint" class="rr-hint">Loading…</span></div>
-      <fieldset class="rr-fieldset" id="rr-devices-fieldset">
-        <legend>Devices <span class="rr-legend-note">configured and eligible research devices</span></legend>
-        <div id="rr-devices" class="rr-options" aria-live="polite"></div>
-      </fieldset>
-      <fieldset class="rr-fieldset" id="rr-strategies-fieldset">
-        <legend>Strategies <span class="rr-legend-note">hypothetical calculations only</span></legend>
-        <div id="rr-strategies" class="rr-strategy-list"></div>
-        <details class="rr-help" id="rr-strategy-help">
-          <summary>Strategy explanations</summary>
-          <dl id="rr-strategy-help-list" class="rr-help-list"></dl>
-          <p class="rr-note">Strategies are hypothetical research calculations evaluated through configured research limits. Simulated command outcomes are model checks, not physical inverter behaviour; no strategy or simulation transmits a command.</p>
-        </details>
-      </fieldset>
-      <div class="rr-duration-row">
-        <label for="rr-duration">Duration</label>
-        <select id="rr-duration" aria-label="Research recording duration" title="Bounded automatic stop; maximum 24 hours. Default 60 minutes.">
-          <option value="300">5 minutes</option>
-          <option value="900">15 minutes</option>
-          <option value="1800">30 minutes</option>
-          <option value="3600" selected>60 minutes</option>
-          <option value="7200">2 hours</option>
-          <option value="21600">6 hours</option>
-          <option value="custom">Custom…</option>
-        </select>
-        <span id="rr-custom-wrap" class="rr-custom" hidden>
-          <label for="rr-custom-minutes">Custom duration (minutes)</label>
-          <input id="rr-custom-minutes" type="number" min="0.01" max="1440" step="any" value="60" inputmode="decimal" aria-describedby="rr-custom-help">
-          <span id="rr-custom-help" class="rr-note">1–1440 minutes (up to 24 hours)</span>
-        </span>
-      </div>
-    </section>
-    <section class="rr-card rr-actions-panel" aria-label="Recording controls">
-      <div class="rr-actions">
-        <button type="button" id="rr-start" class="rr-primary">Start recording</button>
-        <button type="button" id="rr-stop" disabled>Stop recording</button>
-        <button type="button" id="rr-refresh">Refresh status</button>
-      </div>
-      <p id="rr-action-status" class="rr-action-status" role="status" aria-live="polite"></p>
-    </section>
-    <section class="rr-card rr-live-card" aria-labelledby="rr-live-title">
-      <div class="rr-card-head">
-        <h3 id="rr-live-title">Live recording statistics</h3>
-        <span id="rr-live-caption" class="rr-hint">No recording session yet</span>
-      </div>
-      <div class="rr-session-line"><span class="rr-label">Session</span><code id="rr-session-id">No active or recent session</code></div>
-      <div id="rr-session-meta" class="rr-note">No session data</div>
-      <dl class="rr-stats">
-        <dt>Start timestamp</dt><dd><time id="rr-start-time">—</time></dd>
-        <dt>End timestamp</dt><dd><time id="rr-end-time">—</time></dd>
-        <dt>Elapsed time</dt><dd id="rr-elapsed">—</dd>
-        <dt>Remaining time</dt><dd id="rr-remaining">—</dd>
-      </dl>
-      <div class="rr-subheading">Logical recording data generated</div>
-      <dl class="rr-stats" aria-label="Logical recording data generated counts">
-        <dt>Recorded frames</dt><dd id="rr-frames" title="Logical research frames generated by this recording session">0</dd>
-        <dt>Strategy decisions</dt><dd id="rr-decisions" title="Logical strategy decisions generated by this recording session">0</dd>
-        <dt>Simulations</dt><dd id="rr-simulations" title="Logical command-simulation results generated by this recording session">0</dd>
-      </dl>
-      <div class="rr-subheading">EMS database storage</div>
-      <dl class="rr-stats" aria-label="EMS database filesystem accounting">
-        <dt>Total database footprint <span class="rr-dt-note">main + WAL + SHM</span></dt><dd id="rr-footprint">—</dd>
-        <dt>Database footprint change <span class="rr-dt-note" title="Change from recording-start baseline; includes SQLite WAL, checkpoint and page-reuse effects, not exact session payload size">from recording start</span></dt><dd id="rr-delta">—</dd>
-        <dt>Available filesystem capacity</dt><dd id="rr-filesystem">—</dd>
-      </dl>
-      <p id="rr-storage-note" class="rr-note rr-storage-note">Total footprint includes SQLite main + WAL + SHM. Footprint change includes WAL/checkpoint/page reuse and is not exact session payload size; logical payload bytes are not scanned, so counts above show generated logical records only.</p>
-    </section>
-    <details class="rr-history" id="rr-history">
-      <summary>Previous recording sessions <span id="rr-history-summary" class="rr-hint">collapsed</span></summary>
-      <div id="rr-history-body" class="rr-history-body" aria-live="polite"></div>
-    </details>
-  </div>
 </aside>
 <aside class="drawer control-extensions-drawer" id="control-extensions-drawer" hidden aria-label="Control capabilities, configuration profiles and EMS advisory">
   <header><span>Control capabilities, profiles &amp; EMS advisory</span><button type="button" id="control-extensions-close">Close</button></header>

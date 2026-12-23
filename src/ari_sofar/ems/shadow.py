@@ -98,8 +98,6 @@ class ShadowRunner:
                 "shadow_only": True,
                 "physical_control": False,
                 "additional_acquisition": False,
-                "recording_mode": getattr(
-                    self.config, "recording_mode", "automatic"),
                 "supervised_regulation": self.regulation_engine.config.to_dict(),
             }
             if session_metadata:
@@ -134,7 +132,7 @@ class ShadowRunner:
             raise ValueError(f"Device {device_id!r} is not enabled for EMS shadow mode")
         if self._closed or self._stop_event.is_set():
             return {"device_id": device_id, "skipped": True,
-                    "reason": "recording_stopped"}
+                    "reason": "session_stopped"}
         device = self.device_by_id[device_id]
         started = time.perf_counter()
         started_clock = clock()
@@ -146,7 +144,7 @@ class ShadowRunner:
         with self._lock:
             if self._closed or self._stop_event.is_set():
                 return {"device_id": device_id, "skipped": True,
-                        "reason": "recording_stopped"}
+                        "reason": "session_stopped"}
             if not force and frame.cycle_id is not None and \
                     self.last_cycle_by_device.get(device_id) == frame.cycle_id:
                 self.summary["skipped_duplicate_cycle"] += 1

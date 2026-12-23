@@ -239,24 +239,13 @@ def test_history_panel_grid_rows_across_types_widths_and_states(workspace_servic
         reopened = history_grid(page)
         assert_no_empty_trailing_grid_rows(reopened)
 
-        # Original and compact console layouts preserve the history grid.
-        page.locator("#compact-console").click()
-        page.wait_for_timeout(250)
-        assert page.evaluate(
-            "document.body.classList.contains('compact-console')") is True
+        # Permanent compact console layout preserves the history grid.
+        assert page.locator("#compact-console").count() == 0
         compact = history_grid(page)
         assert_no_empty_trailing_grid_rows(compact)
-        page.locator("#compact-console").click()
-        page.wait_for_timeout(250)
-        assert page.evaluate(
-            "document.body.classList.contains('compact-console')") is False
-        original = history_grid(page)
-        assert_no_empty_trailing_grid_rows(original)
-        assert compact["workspace"]["height"] == pytest.approx(
-            original["workspace"]["height"], abs=1)
 
         # All themes preserve the same content-driven geometry.
-        baseline_workspace = original["workspace"]["height"]
+        baseline_workspace = compact["workspace"]["height"]
         for theme in ("dark", "light", "instrument"):
             while page.evaluate(
                     "document.documentElement.dataset.theme") != theme:
@@ -300,7 +289,7 @@ def test_history_panel_grid_rows_across_types_widths_and_states(workspace_servic
         assert focused["svgWidth"] > 100 and focused["svgHeight"] > 200, focused
         assert focused["inspectorHeight"] > 100, focused
         assert abs(focused["svgBottom"] - focused["workspaceBottom"]) <= 2, focused
-        assert focused["workspaceHeight"] > original["workspace"]["height"], focused
+        assert focused["workspaceHeight"] > compact["workspace"]["height"], focused
         page.locator("[data-focus-toggle=history]").click()
         page.wait_for_timeout(500)
         restored = history_grid(page)

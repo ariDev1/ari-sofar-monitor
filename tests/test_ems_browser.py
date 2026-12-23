@@ -116,16 +116,28 @@ def test_ems_shadow_research_workspace_removed_preserving_monitoring_and_control
             page.on("console", lambda message: errors.append(message.text)
                     if message.type == "error" else None)
             _wait_view(page, service)
-            # EMS research navigation, drawer and workspace are completely gone.
+            # EMS research workspace and dedicated research recording UI,
+            # drawer, REC indicator, toggle and styles are completely gone.
             assert page.locator("#ems-open").count() == 0
             assert page.locator('[data-drawer="ems"]').count() == 0
             assert page.locator("#ems-body").count() == 0
             assert page.locator('link[href="/static/css/ems.css"]').count() == 0
+            assert page.locator("#research-recording-open").count() == 0
+            assert page.locator("#research-recording-panel").count() == 0
+            assert page.locator("#research-recording-indicator").count() == 0
+            assert page.locator("#compact-console").count() == 0
+            assert page.locator('link[href^="/static/css/research-recording.css"]').count() == 0
             body_text = page.locator("body").inner_text()
             for removed in ("EMS research", "Shadow mode", "Strategy comparison",
                             "Simulated accepted", "Hypothetical strategy",
-                            "Energy management research"):
+                            "Energy management research", "Research recording",
+                            "Start recording", "Stop recording"):
                 assert removed not in body_text, removed
+            # Permanent compact main navigation remains available.
+            nav = page.locator(".utility-controls")
+            for label in ("Inverter Control", "Monitoring", "Log", "Tools", "Settings"):
+                assert label in nav.inner_text(), label
+            assert page.locator("#theme-toggle").is_visible()
             # Electrical monitoring remains the primary viewer.
             assert page.locator("#history-plot").is_visible()
             assert page.locator("#measurement-indicator-legend").count() == 1
@@ -147,9 +159,23 @@ def test_ems_shadow_research_workspace_removed_preserving_monitoring_and_control
             }""")
             assert status["status"] == 200
             assert status["body"]["enabled"] is True
-            for obsolete in ("/static/js/ems.js", "/static/css/ems.css"):
+            for obsolete in ("/static/js/ems.js", "/static/css/ems.css",
+                             "/static/js/research-recording.js",
+                             "/static/css/research-recording.css"):
                 response = page.request.get(service["url"].rstrip("/") + obsolete)
                 assert response.status == 404, (obsolete, response.status)
+            for path in ("/api/v1/ems/recording",
+                         "/api/v1/ems/recording/sessions"):
+                response = page.request.get(service["url"].rstrip("/") + path)
+                assert response.status == 404, (path, response.status)
+            for path in ("/api/v1/ems/recording/start",
+                         "/api/v1/ems/recording/stop"):
+                response = page.request.post(service["url"].rstrip("/") + path,
+                                             data="{}")
+                assert response.status == 404, (path, response.status)
+            assert not [url for url in page.evaluate(
+                "() => performance.getEntriesByType('resource').map(e => e.name)")
+                if "/ems/recording" in url or "research-recording" in url]
             assert not errors, errors
             page.close()
             browser.close()

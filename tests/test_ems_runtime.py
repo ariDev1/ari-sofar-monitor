@@ -28,6 +28,7 @@ from ari_sofar.ems.store import EmsResearchStore
 from ari_sofar.ems.strategies import StrategyEngine
 from ari_sofar.storage import Store
 from ari_sofar.web.application import create_app
+from ari_sofar.web.keys import RUNTIME
 from ari_sofar.web.queries import EvidenceQueries
 
 ROOT = Path(__file__).parents[1]
@@ -521,6 +522,62 @@ def test_research_store_annotations_comparison_event_analysis_and_retention(tmp_
         store.close()
 
 
+def test_runtime_ems_retention_prunes_expired_preserves_annotations_and_active(
+        tmp_path):
+    production = tmp_path / "production.sqlite"
+    device = synthetic_device("inverter_retention", "Retention synthetic")
+    build_production_db(production, [device], offsets=(0,), start=BASE_TIME)
+    config = make_config(tmp_path, [device], database_name="runtime-retention.sqlite")
+    settings = Settings(str(production), str(ROOT / "registers/sofar_hyd_g3.toml"),
+                        (device,))
+    app = create_app(settings, {device.id: CATALOGUE}, str(production),
+                     start_workers=False, ems_config=config)
+    runtime = app[RUNTIME]
+    now = datetime.now(timezone.utc)
+    store = EmsResearchStore(config.database)
+    try:
+        expired = store.begin_session(
+            kind="replay", mode="offline_replay",
+            devices=[{"device_id": device.id}], config={},
+            source_label="old", started_at=(now - timedelta(hours=30)).isoformat())
+        store.finish_session(expired, status="completed",
+                             ended_at=(now - timedelta(hours=29)).isoformat())
+        pinned = store.begin_session(
+            kind="replay", mode="offline_replay",
+            devices=[{"device_id": device.id}], config={},
+            source_label="pinned", started_at=(now - timedelta(hours=48)).isoformat())
+        store.finish_session(pinned, status="completed",
+                             ended_at=(now - timedelta(hours=47)).isoformat())
+        store.add_annotation(
+            device_id=device.id, label="keep_pinned",
+            start_at=(now - timedelta(hours=50)).isoformat(),
+            end_at=(now - timedelta(hours=49)).isoformat(), session_id=pinned)
+        active = store.begin_session(
+            kind="shadow", mode="shadow",
+            devices=[{"device_id": device.id}], config={},
+            source_label="active", started_at=(now - timedelta(hours=36)).isoformat(),
+            claim_ownership=True)
+    finally:
+        store.close()
+    result = runtime.prune_ems_store(now=now)
+    assert result["sessions_deleted"] == 1
+    assert result["sessions_preserved"] == 2
+    assert result["annotations_preserved"] == 1
+    after = EmsResearchStore(config.database, readonly=True)
+    try:
+        assert after.session(expired) is None
+        assert after.session(pinned) is not None
+        assert after.session(active)["status"] == "in_progress"
+        assert after.annotations(device.id)[0]["label"] == "keep_pinned"
+    finally:
+        after.close()
+        cleanup = EmsResearchStore(config.database)
+        try:
+            cleanup.finish_session(active, status="completed")
+        finally:
+            cleanup.close()
+
+
 def test_api_readonly_status_latest_history_comparison_annotations_events(tmp_path):
     production = tmp_path / "production.sqlite"
     home = synthetic_device("inverter_home", "ARI synthetic")
@@ -600,6 +657,15 @@ def test_api_readonly_status_latest_history_comparison_annotations_events(tmp_pa
             assert analysis["annotation"]["label"] == "converter_on"
             assert analysis["physical_control"] is False
 
+            assert "recording" not in status
+            assert "startup_recording_mode" not in status
+            # Removed EMS research recording endpoints are not registered.
+            for path in ("/api/v1/ems/recording",
+                         "/api/v1/ems/recording/sessions"):
+                assert (await client.get(path)).status == 404, path
+            for path in ("/api/v1/ems/recording/start",
+                         "/api/v1/ems/recording/stop"):
+                assert (await client.post(path, json={})).status == 404, path
             # Read-only API: no POST/PUT routes exist; invalid inputs rejected.
             assert (await client.post("/api/v1/ems/status")).status == 405
             assert (await client.put(f"/api/v1/ems/devices/{home.id}/latest")).status == 405

@@ -36,8 +36,7 @@ from ari_sofar.storage import Store, SCHEMA_VERSION
 from ari_sofar.ems.config import (default_disabled_config,
                                   validate_ems_database_separation,
                                   validate_ems_devices)
-from ari_sofar.ems.recording import ResearchRecordingManager
-from ari_sofar.ems.adapter import ProductionMeasurementAdapter
+from ari_sofar.ems.store import EmsResearchStore
 from ari_sofar.ems.supervisor import SupervisedRegulationService
 from ari_sofar.ems.api import register_ems_routes
 from ari_sofar.control.api import register_control_routes
@@ -157,22 +156,6 @@ class MonitorRuntime:
                 validate_ems_devices(self.ems_config,
                                      [d.id for d in settings.devices])
 
-        def _ems_runner_changed(runner):
-            self.ems_runner = runner
-            if runner is not None:
-                self.ems_error = None
-
-        def _ems_error_changed(error):
-            self.ems_error = error
-
-        self.ems_recording = ResearchRecordingManager(
-            self.ems_config,
-            list(self.settings.devices),
-            self.queries.path,
-            adapter_factory=lambda: ProductionMeasurementAdapter(self.queries),
-            event_sink=self.record_system_event,
-            runner_changed=_ems_runner_changed,
-            error_changed=_ems_error_changed)
         self.controls = {
             device.id: AcquisitionControl(
                 device.id,
@@ -855,14 +838,7 @@ class MonitorRuntime:
                       "system_log_max_size_mb": getattr(
                           self.settings, "system_log_max_size_mb", 50)})
         try:
-            try:
-                self.ems_recording.startup()
-            except Exception as exc:
-                self.ems_error = f"{type(exc).__name__}: {exc}"
-                _LOGGER.error("EMS research recording startup failed")
-            if self.ems_error:
-                _LOGGER.error("EMS research recording startup error present")
-            if self.ems_recording.retention_should_run():
+            if self._ems_retention_enabled():
                 self.ems_prune_task = self.loop.create_task(
                     self._ems_prune_loop())
             if getattr(self.ems_config.regulation, "enabled", False):
@@ -909,18 +885,44 @@ class MonitorRuntime:
                 break
             await self._wait_stop_interval(max(0.1, interval - elapsed))
 
+    def _ems_retention_enabled(self) -> bool:
+        config = self.ems_config
+        if config is None or not config.database:
+            return False
+        if config.enabled and config.effective_mode == "shadow":
+            return True
+        return Path(config.database).is_file()
+
+    def prune_ems_store(self, *, now=None) -> dict[str, int]:
+        """Enforce EMS research retention without touching production data."""
+        path = getattr(self.ems_config, "database", None)
+        empty = {"sessions_deleted": 0, "sessions_preserved": 0,
+                 "annotations_deleted": 0, "annotations_preserved": 0}
+        if not path or not Path(path).is_file():
+            return empty
+        store = EmsResearchStore(path)
+        try:
+            store.reconcile_orphaned_sessions(
+                active_session_ids=set(), now=now)
+            result = store.prune_expired(
+                self.ems_config.retention_hours, now=now,
+                active_session_ids=set())
+            return dict(result)
+        finally:
+            store.close()
+
     async def _ems_prune_loop(self):
         """Periodically enforce EMS research retention without touching production.
 
-        EMS retention is independent of whether research recording is active;
-        the recording manager protects any actively owned session.
+        Active replay/shadow sessions owned by any process are protected by
+        the store's cross-process session locks.
         """
         last_prune = None
         while not self.stop.is_set():
             now = time.monotonic()
             if last_prune is None or now - last_prune >= 300.0:
                 try:
-                    result = await asyncio.to_thread(self.ems_recording.prune)
+                    result = await asyncio.to_thread(self.prune_ems_store)
                     last_prune = now
                     _LOGGER.info("event=ems_retention_prune result=%s", result)
                 except asyncio.CancelledError:
@@ -965,11 +967,6 @@ class MonitorRuntime:
             await asyncio.gather(*tuple(self.ems_tasks), return_exceptions=True)
             self.ems_tasks.clear()
         self.executor.shutdown(wait=True)
-        if getattr(self, "ems_recording", None) is not None:
-            try:
-                await asyncio.to_thread(self.ems_recording.shutdown)
-            except Exception:
-                pass
         if self.ems_runner is not None:
             try:
                 await asyncio.to_thread(self.ems_runner.close)

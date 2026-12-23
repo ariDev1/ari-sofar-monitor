@@ -11,6 +11,7 @@ from ari_sofar.devices import Settings
 from ari_sofar.storage import Store
 from ari_sofar.transport.modbus_rtu import ModbusRtuTransport, reset_channel_timing_for_tests
 from ari_sofar.web.application import create_app
+from nav_helpers import open_drawer
 from test_modbus_rtu_integration import (BASE_CATALOGUE, ROOT, WORDS,
                                          SimpleWordTransport, WordMapFactory,
                                          _rtu_device, _solarman_device)
@@ -99,7 +100,7 @@ def test_browser_represents_rtu_transport_and_keeps_solarman_information(
         assert "9600 baud · 8N1" in overview
         assert "20 ms configured · host-enforced" in overview
         assert "logger port" not in overview.lower()
-        page.locator("[data-open=diagnostics]").click()
+        open_drawer(page, "diagnostics")
         page.locator("#diagnostics-body").get_by_text(
             "configured min inter request gap ms", exact=False).wait_for(timeout=10000)
         diagnostics = page.locator("#diagnostics-body").inner_text()
@@ -113,7 +114,7 @@ def test_browser_represents_rtu_transport_and_keeps_solarman_information(
             timeout=15000)
         assert page.locator("#transport").text_content() == "SOLARMAN V5"
         assert page.locator("#target-address-label").text_content() == "Device IP"
-        page.locator("[data-open=diagnostics]").click()
+        open_drawer(page, "diagnostics")
         page.locator("#diagnostics-body").get_by_text(
             "logger port", exact=False).wait_for(timeout=10000)
         assert "modbus_rtu" not in page.locator("#diagnostics-body").inner_text()

@@ -19,6 +19,7 @@ from ari_sofar.catalogue import load_catalogue
 from ari_sofar.devices import get_device, load_settings, Settings
 from ari_sofar.storage import Store
 from ari_sofar.web.application import create_app
+from nav_helpers import open_drawer
 from test_diagnostic_browser import diagnostic_service  # noqa: F401
 
 ROOT = Path(__file__).parents[1]
@@ -497,7 +498,7 @@ def test_export_drawer_offers_calculated_layer(reconstruction_service):
         browser = tool.chromium.launch()
         page = browser.new_page(viewport={"width": 1366, "height": 768})
         _open(page, reconstruction_service)
-        page.locator("[data-open=export]").click()
+        open_drawer(page, "export")
         option = page.locator(
             "#export-form select[name=layer] option[value=calculated]")
         option.wait_for(state="attached")

@@ -485,11 +485,9 @@
   .syslog-detail-list { grid-template-columns: minmax(0, 1fr); }
 }
 
-/* Optional compact navigation. Native popovers escape the dock's clipping. */
-#compact-console { font: .65rem var(--mono); }
-#compact-console[aria-pressed=true] { color: var(--accent); border-color: var(--accent); }
-.compact-console .utility-controls { align-items: stretch; }
-.compact-console .utility-controls .utility-button {
+/* Permanent compact navigation. Native popovers escape the dock's clipping. */
+.utility-controls { align-items: stretch; }
+.utility-controls .utility-button {
   flex: 0 1 auto;
   width: auto;
   min-width: 0;
@@ -505,34 +503,18 @@
   color: var(--text);
   text-align: left;
 }
-.compact-console .utility-controls .utility-button small {
+.utility-controls .utility-button small {
   color: var(--accent);
   font-size: .58rem;
   font-weight: 800;
   letter-spacing: .06em;
 }
-.compact-console .utility-controls .utility-button strong {
+.utility-controls .utility-button strong {
   color: var(--text);
   font-size: .62rem;
   font-weight: 400;
 }
-.compact-console #compact-console {
-  flex: 0 0 auto;
-  height: 36px;
-  padding: 4px 8px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-control);
-  background: var(--inset);
-  color: var(--text);
-  font: 700 .58rem/1.2 var(--mono);
-  letter-spacing: .04em;
-}
-.compact-console #compact-console[aria-pressed=true] {
-  color: var(--accent);
-  border-color: var(--accent);
-  background: var(--accent-soft);
-}
-.compact-console #theme-toggle { flex: 0 0 auto; height: 36px; }
+#theme-toggle { flex: 0 0 auto; height: 36px; }
 .console-options {
   position: fixed; inset: auto; margin: 0; padding: 6px;
   max-height: calc(100dvh - 12px); overflow: auto;
@@ -551,26 +533,26 @@
   line-height: 1.25;
 }
 .console-options .utility-button { min-width: 190px; max-width: 260px; }
-.compact-console .syslog-head #activity-open { display: block; flex: 0 0 auto; min-width: 0; }
-.compact-console #activity-summary,
-.compact-console .syslog-toolbar #system-log-pause:disabled,
-.compact-console .syslog-toolbar #system-log-resume:disabled,
-.compact-console [data-collapsed=true] #system-log-expand,
-.compact-console [data-full=true] #system-log-collapse { display: none; }
-.compact-console .syslog-table { font-size: .78rem; line-height: 1.35; }
-.compact-console .syslog-table th { font-size: .56rem; }
-.compact-console .syslog-level { min-width: 52px; font-size: .56rem; }
-.compact-console .syslog-toolbar-actions { margin-left: 0; }
-.compact-console .syslog-storage { margin-left: auto; }
-.compact-console .syslog-head { flex-wrap: wrap; }
-.compact-console .syslog-head-actions { flex-wrap: wrap; }
+.syslog-head #activity-open { display: block; flex: 0 0 auto; min-width: 0; }
+#activity-summary,
+.syslog-toolbar #system-log-pause:disabled,
+.syslog-toolbar #system-log-resume:disabled,
+[data-collapsed=true] #system-log-expand,
+[data-full=true] #system-log-collapse { display: none; }
+.syslog-table { font-size: .78rem; line-height: 1.35; }
+.syslog-table th { font-size: .56rem; }
+.syslog-level { min-width: 52px; font-size: .56rem; }
+.syslog-toolbar-actions { margin-left: 0; }
+.syslog-storage { margin-left: auto; }
+.syslog-head { flex-wrap: wrap; }
+.syslog-head-actions { flex-wrap: wrap; }
 @media (max-width: 640px) {
-  .compact-console .system-log-panel:not([data-collapsed=true]) { min-height: min(440px, 85dvh); }
-  .compact-console .syslog-toolbar { max-height: 34dvh; overflow-y: auto; }
-  .compact-console .syslog-table { font-size: .70rem; }
-  .compact-console .syslog-level { min-width: 48px; font-size: .50rem; }
-  .compact-console .syslog-col-time { width: 98px; }
-  .compact-console .syslog-col-level { width: 60px; }
-  .compact-console .syslog-col-device { width: 66px; }
-  .compact-console .syslog-col-source { width: 70px; }
+  .system-log-panel:not([data-collapsed=true]) { min-height: min(440px, 85dvh); }
+  .syslog-toolbar { max-height: 34dvh; overflow-y: auto; }
+  .syslog-table { font-size: .70rem; }
+  .syslog-level { min-width: 48px; font-size: .50rem; }
+  .syslog-col-time { width: 98px; }
+  .syslog-col-level { width: 60px; }
+  .syslog-col-device { width: 66px; }
+  .syslog-col-source { width: 70px; }
 }

@@ -516,6 +516,12 @@ strategies = ["observe_autonomous", "zero_pcc"]
 '''
     loaded = load_ems_config(write_config(base))
     assert loaded.enabled and loaded.effective_mode == "shadow"
+    # Legacy recording_mode remains accepted and ignored for existing private
+    # production-compatible configurations after recording removal.
+    legacy = load_ems_config(write_config(base.replace(
+        "retention_hours = 24", 'retention_hours = 24\nrecording_mode = "manual"')))
+    assert legacy.enabled and legacy.effective_mode == "shadow"
+    assert not hasattr(legacy, "recording_mode")
     for forbidden_mode in ("active", "control", "write", "physical", "auto"):
         with pytest.raises(ValueError, match="shadow"):
             load_ems_config(write_config(base.replace('mode = "shadow"',

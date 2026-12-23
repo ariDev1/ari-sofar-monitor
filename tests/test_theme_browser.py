@@ -5,6 +5,7 @@ used. Assertions consume computed browser styles, not chart pixels.
 """
 import pytest
 
+from nav_helpers import open_drawer
 from test_workspace_browser import open_viewer, workspace_service  # noqa: F401
 
 STORAGE_KEY = "ari-sofar-viewer-theme"
@@ -285,7 +286,7 @@ def test_theme_changes_update_every_so_far_component_immediately(workspace_servi
         page.locator("#show-l1").check()
         page.wait_for_timeout(250)
         # Open one drawer to include drawer/dialog surfaces in the theme check.
-        page.locator('button[data-open="raw"]').click()
+        open_drawer(page, "raw")
         page.locator("#raw-body table").first.wait_for(timeout=10000)
         for theme in ("dark", "light", "instrument"):
             while page.evaluate("document.documentElement.dataset.theme") != theme:

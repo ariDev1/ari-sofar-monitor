@@ -187,9 +187,6 @@ device-reported values.
   because CHINT positive/negative active energy is not mapped to import/export.
   Diagnostic measurement tables use quantity tokens, muted stale/unavailable
   handling and keep their technical semantics/columns unchanged.
-- **Research Recording** contains recording lifecycle, logical frame/decision
-  counts and storage accounting; it has no electrical measurement statistics to
-  recolor and its operational state styling is unchanged.
 - **Animated measurement bars** retain attack/decay/trail/peak persistence,
   timing/scale logic and signed zero-center geometry. Bar colors follow the
   boundary direction mapping: inverter AC positive side red/negative green;

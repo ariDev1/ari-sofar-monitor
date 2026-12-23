@@ -32,7 +32,7 @@
 .status-items > span { display: flex; flex-direction: column; color: var(--muted); font-size: var(--text-status-label); text-transform: uppercase; letter-spacing: var(--letter-label); }
 .status-items strong { color: var(--text); font-family: var(--mono); font-size: var(--text-status); font-weight: 400; letter-spacing: 0; text-transform: none; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .utility-controls { display: flex; gap: 5px; align-items: stretch; grid-column: 1 / -1; flex-wrap: wrap; min-width: 0; }
-.utility-button { display: grid; grid-template-columns: 1fr; gap: 1px; min-width: 0; flex: 1 1 110px; text-align: left; padding: 4px 8px; font-family: var(--mono); font-size: .58rem; background: var(--inset); border-color: var(--border); }
+.utility-button { display: grid; grid-template-columns: 1fr; gap: 1px; min-width: 0; text-align: left; padding: 4px 8px; font-family: var(--mono); font-size: .58rem; background: var(--inset); border-color: var(--border); }
 .utility-button small { color: var(--accent); font-size: .58rem; font-weight: 800; letter-spacing: .06em; }
 .utility-button strong { font-size: .62rem; font-weight: 400; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .utility-button[aria-expanded="true"] { border-color: var(--accent); }
@@ -138,7 +138,6 @@
 @media (max-width: 1450px) {
   .status-bar { grid-template-columns: 155px minmax(0, 1fr); }
   .utility-controls { grid-column: 1 / -1; flex-wrap: wrap; }
-  .utility-button { flex: 1 1 110px; min-width: 0; }
   .status-items { grid-template-columns: repeat(5, minmax(60px, 1fr)) auto; }
   .status-technical-grid { grid-template-columns: repeat(2, minmax(95px, 1fr)); min-width: 300px; }
 }

@@ -62,6 +62,8 @@ def _start_activity_service(tmp_path):
 def _open_activity(page, service, *, wait_events=True):
     page.goto(service["url"])
     page.locator("#device-select option").nth(1).wait_for(state="attached", timeout=20000)
+    page.locator("#system-log-open").click()
+    page.locator("#system-log-panel").wait_for(state="visible", timeout=10000)
     page.locator("#activity-open").wait_for(state="visible", timeout=10000)
     page.locator("#activity-open").click()
     page.locator('[data-drawer="activity"]').wait_for(state="visible", timeout=10000)

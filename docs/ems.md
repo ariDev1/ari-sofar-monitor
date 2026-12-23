@@ -34,9 +34,8 @@ Related documents:
 | `reporting.py` | ARI/Labor comparison metrics, event-window analysis and history points |
 | `replay.py` | Read-only historical replay from the production measurement DB |
 | `shadow.py` | Shadow-mode orchestration consuming already-acquired cycles |
-| `recording.py` | Operator-controlled research recording lifecycle over the existing shadow runner/store |
 | `config.py` | Strict separate TOML configuration loader/validator |
-| `api.py` | Read-only history routes plus authenticated software-only recording start/stop/status routes |
+| `api.py` | Read-only history/status routes and advisory inspection |
 
 No module in `ems/` imports transports, acquisition workers, the gateway,
 pyserial, pymodbus, sockets or HTTP clients. `tests/test_ems_runtime.py`
@@ -199,9 +198,11 @@ actual measured inverter behaviour.
 `ShadowRunner` consumes already-acquired persisted cycles through
 `ProductionMeasurementAdapter` (read-only SQLite queries). It never opens a
 transport, never requests Modbus reads and never starts a second acquisition
-worker. It is **disabled by default**; when a separate configuration has
-`enabled = true` and `mode = "shadow"`, the runtime may start it alongside the
-normal acquisition workers only by explicit operator opt-in (`--ems-config`).
+worker. It remains available as a library for offline/controlled research and
+tests. The dedicated service-managed EMS research recording lifecycle and
+Viewer controls were removed: providing `--ems-config` now exposes read-only
+historical/status/advisory APIs and independent EMS retention, and does not
+start a background recording session.
 
 * Triggered by existing completed-cycle notifications and/or direct
   `evaluate_device` calls; runs independently of an open browser.
@@ -215,12 +216,11 @@ normal acquisition workers only by explicit operator opt-in (`--ems-config`).
 * Session lifecycle: start → in-progress session → completed/partial/interrupted
   final status. Failures in EMS evaluation are logged and never stop production
   acquisition or fabricate measurements.
-* Cross-process ownership: active shadow recordings and independent CLI replay
-  sessions hold a per-session advisory lock file under
-  `<ems-database>.locks/` in addition to the in-process registry. Independent
-  maintenance/CLI processes therefore cannot classify or delete a live
-  recording/replay session merely because its ID is absent from their local
-  registry; the OS releases the lock automatically if the owning process
+* Cross-process ownership: active shadow/replay sessions hold a per-session
+  advisory lock file under `<ems-database>.locks/` in addition to the
+  in-process registry. Independent maintenance/CLI processes therefore cannot
+  classify or delete a live session merely because its ID is absent from their
+  local registry; the OS releases the lock automatically if the owning process
   crashes, allowing conservative `interrupted` reconciliation and cleanup.
   Normal release unlinks the lock while still holding it; stale cleanup
   acquires the lock before unlinking, and the lock directory itself is retained
@@ -228,34 +228,6 @@ normal acquisition workers only by explicit operator opt-in (`--ems-config`).
   removal/recreation.
 * Normal shadow operation requires no gateway allowlist change and no
   additional clients connected to either inverter/logger.
-
-### Operator-controlled recording lifecycle
-
-Research recording is independent of continuous production acquisition and of
-historical read access. `recording_mode` in `[ems]` selects startup behavior:
-
-* `"automatic"` (default when the field is absent) preserves the previous
-  behavior: when `enabled = true` and `mode = "shadow"`, one shadow recording
-  session starts with the service.
-* `"manual"` starts inactive. An operator starts/stops recording explicitly via
-  `POST /api/v1/ems/recording/start` and `POST /api/v1/ems/recording/stop`
-  (existing HTTP Basic/origin security applies). A manual configuration never
-  silently resumes recording after a restart.
-
-A recording may select a non-empty subset of configured enabled devices and
-per-device configured strategies, plus an optional bounded duration
-(`duration_s`/`duration_seconds`, maximum 24 h) with automatic stop. Start is
-refused while a recording/stop transition is already active, so no duplicate
-or overlapping runner/session can exist. Stop blocks new evaluations, lets an
-in-flight evaluation finish safely (or skips before any write), finalizes the
-session with start/end timestamps, counts and measured database footprint
-delta, and preserves all history. Stopping or starting a recording never
-stops/changes acquisition, transports, inverter control state, limits,
-validation, retention or gateway settings. Lifecycle transitions are published
-to the System Log as `ems_research_recording_started`/
-`ems_research_recording_stopped`/`ems_research_recording_failed` operational
-events without duplicating continuous measurements. Inactive recording emits
-no research frames; GET routes never start or stop recording.
 
 ## 9. Historical replay
 
@@ -295,20 +267,18 @@ copying of millions of raw production rows. Configurable `retention_hours`
 prunes expired unannotated EMS sessions (cascading to their frames/decisions/
 simulations) in bounded batches, while annotations and sessions with frames
 overlapping annotated experiment windows (or explicitly linked annotations) are
-preserved. Actively owned/recording sessions are protected regardless of age;
-eligible rows are selected after excluding active and preserved rows so pinned
-old evidence cannot starve pruning of later eligible sessions. Unowned
+preserved. Actively owned sessions are protected regardless of age; eligible
+rows are selected after excluding active and preserved rows so pinned old
+evidence cannot starve pruning of later eligible sessions. Unowned
 `in_progress` sessions left by an interrupted process are reconciled to
 `interrupted` (never silently `completed`) only when no cross-process lock is
-held; recording starts/retention runs perform this reconciliation. Retention
-runs independently of whether recording is active (every 5 minutes and on
-startup) and never deletes an actively owned session row. Expired unannotated
-frames/decisions/simulations inside a continuously active session are pruned in
-bounded batches (cascading from expired frames), while frames overlapping
-annotation windows are preserved. This keeps continuously running
-automatic-mode (or long duration-less) recording bounded by retention rather
-than exempting it indefinitely; completed annotated sessions remain preserved
-as a whole. Latest production knowledge and measurement integrity are untouched. Phase 3 measured live
+held; maintenance/retention runs perform this reconciliation. The service runs
+retention independently every 5 minutes and on startup and never deletes an
+actively owned session row. Expired unannotated frames/decisions/simulations
+inside a long-lived active session are pruned in bounded batches (cascading
+from expired frames), while frames overlapping annotation windows are
+preserved; completed annotated sessions remain preserved as a whole. Latest
+production knowledge and measurement integrity are untouched. Phase 3 measured live
 compressed growth ~146 MB/h (~28 KB/frame for two devices); see the live
 commissioning report for 1 h/6 h/day/7-day/30-day estimates and the recommended
 24 h-or-shorter retention on this host.
@@ -347,8 +317,9 @@ local file and preserve production configuration. Key rules:
   `disabled`; any physical/active/control/write mode is rejected explicitly.
 * `decision_interval_s > 0`, `retention_hours > 0`, `database` resolves relative
   to the EMS config file and must not equal the production database path.
-* `recording_mode` is `"automatic"` (default when omitted; preserves existing
-  startup behavior) or `"manual"` (starts inactive, never auto-resumes).
+* Legacy `recording_mode` keys in existing private configurations are accepted
+  and ignored so production-compatible files continue to load after recording
+  removal.
 * `[ems.limits]` is mandatory with positive `max_charge_w`, `max_discharge_w`,
   `max_grid_import_w`, `max_grid_export_w`; optional SOC/temperature bounds.
 * `[ems.validation]` configures staleness/plausibility/tolerance/mandatory
@@ -361,22 +332,22 @@ local file and preserve production configuration. Key rules:
 ### Prepared production configuration (documented, not applied)
 
 The intended future production configuration keeps production monitoring
-continuous and records research manually only:
+continuous with read-only historical/advisory EMS access and independent
+retention:
 
 * Private `config.toml`: `retention_hours = 6` (measurement retention and
   inherited System Log temporal retention) and `system_log_max_size_mb = 50`.
   System Log temporal retention inherits `retention_hours`; no duplicate
   retention key is required.
 * Private `config.ems.toml`: `[ems] enabled = true`, `mode = "shadow"`,
-  `recording_mode = "manual"`, `retention_hours = 24`, configured separate EMS
-  database path, and existing configured safety limits unchanged (no limit
-  relaxation).
-* Viewer research recording default remains 60 minutes; manual recordings never
-  automatically resume after a service restart. Existing physical control
-  capabilities/authorization remain unchanged; the 2026-12-21 equal-access
-  correction supersedes the former Labor read-only restriction so both ARI and
-  Labor are independently operator-configurable under the same authorization,
-  preflight, readback and restoration protections.
+  `retention_hours = 24`, configured separate EMS database path, and existing
+  configured safety limits unchanged (no limit relaxation). Legacy
+  `recording_mode` keys, if present, are ignored.
+* Existing physical control capabilities/authorization remain unchanged; the
+  2026-12-21 equal-access correction supersedes the former Labor read-only
+  restriction so both ARI and Labor are independently operator-configurable
+  under the same authorization, preflight, readback and restoration
+  protections.
 
 This preparation is documentation only: production configuration/service was
 not modified by this phase, and applying it requires separate owner
@@ -408,7 +379,7 @@ cp config.ems.example.toml config.ems.toml  # edit private paths as needed
   --notes "Operator switched experimental converter on"
 ```
 
-Explicitly enabling shadow mode for a future operator-approved deployment
+Supplying an EMS configuration for read-only historical/advisory access
 (requires a separately planned controlled service restart; not performed in
 this phase and not required for normal production monitoring):
 
@@ -419,93 +390,43 @@ this phase and not required for normal production monitoring):
 ```
 
 When `--ems-config` is omitted the service runs exactly as before with EMS
-disabled and no EMS database created. Starting shadow mode consumes existing
-cycle results only; it does not alter acquisition plans, intervals, transports,
-gateway allowlists or production schema.
+disabled and no EMS database created. Enabling the EMS read-only runtime does
+not start research recording or alter acquisition plans, intervals,
+transports, gateway allowlists or production schema.
 
-## 13. Research API and lightweight recording drawer
+## 13. Research API and removed recording UI
 
-The former viewer `EMS research` utility workspace was removed in commit
-`b06f806` and is not restored. `tests/test_ems_browser.py` retains the
-removed-workspace contract. Phase 2 integrates only one lightweight
-`Research recording` drawer into the existing Viewer:
+The former Viewer `EMS research` utility workspace was removed in commit
+`b06f806` and is not restored. The dedicated EMS Research Recording feature was
+also completely removed: the Research button/menu entry, recording drawer, REC
+indicator, recording controls/configuration UI, frontend module/styles, the
+recording lifecycle backend service and the `/api/v1/ems/recording*` endpoints
+are gone. Existing historical EMS databases/sessions/frames remain untouched
+and readable. Compact navigation is permanent (no layout toggle or expanded
+alternative).
 
-* compact layout places it under the `Monitoring` navigation group; original
-  layout exposes a compact utility button without adding a dashboard panel;
-* header `REC` indicator with locally updated elapsed time appears only while
-  recording is active (persistent across reload/reconnect; clicking opens the
-  drawer), including in compact navigation;
-* the drawer provides state (Inactive/Starting/Recording/Stopping/Failed plus
-  explicit Unavailable/error handling), one concise permanently visible
-  explanation that recording is software-only, transmits no physical commands
-  and does not interrupt acquisition, independent configured ARI/Labor device
-  selection, the five configured strategies with tooltips/expandable
-  scientifically qualified explanations distinguishing observation,
-  hypothetical strategies, simulated model outcomes and physical inverter
-  behaviour, duration presets (default 60 min) plus custom bounded duration up
-  to 24 h, Start/Stop/Refresh controls with duplicate-submission protection;
-* inactive layout prioritizes recording configuration; active layout prioritizes
-  live statistics and the Stop recording control above disabled configuration
-  fields (readable but non-interactive);
-* live statistics present timestamps/elapsed/remaining and logical generated
-  frames/decisions/simulations separately from storage: total EMS database
-  filesystem footprint (SQLite main + WAL + SHM), database footprint change
-  from the recording-start baseline (includes WAL/checkpoint/page-reuse
-  effects and is explicitly not exact session payload size), available
-  filesystem capacity (same read-only `shutil.disk_usage` basis as storage
-  overview), and logical generated record counts (logical payload bytes are
-  not scanned or persisted);
-* a collapsed previous-sessions history with identity, timestamps, duration,
-  devices, status and available counts loads read-only on expansion. No
-  deletion/archive action exists;
-* manual startup mode remains inactive on reload and is never auto-restarted
-  by the browser; existing Dark/Light/Instrument themes and desktop/narrow
-  layouts use existing tokens and drawer conventions. Existing monitoring,
-  measurement, physical control/authorization paths and six-hour measurement /
-  24-hour EMS retention are unchanged; lifecycle transitions continue to use
-  existing System Log events without continuous measurements.
+Backend research history, replay and read-only APIs remain available. Functions
+call only the local API above the existing auth/origin middleware:
 
-Backend research history, replay and APIs remain available. Functions call only
-the software-only local API above the existing auth/origin middleware:
-
-Read-only GET routes (never start/stop recording or change device state):
+Read-only GET routes (never change device state or create an EMS DB):
 
 * `/api/v1/ems/status` — EMS configuration/mode, limits/validation, active
-  devices/strategies, research DB availability/counts, shadow runner status and
-  independent `recording` lifecycle status.
-* `/api/v1/ems/recording` — recording state (`recording`, `state`, selected
-  devices/strategies, start/end/expires timestamps, duration, remaining time,
-  frame/decision/simulation counts, measured storage footprint/delta, last
-  session/transition/error, explicit failure categories).
-* `/api/v1/ems/recording/sessions?limit=...` — read-only bounded stored
-  research session history (newest first) used by the drawer's collapsed
-  previous-sessions section; includes status/counts/devices/timestamps; no
-  deletion/archive.
+  devices/strategies, research DB availability/counts and runner status.
 * `/api/v1/ems/devices/{id}/latest`, `/history`, `/annotations`,
   `/api/v1/ems/comparison`, `/api/v1/ems/events/{id}/analysis` — historical
-  stored research evidence, available while recording is inactive (including
-  when configured `recording_mode = "manual"`). Optional `strategy` selectors
+  stored research evidence (`mode=ro` SQLite). Optional `strategy` selectors
   are validated against known/per-device configured strategies; history windows
   remain ≤7 days and exact (no resampling/interpolation). Compact history and
   cached metric/decision payload contracts remain unchanged for compatibility.
+* `/api/v1/ems/devices/{id}/supervised-regulation` (and the guarded transfer
+  endpoint) — read-only advisory inspection and explicit operator transfer into
+  an existing guarded control session; no automatic transmission.
 
-State-changing POST routes (existing Basic auth, Host and Origin protection;
-GET returns 405 and never changes state):
-
-* `POST /api/v1/ems/recording/start` — JSON object with optional `devices`
-  (non-empty configured subset), `strategies` (configured strategy list or
-  per-device map), and durable bounded `duration_s`/`duration_seconds`. Invalid
-  selections/durations return explicit 400 failures; unavailable/disabled or
-  already-active requests return explicit 409 failures. Success returns
-  contract `ems_research_recording_v1` plus session/lifecycle status.
-* `POST /api/v1/ems/recording/stop` — empty JSON object; idempotent when
-  inactive (`changed: false`, `reason: "not_recording"`), otherwise blocks new
-  evaluations, finalizes the active session and returns final counts,
-  timestamps and storage delta.
-
-These routes control research recording only. They never expose register
-writes, transport acquisition, physical control authorization, inverter
-settings, retention changes or gateway operations.
+Removed recording routes `/api/v1/ems/recording`,
+`/api/v1/ems/recording/sessions`, `/api/v1/ems/recording/start` and
+`/api/v1/ems/recording/stop` are not registered and return 404. No retained
+route exposes register writes, transport acquisition, physical control
+authorization, inverter settings, retention changes or gateway operations.
 
 ## 14. Emonio independent-source boundary
 
@@ -546,27 +467,19 @@ checklist and staged commissioning described in
 [ems-architecture](ems-architecture.md); this phase deliberately stops before
 that boundary.
 
-`tests/test_ems_browser.py` covers the removed-workspace contract and retained
-API compatibility. Recording lifecycle, active retention protection,
-orphan/interrupted reconciliation, annotations/starvation avoidance, manual and
-automatic startup, repeated/concurrent start/stop, duration expiry, failure
-recovery, graceful shutdown, inactive historical access, independent retention,
-control/acquisition invariance, no transport requests and storage/count status
-are covered by focused synthetic `tests/test_ems_recording.py`, including
-active-session expired-frame pruning with annotation overlap and bounded
-automatic-mode continuous retention. Cross-process active recording/replay
+`tests/test_ems_browser.py` covers the removed research workspace/recording UI,
+removed static assets/endpoints and retained read-only API compatibility.
+Annotations/starvation-safe retention and orphan/interrupted reconciliation are
+covered by `tests/test_ems_runtime.py`; cross-process active replay/shadow
 protection, concurrent create/close/maintenance lock races, stale-lock cleanup
-and crash recovery are covered by `tests/test_ems_cross_process.py`; the
-compact recording drawer, active/inactive prioritization, storage-unit/
-accounting presentation, header REC indicator, refresh/reconnect, expiry,
-concurrent browser actions, unavailable/error states, compact/original
-navigation, themes, responsive layout and screenshots are covered by
-`tests/test_research_recording_browser.py`.
-Backend compact payloads/incremental queries/index plans are covered by
-`tests/test_ems_phase31.py`; Phase 4 control readiness, restricted command
-preparation and simulation are covered by `tests/test_control_phase4.py` (no
-physical transmissions); core/runtime regressions remain in
-`tests/test_ems_core.py`, `tests/test_ems_runtime.py`.
+and crash recovery are covered by `tests/test_ems_cross_process.py`; permanent
+compact navigation, themes, responsive layouts and all remaining panels are
+covered by `tests/test_compact_console_browser.py` and the System Log/Activity
+Log browser suites. Backend compact payloads/incremental queries/index plans
+are covered by `tests/test_ems_phase31.py`; Phase 4 control readiness,
+restricted command preparation and simulation are covered by
+`tests/test_control_phase4.py` (no physical transmissions); core/runtime
+regressions remain in `tests/test_ems_core.py`, `tests/test_ems_runtime.py`.
 
 ## 17. Independent supervised proposals and configuration profiles (2026-12-21, corrected)
 

@@ -1,8 +1,8 @@
 """Regression tests for removal of the experimental charging presets.
 
-Manual Inverter Control, historical audit/System Log readability and general
-EMS research recording remain intact; no preset module, state field, local
-record dependency or HTTP route is exposed.
+Manual Inverter Control, historical audit/System Log readability and offline
+EMS research remain intact; no preset module, state field, local record
+dependency or HTTP route is exposed.
 """
 from __future__ import annotations
 

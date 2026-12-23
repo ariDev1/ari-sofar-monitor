@@ -1,13 +1,10 @@
-"""Focused browser acceptance for the optional compact console navigation."""
+"""Focused browser acceptance for the permanent compact Viewer navigation."""
 from __future__ import annotations
 
 import json
 from pathlib import Path
-import sys
-
 import pytest
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_system_log_browser import _open_log, _start_system_log_service
 
 
@@ -18,9 +15,11 @@ def _drawer(page, name):
 def _open_popover(page, name):
     toggle = page.locator(f'[popovertarget="console-{name}"]')
     assert toggle.is_visible(), name
-    toggle.click()
+    if page.locator(f"#console-{name}").is_hidden():
+        toggle.click()
     menu = page.locator(f"#console-{name}")
     menu.wait_for(state="visible", timeout=5000)
+    page.wait_for_timeout(40)
     return menu
 
 
@@ -44,9 +43,10 @@ def _assert_all_popovers_in_viewport(page, width, height):
         menu.wait_for(state="hidden", timeout=5000)
 
 
-def test_compact_console_navigation_repeated_switching_and_all_controls(tmp_path):
+def test_compact_console_navigation_all_controls_and_no_recording(tmp_path):
     playwright = pytest.importorskip("playwright.sync_api")
     service = _start_system_log_service(tmp_path, bulk_events=300)
+    requests = []
     try:
         with playwright.sync_playwright() as tool:
             browser = tool.chromium.launch()
@@ -57,6 +57,8 @@ def test_compact_console_navigation_repeated_switching_and_all_controls(tmp_path
             page.on("pageerror", lambda error: errors.append(str(error)))
             page.on("console", lambda message: errors.append(message.text)
                     if message.type == "error" else None)
+            page.on("request", lambda request: requests.append(
+                (request.method, request.url)))
             try:
                 service["record"](
                     message="Observed Passive scheduling block changed: {mode: None → None}",
@@ -89,70 +91,60 @@ def test_compact_console_navigation_repeated_switching_and_all_controls(tmp_path
                 page.wait_for_function(
                     """() => (document.getElementById('system-log-status')?.textContent || '')
                       .includes('Live follow')""", timeout=10000)
-                original_order = page.locator(
-                    '.utility-controls > [data-open], .utility-controls > #control-open').evaluate_all(
-                        "nodes => nodes.map(node => node.dataset.open || node.id)")
-                original_activity = page.locator("#activity-open")
-                assert original_activity.locator("xpath=..").get_attribute("class") == "utility-controls"
-                assert page.locator("#compact-console").get_attribute("aria-pressed") == "false"
-                assert page.locator(".console-options").count() == 0
-                original_row = page.locator(
-                    "#system-log-rows .syslog-row",
-                    has_text="Physical restore refused; no write transmitted").first
-                assert original_row.locator(".syslog-message").inner_text() == \
-                    "Physical restore refused; no write transmitted"
-                original_styles = page.evaluate("""() => {
-                  const sels = ['#control-open', '#system-log-open',
-                    'button[data-open="settings"]', '#compact-console'];
-                  const out = {};
-                  for (const sel of sels) {
-                    const node = document.querySelector(sel);
-                    const cs = getComputedStyle(node);
-                    out[sel] = {fontSize: cs.fontSize, fontFamily: cs.fontFamily,
-                      padding: cs.padding, border: cs.border,
-                      height: Math.round(node.getBoundingClientRect().height),
-                      width: Math.round(node.getBoundingClientRect().width)};
-                  }
-                  out.table = {fontSize: getComputedStyle(
-                    document.querySelector('.syslog-table')).fontSize};
-                  return out;
-                }""")
 
-                # Compact layout exposes grouped navigation while preserving direct controls.
-                page.locator("#compact-console").click()
-                assert page.evaluate("document.body.classList.contains('compact-console')")
-                assert page.locator("#compact-console").get_attribute("aria-pressed") == "true"
-                assert page.locator(".syslog-head #activity-open").is_visible()
+                # Compact layout is the only interface: no toggle, no old
+                # expanded controls, no research recording UI or REC indicator.
+                assert page.locator("#compact-console").count() == 0
+                assert not page.evaluate(
+                    "document.body.classList.contains('compact-console')")
+                for removed in ("#research-recording-open",
+                                "#research-recording-panel",
+                                "#research-recording-indicator",
+                                '[data-drawer="research-recording"]'):
+                    assert page.locator(removed).count() == 0, removed
+                assert page.evaluate(
+                    "localStorage.getItem('ari-sofar.compact-console.v1')") is None
                 assert page.locator("#system-log-open small").inner_text() == "Log"
-                nav_controls = page.evaluate("""() => {
-                  const nodes = [...document.querySelectorAll(
-                    '.utility-controls > button')].filter(n =>
-                      n.getClientRects().length > 0);
-                  return nodes.map(node => {
-                    const cs = getComputedStyle(node);
-                    const rect = node.getBoundingClientRect();
-                    const small = node.querySelector('small');
-                    const strong = node.querySelector('strong');
-                    return {key: node.id || node.getAttribute('popovertarget') ||
-                        node.dataset.open || node.textContent.trim(),
-                      width: Math.round(rect.width), height: Math.round(rect.height),
-                      fontFamily: cs.fontFamily, fontSize: cs.fontSize,
-                      padding: cs.padding, border: cs.border,
-                      smallSize: small ? getComputedStyle(small).fontSize : null,
-                      strongSize: strong ? getComputedStyle(strong).fontSize : null,
-                      secondary: strong ? strong.textContent : null};
-                  });
-                }""")
-                text_controls = [item for item in nav_controls if item["key"] != "theme-toggle"]
-                assert len(text_controls) >= 6
+
+                # Main navigation remains exactly the compact menu set.
+                nav_keys = page.locator(
+                    ".utility-controls > button").evaluate_all(
+                        """nodes => nodes.filter(n => n.getClientRects().length > 0)
+                          .map(node => node.id ||
+                            (node.getAttribute('popovertarget') ??
+                             node.dataset.open ?? node.textContent.trim()))""")
+                assert nav_keys == [
+                    "control-open", "console-monitoring", "system-log-open",
+                    "console-tools", "settings", "theme-toggle"], nav_keys
+                nav_controls = page.locator(
+                    ".utility-controls > button").evaluate_all(
+                        """nodes => nodes.filter(n => n.getClientRects().length > 0)
+                          .map(node => {
+                            const cs = getComputedStyle(node);
+                            const rect = node.getBoundingClientRect();
+                            const small = node.querySelector('small');
+                            const strong = node.querySelector('strong');
+                            return {key: node.id ||
+                                (node.getAttribute('popovertarget') ??
+                                 node.dataset.open ?? node.textContent.trim()),
+                              width: Math.round(rect.width),
+                              height: Math.round(rect.height),
+                              fontFamily: cs.fontFamily, fontSize: cs.fontSize,
+                              padding: cs.padding, border: cs.border,
+                              smallSize: small ? getComputedStyle(small).fontSize : null,
+                              strongSize: strong ? getComputedStyle(strong).fontSize : null,
+                              secondary: strong ? strong.textContent : null};
+                          })""")
+                text_controls = [item for item in nav_controls
+                                 if item["key"] != "theme-toggle"]
+                assert len(text_controls) == 5
                 assert {item["height"] for item in nav_controls} == {36}, nav_controls
                 assert len({item["fontFamily"] for item in text_controls}) == 1
                 assert len({item["padding"] for item in text_controls}) == 1
-                non_active_controls = [item for item in text_controls
-                                       if item["key"] != "compact-console"]
-                assert len({item["border"] for item in non_active_controls}) == 1
+                assert len({item["border"] for item in text_controls}) == 1
                 assert all(60 <= item["width"] <= 230 for item in text_controls), nav_controls
-                control_item = next(item for item in nav_controls if item["key"] == "control-open")
+                control_item = next(item for item in nav_controls
+                                    if item["key"] == "control-open")
                 group_toggles = [item for item in nav_controls
                                  if item["key"] in ("console-monitoring", "console-tools")]
                 assert len(group_toggles) == 2
@@ -170,9 +162,11 @@ def test_compact_console_navigation_repeated_switching_and_all_controls(tmp_path
                     '[popovertarget="console-tools"] strong')?.textContent || '',
                 })""")
                 assert all(secondary_text.values()), secondary_text
+                assert "Research" not in secondary_text["monitoring"]
                 compact_table_font = page.evaluate(
-                    "parseFloat(getComputedStyle(document.querySelector('.compact-console .syslog-table')).fontSize)")
+                    "parseFloat(getComputedStyle(document.querySelector('.syslog-table')).fontSize)")
                 assert 12 <= compact_table_font <= 13.5, compact_table_font
+                assert page.locator(".syslog-head #activity-open").is_visible()
 
                 # Technical event rows are readable while preserving status distinctions.
                 compact_messages = page.locator("#system-log-rows .syslog-message").evaluate_all(
@@ -199,6 +193,7 @@ def test_compact_console_navigation_repeated_switching_and_all_controls(tmp_path
                 details.wait_for(state="visible", timeout=5000)
                 assert "Physical apply REFUSED_PRECONDITIONS_NOT_SATISFIED" in details.inner_text()
                 page.locator("#system-log-details-close").click()
+
                 # Closing Log hides its docked Activity Log entry; opening Log restores it.
                 page.locator("#system-log-close").click()
                 assert page.locator("#system-log-panel").is_hidden()
@@ -227,7 +222,7 @@ def test_compact_console_navigation_repeated_switching_and_all_controls(tmp_path
                     assert page.evaluate("document.activeElement?.getAttribute('popovertarget')") == (
                         f"console-{menu_name}")
 
-                # Direct header controls and the Activity Log inside the log header remain available.
+                # Direct header controls and Activity Log inside the Log header remain available.
                 page.locator('button[data-open="settings"]').click()
                 _close_drawer(page, "settings")
                 page.locator("#activity-open").click()
@@ -242,12 +237,12 @@ def test_compact_console_navigation_repeated_switching_and_all_controls(tmp_path
                 page.locator("#control-open").click()
                 assert page.locator("#control-open").get_attribute("aria-expanded") == "false"
 
-                # Footer drawers remain reachable in compact layout.
+                # Footer drawers remain reachable.
                 for name in ("device", "catalogue"):
                     page.locator(f'footer [data-open="{name}"]').click()
                     _close_drawer(page, name)
 
-                # Filters (source and time) work from the compact Filters popover.
+                # Filters (source and time) work from the Filters popover.
                 filters = _open_popover(page, "filters")
                 filters.locator("#system-log-source").select_option("Solarman")
                 page.wait_for_function(
@@ -270,7 +265,7 @@ def test_compact_console_navigation_repeated_switching_and_all_controls(tmp_path
                 page.keyboard.press("Escape")
                 filters.wait_for(state="hidden", timeout=5000)
 
-                # Shortened compact rows retain the full original message in title/details,
+                # Shortened rows retain the complete original message in title/details,
                 # and search still matches the original record text.
                 short_row = page.locator("#system-log-rows .syslog-row",
                                          has_text="Select for values").first
@@ -324,7 +319,7 @@ def test_compact_console_navigation_repeated_switching_and_all_controls(tmp_path
                     """count => document.querySelectorAll('#system-log-rows .syslog-row').length > count""",
                     arg=rows_before, timeout=10000)
 
-                # Export formats work from the compact Export popover.
+                # Export formats work from the Export popover.
                 export = _open_popover(page, "export")
                 with page.expect_download(timeout=15000) as csv_download:
                     export.locator("#system-log-export-csv").click()
@@ -359,71 +354,22 @@ def test_compact_console_navigation_repeated_switching_and_all_controls(tmp_path
                 assert page.locator("#system-log-latest").is_visible()
                 assert page.locator("#system-log-storage").is_visible()
 
-                # Toggle back to the original layout: exact original order and handlers return.
-                page.locator("#compact-console").click()
-                assert not page.evaluate("document.body.classList.contains('compact-console')")
-                assert page.locator(".console-options").count() == 0
-                assert page.locator("#system-log-open small").inner_text() == "System Log"
-                restored_styles = page.evaluate("""() => {
-                  const sels = ['#control-open', '#system-log-open',
-                    'button[data-open="settings"]', '#compact-console'];
-                  const out = {};
-                  for (const sel of sels) {
-                    const node = document.querySelector(sel);
-                    const cs = getComputedStyle(node);
-                    out[sel] = {fontSize: cs.fontSize, fontFamily: cs.fontFamily,
-                      padding: cs.padding, border: cs.border,
-                      height: Math.round(node.getBoundingClientRect().height),
-                      width: Math.round(node.getBoundingClientRect().width)};
-                  }
-                  out.table = {fontSize: getComputedStyle(
-                    document.querySelector('.syslog-table')).fontSize};
-                  return out;
-                }""")
-                assert restored_styles == original_styles
-                restored_order = page.locator(
-                    '.utility-controls > [data-open], .utility-controls > #control-open').evaluate_all(
-                        "nodes => nodes.map(node => node.dataset.open || node.id)")
-                assert restored_order == original_order
-                assert page.locator("#activity-open").evaluate(
-                    "(node, original) => node === original", original_activity.element_handle())
-                original_row = page.locator(
-                    "#system-log-rows .syslog-row",
-                    has_text="Physical restore refused; no write transmitted").first
-                assert original_row.locator(".syslog-message").inner_text() == \
-                    "Physical restore refused; no write transmitted"
-                for selector in ("#system-log-export-csv", "#system-log-pause",
-                                 "#system-log-follow", "#system-log-storage"):
-                    assert page.locator(selector).is_visible(), selector
-                for name in ("diagnostics", "energy-counters", "meter", "raw",
-                             "export", "settings", "activity", "device", "catalogue"):
-                    page.locator(f'[data-open="{name}"]').first.click()
-                    _close_drawer(page, name)
-
-                # Repeated switching is stable and does not duplicate controls.
-                for _ in range(3):
-                    page.locator("#compact-console").click()
-                    for name in ("monitoring", "tools", "filters", "more", "export"):
-                        assert page.locator(f'[popovertarget="console-{name}"]').count() == 1
-                    page.locator("#activity-open").click()
-                    _close_drawer(page, "activity")
-                    page.locator("#compact-console").click()
-                    assert page.locator(".console-options").count() == 0
-                assert page.locator("#compact-console").get_attribute("aria-pressed") == "false"
-
-                # Preference persists across reload; original layout is restored through same toggle.
-                page.locator("#compact-console").click()
+                # Permanent compact layout and ARI/Labor device switching survive reload.
+                device_ids = page.locator("#device-select option").evaluate_all(
+                    "nodes => nodes.map(node => node.value)")
+                assert device_ids == [service["home"].id, service["lab"].id]
                 page.reload()
-                page.locator("#compact-console").wait_for(state="visible", timeout=15000)
-                assert page.evaluate("document.body.classList.contains('compact-console')")
-                assert page.locator("#compact-console").get_attribute("aria-pressed") == "true"
-                assert page.locator("#system-log-open").is_visible()
-                if not page.locator("#system-log-panel").is_visible():
-                    page.locator("#system-log-open").click()
-                page.locator("#activity-open").wait_for(state="visible", timeout=10000)
-                page.locator("#compact-console").click()
-                assert not page.evaluate("document.body.classList.contains('compact-console')")
-                assert page.locator("#activity-open").is_visible()
+                page.locator("#system-log-open").wait_for(state="visible", timeout=15000)
+                assert page.locator("#compact-console").count() == 0
+                assert page.locator("#system-log-open small").inner_text() == "Log"
+                for device_id in device_ids:
+                    page.locator("#device-select").select_option(device_id)
+                    page.locator("#footer-cycle").get_by_text("Received", exact=False).wait_for(
+                        timeout=15000)
+                assert page.locator("#theme-toggle").is_visible()
+                assert not [item for item in requests
+                            if "/ems/recording" in item[1] or
+                            "research-recording" in item[1]]
                 assert not errors, errors
             finally:
                 page.close()
@@ -433,7 +379,7 @@ def test_compact_console_navigation_repeated_switching_and_all_controls(tmp_path
         service["stop"]()
 
 
-def test_compact_console_themes_responsive_and_screenshots(tmp_path):
+def test_compact_console_themes_responsive_ari_labor(tmp_path):
     playwright = pytest.importorskip("playwright.sync_api")
     service = _start_system_log_service(tmp_path, bulk_events=40)
     try:
@@ -450,22 +396,9 @@ def test_compact_console_themes_responsive_and_screenshots(tmp_path):
                 page.wait_for_function(
                     """() => (document.getElementById('system-log-status')?.textContent || '')
                       .includes('Live follow')""", timeout=10000)
-                # Screenshots for visual comparison (kept outside Git).
-                page.evaluate("window.scrollTo(0, 0)")
-                page.screenshot(path="/tmp/opencode/original-layout.png", full_page=True)
-                page.screenshot(path="/tmp/opencode/original-nav.png", full_page=False)
-                page.locator("#system-log-panel").scroll_into_view_if_needed()
-                page.screenshot(path="/tmp/opencode/original-log.png", full_page=False)
 
-                page.locator("#compact-console").click()
-                page.evaluate("window.scrollTo(0, 0)")
-                page.screenshot(path="/tmp/opencode/compact-layout.png", full_page=True)
-                page.screenshot(path="/tmp/opencode/compact-nav.png", full_page=False)
-                page.locator("#system-log-panel").scroll_into_view_if_needed()
-                page.wait_for_timeout(100)
-                page.screenshot(path="/tmp/opencode/compact-log.png", full_page=False)
-
-                # All three themes restyle compact panel and popovers without losing controls.
+                # Dark, Light and Instrument themes restyle navigation,
+                # popovers and the compact System Log without losing controls.
                 panel_colors = set()
                 for theme in ("dark", "light", "instrument"):
                     if page.evaluate("document.documentElement.dataset.theme") != theme:
@@ -476,7 +409,6 @@ def test_compact_console_themes_responsive_and_screenshots(tmp_path):
                                 document.getElementById('theme-toggle').click(); }""",
                             theme)
                     assert page.evaluate("document.documentElement.dataset.theme") == theme
-                    assert page.evaluate("document.body.classList.contains('compact-console')")
                     menu = _open_popover(page, "monitoring")
                     styles = page.evaluate("""() => {
                       const panel = document.getElementById('system-log-panel');
@@ -508,20 +440,22 @@ def test_compact_console_themes_responsive_and_screenshots(tmp_path):
                     page.screenshot(path=f"/tmp/opencode/compact-log-{theme}.png",
                                     full_page=False)
                 assert len(panel_colors) >= 2
-                if page.evaluate("document.documentElement.dataset.theme") != "dark":
-                    page.evaluate(
-                        """() => { let guard = 0;
-                          while (document.documentElement.dataset.theme !== 'dark' &&
-                                 guard++ < 4)
-                            document.getElementById('theme-toggle').click(); }""")
 
-                # Responsive compact and original layouts: no overflow, popovers stay on-screen.
-                for width, height in ((1920, 1080), (1440, 900), (760, 900), (420, 760)):
+                # Required desktop/compact widths plus responsive narrow widths:
+                # no overflow, popovers stay on-screen, ARI and Labor remain selectable.
+                for width, height in ((1920, 1080), (960, 1080), (1440, 900),
+                                      (760, 900), (420, 760)):
                     page.set_viewport_size({"width": width, "height": height})
-                    page.wait_for_timeout(100)
-                    assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth + 1")
-                    assert page.locator("#compact-console").is_visible()
+                    page.wait_for_timeout(120)
+                    assert page.evaluate(
+                        "document.documentElement.scrollWidth <= window.innerWidth + 1")
+                    assert page.locator("#compact-console").count() == 0
                     assert page.locator("#system-log-open").is_visible()
+                    for device_id in (service["home"].id, service["lab"].id):
+                        page.locator("#device-select").select_option(device_id)
+                        page.wait_for_timeout(60)
+                        assert page.evaluate(
+                            "document.documentElement.scrollWidth <= window.innerWidth + 1")
                     _assert_all_popovers_in_viewport(page, width, height)
                     _open_popover(page, "monitoring").locator(
                         '[data-open="diagnostics"]').click()
@@ -538,7 +472,7 @@ def test_compact_console_themes_responsive_and_screenshots(tmp_path):
                         maxWidth: Math.max(...controls.map(n =>
                           Math.round(n.getBoundingClientRect().width))),
                         fontSize: parseFloat(getComputedStyle(
-                          document.querySelector('.compact-console .syslog-table')).fontSize),
+                          document.querySelector('.syslog-table')).fontSize),
                       };
                     }""")
                     assert compact_metrics["heights"] == [36], (width, compact_metrics)
@@ -547,64 +481,20 @@ def test_compact_console_themes_responsive_and_screenshots(tmp_path):
                         assert 12 <= compact_metrics["fontSize"] <= 13.5, (width, compact_metrics)
                     else:
                         assert 10 <= compact_metrics["fontSize"] <= 12.5, (width, compact_metrics)
-                    if width in (1920, 760, 420):
+                    if width in (1920, 960, 760, 420):
                         page.screenshot(path=f"/tmp/opencode/compact-nav-{width}.png",
                                         full_page=False)
                     page.locator("#system-log-panel").scroll_into_view_if_needed()
                     assert page.locator("#system-log-pause").is_visible()
                     assert page.locator("#system-log-search").is_visible()
                     assert page.locator("#system-log-storage").is_visible()
-                    if width in (1920, 760, 420):
+                    if width in (1920, 960, 760, 420):
                         page.wait_for_timeout(80)
                         page.screenshot(path=f"/tmp/opencode/compact-log-{width}.png",
                                         full_page=False)
                     if width == 420:
                         page.screenshot(path="/tmp/opencode/compact-responsive.png",
                                         full_page=False)
-                    page.locator("#compact-console").click()
-                    assert not page.evaluate("document.body.classList.contains('compact-console')")
-                    page.wait_for_timeout(100)
-                    assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth + 1")
-                    for selector in ("#system-log-export-csv", "#system-log-source",
-                                     "#system-log-start", "#system-log-clear"):
-                        assert page.locator(selector).is_visible(), selector
-                    original_table_font = page.evaluate(
-                        "parseFloat(getComputedStyle(document.querySelector('.syslog-table')).fontSize)")
-                    expected_original_font = 8.32 if width <= 700 else 8.96
-                    assert original_table_font == expected_original_font, (
-                        width, original_table_font)
-                    if width == 420:
-                        page.screenshot(path="/tmp/opencode/original-responsive.png",
-                                        full_page=False)
-                    page.locator("#compact-console").click()
-                assert not errors, errors
-            finally:
-                page.close()
-                context.close()
-                browser.close()
-    finally:
-        service["stop"]()
-
-
-def test_compact_console_without_native_popovers_uses_original_layout(tmp_path):
-    playwright = pytest.importorskip("playwright.sync_api")
-    service = _start_system_log_service(tmp_path, bulk_events=5)
-    try:
-        with playwright.sync_playwright() as tool:
-            browser = tool.chromium.launch()
-            context = browser.new_context(viewport={"width": 1000, "height": 800})
-            page = context.new_page()
-            page.add_init_script("delete HTMLElement.prototype.showPopover;")
-            errors = []
-            page.on("pageerror", lambda error: errors.append(str(error)))
-            try:
-                _open_log(page, service)
-                assert not page.evaluate("'showPopover' in HTMLElement.prototype")
-                assert page.locator("#compact-console").count() == 0
-                assert page.locator("#activity-open").is_visible()
-                assert page.locator("#system-log-export-csv").is_visible()
-                page.locator('button[data-open="diagnostics"]').click()
-                _close_drawer(page, "diagnostics")
                 assert not errors, errors
             finally:
                 page.close()

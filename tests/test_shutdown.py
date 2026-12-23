@@ -119,12 +119,15 @@ def test_shutdown_closes_websockets_flushes_log_and_survives_readers(tmp_path):
         readers = []
         cleaned = False
         try:
-            # Workers and EMS shadow are active before shutdown.
+            # Acquisition and independent EMS retention are active before shutdown;
+            # no live research recording runner is started by the service.
             deadline = time.monotonic() + 3.0
             while not transport.reads and time.monotonic() < deadline:
                 await asyncio.sleep(0.01)
             assert transport.reads
-            assert runtime.ems_runner is not None
+            assert runtime.ems_runner is None
+            assert runtime.ems_prune_task is not None
+            assert not hasattr(runtime, "ems_recording")
             # Multiple tabs of both live streams.
             for _ in range(2):
                 clients.append(await session.ws_connect(

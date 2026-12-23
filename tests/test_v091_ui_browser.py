@@ -5,6 +5,7 @@ from pathlib import Path
 
 import pytest
 
+from nav_helpers import open_drawer
 from test_acquisition_browser import acquisition_service, wait_for
 from test_internal_browser import internal_service
 from test_workspace_browser import open_viewer, workspace_service
@@ -45,7 +46,7 @@ def test_raw_internal_filter_and_device_switch_stale_loading(internal_service):
         page.locator("#device-select").select_option(device_id)
         page.locator("#footer-cycle").get_by_text("SYNTHETIC INTERNAL").wait_for(
             timeout=10000)
-        page.locator("[data-open=raw]").click()
+        open_drawer(page, "raw")
         page.locator("#raw-body").get_by_text("Loading stored raw blocks").wait_for()
         page.locator("#raw-body table").first.wait_for(timeout=10000)
         assert page.locator("#copy-raw").is_enabled()
@@ -69,7 +70,7 @@ def test_raw_internal_filter_and_device_switch_stale_loading(internal_service):
         hidden_text = page.locator("#raw-body").inner_text()
         assert "AC · block" not in hidden_text
         assert "No raw evidence loaded for selected device" in hidden_text
-        page.locator("[data-open=raw]").click()
+        open_drawer(page, "raw")
         page.locator("#raw-body").get_by_text("Loading stored raw blocks").wait_for()
         page.locator("#raw-body").get_by_text("No stored raw blocks").wait_for(
             timeout=10000)
@@ -119,7 +120,7 @@ def test_worker_absent_no_acquisition_poll_and_one_diagnostics_request(workspace
             ".internal-label").nth(1).get_attribute("title").lower()
         assert "operating-state code" in operating_title
         assert "distinct from connection" in operating_title
-        page.locator("[data-open=diagnostics]").click()
+        open_drawer(page, "diagnostics")
         page.locator("#diagnostics-body").get_by_text(
             "Requested acquisition", exact=False).wait_for(timeout=10000)
         diagnostics = page.locator("#diagnostics-body").inner_text().lower()
@@ -219,7 +220,7 @@ def test_copy_feedback_and_earlier_disabled_without_series(workspace_service):
             "Sample provenance copied", exact=False).wait_for()
         assert "selected" in page.evaluate("window.__copied")
         # Raw drawer copy disabled until loaded, then reports clipboard failure.
-        page.locator("[data-open=raw]").click()
+        open_drawer(page, "raw")
         page.locator("#raw-body table").first.wait_for(timeout=10000)
         assert page.locator("#copy-raw").is_enabled()
         page.evaluate("""() => {
@@ -273,7 +274,7 @@ def test_export_inline_validation_format_combo_and_network_error(workspace_servi
         downloads = []
         page.on("download", lambda download: downloads.append(download))
         open_viewer(page, workspace_service)
-        page.locator("[data-open=export]").click()
+        open_drawer(page, "export")
         form = page.locator("#export-form")
         status = page.locator("#export-status")
         jsonl = form.locator("select[name=format] option[value=jsonl]")
@@ -327,7 +328,7 @@ def test_export_vienna_local_download_contains_records_and_rejects_empty(
         downloads = []
         page.on("download", lambda download: downloads.append(download))
         open_viewer(page, workspace_service)
-        page.locator("[data-open=export]").click()
+        open_drawer(page, "export")
         form = page.locator("#export-form")
         form.wait_for()
         start_value = form.locator("input[name=start]").input_value()
@@ -379,9 +380,10 @@ def test_meter_note_mapping_preserves_source_distinction(chint_service):
         page = browser.new_page(viewport={"width": 1600, "height": 950})
         page.goto(url)
         page.locator("#device-select").select_option("inverter_home")
-        page.locator("#meter-summary").get_by_text("Synthetic fixture").wait_for(
-            timeout=10000)
-        page.locator("button[data-open=meter]").click()
+        page.wait_for_function(
+            "() => (document.getElementById('meter-summary')?.textContent || '')"
+            ".includes('Synthetic fixture')", timeout=10000)
+        open_drawer(page, "meter")
         page.locator("#meter-body").get_by_text(
             "SYNTHETIC EVIDENCE", exact=False).wait_for(timeout=10000)
         body = page.locator("#meter-body").inner_text()
@@ -510,8 +512,10 @@ def test_v091_smartphone_controls_visible_usable_and_labeled(workspace_service):
                   document.documentElement.clientWidth,
                 controls: Object.fromEntries(
                   ['#acquisition-toggle', '#history-pause', '#history-live',
-                   '#history-older', '#copy-sample', '[data-open=raw]',
-                   '[data-open=export]', '[data-open=settings]'].map(
+                   '#history-older', '#copy-sample',
+                   '[popovertarget="console-monitoring"]',
+                   '[popovertarget="console-tools"]',
+                   '[data-open=settings]'].map(
                     selector => [selector, box(selector)])),
                 labels: {
                   acquisition: document.querySelector('#acquisition-toggle').innerText.trim(),
@@ -535,7 +539,7 @@ def test_v091_smartphone_controls_visible_usable_and_labeled(workspace_service):
             assert layout["labels"]["older"] == "Earlier"
             # Export drawer remains usable and displays inline validation on a
             # narrow viewport without horizontal overflow.
-            page.locator("[data-open=export]").click()
+            open_drawer(page, "export")
             page.locator("#export-form").wait_for()
             form = page.locator("#export-form")
             form.locator("input[name=start]").fill("2026-12-15T11:00")
@@ -568,7 +572,7 @@ def test_v091_smartphone_controls_visible_usable_and_labeled(workspace_service):
             page.locator("[data-drawer=export] [data-close]").click()
             # Raw Internal filter remains reachable and returns a meaningful
             # empty state instead of an error on this fixture.
-            page.locator("[data-open=raw]").click()
+            open_drawer(page, "raw")
             page.locator("#raw-block").select_option("internal")
             page.locator("#raw-body").get_by_text(
                 "No stored internal blocks in this cycle").wait_for(timeout=10000)

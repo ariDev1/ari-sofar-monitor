@@ -1143,12 +1143,12 @@ function applyPanelState() {
   node.style.setProperty("--syslog-height", `${Math.round(state.height)}px`);
   const collapseButton = el("system-log-collapse");
   if (collapseButton) {
-    collapseButton.textContent = state.collapsed ? (compactLayout ? "Show log" : "Expand panel") : "Collapse";
+    collapseButton.textContent = state.collapsed ? "Show log" : "Collapse";
     collapseButton.setAttribute("aria-expanded", String(!state.collapsed));
   }
   const expandButton = el("system-log-expand");
   if (expandButton) {
-    expandButton.textContent = state.full ? "Restore size" : (compactLayout ? "Maximize" : "Expand");
+    expandButton.textContent = state.full ? "Restore size" : "Maximize";
     expandButton.setAttribute("aria-pressed", String(state.full));
   }
 }
@@ -1351,7 +1351,7 @@ function setupSystemLog() {
     if (event.target.open) loadStorageOverview();
   });
   document.addEventListener("keydown", event => {
-    if (event.key === "Escape" && state.full && (!compactLayout || !document.querySelector(".console-options:popover-open"))) {
+    if (event.key === "Escape" && state.full && !document.querySelector(".console-options:popover-open")) {
       state.full = false;
       applyPanelState();
       savePreferences();
@@ -1374,7 +1374,7 @@ function setupSystemLog() {
     applyPanelState();
     updateSummary();
   }
-  setupConsoleLayout();
+  setupCompactNavigation();
   state.healthTimer = setInterval(pollHealth, 30000);
   state.storageTimer = setInterval(() => {
     if (state.open && el("system-log-storage")?.open) loadStorageOverview();
@@ -1387,8 +1387,31 @@ export function openSystemLogPanel() {
 }
 export {setupSystemLog};
 
-// Presentation only. Move the original controls so their state and handlers survive.
-const layoutKey = "ari-sofar.compact-console.v1";
+function setupCompactNavigation() {
+  for (const button of document.querySelectorAll(".console-group-toggle[popovertarget]")) {
+    const menu = el(button.getAttribute("popovertarget"));
+    if (!menu) continue;
+    const position = () => {
+      const rect = button.getBoundingClientRect();
+      const width = menu.offsetWidth || menu.getBoundingClientRect().width;
+      const height = menu.offsetHeight || menu.getBoundingClientRect().height;
+      menu.style.left = Math.max(6, Math.min(rect.left, innerWidth - width - 6)) + "px";
+      menu.style.top = Math.max(6, Math.min(rect.bottom + 4, innerHeight - height - 6)) + "px";
+    };
+    menu.addEventListener("toggle", () => {
+      if (!menu.matches(":popover-open")) return;
+      position();
+      requestAnimationFrame(position);
+    });
+    menu.addEventListener("click", event => {
+      if (event.target.closest("button")) menu.hidePopover();
+    });
+  }
+  el("activity-open")?.addEventListener("click", () => {
+    if (state.full) toggleFull();
+  }, true);
+}
+
 const TECHNICAL_PHRASES = {
   REFUSED_PRECONDITIONS_NOT_SATISFIED: "Preconditions not satisfied",
   REFUSED_AUTHORIZATION_REQUIRED: "Authorization required",
@@ -1413,7 +1436,6 @@ const TECHNICAL_PHRASES = {
   RESTORATION_UNCERTAIN: "Restoration uncertain",
   RESTORED_AND_VERIFIED: "Restored and verified",
 };
-let compactLayout = false;
 function humanizeTechnicalMessage(raw) {
   let text = String(raw || "").trim();
   if (!text) return "";
@@ -1448,98 +1470,8 @@ function humanizeTechnicalMessage(raw) {
 }
 function consoleText(event) {
   const raw = event.message || event.event_type || "";
-  if (!compactLayout) return raw;
   if (/^Observed Passive schedul(e|ing block) changed: \{/.test(raw))
     return raw.split(":")[0] + " · Select for values";
   return humanizeTechnicalMessage(raw)
     .replace(/ \((?:\w+: None → None(?:, )?)+\)$/, "");
-}
-
-function setupConsoleLayout() {
-  const nav = document.querySelector(".utility-controls");
-  if (!nav || !("showPopover" in HTMLElement.prototype)) return;
-  const toggle = document.createElement("button");
-  toggle.type = "button";
-  toggle.id = "compact-console";
-  toggle.textContent = "Compact";
-  toggle.title = "Toggle compact navigation and log controls";
-  nav.append(toggle);
-  const undo = [];
-  function move(node, parent, before = null) {
-    const marker = document.createComment("original position");
-    node.before(marker);
-    parent.insertBefore(node, before);
-    undo.push(() => marker.replaceWith(node));
-  }
-  function group(label, nodes, {nav = false, secondary = ""} = {}) {
-    nodes = nodes.filter(Boolean);
-    if (!nodes.length) return;
-    const button = document.createElement("button");
-    button.type = "button";
-    button.title = `${label} options`;
-    if (nav) {
-      button.className = "utility-button console-group-toggle";
-      const small = document.createElement("small");
-      small.textContent = label + " ▾";
-      const strong = document.createElement("strong");
-      strong.textContent = secondary;
-      button.append(small, strong);
-    } else {
-      button.textContent = label + " ▾";
-    }
-    const menu = document.createElement("div");
-    menu.popover = "auto";
-    menu.className = "console-options";
-    menu.id = "console-" + label.toLowerCase();
-    nodes[0].before(button, menu);
-    button.setAttribute("popovertarget", menu.id);
-    nodes.forEach(node => move(node, menu));
-    menu.addEventListener("toggle", () => {
-      if (!menu.matches(":popover-open")) return;
-      const rect = button.getBoundingClientRect();
-      menu.style.left = Math.max(6, Math.min(rect.left, innerWidth - menu.offsetWidth - 6)) + "px";
-      menu.style.top = Math.max(6, Math.min(rect.bottom + 4, innerHeight - menu.offsetHeight - 6)) + "px";
-    });
-    menu.addEventListener("click", e => {
-      if (e.target.closest("button")) menu.hidePopover();
-    });
-    undo.unshift(() => { button.remove(); menu.remove(); });
-  }
-  function apply(enabled) {
-    compactLayout = enabled;
-    document.body.classList.toggle("compact-console", enabled);
-    toggle.setAttribute("aria-pressed", String(enabled));
-    const logButtonLabel = el("system-log-open")?.querySelector("small");
-    if (logButtonLabel)
-      logButtonLabel.textContent = enabled ? "Log" : "System Log";
-    if (enabled) {
-      const action = key => nav.querySelector('[data-open="' + key + '"]');
-      group("Monitoring", ["research-recording", "diagnostics", "energy-counters", "meter"].map(action),
-        {nav: true, secondary: "Recording · Diagnostics · Energy · Meter"});
-      group("Tools", ["raw", "export"].map(action),
-        {nav: true, secondary: "Raw · Export"});
-      const activity = el("activity-open");
-      const logActions = document.querySelector(".syslog-head-actions");
-      if (activity && logActions)
-        move(activity, logActions, el("system-log-collapse"));
-      const log = id => el("system-log-" + id);
-      group("Filters", ["source", "start", "end"].map(id => log(id)?.closest("label")));
-      group("More", ["clear", "refresh", "load-older", "copy-event", "copy-entries"].map(log));
-      group("Export", ["export-txt", "export-csv", "export-jsonl"].map(log));
-    } else {
-      while (undo.length) undo.pop()();
-    }
-    applyPanelState();
-    if (state.open) renderAll("top");
-  }
-  let saved = false;
-  try { saved = localStorage.getItem(layoutKey) === "1"; } catch {}
-  apply(saved);
-  toggle.addEventListener("click", () => {
-    apply(!compactLayout);
-    try { localStorage.setItem(layoutKey, compactLayout ? "1" : "0"); } catch {}
-  });
-  el("activity-open").addEventListener("click", () => {
-    if (compactLayout && state.full) toggleFull();
-  }, true);
 }

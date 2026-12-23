@@ -126,28 +126,12 @@ class EmsConfig:
     devices: dict[str, EmsDeviceConfig] = field(default_factory=dict)
     strategies: dict[str, dict[str, Any]] = field(default_factory=dict)
     config_path: str | None = None
-    recording_mode: str = "automatic"
     regulation: SupervisedRegulationConfig = field(
         default_factory=SupervisedRegulationConfig)
-
-    def __post_init__(self) -> None:
-        if self.recording_mode not in ("automatic", "manual"):
-            raise ValueError(
-                "ems.recording_mode must be 'automatic' or 'manual'")
 
     @property
     def effective_mode(self) -> str:
         return "shadow" if self.enabled and self.mode == "shadow" else "disabled"
-
-    @property
-    def automatic_recording(self) -> bool:
-        return (self.recording_mode == "automatic" and
-                self.enabled and self.effective_mode == "shadow")
-
-    @property
-    def recording_supported(self) -> bool:
-        return (self.enabled and self.effective_mode == "shadow" and
-                bool(self.database))
 
     @property
     def active_devices(self) -> dict[str, EmsDeviceConfig]:
@@ -171,8 +155,7 @@ def default_disabled_config() -> EmsConfig:
     limits = EmsLimits(max_charge_w=1, max_discharge_w=1,
                        max_grid_import_w=1, max_grid_export_w=1)
     return EmsConfig(enabled=False, mode="disabled", decision_interval_s=1.0,
-                     database=None, retention_hours=168.0, limits=limits,
-                     recording_mode="manual")
+                     database=None, retention_hours=168.0, limits=limits)
 
 
 def _parse_limits(raw: Any) -> EmsLimits:
@@ -370,6 +353,9 @@ def load_ems_config(path: str | Path) -> EmsConfig:
     raw = data.get("ems")
     if not isinstance(raw, dict):
         raise ValueError("EMS configuration requires an [ems] table")
+    # ``recording_mode`` belonged to the removed EMS research recording
+    # feature. It remains accepted and ignored so existing production-compatible
+    # private configurations continue to load unchanged.
     allowed = {"enabled", "mode", "decision_interval_s", "database",
                "retention_hours", "recording_mode", "limits", "validation",
                "devices", "strategies", "regulation"}
@@ -393,11 +379,6 @@ def load_ems_config(path: str | Path) -> EmsConfig:
     database = str(resolve_config_path(path, database_raw))
     retention = _number(raw.get("retention_hours", 168.0),
                         "ems.retention_hours", positive=True, maximum=24 * 365 * 10)
-    recording_mode = raw.get("recording_mode", "automatic")
-    if not isinstance(recording_mode, str) or recording_mode not in (
-            "automatic", "manual"):
-        raise ValueError(
-            "ems.recording_mode must be 'automatic' or 'manual'")
     limits = _parse_limits(raw.get("limits"))
     validation = _parse_validation(raw.get("validation"))
     regulation = _parse_regulation(raw.get("regulation"))
@@ -450,8 +431,7 @@ def load_ems_config(path: str | Path) -> EmsConfig:
         enabled=enabled, mode=mode, decision_interval_s=decision_interval,
         database=database, retention_hours=retention, limits=limits,
         validation=validation, devices=devices, strategies=strategies,
-        config_path=str(path), recording_mode=recording_mode,
-        regulation=regulation)
+        config_path=str(path), regulation=regulation)
 
 
 def validate_ems_database_separation(config: EmsConfig, production_database: str | Path) -> None:

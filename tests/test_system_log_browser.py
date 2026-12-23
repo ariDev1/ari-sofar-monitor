@@ -108,6 +108,14 @@ def _open_log(page, service):
         state="visible", timeout=15000)
 
 
+def _open_log_popover(page, name):
+    menu = page.locator(f"#console-{name}")
+    if menu.is_hidden():
+        page.locator(f'[popovertarget="console-{name}"]').click()
+    menu.wait_for(state="visible", timeout=5000)
+    return menu
+
+
 def test_system_log_displays_specific_command_refusal_reason(tmp_path):
     playwright = pytest.importorskip("playwright.sync_api")
     from ari_sofar.control.system_log import _map_activity_event
@@ -208,7 +216,10 @@ def test_system_log_dock_live_filters_details_copy_exports_and_controls(tmp_path
                     page.locator("#system-log-rows").inner_text()
                 assert page.locator("#system-log-rows .syslog-row").count() == 250
                 assert "Bulk historical event" in page.locator("#system-log-rows").inner_text()
-                assert page.locator("#system-log-load-older").is_enabled()
+                more = _open_log_popover(page, "more")
+                assert more.locator("#system-log-load-older").is_enabled()
+                page.keyboard.press("Escape")
+                more.wait_for(state="hidden", timeout=5000)
 
                 # Selecting one event opens full structured details.
                 row = page.locator("#system-log-rows .syslog-row",
@@ -232,7 +243,8 @@ def test_system_log_dock_live_filters_details_copy_exports_and_controls(tmp_path
                     value: {writeText: async text => { window.__copied.push(text); }},
                   });
                 }""")
-                page.locator("#system-log-copy-event").click()
+                _open_log_popover(page, "more").locator(
+                    "#system-log-copy-event").click()
                 page.wait_for_function(
                     "() => window.__copied.length === 1", timeout=5000)
                 copied = json.loads(page.evaluate("() => window.__copied[0]"))
@@ -240,7 +252,8 @@ def test_system_log_dock_live_filters_details_copy_exports_and_controls(tmp_path
                 second = page.locator("#system-log-rows .syslog-row",
                                       has_text="Solarman response timeout").first
                 second.click(modifiers=["Control"])
-                page.locator("#system-log-copy-entries").click()
+                _open_log_popover(page, "more").locator(
+                    "#system-log-copy-entries").click()
                 page.wait_for_function(
                     "() => window.__copied.length === 2", timeout=5000)
                 entries = json.loads(page.evaluate("() => window.__copied[1]"))
@@ -282,22 +295,25 @@ def test_system_log_dock_live_filters_details_copy_exports_and_controls(tmp_path
                         rows.every(row => row.dataset.category === 'communication');
                     }""", timeout=10000)
                 page.locator("#system-log-category").select_option("")
-                page.locator("#system-log-source").select_option("Solarman")
+                filters = _open_log_popover(page, "filters")
+                filters.locator("#system-log-source").select_option("Solarman")
                 page.wait_for_function(
                     """() => {
                       const rows = [...document.querySelectorAll('#system-log-rows .syslog-row')];
                       return rows.length === 1 && rows[0].textContent.includes('Solarman');
                     }""", timeout=10000)
-                page.locator("#system-log-source").select_option("")
+                filters.locator("#system-log-source").select_option("")
                 # Time-range selection uses local inputs and filters persisted history.
-                page.locator("#system-log-start").fill("2099-01-01T00:00:00.000")
+                filters.locator("#system-log-start").fill("2099-01-01T00:00:00.000")
                 page.wait_for_function(
                     """() => document.querySelectorAll('#system-log-rows .syslog-row').length === 0""",
                     timeout=10000)
-                page.locator("#system-log-start").fill("")
+                filters.locator("#system-log-start").fill("")
                 page.wait_for_function(
                     """() => document.querySelectorAll('#system-log-rows .syslog-row').length > 0""",
                     timeout=10000)
+                page.keyboard.press("Escape")
+                filters.wait_for(state="hidden", timeout=5000)
                 page.locator("#system-log-severity-filter summary").click()
                 debug_box = page.locator(
                     '#system-log-severities input[data-severity="DEBUG"]')
@@ -309,6 +325,7 @@ def test_system_log_dock_live_filters_details_copy_exports_and_controls(tmp_path
                 page.wait_for_function(
                     """() => !(document.getElementById('system-log-rows')?.textContent || '')
                       .includes('DEBUG diagnostic event')""", timeout=10000)
+                page.locator("#system-log-severity-filter summary").click()
 
                 # Pause display keeps backend recording but holds rendering until resume.
                 page.locator("#system-log-pause").click()
@@ -364,17 +381,20 @@ def test_system_log_dock_live_filters_details_copy_exports_and_controls(tmp_path
                 assert page.locator("#system-log-pending").is_hidden()
 
                 # Clear visible log only clears browser rows; reload restores stored history.
-                page.locator("#system-log-clear").click()
+                _open_log_popover(page, "more").locator(
+                    "#system-log-clear").click()
                 assert page.locator("#system-log-rows .syslog-row").count() == 0
                 assert page.locator("#system-log-empty").is_visible()
-                page.locator("#system-log-refresh").click()
+                _open_log_popover(page, "more").locator(
+                    "#system-log-refresh").click()
                 page.wait_for_function(
                     """() => (document.getElementById('system-log-rows')?.textContent || '')
                       .includes('Synthetic system started')""", timeout=10000)
 
                 # Historical loading via Load older.
                 rows_before = page.locator("#system-log-rows .syslog-row").count()
-                page.locator("#system-log-load-older").click()
+                _open_log_popover(page, "more").locator(
+                    "#system-log-load-older").click()
                 page.wait_for_function(
                     """count => document.querySelectorAll('#system-log-rows .syslog-row').length > count""",
                     arg=rows_before, timeout=10000)
@@ -387,17 +407,20 @@ def test_system_log_dock_live_filters_details_copy_exports_and_controls(tmp_path
                     """() => document.querySelectorAll('#system-log-rows .syslog-row').length > 0""",
                     timeout=10000)
                 with page.expect_download(timeout=15000) as txt_download:
-                    page.locator("#system-log-export-txt").click()
+                    _open_log_popover(page, "export").locator(
+                        "#system-log-export-txt").click()
                 txt_text = Path(txt_download.value.path()).read_text()
                 assert "Synthetic system started" not in txt_text or "UTC" in txt_text
                 assert "+00:00" in txt_text
                 with page.expect_download(timeout=15000) as csv_download:
-                    page.locator("#system-log-export-csv").click()
+                    _open_log_popover(page, "export").locator(
+                        "#system-log-export-csv").click()
                 csv_text = Path(csv_download.value.path()).read_text()
                 assert csv_text.splitlines()[0].startswith("timestamp_utc,")
                 assert "'=SUM(1,1) formula-like message" in csv_text
                 with page.expect_download(timeout=15000) as jsonl_download:
-                    page.locator("#system-log-export-jsonl").click()
+                    _open_log_popover(page, "export").locator(
+                        "#system-log-export-jsonl").click()
                 jsonl_text = Path(jsonl_download.value.path()).read_text()
                 records = [json.loads(line) for line in jsonl_text.splitlines() if line]
                 assert records and all("timestamp_utc" in item for item in records)
@@ -467,9 +490,12 @@ def test_system_log_dock_live_filters_details_copy_exports_and_controls(tmp_path
                 assert "No archives, backups or measurement exports" in storage_text
                 page.locator("#system-log-storage > summary").click()
 
-                # Existing workspace + Activity Log remain functional.
+                # Existing workspace + Activity Log remain functional (Activity
+                # Log is docked in the Log header in compact navigation).
                 page.locator("#system-log-close").click()
                 assert page.locator("#ac-matrices").is_visible()
+                page.locator("#system-log-open").click()
+                page.locator("#system-log-panel").wait_for(state="visible", timeout=5000)
                 page.locator("#activity-open").click()
                 page.locator('[data-drawer="activity"]').wait_for(
                     state="visible", timeout=10000)
@@ -593,7 +619,7 @@ def test_system_log_themes_keyboard_responsive_and_large_volume(tmp_path):
         service["stop"]()
 
 
-def test_compact_log_preserves_controls_and_classic_layout(tmp_path):
+def test_compact_log_preserves_controls_and_navigation(tmp_path):
     playwright = pytest.importorskip("playwright.sync_api")
     service = _start_system_log_service(tmp_path, bulk_events=20)
     try:
@@ -603,10 +629,9 @@ def test_compact_log_preserves_controls_and_classic_layout(tmp_path):
             errors = []
             page.on("pageerror", lambda exc: errors.append(str(exc)))
             _open_log(page, service)
-            page.evaluate("window.originalActivity = document.querySelector('#activity-open')")
             for width in (1440, 420):
                 page.set_viewport_size({"width": width, "height": 900})
-                page.locator("#compact-console").click()
+                assert page.locator("#compact-console").count() == 0
                 for name in ("monitoring", "tools", "filters", "more", "export"):
                     page.locator(f'[popovertarget="console-{name}"]').click()
                     menu = page.locator(f"#console-{name}")
@@ -621,10 +646,10 @@ def test_compact_log_preserves_controls_and_classic_layout(tmp_path):
                 drawer = page.locator('[data-drawer="activity"]')
                 drawer.wait_for(state="visible")
                 drawer.locator("[data-close]").click()
-                page.locator("#compact-console").click()
-                assert page.evaluate("originalActivity === document.querySelector('nav #activity-open')")
-                assert page.locator(".console-options").count() == 0
-                assert page.locator("#system-log-export-csv").is_visible()
+                export = _open_log_popover(page, "export")
+                assert export.locator("#system-log-export-csv").is_visible()
+                page.keyboard.press("Escape")
+                export.wait_for(state="hidden")
             assert not errors
             browser.close()
     finally:

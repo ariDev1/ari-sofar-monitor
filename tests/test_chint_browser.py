@@ -9,6 +9,7 @@ from aiohttp import web
 from ari_sofar.catalogue import load_catalogue
 from ari_sofar.chint.read import MeterReadQueries
 from ari_sofar.web.application import create_app
+from nav_helpers import open_drawer
 
 ROOT = Path(__file__).parents[1]
 
@@ -67,9 +68,10 @@ def test_browser_chint_synthetic_meter_evidence(chint_service):
         page.locator("#device-select").select_option("inverter_home")
         page.locator("#footer-cycle").get_by_text("Home installation", exact=False).wait_for(
             timeout=20000)
-        page.locator("#meter-summary").get_by_text("Synthetic fixture").wait_for(
-            timeout=10000)
-        page.locator("button[data-open=meter]").click()
+        page.wait_for_function(
+            "() => (document.getElementById('meter-summary')?.textContent || '')"
+            ".includes('Synthetic fixture')", timeout=10000)
+        open_drawer(page, "meter")
         page.locator("#meter-body").get_by_text(
             "SYNTHETIC EVIDENCE", exact=False).wait_for(timeout=10000)
         body = page.locator("#meter-body").text_content()
@@ -118,7 +120,7 @@ def test_browser_chint_synthetic_meter_evidence(chint_service):
         page.locator("#device-select").select_option("inverter_lab")
         page.locator("#footer-cycle").get_by_text("Laboratory installation", exact=False).wait_for(
             timeout=20000)
-        page.locator("button[data-open=meter]").click()
+        open_drawer(page, "meter")
         page.locator("#meter-body").get_by_text(
             "SYNTHETIC EVIDENCE", exact=False).wait_for(timeout=10000)
         assert "chint_lab_synthetic" in page.locator("#meter-body").text_content()

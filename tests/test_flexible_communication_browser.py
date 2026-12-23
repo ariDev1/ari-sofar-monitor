@@ -15,6 +15,7 @@ from ari_sofar.acquisition import acquire_cycle
 from ari_sofar.devices import Settings, load_settings
 from ari_sofar.storage import Store
 from ari_sofar.web.application import create_app
+from nav_helpers import open_drawer
 from test_modbus_rtu_integration import BASE_CATALOGUE, WORDS, SimpleWordTransport
 from test_workspace_browser import open_viewer
 
@@ -162,7 +163,7 @@ def test_browser_communication_section_and_themes(flexible_communication_service
             page.locator("#theme-toggle").click()
             assert page.evaluate("document.documentElement.dataset.theme") == theme
             assert "Communication interfaces" in overview
-        page.locator("[data-open=diagnostics]").click()
+        open_drawer(page, "diagnostics")
         page.locator("#diagnostics-body").get_by_text(
             "Communication interfaces", exact=False).wait_for(timeout=10000)
         diagnostics = page.locator("#diagnostics-body").inner_text()

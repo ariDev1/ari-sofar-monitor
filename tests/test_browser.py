@@ -15,6 +15,7 @@ from ari_sofar.devices import get_device, load_settings, Settings
 from ari_sofar.measurements import BlockResult
 from ari_sofar.storage import Store
 from ari_sofar.web.application import create_app
+from nav_helpers import open_drawer
 
 ROOT = Path(__file__).parents[1]
 
@@ -198,7 +199,7 @@ def test_browser_extended_diagnostics_and_device_energy(browser_service):
         page.get_by_text("CTDisconnect", exact=False).first.wait_for(timeout=5000)
         page.get_by_text("MeterCommFault", exact=False).first.wait_for(timeout=5000)
         page.locator("[data-drawer=device] [data-close]").click()
-        page.locator("[data-open=energy-counters]").click()
+        open_drawer(page, "energy-counters")
         page.get_by_text("Device-reported energy statistics", exact=False).first.wait_for(
             timeout=5000)
         # Level A summary: engineering label and value are visible by default.
@@ -258,7 +259,7 @@ def test_browser_signed_samples_drawers_device_isolation_and_pause(browser_servi
             arg=selected_before)
         assert page.locator("#sample-details").inner_text() != selected_before
         assert "provisional" in selected_before
-        page.locator("[data-open=raw]").click()
+        open_drawer(page, "raw")
         page.locator("[data-drawer=raw] .raw-table").first.wait_for()
         assert page.locator("[data-drawer=raw] .raw-table").first.get_by_text("Unmapped").count() > 0
         page.keyboard.press("Escape")
@@ -302,7 +303,7 @@ def test_browser_auxiliary_drawers_remain_read_only_without_snapshots(browser_se
         assert "SYNTHETICONLY1" not in page.locator("#settings-body").inner_text()
         assert page.locator("#acquisition-state").inner_text() == "Not running"
         page.locator("[data-drawer=settings] [data-close]").click()
-        page.locator("[data-open=energy-counters]").click()
+        open_drawer(page, "energy-counters")
         page.locator("#energy-counters-body").get_by_text("Stored snapshot status · no device request").wait_for()
         page.locator("#energy-refresh").click()
         increment = page.locator("#energy-counters-body .aux-increment").first
@@ -965,7 +966,7 @@ def test_browser_v033_channel_integrity_and_full_viewer(browser_service):
         for drawer, selector in (("device", "#device-body"),
                                  ("raw", "[data-drawer=raw] .raw-table"),
                                  ("energy-counters", "#energy-counters-body")):
-            page.locator(f"[data-open={drawer}]").click()
+            open_drawer(page, drawer)
             page.locator(selector).first.wait_for()
             page.keyboard.press("Escape")
         page.locator("#device-select").select_option("synthetic_b")

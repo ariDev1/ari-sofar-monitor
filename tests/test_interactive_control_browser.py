@@ -13,6 +13,7 @@ from aiohttp import web
 
 from ari_sofar.ems.simulator import encode_passive_setpoints
 from ari_sofar.web.keys import RUNTIME
+from nav_helpers import open_drawer
 from test_unbalanced_support_physical import (
     DummyOwnership, FakeSchedulePhysicalClient, RecordingAcquisitionControl,
     _gateway_status_rules, _make_physical_service,
@@ -571,7 +572,7 @@ def test_integrated_control_passive_schedule_breach_and_restore_simulated(tmp_pa
                 assert "150" in page.locator("#control-gdes-verified").inner_text()
                 assert "differs" in page.locator("#control-restoration-state").inner_text()
                 # Technical timing is moved into the Diagnostics utility.
-                page.locator('button[data-open="diagnostics"]').click()
+                open_drawer(page, "diagnostics")
                 page.locator('[data-drawer="diagnostics"]').wait_for(state="visible", timeout=10000)
                 page.locator("#control-technical-diagnostics summary").wait_for(
                     state="visible", timeout=10000)
@@ -1901,7 +1902,7 @@ def test_refusal_feedback_is_concise_and_diagnostics_keep_technical_evidence(tmp
                 assert "Gateway support unavailable" in note
                 assert "REFUSED_" not in note
                 assert fake_client.writes == []
-                page.locator('button[data-open="diagnostics"]').click()
+                open_drawer(page, "diagnostics")
                 page.locator('[data-drawer="diagnostics"]').wait_for(
                     state="visible", timeout=10000)
                 page.locator("#control-technical-diagnostics summary").wait_for(

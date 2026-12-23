@@ -509,7 +509,7 @@ def test_browser_operator_failed_or_uncertain_outcome_blocks_new_apply(tmp_path)
         service["stop"]()
 
 
-def _assert_status_bar_geometry(page, width, theme, compact):
+def _assert_status_bar_geometry(page, width, theme):
     metrics = page.evaluate("""() => {
       const band = document.querySelector('#control-operator-bar');
       const panel = document.querySelector('#inverter-control-panel');
@@ -593,31 +593,31 @@ def _assert_status_bar_geometry(page, width, theme, compact):
         state: document.getElementById('control-operator-bar')?.dataset.operatorState,
       };
     }""")
-    assert metrics["state"] == "restoration_only", (width, theme, compact, metrics)
-    assert metrics["bandOverflowX"] <= 1, (width, theme, compact, metrics)
-    assert metrics["panelOverflowX"] <= 1, (width, theme, compact, metrics)
-    assert metrics["pageOverflowX"] <= 1, (width, theme, compact, metrics)
-    assert not metrics["overlapsFound"], (width, theme, compact, metrics)
-    assert not metrics["outside"], (width, theme, compact, metrics)
-    assert not metrics["clipped"], (width, theme, compact, metrics)
-    assert metrics["rowsOrdered"], (width, theme, compact, metrics)
-    assert metrics["responseVisible"], (width, theme, compact, metrics)
-    assert metrics["responsePlots"] >= 1, (width, theme, compact, metrics)
+    assert metrics["state"] == "restoration_only", (width, theme, metrics)
+    assert metrics["bandOverflowX"] <= 1, (width, theme, metrics)
+    assert metrics["panelOverflowX"] <= 1, (width, theme, metrics)
+    assert metrics["pageOverflowX"] <= 1, (width, theme, metrics)
+    assert not metrics["overlapsFound"], (width, theme, metrics)
+    assert not metrics["outside"], (width, theme, metrics)
+    assert not metrics["clipped"], (width, theme, metrics)
+    assert metrics["rowsOrdered"], (width, theme, metrics)
+    assert metrics["responseVisible"], (width, theme, metrics)
+    assert metrics["responsePlots"] >= 1, (width, theme, metrics)
     if width >= 960:
         assert 80 <= metrics["bandHeight"] <= 105, (
-            width, theme, compact, metrics)
+            width, theme, metrics)
     else:
-        assert metrics["bandHeight"] < 260, (width, theme, compact, metrics)
+        assert metrics["bandHeight"] < 260, (width, theme, metrics)
     assert metrics["stateColor"] == metrics["warningRgb"], (
-        width, theme, compact, metrics)
+        width, theme, metrics)
     assert metrics["badgeColor"] == metrics["warningRgb"], (
-        width, theme, compact, metrics)
+        width, theme, metrics)
     assert metrics["labelSize"] >= 8.0, metrics
     assert metrics["valueSize"] >= 9.0, metrics
     assert metrics["badgeSize"] >= 8.5, metrics
 
 
-def test_browser_operator_bar_original_and_compact_themes_widths_and_response(tmp_path):
+def test_browser_operator_bar_compact_themes_widths_and_response(tmp_path):
     playwright = pytest.importorskip("playwright.sync_api")
     service = _start_control_service(tmp_path, with_template=True)
     try:
@@ -650,26 +650,20 @@ def test_browser_operator_bar_original_and_compact_themes_widths_and_response(tm
                     '#control-response-plots .response-plot').length >= 1""",
                     timeout=15000)
 
+                assert page.locator("#compact-console").count() == 0
                 for width in (420, 760, 960, 1440, 1920):
                     page.set_viewport_size({"width": width, "height": 1000})
-                    for compact in (False, True):
-                        is_compact = page.evaluate(
-                            "document.body.classList.contains('compact-console')")
-                        if is_compact != compact:
-                            page.locator("#compact-console").click()
-                        assert page.evaluate(
-                            "document.body.classList.contains('compact-console')") == compact
-                        for theme in ("dark", "light", "instrument"):
-                            page.evaluate("""theme => {
-                              for (let n = 0; n < 4 &&
-                                   document.documentElement.dataset.theme !== theme; n++)
-                                document.querySelector('#theme-toggle').click();
-                            }""", theme)
-                            page.wait_for_function(
-                                "theme => document.documentElement.dataset.theme === theme",
-                                arg=theme, timeout=3000)
-                            page.wait_for_timeout(80)
-                            _assert_status_bar_geometry(page, width, theme, compact)
+                    for theme in ("dark", "light", "instrument"):
+                        page.evaluate("""theme => {
+                          for (let n = 0; n < 4 &&
+                               document.documentElement.dataset.theme !== theme; n++)
+                            document.querySelector('#theme-toggle').click();
+                        }""", theme)
+                        page.wait_for_function(
+                            "theme => document.documentElement.dataset.theme === theme",
+                            arg=theme, timeout=3000)
+                        page.wait_for_timeout(80)
+                        _assert_status_bar_geometry(page, width, theme)
                 assert not errors, errors
             finally:
                 page.close()

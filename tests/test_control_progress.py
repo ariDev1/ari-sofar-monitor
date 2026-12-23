@@ -111,7 +111,7 @@ def test_progress_stays_live_during_blocked_frame_query(tmp_path, monkeypatch):
             _open_control_workspace(page, service)
             _authorize_ui(page)
             assert "remaining" in page.locator("#control-session-state").inner_text()
-            page.locator("#compact-console").click()
+            assert page.locator("#compact-console").count() == 0
             posts = []
             page.on("request", lambda request: posts.append(request.url)
                     if request.method == "POST" and request.url.endswith("/control/apply")
@@ -188,7 +188,6 @@ def test_live_progress_and_order(tmp_path, monkeypatch):
             _authorize_ui(page)
             other = browser.new_page(viewport={"width": 960, "height": 1024})
             _open_control_workspace(other, service)
-            other.locator("#compact-console").click()
             monkeypatch.setattr(manager, "_physical_preflight", preflight)
             monkeypatch.setattr(manager, "_request_control_acquisition", refreshing)
             monkeypatch.setattr(client, "readback", delayed_read)
@@ -214,7 +213,6 @@ def test_live_progress_and_order(tmp_path, monkeypatch):
             _open_control_workspace(other, service)
             expect(other, "Refreshing required measurements")
             assert other.locator("#control-restore-finish").is_disabled()
-            other.locator("#compact-console").click()
             for tab in (page, other):
                 for theme in ("light", "instrument", "dark"):
                     tab.evaluate("""theme => {
