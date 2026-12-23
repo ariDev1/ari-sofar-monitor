@@ -132,6 +132,41 @@ def _authorize_ui(page, *, max_commands="8", duration="20"):
         timeout=20000)
 
 
+def _select_mode(page, mode):
+    segment = page.locator(f"#control-mode-segment-{mode}")
+    segment.click()
+    page.wait_for_function(
+        """mode => document.getElementById(`control-mode-segment-${mode}`)
+            ?.getAttribute('aria-checked') === 'true'""",
+        arg=str(mode), timeout=5000)
+
+
+def _open_advanced(page):
+    details = page.locator("#control-advanced")
+    if not details.evaluate("element => element.open"):
+        page.locator("#control-advanced > summary").click()
+        page.wait_for_function(
+            "() => document.getElementById('control-advanced')?.open === true",
+            timeout=5000)
+    return details
+
+
+def _apply_control(page, *, confirm=False):
+    if confirm:
+        page.once("dialog", lambda dialog: dialog.accept())
+    page.locator("#control-apply-changes").click()
+
+
+def _open_research(page):
+    details = page.locator("#control-research-details")
+    if not details.evaluate("element => element.open"):
+        page.locator("#control-research-details > summary").click()
+        page.wait_for_function(
+            "() => document.getElementById('control-research-details')?.open === true",
+            timeout=5000)
+    return details
+
+
 def _refresh_control_evidence_timestamps(production, device_id):
     now = datetime.now(timezone.utc).isoformat()
     with sqlite3.connect(production) as db:
@@ -169,14 +204,18 @@ def test_integrated_control_quantitative_criteria_workflow_and_warning_hierarchy
                 # Passive scheduling collapses completely in Self-use instead of
                 # reserving an empty adaptive-grid column.
                 assert page.locator("#control-schedule-block").is_hidden()
+                assert not page.locator("#control-advanced").evaluate("e => e.open")
                 mode_box = page.locator("#control-settings-card").bounding_box()
+                advanced_box = page.locator("#control-advanced").bounding_box()
+                # Operating mode is the first control; advanced controls follow it.
+                assert mode_box["y"] < advanced_box["y"]
+                _open_advanced(page)
                 remote_box = page.locator("#control-remote-block").bounding_box()
-                # Operating mode is the first control; AC regulation follows it.
-                assert mode_box["y"] < remote_box["y"]
                 assert remote_box["width"] > 400
 
                 _authorize_ui(page)
                 page.wait_for_timeout(400)
+                _open_research(page)
                 phases = page.locator("#control-workflow .control-phase")
                 assert phases.count() == 5
                 phase_text = page.locator("#control-workflow").inner_text()
@@ -229,17 +268,18 @@ def test_integrated_control_quantitative_criteria_workflow_and_warning_hierarchy
                 assert "power base not established" in actual_q.lower()
                 assert "10 kVA" not in actual_q and "assumes" not in actual_q
 
-                # Fine 0.1 % resolution validation and proposed/verified target.
+                # Fine 0.1 % resolution validation and desired/verified target.
+                _open_advanced(page)
                 page.locator("#control-remote-value").fill("0.15")
                 page.locator("#control-remote-value").dispatch_event("input")
-                page.locator("#control-remote-apply").click()
                 page.wait_for_function("""() => /resolution is 0.1 %/.test(
-                    document.getElementById('control-message')?.textContent || '')""",
+                    document.getElementById('control-apply-reason')?.textContent || '')""",
                     timeout=5000)
+                assert page.locator("#control-apply-changes").is_disabled()
                 assert service["fake_client"].writes == []
                 page.locator("#control-remote-value").fill("-2.3")
                 page.locator("#control-remote-value").dispatch_event("input")
-                page.wait_for_function("""() => /Proposed Q target.*-2.3 %/.test(
+                page.wait_for_function("""() => /Desired Q target.*-2.3 %/.test(
                     document.getElementById('control-remote-proposed')?.textContent || '')""",
                     timeout=5000)
                 page.locator("#control-remote-technical > summary").click()
@@ -248,7 +288,7 @@ def test_integrated_control_quantitative_criteria_workflow_and_warning_hierarchy
                     "#control-remote-technical-body").inner_text()
                 _refresh_control_evidence_timestamps(service["production"],
                                                      service["home"].id)
-                page.locator("#control-remote-apply").click()
+                _apply_control(page)
                 page.wait_for_function("""() => /Reactive Q -2.3 % applied and verified/.test(
                     document.getElementById('control-message')?.textContent || '')""",
                     timeout=25000)
@@ -382,15 +422,24 @@ def test_integrated_control_panel_keeps_main_instrument_and_removes_duplicates(t
                 assert not page.locator("#baseline-strip").evaluate("e => e.open")
                 assert page.locator("#baseline-capture").is_hidden()
                 assert page.locator("#baseline-comparison").is_hidden()
-                # No duplicated control-overlay measurement cards or graphs.
-                assert page.locator(".control-live-grid").count() == 0
-                assert page.locator(".control-chart").count() == 0
-                assert page.locator("#control-advanced").count() == 0
+                # The compact control workspace keeps four live active-power
+                # totals and the response chart visible; detailed research and
+                # advanced controls are collapsible.
+                assert page.locator(".control-live-grid").count() == 1
+                assert page.locator("#control-live-strip").is_visible()
+                assert page.locator(".control-live-grid .control-metric").count() == 4
+                assert page.locator("#control-response-card").is_visible()
+                assert page.locator("#control-advanced").count() == 1
+                assert not page.locator("#control-advanced").evaluate("e => e.open")
+                assert page.locator("#control-advanced > summary").is_visible()
                 # Controls are directly accessible and organized by function.
-                for selector in ("#control-mode-select", "#control-mode-apply",
-                                 "#control-remote-value", "#control-remote-apply",
-                                 "#control-reactive-slider", "#control-bup-apply"):
+                for selector in ("#control-mode-segmented", "#control-apply-changes",
+                                 "#control-discard-changes", "#control-remote-value",
+                                 "#control-reactive-slider"):
                     assert page.locator(selector).count() == 1
+                assert page.locator("#control-mode-segment-0").is_visible()
+                assert page.locator("#control-mode-segment-3").is_visible()
+                assert page.locator("#control-mode-segment-4").is_visible()
                 # Operating mode is the first control and actual verified mode
                 # is prominent. Only mode-applicable commissioned controls are
                 # mixed into normal operation.
@@ -398,6 +447,9 @@ def test_integrated_control_panel_keeps_main_instrument_and_removes_duplicates(t
                 assert page.locator("#control-mode-actual").inner_text().strip() == "Self-use (0)"
                 assert [item.get_attribute("value") for item in
                         page.locator("#control-mode-select option").all()] == ["0", "3", "4"]
+                assert page.locator("#control-apply-changes").is_disabled()
+                assert page.locator("#control-discard-changes").is_disabled()
+                _open_advanced(page)
                 assert "Reactive power target" in page.locator("#control-remote-block").inner_text()
                 assert [item.get_attribute("value") for item in
                         page.locator("#control-remote-mode option").all()] == [
@@ -487,10 +539,10 @@ def test_integrated_control_passive_schedule_breach_and_restore_simulated(tmp_pa
                 _open_control_workspace(page, service)
                 _authorize_ui(page)
                 assert page.locator("#control-auth-modal").is_hidden()
-                assert page.locator("#control-bup-apply").is_disabled()
+                assert page.locator("#control-apply-changes").is_disabled()
                 assert page.locator("#control-schedule-body").is_hidden()
-                page.locator("#control-mode-select").select_option("3")
-                page.locator("#control-mode-apply").click()
+                _select_mode(page, "3")
+                _apply_control(page)
                 page.wait_for_function("""() => /Mode 3 · Passive applied and verified/.test(
                     document.getElementById('control-message')?.textContent || '')""",
                     timeout=25000)
@@ -503,11 +555,14 @@ def test_integrated_control_passive_schedule_breach_and_restore_simulated(tmp_pa
                 assert page.locator("td[data-channel=pcc_active_power_l1]").evaluate(
                     "e => e.getBoundingClientRect().bottom") <= 1024
                 page.wait_for_function("""() => !document.getElementById(
-                    'control-bup-apply').disabled""", timeout=10000)
+                    'control-bup-number').disabled""", timeout=10000)
                 for short, value in (("gdes", "150"), ("blo", "100"), ("bup", "250")):
                     page.locator(f"#control-{short}-number").fill(value)
                     page.locator(f"#control-{short}-number").dispatch_event("input")
-                page.locator("#control-bup-apply").click()
+                page.wait_for_function(
+                    "() => !document.getElementById('control-apply-changes').disabled",
+                    timeout=10000)
+                _apply_control(page)
                 page.wait_for_function("""() => /Gdes 150 W, Blo 100 W, Bup 250 W applied and verified/
                     .test(document.getElementById('control-message')?.textContent || '')""",
                     timeout=25000)
@@ -549,7 +604,7 @@ def test_integrated_control_passive_schedule_breach_and_restore_simulated(tmp_pa
                 page.locator("#control-bup-number").fill("300")
                 page.locator("#control-bup-number").dispatch_event("input")
                 page.wait_for_timeout(300)
-                assert page.locator("#control-bup-apply").is_enabled()
+                assert page.locator("#control-apply-changes").is_enabled()
                 assert page.locator("#control-bup-mode-hint").inner_text() == ""
                 # Refresh timestamps so restoration preflight sees fresh evidence.
                 now = datetime.now(timezone.utc).isoformat()
@@ -597,7 +652,8 @@ def test_integrated_control_reactive_q_prepared_rows_and_restore(tmp_path):
             try:
                 _open_control_workspace(page, service)
                 _authorize_ui(page)
-                assert page.locator("#control-remote-apply").is_enabled()
+                _open_advanced(page)
+                assert page.locator("#control-remote-value").is_enabled()
                 assert "Q 0 %" in page.locator("#control-remote-verified").inner_text()
                 # PF/input/output are commissioned and visible in the normal
                 # AC regulation block.
@@ -608,7 +664,7 @@ def test_integrated_control_reactive_q_prepared_rows_and_restore(tmp_path):
                 assert page.locator("#control-export-value").inner_text() == "100"
                 page.locator("#control-remote-value").fill("-10")
                 page.locator("#control-remote-value").dispatch_event("input")
-                page.locator("#control-remote-apply").click()
+                _apply_control(page)
                 page.wait_for_function("""() => /Reactive Q -10 % applied and verified/.test(
                     document.getElementById('control-message')?.textContent || '')""",
                     timeout=25000)
@@ -661,14 +717,16 @@ def test_inverter_control_target_organization_terminology_and_atomic_schedule(tm
                 mode_card = page.locator("#control-settings-card")
                 assert "Operating mode" in mode_card.inner_text()
                 assert "Overall energy management" in mode_card.inner_text()
-                assert "overall energy management strategy" in mode_card.inner_text().lower()
+                assert "overall energy management" in mode_card.inner_text().lower()
                 assert "0x1110" in (mode_card.get_attribute("title") or "")
+                assert not page.locator("#control-advanced").evaluate("e => e.open")
+                _open_advanced(page)
 
                 # Grid (PCC) contains the feed-in limitation, not Inverter AC.
                 grid_card = page.locator("#control-grid-block")
                 assert grid_card.is_visible()
                 grid_text = grid_card.inner_text()
-                assert "Grid (PCC)" in grid_text
+                assert "Grid connection" in grid_text
                 assert "Feed-in limitation" in grid_text
                 assert grid_card.locator("#control-feed-in-block").count() == 1
                 assert page.locator("#control-remote-block #control-feed-in-block").count() == 0
@@ -697,6 +755,7 @@ def test_inverter_control_target_organization_terminology_and_atomic_schedule(tm
                     "#control-remote-block .control-prepared-row").nth(0).get_attribute("title")
 
                 # Experimental DC input terminology replaces PV production.
+                _open_research(page)
                 summary_text = page.locator("#control-summary-grid").inner_text().lower()
                 assert "dc input power" in summary_text
                 assert "pv production" not in page.locator(
@@ -727,15 +786,15 @@ def test_inverter_control_target_organization_terminology_and_atomic_schedule(tm
                 # electrical target while applying Gdes, Blo and Bup in one
                 # atomic six-word schedule write.
                 _authorize_ui(page)
-                page.locator("#control-mode-select").select_option("3")
-                page.locator("#control-mode-apply").click()
+                _select_mode(page, "3")
+                _apply_control(page)
                 page.wait_for_function("""() => /Mode 3 · Passive applied and verified/.test(
                     document.getElementById('control-message')?.textContent || '')""",
                     timeout=25000)
                 assert service["fake_client"].writes == [(0x1110, [3])]
-                assert page.locator("#control-grid-block").is_visible()
-                assert "Grid (PCC)" in page.locator("#control-grid-block").inner_text()
-                gdes_row = page.locator("#control-gdes-group .control-schedule-row")
+                assert page.locator("#control-grid-block").is_hidden()
+                gdes_row = page.locator(
+                    "#control-schedule-block #control-gdes-group .control-schedule-row")
                 assert gdes_row.is_visible()
                 assert gdes_row.get_attribute("data-schedule") == "gdes_w"
                 assert "0x1187/2" in (gdes_row.get_attribute("title") or "")
@@ -746,18 +805,21 @@ def test_inverter_control_target_organization_terminology_and_atomic_schedule(tm
                 battery = page.locator("#control-schedule-block")
                 assert battery.is_visible()
                 battery_text = battery.inner_text()
-                assert "Battery" in battery_text
-                assert "Blo" in battery_text and "Bup" in battery_text
-                assert "one atomic block" in page.locator(
+                assert "Passive settings" in battery_text
+                assert "Grid power target" in battery_text
+                assert "Battery minimum" in battery_text
+                assert "Maximum battery charging power" in battery_text
+                assert "one atomic 0x1187/6 block" in page.locator(
                     "#control-schedule-atomic-note").inner_text().lower()
                 assert "0x1187/6" in (page.locator("#control-bup-apply")
                                       .get_attribute("title") or "")
                 for short, value in (("gdes", "150"), ("blo", "100"), ("bup", "250")):
                     page.locator(f"#control-{short}-number").fill(value)
                     page.locator(f"#control-{short}-number").dispatch_event("input")
-                page.wait_for_function("""() => !document.getElementById(
-                    'control-bup-apply').disabled""", timeout=10000)
-                page.locator("#control-bup-apply").click()
+                page.wait_for_function(
+                    "() => !document.getElementById('control-apply-changes').disabled",
+                    timeout=10000)
+                _apply_control(page)
                 page.wait_for_function("""() => /Gdes 150 W, Blo 100 W, Bup 250 W applied and verified/
                     .test(document.getElementById('control-message')?.textContent || '')""",
                     timeout=25000)
@@ -854,7 +916,10 @@ def test_integrated_control_original_proportions_policy_and_fine_adjustment(tmp_
                 # New manual research sessions consistently use the
                 # characterization observation behavior; there is no policy
                 # selector and the strict reference margins remain visible as
-                # non-blocking quantitative observations.
+                # non-blocking quantitative observations inside the collapsed
+                # research disclosure.
+                assert not page.locator("#control-research-details").evaluate("e => e.open")
+                _open_research(page)
                 assert "Inverter characterization" in page.locator(
                     "#control-experiment-policy").inner_text()
                 assert "not blocking" in page.locator("#control-policy-summary").inner_text().lower()
@@ -943,6 +1008,7 @@ def test_integrated_control_original_proportions_policy_and_fine_adjustment(tmp_
 
                 _authorize_ui(page)
                 page.wait_for_timeout(300)
+                _open_advanced(page)
                 # Fine adjustment around the verified setpoint: 0.1 % step
                 # controls and keyboard adjustment never transmit a write.
                 slider = page.locator("#control-reactive-slider")
@@ -963,7 +1029,7 @@ def test_integrated_control_original_proportions_policy_and_fine_adjustment(tmp_
                 page.wait_for_function("""() => document.getElementById(
                     'control-remote-value')?.value === '0.1'""", timeout=3000)
                 assert service["fake_client"].writes == []
-                assert "Proposed Q target" in page.locator(
+                assert "Desired Q target" in page.locator(
                     "#control-remote-proposed").inner_text()
                 assert "0.1 %" in page.locator("#control-remote-proposed").inner_text()
                 # Full criteria table is collapsed by default while the experiment
@@ -998,6 +1064,7 @@ def test_integrated_control_inverter_characterization_does_not_block_grid_import
                     if message.type == "error" else None)
             try:
                 _open_control_workspace(page, service)
+                _open_research(page)
                 page.locator("#control-authorize-open").click()
                 page.locator("#control-auth-modal").wait_for(state="visible", timeout=5000)
                 assert "Inverter characterization" in page.locator(
@@ -1033,15 +1100,15 @@ def test_integrated_control_inverter_characterization_does_not_block_grid_import
                 assert switched["request_status"] == "failure"
                 assert switched["error_category"] == "experimental_policy_fixed"
 
-                page.locator("#control-mode-select").select_option("3")
-                page.locator("#control-mode-apply").click()
+                _select_mode(page, "3")
+                _apply_control(page)
                 page.wait_for_function("""() => /Mode 3 · Passive applied and verified/.test(
                     document.getElementById('control-message')?.textContent || '')""",
                     timeout=25000)
                 for short, value in (("gdes", "150"), ("blo", "100"), ("bup", "250")):
                     page.locator(f"#control-{short}-number").fill(value)
                     page.locator(f"#control-{short}-number").dispatch_event("input")
-                page.locator("#control-bup-apply").click()
+                _apply_control(page)
                 page.wait_for_function("""() => /Gdes 150 W, Blo 100 W, Bup 250 W applied and verified/
                     .test(document.getElementById('control-message')?.textContent || '')""",
                     timeout=25000)
@@ -1079,7 +1146,7 @@ def test_integrated_control_inverter_characterization_does_not_block_grid_import
                 page.locator("#control-gdes-number").fill("250")
                 page.locator("#control-gdes-number").dispatch_event("input")
                 page.wait_for_timeout(400)
-                assert page.locator("#control-bup-apply").is_enabled()
+                assert page.locator("#control-apply-changes").is_enabled()
                 assert page.locator("#control-bup-mode-hint").inner_text() == ""
 
                 _refresh_control_evidence_timestamps(service["production"],
@@ -1116,14 +1183,14 @@ def test_browser_disconnect_and_expired_grant_restore_finish_workflow(tmp_path):
                     if message.type == "error" else None)
             _open_control_workspace(page, service)
             _authorize_ui(page)
-            page.locator("#control-mode-select").select_option("3")
-            page.locator("#control-mode-apply").click()
+            _select_mode(page, "3")
+            _apply_control(page)
             page.wait_for_function("""() => /Mode 3 · Passive applied and verified/.test(
                 document.getElementById('control-message')?.textContent || '')""",
                 timeout=25000)
             page.locator("#control-bup-number").fill("120")
             page.locator("#control-bup-number").dispatch_event("input")
-            page.locator("#control-bup-apply").click()
+            _apply_control(page)
             page.wait_for_function("""() => /Bup 120 W applied and verified/.test(
                 document.getElementById('control-message')?.textContent || '')""",
                 timeout=25000)
@@ -1220,6 +1287,7 @@ def test_integrated_control_pcc_sign_matches_instrument_and_details_stay_expanda
                     if message.type == "error" else None)
             try:
                 _open_control_workspace(page, service)
+                _open_research(page)
                 page.wait_for_function("""() => document.querySelector(
                     '#ac-keys [data-channel=pcc_active_power_total] strong')
                     ?.textContent?.includes('-130')""", timeout=10000)
@@ -1246,7 +1314,8 @@ def test_integrated_control_pcc_sign_matches_instrument_and_details_stay_expanda
                               "dc input power", "signed load", "duration", "criteria"):
                     assert label in summary_text
                 assert "pv production" not in summary_text
-                assert page.locator("#control-restore-finish").is_hidden()
+                assert page.locator("#control-restore-finish").is_visible()
+                assert page.locator("#control-restore-finish").is_disabled()
                 assert page.locator("#control-message").inner_text() == ""
                 # Baseline comparison is optional/collapsed in Measurement
                 # History with concise actions, distinct from research baseline.
@@ -1317,10 +1386,10 @@ def test_browser_live_measurement_websocket_event_refreshes_during_apply(tmp_pat
             try:
                 _open_control_workspace(page, service)
                 _authorize_ui(page)
-                page.locator("#control-mode-select").select_option("3")
+                _select_mode(page, "3")
                 _seed_zero_schedule(service["production"], service["home"].id)
                 before = len(control_requests)
-                page.locator("#control-mode-apply").click()
+                _apply_control(page)
                 for _ in range(100):
                     if apply_requested.is_set():
                         break
@@ -1477,6 +1546,7 @@ def test_integrated_control_complete_ac_regulation_modes_and_extended_schedule(t
                 page.wait_for_function("""() => document.getElementById(
                     'control-status-badge')?.textContent?.trim() === 'Session active'""",
                     timeout=20000)
+                _open_advanced(page)
                 # PF/output/input are commissioned normal AC-regulation modes.
                 page.locator("#control-remote-mode").select_option("power_factor")
                 page.wait_for_function(r"""() => /PF 1\.00 p\.u\./.test(
@@ -1484,7 +1554,7 @@ def test_integrated_control_complete_ac_regulation_modes_and_extended_schedule(t
                     timeout=5000)
                 page.locator("#control-remote-value").fill("0.95")
                 page.locator("#control-remote-value").dispatch_event("input")
-                page.locator("#control-remote-apply").click()
+                _apply_control(page)
                 page.wait_for_function("""() => /Power factor 0.95 p.u. applied and verified/.test(
                     document.getElementById('control-message')?.textContent || '')""",
                     timeout=25000)
@@ -1500,7 +1570,7 @@ def test_integrated_control_complete_ac_regulation_modes_and_extended_schedule(t
                 page.locator("#control-remote-mode").select_option("export_limit")
                 page.locator("#control-remote-value").fill("50")
                 page.locator("#control-remote-value").dispatch_event("input")
-                page.locator("#control-remote-apply").click()
+                _apply_control(page)
                 page.wait_for_function("""() => /Active output limit 50 % applied and verified/.test(
                     document.getElementById('control-message')?.textContent || '')""",
                     timeout=25000)
@@ -1514,7 +1584,7 @@ def test_integrated_control_complete_ac_regulation_modes_and_extended_schedule(t
                 page.locator("#control-remote-mode").select_option("import_limit")
                 page.locator("#control-remote-value").fill("75")
                 page.locator("#control-remote-value").dispatch_event("input")
-                page.locator("#control-remote-apply").click()
+                _apply_control(page)
                 page.wait_for_function("""() => /Active import limit 75 % applied and verified/.test(
                     document.getElementById('control-message')?.textContent || '')""",
                     timeout=25000)
@@ -1524,13 +1594,11 @@ def test_integrated_control_complete_ac_regulation_modes_and_extended_schedule(t
                 # Switch to Passive and use the separately authorized ten-word block.
                 _refresh_control_evidence_timestamps(service["production"],
                                                      service["home"].id)
-                page.locator("#control-mode-select").select_option("3")
-                page.locator("#control-mode-apply").click()
+                _select_mode(page, "3")
+                _apply_control(page)
                 page.wait_for_function("""() => /Mode 3 .*applied and verified/.test(
                     document.getElementById('control-message')?.textContent || '')""",
                     timeout=25000)
-                if not page.locator("#control-commissioning").evaluate("e => e.open"):
-                    page.locator("#control-commissioning > summary").click()
                 page.locator("#control-extended-schedule").wait_for(
                     state="visible", timeout=5000)
                 assert "not physically commissioned" in page.locator(
@@ -1540,7 +1608,7 @@ def test_integrated_control_complete_ac_regulation_modes_and_extended_schedule(t
                 page.locator("#control-bup-number").fill("100")
                 page.locator("#control-allowed-feed-in-number").fill("-100")
                 page.locator("#control-allowed-grid-import-number").fill("200")
-                page.locator("#control-extended-apply").click()
+                _apply_control(page)
                 page.wait_for_function("""() => /Extended schedule .*applied and verified/.test(
                     document.getElementById('control-message')?.textContent || '')""",
                     timeout=30000)
@@ -1702,6 +1770,8 @@ def test_operating_mode_dependent_controls_and_restoration_availability(tmp_path
                 assert [item.get_attribute("value") for item in
                         page.locator("#control-mode-select option").all()] == ["0", "3", "4"]
                 assert page.locator("#control-schedule-block").is_hidden()
+                assert not page.locator("#control-advanced").evaluate("e => e.open")
+                _open_advanced(page)
                 assert page.locator("#control-remote-block").is_visible()
                 assert [item.get_attribute("value") for item in
                         page.locator("#control-remote-mode option").all()] == [
@@ -1714,17 +1784,18 @@ def test_operating_mode_dependent_controls_and_restoration_availability(tmp_path
                     "#control-commissioning-functions").inner_text()
 
                 _authorize_ui(page)
-                # Proposed mode does not activate Passive controls before a
-                # verified apply/readback; restoration stays available.
-                page.locator("#control-mode-select").select_option("3")
+                # Desired mode selection never transmits; verified mode stays
+                # Self-use until the unified Apply completes with readback.
+                _select_mode(page, "3")
                 page.wait_for_timeout(250)
                 assert page.locator("#control-mode-actual").inner_text().strip() == "Self-use (0)"
-                assert "proposed Passive (3)" in page.locator(
+                assert "desired Passive (3)" in page.locator(
                     "#control-mode-verified").inner_text()
-                assert page.locator("#control-schedule-block").is_hidden()
+                assert page.locator("#control-schedule-block").is_visible()
+                assert page.locator("#control-apply-changes").is_enabled()
                 assert page.locator("#control-remote-block").is_visible()
                 assert service["fake_client"].writes == []
-                page.locator("#control-mode-apply").click()
+                _apply_control(page)
                 page.wait_for_function("""() => /Mode 3 · Passive applied and verified/.test(
                     document.getElementById('control-message')?.textContent || '')""",
                     timeout=25000)
@@ -1739,11 +1810,12 @@ def test_operating_mode_dependent_controls_and_restoration_availability(tmp_path
                 assert page.locator("#control-commissioning-remote-mode").is_disabled()
                 assert "Not verified in Passive mode" in page.locator(
                     "#control-commissioning-remote-note").inner_text()
-                # Changing the proposed mode again never disables restoration.
-                page.locator("#control-mode-select").select_option("0")
+                # Changing the desired mode again never disables restoration.
+                _select_mode(page, "0")
                 page.wait_for_timeout(200)
                 assert page.locator("#control-mode-actual").inner_text().strip() == "Passive (3)"
-                assert page.locator("#control-schedule-block").is_visible()
+                assert page.locator("#control-schedule-block").is_hidden()
+                assert page.locator("#control-self-use-block").is_visible()
                 assert page.locator("#control-restore-finish").is_visible()
                 assert page.locator("#control-restore-finish").is_enabled()
                 assert service["fake_client"].writes == [(0x1110, [3])]
@@ -1761,6 +1833,7 @@ def test_operating_mode_dependent_controls_and_restoration_availability(tmp_path
                 assert page.locator("#control-mode-actual").inner_text().strip() == "Self-use (0)"
                 assert page.locator("#control-schedule-block").is_hidden()
                 assert page.locator("#control-remote-block").is_visible()
+                assert page.locator("#control-apply-changes").is_disabled()
                 assert not errors, errors
             finally:
                 page.close()
@@ -1785,6 +1858,7 @@ def test_refusal_feedback_is_concise_and_diagnostics_keep_technical_evidence(tmp
                     if message.type == "error" else None)
             try:
                 _open_control_workspace(page, service)
+                _open_advanced(page)
                 page.locator("#control-commissioning > summary").click()
                 # Deployed gateway currently advertises existing command rules
                 # only; the viewer must not offer a predictable feed-in Apply.
@@ -1881,16 +1955,17 @@ def test_feed_in_limit_gateway_supported_apply_and_restore_browser(tmp_path):
                 page.wait_for_function("""() => document.getElementById(
                     'control-status-badge')?.textContent?.trim() === 'Session active'""",
                     timeout=20000)
+                _open_advanced(page)
                 page.locator("#control-feed-in-block").wait_for(
                     state="visible", timeout=5000)
                 assert "Commissioned" in page.locator("#control-feed-in-tag").inner_text()
                 assert [item.get_attribute("value") for item in
                         page.locator("#control-feed-in-mode option").all()] == ["0", "1"]
-                assert page.locator("#control-feed-in-apply").is_enabled()
+                assert page.locator("#control-feed-in-mode").is_enabled()
                 page.locator("#control-feed-in-mode").select_option("1")
                 page.locator("#control-feed-in-power").fill("100")
                 page.locator("#control-feed-in-power").dispatch_event("input")
-                page.locator("#control-feed-in-apply").click()
+                _apply_control(page)
                 page.wait_for_function("""() => /Feed-in limit mode 1 · 100 W applied and verified/.test(
                     document.getElementById('control-message')?.textContent || '')""",
                     timeout=30000)
@@ -1939,6 +2014,7 @@ def test_remote_on_off_gateway_supported_commissioning_apply_and_restore_browser
                     if message.type == "error" else None)
             try:
                 _open_control_workspace(page, service)
+                _open_advanced(page)
                 # Commissioned Self-use remote on/off is exposed with normal
                 # Inverter AC controls, not hidden inside Commissioning.
                 page.locator("#control-remote-block #control-remote-on-off-block").wait_for(
@@ -1974,8 +2050,10 @@ def test_remote_on_off_gateway_supported_commissioning_apply_and_restore_browser
                     'control-status-badge')?.textContent?.trim() === 'Session active'""",
                     timeout=20000)
                 page.locator("#control-remote-on-off-value").select_option("0")
-                assert page.locator("#control-remote-on-off-apply").is_enabled()
-                page.locator("#control-remote-on-off-apply").click()
+                page.wait_for_function(
+                    "() => !document.getElementById('control-apply-changes').disabled",
+                    timeout=5000)
+                _apply_control(page, confirm=True)
                 page.wait_for_function("""() => /Remote power off \\(0\\) applied and verified/.test(
                     document.getElementById('control-message')?.textContent || '')""",
                     timeout=30000)
@@ -2021,9 +2099,10 @@ def test_operating_mode_controls_have_no_overlap_at_1024_and_1920(tmp_path):
             try:
                 _open_control_workspace(page, service)
                 _authorize_ui(page)
+                _open_advanced(page)
                 page.locator("#control-commissioning > summary").click()
-                page.locator("#control-mode-select").select_option("3")
-                page.locator("#control-mode-apply").click()
+                _select_mode(page, "3")
+                _apply_control(page)
                 page.wait_for_function("""() => /Mode 3 · Passive applied and verified/.test(
                     document.getElementById('control-message')?.textContent || '')""",
                     timeout=25000)

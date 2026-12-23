@@ -6,7 +6,8 @@ import json
 import pytest
 
 from test_interactive_control_browser import (
-    _authorize_ui, _open_control_workspace, _start_control_service,
+    _apply_control, _authorize_ui, _open_advanced, _open_control_workspace,
+    _select_mode, _start_control_service,
 )
 from test_peak_shaving_control import (
     FakePeakModeClient, _enable_peak_class_b, _gateway_probe_with_peak,
@@ -83,10 +84,7 @@ def test_peak_shaving_compact_table_selection_validation_and_technical_details(
             # Selecting Peak Shaving only changes the draft/UI; no command
             # is transmitted and verified mode remains Passive (3).
             writes.clear()
-            page.locator("#control-mode-select").select_option("4")
-            page.wait_for_function(
-                "() => !document.getElementById('control-peak-shaving-block').hidden",
-                timeout=5000)
+            _select_mode(page, "4")
             page.wait_for_timeout(250)
             assert writes == []
             assert service["fake_client"].writes == []
@@ -99,7 +97,7 @@ def test_peak_shaving_compact_table_selection_validation_and_technical_details(
             # Compact three-column table matching Passive typography.
             headers = [item.inner_text().strip() for item in
                        peak.locator(".control-peak-table-head > [role=columnheader]").all()]
-            assert headers == ["Setting", "Current", "Proposed"]
+            assert headers == ["Parameter", "Verified", "Desired"]
             rows = peak.locator(".control-peak-row")
             assert rows.count() == 2
             assert [row.get_attribute("data-threshold") for row in rows.all()] == [
@@ -118,11 +116,11 @@ def test_peak_shaving_compact_table_selection_validation_and_technical_details(
 
             main_text = peak.inner_text()
             for expected in (
-                    "Peak Shaving", "Setting", "Current", "Proposed",
+                    "Peak Shaving", "Parameter", "Verified", "Desired",
                     "Import limit", "Export limit", "0 W",
-                    "Apply persistent settings", "Persistent configuration",
-                    "temporary experimental", "operator approval",
-                    "restoration procedure", "Not commissioned"):
+                    "Persistent configuration", "temporary experimental",
+                    "operator approval", "restoration procedure",
+                    "Not commissioned"):
                 assert expected.lower() in main_text.lower(), expected
             # Main table is compact; engineering detail is not shown until the
             # Technical details disclosure is opened.
@@ -186,26 +184,26 @@ def test_peak_shaving_compact_table_selection_validation_and_technical_details(
             assert rows.nth(1).get_attribute("data-proposed") == "2000"
             assert writes == [] and service["fake_client"].writes == []
 
-            apply_button = page.locator("#control-peak-apply")
+            apply_button = page.locator("#control-apply-changes")
             assert apply_button.is_disabled()
             apply_title = (apply_button.get_attribute("title") or "").lower()
             assert "approved" in apply_title or "operator approval" in apply_title
             assert "pending" in apply_title
-            status_text = page.locator("#control-peak-status").inner_text().lower()
+            status_text = page.locator("#control-apply-reason").inner_text().lower()
             assert "operator approval" in status_text
             assert "restoration" in status_text
             assert "0x1130" not in status_text and "c_not" not in status_text
             # Existing manual mode/AC/Passive/restore controls remain present.
             for selector in (
-                    "#control-restore-finish", "#control-mode-select",
-                    "#control-mode-apply", "#control-remote-mode",
-                    "#control-remote-value", "#control-remote-apply",
-                    "#control-bup-apply"):
+                    "#control-restore-finish", "#control-mode-segmented",
+                    "#control-apply-changes", "#control-discard-changes",
+                    "#control-remote-mode", "#control-remote-value",
+                    "#control-bup-number"):
                 assert page.locator(selector).count() == 1, selector
 
             # Selecting back to Passive shows the Passive editor again and
             # still transmits nothing.
-            page.locator("#control-mode-select").select_option("3")
+            _select_mode(page, "3")
             page.wait_for_timeout(300)
             assert writes == []
             assert service["fake_client"].writes == []
@@ -214,10 +212,7 @@ def test_peak_shaving_compact_table_selection_validation_and_technical_details(
 
             # Full-screen, half-screen (Emonio Viewer beside SOFAR) and narrow
             # layouts plus all three themes remain compact and overflow-free.
-            page.locator("#control-mode-select").select_option("4")
-            page.wait_for_function(
-                "() => !document.getElementById('control-peak-shaving-block').hidden",
-                timeout=5000)
+            _select_mode(page, "4")
             for theme in ("dark", "light", "instrument"):
                 page.evaluate("""theme => {
                   for (let i = 0; i < 3 &&
@@ -308,10 +303,7 @@ def test_peak_shaving_class_b_persistent_opt_in_and_retained_message_browser(
             assert "Peak Shaving 4" in scope_after
             assert "mode 4 included by explicit Peak Shaving opt-in" in scope_after
             page.wait_for_timeout(300)
-            page.locator("#control-mode-select").select_option("4")
-            page.wait_for_function(
-                "() => !document.getElementById('control-peak-shaving-block').hidden",
-                timeout=5000)
+            _select_mode(page, "4")
             peak = page.locator("#control-peak-shaving-block")
             main_text = peak.inner_text()
             assert "Import limit" in main_text and "Export limit" in main_text
@@ -321,8 +313,9 @@ def test_peak_shaving_class_b_persistent_opt_in_and_retained_message_browser(
             assert "classification B" in warning
             assert "ARI-DEC-PEAK-20261222" in warning
             assert "retains these thresholds" in warning
-            apply_button = page.locator("#control-peak-apply")
-            assert apply_button.is_enabled()
+            apply_button = page.locator("#control-apply-changes")
+            assert apply_button.is_disabled()
+            assert page.locator("#control-apply-reason").inner_text().strip()
             details = page.locator("#control-peak-technical")
             details.locator("summary").click()
             tech = page.locator("#control-peak-technical-body").inner_text()
@@ -381,20 +374,19 @@ def test_peak_shaving_mode4_requires_thresholds_and_acquisition_sync_browser(
             _open_control_workspace(page, service)
             _authorize_ui(page)
             page.wait_for_timeout(300)
-            page.locator("#control-mode-select").select_option("4")
-            page.wait_for_function(
-                "() => !document.getElementById('control-peak-shaving-block').hidden",
-                timeout=5000)
-            assert page.locator("#control-mode-apply").is_disabled()
+            _select_mode(page, "4")
+            assert page.locator("#control-apply-changes").is_disabled()
             note = page.locator("#control-mode-availability")
             assert note.is_visible()
             assert note.inner_text().strip() == "Apply threshold settings first."
             assert "Apply threshold settings first." in (
-                page.locator("#control-mode-apply").get_attribute("title") or "")
-            # Returning to Passive restores the normal mode Apply control.
-            page.locator("#control-mode-select").select_option("3")
+                page.locator("#control-apply-changes").get_attribute("title") or "")
+            assert "Apply threshold settings first." in page.locator(
+                "#control-apply-reason").inner_text()
+            # Returning to Passive clears the unconfigured Peak Shaving draft.
+            _select_mode(page, "3")
             page.wait_for_timeout(150)
-            assert page.locator("#control-mode-apply").is_enabled()
+            assert page.locator("#control-apply-changes").is_enabled()
             assert page.locator("#control-mode-availability").is_hidden()
 
             # One-shot backend acquisition synchronization after a command
@@ -459,8 +451,8 @@ def test_passive_mode_precise_review_refusal_and_stale_peak_proposal_browser(
 
             # Switching to Passive and applying Mode must ignore/reset the
             # hidden threshold proposal and succeed as a single mode command.
-            page.locator("#control-mode-select").select_option("3")
-            page.locator("#control-mode-apply").click()
+            _select_mode(page, "3")
+            _apply_control(page)
             page.wait_for_function("""() => /Mode 3 · Passive applied and verified/.test(
                 document.getElementById('control-message')?.textContent || '')""",
                 timeout=20000)
@@ -477,8 +469,8 @@ def test_passive_mode_precise_review_refusal_and_stale_peak_proposal_browser(
 
             # A genuine backend review refusal now displays the precise
             # non_executable_reasons text instead of the generic fallback.
-            page.locator("#control-mode-select").select_option("4")
-            page.locator("#control-mode-apply").click()
+            _select_mode(page, "4")
+            _apply_control(page)
             page.wait_for_function("""() => /Command refused.*Mode 4/.test(
                 document.getElementById('control-message')?.textContent || '')""",
                 timeout=15000)
@@ -521,7 +513,7 @@ def test_peak_shaving_independent_threshold_edits_and_active_mode_message_browse
                 state="visible", timeout=5000)
             page.locator("#control-authorize-ack").check()
             page.locator("#control-auth-peak-shaving").check()
-            page.locator("#control-auth-max-commands").fill("8")
+            page.locator("#control-auth-max-commands").fill("12")
             page.locator("#control-auth-duration").fill("20")
             page.locator("#control-authorize-start").click()
             page.wait_for_function("""() => document.getElementById(
@@ -529,67 +521,63 @@ def test_peak_shaving_independent_threshold_edits_and_active_mode_message_browse
                 timeout=20000)
             page.wait_for_timeout(300)
 
-            # Import-only edit: leave the second input untouched.
-            page.locator("#control-mode-select").select_option("4")
-            page.wait_for_function(
-                "() => !document.getElementById('control-peak-shaving-block').hidden",
-                timeout=5000)
+            # Import-only edit in desired Peak Shaving (from verified Self-use):
+            # leave the second input untouched; save thresholds then activate
+            # mode 4 as two separately reviewed commands.
+            _select_mode(page, "4")
             first = page.locator("#control-peak-threshold-1-value")
             second = page.locator("#control-peak-threshold-2-value")
             assert first.input_value() == "200"
             assert second.input_value() == "200"
             first.fill("100")
-            page.locator("#control-peak-apply").click()
             page.wait_for_function(
-                "() => (document.getElementById('control-message')?.textContent "
-                "|| '').includes('Persistent Peak Shaving Import limit 100 W / "
-                "Export limit 200 W applied and verified')",
-                timeout=20000)
-            assert fake.writes == [(0x1130, [0, 100, 0, 200])]
-            assert fake.registers[0x1130] == [0, 100, 0, 200]
-
-            # Export-only edit later in the same session preserves Import 100 W.
-            page.locator("#control-mode-select").select_option("4")
-            page.wait_for_function(
-                "() => !document.getElementById('control-peak-shaving-block').hidden",
+                "() => !document.getElementById('control-apply-changes').disabled",
                 timeout=5000)
+            _apply_control(page, confirm=True)
+            page.wait_for_function(
+                "() => document.getElementById('control-pending-summary')"
+                "?.textContent?.trim() === 'No pending changes'",
+                timeout=20000)
+            assert fake.writes == [
+                (0x1130, [0, 100, 0, 200]), (0x1110, [4])]
+            assert fake.registers[0x1130] == [0, 100, 0, 200]
+            assert fake.registers[0x1110] == [4]
+            assert "Peak Shaving" in page.locator("#control-message").inner_text()
+
+            # Export-only edit later in the same session preserves Import 100 W;
+            # active Peak Shaving updates sequence Self-use -> save -> mode 4.
+            _select_mode(page, "4")
             assert first.input_value() == "100"
             assert second.input_value() == "200"
             second.fill("300")
-            page.locator("#control-peak-apply").click()
             page.wait_for_function(
-                "() => (document.getElementById('control-message')?.textContent "
-                "|| '').includes('Persistent Peak Shaving Import limit 100 W / "
-                "Export limit 300 W applied and verified')",
+                "() => !document.getElementById('control-apply-changes').disabled",
+                timeout=5000)
+            _apply_control(page, confirm=True)
+            page.wait_for_function(
+                "() => /Peak Shaving verified/.test("
+                "document.getElementById('control-message')?.textContent || '')",
                 timeout=20000)
             assert fake.writes == [
                 (0x1130, [0, 100, 0, 200]),
-                (0x1130, [0, 100, 0, 300])]
+                (0x1110, [4]),
+                (0x1110, [0]),
+                (0x1130, [0, 100, 0, 300]),
+                (0x1110, [4])]
             assert fake.registers[0x1130] == [0, 100, 0, 300]
-
-            # Mode 4 activation after thresholds are configured in Self-use.
-            page.locator("#control-mode-select").select_option("4")
-            page.wait_for_function(
-                "() => !document.getElementById('control-peak-shaving-block').hidden",
-                timeout=5000)
-            page.locator("#control-mode-apply").click()
-            page.wait_for_function(
-                "() => (document.getElementById('control-message')?.textContent "
-                "|| '').includes('Mode 4 · Peak Shaving applied and verified')",
-                timeout=20000)
-            assert fake.writes[-1] == (0x1110, [4])
             assert fake.registers[0x1110] == [4]
 
-            button = page.locator("#control-peak-apply")
-            assert button.inner_text() == "Update thresholds"
-            assert button.is_enabled(), button.get_attribute("title")
+            button = page.locator("#control-apply-changes")
+            assert button.is_disabled()
             assert first.is_enabled() and second.is_enabled()
             before = list(fake.writes)
-            button.click()
-            assert fake.writes == before
             first.fill("110")
+            page.wait_for_function(
+                "() => !document.getElementById('control-apply-changes').disabled",
+                timeout=5000)
             page.once("dialog", lambda dialog: dialog.dismiss())
             button.click()
+            page.wait_for_timeout(200)
             assert fake.writes == before
             if replace_review:
                 # A second tab reviews the proposal after our review and
@@ -622,7 +610,9 @@ def test_peak_shaving_independent_threshold_edits_and_active_mode_message_browse
             assert fake.writes[len(before):] == [
                 (0x1110, [0]), (0x1130, [0, 110, 0, 300]), (0x1110, [4])]
             assert button.is_disabled()
-            assert "Three experimental" in button.get_attribute("title")
+            assert "No changes to apply" in (
+                page.locator("#control-apply-reason").inner_text() +
+                (button.get_attribute("title") or ""))
 
             # Classification-B restoration returns to Self-use and retains the
             # configured thresholds; no second threshold write occurs.
@@ -653,6 +643,8 @@ def test_peak_shaving_independent_threshold_edits_and_active_mode_message_browse
             assert result["ended"]["request_status"] == "success"
             assert fake.writes == [
                 (0x1130, [0, 100, 0, 200]),
+                (0x1110, [4]),
+                (0x1110, [0]),
                 (0x1130, [0, 100, 0, 300]),
                 (0x1110, [4]),
                 (0x1110, [0]),
@@ -687,14 +679,14 @@ def test_peak_shaving_controls_remain_available_on_labor_and_device_switch(tmp_p
                 '#control-mode-actual').textContent === 'Peak Shaving (4)'""",
                 timeout=15000)
             desc = page.locator("#control-mode-description")
-            assert "Peak Shaving shows the compact threshold settings area." in desc.inner_text()
+            assert "Mode selection alone never transmits" in desc.inner_text()
             assert "LCD control only" not in page.locator(
                 "#control-mode-availability").inner_text()
             peak = page.locator("#control-peak-shaving-block")
             assert peak.is_visible()
             assert page.locator("#control-schedule-block").is_hidden()
-            option = page.locator('#control-mode-select option[value="4"]')
-            assert option.is_enabled()
+            assert page.locator("#control-mode-segment-4").is_enabled()
+            assert page.locator("#control-apply-changes").is_disabled()
             first = page.locator("#control-peak-threshold-1-value")
             second = page.locator("#control-peak-threshold-2-value")
             assert first.is_visible()
@@ -706,7 +698,7 @@ def test_peak_shaving_controls_remain_available_on_labor_and_device_switch(tmp_p
             page.wait_for_function("""() => document.querySelector(
                 '#control-mode-actual').textContent === 'Self-use (0)'""",
                 timeout=15000)
-            assert option.is_enabled()
+            assert page.locator("#control-mode-segment-4").is_enabled()
             assert page.locator("#control-peak-shaving-block").is_hidden()
             assert not writes
             browser.close()

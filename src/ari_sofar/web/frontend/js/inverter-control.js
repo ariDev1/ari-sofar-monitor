@@ -105,17 +105,17 @@ const PHASE_SERIES = [
   ["pcc_total_w", "PCC total", "total"],
 ];
 const SCHEDULE_FIELDS = [
-  {key: "gdes_w", short: "gdes", title: "Gdes",
-   semantics: "+ import / − export",
+  {key: "gdes_w", short: "gdes", title: "Grid power target", symbol: "Gdes",
+   semantics: "positive import / negative export",
    tooltip: "Grid (PCC) Passive target Gdes (0x1187/2, atomic 0x1187/6 block): " +
      "+ grid import / − grid export (manufacturer-documented command input " +
      "convention; distinct from measured SOFAR PCC telemetry sign)"},
-  {key: "blo_w", short: "blo", title: "Blo",
-   semantics: "+ charge / − discharge",
+  {key: "blo_w", short: "blo", title: "Battery minimum", symbol: "Blo",
+   semantics: "positive charge / negative discharge",
    tooltip: "Battery Passive lower bound Blo (0x1189/2, atomic 0x1187/6 block): " +
      "+ charging / − discharging"},
-  {key: "bup_w", short: "bup", title: "Bup",
-   semantics: "+ max charge",
+  {key: "bup_w", short: "bup", title: "Maximum battery charging power", symbol: "Bup",
+   semantics: "maximum charging power",
    tooltip: "Battery Passive upper bound Bup (0x118B/2, atomic 0x1187/6 block): " +
      "maximum charging power; Blo <= Bup"},
 ];
@@ -169,6 +169,7 @@ const state = {
   modeDraft: null,
   remoteDraftMode: "reactive_q",
   remoteDraftValue: null,
+  remoteModeDirty: false,
   remoteInputsInitialized: false,
   commissioningRemoteMode: "power_factor",
   commissioningRemoteDraftValue: null,
@@ -586,6 +587,122 @@ function clearScheduleDrafts() {
   state.extendedDrafts = {allowed_feed_in_w: null, allowed_grid_import_w: null};
 }
 
+function clearPeakDrafts() {
+  state.peakShavingDrafts = {peak_shaving_threshold_1_w: null,
+                             peak_shaving_threshold_2_w: null};
+}
+
+function clearAdvancedDrafts() {
+  state.remoteDraftValue = null;
+  state.remoteModeDirty = false;
+  state.remoteInputsInitialized = false;
+  state.feedInDraftMode = null;
+  state.feedInDraftPower = null;
+  state.remoteOnOffDraft = null;
+  state.commissioningRemoteDraftValue = null;
+}
+
+function clearAllDrafts() {
+  clearScheduleDrafts();
+  clearPeakDrafts();
+  clearAdvancedDrafts();
+  state.modeDraft = null;
+  state.criteriaDirty = false;
+}
+
+function clearUnselectedModeDrafts(selectedMode) {
+  if (selectedMode !== 3) clearScheduleDrafts();
+  if (selectedMode !== 4) clearPeakDrafts();
+}
+
+function parseStrictInteger(raw) {
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (trimmed === "") return null;
+    if (!/^[+-]?\d+$/.test(trimmed)) return null;
+    return Number(trimmed);
+  }
+  if (typeof raw !== "number" || !Number.isFinite(raw) || !Number.isInteger(raw)) {
+    return null;
+  }
+  return raw;
+}
+
+function parseStrictNumber(raw) {
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (trimmed === "") return null;
+    const value = Number(trimmed);
+    return Number.isFinite(value) ? value : null;
+  }
+  if (typeof raw !== "number" || !Number.isFinite(raw)) return null;
+  return raw;
+}
+
+function i32HighLow(value) {
+  const number = Number(value);
+  const unsigned = number < 0 ? number + 0x100000000 : number;
+  return [Math.floor(unsigned / 0x10000) & 0xFFFF, unsigned & 0xFFFF];
+}
+
+function passiveScheduleWords(values) {
+  return [
+    ...i32HighLow(Number(values.gdes_w)),
+    ...i32HighLow(Number(values.blo_w)),
+    ...i32HighLow(Number(values.bup_w)),
+  ];
+}
+
+function modeStep(mode, prefix = "") {
+  const numeric = Number(mode);
+  return {
+    kind: "operating_mode",
+    label: `${prefix}Mode ${numeric} · ${modeLabel(numeric)}`,
+    summary: `Switch to ${modeLabel(numeric)} (${numeric})`,
+    values: {energy_storage_mode: numeric},
+    address: 0x1110, width: 1, rawWords: [numeric],
+  };
+}
+
+const PROPOSAL_RESET_KEYS = Object.freeze([
+  "energy_storage_mode", "gdes_w", "blo_w", "bup_w",
+  "allowed_feed_in_w", "allowed_grid_import_w",
+  "peak_shaving_threshold_1_w", "peak_shaving_threshold_2_w",
+  "power_control_flags", "active_export_limit_raw", "active_import_limit_raw",
+  "reactive_power_setpoint_raw", "power_factor_setpoint_raw",
+  "feed_in_limitation_mode", "feed_in_power_limit_w",
+  "remote_on_off", "unbalanced_support",
+]);
+
+function stepProposalValues(payload, step, verifiedOverride = null) {
+  // Backend proposals retain every previously proposed parameter. Reset all
+  // unrelated UI-controlled parameters to their current verified values so a
+  // reviewed command contains only this step's values (and clears stale
+  // hidden proposals from another mode). Use the sequential apply snapshot
+  // when available so an asynchronous browser refresh cannot roll back the
+  // verified mode between commands.
+  const current = verifiedOverride ||
+    payload?.session?.current_verified_values ||
+    payload?.session?.original_values || {};
+  const values = {};
+  for (const key of PROPOSAL_RESET_KEYS) {
+    const value = current[key];
+    if (value === null || value === undefined || !Number.isFinite(Number(value)) ||
+        !Number.isInteger(Number(value))) continue;
+    const numeric = Number(value);
+    if ((key === "peak_shaving_threshold_1_w" ||
+         key === "peak_shaving_threshold_2_w") &&
+        (numeric < 100 || numeric > 65535)) {
+      // Observed persisted zeros are readable evidence, not writable/resettable
+      // proposal values; never send them through a proposal validation path.
+      continue;
+    }
+    values[key] = numeric;
+  }
+  Object.assign(values, step.values || {});
+  return values;
+}
+
 function authorizationCompatibility(payload) {
   const setup = payload?.manual_research?.authorization_setup || {};
   const contract = typeof setup.authorization_contract === "string" &&
@@ -723,13 +840,21 @@ function scheduleControlValues(payload, manual, session, {clamp = false} = {}) {
   for (const {key} of SCHEDULE_FIELDS) {
     const parameter = parameterByKey(payload, key);
     const [min, max] = scheduleProposalBounds(payload, manual, key);
-    let value = state.scheduleDrafts[key];
-    if (value === null || value === undefined) value = verified[key];
+    const hasDraft = state.scheduleDrafts[key] !== null &&
+      state.scheduleDrafts[key] !== undefined;
+    let value = hasDraft ? state.scheduleDrafts[key] : verified[key];
     if (value === null || value === undefined) value = parameter.proposed_value;
     if (value === null || value === undefined) value = parameter.actual_physical_value;
     if (value === null || value === undefined) value = 0;
-    let number = Number(value);
-    if (!Number.isFinite(number)) number = 0;
+    if (hasDraft && value === "") {
+      values[key] = "";
+      continue;
+    }
+    const number = Number(value);
+    if (!Number.isFinite(number)) {
+      values[key] = value;
+      continue;
+    }
     values[key] = clamp ? Math.min(max, Math.max(min, number)) : number;
   }
   return values;
@@ -810,7 +935,8 @@ function definitiveApplyBlock(payload, manual) {
   return "";
 }
 
-function scheduleApplyReason(payload, manual, session, values) {
+function scheduleApplyReason(payload, manual, session, values,
+                             {requireVerifiedPassive = true} = {}) {
   if (!payload?.control_allowed) {
     return payload?.control_forbidden_reason || "Control forbidden for this device.";
   }
@@ -828,17 +954,19 @@ function scheduleApplyReason(payload, manual, session, values) {
   if (state.busy) return progressLabel() || "Control request in progress";
   const permissionBlock = definitiveApplyBlock(payload, manual);
   if (permissionBlock) return permissionBlock;
-  if (verifiedActualMode(payload, manual) !== 3) return PASSIVE_REQUIRED_MESSAGE;
+  if (requireVerifiedPassive && verifiedActualMode(payload, manual) !== 3) {
+    return PASSIVE_REQUIRED_MESSAGE;
+  }
   for (const spec of SCHEDULE_FIELDS) {
     const value = values[spec.key];
     const [min, max] = scheduleProposalBounds(payload, manual, spec.key);
     if (!Number.isInteger(value) || value < min || value > max) {
-      return `${spec.title} must be an integer within ${min}..${max} W.`;
+      return `${spec.symbol} must be an integer within ${min}..${max} W.`;
     }
     const active = manual?.schedule_control?.authorized_bounds?.[spec.key];
     if (Array.isArray(active) && active.length === 2 &&
         (value < Number(active[0]) || value > Number(active[1]))) {
-      return `${spec.title} ${value} W is outside the active authorization bounds ` +
+      return `${spec.symbol} ${value} W is outside the active authorization bounds ` +
         `${active[0]}..${active[1]} W.`;
     }
   }
@@ -852,7 +980,7 @@ function scheduleApplyReason(payload, manual, session, values) {
       current[spec.key] !== null && values[spec.key] > current[spec.key]);
     if (increased.length) {
       const names = increased.map(spec =>
-        `${spec.title} ${values[spec.key]} > ${current[spec.key]} W`).join(", ");
+        `${spec.symbol} ${values[spec.key]} > ${current[spec.key]} W`).join(", ");
       const details = (evaluation.breaches || []).map(item => item.detail)
         .filter(Boolean).join("; ");
       return `Grid-import criteria BREACH — increase blocked (${names})` +
@@ -867,9 +995,9 @@ function scheduleChangeLabel(values, current) {
     current[spec.key] === null || values[spec.key] !== current[spec.key]);
   const chosen = changed.length ? changed : SCHEDULE_FIELDS;
   if (chosen.length === 1) {
-    return `${chosen[0].title} ${values[chosen[0].key]} W`;
+    return `${chosen[0].symbol} ${values[chosen[0].key]} W`;
   }
-  return chosen.map(spec => `${spec.title} ${values[spec.key]} W`).join(", ");
+  return chosen.map(spec => `${spec.symbol} ${values[spec.key]} W`).join(", ");
 }
 
 function remotePowerField(payload, key) {
@@ -1082,7 +1210,7 @@ function mountSkeleton() {
     "Authorization", "strong", "control-authorization-state", "None",
     {className: "control-state-item"});
   const experimentItem = toolbarItem(
-    "Experimental commands", "strong", "control-budget-state", "—",
+    "Available commands", "strong", "control-budget-state", "—",
     {className: "control-toolbar-budget-item"});
   const reserveItem = toolbarItem(
     "Reserved for restoration", "strong", "control-restoration-reserve", "—",
@@ -1254,20 +1382,38 @@ function mountSkeleton() {
     el("span", {className: "control-target-scope", id: "control-mode-scope"},
       "Overall energy management"),
     el("strong", {className: "control-mode-actual", id: "control-mode-actual"}, "—"));
-  const modeRow = el("div", {className: "control-setting-row"});
-  const modeSelect = el("select", {id: "control-mode-select", "aria-label": "Inverter operating mode"});
+  const modeRow = el("div", {className: "control-setting-row control-mode-row"});
+  const modeSegmented = el("div", {className: "control-mode-segmented",
+    id: "control-mode-segmented", role: "radiogroup",
+    "aria-label": "Desired operating mode"});
+  const modeSegments = {};
+  for (const [value, label] of [["0", "Self-use"], ["3", "Passive"], ["4", "Peak Shaving"]]) {
+    const segment = el("button", {type: "button", className: "control-mode-segment",
+      id: `control-mode-segment-${value}`, dataset: {mode: value},
+      role: "radio", "aria-checked": "false"}, label);
+    modeSegments[value] = segment;
+    modeSegmented.append(segment);
+  }
+  const modeSelect = el("select", {id: "control-mode-select",
+    "aria-label": "Inverter operating mode", hidden: "hidden", tabindex: "-1"});
   modeSelect.append(el("option", {value: "0"}, "Self-use"),
                      el("option", {value: "3"}, "Passive"),
                      el("option", {value: "4"}, "Peak Shaving"));
-  const modeApply = el("button", {type: "button", className: "control-apply", id: "control-mode-apply"}, "Apply mode");
+  const modeApply = el("button", {type: "button", className: "control-apply",
+    id: "control-mode-apply", hidden: "hidden"}, "Apply mode");
   const modeVerified = el("span", {className: "control-verified", id: "control-mode-verified"}, "Verified: —");
   const modeDescription = el("p", {className: "control-target-desc control-mode-desc",
     id: "control-mode-description"},
-    "Selects the overall energy management strategy; Passive enables the atomic Gdes/Blo/Bup schedule; " +
-    "Peak Shaving shows the compact threshold settings area.");
-  modeRow.append(modeSelect, modeApply);
+    "Select the desired operating mode. Mode selection alone never transmits a command.");
+  modeRow.append(modeSegmented, modeSelect, modeApply);
   const scheduleHint = el("span", {className: "control-inline-hint", id: "control-schedule-hint", hidden: true}, "");
   const modeNote = el("p", {className: "control-note control-note-compact", id: "control-mode-availability", hidden: true}, "");
+  const selfUseBlock = el("section", {className: "control-mode-settings control-self-use-block",
+    id: "control-self-use-block", hidden: true});
+  selfUseBlock.append(
+    el("h4", {}, "Self-use"),
+    el("p", {className: "control-target-desc", id: "control-self-use-description"},
+      "Autonomous operation. The inverter manages battery charging and grid exchange using its own Self-use settings."));
   // Compact Peak Shaving table: Passive-like three-column layout; all
   // register/firmware/restoration engineering detail stays in Technical details.
   const peakShavingBlock = el("section", {className: "control-peak-shaving-block",
@@ -1280,7 +1426,7 @@ function mountSkeleton() {
   const peakTable = el("div", {className: "control-peak-table", role: "table",
     "aria-label": "Peak Shaving thresholds"});
   const peakTableHead = el("div", {className: "control-peak-table-head", role: "row"});
-  for (const label of ["Setting", "Current", "Proposed"]) {
+  for (const label of ["Parameter", "Verified", "Desired"]) {
     peakTableHead.append(el("span", {role: "columnheader"}, label));
   }
   const peakFields = el("div", {className: "control-peak-fields", role: "rowgroup"});
@@ -1314,7 +1460,7 @@ function mountSkeleton() {
     id: "control-peak-validation", hidden: true}, "");
   const peakActions = el("div", {className: "control-schedule-actions control-peak-actions"});
   const peakApply = el("button", {type: "button", className: "control-apply",
-    id: "control-peak-apply"}, "Apply persistent settings");
+    id: "control-peak-apply", hidden: "hidden"}, "Apply persistent settings");
   peakActions.append(peakApply, peakStatus);
 
   const peakTechnical = el("details", {className: "control-technical-details",
@@ -1344,58 +1490,62 @@ function mountSkeleton() {
   peakShavingBlock.append(peakHeading, peakTable, peakWarning, peakValidation,
     peakActions, peakTechnical);
   settingsCard.append(modeHeading, modeRow, modeVerified, modeDescription, modeNote,
-    peakShavingBlock);
+    selfUseBlock, peakShavingBlock);
 
   // Grid (PCC) — Gdes Passive target and feed-in limitation share the grid
   // connection point, but remain separate commands and authorization scopes.
   const gridBlock = el("section", {className: "control-card control-grid-block",
     id: "control-grid-block",
-    title: "Grid (PCC): Gdes Passive target (0x1187/2) and feed-in limitation (0x1023/2)"});
+    title: "Grid (PCC) feed-in limitation (0x1023/2)"});
   const gridHeading = el("div", {className: "control-setting-heading"});
-  gridHeading.append(el("h4", {}, "Grid (PCC)"));
+  gridHeading.append(el("h4", {}, "Grid connection"));
   const gridDescription = el("p", {className: "control-target-desc",
     id: "control-grid-description"},
-    "Grid connection point (PCC): Gdes sets the Passive grid-power target; " +
-    "feed-in limitation caps power exported at the PCC.");
+    "Feed-in limitation at the grid connection point (PCC).");
   const gdesGroup = el("div", {className: "control-target-group",
-    id: "control-gdes-group", dataset: {target: "grid-pcc"}, hidden: true});
-  gridBlock.append(gridHeading, gridDescription, gdesGroup);
+    id: "control-gdes-group", dataset: {target: "grid-pcc"}});
 
-  // Battery — Blo/Bup Passive bounds. Gdes, Blo and Bup are split visually by
-  // electrical target but stay one atomic six-word Passive schedule write.
-  const scheduleBlock = el("section", {className: "control-card control-setting-block control-battery-block",
-    id: "control-schedule-block", dataset: {target: "battery"},
-    title: "Battery: Blo (0x1189/2) and Bup (0x118B/2), applied atomically with Gdes in 0x1187/6"});
+  // Passive schedule — Gdes, Blo and Bup are one atomic six-word write.
+  const scheduleBlock = el("section", {className: "control-card control-setting-block control-passive-block",
+    id: "control-schedule-block", dataset: {target: "passive"},
+    title: "Passive schedule: Gdes (0x1187/2), Blo (0x1189/2) and Bup (0x118B/2), applied atomically in 0x1187/6"});
   const scheduleHeading = el("div", {className: "control-setting-heading"});
-  scheduleHeading.append(el("h4", {}, "Battery"));
+  scheduleHeading.append(el("h4", {}, "Passive settings"),
+    el("span", {className: "control-target-scope"}, "Atomic 0x1187/6 block"));
   const batteryDescription = el("p", {className: "control-target-desc",
     id: "control-battery-description"},
-    "Battery charging bounds in Passive: Blo lower, Bup upper " +
-    "(+ charge / − discharge; Blo ≤ Bup).");
+    "One atomic write sets all three Passive parameters. Command signs differ from measured SOFAR PCC telemetry.");
   const scheduleBody = el("div", {id: "control-schedule-body"});
+  const scheduleHead = el("div", {className: "control-schedule-head", role: "row"});
+  for (const label of ["Parameter", "Verified", "Desired"]) {
+    scheduleHead.append(el("span", {role: "columnheader"}, label));
+  }
+  scheduleBody.append(scheduleHead);
   const scheduleRows = {};
   for (const spec of SCHEDULE_FIELDS) {
     const actual = el("span", {className: "control-schedule-actual",
       id: spec.key === "bup_w" ? "control-bup-actual-value" : `control-${spec.short}-actual`,
-    }, "Actual: —");
+    }, "Measured: —");
     const proposed = el("span", {className: "control-schedule-proposed",
-      id: `control-${spec.short}-proposed`}, "Proposed: —");
+      id: `control-${spec.short}-proposed`}, "Desired: —");
     const verified = el("span", {className: "control-schedule-verified",
       id: `control-${spec.short}-verified`}, "Verified: —");
-    const stats = el("div", {className: "control-schedule-stats", id: `control-${spec.short}-stats`});
-    stats.append(actual, proposed, verified);
     const title = el("div", {className: "control-schedule-title", title: spec.tooltip});
-    title.append(el("strong", {}, spec.title), el("span", {}, spec.semantics));
+    title.append(el("strong", {}, spec.title),
+      el("span", {}, `${spec.symbol} · ${spec.semantics}`), actual);
     const slider = el("input", {type: "range", id: `control-${spec.short}-slider`,
       step: "1", value: "0", "aria-label": `${spec.title} slider watts`});
     const number = el("input", {type: "number", id: `control-${spec.short}-number`,
       step: "1", value: "0", "aria-label": `${spec.title} precise watts`});
+    const desiredCell = el("div", {className: "control-schedule-controls"});
+    desiredCell.append(proposed, number, el("span", {className: "control-unit"}, "W"));
     const row = el("div", {className: "control-schedule-row", dataset: {schedule: spec.key},
       title: spec.tooltip});
-    row.append(title, stats, slider, number, el("span", {className: "control-unit"}, "W"));
+    row.append(title, verified, desiredCell, slider);
     (spec.key === "gdes_w" ? gdesGroup : scheduleBody).append(row);
     scheduleRows[spec.key] = {actual, proposed, verified, slider, number, row};
   }
+  scheduleBody.insertBefore(gdesGroup, scheduleHead.nextSibling);
   const extendedScheduleBlock = el("div", {className: "control-extended-schedule",
     id: "control-extended-schedule", hidden: true});
   extendedScheduleBlock.append(el("p", {className: "control-note control-note-compact",
@@ -1422,7 +1572,7 @@ function mountSkeleton() {
     extendedRows[spec.key] = {actual, verified, number, row};
   }
   const extendedApply = el("button", {type: "button", className: "control-apply",
-    id: "control-extended-apply"}, "Apply extended schedule");
+    id: "control-extended-apply", hidden: "hidden"}, "Apply extended schedule");
   const extendedReadback = el("span", {className: "control-verified control-schedule-readback",
     id: "control-extended-readback"}, "");
   const extendedActions = el("div", {className: "control-schedule-actions"});
@@ -1430,7 +1580,7 @@ function mountSkeleton() {
   extendedScheduleBlock.append(extendedActions);
 
   const bupApply = el("button", {type: "button", className: "control-apply",
-    id: "control-bup-apply",
+    id: "control-bup-apply", hidden: "hidden",
     title: "Apply Gdes, Blo and Bup together in one atomic six-word FC16 0x1187/6 block"},
     "Apply schedule");
   const bupModeHint = el("span", {className: "control-verified control-mode-required",
@@ -1442,9 +1592,12 @@ function mountSkeleton() {
   scheduleActions.append(bupReadback);
   const scheduleAtomicNote = el("p", {className: "control-note control-note-compact control-schedule-atomic-note",
     id: "control-schedule-atomic-note"},
-    "Gdes (Grid PCC), Blo and Bup (Battery) are applied together as one atomic block.");
+    "Gdes, Blo and Bup are applied together as one atomic 0x1187/6 block. " +
+    "Command sign: Gdes positive import / negative export; Blo positive charge / negative discharge; " +
+    "Bup maximum charging power. Measured SOFAR PCC telemetry uses its own reported sign convention.");
   scheduleBody.append(scheduleAtomicNote, scheduleActions);
   scheduleBlock.append(scheduleHeading, batteryDescription, scheduleBody);
+  settingsCard.append(scheduleBlock);
 
   // Inverter AC — active limits, reactive Q and power factor targets at the
   // inverter AC terminals via one atomic five-word 0x1105/5 block.
@@ -1457,7 +1610,7 @@ function mountSkeleton() {
     id: "control-remote-description"},
     "Reactive Q target at the inverter AC terminals; Q/PF targets are mutually exclusive.");
   const remoteProposed = el("div", {className: "control-kpi-value control-verified-proposed",
-    id: "control-remote-proposed"}, "Proposed Q target: —");
+    id: "control-remote-proposed"}, "Desired Q target: —");
   const remoteVerified = el("div", {className: "control-kpi-value control-verified-command",
     id: "control-remote-verified"}, "Verified Q target: —");
   const remoteActual = el("div", {className: "control-kpi-value control-verified-measurement",
@@ -1486,7 +1639,7 @@ function mountSkeleton() {
   const remotePlus = el("button", {type: "button", className: "control-step-button",
     id: "control-reactive-plus", "aria-label": "Increase requested Q target by 0.1 percent"}, "+0.1");
   const remoteApply = el("button", {type: "button", className: "control-apply control-apply-primary",
-    id: "control-remote-apply"}, "Apply reactive Q");
+    id: "control-remote-apply", hidden: "hidden"}, "Apply reactive Q");
   const reactiveInputRow = el("div", {className: "control-reactive-input-row"});
   reactiveInputRow.append(remoteMinus, remoteValue, remoteUnit, remotePlus, remoteApply);
   const remoteSlider = el("input", {type: "range", id: "control-reactive-slider",
@@ -1539,14 +1692,14 @@ function mountSkeleton() {
     step: "100", min: "0", value: "0", "aria-label": "Feed-in power limit watts",
     title: "Grid (PCC) feed-in power limit in W · register 0x1024"});
   const feedInApply = el("button", {type: "button", className: "control-apply",
-    id: "control-feed-in-apply",
+    id: "control-feed-in-apply", hidden: "hidden",
     title: "Apply Grid (PCC) feed-in limitation as one 0x1023/2 block"}, "Apply feed-in limit");
   feedInRow.append(feedInMode, feedInPower, el("span", {className: "control-unit"}, "W"),
     feedInApply);
   const feedInNote = el("p", {className: "control-note control-note-compact",
     id: "control-feed-in-note"}, "");
   feedInBlock.append(feedInHeading, feedInDescription, feedInRow, feedInNote);
-  gridBlock.append(feedInBlock);
+  gridBlock.append(gridHeading, gridDescription, feedInBlock);
   const remoteOnOffNormalSlot = el("div", {className: "control-remote-on-off-slot",
     id: "control-remote-on-off-normal-slot", hidden: true});
   const remoteTechnicalDetails = el("details", {className: "control-technical-details",
@@ -1585,7 +1738,7 @@ function mountSkeleton() {
   const commissioningRemoteUnit = el("span", {className: "control-unit",
     id: "control-commissioning-remote-unit"}, "%");
   const commissioningRemoteApply = el("button", {type: "button",
-    className: "control-apply", id: "control-commissioning-remote-apply"}, "Apply");
+    className: "control-apply", id: "control-commissioning-remote-apply", hidden: "hidden"}, "Apply");
   commissioningRemoteRow.append(commissioningRemoteMode, commissioningRemoteValue,
     commissioningRemoteUnit, commissioningRemoteApply);
   const commissioningRemoteNote = el("p", {className: "control-note control-note-compact",
@@ -1614,7 +1767,7 @@ function mountSkeleton() {
     el("option", {value: "0"}, "0 · Power off (operational stop only)"),
   );
   const remoteOnOffApply = el("button", {type: "button", className: "control-apply",
-    id: "control-remote-on-off-apply"}, "Apply remote on/off");
+    id: "control-remote-on-off-apply", hidden: "hidden"}, "Apply remote on/off");
   remoteOnOffRow.append(remoteOnOffSelect, remoteOnOffApply);
   const remoteOnOffReadback = el("span", {className: "control-verified",
     id: "control-remote-on-off-readback"}, "Verified: —");
@@ -1625,7 +1778,7 @@ function mountSkeleton() {
   const remoteOnOffCommissioningSlot = el("div", {className: "control-remote-on-off-slot",
     id: "control-remote-on-off-commissioning-slot", hidden: true});
   commissioningBody.append(commissioningFunctions, commissioningRemote,
-    remoteOnOffCommissioningSlot, extendedScheduleBlock);
+    remoteOnOffCommissioningSlot);
   commissioning.append(commissioningSummary, commissioningBody);
 
   // Experiment observation summary + expandable full criteria table.
@@ -1712,19 +1865,65 @@ function mountSkeleton() {
   const acLoadScopeNote = el("p", {className: "control-scope-note control-monitoring-scope",
     id: "control-ac-load-scope"},
     "AC LOAD / EPS: monitoring only · no independently commissioned direct power control.");
+  const advanced = el("details", {className: "control-card control-advanced-card",
+    id: "control-advanced"});
+  advanced.append(el("summary", {className: "control-advanced-summary",
+    id: "control-advanced-summary"}, "Advanced controls"));
+  const advancedBody = el("div", {className: "control-advanced-body",
+    id: "control-advanced-body"});
+  advancedBody.append(remoteBlock, gridBlock, extendedScheduleBlock,
+    commissioning);
+  advanced.append(advancedBody);
+
+  const changeBar = el("section", {className: "control-change-bar",
+    id: "control-change-bar", "aria-label": "Pending changes and primary apply actions"});
+  const pendingSummary = el("div", {className: "control-pending-summary",
+    id: "control-pending-summary", role: "status", "aria-live": "polite"}, "No pending changes");
+  const pendingSteps = el("div", {className: "control-pending-steps",
+    id: "control-pending-steps", hidden: true});
+  const applyReason = el("p", {className: "control-apply-reason",
+    id: "control-apply-reason", role: "status", "aria-live": "polite"}, "");
+  const changeActions = el("div", {className: "control-change-actions"});
+  const applyChanges = el("button", {type: "button",
+    className: "control-apply control-primary control-apply-changes",
+    id: "control-apply-changes"}, "Apply changes");
+  const discardChanges = el("button", {type: "button",
+    className: "control-apply control-discard-changes",
+    id: "control-discard-changes"}, "Discard changes");
+  changeActions.append(applyChanges, discardChanges);
+  changeBar.append(el("span", {className: "control-change-label"}, "Pending changes"),
+    pendingSummary, pendingSteps, applyReason, changeActions);
+
   const controlsColumn = el("div", {className: "control-controls-column"});
-  controlsColumn.append(settingsCard, gridBlock, remoteBlock,
-    scheduleBlock, acLoadScopeNote);
+  controlsColumn.append(settingsCard, advanced, acLoadScopeNote);
+  const liveStrip = el("section", {className: "control-card control-live-strip",
+    id: "control-live-strip", "aria-label": "Live electrical measurements"});
+  const liveHeading = el("div", {className: "control-setting-heading"});
+  liveHeading.append(el("h4", {}, "Live electrical response"));
+  const liveGrid = el("div", {className: "control-live-grid", id: "control-live-grid"});
+  liveGrid.append(
+    metricCard("battery_power_w", "Battery active power", "W"),
+    metricCard("pcc_total_w", "Grid / PCC active power", "W"),
+    metricCard("inverter_active_power_total_w", "Inverter AC active power", "W"),
+    metricCard("pv_power_w", "DC input active power", "W"));
+  liveStrip.append(liveHeading, liveGrid);
   const observationColumn = el("div", {className: "control-observation-column"});
   const responseCard = mountResponseCard();
-  observationColumn.append(experimentCard, commissioning, responseCard);
+  const researchDetails = el("details", {className: "control-card control-research-details",
+    id: "control-research-details"});
+  researchDetails.append(el("summary", {id: "control-research-summary"},
+    "Research criteria & experiment observation"), experimentCard);
+  observationColumn.append(liveStrip, responseCard, researchDetails);
   const mainGrid = el("div", {className: "control-main-grid"});
   mainGrid.append(controlsColumn, observationColumn);
-  shell.append(statusBand, settingsStatus, mainGrid, authModal);
+  shell.append(statusBand, changeBar, settingsStatus, mainGrid, authModal);
   host.append(shell);
 
   state.elements = {
     statusBand, statusBadge, statusText, verifiedMode, peakWarning,
+    changeBar, pendingSummary, pendingSteps, applyReason, applyChanges,
+    discardChanges, modeSegmented, modeSegments, selfUseBlock,
+    advanced, advancedBody, liveStrip, liveGrid, researchDetails,
     operatorState, operatorStateDetail, operatorDetails, operatorPopover,
     operatorTechnical,
     authOpen, authModal, authClose, authCard,
@@ -1784,40 +1983,50 @@ function mountSkeleton() {
   };
 
   // Listeners
-  for (const spec of SCHEDULE_FIELDS) {
-    const row = scheduleRows[spec.key];
-    row.slider.addEventListener("input", () => {
-      state.scheduleDrafts[spec.key] = Number(row.slider.value);
-      row.number.value = String(state.scheduleDrafts[spec.key]);
-      sameText(row.proposed, `Proposed ${state.scheduleDrafts[spec.key]} W`);
-    });
-    row.number.addEventListener("input", () => {
-      const value = Number(row.number.value);
-      if (!Number.isFinite(value)) return;
-      state.scheduleDrafts[spec.key] = value;
-      const min = Number(row.slider.min);
-      const max = Number(row.slider.max);
-      row.slider.value = String(Math.min(max, Math.max(min, value)));
-      sameText(row.proposed, `Proposed ${value} W`);
+  for (const [value, segment] of Object.entries(modeSegments)) {
+    segment.addEventListener("click", () => {
+      if (state.busy) return;
+      const nextMode = Number(value);
+      if (![0, 3, 4].includes(nextMode)) return;
+      state.modeDraft = nextMode;
+      clearUnselectedModeDrafts(nextMode);
+      queueRender();
     });
   }
   modeSelect.addEventListener("change", () => {
     // Selection only; never transmits. Passive/Peak Shaving UI follows the
     // draft selection; verified mode remains distinct until readback.
     state.modeDraft = Number(modeSelect.value);
-    if (state.modeDraft !== 4) {
-      state.peakShavingDrafts = {peak_shaving_threshold_1_w: null,
-                                 peak_shaving_threshold_2_w: null};
-    }
+    clearUnselectedModeDrafts(state.modeDraft);
     queueRender();
   });
+  for (const spec of SCHEDULE_FIELDS) {
+    const row = scheduleRows[spec.key];
+    row.slider.addEventListener("input", () => {
+      const value = Number(row.slider.value);
+      if (!Number.isFinite(value)) return;
+      state.scheduleDrafts[spec.key] = value;
+      row.number.value = String(value);
+      sameText(row.proposed, `Desired ${value} W`);
+      queueRender();
+    });
+    row.number.addEventListener("input", () => {
+      const raw = row.number.value;
+      state.scheduleDrafts[spec.key] = raw === "" ? "" : Number(raw);
+      if (raw !== "" && Number.isFinite(Number(raw))) {
+        const min = Number(row.slider.min);
+        const max = Number(row.slider.max);
+        row.slider.value = String(Math.min(max, Math.max(min, Number(raw))));
+        sameText(row.proposed, `Desired ${Number(raw)} W`);
+      }
+      queueRender();
+    });
+  }
   for (const spec of PEAK_SHAVING_FIELDS) {
     const row = peakRows[spec.key];
     row.input.addEventListener("input", () => {
       const raw = row.input.value;
-      const value = raw === "" ? null : Number(raw);
-      state.peakShavingDrafts[spec.key] =
-        value !== null && Number.isFinite(value) ? value : null;
+      state.peakShavingDrafts[spec.key] = raw === "" ? "" : Number(raw);
       queueRender();
     });
   }
@@ -1825,6 +2034,7 @@ function mountSkeleton() {
   remoteModeSelect.addEventListener("change", () => {
     state.remoteDraftMode = validRemoteMode(remoteModeSelect.value);
     state.remoteDraftValue = null;
+    state.remoteModeDirty = true;
     state.remoteInputsInitialized = false;
     queueRender();
   });
@@ -1837,7 +2047,13 @@ function mountSkeleton() {
     queueRender();
   });
   remoteValue.addEventListener("input", () => {
-    const value = Number(remoteValue.value);
+    const raw = remoteValue.value;
+    if (raw === "") {
+      state.remoteDraftValue = "";
+      queueRender();
+      return;
+    }
+    const value = Number(raw);
     if (!Number.isFinite(value)) return;
     state.remoteDraftValue = value;
     remoteSlider.value = String(Math.min(Number(remoteSlider.max),
@@ -1859,7 +2075,13 @@ function mountSkeleton() {
     queueRender();
   });
   commissioningRemoteValue.addEventListener("input", () => {
-    const value = Number(commissioningRemoteValue.value);
+    const raw = commissioningRemoteValue.value;
+    if (raw === "") {
+      state.commissioningRemoteDraftValue = "";
+      queueRender();
+      return;
+    }
+    const value = Number(raw);
     if (!Number.isFinite(value)) return;
     state.commissioningRemoteDraftValue = value;
     queueRender();
@@ -1871,8 +2093,8 @@ function mountSkeleton() {
     queueRender();
   });
   feedInPower.addEventListener("input", () => {
-    const value = Number(feedInPower.value);
-    if (Number.isFinite(value)) state.feedInDraftPower = value;
+    const raw = feedInPower.value;
+    state.feedInDraftPower = raw === "" ? "" : Number(raw);
     queueRender();
   });
   feedInApply.addEventListener("click", () => applyFeedInLimit());
@@ -1885,9 +2107,9 @@ function mountSkeleton() {
   for (const spec of EXTENDED_SCHEDULE_FIELDS) {
     const row = extendedRows[spec.key];
     row.number.addEventListener("input", () => {
-      const value = Number(row.number.value);
-      if (!Number.isFinite(value)) return;
-      state.extendedDrafts[spec.key] = value;
+      const raw = row.number.value;
+      state.extendedDrafts[spec.key] = raw === "" ? "" : Number(raw);
+      queueRender();
     });
   }
   extendedApply.addEventListener("click", () => applyExtendedSchedule());
@@ -1899,6 +2121,8 @@ function mountSkeleton() {
   remoteOnOffApply?.addEventListener("click", () => applyRemoteOnOff());
   bupApply.addEventListener("click", () => applyBup());
   modeApply.addEventListener("click", () => applyMode());
+  applyChanges.addEventListener("click", () => applyPendingChanges());
+  discardChanges.addEventListener("click", () => discardPendingChanges());
   authOpen.addEventListener("click", () => {
     state.authDialogOpen = !state.authDialogOpen;
     state.authDialogDismissed = false;
@@ -1938,14 +2162,7 @@ function resetWorkspaceForDevice(deviceId) {
   state.error = false;
   state.busy = false;
   state.message = "";
-  clearScheduleDrafts();
-  state.feedInDraftMode = null;
-  state.feedInDraftPower = null;
-  state.remoteOnOffDraft = null;
-  state.modeDraft = null;
-  state.peakShavingDrafts = {peak_shaving_threshold_1_w: null,
-                             peak_shaving_threshold_2_w: null};
-  state.criteriaDirty = false;
+  clearAllDrafts();
   state.lastBreach = null;
   state.authFormInitialized = false;
   state.authDialogOpen = false;
@@ -1960,6 +2177,7 @@ function resetWorkspaceForDevice(deviceId) {
   state.chartSignature = null;
   state.remoteDraftMode = "reactive_q";
   state.remoteDraftValue = null;
+  state.remoteModeDirty = false;
   state.remoteInputsInitialized = false;
   state.commissioningRemoteMode = "power_factor";
   state.commissioningRemoteDraftValue = null;
@@ -2812,8 +3030,10 @@ function renderStatus(payload, manual, session) {
   const remaining = budget.total_remaining_capacity ??
     budget.commands_remaining ?? auth.commands_remaining ?? 0;
   const showBudget = Boolean(sessionActive && auth.granted);
-  e.experimentItem.hidden = !showBudget;
-  e.reserveItem.hidden = !showBudget;
+  // Keep the permanent operator header fields present even while locked or
+  // inactive; values show an em dash until an authorized session exists.
+  e.experimentItem.hidden = false;
+  e.reserveItem.hidden = false;
   if (showBudget) {
     sameText(e.budgetState, `${experimental} available`);
     sameText(e.restorationReserve, String(reserved));
@@ -2826,8 +3046,8 @@ function renderStatus(payload, manual, session) {
       `total remaining capacity: ${remaining}`;
     e.restorationReserve.title = e.budgetState.title;
   } else {
-    sameText(e.budgetState, "");
-    sameText(e.restorationReserve, "");
+    sameText(e.budgetState, "—");
+    sameText(e.restorationReserve, "—");
     e.budgetState.dataset.tone = "neutral";
     e.restorationReserve.dataset.tone = "neutral";
     e.budgetState.dataset.restorationOnly = "false";
@@ -2919,7 +3139,7 @@ function renderStatus(payload, manual, session) {
     (restoration.verified_original && session ? "good" :
       (latestCommand.action === "restore" && latestCommand.outcome === "verified" ? "good" : "neutral"));
 
-  e.restoreFinish.hidden = !session;
+  e.restoreFinish.hidden = false;
   e.restoreFinish.disabled = Boolean(!allowed || !session || state.busy);
   const restoreRetainsPeak = Boolean(
     restoration.persistent_thresholds_retained ||
@@ -2937,7 +3157,7 @@ function renderStatus(payload, manual, session) {
       : (restoreRetainsPeak
         ? "Verify original mode, retain persistent Peak Shaving thresholds, end session and remove authorization"
         : "Verify original configuration, end session and remove authorization"))
-    : "No active session";
+    : "Start an authorized session to enable Restore & finish";
 
   const latestAvailable = latestCommand.available === true ||
     Boolean(latestCommand.outcome || latestCommand.status);
@@ -3180,26 +3400,36 @@ function renderCommissioning(payload, manual, session) {
     const modeBlocked = ["applicability_not_verified", "not_applicable", "unsupported"].includes(status);
     const spec = remoteModeSpec(payload, mode);
     const targetValue = remoteEngineeringValue(payload, spec.key);
-    const draftValue = state.commissioningRemoteDraftValue !== null
+    const hasCommissioningDraft =
+      state.commissioningRemoteDraftValue !== null &&
+      state.commissioningRemoteDraftValue !== undefined;
+    const draftValue = hasCommissioningDraft
       ? state.commissioningRemoteDraftValue
       : (document.activeElement === e.commissioningRemoteValue
-        ? Number(e.commissioningRemoteValue.value) : targetValue);
+        ? parseStrictNumber(e.commissioningRemoteValue.value) : targetValue);
     e.commissioningRemoteValue.min = String(spec.min);
     e.commissioningRemoteValue.max = String(spec.max);
     e.commissioningRemoteValue.step = String(spec.step);
     e.commissioningRemoteValue.setAttribute("aria-label",
       `${spec.title} in ${spec.unit}, ${spec.step} ${spec.unit} steps`);
-    if (state.commissioningRemoteDraftValue === null &&
+    if (!hasCommissioningDraft &&
         document.activeElement !== e.commissioningRemoteValue) {
       e.commissioningRemoteValue.value = targetValue === null ? "" :
         String(Number(Number(targetValue).toFixed(spec.digits)));
+    } else if (hasCommissioningDraft && state.commissioningRemoteDraftValue === "" &&
+        document.activeElement !== e.commissioningRemoteValue) {
+      e.commissioningRemoteValue.value = "";
     }
+    e.commissioningRemoteValue.setAttribute("aria-invalid", String(
+      hasCommissioningDraft && (state.commissioningRemoteDraftValue === "" ||
+        draftValue === null)));
     sameText(e.commissioningRemoteUnit, spec.unit);
     sameText(e.commissioningRemoteStatus,
       `${spec.title} · ${functionOperatingLabel(status)}`);
     e.commissioningRemoteStatus.dataset.status = status || "applicability_not_verified";
     sameText(e.commissioningRemoteReadback,
-      `Proposed ${Number.isFinite(Number(draftValue))
+      `Desired ${draftValue !== null && draftValue !== "" &&
+        Number.isFinite(Number(draftValue))
         ? `${Number(Number(draftValue).toFixed(spec.digits))} ${spec.unit}` : "—"}` +
       ` · Verified ${formatRemoteTargetValue(spec, targetValue)}`);
     const remoteState = remoteAuthorizationState(
@@ -3298,6 +3528,538 @@ function renderCommissioning(payload, manual, session) {
   }
 }
 
+function computePendingPlan(payload, manual, session) {
+  const changes = [];
+  const steps = [];
+  let error = "";
+  const setError = message => { if (!error && message) error = message; };
+  const verifiedMode = verifiedActualMode(payload, manual);
+  let selectedMode = state.modeDraft !== null ? Number(state.modeDraft) : verifiedMode;
+  if (![0, 3, 4].includes(selectedMode)) selectedMode = 0;
+  const modeChanged = verifiedMode === null
+    ? state.modeDraft !== null : selectedMode !== Number(verifiedMode);
+
+  // Passive schedule values (six-word 0x1187/6) and optional extended block.
+  // Only explicit drafts form pending changes; an untouched editor must leave
+  // Apply disabled even before a verified readback exists.
+  const scheduleVerified = scheduleVerifiedValues(manual, session);
+  const scheduleValuesRaw = scheduleControlValues(payload, manual, session);
+  const scheduleHasDraft = SCHEDULE_FIELDS.some(spec => {
+    const draft = state.scheduleDrafts[spec.key];
+    return draft !== null && draft !== undefined;
+  });
+  let scheduleChanged = false;
+  let scheduleValues = {};
+  if (selectedMode === 3 && scheduleHasDraft) {
+    for (const spec of SCHEDULE_FIELDS) {
+      const [min, max] = scheduleProposalBounds(payload, manual, spec.key);
+      const desiredRaw = scheduleValuesRaw[spec.key];
+      const verified = scheduleVerified[spec.key];
+      if (verified === null || desiredRaw !== verified ||
+          String(desiredRaw) !== String(verified)) {
+        scheduleChanged = true;
+        changes.push({
+          group: "Passive", key: spec.key,
+          label: `${spec.title} (${spec.symbol})`,
+          from: verified, to: desiredRaw, unit: "W",
+        });
+      }
+      if (desiredRaw === "") {
+        setError(`${spec.symbol} is empty — enter a whole number of watts.`);
+      } else {
+        const integer = parseStrictInteger(desiredRaw);
+        if (integer === null) setError(`${spec.symbol} must be a whole number of watts.`);
+        else if (integer < min || integer > max) {
+          setError(`${spec.symbol} must be within ${min}..${max} W.`);
+        } else scheduleValues[spec.key] = integer;
+      }
+    }
+    if (Object.keys(scheduleValues).length === SCHEDULE_FIELDS.length) {
+      if (scheduleValues.blo_w > scheduleValues.bup_w) {
+        setError(`Battery minimum ${scheduleValues.blo_w} W must be <= maximum ${scheduleValues.bup_w} W.`);
+      }
+      if (scheduleChanged) {
+        const passiveReason = scheduleApplyReason(
+          payload, manual, session, scheduleValues, {requireVerifiedPassive: false});
+        if (passiveReason) setError(passiveReason);
+      }
+    }
+  }
+
+  const extendedControl = manual?.extended_schedule_control || {};
+  const extendedAvailable = Boolean(selectedMode === 3 && extendedControl.available);
+  const extendedHasDraft = EXTENDED_SCHEDULE_FIELDS.some(spec => {
+    const draft = state.extendedDrafts[spec.key];
+    return draft !== null && draft !== undefined;
+  });
+  let extendedChanged = false;
+  const extendedValues = {};
+  if (extendedAvailable && extendedHasDraft) {
+    const extendedBounds = extendedControl.authorized_bounds || extendedControl.bounds || {};
+    const extendedVerifiedSource = session?.current_verified_values ||
+      extendedControl.current_verified || {};
+    for (const spec of EXTENDED_SCHEDULE_FIELDS) {
+      const bounds = Array.isArray(extendedBounds[spec.key])
+        ? extendedBounds[spec.key] : [-500, 500];
+      const verifiedParam = parameterByKey(payload, spec.key).actual_physical_value;
+      const verifiedRaw = extendedVerifiedSource?.[spec.key] ?? verifiedParam;
+      const draft = state.extendedDrafts[spec.key];
+      const desiredRaw = draft !== null && draft !== undefined
+        ? draft : Number(verifiedRaw ?? 0);
+      if (verifiedRaw === null || desiredRaw !== verifiedRaw ||
+          String(desiredRaw) !== String(verifiedRaw)) {
+        extendedChanged = true;
+        changes.push({
+          group: "Advanced", key: spec.key, label: spec.title,
+          from: verifiedRaw, to: desiredRaw, unit: "W",
+        });
+      }
+      if (desiredRaw === "") {
+        setError(`${spec.title} is empty — enter a whole number of watts.`);
+      } else {
+        const integer = parseStrictInteger(desiredRaw);
+        if (integer === null || integer < Number(bounds[0]) || integer > Number(bounds[1])) {
+          setError(`${spec.title} must be an integer within ${bounds[0]}..${bounds[1]} W.`);
+        } else extendedValues[spec.key] = integer;
+      }
+    }
+    if (extendedChanged && Object.keys(extendedValues).length === EXTENDED_SCHEDULE_FIELDS.length && !scheduleHasDraft) {
+      // Extended writes also include the three base Passive fields; validate
+      // them from verified values when no base-field draft is active.
+      const baseCheck = scheduleControlValues(payload, manual, session);
+      for (const spec of SCHEDULE_FIELDS) {
+        const [min, max] = scheduleProposalBounds(payload, manual, spec.key);
+        const integer = parseStrictInteger(baseCheck[spec.key]);
+        if (integer === null || integer < min || integer > max) {
+          setError(`${spec.symbol} must be within ${min}..${max} W.`);
+        } else scheduleValues[spec.key] = integer;
+      }
+    }
+    if (extendedChanged && Object.keys(extendedValues).length === EXTENDED_SCHEDULE_FIELDS.length &&
+        Object.keys(scheduleValues).length === SCHEDULE_FIELDS.length) {
+      if (scheduleValues.blo_w > scheduleValues.bup_w) {
+        setError(`Battery minimum ${scheduleValues.blo_w} W must be <= maximum ${scheduleValues.bup_w} W.`);
+      }
+      const passiveReason = scheduleApplyReason(
+        payload, manual, session, scheduleValues, {requireVerifiedPassive: false});
+      if (passiveReason) setError(passiveReason);
+    }
+  }
+
+  // Peak Shaving thresholds (persistent 0x1130/4 block).
+  const peak = payload.peak_shaving_control || {};
+  const peakHasDraft = PEAK_SHAVING_FIELDS.some(spec => {
+    const draft = state.peakShavingDrafts[spec.key];
+    return draft !== null && draft !== undefined;
+  });
+  let peakChanged = false;
+  const peakValues = {};
+  const peakSource = session?.current_verified_values ||
+    peak.current_verified || peak.actual || {};
+  const peakFieldList = peak.fields || [];
+  const peakVerified = {};
+  for (const spec of PEAK_SHAVING_FIELDS) {
+    const fieldObj = peakFieldList.find(item => item.key === spec.key) || {};
+    peakVerified[spec.key] = peakSource?.[spec.key] ?? fieldObj.current_verified ??
+      fieldObj.actual ?? null;
+  }
+  const peakConfigured = PEAK_SHAVING_FIELDS.every(spec => {
+    const fieldObj = peakFieldList.find(item => item.key === spec.key) || {};
+    const bounds = Array.isArray(fieldObj.bounds) ? fieldObj.bounds
+      : (peak.authorized_bounds?.[spec.key] || peak.bounds?.[spec.key] || [100, 65535]);
+    const value = parseStrictInteger(peakVerified[spec.key]);
+    return value !== null && value >= Number(bounds[0] ?? 100) &&
+      value <= Number(bounds[1] ?? 65535);
+  });
+  if (selectedMode === 4) {
+    if (peakHasDraft) {
+      for (const spec of PEAK_SHAVING_FIELDS) {
+        const fieldObj = peakFieldList.find(item => item.key === spec.key) || {};
+        const bounds = Array.isArray(fieldObj.bounds) ? fieldObj.bounds
+          : (peak.authorized_bounds?.[spec.key] || peak.bounds?.[spec.key] || [100, 65535]);
+        const minValue = Number(bounds[0] ?? 100);
+        const maxValue = Number(bounds[1] ?? 65535);
+        const verified = peakVerified[spec.key];
+        const draft = state.peakShavingDrafts[spec.key];
+        const desiredRaw = draft !== null && draft !== undefined
+          ? draft : verified;
+        if (verified === null || desiredRaw !== verified ||
+            String(desiredRaw) !== String(verified)) {
+          peakChanged = true;
+          changes.push({
+            group: "Peak Shaving", key: spec.key, label: spec.title,
+            from: verified, to: desiredRaw, unit: "W",
+          });
+        }
+        if (desiredRaw === "") {
+          setError(`${spec.title} is empty — enter a whole number from ${minValue} to ${maxValue} W.`);
+        } else {
+          const integer = parseStrictInteger(desiredRaw);
+          if (integer === null || integer < minValue || integer > maxValue) {
+            setError(`${spec.title} must be a whole number from ${minValue} to ${maxValue} W.`);
+          } else peakValues[spec.key] = integer;
+        }
+      }
+    } else if (peakConfigured) {
+      for (const spec of PEAK_SHAVING_FIELDS) {
+        peakValues[spec.key] = parseStrictInteger(peakVerified[spec.key]);
+      }
+    }
+    const finalPeakConfigured = PEAK_SHAVING_FIELDS.every(spec =>
+      Number.isInteger(peakValues[spec.key]) && peakValues[spec.key] >= 100 &&
+      peakValues[spec.key] <= 65535);
+    if (!finalPeakConfigured && !error) setError("Apply threshold settings first.");
+    if (peakChanged) {
+      if (!peak.software_implemented) {
+        setError("Peak Shaving thresholds are not implemented.");
+      } else if (!peak.physical_threshold_writes_available) {
+        setError("Peak Shaving writes disabled pending operator approval and an exact restoration procedure.");
+      } else if (Number(verifiedMode) === 4 && selectedMode === 4) {
+        const block = peakUpdateBlock(payload);
+        if (block) setError(block);
+      } else {
+        if (peak.gateway_capability_available === false) {
+          setError("Peak Shaving threshold writes unavailable — gateway support is missing.");
+        }
+        const scopes = payload.physical_command?.authorization?.allowed_commands || [];
+        const allowedModes = scopes.find(scope => scope.kind === "operating_mode")?.allowed_values || [];
+        if (verifiedMode !== 0 && !allowedModes.includes(0)) {
+          setError("Authorization must include Self-use mode 0 to configure Peak Shaving thresholds.");
+        }
+        if (selectedMode !== 0 && !allowedModes.includes(selectedMode)) {
+          setError(`Authorization must include ${modeLabel(selectedMode)} mode ${selectedMode}.`);
+        }
+      }
+    }
+  }
+
+  // Advanced Inverter AC target (0x1105/5).
+  const remote = payload.remote_power_control || {};
+  const normalRemoteModes = REMOTE_MODE_FUNCTIONS
+    .filter(([, functionId]) =>
+      functionOperatingStatus(payload, functionId) === "applicable")
+    .map(([mode]) => mode);
+  let remoteChanged = false;
+  let remotePlanValues = null;
+  let remoteLabel = "";
+  if (normalRemoteModes.length) {
+    const requested = validRemoteMode(state.remoteDraftMode);
+    const remoteMode = normalRemoteModes.includes(requested)
+      ? requested : normalRemoteModes[0];
+    const spec = remoteModeSpec(payload, remoteMode);
+    const targetValue = remoteEngineeringValue(payload, spec.key);
+    const hasDraft = state.remoteDraftValue !== null && state.remoteDraftValue !== undefined;
+    const draftRaw = hasDraft ? state.remoteDraftValue : targetValue;
+    const engineering = parseStrictNumber(draftRaw);
+    if (!hasDraft && !state.remoteModeDirty) {
+      // No pending Inverter AC target edit.
+    } else if (draftRaw === "" || (hasDraft && engineering === null)) {
+      setError(`${spec.title} is empty or invalid — enter a number.`);
+    } else if (engineering !== null &&
+        (engineering < spec.min - 1e-9 || engineering > spec.max + 1e-9)) {
+      setError(`${spec.title} must be within ${spec.min}..${spec.max} ${spec.unit}.`);
+    } else if (engineering !== null) {
+      const rawSteps = engineering / spec.scale;
+      if (Math.abs(rawSteps - Math.round(rawSteps)) > 1e-6) {
+        setError(`${spec.title} resolution is ${spec.step} ${spec.unit}.`);
+      } else {
+        const proposal = buildRemoteProposal(payload, remoteMode, engineering);
+        if (proposal) {
+          const baseline = {
+            power_control_flags: remoteRawValue(payload, "power_control_flags"),
+            active_export_limit_raw: remoteRawValue(payload, "active_export_limit_raw"),
+            active_import_limit_raw: remoteRawValue(payload, "active_import_limit_raw"),
+            reactive_power_setpoint_raw: remoteRawValue(payload, "reactive_power_setpoint_raw"),
+            power_factor_setpoint_raw: remoteRawValue(payload, "power_factor_setpoint_raw"),
+          };
+          const differing = Object.keys(proposal).filter(key =>
+            proposal[key] !== baseline[key]);
+          if (differing.length) {
+            remoteChanged = true;
+            remotePlanValues = proposal;
+            const remotePrefix = {
+              reactive_q: "Reactive Q", power_factor: "Power factor",
+              export_limit: "Active output limit", import_limit: "Active import limit",
+            }[remoteMode] || spec.title;
+            remoteLabel = `${remotePrefix} ${Number(engineering.toFixed(spec.digits))} ${spec.unit}`;
+            const verifiedDisplay = targetValue === null || targetValue === undefined ? "—"
+              : `${Number(Number(targetValue).toFixed(spec.digits))} ${spec.unit}`;
+            const desiredDisplay = `${Number(engineering.toFixed(spec.digits))} ${spec.unit}`;
+            if (verifiedDisplay !== desiredDisplay || differing.some(key =>
+              key !== spec.key && key !== "power_control_flags")) {
+              changes.push({
+                group: "Advanced", key: spec.key, label: spec.title,
+                from: verifiedDisplay, to: desiredDisplay, unit: "",
+              });
+            } else if (differing.some(key => key === "power_control_flags")) {
+              changes.push({
+                group: "Advanced", key: spec.key, label: `${spec.title} mode`,
+                from: "inactive/other mode", to: "active", unit: "",
+              });
+            }
+            const remoteState = remoteAuthorizationState(
+              payload, session, manual.authorization || {}, Boolean(payload.control_allowed),
+              state.busy, definitiveApplyBlock(payload, manual));
+            if (remoteState.reason) setError(remoteState.reason);
+            else if (remoteDisabledCheck(payload, session, manual.authorization || {},
+              Boolean(payload.control_allowed), true)) {
+              setError("Authorization, session or readback prerequisite is missing for Inverter AC targets.");
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // Advanced Feed-in limitation (0x1023/2).
+  const feedIn = payload.feed_in_limit_control || {};
+  const feedInCapability = capabilityFunction(payload, "feed_in_limit") || {};
+  const feedInStatus = functionOperatingStatus(payload, "feed_in_limit");
+  const feedInVisible = Boolean((feedIn.software_implemented ?? feedInCapability.software_implemented ?? true) &&
+    feedInStatus !== "unsupported" &&
+    !["applicability_not_verified", "not_applicable"].includes(feedInStatus));
+  let feedInChanged = false;
+  let feedInPlanValues = null;
+  let feedInLabel = "";
+  if (feedInVisible) {
+    const feedInCurrent = session?.current_verified_values ||
+      feedIn.current_verified || feedIn.actual || {};
+    const verifiedModeValue = Number(feedInCurrent.feed_in_limitation_mode ?? 0);
+    const verifiedPower = Number(feedInCurrent.feed_in_power_limit_w ?? 0);
+    const draftMode = state.feedInDraftMode;
+    const draftPower = state.feedInDraftPower;
+    const desiredModeRaw = draftMode !== null && draftMode !== undefined
+      ? draftMode : verifiedModeValue;
+    const desiredPowerRaw = draftPower !== null && draftPower !== undefined
+      ? draftPower : verifiedPower;
+    const desiredMode = parseStrictInteger(desiredModeRaw);
+    const desiredPower = parseStrictInteger(desiredPowerRaw);
+    const bounds = feedIn.authorized_bounds?.feed_in_power_limit_w ||
+      feedIn.bounds?.feed_in_power_limit_w || [0, 3276700];
+    if (desiredMode === null || ![0, 1].includes(desiredMode)) {
+      setError("Feed-in mode must be 0 (disabled) or 1 (default feed-in / anti-backflow).");
+    }
+    if (desiredPower === null || desiredPower < Number(bounds[0]) ||
+        desiredPower > Number(bounds[1]) || desiredPower % 100 !== 0) {
+      setError(`Feed-in power limit must be a multiple of 100 W within ${bounds[0]}..${bounds[1]} W.`);
+    }
+    if (desiredModeRaw !== verifiedModeValue || desiredPowerRaw !== verifiedPower) {
+      feedInChanged = true;
+      if (desiredMode !== null && desiredPower !== null) {
+        feedInPlanValues = {
+          feed_in_limitation_mode: desiredMode,
+          feed_in_power_limit_w: desiredPower,
+        };
+        feedInLabel = `Feed-in limit mode ${desiredMode} · ${desiredPower} W`;
+        changes.push({
+          group: "Advanced", key: "feed_in_power_limit_w",
+          label: "Feed-in limitation",
+          from: `mode ${verifiedModeValue} · ${verifiedPower} W`,
+          to: `mode ${desiredMode} · ${desiredPower} W`, unit: "",
+        });
+      }
+      const gatewayAvailable = (feedIn.gateway_capability_available ??
+        feedInCapability.gateway_capability_available) === true;
+      if (!gatewayAvailable) setError("Feed-in limitation not available — Gateway support unavailable.");
+      else if (!(feedIn.available || (payload.physical_command?.authorization?.allowed_commands || [])
+        .some(scope => scope.kind === "feed_in_limit"))) {
+        setError("Feed-in limitation not available — Authorization required.");
+      }
+    }
+  }
+
+  // Advanced Remote start/stop (0x1104/1).
+  const remoteOnOff = payload.remote_on_off_control || {};
+  const remoteOnOffCapability = capabilityFunction(payload, "remote_on_off") || {};
+  const remoteOnOffStatus = functionOperatingStatus(payload, "remote_on_off");
+  const remoteOnOffVisible = Boolean((remoteOnOff.software_implemented ??
+    remoteOnOffCapability.software_implemented ?? true) &&
+    remoteOnOffStatus !== "unsupported");
+  let remoteOnOffChanged = false;
+  let remoteOnOffPlanValues = null;
+  let remoteOnOffLabel = "";
+  if (remoteOnOffVisible) {
+    const currentRaw = session?.current_verified_values?.remote_on_off ??
+      remoteOnOff.current_verified?.remote_on_off ?? remoteOnOff.actual;
+    const current = Number.isInteger(Number(currentRaw)) ? Number(currentRaw) : 1;
+    const desired = state.remoteOnOffDraft !== null ? state.remoteOnOffDraft : current;
+    if (desired !== current) {
+      remoteOnOffChanged = true;
+      remoteOnOffPlanValues = {remote_on_off: desired};
+      remoteOnOffLabel = desired === 0 ? "Remote power off (0)" : "Remote power on (1)";
+      changes.push({
+        group: "Advanced", key: "remote_on_off", label: "Remote start/stop",
+        from: current === 0 ? "Off" : "On", to: desired === 0 ? "Off" : "On", unit: "",
+      });
+      const gatewayAvailable = (remoteOnOff.gateway_capability_available ??
+        remoteOnOffCapability.gateway_capability_available) === true;
+      if (!gatewayAvailable) setError("Remote start/stop not available — Gateway support unavailable.");
+      else if (!remoteOnOff.available) setError("Remote start/stop not available — Authorization required.");
+    }
+  }
+
+  // Order the required physical commands and preserve command families.
+  // Independent Inverter AC / Grid / remote on-off commands run first while
+  // the verified operating mode is unchanged; mode-dependent Passive/Peak
+  // sequences then switch modes only where required. Every step remains a
+  // separate propose -> review -> apply transaction.
+  if (remoteChanged && remotePlanValues) {
+    steps.push({
+      kind: "remote_power_block", label: remoteLabel,
+      summary: `Apply ${remoteLabel}`,
+      values: remotePlanValues, address: 0x1105, width: 5,
+    });
+  }
+  if (feedInChanged && feedInPlanValues) {
+    steps.push({
+      kind: "feed_in_limit", label: feedInLabel,
+      summary: `Apply ${feedInLabel}`,
+      values: feedInPlanValues, address: 0x1023, width: 2,
+    });
+  }
+  if (remoteOnOffChanged && remoteOnOffPlanValues) {
+    steps.push({
+      kind: "remote_on_off", label: remoteOnOffLabel,
+      summary: remoteOnOffLabel,
+      values: remoteOnOffPlanValues, address: 0x1104, width: 1,
+      rawWords: [Number(remoteOnOffPlanValues.remote_on_off)],
+    });
+  }
+  if (scheduleChanged || extendedChanged) {
+    if (Number(verifiedMode) !== 3) steps.push(modeStep(3));
+    if (extendedChanged) {
+      const values = {...scheduleValues, ...extendedValues};
+      steps.push({
+        kind: "passive_schedule_extended",
+        label: "Extended schedule " + [
+          `Gdes ${values.gdes_w}`, `Blo ${values.blo_w}`, `Bup ${values.bup_w}`,
+          `feed-in ${values.allowed_feed_in_w}`, `import ${values.allowed_grid_import_w}`,
+        ].join(", "),
+        summary: "Apply extended 10-word Passive schedule",
+        values, address: 0x1187, width: 10,
+      });
+    } else {
+      const values = {
+        gdes_w: Number(scheduleValues.gdes_w),
+        blo_w: Number(scheduleValues.blo_w),
+        bup_w: Number(scheduleValues.bup_w),
+      };
+      steps.push({
+        kind: "passive_schedule",
+        label: scheduleChangeLabel(values, scheduleVerified),
+        summary: "Apply Passive schedule (Gdes/Blo/Bup atomic block)",
+        values, address: 0x1187, width: 6,
+        rawWords: passiveScheduleWords(values),
+      });
+    }
+  } else if (peakChanged) {
+    if (Number(verifiedMode) !== 0) steps.push(modeStep(0));
+    const buy = Number(peakValues.peak_shaving_threshold_1_w);
+    const sell = Number(peakValues.peak_shaving_threshold_2_w);
+    const peakStep = {
+      kind: "peak_shaving_thresholds",
+      label: `Persistent Peak Shaving Import limit ${buy} W / Export limit ${sell} W`,
+      summary: `Apply persistent Peak Shaving Import limit ${buy} W, Export limit ${sell} W`,
+      values: {
+        peak_shaving_threshold_1_w: buy,
+        peak_shaving_threshold_2_w: sell,
+      },
+      address: 0x1130, width: 4, rawWords: [0, buy, 0, sell],
+    };
+    if (Number(verifiedMode) === 4 && selectedMode === 4) {
+      peakStep.label = "Save limits";
+    }
+    steps.push(peakStep);
+    if (selectedMode !== 0) steps.push(modeStep(selectedMode));
+  } else if (modeChanged) {
+    steps.push(modeStep(selectedMode));
+  }
+
+  if (modeChanged) {
+    changes.unshift({
+      group: "Mode", key: "energy_storage_mode", label: "Active mode",
+      from: verifiedMode === null ? "unverified" : `${modeLabel(verifiedMode)} (${verifiedMode})`,
+      to: `${modeLabel(selectedMode)} (${selectedMode})`, unit: "",
+    });
+  }
+
+  return {
+    changes, steps, error,
+    hasChanges: changes.length > 0,
+    verifiedMode, selectedMode, modeChanged,
+    scheduleChanged, extendedChanged, peakChanged,
+    remoteChanged, feedInChanged, remoteOnOffChanged,
+  };
+}
+
+function formatPendingValue(value, unit = "") {
+  if (value === null || value === undefined) return "—";
+  if (value === "") return "empty";
+  return unit === "W" ? `${value} W` : String(value);
+}
+
+function renderPendingChanges(payload, manual, session, pending) {
+  const e = state.elements;
+  if (!e?.applyChanges) return;
+  const auth = manual.authorization || {};
+  const allowed = Boolean(payload.control_allowed);
+  const authorized = Boolean(auth.purpose !== "restore_only" &&
+    auth.granted && payload.physical_write_authorized &&
+    auth.session_authorization_bound !== false);
+  const canControl = Boolean(allowed && session && authorized && !state.busy &&
+    !definitiveApplyBlock(payload, manual));
+  const pendingText = pending.hasChanges
+    ? pending.changes.map(item => `${item.label}: ` +
+        `${formatPendingValue(item.from, item.unit)} → ${formatPendingValue(item.to, item.unit)}`).join(" · ")
+    : "No pending changes";
+  sameText(e.pendingSummary, pending.hasChanges
+    ? `${pending.changes.length} pending change${pending.changes.length === 1 ? "" : "s"} · ${pendingText}`
+    : pendingText);
+  e.pendingSummary.dataset.hasChanges = String(Boolean(pending.hasChanges));
+  const stepText = pending.steps.length
+    ? "On Apply: " + pending.steps.map((step, index) =>
+        `${index + 1}. ${step.summary || step.label}`).join(" → ")
+    : "";
+  sameText(e.pendingSteps, stepText);
+  e.pendingSteps.hidden = !stepText;
+  let reason = "";
+  if (!allowed) reason = payload.control_forbidden_reason || "Control is unavailable for this device.";
+  else if (!session) reason = "Start an authorization session to apply changes.";
+  else if (!authorized) reason = "Physical authorization missing, expired or not bound to this session.";
+  else if (state.busy) reason = progressLabel() || "Command in progress.";
+  else {
+    const block = definitiveApplyBlock(payload, manual);
+    if (block) reason = block;
+    else if (pending.error) reason = pending.error;
+    else if (!pending.hasChanges) reason = "No changes to apply.";
+  }
+  sameText(e.applyReason, reason);
+  e.applyReason.dataset.blocked = String(Boolean(reason && pending.hasChanges));
+  e.applyChanges.disabled = Boolean(!pending.hasChanges || Boolean(pending.error) ||
+    !canControl);
+  e.applyChanges.title = reason || (pending.steps.length
+    ? stepText : "Apply pending changes with verified preflight and readback");
+  e.applyChanges.textContent = "Apply changes";
+  e.discardChanges.disabled = Boolean(!pending.hasChanges || state.busy);
+  // Highlight modified parameters without inventing a value or transmitting.
+  for (const spec of SCHEDULE_FIELDS) {
+    const row = e.scheduleRows?.[spec.key]?.row;
+    if (row) row.classList.toggle("is-modified",
+      pending.changes.some(item => item.group === "Passive" && item.key === spec.key));
+  }
+  for (const spec of PEAK_SHAVING_FIELDS) {
+    const row = e.peakRows?.[spec.key]?.row;
+    if (row) row.classList.toggle("is-modified",
+      pending.changes.some(item => item.group === "Peak Shaving" && item.key === spec.key));
+  }
+  if (e.remoteBlock) e.remoteBlock.classList.toggle("is-modified", pending.remoteChanged);
+  if (e.feedInBlock) e.feedInBlock.classList.toggle("is-modified", pending.feedInChanged);
+  if (e.remoteOnOffBlock) e.remoteOnOffBlock.classList.toggle("is-modified", pending.remoteOnOffChanged);
+  if (e.extendedScheduleBlock) e.extendedScheduleBlock.classList.toggle("is-modified",
+    pending.extendedChanged);
+  if (e.changeBar) e.changeBar.dataset.hasChanges = String(Boolean(pending.hasChanges));
+}
+
 function renderSettings(payload, manual, session) {
   const e = state.elements;
   const auth = manual.authorization || {};
@@ -3309,6 +4071,7 @@ function renderSettings(payload, manual, session) {
   const applyBlockReason = definitiveApplyBlock(payload, manual);
   const canControl = Boolean(allowed && session && authorized && !busy &&
     !applyBlockReason);
+  const pending = computePendingPlan(payload, manual, session);
   const settingsCapabilityNote = controlCapabilityNote(payload);
   sameText(e.settingsStatus, !allowed
     ? (payload.control_forbidden_reason || "Control restricted for this device.")
@@ -3342,11 +4105,32 @@ function renderSettings(payload, manual, session) {
   });
   const peakModeThresholdsRequired = selectedMode === 4 &&
     !peakModeThresholdsConfigured;
-  const modeApplyReason = peakModeThresholdsRequired
-    ? "Apply threshold settings first." : applyBlockReason;
+  const pendingThresholdEdit = PEAK_SHAVING_FIELDS.some(spec => {
+    const draft = state.peakShavingDrafts[spec.key];
+    return draft !== null && draft !== undefined;
+  });
+  const modeApplyReason = peakModeThresholdsRequired && !pendingThresholdEdit &&
+    !pending.error
+    ? "Apply threshold settings first." : (pending.error || applyBlockReason);
   e.modeSelect.value = String(selectedMode);
-  e.modeSelect.disabled = !canControl;
-  e.modeApply.disabled = Boolean(!canControl || peakModeThresholdsRequired);
+  e.modeSelect.disabled = !allowed || state.busy;
+  for (const [value, segment] of Object.entries(e.modeSegments || {})) {
+    const numeric = Number(value);
+    // Mode selection never transmits; keep all offered modes reviewable and
+    // explain any apply restriction through the pending action bar instead
+    // of hiding modes.
+    segment.disabled = Boolean(!allowed || state.busy);
+    segment.classList.toggle("is-selected", numeric === selectedMode);
+    segment.classList.toggle("is-verified", verifiedMode !== null && numeric === Number(verifiedMode));
+    segment.classList.toggle("is-pending", verifiedMode !== null &&
+      numeric === selectedMode && numeric !== Number(verifiedMode));
+    segment.setAttribute("aria-checked", String(numeric === selectedMode));
+    segment.title = verifiedMode !== null && numeric === Number(verifiedMode)
+      ? `${modeLabel(numeric)} (${numeric}) · verified active mode` +
+        (numeric === selectedMode ? "" : " · select to keep or switch desired mode")
+      : `${modeLabel(numeric)} (${numeric}) · select desired mode (no write until Apply changes)`;
+  }
+  e.modeApply.disabled = Boolean(!canControl || Boolean(modeApplyReason));
   e.modeApply.title = modeApplyReason ||
     (canControl ? "Apply selected operating mode" : "Control is unavailable.");
   sameText(e.modeActual, verifiedMode === null
@@ -3355,9 +4139,10 @@ function renderSettings(payload, manual, session) {
   const pendingMode = state.modeDraft !== null &&
     Number(state.modeDraft) !== Number(verifiedMode);
   sameText(e.modeVerified, pendingMode
-    ? `Verified: ${modeLabel(verifiedMode)} (${verifiedMode}) · proposed ${modeLabel(state.modeDraft)} (${state.modeDraft}) pending apply`
+    ? `Verified: ${modeLabel(verifiedMode)} (${verifiedMode}) · desired ${modeLabel(state.modeDraft)} (${state.modeDraft}) · pending Apply changes`
     : `Verified: ${verifiedMode === null ? "unverified" : `${modeLabel(verifiedMode)} (${verifiedMode})`}`);
   e.modeVerified.dataset.pending = String(pendingMode);
+  if (e.selfUseBlock) e.selfUseBlock.hidden = selectedMode !== 0;
   if (e.modeNote) {
     sameText(e.modeNote, modeApplyReason || "");
     e.modeNote.hidden = !modeApplyReason;
@@ -3369,7 +4154,7 @@ function renderSettings(payload, manual, session) {
 
   // Peak Shaving compact area (reused mode selector; resolved import/export labels).
   const peak = payload.peak_shaving_control || {};
-  const peakVisible = Boolean(selectedMode === 4 || Number(verifiedMode) === 4);
+  const peakVisible = selectedMode === 4;
   const peakCapability = capabilityFunction(payload, "peak_shaving_thresholds") || {};
   const peakGatewayOk = (peak.gateway_capability_available ??
     peakCapability.gateway_capability_available) === true;
@@ -3548,15 +4333,15 @@ function renderSettings(payload, manual, session) {
         }).join(" · ")}`);
   }
 
-  const passiveActive = Number(verifiedMode) === 3 && selectedMode !== 4 &&
-    functionOperatingStatus(payload, "gdes") === "applicable";
-  e.scheduleBlock.dataset.applicable = String(passiveActive);
-  // Passive scheduling (Grid PCC Gdes + Battery Blo/Bup) is hidden completely
-  // outside verified Passive mode and while Peak Shaving is selected.
-  e.scheduleBlock.hidden = !passiveActive;
-  if (e.scheduleBody) e.scheduleBody.hidden = !passiveActive;
-  if (e.gdesGroup) e.gdesGroup.hidden = !passiveActive;
-  if (e.gridBlock) e.gridBlock.dataset.passive = String(passiveActive);
+  const passiveSelected = selectedMode === 3;
+  const passiveVerified = Number(verifiedMode) === 3;
+  e.scheduleBlock.dataset.applicable = String(passiveSelected);
+  // Mode-specific settings follow the desired mode. Selecting Passive never
+  // transmits; the unified Apply workflow orders mode changes before writes.
+  e.scheduleBlock.hidden = !passiveSelected;
+  if (e.scheduleBody) e.scheduleBody.hidden = !passiveSelected;
+  if (e.gdesGroup) e.gdesGroup.hidden = !passiveSelected;
+  if (e.gridBlock) e.gridBlock.dataset.passive = String(passiveSelected);
   const displayValues = scheduleControlValues(payload, manual, session, {clamp: true});
   const rawValues = scheduleControlValues(payload, manual, session);
   const verifiedValues = scheduleVerifiedValues(manual, session);
@@ -3564,32 +4349,47 @@ function renderSettings(payload, manual, session) {
     const row = e.scheduleRows[spec.key];
     const [min, max] = scheduleProposalBounds(payload, manual, spec.key);
     const parameter = parameterByKey(payload, spec.key);
+    const draft = state.scheduleDrafts[spec.key];
+    const hasDraft = draft !== null && draft !== undefined;
     const value = displayValues[spec.key];
+    const rawValue = rawValues[spec.key];
+    const numericValue = Number(rawValue);
+    const validNumeric = rawValue !== "" && Number.isFinite(numericValue);
+    const verifiedValue = verifiedValues[spec.key];
     row.slider.min = String(min);
     row.slider.max = String(max);
     row.number.min = String(min);
     row.number.max = String(max);
-    row.slider.value = String(Math.round(value));
-    if (document.activeElement !== row.number || state.scheduleDrafts[spec.key] !== null)
-      row.number.value = String(value);
-    row.slider.disabled = !canControl || !passiveActive;
-    row.number.disabled = !canControl || !passiveActive;
-    sameText(row.actual, `Actual ${formatNumber(parameter.actual_physical_value, "W")}`);
-    sameText(row.proposed, `Proposed ${value} W`);
-    const verifiedValue = verifiedValues[spec.key];
+    row.slider.value = String(validNumeric
+      ? Math.min(max, Math.max(min, Math.round(numericValue)))
+      : Math.min(max, Math.max(min, verifiedValue ?? min)));
+    if (document.activeElement !== row.number || hasDraft) {
+      row.number.value = hasDraft && draft === "" ? "" :
+        String(validNumeric ? rawValue : (value ?? ""));
+    }
+    row.slider.disabled = !canControl || !passiveSelected;
+    row.number.disabled = !canControl || !passiveSelected;
+    const invalidNumber = hasDraft && (draft === "" || !validNumeric ||
+      !Number.isInteger(numericValue) || numericValue < min || numericValue > max);
+    row.number.setAttribute("aria-invalid", String(invalidNumber));
+    row.row.classList.toggle("is-modified",
+      pending.changes.some(item => item.group === "Passive" && item.key === spec.key));
+    sameText(row.actual, `Measured ${formatNumber(parameter.actual_physical_value, "W")}`);
+    sameText(row.proposed, `Desired ${hasDraft && draft === "" ? "—" :
+      (validNumeric ? `${numericValue} W` : "—")}`);
     sameText(row.verified,
       `Verified ${verifiedValue === null || verifiedValue === undefined ? "—" : `${verifiedValue} W`}`);
-    row.row.dataset.proposed = String(value);
+    row.row.dataset.proposed = hasDraft && draft === "" ? "" : String(rawValue);
     row.row.dataset.verified = verifiedValue === null ? "" : String(verifiedValue);
   }
-  const scheduleReason = !passiveActive
-    ? "Requires verified Passive mode."
+  const scheduleReason = !passiveVerified
+    ? "Apply changes will switch to Passive first."
     : scheduleApplyReason(payload, manual, session, rawValues);
   e.bupApply.disabled = Boolean(scheduleReason || !canControl);
   e.bupApply.title = scheduleReason ||
     "Apply Gdes, Blo and Bup together in one atomic six-word FC16 0x1187/6 block";
-  sameText(e.bupModeHint, passiveActive ? scheduleReason : "");
-  e.bupModeHint.dataset.required = String(Boolean(passiveActive && scheduleReason));
+  sameText(e.bupModeHint, passiveSelected ? scheduleReason : "");
+  e.bupModeHint.dataset.required = String(Boolean(passiveSelected && scheduleReason));
   const lastApply = session?.last_apply || {};
   if (lastApply.readback) {
     const readbackValue = lastApply.readback.decoded ?? lastApply.readback.value;
@@ -3611,12 +4411,13 @@ function renderSettings(payload, manual, session) {
   const extendedBounds = extendedControl.authorized_bounds || extendedControl.bounds || {};
   const extendedVerifiedSource = session?.current_verified_values ||
     extendedControl.current_verified || {};
-  const extendedVisible = Boolean(passiveActive && extendedAvailable);
+  const extendedVisible = Boolean(passiveSelected && extendedAvailable);
   if (e.extendedScheduleBlock) e.extendedScheduleBlock.hidden = !extendedVisible;
   let extendedReason = "";
-  if (passiveActive && extendedAvailable) {
+  if (passiveSelected && extendedAvailable) {
     extendedReason = scheduleApplyReason(payload, manual, session,
-      scheduleControlValues(payload, manual, session, {clamp: true}));
+      scheduleControlValues(payload, manual, session, {clamp: true}),
+      {requireVerifiedPassive: false});
     if (!extendedReason) {
       for (const spec of EXTENDED_SCHEDULE_FIELDS) {
         const bounds = Array.isArray(extendedBounds[spec.key])
@@ -3641,27 +4442,27 @@ function renderSettings(payload, manual, session) {
         ? extendedBounds[spec.key] : [-500, 500];
       const verified = extendedVerifiedSource?.[spec.key] ??
         parameterByKey(payload, spec.key).actual_physical_value;
-      const value = state.extendedDrafts[spec.key] !== null
-        ? state.extendedDrafts[spec.key]
-        : Number(verified ?? 0);
+      const rawDraft = state.extendedDrafts[spec.key];
+      const hasDraft = rawDraft !== null && rawDraft !== undefined;
+      const value = hasDraft ? rawDraft : Number(verified ?? 0);
       row.number.min = String(bounds[0]);
       row.number.max = String(bounds[1]);
       row.number.step = "1";
-      if (document.activeElement !== row.number ||
-          state.extendedDrafts[spec.key] !== null) {
-        row.number.value = String(Number.isFinite(value) ? value : 0);
+      if (document.activeElement !== row.number || hasDraft) {
+        row.number.value = hasDraft && rawDraft === "" ? "" :
+          String(Number.isFinite(Number(value)) ? value : 0);
       }
       const actual = parameterByKey(payload, spec.key).actual_physical_value;
       sameText(row.actual,
-        `Actual ${actual === null || actual === undefined ? "—" : `${actual} W`}`);
+        `Measured ${actual === null || actual === undefined ? "—" : `${actual} W`}`);
       sameText(row.verified,
         `Verified ${verified === null || verified === undefined ? "—" : `${verified} W`}`);
-      row.number.disabled = Boolean(!canControl || !passiveActive || !extendedAvailable);
+      row.number.disabled = Boolean(!canControl || !passiveSelected || !extendedAvailable);
     }
   }
   if (e.extendedApply) {
     e.extendedApply.disabled = Boolean(extendedReason || !canControl ||
-      !passiveActive || !extendedAvailable);
+      !passiveSelected || !extendedAvailable);
     e.extendedApply.title = extendedReason ||
       (extendedAvailable ? "Apply the exact ten-word extended 0x1187/10 block" :
         "No ten-word extended scheduling scope in active authorization");
@@ -3713,8 +4514,12 @@ function renderSettings(payload, manual, session) {
   if (e.remoteModeSelect) e.remoteModeSelect.title = spec.tooltip || "";
   if (e.remoteValue) e.remoteValue.title = spec.tooltip || "";
   const targetValue = remoteEngineeringValue(payload, spec.key);
-  const qDraft = state.remoteDraftValue !== null ? state.remoteDraftValue
-    : (document.activeElement === e.remoteValue ? Number(e.remoteValue.value) : targetValue);
+  const hasRemoteDraft = state.remoteDraftValue !== null &&
+    state.remoteDraftValue !== undefined;
+  const qDraft = hasRemoteDraft
+    ? (state.remoteDraftValue === "" ? null : parseStrictNumber(state.remoteDraftValue))
+    : (document.activeElement === e.remoteValue
+      ? parseStrictNumber(e.remoteValue.value) : targetValue);
   const anchor = targetValue !== null && targetValue !== undefined && Number.isFinite(Number(targetValue))
     ? Number(targetValue) : 0;
   const fineHalfWindow = Number((spec.step * 50).toFixed(6));
@@ -3729,14 +4534,19 @@ function renderSettings(payload, manual, session) {
   e.remoteValue.step = String(spec.step);
   e.remoteValue.setAttribute("aria-label",
     `${spec.title} in ${spec.unit}, ${spec.step} ${spec.unit} steps`);
-  if (state.remoteDraftValue === null && document.activeElement !== e.remoteValue &&
+  if (!hasRemoteDraft && document.activeElement !== e.remoteValue &&
       document.activeElement !== e.remoteSlider) {
     e.remoteValue.value = targetValue === null ? "" :
       String(Number(Number(targetValue).toFixed(spec.digits)));
     e.remoteSlider.value = String(Math.min(fineMax, Math.max(fineMin, targetValue ?? anchor)));
-  } else if (Number.isFinite(Number(qDraft))) {
+  } else if (hasRemoteDraft && state.remoteDraftValue === "" &&
+      document.activeElement !== e.remoteValue) {
+    e.remoteValue.value = "";
+  } else if (qDraft !== null && Number.isFinite(Number(qDraft))) {
     e.remoteSlider.value = String(Math.min(fineMax, Math.max(fineMin, Number(qDraft))));
   }
+  e.remoteValue.setAttribute("aria-invalid", String(hasRemoteDraft &&
+    (state.remoteDraftValue === "" || qDraft === null)));
   const remoteReason = !normalRemoteAvailable
     ? "Not available in the current operating mode"
     : !allowed ? (payload.control_forbidden_reason || "Control forbidden")
@@ -3778,8 +4588,8 @@ function renderSettings(payload, manual, session) {
     `(${Number(fineMin.toFixed(spec.digits))}…${Number(fineMax.toFixed(spec.digits))} ${spec.unit})`);
   e.fineLabel.title = `Authorized ${spec.min}…${spec.max} ${spec.unit} · ${spec.step} ${spec.unit} steps`;
 
-  renderKpiValue(e.remoteProposed, `Proposed ${spec.kpiLabel}`,
-    Number.isFinite(Number(qDraft))
+  renderKpiValue(e.remoteProposed, `Desired ${spec.kpiLabel}`,
+    qDraft !== null && Number.isFinite(Number(qDraft))
       ? `${Number(Number(qDraft).toFixed(spec.digits))} ${spec.unit}` : "—",
     `requested target · ${state.remoteDraftValue === null ? "matches verified" : "edited"}` +
     ` · ${spec.step} ${spec.unit} steps`);
@@ -3869,7 +4679,7 @@ function renderSettings(payload, manual, session) {
     !["applicability_not_verified", "not_applicable"].includes(feedInStatus);
   const feedInVisible = Boolean(feedInImplemented && feedInSupported);
   if (e.feedInBlock) e.feedInBlock.hidden = !feedInVisible;
-  if (e.gridBlock) e.gridBlock.hidden = !(passiveActive || feedInVisible);
+  if (e.gridBlock) e.gridBlock.hidden = !feedInVisible;
   if (e.feedInTag) {
     const tagText = !feedInGatewayOk ? "Gateway support unavailable"
       : feedInStatus === "applicable" ? "Commissioned · Self-use"
@@ -3894,10 +4704,16 @@ function renderSettings(payload, manual, session) {
     }
     if (document.activeElement !== e.feedInPower && state.feedInDraftPower === null) {
       e.feedInPower.value = String(Number.isFinite(powerValue) ? powerValue : 0);
+    } else if (document.activeElement !== e.feedInPower &&
+        state.feedInDraftPower === "") {
+      e.feedInPower.value = "";
     }
     e.feedInPower.min = String(Number(powerBounds[0]));
     e.feedInPower.max = String(Number(powerBounds[1]));
     e.feedInPower.step = "100";
+    e.feedInPower.setAttribute("aria-invalid", String(state.feedInDraftPower === "" ||
+      (state.feedInDraftPower !== null && state.feedInDraftPower !== undefined &&
+       !Number.isFinite(Number(state.feedInDraftPower)))));
     const feedDisabled = Boolean(!canControl || !session || !feedInAuthorized ||
       !feedInGatewayOk || feedInModeBlocked);
     e.feedInMode.disabled = feedDisabled;
@@ -3924,17 +4740,40 @@ function renderSettings(payload, manual, session) {
       "Apply Grid (PCC) feed-in limitation as one 0x1023/2 block";
   }
   renderCommissioning(payload, manual, session);
+  renderPendingChanges(payload, manual, session, pending);
 }
 
 function renderLiveValues(manual, payload = null) {
   const values = manual.live?.values || {};
+  const normalized = manual.live?.normalized || {};
+  const electricalLive = {
+    battery_power_w: "battery_power_w",
+    pcc_total_w: "pcc_active_power_total_w",
+    inverter_active_power_total_w: "inverter_active_power_total_w",
+    pv_power_w: "pv_power_w",
+  };
   for (const [key, , unit] of LIVE_FIELDS) {
     const node = state.liveNodes.get(key);
     if (!node) continue;
     const value = values[key];
     const numeric = value !== null && value !== undefined && Number.isFinite(Number(value));
-    sameText(node, numeric ? formatNumber(Number(value), unit) : "—");
+    const text = numeric ? formatNumber(Number(value), unit) : "—";
+    sameText(node, text);
     node.classList.toggle("unavailable", !numeric);
+    const sourceName = electricalLive[key];
+    if (sourceName) {
+      const measurement = normalized[key] || normalized[sourceName] || null;
+      const presentation = electricalPresentation(
+        key, numeric ? Number(value) : null, measurement,
+        {valueText: text, unit: "W"});
+      applyElectricalValue(node, presentation, {dataset: true});
+      node.title = [
+        measurement?.quality ? `Quality: ${measurement.quality}` : "Quality: unavailable",
+        measurement?.semantic_status ? `Semantics: ${measurement.semantic_status}` : null,
+        measurement?.observed_at ? `Observed: ${formatTimestamp(measurement.observed_at)}` : null,
+        presentation.direction?.accessibleLabel || null,
+      ].filter(Boolean).join(" · ");
+    }
   }
   const energy = manual.integrated_energy || {};
   const energyText = (item) => {
@@ -4836,15 +5675,17 @@ function render() {
     for (const key of ["authorizeStart", "startSession", "cancelAuth", "modeSelect",
                        "modeApply", "bupApply", "restoreFinish", "remoteApply",
                        "feedInApply", "remoteMinus", "remotePlus", "criteriaSave",
-                       "baselineRecapture"]) {
+                       "baselineRecapture", "applyChanges", "discardChanges"]) {
       if (e[key]) e[key].disabled = true;
     }
+    for (const segment of Object.values(e.modeSegments || {})) segment.disabled = true;
     if (e.remoteValue) e.remoteValue.disabled = true;
     if (e.remoteSlider) e.remoteSlider.disabled = true;
     for (const row of Object.values(e.scheduleRows || {})) {
       row.slider.disabled = true;
       row.number.disabled = true;
     }
+    for (const row of Object.values(e.peakRows || {})) row.input.disabled = true;
     return;
   }
   const manual = payload.manual_research || {};
@@ -4854,6 +5695,7 @@ function render() {
   renderAuthorization(payload, manual, session);
   renderSettings(payload, manual, session);
   renderExperiment(payload, manual, session);
+  renderLiveValues(manual, payload);
 }
 
 // The browser clock spans the whole click, including all HTTP requests.
@@ -5131,13 +5973,7 @@ async function authorizeAndStart() {
       }
       return;
     }
-    clearScheduleDrafts();
-    state.feedInDraftMode = null;
-    state.feedInDraftPower = null;
-    state.remoteOnOffDraft = null;
-    state.modeDraft = null;
-    state.peakShavingDrafts = {peak_shaving_threshold_1_w: null,
-                               peak_shaving_threshold_2_w: null};
+    clearAllDrafts();
     state.authDialogOpen = false;
     state.authDialogDismissed = false;
     e.authorizeAck.checked = false;
@@ -5412,6 +6248,249 @@ async function applyPeakShaving() {
     `Export limit ${values.peak_shaving_threshold_2_w} W`);
 }
 
+function discardPendingChanges() {
+  if (!state.active || state.busy) return;
+  clearAllDrafts();
+  state.message = "Changes discarded — displayed verified values restored; no write sent.";
+  render();
+}
+
+function applyPlanConfirmation(plan, payload) {
+  const lines = plan.steps.map((step, index) =>
+    `${index + 1}. ${step.summary || step.label}`);
+  const header = plan.steps.length > 1
+    ? `Apply ${plan.steps.length} supervised commands in this order?`
+    : `Apply this change?`;
+  const notes = [];
+  const peakStep = plan.steps.find(step => step.kind === "peak_shaving_thresholds");
+  if (peakStep) {
+    notes.push("Peak Shaving thresholds are persistent and may remain stored after returning to Self-use.");
+  }
+  if (plan.steps.some(step => step.kind === "remote_on_off" &&
+      Number(step.values.remote_on_off) === 0)) {
+    notes.push("Remote power off is an operational stop only, not electrical isolation; expected RemoteShutdown fault 162 may appear while stopped and must clear after restore.");
+  }
+  if (plan.steps.length > 1) {
+    notes.push("Each command is separately reviewed, verified and read back; execution stops immediately on failure or uncertainty.");
+  }
+  return [header, ...lines, ...notes].join("\n");
+}
+
+async function executeApplyPlan(plan) {
+  if (!state.active || !state.deviceId || state.busy) return;
+  const payload = currentPayload();
+  if (!payload?.session) return;
+  const deviceId = state.deviceId;
+  const generation = state.generation;
+  const sessionId = payload.session.session_id;
+  const originalMode = verifiedActualMode(payload, payload.manual_research);
+  const steps = plan.steps;
+  let verifiedSnapshot = {
+    ...(payload.session.current_verified_values ||
+        payload.session.original_values || {}),
+  };
+  state.busy = true;
+  const phase = startOperation(deviceId, "Applying changes");
+  const deadline = performance.now() + Math.max(45000, steps.length * 15000);
+  let verified = false;
+  let lastApplied = null;
+  let currentStep = null;
+  let currentIndex = -1;
+  const active = () => state.active && state.deviceId === deviceId &&
+    state.generation === generation &&
+    currentPayload()?.session?.session_id === sessionId;
+  function checkState(result) {
+    if (!result) throw new Error("No response from the control API.");
+    if (result.state?.session?.session_id &&
+        result.state.session.session_id !== sessionId) {
+      applyControlResult(result);
+      throw new Error("Session or device changed.");
+    }
+    applyControlResult(result);
+  }
+  try {
+    for (let index = 0; index < steps.length; index += 1) {
+      const step = steps[index];
+      currentStep = step;
+      currentIndex = index;
+      const stage = steps.length > 1
+        ? `${index + 1}/${steps.length} ${step.label}` : step.label;
+      state.message = `${stage}…`;
+      render();
+      if (!active()) throw new Error("Control workspace changed.");
+      if (performance.now() > deadline) throw new Error("Apply timed out.");
+      const proposalValues = stepProposalValues(currentPayload(), step,
+        verifiedSnapshot);
+      const proposed = await interactiveControlPropose(
+        deviceId, proposalValues, phase(stage));
+      checkState(proposed);
+      if (proposed.request_status !== "success") {
+        throw new Error(proposed.error_message || proposed.error_category ||
+          "Proposal validation failed.");
+      }
+      if (performance.now() > deadline) throw new Error("Apply timed out.");
+      const reviewed = await interactiveControlReview(deviceId, phase(stage));
+      checkState(reviewed);
+      if (reviewed.request_status !== "success") {
+        throw new Error(reviewed.error_message || reviewed.error_category ||
+          "Command review failed.");
+      }
+      const review = reviewed.review;
+      if (!review?.executable) throw new Error(reviewRefusalReason(reviewed));
+      const commands = review.commands || [];
+      const executableCommands = commands.filter(item => item.executable === true);
+      if (executableCommands.length !== 1) {
+        throw new Error("Review did not resolve to one exact executable command.");
+      }
+      const command = executableCommands[0];
+      if (!review.review_id ||
+          command.register_address !== step.address ||
+          (step.width !== undefined && command.register_width !== step.width)) {
+        throw new Error("Reviewed command differs from the planned command.");
+      }
+      if (step.rawWords &&
+          JSON.stringify(command.raw_encoded_words) !== JSON.stringify(step.rawWords)) {
+        throw new Error("Reviewed command encoding differs from the planned values.");
+      }
+      if (performance.now() > deadline) throw new Error("Apply timed out.");
+      const applied = await interactiveControlApply(deviceId, phase(stage), {
+        expected_review_id: review.review_id, expected_session_id: sessionId,
+      });
+      if (!applied) throw new Error("No apply response from the control API.");
+      if (applied.state?.session?.session_id &&
+          applied.state.session.session_id !== sessionId) {
+        applyControlResult(applied);
+        throw new Error("Session or device changed.");
+      }
+      applyControlResult(applied);
+      if (applied.outcome_unknown) {
+        throw new Error("Transmission uncertain — verification required.");
+      }
+      if (applied.request_status !== "success") {
+        const reason = applied.error_message || applied.error_category ||
+          applied.status || "failure";
+        if (["communication_failure", "inverter_rejection"].includes(
+            applied.result_classification)) {
+          throw new Error(`Command failed — ${reason}. No automatic retry.`);
+        }
+        if (applied.error_category === "review_changed" ||
+            /review changed/i.test(String(reason))) {
+          throw new Error(String(reason));
+        }
+        throw new Error(conciseRefusal(step.label, applied)
+          .replace(/^.*? — /, "").replace(/ No write sent\.$/, ""));
+      }
+      if (applied.result_classification === "readback_mismatch") {
+        throw new Error("Acknowledged but readback differs; verification required. No automatic retry.");
+      }
+      const readback = applied.readback || {};
+      if (applied.physical_transmission !== true &&
+          !["ALREADY_ORIGINAL_NO_WRITE", "ALREADY_ORIGINAL"].includes(applied.status)) {
+        throw new Error("No physical transmission occurred for the planned change.");
+      }
+      if (applied.physical_transmission === true && readback.match !== true) {
+        throw new Error("Readback unverified — verification required. No automatic retry.");
+      }
+      if (readback.register_address !== undefined &&
+          readback.register_address !== step.address) {
+        throw new Error("Readback address differs from the planned command.");
+      }
+      if (step.rawWords && Array.isArray(readback.raw_words) &&
+          JSON.stringify(readback.raw_words) !== JSON.stringify(step.rawWords)) {
+        throw new Error("Readback words differ from the planned values.");
+      }
+      const appliedVerified = applied.state?.session?.current_verified_values;
+      if (appliedVerified && typeof appliedVerified === "object") {
+        verifiedSnapshot = {...verifiedSnapshot, ...appliedVerified};
+      }
+      for (const [key, value] of Object.entries(step.values || {})) {
+        if (value !== null && value !== undefined && Number.isInteger(value)) {
+          verifiedSnapshot[key] = value;
+        }
+      }
+      lastApplied = applied;
+    }
+    verified = true;
+    clearAllDrafts();
+    const lastReadback = lastApplied?.readback || {};
+    const lastValue = lastReadback.decoded !== undefined
+      ? lastReadback.decoded : lastReadback.value;
+    const peakStep = steps.find(step => step.kind === "peak_shaving_thresholds");
+    if (steps.length > 1 && plan.peakChanged && peakStep &&
+        Number(originalMode) === 4 && plan.selectedMode === 4) {
+      state.message = `Peak Shaving verified · import ` +
+        `${peakStep.values.peak_shaving_threshold_1_w} W · export ` +
+        `${peakStep.values.peak_shaving_threshold_2_w} W`;
+    } else if (steps.length === 1) {
+      state.message = `${steps[0].label} applied and verified · verified readback ` +
+        `${describeReadbackValue(lastValue)} · observed ` +
+        `${formatTimestamp(lastReadback.observed_at)} · readback ` +
+        `${lastReadback.match === true ? "verified" : "not verified"}`;
+    } else {
+      state.message = `Applied ${steps.length} changes and verified · ` +
+        steps.map(step => step.label).join(" → ");
+    }
+  } catch (error) {
+    if (state.deviceId === deviceId) {
+      const detail = error?.message || String(error);
+      const prefix = steps.length > 1 && currentStep
+        ? `Stopped at ${currentIndex + 1}/${steps.length} ${currentStep.label}`
+        : `Command refused — ${currentStep?.label || "Apply"} not applied`;
+      state.message = `${prefix} · ${detail}`;
+      if (steps.length > 1 && !/Restore & finish|No write sent|No automatic retry|verification required/i.test(detail)) {
+        state.message += " Check mode and limits before Restore & finish.";
+      }
+    }
+  } finally {
+    window.dispatchEvent(new CustomEvent("ari:control-command-completed", {
+      detail: {deviceId, verified},
+    }));
+    finishOperation(deviceId);
+  }
+}
+
+async function applyPendingChanges() {
+  if (!state.active || !state.deviceId || state.busy) return;
+  const payload = currentPayload();
+  if (!payload) return;
+  const manual = payload.manual_research || {};
+  const session = payload.session;
+  const plan = computePendingPlan(payload, manual, session);
+  if (!plan.hasChanges) {
+    state.message = "No changes to apply.";
+    render();
+    return;
+  }
+  if (plan.error) {
+    state.message = `Apply blocked — ${plan.error}`;
+    render();
+    return;
+  }
+  const auth = manual.authorization || {};
+  const authorized = Boolean(auth.purpose !== "restore_only" &&
+    auth.granted && payload.physical_write_authorized &&
+    auth.session_authorization_bound !== false);
+  const permissionBlock = definitiveApplyBlock(payload, manual);
+  if (!payload.control_allowed || !session || !authorized || permissionBlock) {
+    state.message = "Apply blocked — " +
+      (permissionBlock || (!session ? "start an authorized session."
+        : !authorized ? "authorization is missing, expired or not bound to this session."
+          : payload.control_forbidden_reason || "control unavailable for this device."));
+    render();
+    return;
+  }
+  if (plan.steps.length > 1 ||
+      plan.steps.some(step => step.kind === "remote_on_off" &&
+        Number(step.values.remote_on_off) === 0)) {
+    if (!window.confirm(applyPlanConfirmation(plan, payload))) {
+      state.message = "Apply cancelled — no command sent.";
+      render();
+      return;
+    }
+  }
+  await executeApplyPlan(plan);
+}
+
 async function applyMode() {
   const e = state.elements;
   const value = state.modeDraft !== null ? state.modeDraft : Number(e.modeSelect.value);
@@ -5502,9 +6581,13 @@ async function applyRemoteTarget(modeValue, rawEngineeringValue) {
     render();
     return;
   }
-  const engineeringValue = Number(rawEngineeringValue);
-  if (!Number.isFinite(engineeringValue) ||
-      engineeringValue < spec.min - 1e-9 ||
+  const engineeringValue = parseStrictNumber(rawEngineeringValue);
+  if (engineeringValue === null) {
+    state.message = `${spec.title} is empty or invalid — enter a number.`;
+    render();
+    return;
+  }
+  if (engineeringValue < spec.min - 1e-9 ||
       engineeringValue > spec.max + 1e-9) {
     state.message = `${spec.title} must be within ${spec.min}..${spec.max} ${spec.unit}.`;
     render();
@@ -5771,15 +6854,10 @@ async function restoreAndFinish() {
       state.message = `Restoration verified but session end refused: ${ended.error_message || ended.error_category || ended.status || "failure"}`;
       return;
     }
-    clearScheduleDrafts();
-    state.feedInDraftMode = null;
-    state.feedInDraftPower = null;
-    state.remoteOnOffDraft = null;
-    state.modeDraft = null;
-    state.peakShavingDrafts = {peak_shaving_threshold_1_w: null,
-                               peak_shaving_threshold_2_w: null};
+    clearAllDrafts();
     state.remoteDraftMode = "reactive_q";
     state.remoteDraftValue = null;
+    state.remoteModeDirty = false;
     state.remoteInputsInitialized = false;
     state.commissioningRemoteMode = "power_factor";
     state.commissioningRemoteDraftValue = null;

@@ -15,7 +15,9 @@ from ari_sofar.acquisition import acquire_cycle
 from ari_sofar.control.audit import ControlAuditStore
 from ari_sofar.storage import Store
 from ari_sofar.web.keys import RUNTIME
-from test_interactive_control_browser import _authorize_ui, _open_control_workspace
+from test_interactive_control_browser import (
+    _apply_control, _authorize_ui, _open_control_workspace, _select_mode,
+)
 from test_unbalanced_support_physical import (
     DummyOwnership, FakeSchedulePhysicalClient, LoadSyntheticTransport,
     RecordingAcquisitionControl, V06, _gateway_status_rules,
@@ -308,8 +310,8 @@ def test_response_chart_channels_live_markers_preferences_and_inspection(
 
             # Perform a simulated physical change through the existing UI.
             channels_before = page.locator("#control-response-legend .response-legend-item").count()
-            page.locator("#control-mode-select").select_option("3")
-            page.locator("#control-mode-apply").click()
+            _select_mode(page, "3")
+            _apply_control(page)
             page.wait_for_function("""() => /Mode 3 · Passive applied and verified/.test(
                 document.getElementById('control-message')?.textContent || '')""",
                 timeout=20000)
@@ -354,7 +356,7 @@ def test_response_chart_channels_live_markers_preferences_and_inspection(
             page.wait_for_function(
                 "count => document.querySelectorAll("
                 "'#control-response-plots .control-chart-sample').length > count",
-                arg=count_before, timeout=12000)
+                arg=count_before, timeout=20000)
             assert page.locator("#control-response-window").input_value() == "120"
             assert page.locator("#control-response-card").evaluate("e => e.open")
             assert not errors, errors
@@ -528,8 +530,8 @@ def test_response_chart_responsive_themes_and_screenshots(tmp_path):
 
             capture("self-use")
             page.set_viewport_size({"width": 1440, "height": 1024})
-            page.locator("#control-mode-select").select_option("3")
-            page.locator("#control-mode-apply").click()
+            _select_mode(page, "3")
+            _apply_control(page)
             page.wait_for_function("""() => /Mode 3 · Passive applied and verified/.test(
                 document.getElementById('control-message')?.textContent || '')""",
                 timeout=20000)

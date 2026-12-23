@@ -10,7 +10,8 @@ from ari_sofar.control.system_log import _load_audit_events
 from ari_sofar.web.keys import RUNTIME
 from test_unbalanced_support_physical import _make_physical_service
 from test_interactive_control_browser import (
-    _authorize_ui, _open_control_workspace, _start_control_service,
+    _apply_control, _authorize_ui, _open_control_workspace, _select_mode,
+    _start_control_service,
 )
 
 
@@ -115,9 +116,9 @@ def test_progress_stays_live_during_blocked_frame_query(tmp_path, monkeypatch):
             page.on("request", lambda request: posts.append(request.url)
                     if request.method == "POST" and request.url.endswith("/control/apply")
                     else None)
-            page.locator("#control-mode-select").select_option("3")
+            _select_mode(page, "3")
             armed["value"] = True
-            page.locator("#control-mode-apply").click()
+            _apply_control(page)
             assert entered.wait(5)
             page.wait_for_function("""() => /Checking telemetry freshness/.test(
                 document.getElementById('control-message')?.textContent || '')""")
@@ -125,7 +126,8 @@ def test_progress_stays_live_during_blocked_frame_query(tmp_path, monkeypatch):
             page.wait_for_timeout(450)
             second = page.locator("#control-message").inner_text()
             assert first != second and "s" in second
-            page.locator("#control-mode-apply").evaluate("button => button.click()")
+            assert page.locator("#control-apply-changes").is_disabled()
+            page.locator("#control-apply-changes").evaluate("button => button.click()")
             assert len(posts) == 1
             release.set()
             page.wait_for_function("""() => /Mode 3 · Passive applied and verified/.test(
@@ -196,12 +198,12 @@ def test_live_progress_and_order(tmp_path, monkeypatch):
               e => window.lastStage = e.detail)""")
             page.evaluate("""() => window.addEventListener('ari:control-progress',
               e => { if (e.detail.step) (window.steps ||= []).push(e.detail.step); })""")
-            page.locator("#control-mode-select").select_option("3")
-            page.locator("#control-mode-apply").click()
+            _select_mode(page, "3")
+            _apply_control(page)
             expect(page, "Checking telemetry freshness")
             expect(other, "Checking telemetry freshness")
-            assert other.locator("#control-mode-apply").is_disabled()
-            page.locator("#control-mode-apply").evaluate("b => b.click()")
+            assert other.locator("#control-apply-changes").is_disabled()
+            page.locator("#control-apply-changes").evaluate("b => b.click()")
             page.evaluate("""() => window.dispatchEvent(new CustomEvent('ari:control-progress',
               {detail: {...lastStage, sequence: lastStage.sequence - 1, stage: 'STALE'}}))""")
             expect(page, "Checking telemetry freshness")
@@ -237,7 +239,7 @@ def test_live_progress_and_order(tmp_path, monkeypatch):
             assert client.readbacks == reads + 1
             for key, value in (("blo", "100"), ("bup", "250")):
                 page.locator(f"#control-{key}-number").fill(value)
-            page.locator("#control-bup-apply").click()
+            _apply_control(page)
             expect(page, "Blo 100 W, Bup 250 W applied and verified")
             page.locator("#control-restore-finish").click()
             expect(page, "Restoring battery schedule · 1/2 · transmission")
@@ -268,8 +270,8 @@ def test_live_progress_and_order(tmp_path, monkeypatch):
             page.locator("#system-log-open").click()
             _authorize_ui(page)
             client.registers[0x1110] = [3]
-            page.locator("#control-mode-select").select_option("3")
-            page.locator("#control-mode-apply").click()
+            _select_mode(page, "3")
+            _apply_control(page)
             expect(page, "Command refused")
             page.screenshot(path=tmp_path / "refused.png")
             assert len(client.writes) == 4
@@ -281,8 +283,8 @@ def test_live_progress_and_order(tmp_path, monkeypatch):
             other.close()
             other = browser.new_page()
             _open_control_workspace(other, service)
-            page.locator("#control-mode-select").select_option("3")
-            page.locator("#control-mode-apply").click()
+            _select_mode(page, "3")
+            _apply_control(page)
             expect(page, "Transmitting command")
             page.close()
             waits["write"].set()

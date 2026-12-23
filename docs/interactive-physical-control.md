@@ -1954,3 +1954,70 @@ persistent-write gates. The 0.1 kW shown on the LCD editor is not copied into
 either register value; missing readback stays unavailable.
 
 See [Labor LCD observation](research/peak-shaving-0x1130-mode4-20261222.md#13-933-labor-lcd-peak-shaving-observation-2026-12-23).
+
+
+## 42. Compact EMS operator redesign (2026-12-23)
+
+The Inverter Control workspace now presents one compact professional operator
+surface without changing the backend API, authorization scopes, command
+families, physical allowlists, gateway ownership, safety preflight, readback,
+restoration or audit contracts.
+
+* **Permanent session header:** selected inverter, verified operating mode,
+  session status/remaining time, authorization status, available commands,
+  command-budget context, restoration status, **Session & authorization** and
+  **Restore & finish** remain present even while locked/inactive (actions are
+  disabled and fields show an em dash until an authorized session exists).
+* **Operating mode:** a visible segmented selector `[ Self-use ] [ Passive ]
+  [ Peak Shaving ]` is present on both ARI and Labor. Selection changes only
+  local desired state and never transmits. The header and mode card keep the
+  verified active mode distinct from the desired selection and pending Apply.
+  Unavailable actions are explained through the pending-action reason instead
+  of hiding offered modes.
+* **Mode-specific settings:** Self-use shows a concise autonomous-operation
+  description. Passive shows all three atomic `0x1187/6` settings together as
+  `Grid power target (Gdes)`, `Battery minimum (Blo)` and `Maximum battery
+  charging power (Bup)` with `Parameter / Verified / Desired`, sliders, precise
+  numeric inputs and a concise command-sign vs measured-PCC-telemetry note.
+  Peak Shaving shows the compact `Import limit / Export limit` table with
+  independent editing, persistent-configuration and restoration semantics,
+  Labor LCD observation context and collapsed technical details. Empty numeric
+  inputs are invalid and are never converted to zero.
+* **Unified primary actions:** `[ Apply changes ]` and `[ Discard changes ]`
+  replace the per-section apply buttons. The pending bar summarizes every
+  effective change, highlights modified rows and lists the ordered command
+  steps. Apply is disabled when there are no effective changes, invalid input
+  or a missing authorization/readiness precondition. Discard restores verified
+  display values without sending a write. Switching to another mode clears
+  uncommitted drafts belonging to the mode that is no longer visible.
+* **Supervised sequencing:** each Apply step remains a separate existing
+  propose → review → apply transaction with expected review/session binding,
+  preflight gates, readback verification and immediate stop on refusal,
+  uncertain outcome or mismatch; there is no automatic retry or mixed backend
+  proposal. Before each proposal, unrelated UI-controlled proposed values are
+  reset to their current verified values so stale hidden proposals cannot
+  contaminate the reviewed command. Multi-command plans (for example Passive
+  mode + atomic schedule, or active Peak Shaving update Self-use → save limits
+  → Peak Shaving) and remote power off require an explicit ordered
+  confirmation. Success clears all drafts; failure preserves the workspace and
+  restoration path.
+* **Advanced controls:** a collapsed-by-default **Advanced controls**
+  disclosure contains Inverter AC reactive Q/power-factor/active limits,
+  Grid connection feed-in limitation, extended Passive scheduling where
+  commissioned, remote start/stop and Commissioning. Existing restore, remote
+  shutdown confirmation/fault-162 warning and commissioning capability gates
+  are preserved.
+* **Live response and research:** a permanent four-measurement strip shows
+  Battery active power, Grid/PCC active power, Inverter AC active power and DC
+  input active power using the existing values, signs, directional/quality
+  colors and units. The existing electrical-response chart remains visible;
+  research criteria, experiment observation, statistics and technical details
+  live in collapsed disclosures while critical alerts, warnings and
+  restoration obligations remain visible.
+
+Focused browser coverage lives in
+`tests/test_control_operator_redesign_browser.py` along with the adapted
+operator-header, control-progress, response-chart, interactive-control and
+Peak Shaving browser suites. No deployment, service restart, private
+configuration change or physical command is implied by this UI documentation
+update.

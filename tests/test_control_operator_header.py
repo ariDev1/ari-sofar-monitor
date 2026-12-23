@@ -13,7 +13,8 @@ import threading
 import pytest
 
 from test_interactive_control_browser import (
-    _authorize_ui, _open_control_workspace, _start_control_service,
+    _apply_control, _authorize_ui, _open_control_workspace, _select_mode,
+    _start_control_service,
 )
 
 
@@ -182,10 +183,15 @@ def test_browser_operator_bar_restoration_only_blocks_apply_but_not_restore(tmp_
                     "#control-operator-state").inner_text()
                 assert "Authorize to start" in page.locator(
                     "#control-operator-state-detail").inner_text()
-                # No active session: command-budget fields are omitted.
-                assert page.locator("#control-budget-state").is_hidden()
-                assert page.locator("#control-restoration-reserve").is_hidden()
-                assert page.locator("#control-mode-apply").is_disabled()
+                # No active session: permanent header fields remain visible
+                # and show placeholders; Apply and Restore & finish are disabled.
+                assert page.locator("#control-budget-state").is_visible()
+                assert page.locator("#control-budget-state").inner_text().strip() == "—"
+                assert page.locator("#control-restoration-reserve").is_visible()
+                assert page.locator("#control-restoration-reserve").inner_text().strip() == "—"
+                assert page.locator("#control-restore-finish").is_visible()
+                assert page.locator("#control-restore-finish").is_disabled()
+                assert page.locator("#control-apply-changes").is_disabled()
                 # Details open a compact popover, formatted as fields rather
                 # than raw backend JSON, without expanding the toolbar height.
                 header_height = page.locator("#control-operator-bar").bounding_box()["height"]
@@ -233,8 +239,8 @@ def test_browser_operator_bar_restoration_only_blocks_apply_but_not_restore(tmp_
                 page.locator("#control-operator-details > summary").click()
 
                 # Apply mode then schedule through the mocked gateway.
-                page.locator("#control-mode-select").select_option("3")
-                page.locator("#control-mode-apply").click()
+                _select_mode(page, "3")
+                _apply_control(page)
                 page.wait_for_function("""() => /Mode 3 · Passive applied and verified/.test(
                     document.getElementById('control-message')?.textContent || '')""",
                     timeout=25000)
@@ -246,7 +252,7 @@ def test_browser_operator_bar_restoration_only_blocks_apply_but_not_restore(tmp_
                 assert " s · " in latest_detail
                 page.locator("#control-bup-number").fill("120")
                 page.locator("#control-bup-number").dispatch_event("input")
-                page.locator("#control-bup-apply").click()
+                _apply_control(page)
                 page.wait_for_function("""() => /Bup 120 W applied and verified/.test(
                     document.getElementById('control-message')?.textContent || '')""",
                     timeout=25000)
@@ -288,10 +294,12 @@ def test_browser_operator_bar_restoration_only_blocks_apply_but_not_restore(tmp_
                 }""")
                 assert not mode_boxes["overlaps"], mode_boxes
                 assert "restoration" in mode_boxes["note"].lower(), mode_boxes
-                assert page.locator("#control-mode-select").is_disabled()
-                assert page.locator("#control-mode-apply").is_disabled()
-                assert page.locator("#control-bup-apply").is_disabled()
-                assert page.locator("#control-remote-apply").is_disabled()
+                # Modes stay visible/reviewable; the unified Apply bar explains
+                # the restoration-budget restriction without hiding controls.
+                assert page.locator("#control-mode-segment-3").is_enabled()
+                assert page.locator("#control-apply-changes").is_disabled()
+                assert "restoration" in page.locator(
+                    "#control-apply-reason").inner_text().lower()
                 # Restoration remains available and never blocked by the
                 # experimental budget restriction.
                 assert page.locator("#control-restore-finish").is_enabled()
@@ -322,8 +330,8 @@ def test_browser_operator_bar_restoration_only_blocks_apply_but_not_restore(tmp_
                     "Restored · verified")
                 assert "Original restored" in page.locator(
                     "#control-restoration-state").inner_text()
-                assert page.locator("#control-budget-state").is_hidden()
-                assert page.locator("#control-restoration-reserve").is_hidden()
+                assert page.locator("#control-budget-state").is_visible()
+                assert page.locator("#control-restoration-reserve").is_visible()
                 assert not errors, errors
             finally:
                 page.close()
@@ -365,8 +373,8 @@ def test_browser_operator_executing_and_restoration_in_progress_states(tmp_path)
             try:
                 _open_control_workspace(page, service)
                 _authorize_ui(page, max_commands="6", duration="20")
-                page.locator("#control-mode-select").select_option("3")
-                page.locator("#control-mode-apply").click()
+                _select_mode(page, "3")
+                _apply_control(page)
                 assert entered_apply.wait(10)
                 page.wait_for_function("""() => document.getElementById(
                     'control-operator-bar')?.dataset.operatorState === 'command_executing'""",
@@ -445,7 +453,7 @@ def test_browser_operator_failed_or_uncertain_outcome_blocks_new_apply(tmp_path)
                     "Command blocked")
                 assert "Restoration time reserve" in page.locator(
                     "#control-operator-state").inner_text()
-                assert page.locator("#control-mode-apply").is_disabled()
+                assert page.locator("#control-apply-changes").is_disabled()
                 assert page.locator("#control-restore-finish").is_enabled()
                 service["auth_path"].write_text(json.dumps(auth_data))
                 service["auth_path"].chmod(0o600)
@@ -490,8 +498,7 @@ def test_browser_operator_failed_or_uncertain_outcome_blocks_new_apply(tmp_path)
                     "Uncertain · verify readback")
                 assert "0.75 s" in page.locator(
                     "#control-last-command-state-detail").inner_text()
-                assert page.locator("#control-mode-apply").is_disabled()
-                assert page.locator("#control-bup-apply").is_disabled()
+                assert page.locator("#control-apply-changes").is_disabled()
                 assert page.locator("#control-restore-finish").is_enabled()
                 assert not errors, errors
             finally:
@@ -625,14 +632,14 @@ def test_browser_operator_bar_original_and_compact_themes_widths_and_response(tm
             try:
                 _open_control_workspace(page, service)
                 _authorize_ui(page, max_commands="4", duration="20")
-                page.locator("#control-mode-select").select_option("3")
-                page.locator("#control-mode-apply").click()
+                _select_mode(page, "3")
+                _apply_control(page)
                 page.wait_for_function("""() => /Mode 3 · Passive applied and verified/.test(
                     document.getElementById('control-message')?.textContent || '')""",
                     timeout=25000)
                 page.locator("#control-bup-number").fill("120")
                 page.locator("#control-bup-number").dispatch_event("input")
-                page.locator("#control-bup-apply").click()
+                _apply_control(page)
                 page.wait_for_function("""() => /Bup 120 W applied and verified/.test(
                     document.getElementById('control-message')?.textContent || '')""",
                     timeout=25000)
