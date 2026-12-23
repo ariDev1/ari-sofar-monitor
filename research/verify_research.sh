@@ -21,6 +21,27 @@ cmp "$TMP/minimum.txt" research/models/expected/passive_minimum_output.txt
 python3 research/models/simulate_ds_passive.py --self-use > "$TMP/selfuse.txt"
 cmp "$TMP/selfuse.txt" research/models/expected/selfuse_output.txt
 
+echo "[2b/8] Control restriction inventory and cross-layer checks"
+python3 research/measurement/control_restriction_inventory.py > "$TMP/control_restriction_inventory.json"
+python3 - "$TMP/control_restriction_inventory.json" <<'PYINV'
+import json, sys
+j = json.load(open(sys.argv[1]))
+assert j["contract"] == "control_restriction_inventory_v1"
+assert j["read_only"] is True and j["physical_control"] is False
+assert j["effective_schedule_bounds_by_ems_preset"]["disabled_default_1w"] == {
+    "gdes_w": [-1, 1], "blo_w": [-1, 1], "bup_w": [0, 1]}
+assert j["effective_schedule_bounds_by_ems_preset"]["documented_local_500w"] == {
+    "gdes_w": [-500, 400], "blo_w": [-200, 400], "bup_w": [0, 400]}
+checks = j["checks"]
+assert checks["disabled_ems_1w_fallback_clips_manual_schedule"]["value"] is True
+assert checks["extended_passive_semantics_resolved"]["value"] is False
+assert checks["extended_passive_listed_in_firmware_profiles"]["value"] is True
+assert checks["extended_passive_firmware_absent_documented"]["value"] is True
+assert checks["peak_mode4_ari_identity_hardcoded"]["value"] is True
+assert checks["gateway_schedule_abs_cap_wider_than_reviewed_envelope"]["value"] is True
+print("  control restriction inventory checks passed")
+PYINV
+
 echo "[3/8] Verified helper/array/allocator and Self-use invariant tests"
 PYTHONPYCACHEPREFIX="$TMP/pycache" python3 research/models/test_ds_passive_invariants.py
 PYTHONPYCACHEPREFIX="$TMP/pycache" python3 research/models/test_selfuse_invariants.py
@@ -32,6 +53,7 @@ PYTHONPYCACHEPREFIX="$TMP/pycache" python3 research/measurement/test_ari_live_op
 PYTHONPYCACHEPREFIX="$TMP/pycache" python3 research/measurement/test_ari_charging_preset.py
 PYTHONPYCACHEPREFIX="$TMP/pycache" python3 research/measurement/test_ari_historical_replay.py
 PYTHONPYCACHEPREFIX="$TMP/pycache" python3 research/measurement/test_ari_manual_dec22.py
+PYTHONPYCACHEPREFIX="$TMP/pycache" python3 research/measurement/test_control_restriction_inventory.py
 PYTHONPYCACHEPREFIX="$TMP/pycache" python3 research/firmware/test_migration_assessment.py
 
 echo "[4/8] Measurement analyzers (only if preserved private evidence exists)"

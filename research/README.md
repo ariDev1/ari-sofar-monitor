@@ -35,6 +35,7 @@ Detailed topic conclusions, source maps and unresolved questions remain in
 - [Preset removal, latest manual experiments and adaptive EMS research §9.27](../docs/research/preset-removal-latest-experiments-and-adaptive-ems-20261222.md)
 - [Peak Shaving 0x1110=4 / 0x1130/4 §9.28 verification, implementation and commissioning gate](../docs/research/peak-shaving-0x1130-mode4-20261222.md)
 - [V112351 migration compatibility matrix](../docs/research/assets/ari-migration-20261222/firmware_migration_compatibility_matrix.csv) and [draft SOFAR inquiry](../docs/research/sofar-v112351-support-inquiry-20261222.md)
+- [Comprehensive control restriction audit 2026-12-23](../docs/research/comprehensive-control-restriction-audit-20261223.md) — full control-chain restriction matrix, numerical-limit provenance, mode/device/firmware gaps and prioritized remediation; inventory tool `research/measurement/control_restriction_inventory.py`
 - [Advanced EMS phase regulation investigation](../docs/research/advanced-ems-phase-regulation-investigation.md)
 - [ARI/Labor firmware semantics independent review](../docs/research/ari-labor-firmware-semantics-independent-review.md)
 

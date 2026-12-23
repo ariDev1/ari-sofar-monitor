@@ -1,7 +1,49 @@
-# Consolidated research conclusions (as of 2026-12-22)
+# Consolidated research conclusions (as of 2026-12-23)
 
 This is a concise index of current conclusions; authoritative derivations,
 addresses and evidence classifications remain in `docs/research/`.
+
+## Control restriction audit (2026-12-23)
+
+Read-only audit of baseline `4fd87f7` across Viewer → `computePendingPlan()`/
+`applyPendingChanges()` → API → propose/review → EMS limits → authorization →
+capabilities/commissioning → command planning/preflight → gateway rules →
+Modbus encoding → firmware → readback/restoration is in
+[`docs/research/comprehensive-control-restriction-audit-20261223.md`](../docs/research/comprehensive-control-restriction-audit-20261223.md),
+with reusable source inventory `research/measurement/control_restriction_inventory.py`.
+The 38-row matrix has 26 primary self-introduced C/D/E restrictions and 12
+A/B manufacturer/firmware/protection entries. Highest-priority findings:
+manual control is coupled to EMS shadow limits with a **1 W disabled-config
+fallback** that would clip Passive bounds to ±1 W and feed-in to 0 W;
+`Gdes/Blo/Bup` are software-limited to `-500..400/-200..400/0..400 W` while
+installed firmware accepts signed I32 with no range/order check and DS clamps
+±88000 W; AC `0x1105/5`, feed-in and remote on/off are software-blocked in
+Passive because combinations are uncommissioned despite no firmware mode gate
+found; Peak Shaving Mode 4 is hard-coded to literal ARI
+`inverter_home/V120005/01.36` in four layers although V112351/Labor firmware
+implements the handler/runtime builder; Mode 4 activation requires stored
+`100..65535 W` thresholds although firmware accepts observed `[0,0]` and the
+Labor LCD `[0,0]→[0,100]` state does not engage strict branches; extended
+`0x1187/10` remains listed implemented even though `0x118D/0x118F` have no
+readback/write/consumer in either installed firmware; legacy rate policy
+(50 commands) conflicts with active authorization (30); and firmware-present
+TOU/timed modes 1/2, watchdog `0x1184/2`, ramp/response `0x110A/B`, feed-in
+mode2 and Unbalanced Support `0x1038` remain unexposed/uncommissioned.
+Demonstrated causal assessment: the observed ARI 320–350 W activation,
+low-power Blo state, null in-envelope Gdes response, capacitive LOAD/Self-use
+difference and ARI/Labor regulatory differences are **not** explained by
+these software caps; software limited exploration above 400 W, Bup-binding
+above 400 W, Q/PF/feed-in in Passive, Viewer Peak Shaving on Labor and
+synchronized LCD readback comparison. Recommended Stage-1 experimental
+envelope (software authorization only, not equipment rating): Gdes
+`-1000..+1000 W`, Blo `-500..+1000 W`, Bup `0..1000 W`, with existing fresh
+BMS current preflight and independent AC/PCC/DC metering; Stage 2
+`±2000 W`/`0..2000 W` only after BMS direction/limit and meter validation.
+Priority remediation: P0 decouple manual bounds from EMS fallback, retire
+obsolete extended path, parameterize mode-4 identity, fix duplicated
+validation/docs; P1 staged envelope + per-combination Passive/Peak AC
+commissioning + mode-only Mode4 observation; P2 Labor Peak Shaving
+commissioning, UBS/watchdog/ramp/feed-in-mode2/TOU-timed evidence.
 
 ## Verified measured / arithmetic conclusions
 

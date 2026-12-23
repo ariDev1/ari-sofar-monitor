@@ -153,6 +153,13 @@ bup_max_w = 400
 require_blo_le_bup = true
 ```
 
+> Historical note (added 2026-12-23 audit): this section preserves the initial
+> 2026-12-17 commissioning envelope (`Gdes -200..+400 W`). The later reviewed
+> code bound extended Gdes export to `-500 W` in commit `f234304`
+> (`REVIEWED_SCHEDULE_BOUNDS`); current authorization/viewer bounds are
+> `Gdes -500..+400 W`, `Blo -200..+400 W`, `Bup 0..+400 W`. See
+> [comprehensive control restriction audit](comprehensive-control-restriction-audit-20261223.md).
+
 Gateway independently decodes the three high-word-first I32 fields, enforces
 the exact bounds and `Blo <= Bup`, rejects every other address/width/function/
 value/block before serial transmission, and still requires the separate
