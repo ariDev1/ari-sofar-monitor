@@ -1945,11 +1945,12 @@ There is no automatic retry or rollback. For the original manual procedure see
 
 ### Labor LCD observation
 
-On Labor (V112351, protocol 01.08), select Peak Shaving on the inverter.
-Open Inverter Control to see the last observed mode and stored values at
-`0x1130` and `0x1132` with their observation times. Zero is a reported
-value. Unavailable means the Viewer has no reading. The 0.1 kW shown on
-the LCD editor is not copied into either register display. The Viewer
-retains the existing Self-use and Passive command paths.
+The Labor (V112351, protocol 01.08) LCD Peak Shaving observation is retained
+as read-only evidence. It does not restrict the Viewer Peak Shaving controls:
+all configured inverters retain the Peak Shaving (4) mode option and the
+compact table with the two editable `0x1130/2` and `0x1132/2` threshold
+values, subject to the existing authorization, commissioning, gateway and
+persistent-write gates. The 0.1 kW shown on the LCD editor is not copied into
+either register value; missing readback stays unavailable.
 
 See [Labor LCD observation](research/peak-shaving-0x1130-mode4-20261222.md#13-933-labor-lcd-peak-shaving-observation-2026-12-23).

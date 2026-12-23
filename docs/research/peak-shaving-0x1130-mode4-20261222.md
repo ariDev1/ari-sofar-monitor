@@ -852,8 +852,10 @@ a fallback to Self-use or identify which register the photographed label
 represents. A configuration readback from the same interval would distinguish
 this hypothesis from other stored settings.
 
-For Labor, present Mode 4 as observable via existing telemetry and controlled
-on the LCD. Distinguish the two timestamped register pairs from the LCD
-editor value. Missing evidence stays unavailable. This observation does not
-commission Mode 4 or threshold writes on Labor. No private images are
-included in Git.
+This LCD observation is evidence only and does not restrict the Viewer Peak
+Shaving controls on Labor. Peak Shaving remains available across all
+configured inverters with the same editable threshold table and existing
+authorization, commissioning, gateway and persistent-write gates. Distinguish
+register readbacks from the LCD editor value; missing evidence stays
+unavailable. This observation does not commission Mode 4 or threshold writes
+on Labor. No private images are included in Git.

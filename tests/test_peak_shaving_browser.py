@@ -667,11 +667,12 @@ def test_peak_shaving_independent_threshold_edits_and_active_mode_message_browse
         service["stop"]()
 
 
-def test_labor_lcd_peak_observation_and_device_switch(tmp_path):
+def test_peak_shaving_controls_remain_available_on_labor_and_device_switch(tmp_path):
     playwright = pytest.importorskip("playwright.sync_api")
     service = _start_control_service(tmp_path)
     lab = service["lab"].id
     _seed_energy_storage_mode(service["production"], lab, 4)
+    _seed_peak_thresholds(service["production"], lab, 200, 300)
     _seed_energy_storage_mode(service["production"], service["home"].id, 0)
     try:
         with playwright.sync_playwright() as tool:
@@ -686,29 +687,27 @@ def test_labor_lcd_peak_observation_and_device_switch(tmp_path):
                 '#control-mode-actual').textContent === 'Peak Shaving (4)'""",
                 timeout=15000)
             desc = page.locator("#control-mode-description")
-            assert "Register 0x1130 unavailable" in desc.inner_text()
-            assert "LCD control only" in page.locator(
+            assert "Peak Shaving shows the compact threshold settings area." in desc.inner_text()
+            assert "LCD control only" not in page.locator(
                 "#control-mode-availability").inner_text()
-            assert "100 W" not in desc.inner_text()
-            assert page.locator("#control-mode-apply").is_disabled()
-            assert page.locator("#control-peak-shaving-block").is_hidden()
+            peak = page.locator("#control-peak-shaving-block")
+            assert peak.is_visible()
             assert page.locator("#control-schedule-block").is_hidden()
             option = page.locator('#control-mode-select option[value="4"]')
-            assert option.is_disabled()
-            _seed_peak_thresholds(service["production"], lab, 0, 100)
-            page.wait_for_function("""() => document.querySelector(
-                '#control-mode-description').textContent.includes('100 W')""",
-                timeout=15000)
-            assert "Register 0x1130 0 W" in desc.inner_text()
-            assert "Register 0x1132 100 W" in desc.inner_text()
-            assert "UTC" in desc.inner_text()
+            assert option.is_enabled()
+            first = page.locator("#control-peak-threshold-1-value")
+            second = page.locator("#control-peak-threshold-2-value")
+            assert first.is_visible()
+            assert second.is_visible()
+            assert first.input_value() == "200"
+            assert second.input_value() == "300"
             _assert_no_page_overflow(page)
             page.locator("#device-select").select_option(service["home"].id)
             page.wait_for_function("""() => document.querySelector(
                 '#control-mode-actual').textContent === 'Self-use (0)'""",
                 timeout=15000)
             assert option.is_enabled()
-            assert "Register 0x1130" not in desc.inner_text()
+            assert page.locator("#control-peak-shaving-block").is_hidden()
             assert not writes
             browser.close()
     finally:
