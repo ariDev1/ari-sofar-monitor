@@ -17,6 +17,20 @@ APPLICABLE = "applicable"
 OPERATING_MODE_BASE_VALUES = (0, 3)
 PEAK_SHAVING_MODE_VALUE = 4
 OPERATING_MODE_PEAK_SHAVING_VALUES = (0, 3, 4)
+# Exact device/firmware/protocol identities whose reviewed static firmware
+# evidence implements 0x1110 mode 4 and the 0x1130/4 Peak Shaving handler.
+# This identity table does not grant write authority: device configuration
+# must still enable control, accept persistent Peak Shaving configuration with
+# a decision reference and commission peak_shaving_thresholds, and the deployed
+# gateway must advertise the matching rules.
+PEAK_SHAVING_MODE4_IDENTITY_PROTOCOLS = {
+    ("inverter_home", "V120005"): "01.36",
+    ("inverter_lab", "V112351"): "01.08",
+}
+PEAK_SHAVING_MODE4_IDENTITIES = frozenset(
+    (device_id, firmware, protocol)
+    for (device_id, firmware), protocol in
+    PEAK_SHAVING_MODE4_IDENTITY_PROTOCOLS.items())
 NOT_APPLICABLE = "not_applicable"
 APPLICABILITY_NOT_VERIFIED = "applicability_not_verified"
 AWAITING_PHYSICAL_COMMISSIONING = "awaiting_physical_commissioning"
@@ -121,10 +135,11 @@ OPERATING_MODES = (
             "2021/V1.41 direction/sign names conflict, and physical threshold "
             "writes remain unavailable pending a documented operator decision."),
         "documentation": (
-            "Mode 4 is offered in the Viewer with a compact neutral threshold "
-            "area, but physical Peak Shaving activation and persistent "
-            "threshold writes remain blocked/uncommissioned; no physical mode "
-            "or threshold command is authorized."),
+            "Mode 4 selection/restoration is independently authorizable on "
+            "reviewed ARI V120005/01.36 and Labor V112351/01.08 identities "
+            "with commissioned operating_mode and gateway 0x1110 [0,3,4]; "
+            "persistent 0x1130/4 threshold modification remains separately "
+            "gated by per-device acceptance, commissioning and gateway rule."),
     },
 )
 
@@ -282,19 +297,40 @@ EVIDENCE_NOTES = (
 )
 
 
+def peak_shaving_mode4_identity_supported(
+        *, device_id: Any, firmware: Any,
+        protocol_version: Any = None) -> bool:
+    """Return whether the exact device/firmware/protocol is reviewed for Mode 4.
+
+    Reviewed identities are ARI ``inverter_home``/V120005/01.36 and Labor
+    ``inverter_lab``/V112351/01.08. A missing protocol is accepted only when
+    the exact device_id/firmware pair has one reviewed protocol for legacy
+    callers; configured execution paths always pass the explicit protocol.
+    """
+    device = str(device_id or "").strip()
+    fw = str(firmware or "").strip()
+    expected = PEAK_SHAVING_MODE4_IDENTITY_PROTOCOLS.get((device, fw))
+    if expected is None:
+        return False
+    protocol = str(protocol_version or "").strip()
+    return protocol == expected or (not protocol and device == "inverter_home")
+
+
 def peak_shaving_mode4_supported(
         *, device_id: Any, firmware: Any, protocol_version: Any,
         control_enabled: bool = True,
         commissioned_commands: Any = (),
         persistent_configuration_accepted: bool = False,
         decision_reference: Any = "") -> bool:
-    """Return whether this exact device is configured for supervised Mode 4.
+    """Return whether this exact device may select/restore Mode 4.
 
-    Mode 4 support is deliberately device-specific and explicit: it requires
-    the ARI identity/firmware/protocol, control enabled, an explicit accepted
-    persistent-configuration decision reference and the
-    ``peak_shaving_thresholds`` commissioned command. It is never inherited by
-    another configured inverter or an uncommissioned device.
+    Operating-mode selection and restoration (0, 3, 4) is independent from
+    persistent 0x1130/4 threshold modification. It requires a reviewed exact
+    device/firmware/protocol identity (ARI V120005/01.36 or Labor
+    V112351/01.08), control enabled and the ``operating_mode`` command
+    commissioned for that device. Persistent threshold acceptance and the
+    ``peak_shaving_thresholds`` command are intentionally not required here;
+    the legacy keyword arguments remain accepted for API compatibility.
     """
     try:
         commissioned = tuple(commissioned_commands or ())
@@ -302,9 +338,34 @@ def peak_shaving_mode4_supported(
         commissioned = ()
     return bool(
         control_enabled is True and
-        str(device_id or "") == "inverter_home" and
-        str(firmware or "") == "V120005" and
-        str(protocol_version or "") == "01.36" and
+        peak_shaving_mode4_identity_supported(
+            device_id=device_id, firmware=firmware,
+            protocol_version=protocol_version) and
+        "operating_mode" in commissioned)
+
+
+def peak_shaving_threshold_modification_supported(
+        *, device_id: Any, firmware: Any, protocol_version: Any,
+        control_enabled: bool = True,
+        commissioned_commands: Any = (),
+        persistent_configuration_accepted: bool = False,
+        decision_reference: Any = "") -> bool:
+    """Return whether this exact device is configured for 0x1130/4 writes.
+
+    This is deliberately separate from Mode 4 selection/restoration: persistent
+    threshold modification requires the reviewed exact identity, control
+    enabled, explicit accepted persistent-configuration decision reference and
+    the separately commissioned ``peak_shaving_thresholds`` command.
+    """
+    try:
+        commissioned = tuple(commissioned_commands or ())
+    except TypeError:
+        commissioned = ()
+    return bool(
+        control_enabled is True and
+        peak_shaving_mode4_identity_supported(
+            device_id=device_id, firmware=firmware,
+            protocol_version=protocol_version) and
         bool(persistent_configuration_accepted) and
         str(decision_reference or "").strip() and
         "peak_shaving_thresholds" in commissioned)
@@ -420,7 +481,12 @@ __all__ = [
     "command_mode_applicability", "resolve_operating_mode_status",
     "mode_public_map",
     "OPERATING_MODE_BASE_VALUES", "PEAK_SHAVING_MODE_VALUE",
-    "OPERATING_MODE_PEAK_SHAVING_VALUES", "peak_shaving_mode4_supported",
+    "OPERATING_MODE_PEAK_SHAVING_VALUES",
+    "PEAK_SHAVING_MODE4_IDENTITY_PROTOCOLS",
+    "PEAK_SHAVING_MODE4_IDENTITIES",
+    "peak_shaving_mode4_identity_supported",
+    "peak_shaving_mode4_supported",
+    "peak_shaving_threshold_modification_supported",
     "device_peak_shaving_mode4_supported",
     "device_operating_mode_allowed_values",
 ]

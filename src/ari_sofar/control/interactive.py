@@ -4602,8 +4602,8 @@ class InteractiveControlManager:
                     "Self-use/Passive/Peak Shaving is unverified"),
                 "operating_mode_0x1110": (
                     "ARI reads 0 Self-use; restricted physical command policy is "
-                    "FC16 0x1110 values {0,3}, plus explicit device-specific ARI {0,3,4} "
-                    "for accepted Mode 4; entering Passive uses the stored "
+                    "FC16 0x1110 values {0,3}, plus explicit device-specific {0,3,4} "
+                    "for accepted reviewed ARI/Labor Mode 4; entering Passive uses the stored "
                     "schedule (zeros are active setpoints, not neutral), timeout=0 "
                     "disables automatic fallback, restoration to 0 is an explicit "
                     "inverse write, and BMS/fault protections remain required"),
@@ -5717,7 +5717,7 @@ class InteractiveControlManager:
     def _peak_shaving_mode_authorization_capability(
             self, device=None, *, capabilities: Mapping[str, Any] | None = None
             ) -> dict[str, Any]:
-        """Explicit per-session Mode 4 authorization capability (ARI only)."""
+        """Explicit per-session Mode 4 authorization capability (reviewed devices)."""
         reasons: list[str] = []
         if device is None:
             reasons.append("device_required")
@@ -5725,8 +5725,8 @@ class InteractiveControlManager:
         else:
             if not device_peak_shaving_mode4_supported(device):
                 reasons.append(
-                    "peak_shaving_mode_4_requires_explicit_ari_persistent_"
-                    "configuration_acceptance_and_commissioned_peak_thresholds")
+                    "peak_shaving_mode_4_requires_reviewed_exact_identity_"
+                    "and_commissioned_operating_mode")
             capabilities = (capabilities if isinstance(capabilities, Mapping)
                             else self._capabilities_for(device))
             command = next(
@@ -5776,8 +5776,9 @@ class InteractiveControlManager:
             "reason": "; ".join(dict.fromkeys(reasons)) if reasons else None,
             "semantics_note": (
                 "Explicit mode 4 opt-in widens this session's 0x1110 scope to "
-                "allowed_values [0,3,4] only for the configured/commissioned "
-                "ARI device with a verified gateway rule containing mode 4; "
+                "allowed_values [0,3,4] only for a configured/commissioned "
+                "reviewed device (ARI V120005/01.36 or Labor V112351/01.08) "
+                "with a verified gateway rule containing mode 4; "
                 "uncommissioned devices remain restricted to [0,3]."),
         }
 
@@ -6139,30 +6140,25 @@ class InteractiveControlManager:
                                       "restoration-only request"),
                     "state": self.state(device_id)}
         explicit_peak_mode = raw_peak_mode is not None
+        # Operating-mode selection/restoration (0,3,4) and persistent
+        # threshold modification (0x1130/4) are independent authorization
+        # capabilities. Requesting one must never silently grant the other.
         include_peak_shaving_mode = bool(raw_peak_mode) if explicit_peak_mode else False
         peak_shaving_mode_capability = None
-        if not restore_only and (explicit_peak_mode or include_peak_shaving):
+        if not restore_only and include_peak_shaving_mode:
             peak_shaving_mode_capability = (
                 self._peak_shaving_mode_authorization_capability(
                     device, capabilities=capabilities))
-            if explicit_peak_mode and include_peak_shaving_mode:
-                if not peak_shaving_mode_capability["available"]:
-                    reason = peak_shaving_mode_capability.get("reason") or (
-                        "Peak Shaving mode 4 is not available for this device")
-                    return {"request_status": "failure",
-                            "error_category": "peak_shaving_mode_unavailable",
-                            "error_message": (
-                                "Peak Shaving mode 4 is not available for "
-                                "authorization: " + reason),
-                            "peak_shaving_mode": peak_shaving_mode_capability,
-                            "state": self.state(device_id)}
-            elif include_peak_shaving and not explicit_peak_mode:
-                # Backward-compatible combined Peak Shaving opt-in: include the
-                # explicit mode-4 scope only when the device and deployed
-                # gateway rule both support it; otherwise threshold-only scope
-                # remains available with the legacy [0,3] mode scope.
-                include_peak_shaving_mode = bool(
-                    peak_shaving_mode_capability["available"])
+            if not peak_shaving_mode_capability["available"]:
+                reason = peak_shaving_mode_capability.get("reason") or (
+                    "Peak Shaving mode 4 is not available for this device")
+                return {"request_status": "failure",
+                        "error_category": "peak_shaving_mode_unavailable",
+                        "error_message": (
+                            "Peak Shaving mode 4 is not available for "
+                            "authorization: " + reason),
+                        "peak_shaving_mode": peak_shaving_mode_capability,
+                        "state": self.state(device_id)}
         extended_capability = None
         if include_extended_schedule and not restore_only:
             extended_capability = self._extended_schedule_authorization_capability(
@@ -8600,9 +8596,10 @@ class InteractiveControlManager:
             elif only_mode:
                 if proposed_mode_value == 4 and not mode_write_supported:
                     non_executable_reasons.append(
-                        "Peak Shaving mode 4 is restricted to the explicitly "
-                        "configured/commissioned ARI V120005/01.36 device with "
-                        "accepted classification-B persistent configuration.")
+                        "Peak Shaving mode 4 is restricted to an explicitly "
+                        "configured/commissioned reviewed identity (ARI "
+                        "V120005/01.36 or Labor V112351/01.08) with accepted "
+                        "classification-B persistent configuration.")
                 elif proposed_mode_value not in device_mode_values:
                     non_executable_reasons.append(
                         "Proposed operating-mode value is outside this device's "
@@ -8659,8 +8656,9 @@ class InteractiveControlManager:
                 if proposed_mode_value == 4:
                     target_command["command_specific_note"] = (
                         "Exact authorized physical command candidate: FC16 0x1110 "
-                        "mode 4 Peak Shaving for explicitly configured ARI "
-                        "V120005/01.36. Thresholds must already be configured "
+                        "mode 4 Peak Shaving for an explicitly configured "
+                        "reviewed identity (ARI V120005/01.36 or Labor "
+                        "V112351/01.08). Thresholds must already be configured "
                         "within manufacturer-safe 100..65535 W in verified Self-use "
                         "mode 0; fresh pre-write 0x1110 readback, gateway rule "
                         "including mode 4, BMS/fault/telemetry preflight and "
@@ -10439,7 +10437,7 @@ class InteractiveControlManager:
                     blockers=[{
                         "code": "gateway_mode_4_rule_missing",
                         "detail": ("Gateway operating_mode rule allowed_values "
-                                   "must include 4 for ARI mode-4 activation")}],
+                                   "must include 4 for device mode-4 activation")}],
                     extra={"gateway_capability": gateway_capability})
 
         with self._lock:

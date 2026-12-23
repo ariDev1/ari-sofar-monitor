@@ -1328,13 +1328,24 @@ function mountSkeleton() {
   const peakShavingScopeWrap = el("label", {
     className: "control-check control-auth-permission",
     id: "control-auth-peak-shaving-wrap", for: peakShavingScopeInput.id,
-    title: "Persistent Peak Shaving 0x1130/4 thresholds configuration and " +
-      "supervised ARI Mode 4 activation (NVM-persistent; accepted classification B " +
-      "retains configured thresholds when returning to the original mode)"});
+    title: "Persistent Peak Shaving 0x1130/4 thresholds modification " +
+      "(NVM-persistent; accepted classification B retains configured " +
+      "thresholds when returning to the original mode). Does not authorize " +
+      "Peak Shaving mode selection/restoration."});
   peakShavingScopeWrap.append(peakShavingScopeInput,
     el("span", {}, "Peak Shaving thresholds (persistent)"));
+  const peakShavingModeScopeInput = el("input", {type: "checkbox",
+    id: "control-auth-peak-shaving-mode"});
+  const peakShavingModeScopeWrap = el("label", {
+    className: "control-check control-auth-permission",
+    id: "control-auth-peak-shaving-mode-wrap", for: peakShavingModeScopeInput.id,
+    title: "Supervised Peak Shaving mode 4 (0x1110=4) selection and exact " +
+      "restoration. Does not authorize persistent 0x1130/4 threshold " +
+      "modification."});
+  peakShavingModeScopeWrap.append(peakShavingModeScopeInput,
+    el("span", {}, "Peak Shaving mode 4 (0x1110=4)"));
   authOptional.append(authOptionalTitle, extendedScopeWrap, feedInScopeWrap,
-    remoteOnOffScopeWrap, peakShavingScopeWrap);
+    remoteOnOffScopeWrap, peakShavingModeScopeWrap, peakShavingScopeWrap);
   const authorizeAck = el("input", {type: "checkbox", id: "control-authorize-ack"});
   const authorizeAckText = el("span", {id: "control-authorize-ack-text"}, "");
   const authorizeAckLabel = el("label", {className: "control-check", for: "control-authorize-ack"});
@@ -1933,6 +1944,7 @@ function mountSkeleton() {
     extendedScopeWrap, operatorInput, experimentInput,
     maxCommandsInput, durationInput, authorizeAck, authorizeAckText,
     peakShavingScopeInput, peakShavingScopeWrap,
+    peakShavingModeScopeInput, peakShavingModeScopeWrap,
     authorizeStart, authorizeRestore, startSession, cancelAuth, authStatusDetail,
     authTechnical, authTechnicalBody, authValidityDetail,
     settingsStatus, modeHeading, modeActual: document.getElementById("control-mode-actual"),
@@ -2144,7 +2156,8 @@ function mountSkeleton() {
     input.addEventListener("change", () => updateAuthorizationButtons());
   }
   for (const input of [extendedScopeInput, feedInScopeInput,
-                       remoteOnOffScopeInput, peakShavingScopeInput]) {
+                       remoteOnOffScopeInput, peakShavingScopeInput,
+                       peakShavingModeScopeInput]) {
     input.addEventListener("change", () => {
       updateAuthorizationButtons();
       queueRender();
@@ -2170,6 +2183,9 @@ function resetWorkspaceForDevice(deviceId) {
   if (state.elements?.authorizeAck) state.elements.authorizeAck.checked = false;
   if (state.elements?.peakShavingScopeInput) {
     state.elements.peakShavingScopeInput.checked = false;
+  }
+  if (state.elements?.peakShavingModeScopeInput) {
+    state.elements.peakShavingModeScopeInput.checked = false;
   }
   state.samples = [];
   state.lastSampleKey = null;
@@ -2282,6 +2298,7 @@ function renderAuthorization(payload, manual, session) {
     if (e.feedInScopeInput) e.feedInScopeInput.checked = false;
     if (e.remoteOnOffScopeInput) e.remoteOnOffScopeInput.checked = false;
     if (e.peakShavingScopeInput) e.peakShavingScopeInput.checked = false;
+    if (e.peakShavingModeScopeInput) e.peakShavingModeScopeInput.checked = false;
     state.authFormInitialized = true;
   }
   const limits = setup.limits || {};
@@ -2349,9 +2366,19 @@ function renderAuthorization(payload, manual, session) {
   }
   const peakShavingSelected = Boolean(peakShavingOffered &&
     e.peakShavingScopeInput?.checked === true);
+  const peakShavingModeOffered = Boolean(
+    peakShavingModeAvailable && !restoreOnly);
+  if (e.peakShavingModeScopeWrap) {
+    e.peakShavingModeScopeWrap.hidden = !peakShavingModeOffered;
+  }
+  if (!peakShavingModeOffered && e.peakShavingModeScopeInput) {
+    e.peakShavingModeScopeInput.checked = false;
+  }
+  const peakShavingModeSelected = Boolean(peakShavingModeOffered &&
+    e.peakShavingModeScopeInput?.checked === true);
   const anyOptionalOffered = Boolean(
     extendedOffered || feedInOffered || remoteOnOffOffered ||
-    peakShavingOffered);
+    peakShavingModeOffered || peakShavingOffered);
   if (e.authOptional) {
     e.authOptional.hidden = !anyOptionalOffered;
   }
@@ -2394,8 +2421,8 @@ function renderAuthorization(payload, manual, session) {
         ]
       : [
           ["Operating mode",
-           peakShavingSelected && peakShavingModeAvailable
-             ? "Overall energy management · Self-use 0 / Passive 3 / Peak Shaving 4 — scope 0x1110 (mode 4 included by explicit Peak Shaving opt-in)"
+           peakShavingModeSelected && peakShavingModeAvailable
+             ? "Overall energy management · Self-use 0 / Passive 3 / Peak Shaving 4 — scope 0x1110 (mode 4 included by explicit Peak Shaving mode opt-in; threshold modification remains separate)"
              : peakShavingModeAvailable
                ? "Overall energy management · Self-use 0 / Passive 3 — scope 0x1110 (optional explicit Peak Shaving mode 4 opt-in below)"
                : "Overall energy management · Self-use 0 / Passive 3 — scope 0x1110 (selects mode only)"],
@@ -2460,10 +2487,15 @@ function renderAuthorization(payload, manual, session) {
             ? ` Remote on/off 0x1104/1 explicit opt-in included (${remoteOnOffCommissioned ? "commissioned Self-use; not electrical isolation" : "not commissioned"}).`
             : ` Remote on/off 0x1104/1 available by opt-in (${remoteOnOffCommissioned ? "commissioned Self-use; not electrical isolation" : "not commissioned"}).`)
           : " Remote on/off 0x1104/1 unavailable without deployed gateway rule.") +
+        (peakShavingModeAvailable
+          ? (peakShavingModeSelected
+            ? " Peak Shaving mode 4 0x1110=4 explicit opt-in included (selection/restoration only; no persistent 0x1130/4 threshold modification authorization)."
+            : " Peak Shaving mode 4 0x1110=4 available by opt-in (selection/restoration only).")
+          : " Peak Shaving mode 4 unavailable without reviewed commissioned operating mode and deployed gateway rule.") +
         (peakShavingAvailable
           ? (peakShavingSelected
-            ? ` Persistent Peak Shaving 0x1130/4 explicit opt-in included${peakShavingModeAvailable ? " (also explicitly authorizes supervised ARI Mode 4 0x1110=4)" : ""}${peakShavingCap.persistent_configuration_accepted ? " (classification B accepted; original mode restored with thresholds retained)" : ""}.`
-            : ` Persistent Peak Shaving 0x1130/4 available by opt-in${peakShavingModeAvailable ? " (includes explicit eligible ARI Mode 4 authorization)" : ""}${peakShavingCap.persistent_configuration_accepted ? " (classification B accepted)" : ""}.`)
+            ? ` Persistent Peak Shaving 0x1130/4 explicit opt-in included${peakShavingCap.persistent_configuration_accepted ? " (classification B accepted; original mode restored with thresholds retained)" : ""}.`
+            : ` Persistent Peak Shaving 0x1130/4 available by opt-in${peakShavingCap.persistent_configuration_accepted ? " (classification B accepted)" : ""}.`)
           : " Persistent Peak Shaving thresholds unavailable without accepted device decision, deployment and opt-in.") +
         ` Bounded session up to ` +
         `${formatRemaining(limits.max_session_duration_s ?? 7200)} and ` +
@@ -2479,10 +2511,10 @@ function renderAuthorization(payload, manual, session) {
       : "I am on site, an independent electrical shutdown is ready, and I authorize bounded " +
         "physical writes within the displayed control scope." +
         (peakShavingSelected
-          ? " I understand Peak Shaving thresholds are persistent NVM configuration and may not be exactly recoverable" +
-            (peakShavingModeAvailable
-              ? ", and this opt-in explicitly authorizes supervised ARI Mode 4 activation (0x1110=4) only after thresholds are configured in verified Self-use."
-              : ".")
+          ? " I understand Peak Shaving thresholds are persistent NVM configuration and may not be exactly recoverable."
+          : "") +
+        (peakShavingModeSelected
+          ? " This opt-in explicitly authorizes Peak Shaving mode 4 (0x1110=4) selection/restoration for this configured device only; it does not authorize persistent 0x1130/4 threshold modification."
           : "") +
         " No physical write is sent until I press Apply.");
   const policyLabel = meta.label || policyId;
@@ -2533,6 +2565,12 @@ function renderAuthorization(payload, manual, session) {
     e.peakShavingScopeInput.disabled = Boolean(busy || !allowed ||
       ((session || auth.granted) && !manual.restoration_renewal_available) ||
       !setup.configured || compatibility.incompatible || !peakShavingAvailable);
+  }
+  if (e.peakShavingModeScopeInput) {
+    e.peakShavingModeScopeInput.disabled = Boolean(busy || !allowed ||
+      ((session || auth.granted) && !manual.restoration_renewal_available) ||
+      !setup.configured || compatibility.incompatible ||
+      !peakShavingModeAvailable);
   }
   updateAuthorizationButtons();
   const sessionAuth = payload.session?.authorization || {};
@@ -5945,7 +5983,8 @@ async function authorizeAndStart() {
     body.peak_shaving_thresholds = e.peakShavingScopeInput?.checked === true;
   }
   if (setup.peak_shaving_mode?.available) {
-    body.peak_shaving_mode = Boolean(e.peakShavingScopeInput?.checked === true);
+    body.peak_shaving_mode = Boolean(
+      e.peakShavingModeScopeInput?.checked === true);
   }
   state.busy = true;
   state.message = "Creating short-lived owner-only authorization and starting session…";

@@ -282,14 +282,15 @@ CONTROL_COMMISSIONING_EVIDENCE = (
 COMMAND_DEFINITIONS = (
     CommandDefinition(
         id="operating_mode",
-        label="Self-use / Passive / ARI Peak Shaving operating mode",
+        label="Self-use / Passive / Peak Shaving operating mode",
         kind="operating_mode",
         register_address=0x1110, width=1, allowed_values=(0, 3, 4),
         category="operating_mode_selection",
         mask_name="remote1_mask", mask_address=0x1100,
         note=("Single-word FC16 mode selection; Self-use 0 and Passive 3 "
-              "globally, with Mode 4 only for the explicitly configured/"
-              "commissioned ARI identity and explicit session authorization.")),
+              "globally, with Mode 4 only for an explicitly configured/"
+              "commissioned reviewed identity (ARI V120005/01.36 or Labor "
+              "V112351/01.08) and explicit session authorization.")),
     CommandDefinition(
         id="passive_schedule",
         label="Gdes / Blo / Bup Passive scheduling",
@@ -376,11 +377,12 @@ COMMAND_DEFINITIONS = (
               "Thresholds persist in NVM, and mode 0 does not clear them; "
               "observed ARI/Labor [0,0,0,0] is not exactly restorable under the "
               "documented handler. Configure thresholds in verified Self-use "
-              "before activating mode 4. ARI device-specific classification-B "
+              "before activating mode 4. Device-specific classification-B "
               "persistent configuration and supervised Mode 4 activation are "
-              "implemented behind explicit per-device acceptance, session "
-              "authorization and exact gateway rules; no deployment occurs by "
-              "this software.")),
+              "implemented for reviewed ARI V120005/01.36 and Labor "
+              "V112351/01.08 identities behind explicit per-device acceptance, "
+              "session authorization and exact gateway rules; no deployment "
+              "occurs by this software.")),
 )
 
 COMMAND_BY_ID = {item.id: item for item in COMMAND_DEFINITIONS}
@@ -739,8 +741,8 @@ def resolve_control_capabilities(device, evidence: Mapping[str, Any] | None = No
     for command in commands:
         applicability_map = _command_applicability_map(command["id"])
         if command["id"] == "operating_mode" and peak_shaving_mode4:
-            # Only the explicitly configured/commissioned ARI device may use
-            # mode 4; all other commands/devices retain the legacy matrix.
+            # Only an explicitly configured/commissioned reviewed identity may
+            # use mode 4; all other commands/devices retain the legacy matrix.
             applicability_map = {
                 **applicability_map, "4": APPLICABLE}
         current_cell = (APPLICABLE
@@ -883,14 +885,19 @@ def resolve_control_capabilities(device, evidence: Mapping[str, Any] | None = No
                 "commissioned": True,
                 "status": APPLICABLE,
                 "device_specific_authorization": (
-                    "ARI V120005/01.36 explicit persistent-configuration "
-                    "acceptance + commissioned peak_shaving_thresholds + "
-                    "explicit per-session mode-4 authorization"),
+                    "Reviewed exact identity (ARI V120005/01.36 or Labor "
+                    "V112351/01.08) + commissioned operating_mode + explicit "
+                    "per-session Peak Shaving mode authorization + gateway "
+                    "0x1110 rule [0,3,4]; independent from persistent 0x1130/4 "
+                    "threshold modification"),
                 "documentation": (
-                    "Supervised ARI mode 4 support is implemented through the "
-                    "reviewed 0x1110/1 FC16 command chain with explicit device "
+                    "Supervised mode 4 selection/restoration is implemented for "
+                    "reviewed ARI and Labor identities through the reviewed "
+                    "0x1110/1 FC16 command chain with explicit device "
                     "configuration, authorization scope, preflight, gateway "
-                    "rule, readback and class-B original-mode restoration."),
+                    "rule, readback and original-mode restoration. Persistent "
+                    "0x1130/4 threshold modification remains separately "
+                    "authorized and commissioned."),
             }
         mode_definitions.append(entry)
     operating_mode_compatibility = {

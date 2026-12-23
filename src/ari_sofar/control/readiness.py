@@ -418,7 +418,7 @@ def evaluate_control_readiness(
                   "BLOCKED_BY_CONFIGURATION", "operating_mode",
                   "only self-use (0) baseline or Passive (3) is in the "
                   "uncommissioned command scope; mode 4 requires explicit "
-                  "device-specific ARI configuration/commissioning",
+                  "device-specific reviewed configuration/commissioning",
                   value=mode_measurement.value)
 
     # Operating state.

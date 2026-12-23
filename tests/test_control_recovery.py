@@ -1122,3 +1122,54 @@ def test_standalone_class_b_valid_original_recovery_retains_configured_threshold
         "peak_shaving_threshold_2_w": 300}
     assert retained[-1]["persistent_retention_selected"] is True
     assert actions == ["pause", "resume", "pause", "resume"]
+
+
+def test_labor_mode4_capture_authorization_includes_reviewed_mode_scope(tmp_path):
+    capture = dict(_class_b_capture(tmp_path))
+    capture.pop("capture_sha256")
+    capture["device_id"] = "inverter_lab"
+    capture["firmware"] = "V112351"
+    capture["protocol_version"] = "01.08"
+    capture["original_values"] = {
+        **capture["original_values"], "energy_storage_mode": 4}
+    capture["current_verified_values"] = {
+        **capture["current_verified_values"], "energy_storage_mode": 3}
+    snapshot = build_physical_snapshot_from_readback({
+        "energy_storage_mode": 4, "timeout_s": 0, "timeout_action": 0,
+        "gdes_w": 0, "blo_w": 0, "bup_w": 0,
+        "raw_words": {0x1110: [4], 0x1184: [0, 0],
+                      0x1187: [0] * 6}},
+        device_id="inverter_lab", firmware="V112351",
+        protocol_version="01.08")
+    capture["physical_snapshot"] = snapshot
+    capture["snapshot_integrity_sha256"] = snapshot["integrity_sha256"]
+    capture["peak_shaving_decision_reference"] = "LABOR-DEC-PEAK-20261223"
+    capture["capture_sha256"] = recovery._digest(capture)
+    capture_path = tmp_path / "captured-labor-mode4.json"
+    recovery._atomic_new(capture_path, capture)
+    capture = recovery.load_capture(capture_path)
+    token = tmp_path / "token-labor"
+    token.write_text("synthetic-token\n")
+    token.chmod(0o600)
+    template = tmp_path / "template-labor.json"
+    recovery._atomic_new(template, {
+        "device_id": "inverter_lab", "firmware": "V112351",
+        "protocol_version": "01.08",
+        "gateway_address": "127.0.0.1", "gateway_port": 18081,
+        "gateway_channel": "inverter_1",
+        "expected_serial_path": "/dev/serial/by-id/usb-SYNTHETIC-LABOR",
+        "command_token_file": str(token)})
+    auth_path = tmp_path / "restoration-labor-mode4-authorization.json"
+    auth = recovery.prepare_authorization(
+        capture, template_path=template, authorization_path=auth_path,
+        operator="owner", operator_on_site=True,
+        independent_shutdown_ready=True, explicit_write_authorization=True)
+    assert auth.device_id == "inverter_lab"
+    assert auth.firmware == "V112351"
+    assert auth.protocol_version == "01.08"
+    assert auth.recovery_original["energy_storage_mode"] == 4
+    mode_scope = next(scope for scope in auth.command_scopes
+                      if scope.kind == "operating_mode")
+    assert mode_scope.allowed_values == (0, 3, 4)
+    assert all(item.kind != "peak_shaving_thresholds"
+               for item in auth.command_scopes)

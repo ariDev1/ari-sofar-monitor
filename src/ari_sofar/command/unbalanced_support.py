@@ -34,6 +34,7 @@ import uuid
 from ari_sofar.control.freshness import DEFAULT_FRESHNESS_POLICY
 from ari_sofar.control.operating_modes import (
     APPLICABLE, function_mode_applicability,
+    peak_shaving_mode4_identity_supported,
 )
 from ari_sofar.control.registers import parse_mask_evidence
 from ari_sofar.ems.models import finite_number, iso_now, parse_timestamp
@@ -318,7 +319,7 @@ def command_policy_for(register_address: int, allowed_values=None,
                 raise PhysicalCommandError(
                     "Physical command values for 0x1110 must be exact "
                     "{0, 3} (default/uncommissioned) or {0, 3, 4} "
-                    "(device-specific explicit ARI mode 4 authorization)")
+                    "(device-specific explicit Peak Shaving mode 4 authorization)")
         elif allowed_values is None or tuple(sorted(allowed_values)) != tuple(sorted(expected)):
             raise PhysicalCommandError(
                 f"Physical command values for 0x{register_address:04X} must be exact "
@@ -813,7 +814,7 @@ def parse_physical_command_scope(raw: Any) -> PhysicalCommandScope:
                     sorted(values) not in accepted_sets):
                 raise PhysicalCommandError(
                     "Physical authorization values for 0x1110 must be exact "
-                    "{0, 3} or, for an explicitly authorized ARI mode-4 "
+                    "{0, 3} or, for an explicitly authorized device Mode 4 "
                     "session, {0, 3, 4}")
         else:
             expected_list = list(expected_values)
@@ -2271,11 +2272,12 @@ def evaluate_operating_mode_preflight(
 ) -> dict[str, Any]:
     """Command-specific safety/evidence preflight for exact ``0x1110/1`` FC16.
 
-    The default device scope is Self-use 0 / Passive 3. ARI with explicit
-    per-device persistent Peak Shaving acceptance and commissioned
-    ``peak_shaving_thresholds`` may explicitly authorize mode 4 through the
-    ``allowed_mode_values=(0, 3, 4)`` call path; all other devices remain
-    restricted to {0,3}.
+    The default device scope is Self-use 0 / Passive 3. A reviewed exact
+    device identity (ARI V120005/01.36 or Labor V112351/01.08) with
+    ``operating_mode`` commissioned may explicitly authorize/mode-4 restore
+    through the ``allowed_mode_values=(0, 3, 4)`` call path; persistent
+    threshold modification remains independently gated. All other devices
+    remain restricted to {0,3}.
 
     Resolves the operating-mode transition requirements without requiring the
     unrelated 0x1038 installer configuration.  Entering Passive Mode with the
@@ -2309,7 +2311,7 @@ def evaluate_operating_mode_preflight(
             tuple(sorted(OPERATING_MODE_ALLOWED_VALUES))):
         block("operating_mode_allowed_values_invalid",
               "Supported operating-mode values must be exact {0,3} or "
-              "{0,3,4} for accepted ARI mode 4")
+              "{0,3,4} for accepted device mode 4")
         allowed_modes = tuple(OPERATING_MODE_BASE_ALLOWED_VALUES)
 
     if authorization is None:
@@ -2328,7 +2330,7 @@ def evaluate_operating_mode_preflight(
         required_scope_values = set(OPERATING_MODE_BASE_ALLOWED_VALUES)
         # Only require 4 in the active scope when the operation actually
         # involves mode 4. Legacy [0,3] authorization remains valid for
-        # mode 0/3 operations on a mode-4-capable ARI device.
+        # mode 0/3 operations on a mode-4-capable device.
         if 4 in (original_value, current_value, proposed_value):
             required_scope_values.add(4)
         if authorization.function_code != COMMAND_FUNCTION_CODE or \
@@ -2381,13 +2383,13 @@ def evaluate_operating_mode_preflight(
                   f"{label} value {value!r} is outside exact "
                   f"{set(allowed_modes)}")
     if 4 in (original_value, last_verified, proposed_value):
-        if 4 not in allowed_modes or not (
-                device_id == PHYSICAL_DEVICE_ID and
-                firmware == PHYSICAL_FIRMWARE and
-                (protocol_version in (None, PHYSICAL_PROTOCOL_VERSION))):
+        if 4 not in allowed_modes or not peak_shaving_mode4_identity_supported(
+                device_id=device_id, firmware=firmware,
+                protocol_version=protocol_version):
             block("operating_mode_peak_shaving_4_not_supported_for_device",
                   "Peak Shaving mode 4 is restricted to explicitly "
-                  "configured/commissioned ARI V120005/01.36; no other or "
+                  "configured/commissioned reviewed identities "
+                  "(ARI V120005/01.36 or Labor V112351/01.08); no other or "
                   "uncommissioned device may write mode 4",
                   device_id=device_id, firmware=firmware,
                   protocol_version=protocol_version,
@@ -2415,12 +2417,23 @@ def evaluate_operating_mode_preflight(
     config = evidence.get("configuration_readback") or {}
     if proposed_value == 4:
         stored_peak = peak_shaving_values_from_config(config)
-        if not peak_shaving_values_in_manufacturer_range(stored_peak):
+        stored_peak_in_range = peak_shaving_values_in_manufacturer_range(
+            stored_peak)
+        restoring_original_mode4 = bool(
+            action == "restore" and original_value == 4)
+        if not stored_peak_in_range and not restoring_original_mode4:
             block("peak_shaving_mode_4_requires_configured_thresholds",
                   "Peak Shaving mode 4 requires configured 0x1130/4 import/export "
                   "thresholds within manufacturer-safe 100..65535 W (configure "
                   "thresholds in verified Self-use mode 0 before entering mode 4)",
                   thresholds=dict(stored_peak))
+        elif not stored_peak_in_range:
+            warn("peak_shaving_mode_4_restoring_captured_original_mode_only",
+                 "Restoring the captured original Peak Shaving mode 4 with its "
+                 "unchanged observed persistent thresholds performs no "
+                 "0x1130/4 write; observed non-engaging thresholds are preserved "
+                 "in place and exact original mode restoration is verified.",
+                 thresholds=dict(stored_peak))
         warn("peak_shaving_mode_4_runtime_and_ordering_note",
              "Mode 4 activation enters the firmware Peak Shaving runtime builder, "
              "which uses P4=export threshold, P5=-import threshold and model-scaled "
@@ -2726,7 +2739,7 @@ def evaluate_operating_mode_preflight(
             "restoration_is_independent_electrical_shutdown": False,
         },
         "note": ("Command-specific preflight for exact 0x1110/1 FC16 "
-                 + ("{0,3,4} (device-specific ARI Peak Shaving mode 4). "
+                 + ("{0,3,4} (device-specific Peak Shaving mode 4). "
                     if 4 in allowed_modes else "{0,3}. ")
                  + "Unrelated 0x1038 installer-configuration write acceptance, "
                  "six/ten-word Passive block write width and 0x118D/0x118F write "
@@ -3500,13 +3513,13 @@ def build_physical_operating_mode_plan(device_id: str, firmware: str, *,
             "Captured original operating mode must be in exact "
             f"{set(allowed_modes)}")
     if 4 in (value, original_value):
-        if 4 not in allowed_modes or not (
-                device_id == PHYSICAL_DEVICE_ID and
-                firmware == PHYSICAL_FIRMWARE and
-                (protocol_version in (None, PHYSICAL_PROTOCOL_VERSION))):
+        if 4 not in allowed_modes or not peak_shaving_mode4_identity_supported(
+                device_id=device_id, firmware=firmware,
+                protocol_version=protocol_version):
             raise PhysicalCommandError(
                 "Peak Shaving mode 4 is restricted to explicitly configured/"
-                "commissioned ARI V120005/01.36")
+                "commissioned reviewed identities (ARI V120005/01.36 or "
+                "Labor V112351/01.08)")
     if not isinstance(device_id, str) or not device_id.strip() or \
             not isinstance(firmware, str) or not firmware.strip():
         raise PhysicalCommandError("Plan identity requires configured device_id and firmware")
@@ -3530,7 +3543,7 @@ def build_physical_operating_mode_plan(device_id: str, firmware: str, *,
         "raw_encoded_words": [value],
         "encoding": (
             "U16 0 self-use / 3 Passive / 4 Peak Shaving (device-specific "
-            "explicit ARI policy {0,3,4})"
+            "explicit reviewed policy {0,3,4})"
             if 4 in allowed_modes else
             "U16 0 self-use / 3 Passive (restricted policy {0,3})"),
         "unit": "mode",
@@ -3568,8 +3581,11 @@ def build_physical_operating_mode_plan(device_id: str, firmware: str, *,
             + ("{0,3,4}" if 4 in allowed_modes else "{0,3}"),
             "pre-write fresh 0x1110 readback mismatch or outside reviewed "
             + ("{0,3,4}" if 4 in allowed_modes else "{0,3}"),
-            *(["mode 4 requires configured manufacturer-safe 100..65535 W thresholds",
-               "mode 4 is restricted to explicitly configured/commissioned ARI V120005/01.36"]
+            *(["mode 4 requires configured manufacturer-safe 100..65535 W thresholds "
+               "when entering mode 4 from another mode (captured original mode 4 "
+               "restoration preserves unchanged observed thresholds)",
+               "mode 4 is restricted to explicitly configured/commissioned "
+               "reviewed identities (ARI V120005/01.36 or Labor V112351/01.08)"]
               if value == 4 else []),
             "remote1 mask missing/unsupported for 0x1110 or remote3 stored-schedule mask missing/unsupported",
             "stored Passive schedule/timeout readbacks missing/stale or Blo > Bup",

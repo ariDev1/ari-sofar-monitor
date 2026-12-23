@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 
+import pytest
 from aiohttp.test_utils import TestClient, TestServer
 
 from ari_sofar.control.capabilities import resolve_control_capabilities
@@ -91,7 +92,9 @@ def test_operating_mode_matrix_distinguishes_all_required_statuses():
     mode_defs = {item["value"]: item for item in matrix["modes"]}
     assert mode_defs[0]["offered"] is True and mode_defs[3]["offered"] is True
     assert mode_defs[4]["offered"] is True
-    assert mode_defs[4]["commissioned"] is False
+    # Reviewed ARI/Labor identity with operating_mode commissioned supports
+    # Mode 4 selection/restoration independently from threshold modification.
+    assert mode_defs[4]["commissioned"] is True
     for value in (1, 2):
         assert mode_defs[value]["offered"] is False
         assert mode_defs[value]["manual_reference"].startswith(
@@ -201,3 +204,67 @@ def test_feed_in_limit_apply_is_refused_in_unverified_passive_mode(tmp_path):
         finally:
             await client.close()
     asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    ("device_id", "firmware", "protocol_version"),
+    (("inverter_home", "V120005", "01.36"),
+     ("inverter_lab", "V112351", "01.08")))
+def test_mode4_selection_and_persistent_threshold_authorization_are_independent(
+        device_id, firmware, protocol_version):
+    from dataclasses import replace
+
+    base = _device(
+        None, device_id=device_id, name=device_id,
+        firmware=firmware, protocol_version=protocol_version,
+        transport="remote_rtu", gateway_channel="inverter_1",
+        control_enabled=True,
+        control_commissioned_commands=("operating_mode", "passive_schedule"))
+    mode_only = resolve_control_capabilities(
+        base, current_operating_mode=4)
+    compat = mode_only["operating_mode_compatibility"]
+    assert compat["peak_shaving_mode_4_supported"] is True
+    assert compat["allowed_operating_modes"] == [0, 3, 4]
+    mode4 = next(item for item in compat["modes"] if item["value"] == 4)
+    assert mode4["offered"] is True and mode4["commissioned"] is True
+    threshold = next(item for item in mode_only["functions"]
+                     if item["id"] == "peak_shaving_thresholds")
+    assert threshold["commissioned"] is False
+    assert threshold["available"] is False
+
+    accepted = replace(
+        base,
+        control_commissioned_commands=(
+            "operating_mode", "passive_schedule", "peak_shaving_thresholds"),
+        control_peak_shaving_persistent_configuration_accepted=True,
+        control_peak_shaving_decision_reference="LABOR-DEC-PEAK-20261223")
+    gateway = {
+        "peak_shaving_thresholds": {
+            "available": True, "status": "verified_supported",
+            "reason": None, "observed_at": None,
+            "gateway_rule": {"register_address": 0x1130, "width": 4,
+                             "function_code": 16}},
+    }
+    with_threshold = resolve_control_capabilities(
+        accepted, current_operating_mode=0, gateway_commands=gateway)
+    threshold_accepted = next(item for item in with_threshold["functions"]
+                              if item["id"] == "peak_shaving_thresholds")
+    assert threshold_accepted["commissioned"] is True
+    assert threshold_accepted["available"] is True
+    assert with_threshold["operating_mode_compatibility"][
+        "peak_shaving_mode_4_supported"] is True
+
+    # Persistent threshold enablement does not implicitly commission mode 4
+    # when operating_mode itself is not commissioned.
+    threshold_only = replace(accepted, control_commissioned_commands=(
+        "passive_schedule", "peak_shaving_thresholds"))
+    caps_threshold_only = resolve_control_capabilities(
+        threshold_only, current_operating_mode=0, gateway_commands=gateway)
+    assert caps_threshold_only["operating_mode_compatibility"][
+        "peak_shaving_mode_4_supported"] is False
+    assert caps_threshold_only["operating_mode_compatibility"][
+        "allowed_operating_modes"] == [0, 3]
+    threshold_only_fn = next(
+        item for item in caps_threshold_only["functions"]
+        if item["id"] == "peak_shaving_thresholds")
+    assert threshold_only_fn["available"] is True

@@ -2025,3 +2025,57 @@ operator-header, control-progress, response-chart, interactive-control and
 Peak Shaving browser suites. No deployment, service restart, private
 configuration change or physical command is implied by this UI documentation
 update.
+
+## 43. Labor Mode 4 authorization and restoration support (2026-12-23)
+
+Static V112351/01.08 firmware evidence implements the same reviewed
+`0x1110=4` mode handler and atomic `0x1130/4` Peak Shaving threshold handler as
+V120005/01.36. The prior software restriction hard-coded Mode 4 capability,
+preflight/plan construction, gateway configuration validation and recovery
+scope resolution to the literal ARI identity, so Labor could not obtain an
+authorized `[0,3,4]` operating-mode scope even when Mode 4 was active.
+
+Correction:
+
+* Mode 4 capability/preflight/plan validation now accepts only the exact
+  reviewed identities `inverter_home`/`V120005`/`01.36` and
+  `inverter_lab`/`V112351`/`01.08`; all other/uncommissioned devices remain
+  restricted to `{0,3}`.
+* **Mode selection/restoration and persistent threshold modification are
+  separate capabilities.** Mode 4 selection/restoration requires the reviewed
+  exact identity, control enabled, `operating_mode` commissioned, verified
+  `remote_rtu` transport, exact per-session Peak Shaving mode opt-in
+  (`peak_shaving_mode`) and deployed gateway `0x1110/1` rule containing `4`.
+  It does **not** require or grant the persistent
+  `peak_shaving_thresholds` scope, threshold acceptance or a `0x1130/4`
+  gateway rule.
+* Persistent `0x1130/4` threshold modification separately requires the
+  per-device persistent-configuration acceptance with decision reference,
+  `peak_shaving_thresholds` commissioned, deployed `0x1130/4` rule
+  `[100,65535]` W and explicit `peak_shaving_thresholds` session opt-in.
+  Requesting either opt-in never silently grants the other.
+* The Viewer authorization dialog exposes separate checkboxes for
+  **Peak Shaving mode 4 (0x1110=4)** and **Peak Shaving thresholds
+  (persistent)**. Standard `[0,3]` authorization remains intentionally
+  insufficient when original/current/proposed mode 4 is involved because exact
+  restoration of the captured original mode must be authorized.
+* Restoring a captured original Peak Shaving mode 4 after temporary Passive or
+  Self-use transitions preserves unchanged observed persistent thresholds
+  without any `0x1130/4` write; observed non-engaging V112351 thresholds are
+  preserved in place. Entering Mode 4 from another mode still requires
+  configured thresholds in verified Self-use.
+* The virtual PTY serial/Modbus gateway bench covers the complete Labor
+  sequence for both mode 4 → Passive 3 with `Gdes=0 W`, `Blo=50 W`,
+  `Bup=400 W` and mode 4 → Self-use 0 → restored mode 4 with original
+  thresholds `[0,100]`: real FC16 writes/immediate FC03 readbacks, ordered
+  schedule/mode restoration, zero `0x1130` writes and verified audit chains.
+  ARI and Labor capability resolution and authorization separation are also
+  covered independently.
+
+No production configuration, gateway rule, deployment or physical command was
+changed by this software correction. Production Labor commissioning still
+requires the separate decisions/proposals: for mode-only selection/restoration
+only the deployed Labor gateway `0x1110` `[0,3,4]` rule is needed; persistent
+threshold modification additionally requires the operator acceptance decision,
+Labor `peak_shaving_thresholds` commissioning/private config change and a
+separate `0x1130/4` gateway rule.

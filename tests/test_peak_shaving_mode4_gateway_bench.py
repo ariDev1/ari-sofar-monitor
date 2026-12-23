@@ -1,4 +1,4 @@
-"""End-to-end ARI Mode 4 sequence over virtual PTY serial + production gateway."""
+"""End-to-end ARI/Labor Mode 4 sequences over virtual PTY serial + gateway."""
 from __future__ import annotations
 
 import asyncio
@@ -6,27 +6,33 @@ from dataclasses import replace
 from datetime import datetime, timezone
 import json
 from pathlib import Path
+import sqlite3
 import threading
 import time
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
 
+from ari_sofar.acquisition import run_worker
 from ari_sofar.command.bench_slave import VirtualSerialBench
 from ari_sofar.command.unbalanced_support import PEAK_SHAVING_COMMAND_TYPE
 from ari_sofar.control.audit import ControlAuditStore
 from ari_sofar.control.simulated_transport import SimulatedRegisterBank
+from ari_sofar.ems.simulator import encode_passive_setpoints
 from ari_sofar.gateway.config import load_gateway_config
 from ari_sofar.gateway.protocol import PROTOCOL_VERSION
 from ari_sofar.gateway.server import create_gateway_app
+from ari_sofar.storage import Store
 from ari_sofar.web.keys import RUNTIME
 
+from test_interactive_control import _add_aux
 from test_peak_shaving_control import (
     _enable_peak_class_b, _peak_b_authorization, _seed_peak_thresholds,
 )
 from test_unbalanced_support_physical import (
-    DummyOwnership, RecordingAcquisitionControl, _gateway_config_files,
-    _http, _make_physical_service, _seed_zero_schedule, _write_authorization,
+    DummyOwnership, LoadSyntheticTransport, RecordingAcquisitionControl, V06,
+    _gateway_config_files, _http, _make_physical_service,
+    _seed_energy_storage_mode, _seed_zero_schedule, _write_authorization,
 )
 
 
@@ -923,6 +929,336 @@ def test_standard_passive_virtual_serial_gateway_bench_without_peak_authorizatio
                         f"/api/v1/ems/devices/{home.id}/control/session/end",
                         json={"revoke_authorization": True})).json()
                     assert ended["request_status"] == "success", ended
+                finally:
+                    await client.close()
+
+            asyncio.run(run())
+        finally:
+            stop_gateway()
+
+
+
+
+def test_labor_mode4_mode_only_transitions_restore_preserves_thresholds_bench(
+        tmp_path):
+    """Labor V112351 Peak 4 -> Passive 3 / Self-use 0 -> Restore 4.
+
+    Operating-mode selection/restoration is authorized independently from
+    persistent threshold modification: Labor has no peak_shaving_thresholds
+    commissioning or acceptance, the gateway has no 0x1130/4 rule, and the
+    preserved original thresholds [0, 100] receive zero writes throughout.
+    """
+    pytest.importorskip("serial")
+    bank = SimulatedRegisterBank(
+        peak_shaving_profile="V112351", registers={0x1110: 4})
+    bank.set_peak_shaving(0x1130, 0, 100)
+    with VirtualSerialBench(slave_id=1, register_bank=bank) as bench:
+        mode_rules = [
+            rule for rule in _proposed_ari_rules()
+            if rule["register_address"] != 0x1130]
+        config_path, _, _, _ = _gateway_config_files(
+            tmp_path, rules=mode_rules,
+            device_id="inverter_lab", firmware="V112351",
+            protocol_version="01.08", channel="inverter_1")
+        text = config_path.read_text().replace(
+            "/dev/serial/by-id/usb-TEST-COMMAND-if00-port0",
+            bench.slave_path)
+        config_path.write_text(text)
+        config = load_gateway_config(config_path)
+        assert config.command.device_id == "inverter_lab"
+        assert config.command.rule_for(0x1110, 1).allowed_values == (0, 3, 4)
+        assert config.command.rule_for(0x1130, 4) is None
+        gateway_port, stop_gateway = _start_gateway(config)
+        try:
+            app, _home, lab, production = _make_physical_service(tmp_path)
+            runtime = app[RUNTIME]
+            manager = runtime.interactive_control
+            settings = runtime.settings
+            devices = []
+            for device in settings.devices:
+                if device.id == lab.id:
+                    device = replace(
+                        device, transport="remote_rtu", address="127.0.0.1",
+                        port=gateway_port, gateway_channel="inverter_1",
+                        slave_id=1, token_file=str(tmp_path / "read.token"),
+                        control_enabled=True,
+                        control_commissioned_commands=(
+                            "operating_mode", "passive_schedule",
+                            "remote_power_block", "feed_in_limit",
+                            "remote_on_off"),
+                        control_peak_shaving_persistent_configuration_accepted=False,
+                        control_peak_shaving_decision_reference="")
+                devices.append(device)
+            runtime.settings = replace(settings, devices=tuple(devices))
+            lab_cfg = next(item for item in runtime.settings.devices
+                           if item.id == lab.id)
+            store = Store(production)
+            try:
+                run_worker(lab_cfg, lambda _device: LoadSyntheticTransport(),
+                           V06, store, cycles=1)
+                keep = store.db.execute(
+                    "SELECT cycle_id FROM cycles WHERE device_id=? "
+                    "ORDER BY completed_at DESC, cycle_id DESC LIMIT 1",
+                    (lab.id,)).fetchone()[0]
+                with store.db:
+                    for table in ("measurements", "blocks"):
+                        store.db.execute(
+                            f"DELETE FROM {table} WHERE device_id=? "
+                            "AND cycle_id!=?", (lab.id, keep))
+                    store.db.execute(
+                        "DELETE FROM cycles WHERE device_id=? AND cycle_id!=?",
+                        (lab.id, keep))
+            finally:
+                store.close()
+            now = datetime.now(timezone.utc)
+            store = Store(production)
+            try:
+                _add_aux(store, lab.id, now, "diagnostics_fault_status", [
+                    ("fault_words_1_18_0405", 0x0405, 12, (0,) * 12,
+                     {"faults": {"active": [], "unknown_active": [],
+                                 "read_word_count": 12}}, "success"),
+                    ("fault_words_19_30", 0x0432, 12, (0,) * 12,
+                     {"faults": {"active": [], "unknown_active": [],
+                                 "read_word_count": 12}}, "success"),
+                ])
+                _add_aux(store, lab.id, now, "diagnostics_bms", [
+                    ("bms_realtime", 0x900E, 8, (0,) * 8,
+                     {"fields": {
+                         "bms_protection_0": {"raw_words": [0], "value": 0},
+                         "bms_protection_1": {"raw_words": [0], "value": 0}}},
+                     "success"),
+                    ("bms_alarms", 0x9016, 2, (0x1000, 0),
+                     {"fields": {"bms_alarms": {
+                         "raw_words": [4096, 0], "value": 268435456}}},
+                     "success"),
+                ])
+                _add_aux(store, lab.id, now,
+                         "diagnostics_battery_limits", [
+                             ("battery_current_limits", 0x0644, 2,
+                              (1000, 1333), {
+                                  "fields": {
+                                      "battery_charge_current_limit": {
+                                          "value": 10.0, "unit": "A",
+                                          "raw_words": [1000]},
+                                      "battery_discharge_current_limit": {
+                                          "value": 13.33, "unit": "A",
+                                          "raw_words": [1333]}}},
+                              "success")])
+                _add_aux(store, lab.id, now,
+                         "diagnostics_battery_configured_limits", [
+                             ("battery_configured_limits", 0x104B, 2,
+                              (3500, 3500), {
+                                  "fields": {
+                                      "battery_max_charge_current": {
+                                          "value": 35.0, "unit": "A",
+                                          "raw_words": [3500]},
+                                      "battery_max_discharge_current": {
+                                          "value": 35.0, "unit": "A",
+                                          "raw_words": [3500]}}},
+                              "success")])
+            finally:
+                store.close()
+            _seed_zero_schedule(production, lab.id)
+            _seed_peak_thresholds(production, lab.id, 0, 100)
+            _seed_energy_storage_mode(production, lab.id, 4)
+
+            template_path = tmp_path / "labor-template.json"
+            template_path.write_text(json.dumps({
+                "device_id": lab.id, "firmware": "V112351",
+                "protocol_version": "01.08",
+                "gateway_channel": "inverter_1",
+                "gateway_address": "127.0.0.1",
+                "gateway_port": gateway_port,
+                "expected_serial_path":
+                    "/dev/serial/by-id/usb-VIRTUAL-LABOR-if00-port0",
+                "command_token_file": str(tmp_path / "command.token"),
+            }))
+            template_path.chmod(0o600)
+            manager.physical_authorization_path = (
+                tmp_path / "physical-command-authorization.json")
+            manager.physical_authorization_template_path = template_path
+            manager.physical_client_factory = None
+            manager.physical_post_write_wait_s = 0.0
+            manager.physical_refresh_wait_s = 0.0
+            manager.physical_apply_recovery_wait_s = 0.0
+            manager.allow_peak_shaving_threshold_writes = False
+
+            def probe(_device):
+                status_code, status_payload = _http(
+                    gateway_port, "GET", "/v1/status", token="read-token")
+                assert status_code == 200
+                return {
+                    "status": status_payload, "probe_status": "ok",
+                    "observed_at": datetime.now(timezone.utc).isoformat(),
+                    "error": None,
+                }
+            manager.gateway_command_capability_probe = probe
+            runtime.ownership = DummyOwnership()
+
+            class _LaborAcquisition(RecordingAcquisitionControl):
+                def _refresh_telemetry(self):
+                    stamp = datetime.now(timezone.utc).isoformat()
+                    with sqlite3.connect(production) as db:
+                        db.execute(
+                            "UPDATE cycles SET started_at=?,completed_at=? "
+                            "WHERE device_id=?",
+                            (stamp, stamp, lab.id))
+                        for table in ("blocks", "measurements"):
+                            db.execute(
+                                f"UPDATE {table} SET request_started_at=?,"
+                                "response_received_at=? WHERE device_id=?",
+                                (stamp, stamp, lab.id))
+                        db.execute(
+                            "UPDATE auxiliary_blocks SET "
+                            "response_received_at=? WHERE snapshot_id IN "
+                            "(SELECT snapshot_id FROM auxiliary_snapshots "
+                            "WHERE device_id=?)", (stamp, lab.id))
+                        db.commit()
+            runtime.controls[lab.id] = _LaborAcquisition()
+
+            async def run():
+                client = TestClient(TestServer(app))
+                await client.start_server()
+                try:
+                    state = await (await client.get(
+                        f"/api/v1/ems/devices/{lab.id}/control")).json()
+                    setup = state["manual_research"]["authorization_setup"]
+                    compat = state["control_capabilities"][
+                        "operating_mode_compatibility"]
+                    assert compat["peak_shaving_mode_4_supported"] is True
+                    assert compat["allowed_operating_modes"] == [0, 3, 4]
+                    assert setup["peak_shaving_mode"]["available"] is True
+                    assert setup["peak_shaving_thresholds"]["available"] is False
+                    assert setup["peak_shaving_mode"]["gateway_rule"][
+                        "allowed_values"] == [0, 3, 4]
+                    assert state["manual_research"]["mode_control"][
+                        "actual_physical_mode"] == 4
+                    assert bank.get_peak_shaving_thresholds() == (0, 100)
+
+                    async def authorize_mode_only():
+                        auth = await (await client.post(
+                            f"/api/v1/ems/devices/{lab.id}/control/authorization",
+                            json={"operator": "bench-operator",
+                                  "experiment_id": "labor-mode4-bench",
+                                  "max_commands": 8,
+                                  "max_session_duration_s": 300,
+                                  "operator_on_site": True,
+                                  "independent_shutdown_ready": True,
+                                  "explicit_write_authorization": True,
+                                  "peak_shaving_mode": True})).json()
+                        assert auth["request_status"] == "success", auth
+                        scopes = {item["kind"]: item for item in
+                                  auth["authorization"]["allowed_commands"]}
+                        assert scopes["operating_mode"]["allowed_values"] == [
+                            0, 3, 4]
+                        assert "peak_shaving_thresholds" not in scopes
+
+                    async def run_transition(target_mode, schedule_values,
+                                             expected_steps):
+                        await authorize_mode_only()
+                        session = await (await client.post(
+                            f"/api/v1/ems/devices/{lab.id}/control/session",
+                            json={"operator": "bench-operator",
+                                  "experiment_id": "labor-mode4-bench"})).json()
+                        assert session["request_status"] == "success", session
+                        audit_id = session["session"]["audit_session_id"]
+                        assert session["session"]["original_values"][
+                            "energy_storage_mode"] == 4
+                        assert session["session"]["original_values"][
+                            "peak_shaving_threshold_1_w"] == 0
+                        assert session["session"]["original_values"][
+                            "peak_shaving_threshold_2_w"] == 100
+                        assert session["session"][
+                            "peak_shaving_persistent_retention_selected"] is False
+
+                        steps = [
+                            ({"energy_storage_mode": target_mode},
+                             "mode", 0x1110, [target_mode])]
+                        if schedule_values is not None:
+                            steps.append((
+                                {"gdes_w": schedule_values[0],
+                                 "blo_w": schedule_values[1],
+                                 "bup_w": schedule_values[2]},
+                                "schedule", 0x1187,
+                                encode_passive_setpoints(*schedule_values)))
+                        for values, label, expected_address, expected_words in steps:
+                            proposed = await (await client.post(
+                                f"/api/v1/ems/devices/{lab.id}/control/propose",
+                                json={"values": values})).json()
+                            assert proposed["request_status"] == "success", (
+                                label, proposed)
+                            reviewed = await (await client.post(
+                                f"/api/v1/ems/devices/{lab.id}/control/review",
+                                json={})).json()
+                            assert reviewed["review"]["executable"] is True, (
+                                label,
+                                reviewed["review"]["non_executable_reasons"])
+                            applied = await (await client.post(
+                                f"/api/v1/ems/devices/{lab.id}/control/apply",
+                                json={"recovery_wait_s": 0})).json()
+                            assert applied["request_status"] == "success", (
+                                label, applied)
+                            assert applied["readback"]["register_address"] == (
+                                expected_address)
+                            assert applied["readback"]["raw_words"] == (
+                                expected_words)
+                            assert applied["readback"]["match"] is True
+                        assert bank.get_u16(0x1110) == target_mode
+                        if schedule_values is not None:
+                            assert bank.get_i32(0x1187) == schedule_values[0]
+                            assert bank.get_i32(0x1189) == schedule_values[1]
+                            assert bank.get_i32(0x118B) == schedule_values[2]
+                        assert bank.get_peak_shaving_thresholds() == (0, 100)
+
+                        restored = await (await client.post(
+                            f"/api/v1/ems/devices/{lab.id}/control/restore",
+                            json={"recovery_wait_s": 0})).json()
+                        assert restored["request_status"] == "success", restored
+                        assert restored["restoration_verified"] is True
+                        assert [step["kind"] for step in
+                                restored["restoration_steps"]] == expected_steps
+                        assert restored["current_verified_values"][
+                            "energy_storage_mode"] == 4
+                        assert restored["current_verified_values"]["gdes_w"] == 0
+                        assert restored["current_verified_values"]["blo_w"] == 0
+                        assert restored["current_verified_values"]["bup_w"] == 0
+                        assert restored["current_verified_values"][
+                            "peak_shaving_threshold_1_w"] == 0
+                        assert restored["current_verified_values"][
+                            "peak_shaving_threshold_2_w"] == 100
+                        assert bank.get_u16(0x1110) == 4
+                        assert bank.read_words(0x1187, 6) == [0] * 6
+                        assert bank.get_peak_shaving_thresholds() == (0, 100)
+                        audit = ControlAuditStore(
+                            tmp_path / "ari-sofar-control-audit.sqlite")
+                        try:
+                            assert audit.verify_chain(audit_id) is True
+                        finally:
+                            audit.close()
+                        ended = await (await client.post(
+                            f"/api/v1/ems/devices/{lab.id}/control/session/end",
+                            json={"revoke_authorization": True})).json()
+                        assert ended["request_status"] == "success", ended
+
+                    await run_transition(
+                        3, (0, 50, 400),
+                        ["passive_schedule", "operating_mode"])
+                    await run_transition(0, None, ["operating_mode"])
+
+                    writes = [
+                        (item["parsed_request"].get("register_address"),
+                         item["parsed_request"].get("words"))
+                        for item in bench.slave.requests
+                        if item.get("parsed_request", {}).get(
+                            "function_code") == 16]
+                    assert not any(address == 0x1130
+                                   for address, _ in writes)
+                    assert (0x1110, [3]) in writes
+                    assert (0x1110, [0]) in writes
+                    assert (0x1110, [4]) in writes
+                    assert writes.count((0x1110, [4])) == 2
+                    assert (0x1187, [0, 0, 0, 50, 0, 400]) in writes
+                    assert (0x1187, [0] * 6) in writes
                 finally:
                     await client.close()
 

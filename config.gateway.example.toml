@@ -78,13 +78,17 @@ address = 0x06CC
 quantity = 1
 
 # Optional [command] section (exact reviewed FC16 rules, separate owner-only
-# command token). Peak Shaving 0x1130/4 is persistent NVM configuration and is
-# only enabled on a device after explicit operator acceptance of restoration
-# classification B (restore original operating mode only; retain configured
-# thresholds). On the explicitly configured ARI identity the 0x1110 rule may
-# use allowed_values = [0, 3, 4] for supervised Mode 4 activation; other or
-# uncommissioned devices preserve exact [0, 3]. Example rules (commented;
-# deployment requires operator approval):
+# command token). Mode selection/restoration (0, 3, 4) and persistent Peak
+# Shaving 0x1130/4 threshold modification are separate capabilities. On a
+# reviewed exact identity (ARI inverter_home/V120005/01.36 or Labor
+# inverter_lab/V112351/01.08) the 0x1110 rule may use allowed_values =
+# [0, 3, 4] for supervised Mode 4 selection/restoration without requiring a
+# 0x1130/4 threshold-write rule. The 0x1130/4 rule is persistent NVM
+# configuration and is only added separately after explicit operator
+# acceptance of restoration classification B (restore original operating mode
+# only; retain configured thresholds). Other or uncommissioned devices preserve
+# exact [0, 3]. Example rules (commented; deployment requires operator
+# approval):
 #
 # [command]
 # token_file = "/etc/ari-sofar-gateway/command.token"
@@ -99,8 +103,10 @@ quantity = 1
 # register_address = 0x1110
 # width = 1
 # function_code = 16
-# allowed_values = [0, 3, 4]  # explicit ARI identity only; [0, 3] otherwise
+# allowed_values = [0, 3, 4]  # reviewed ARI/Labor identity; [0, 3] otherwise
 #
+# Optional separate persistent threshold-modification rule (classification B
+# acceptance + peak_shaving_thresholds commissioning + independent authorization):
 # [[command.rules]]
 # register_address = 0x1130
 # width = 4

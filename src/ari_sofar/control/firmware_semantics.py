@@ -330,8 +330,9 @@ _CONTROL_CAVEATS = {
     "operating_mode": (
         "V120/V112 share the documented 0x1110 mode values; Self-use and "
         "Passive command readback is verified on ARI, and device-specific "
-        "supervised Mode 4 support is implemented for the explicitly configured/"
-        "authorized ARI identity; uncommissioned devices remain {0,3}."),
+        "supervised Mode 4 support is implemented for the explicitly "
+        "configured/authorized reviewed identities ARI V120005/01.36 and "
+        "Labor V112351/01.08; uncommissioned devices remain {0,3}."),
     "passive_schedule": (
         "Six-word 0x1187/6 Gdes/Blo/Bup is physically command-verified on ARI; "
         "V120/V112 dynamic tracking and interaction with Unbalanced Support "
@@ -347,9 +348,12 @@ _CONTROL_CAVEATS = {
         "Thresholds persist in NVM; observed [0,0,0,0] is not restorable via "
         "V120005 (<100 W rejected). 0x1134/0x1135 mask-unsupported. Direction "
         "is statically reconciled (0x1130 import/purchase, 0x1132 export/sell); "
-        "device-specific ARI classification-B configuration and supervised "
-        "Mode 4 activation require explicit acceptance/authorization and "
-        "deployed gateway rules."),
+        "reviewed ARI V120005/01.36 or Labor V112351/01.08 identities separate "
+        "Mode 4 selection/restoration (commissioned operating_mode, gateway "
+        "0x1110 [0,3,4], explicit mode opt-in) from persistent threshold "
+        "modification (classification-B acceptance, commissioned "
+        "peak_shaving_thresholds, gateway 0x1130/4 and explicit threshold "
+        "scope)."),
 }
 
 

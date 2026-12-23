@@ -859,3 +859,70 @@ authorization, commissioning, gateway and persistent-write gates. Distinguish
 register readbacks from the LCD editor value; missing evidence stays
 unavailable. This observation does not commission Mode 4 or threshold writes
 on Labor. No private images are included in Git.
+
+
+## 14. §9.34 Labor Mode 4 capability separation and mode-only restoration (2026-12-23)
+
+Status: implementation, synthetic/virtual-serial-bench and browser validation
+completed. **No production config, gateway rule, service restart, deployment or
+physical command was performed.**
+
+### 14.1 Capability separation
+
+Operating-mode selection/restoration (0, 3, 4) and persistent Peak Shaving
+`0x1130/4` threshold modification are separate authorization and commissioning
+capabilities:
+
+- **Mode 4 selection/restoration:** reviewed exact identity
+  (`inverter_home`/`V120005`/`01.36` or `inverter_lab`/`V112351`/`01.08`),
+  control enabled, commissioned `operating_mode`, verified `remote_rtu`
+  transport, explicit per-session `peak_shaving_mode` opt-in and deployed
+  gateway `0x1110/1` `[0,3,4]` rule. It does not require classification-B
+  threshold acceptance, `peak_shaving_thresholds` commissioning, a
+  `peak_shaving_thresholds` session scope or a `0x1130/4` gateway rule.
+- **Persistent threshold modification:** reviewed exact identity plus separate
+  per-device acceptance decision reference, commissioned
+  `peak_shaving_thresholds`, deployed gateway `0x1130/4` `[100,65535]` W rule
+  and explicit `peak_shaving_thresholds` scope. Threshold-only authorization
+  keeps the `[0,3]` operating-mode scope; mode-only authorization grants no
+  threshold scope.
+- Authorization UI exposes separate checkboxes for Mode 4 and persistent
+  thresholds. Existing `_authorization_operating_mode_scope_ok` still requires
+  `[0,3,4]` whenever original/current/proposed mode 4 is involved, preserving
+  exact restoration authorization.
+- Restoring a captured original Mode 4 with unchanged observed thresholds
+  (including Labor `[0,100]`) requires no `0x1130/4` write. Entering Mode 4
+  from another mode still requires configured thresholds in verified Self-use.
+
+### 14.2 Validation
+
+- Actual virtual PTY serial/Modbus gateway bench (Labor V112351, original
+  thresholds `[0,100]`, no threshold commissioning/acceptance and no `0x1130`
+  gateway rule):
+  - Peak Shaving 4 → Passive 3 with `Gdes=0 W`, `Blo=50 W`, `Bup=400 W` →
+    ordered schedule/mode restoration to original mode 4.
+  - Peak Shaving 4 → Self-use 0 → restored original mode 4.
+  - Zero `0x1130` writes; real FC16/FC03 frames and audit chains verified.
+- ARI V120005 mode-only transition with original thresholds `[0,100]` and
+  threshold capability unavailable: zero `0x1130` writes, schedule/mode
+  restoration verified.
+- Both reviewed identities capability resolution tests confirm mode 4
+  availability without threshold acceptance/commissioning and vice versa.
+- Existing ARI virtual-serial threshold sequence and class-B retention suites
+  remain passing.
+
+### 14.3 Private commissioning proposals (not deployed)
+
+Prepared under `.private-evidence/labor-mode4-commissioning-20261223/`
+(ignored by Git):
+
+- `labor-gateway-mode-only.toml.proposed` — Labor identity
+  `inverter_lab`/`V112351`/`01.08`, existing rules preserved with only
+  `0x1110` `allowed_values [0,3,4]`; no `0x1130` rule.
+- `labor-gateway-threshold-rule.patch.toml` — separate optional `0x1130/4`
+  `[100,65535]` W rule for later threshold-modification approval.
+- `labor-config-threshold-modification.patch` — optional private monitor
+  config change for threshold modification only; not required for Mode 4
+  selection/restoration.
+- `validation.json` — `load_gateway_config` validation of both proposed rule
+  sets; no live gateway/config/database changed.

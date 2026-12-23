@@ -239,26 +239,34 @@ def test_gateway_command_config_supports_exact_0x1110_and_both_rules(tmp_path):
             bad_dir, register_address=0x1110, **overrides)
         with pytest.raises(GatewayConfigurationError):
             load_gateway_config(bad)
-    # Device-specific ARI mode 4 rule is accepted only for exact ARI identity.
-    mode4_dir = tmp_path / "ari-mode4"
-    mode4_dir.mkdir()
-    mode4_path, _, _, _ = _gateway_config_files(
-        mode4_dir, register_address=0x1110, allowed_values=(0, 3, 4))
-    mode4_config = load_gateway_config(mode4_path)
-    assert mode4_config.command.rule_for(0x1110, 1).allowed_values == (
-        0, 3, 4)
+    # Reviewed exact ARI and Labor identities accept the mode 4 rule.
     for identity in (
+            {"device_id": "inverter_home", "firmware": "V120005",
+             "protocol_version": "01.36"},
             {"device_id": "inverter_lab", "firmware": "V112351",
-             "protocol_version": "01.08"},
-            {"device_id": "inverter_home", "firmware": "V112351",
              "protocol_version": "01.08"}):
-        lab_dir = tmp_path / uuid.uuid4().hex
-        lab_dir.mkdir()
-        lab_path, _, _, _ = _gateway_config_files(
-            lab_dir, register_address=0x1110, allowed_values=(0, 3, 4),
+        mode4_dir = tmp_path / uuid.uuid4().hex
+        mode4_dir.mkdir()
+        mode4_path, _, _, _ = _gateway_config_files(
+            mode4_dir, register_address=0x1110, allowed_values=(0, 3, 4),
             **identity)
-        with pytest.raises(GatewayConfigurationError, match="ARI identity"):
-            load_gateway_config(lab_path)
+        mode4_config = load_gateway_config(mode4_path)
+        assert mode4_config.command.rule_for(0x1110, 1).allowed_values == (
+            0, 3, 4)
+    for identity in (
+            {"device_id": "inverter_lab", "firmware": "V120005",
+             "protocol_version": "01.36"},
+            {"device_id": "inverter_home", "firmware": "V112351",
+             "protocol_version": "01.08"},
+            {"device_id": "inverter_other", "firmware": "V112351",
+             "protocol_version": "01.08"}):
+        bad_dir = tmp_path / uuid.uuid4().hex
+        bad_dir.mkdir()
+        bad_path, _, _, _ = _gateway_config_files(
+            bad_dir, register_address=0x1110, allowed_values=(0, 3, 4),
+            **identity)
+        with pytest.raises(GatewayConfigurationError, match="reviewed identities"):
+            load_gateway_config(bad_path)
     both_dir = tmp_path / "both"
     both_dir.mkdir()
     both, _, both_token, both_serial = _gateway_config_files(
@@ -1154,7 +1162,8 @@ def test_viewer_apply_and_restore_execute_only_exact_authorized_0x1110(tmp_path)
             assert apply_result["readback"]["value"] == 3
             assert apply_result["readback"]["match"] is True
             assert fake_client.writes == [3]
-            assert apply_result["preflight"]["command_scope"] ==                 "0x1110/1 FC16 values {0,3}"
+            assert apply_result["preflight"]["command_scope"] == \
+                "0x1110/1 FC16 values {0,3,4}"
             assert any(item["code"] ==
                        "passive_mode_stored_schedule_not_assumed_neutral"
                        for item in apply_result["preflight"]["warnings"])

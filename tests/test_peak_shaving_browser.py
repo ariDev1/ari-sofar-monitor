@@ -278,12 +278,17 @@ def test_peak_shaving_class_b_persistent_opt_in_and_retained_message_browser(
             assert peak_wrap.is_visible()
             peak_check = page.locator("#control-auth-peak-shaving")
             assert peak_check.is_checked() is False
+            mode_wrap = page.locator("#control-auth-peak-shaving-mode-wrap")
+            assert mode_wrap.is_visible()
+            mode_check = page.locator("#control-auth-peak-shaving-mode")
+            assert mode_check.is_checked() is False
             scope_text = page.locator("#control-auth-scope-summary").text_content()
             assert "Peak Shaving thresholds (persistent)" in scope_text
             assert "classification B accepted" in scope_text
             assert "Persistent NVM configuration" in scope_text
             page.locator("#control-authorize-ack").check()
             peak_check.check()
+            mode_check.check()
             page.wait_for_function("""() => (document.getElementById(
                 'control-authorize-ack-text')?.textContent || '').includes(
                 'persistent NVM')""", timeout=5000)
@@ -301,7 +306,7 @@ def test_peak_shaving_class_b_persistent_opt_in_and_retained_message_browser(
             scope_after = page.locator(
                 "#control-auth-scope-summary").text_content()
             assert "Peak Shaving 4" in scope_after
-            assert "mode 4 included by explicit Peak Shaving opt-in" in scope_after
+            assert "Peak Shaving mode opt-in" in scope_after
             page.wait_for_timeout(300)
             _select_mode(page, "4")
             peak = page.locator("#control-peak-shaving-block")
@@ -513,6 +518,7 @@ def test_peak_shaving_independent_threshold_edits_and_active_mode_message_browse
                 state="visible", timeout=5000)
             page.locator("#control-authorize-ack").check()
             page.locator("#control-auth-peak-shaving").check()
+            page.locator("#control-auth-peak-shaving-mode").check()
             page.locator("#control-auth-max-commands").fill("12")
             page.locator("#control-auth-duration").fill("20")
             page.locator("#control-authorize-start").click()

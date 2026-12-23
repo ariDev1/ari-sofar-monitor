@@ -183,23 +183,26 @@ def _captured_peak_shaving_original(capture) -> dict[str, int] | None:
 
 
 def _capture_operating_mode_allowed_values(capture) -> tuple[int, ...]:
-    """Return the capture-bound mode scope (base {0,3} or ARI {0,3,4})."""
-    accepted = bool(
-        capture.get("peak_shaving_persistent_configuration_accepted") and
-        str(capture.get("peak_restoration_classification") or "").startswith(
-            "B_"))
+    """Return the capture-bound mode scope (base {0,3} or reviewed {0,3,4})."""
+    original = capture.get("original_values") or {}
+    current = capture.get("current_verified_values") or original
+    original_mode = original.get("energy_storage_mode")
+    current_mode = current.get("energy_storage_mode")
+    class_b = str(
+        capture.get("peak_restoration_classification") or "").startswith("B_")
+    mode4_involved = bool(
+        original_mode == 4 or current_mode == 4 or class_b)
     device_id = str(capture.get("device_id") or "")
     firmware = capture.get("firmware") or (
-        "V120005" if device_id == "inverter_home" else "")
+        "V120005" if device_id == "inverter_home" else
+        "V112351" if device_id == "inverter_lab" else "")
     protocol = capture.get("protocol_version") or (
-        "01.36" if device_id == "inverter_home" else "")
-    if peak_shaving_mode4_supported(
+        "01.36" if device_id == "inverter_home" else
+        "01.08" if device_id == "inverter_lab" else "")
+    if mode4_involved and peak_shaving_mode4_supported(
             device_id=device_id, firmware=firmware, protocol_version=protocol,
             control_enabled=True,
-            commissioned_commands=(
-                ("peak_shaving_thresholds",) if accepted else ()),
-            persistent_configuration_accepted=accepted,
-            decision_reference=capture.get("peak_shaving_decision_reference")):
+            commissioned_commands=("operating_mode",)):
         return tuple(OPERATING_MODE_PEAK_SHAVING_VALUES)
     return tuple(OPERATING_MODE_BASE_VALUES)
 
@@ -470,6 +473,9 @@ def prepare_authorization(capture, *, template_path, authorization_path,
         if device_id == "inverter_home":
             firmware = firmware or "V120005"
             protocol_version = protocol_version or "01.36"
+        elif device_id == "inverter_lab":
+            firmware = firmware or "V112351"
+            protocol_version = protocol_version or "01.08"
         else:
             raise RecoveryRefused(
                 "Capture lacks device firmware/protocol identity for authorization")

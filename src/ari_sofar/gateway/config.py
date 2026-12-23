@@ -11,6 +11,7 @@ import math
 from pathlib import Path
 import tomllib
 
+from ..control.operating_modes import peak_shaving_mode4_identity_supported
 from ..transport.channel import is_loopback_host
 from ..transport.errors import TransportConfigurationError
 from ..transport.modbus_rtu import (RECOVERY_WINDOW_S,
@@ -305,7 +306,7 @@ class GatewayCommandConfig:
 
     This is not a generic write endpoint: only reviewed FC16 commands are
     representable: 0x1038 Unbalanced Support {0,1}, 0x1110 Energy Storage Mode
-    {0,3} (plus device-specific ARI {0,3,4} only when explicitly configured),
+    {0,3} (plus exact reviewed device identity {0,3,4} only when explicitly configured),
     and the six-word 0x1187/6 Gdes/Blo/Bup schedule within explicit per-field
     bounds.
     """
@@ -710,7 +711,8 @@ def _validate_command_rule(raw_rule, *, prefix: str) -> GatewayCommandRule:
         message = (f"{prefix}.allowed_values for 0x{address:04X} is restricted "
                    f"to exact {set(expected)}")
         if key == (0x1110, 1, 16):
-            message += " (or exact {0, 3, 4} for explicitly configured ARI)"
+            message += (" (or exact {0, 3, 4} for an explicitly configured "
+                        "reviewed ARI/Labor identity)")
         raise GatewayConfigurationError(message)
     return GatewayCommandRule(address, width, function_code,
                               tuple(sorted(values)))
@@ -784,13 +786,14 @@ def _parse_command(raw, *, config_path: Path, server, channels) -> GatewayComman
         rule for rule in rules
         if rule.register_address == 0x1110 and rule.width == 1 and
         rule.kind == "single_u16" and 4 in rule.allowed_values]
-    if mode4_rules and not (
-            raw["device_id"].strip() == "inverter_home" and
-            raw["firmware"].strip() == "V120005" and
-            raw["protocol_version"].strip() == "01.36"):
+    if mode4_rules and not peak_shaving_mode4_identity_supported(
+            device_id=raw["device_id"].strip(),
+            firmware=raw["firmware"].strip(),
+            protocol_version=raw["protocol_version"].strip()):
         raise GatewayConfigurationError(
             "command.rules 0x1110 allowed_values [0, 3, 4] is restricted to "
-            "the explicitly configured ARI identity inverter_home/V120005/01.36; "
+            "the explicitly configured reviewed identities "
+            "inverter_home/V120005/01.36 or inverter_lab/V112351/01.08; "
             "uncommissioned/other devices preserve exact {0, 3}")
     return GatewayCommandConfig(
         token_file=token_file, channel=channel_id, slave_id=slave_id,

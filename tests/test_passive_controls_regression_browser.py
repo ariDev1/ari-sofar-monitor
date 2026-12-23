@@ -60,7 +60,10 @@ def _start_installation_bench(tmp_path):
         control_enabled=True,
         control_commissioned_commands=(
             "operating_mode", "passive_schedule",
-            "remote_power_block", "feed_in_limit", "remote_on_off"),
+            "remote_power_block", "feed_in_limit", "remote_on_off",
+            "peak_shaving_thresholds"),
+        control_peak_shaving_persistent_configuration_accepted=True,
+        control_peak_shaving_decision_reference="SYNTHETIC-LABOR-PEAK-ACCEPTANCE",
     )
     # Give Labor the same complete synthetic AC/PV/battery/DC evidence as ARI.
     store = Store(production)
@@ -166,7 +169,7 @@ def _start_installation_bench(tmp_path):
         base = _gateway_status_rules(device, feed_in=True, remote_on_off=True)
         for rule in base["status"]["command"]["rules"]:
             if (rule.get("register_address") == 0x1110 and
-                    device.id == "inverter_home"):
+                    device.id in ("inverter_home", "inverter_lab")):
                 rule["allowed_values"] = [0, 3, 4]
         base["status"]["command"]["rules"].append({
             "register_address": 0x1130, "width": 4, "function_code": 16,
@@ -280,7 +283,7 @@ def _start_installation_bench(tmp_path):
     stop_refresh = threading.Event()
 
     def refresh():
-        while not stop_refresh.wait(0.5):
+        while not stop_refresh.wait(0.2):
             try:
                 stamp = datetime.now(timezone.utc).isoformat()
                 with sqlite3.connect(production) as db:
@@ -340,7 +343,9 @@ def _select_device(page, service, device_id):
 def _authorize_with_peak_scope(page):
     page.locator("#control-authorize-open").click()
     page.locator("#control-auth-modal").wait_for(state="visible", timeout=5000)
-    page.locator("#control-auth-peak-shaving").check()
+    # Mode 4 selection/restoration is independent from persistent threshold
+    # modification; authorize only the mode scope for this transition.
+    page.locator("#control-auth-peak-shaving-mode").check()
     page.locator("#control-authorize-ack").check()
     page.locator("#control-auth-max-commands").fill("8")
     page.locator("#control-auth-duration").fill("20")
@@ -487,7 +492,7 @@ def test_passive_controls_peak_shaving_to_passive_browser(
         with playwright.sync_playwright() as tool:
             browser = tool.chromium.launch()
             page = browser.new_page(viewport={"width": 1440, "height": 1024})
-            errors, posts = [], []
+            errors, posts, auth_bodies = [], [], []
             page.on("pageerror", lambda error: errors.append(str(error)))
             page.on("console", lambda message: errors.append(message.text)
                     if message.type == "error" else None)
@@ -495,6 +500,9 @@ def test_passive_controls_peak_shaving_to_passive_browser(
                 (request.method, request.url))
                 if request.method != "GET" and "/control/" in request.url
                 else None)
+            page.on("request", lambda request: auth_bodies.append(
+                request.post_data_json) if request.method == "POST" and
+                request.url.endswith("/control/authorization") else None)
             try:
                 _open_control_workspace(page, service)
                 _select_device(page, service, device.id)
@@ -502,10 +510,10 @@ def test_passive_controls_peak_shaving_to_passive_browser(
                     ).strip() == "Peak Shaving (4)"
                 assert page.locator("#control-peak-shaving-block").is_visible()
                 assert page.locator("#control-schedule-block").is_hidden()
-                if device_key == "home":
-                    _authorize_with_peak_scope(page)
-                else:
-                    _authorize_ui(page)
+                _authorize_with_peak_scope(page)
+                assert auth_bodies
+                assert auth_bodies[-1]["peak_shaving_mode"] is True
+                assert auth_bodies[-1]["peak_shaving_thresholds"] is False
                 page.wait_for_timeout(250)
                 client = _prepare_fake_client(service, device, 4)
                 posts_before_select = len(posts)
@@ -533,27 +541,21 @@ def test_passive_controls_peak_shaving_to_passive_browser(
                 assert "Switch to Passive (3)" in steps
                 assert "Apply Passive schedule" in steps
                 assert client.writes == writes_before_select
-                # Labor's Mode 4 remains outside its device-specific
-                # authorization scope; selection, editing and the exact local
-                # atomic plan still follow the desired Passive mode without
-                # transmitting. Atomic execution from Self-use is covered by
-                # the self-use test above for both devices.
-                if device_key == "home":
-                    page.once("dialog", lambda dialog: dialog.accept())
-                    page.locator("#control-apply-changes").click()
-                    page.wait_for_function(
-                        """() => /No pending changes/.test(
-                            document.getElementById(
-                                'control-pending-summary')?.textContent || '')""",
-                        timeout=30000)
-                    assert page.locator("#control-verified-mode").inner_text(
-                        ).strip() == "Passive (3)"
-                    assert client.writes == [
-                        (0x1110, [3]),
-                        (0x1187, encode_passive_setpoints(
-                            -120, -50, 250)),
-                    ]
-                    _assert_passive_fields_visible_and_editable(page)
+                page.once("dialog", lambda dialog: dialog.accept())
+                page.locator("#control-apply-changes").click()
+                page.wait_for_function(
+                    """() => /No pending changes/.test(
+                        document.getElementById(
+                            'control-pending-summary')?.textContent || '')""",
+                    timeout=30000)
+                assert page.locator("#control-verified-mode").inner_text(
+                    ).strip() == "Passive (3)"
+                assert client.writes == [
+                    (0x1110, [3]),
+                    (0x1187, encode_passive_setpoints(
+                        -120, -50, 250)),
+                ]
+                _assert_passive_fields_visible_and_editable(page)
                 assert errors == []
             finally:
                 page.close()
