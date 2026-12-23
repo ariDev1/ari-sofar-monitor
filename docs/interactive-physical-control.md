@@ -1915,3 +1915,18 @@ write is authorized by this UI/evidence update. A separate documented operator
 decision accepting non-exact persistent thresholds (or a manufacturer exact
 clear procedure) is still required before any physical commissioning. See
 [Peak Shaving 0x1110=4 / 0x1130/4 §9.28–§9.29](research/peak-shaving-0x1130-mode4-20261222.md#8-929-lcd-editor-verification-compact-viewer-table-and-commissioning-decision-2026-12-22).
+
+
+## 41. Independent Peak Shaving threshold editing (§9.32)
+
+The two Peak Shaving threshold inputs are independently editable, and a review
+may change either threshold or both. The backend still constructs and verifies
+the complete atomic four-word `0x1130/4` FC16 command, preserving the unchanged
+threshold from verified current state; partial writes remain impossible.
+Changed-field validation rejects missing, stale, contradictory or invalid
+values while retaining the verified Self-use prerequisite for physical writes.
+When verified Peak Shaving mode 4 is active, the panel displays
+`Switch to Self-use before changing thresholds.` and threshold Apply remains
+disabled; mode and threshold commands stay separate, and classification-B
+restoration continues to retain configured thresholds. See
+[Peak Shaving §9.32](research/peak-shaving-0x1130-mode4-20261222.md#12-932-independent-peak-shaving-threshold-editing-2026-12-23).

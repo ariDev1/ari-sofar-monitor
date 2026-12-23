@@ -732,3 +732,74 @@ thresholds, stale Peak Shaving proposal residue, Self-use -> Passive ->
 schedule -> restoration, and the exact non-executable review reason. Active
 production sessions were inspected read-only and preserved without restart or
 physical commands.
+
+
+## 12. §9.32 Independent Peak Shaving threshold editing (2026-12-23)
+
+Operator brief: Phase §9.32. Status: implementation, synthetic/virtual-bench
+and browser validation completed; deployment uses the official lifecycle only
+when no active session, experiment, uncertain write or restoration obligation
+exists. No physical inverter command, automatic experiment or gateway change is
+part of this correction.
+
+### 12.1 Confirmed root causes
+
+1. `control/interactive.py` recognized a Peak Shaving-only proposal with
+   `set(changes) == set(PEAK_SHAVING_KEYS)`. Because `changes` contains only
+   values differing from the currently verified configuration, an import-only
+   or export-only edit failed this equality check and fell through to the
+   generic mixed-command refusal.
+2. `command/unbalanced_support.py` preflight required both threshold keys in
+   `changes` via `set(PEAK_SHAVING_FIELDS).issubset(changes)`. That equivalent
+   equality mistake rejected the normal single-threshold apply, restoration and
+   recovery paths even though `proposed_value` already held the complete atomic
+   block.
+3. Proposal `changed_values` compared against the captured original instead of
+   the currently verified state, so a second independent edit in the same
+   session misleadingly re-listed the previously applied threshold.
+
+### 12.2 Correction
+
+- Review/execution now validate changed-field identity as a non-empty **subset**
+  of the two threshold fields. Missing, unexpected or mixed changed fields are
+  still refused.
+- The FC16 `0x1130/4` command always remains the complete atomic four-word
+  block: the changed threshold(s) plus the unchanged threshold preserved from
+  verified current state. The gateway allowlist continues to require exact
+  four-word encoding, immediate FC03 readback continues to verify both values,
+  and no partial two-word write is exposed.
+- Preflight rejects empty changed sets, incomplete/invalid proposed blocks,
+  and contradictory changed-field `original`, `proposed` or
+  `captured_original` values against the verified/proposed/captured blocks.
+  Existing stale-persisted, fresh pre-write readback, mode-order, BMS/fault,
+  scope, budget and classification-B protections remain unchanged.
+- Proposal change reporting now compares proposed values against verified
+  current state. Both Viewer threshold inputs remain independently editable;
+  while verified Peak Shaving mode 4 is active the panel shows
+  `Switch to Self-use before changing thresholds.` and keeps threshold Apply
+  disabled without silently changing either threshold.
+- Separate mode (`0x1110/1`) and threshold (`0x1130/4`) commands, standard
+  Passive authorization independence and classification-B mode-only restoration
+  with retained thresholds are preserved.
+
+### 12.3 Regression coverage
+
+- Actual virtual PTY serial/Modbus gateway bench with ARI V120005 simulator:
+  import-only `200/200 -> 100/200`, repeated same-session export-only
+  `100/200 -> 100/300`, both changed `100/300 -> 150/350`, neither changed
+  (`no_changes`, no write), exact four-word FC16 frames and immediate readback,
+  unchanged-threshold preservation, mixed threshold+mode refusal, mode-4-active
+  threshold refusal, mode-4 activation after configuration and class-B
+  restoration retaining `150/350 W` with only the original mode written.
+- Standard Passive virtual bench without Peak Shaving authorization: mode 3,
+  schedule write and ordered restoration operate normally, threshold edit is
+  refused for missing explicit scope and `0x1130/4` is never transmitted.
+- Direct preflight coverage for import-only, export-only, both, empty,
+  incomplete, contradictory and stale persisted values, plus restore with a
+  single differing threshold while sending the complete original block.
+- Browser coverage for independent Import-only then Export-only UI edits in one
+  session, exact write/readback messages, mode-4 activation, editable inputs
+  with the exact `Switch to Self-use before changing thresholds.` explanation,
+  disabled threshold Apply and class-B restoration retaining configured values.
+- Existing Peak Shaving, interactive control, recovery, gateway capability and
+  supporting control suites remain passing; research validation passes.
