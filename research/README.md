@@ -17,8 +17,8 @@ disassembly dumps stay outside Git (see `.gitignore`, especially
 | [`WORKSTATION_SYNC.md`](WORKSTATION_SYNC.md) | Short ARI ↔ Labor synchronization procedure |
 | [`models/`](models/README.md) | Offline DS/Passive, active-feedback, Peak Shaving and adaptive EMS models; deterministic expected output |
 | [`firmware/`](firmware/README.md) | Portable ARM/C28x analysis helpers; firmware inputs remain private |
-| [`measurement/`](measurement/README.md) | Preserved-evidence measurement, PCC, balance and timing analyzers |
-| [`handovers/`](handovers/2026-12-22-ari-labor.md) | Sanitized research handover/status record |
+| [`measurement/`](measurement/README.md) | Preserved-evidence measurement, PCC, balance, timing and physical mode/schedule analyzers |
+| [`handovers/`](handovers/2026-12-22-ari-labor.md) | Sanitized research handover/status records (2026-12-22 and [2026-12-23 Labor→ARI](handovers/2026-12-23-labor-to-ari.md)) |
 | [`verify_research.sh`](verify_research.sh) | Focused offline validation for research-only changes |
 
 Detailed topic conclusions, source maps and unresolved questions remain in
@@ -34,6 +34,7 @@ Detailed topic conclusions, source maps and unresolved questions remain in
 - [ARI physical execution of the supervised 100 W charging preset 2026-12-22](../docs/research/ari-charging-preset-physical-execution-20261222.md) (historical report; also §9.24; presets removed in §9.27)
 - [Preset removal, latest manual experiments and adaptive EMS research §9.27](../docs/research/preset-removal-latest-experiments-and-adaptive-ems-20261222.md)
 - [Peak Shaving 0x1110=4 / 0x1130/4 §9.28 verification, implementation and commissioning gate](../docs/research/peak-shaving-0x1130-mode4-20261222.md)
+- [Labor physical Peak Shaving / Passive / Self-use experiment 2026-12-23](../docs/research/labor-mode4-physical-20261223.md) — physical FC16/FC03 command, readback, timing, telemetry and restoration reconstruction (separate from virtual-bench results)
 - [V112351 migration compatibility matrix](../docs/research/assets/ari-migration-20261222/firmware_migration_compatibility_matrix.csv) and [draft SOFAR inquiry](../docs/research/sofar-v112351-support-inquiry-20261222.md)
 - [Comprehensive control restriction audit 2026-12-23](../docs/research/comprehensive-control-restriction-audit-20261223.md) — full control-chain restriction matrix, numerical-limit provenance, mode/device/firmware gaps and prioritized remediation; inventory tool `research/measurement/control_restriction_inventory.py`
 - [Advanced EMS phase regulation investigation](../docs/research/advanced-ems-phase-regulation-investigation.md)
@@ -71,6 +72,8 @@ python3 research/measurement/analyze_ari_live_operating_point.py --help
 python3 research/measurement/test_ari_live_operating_point.py
 python3 research/measurement/analyze_ari_charging_preset.py --help
 python3 research/measurement/test_ari_charging_preset.py
+python3 research/measurement/test_labor_mode4_physical.py
+python3 research/measurement/analyze_labor_mode4_physical.py --help
 python3 research/firmware/assess_v112351_migration.py --help
 python3 research/measurement/analyze_pcc_balance.py --help
 python3 research/firmware/disasm_range.py --help

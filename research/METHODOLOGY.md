@@ -53,10 +53,32 @@ labeled using these layers:
   and keep research models disconnected from Viewer/runtime/device I/O unless
   separately authorized and engineered.
 
+## Physical evidence vs virtual/synthetic evidence
+
+Keep these registers explicitly separate in every report:
+
+- **Physical:** actual inverter/gateway FC16 requests and immediate FC03
+  readbacks, exact timestamps/timings, persisted telemetry, restoration events,
+  observed electrical responses and any measured transients.
+- **Virtual bench / synthetic:** PTY serial/Modbus gateway simulations,
+  scripted fake transports, synthetic fixtures and offline invariant tests.
+  They validate software contracts but are not physical observations.
+- **Display/operator evidence:** LCD photographs, operator reports and
+  provisional Viewer snapshots without synchronized digital readback; record
+  what was displayed and what remains unverified (for example an LCD editor
+  value is not proof of the stored `0x1130/4` register pair).
+- **Static/documentary/inferred:** firmware branches, manuals and conditional
+  hypotheses are labeled separately from measured behavior.
+
 ## Analysis workflow
 
 1. Preserve and verify the evidence bundle (timestamps, SHA-256 manifest,
-   private location outside Git); never edit or splice raw rows.
+   private location outside Git); never edit or splice raw rows. Before
+   retention expiry or workstation handover, export the bounded telemetry
+   window from a read-only SQLite transaction, take consistent snapshots of
+   control-audit/System Log, preserve recovery snapshots, private config/API
+   snapshots and existing screenshots/receipts under an owner-only private
+   directory, and generate a top-level manifest plus SHA-256 manifest.
 2. Separate questions: what is observed, what is statically implemented, what
    is inferred, and what experiment distinguishes remaining hypotheses.
 3. Trace the smallest complete causal chain: physical boundary → measurement
@@ -73,6 +95,11 @@ labeled using these layers:
 7. Update the authoritative topic document in `docs/research/` and reusable
    code/tests in `research/`, with reproducible commands and outputs where
    outputs are small, synthetic or sanitized.
+8. For research-only handovers, audit modified/untracked research files,
+   preserve a pre-reconciliation private backup, commit/push sanitized docs and
+   reusable tools, verify local/remote HEAD equality, and prepare a separate
+   private transfer archive with SHA-256 manifest; never copy raw evidence or
+   production private files into Git.
 
 ## Reproducibility and validation
 

@@ -45,6 +45,22 @@ validation/docs; P1 staged envelope + per-combination Passive/Peak AC
 commissioning + mode-only Mode4 observation; P2 Labor Peak Shaving
 commissioning, UBS/watchdog/ramp/feed-in-mode2/TOU-timed evidence.
 
+**2026-12-23 physical follow-up:** Mode 4 identity resolution was implemented,
+the Viewer/Labor gateway were deployed at `3652833` with mode-only `0x1110`
+`[0,3,4]` (no `0x1130/4` rule or threshold acceptance), and Labor physical
+tests produced 9/9 acknowledged FC16 writes with immediate FC03 readback
+match and ordered restoration. At zero PV/low reported load, Labor Mode 4 and
+Self-use reported means differed by ≤~1 W (~200 W load) and ≤~2.4 W (~260 W
+load) in battery/inverter/PCC; Passive `0x1187/6` `0/63/400→0/127/400`
+raised battery mean `+63.62→+117.75 W` and raw PCC `−0.85→−54.25 W` (import
+~54 W), then restored exactly to `0/0/0` and Mode 4. A short restoration
+transient was preserved. Actual stored `0x1130/4` thresholds were not read
+back (LCD `000.1 kW` is display-only; `[0,100] W` remains conditional);
+persistent threshold writing/restoration remains gated and physically
+untested. Report:
+[`docs/research/labor-mode4-physical-20261223.md`](../docs/research/labor-mode4-physical-20261223.md),
+analyzer `research/measurement/analyze_labor_mode4_physical.py`.
+
 ## Verified measured / arithmetic conclusions
 
 - **§9.27 latest manual experiments and post-trigger Gdes resolution

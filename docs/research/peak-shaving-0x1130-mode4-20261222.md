@@ -1,5 +1,11 @@
 # Peak Shaving (0x1110=4) and 0x1130/4 thresholds — §9.28 verification, implementation and commissioning gate (2026-12-22)
 
+> **2026-12-23 update:** §15 records the deployed Labor mode-only support and
+> physical Labor V112351 mode-3/0/4/schedule transitions and restoration. No
+> physical `0x1130/4` threshold write or synchronized threshold readback was
+> performed. Earlier "PHYSICAL — none established" statements describe the
+> original 2026-12-22 preparation state.
+
 Status: read-only static firmware/manual review + offline implementation and
 virtual-bench validation. **No physical threshold write, mode-4 activation,
 gateway/config change, service restart, deployment or firmware change was
@@ -926,3 +932,57 @@ Prepared under `.private-evidence/labor-mode4-commissioning-20261223/`
   selection/restoration.
 - `validation.json` — `load_gateway_config` validation of both proposed rule
   sets; no live gateway/config/database changed.
+
+## 15. §9.35 Physical Labor Peak Shaving / Passive / Self-use evidence (2026-12-23)
+
+Status: **physical evidence** from deployed Labor gateway/Viewer revision
+`3652833` after the mode-only authorization correction; raw private evidence
+preserved with SHA-256 manifests before retention removal. Detailed
+reconstruction: [Labor physical mode experiment 2026-12-23](labor-mode4-physical-20261223.md).
+No `0x1130/4` threshold write, threshold commissioning or classification-B
+acceptance was performed; no synchronized `0x1130/4` FC03 readback exists in
+the preserved bundle.
+
+- **Deployment:** Labor gateway software updated to `3652833` and mode-only
+  config applied atomically: only `0x1110/1` allowed values widened
+  `[0,3] → [0,3,4]`; no `0x1130/4` rule. Viewer updated to `3652833` with
+  separate Mode 4 / persistent threshold authorization controls. ARI gateway
+  and private configs/EMS limits preserved.
+- **Actual physical commands:** 9/9 FC16 commands acknowledged with immediate
+  FC03 readback match and zero uncertain outcomes; 8 preparation-only sessions
+  transmitted zero writes. Sessions:
+  - `1fadbeb1` (`10:05:35–10:09:30 UTC`): `0x1110` `0→3` (stored schedule
+    `0/0/0`), hold, restore `3→0`; readback `[3]`/`[0]`, gateway processing
+    `224.192/136.712 ms`, write ACK `160.366/73.122 ms`.
+  - `0ff28218` (`14:09:06–14:11:39 UTC`): `0x1110` `4→3`; six-word `0x1187`
+    `0/0/0→G0/Blo63/Bup400`; `0x1110` `3→0`; `0x1110` `0→3`; `0x1187`
+    `0/63/400→0/127/400`; ordered restore `0x1187` `0/127/400→0/0/0`;
+    restore `0x1110` `3→4`. Raw frames, readbacks and complete timing table
+    are in the detailed report. No `0x1130` write and no ten-word `0x1187/10`
+    write occurred.
+- **Measured reported behavior (SOFAR telemetry, zero PV, 10 W quantisation,
+  no independent calibrated meter):**
+  - At ~200 W reported LOAD/EPS, Mode 4 vs Self-use means were battery
+    `+31.19` vs `+30.47 W`, inverter `−16.30` vs `−16.18 W`, raw PCC `−0.32`
+    vs `−1.26 W` (differences ≤~1 W). At ~260 W LOAD/EPS, post-restore Mode 4
+    vs Self-use means were battery `+45.19` vs `+46.90 W`, inverter `−40.49`
+    vs `−38.10 W`, raw PCC `+0.63` vs `+0.34 W` (differences ≤~2.4 W). The
+    observed similarity is consistent with the conditional LCD-predicted
+    `[0,100] W` thresholds not engaging strict DS branches, but actual stored
+    thresholds remain unverified.
+  - Passive `0/63/400` gave battery `+63.62 W` mean (`+60 W` median), inverter
+    `−48.72 W`, raw PCC `−0.85 W`; `0/127/400` gave battery `+117.75 W`
+    (`+120 W` median), inverter `−106.75 W`, raw PCC `−54.25 W` (import
+    ~54 W), showing clear Blo response and exact six-word restoration.
+  - A short reported restoration transient (`14:11:39–14:11:48`) included a
+    cycle with battery `−220 W`, raw PCC `+220 W`; settled post-restore
+    behavior returned to the low-power Self-use-like state. No FC16/FC03
+    command failure or unresolved restoration occurred.
+- **LCD observation:** the private LCD photograph showed `Priority Buy power
+  000.1 kW`; persisted `0x1110` diagnostics readbacks showed Mode 4 at
+  `10:13:04`, `10:15:44` onward and after restoration. No synchronized
+  threshold readback; display value is not a register readback.
+- **Evidence distinction:** the virtual PTY bench tests remain
+  synthetic/virtual validation of the software/gateway contract; the physical
+  evidence above is separate and does not establish persistent threshold
+  write/restoration behavior or independent energy balance.

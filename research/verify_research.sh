@@ -37,7 +37,8 @@ assert checks["disabled_ems_1w_fallback_clips_manual_schedule"]["value"] is True
 assert checks["extended_passive_semantics_resolved"]["value"] is False
 assert checks["extended_passive_listed_in_firmware_profiles"]["value"] is True
 assert checks["extended_passive_firmware_absent_documented"]["value"] is True
-assert checks["peak_mode4_ari_identity_hardcoded"]["value"] is True
+assert checks["peak_mode4_ari_identity_hardcoded"]["value"] is False
+assert checks["peak_mode4_reviewed_dual_identity_present"]["value"] is True
 assert checks["gateway_schedule_abs_cap_wider_than_reviewed_envelope"]["value"] is True
 print("  control restriction inventory checks passed")
 PYINV
@@ -53,6 +54,7 @@ PYTHONPYCACHEPREFIX="$TMP/pycache" python3 research/measurement/test_ari_live_op
 PYTHONPYCACHEPREFIX="$TMP/pycache" python3 research/measurement/test_ari_charging_preset.py
 PYTHONPYCACHEPREFIX="$TMP/pycache" python3 research/measurement/test_ari_historical_replay.py
 PYTHONPYCACHEPREFIX="$TMP/pycache" python3 research/measurement/test_ari_manual_dec22.py
+PYTHONPYCACHEPREFIX="$TMP/pycache" python3 research/measurement/test_labor_mode4_physical.py
 PYTHONPYCACHEPREFIX="$TMP/pycache" python3 research/measurement/test_control_restriction_inventory.py
 PYTHONPYCACHEPREFIX="$TMP/pycache" python3 research/firmware/test_migration_assessment.py
 
@@ -532,6 +534,48 @@ print("  adaptive EMS shadow replay sweep passed")
 PY8B
 else
   echo "  skipped latest manual experiment/adaptive EMS checks: bundles not present"
+fi
+
+LABOR_HANDOVER_BUNDLE="$EVIDENCE_ROOT/labor-handover-evidence-20261223T141459Z"
+if [ -f "$LABOR_HANDOVER_BUNDLE/SHA256SUMS" ] && \
+   [ -f "$LABOR_HANDOVER_BUNDLE/audit/control-audit.sqlite" ] && \
+   [ -f "$LABOR_HANDOVER_BUNDLE/telemetry/labor/cycles.jsonl.gz" ]; then
+  echo "[7f/8] Optional private-evidence: 2026-12-23 Labor physical handover bundle"
+  (cd "$LABOR_HANDOVER_BUNDLE" && sha256sum -c SHA256SUMS >/dev/null)
+  python3 research/measurement/analyze_labor_mode4_physical.py \
+    --evidence-dir "$LABOR_HANDOVER_BUNDLE" \
+    --output "$TMP/labor-mode4-physical.json" >/dev/null
+  python3 - "$TMP/labor-mode4-physical.json" <<'PY9'
+import json, sys
+j = json.load(open(sys.argv[1]))
+assert j["contract"] == "labor_mode4_physical_analysis_v1"
+assert j["read_only"] is True and j["physical_control"] is False
+inv = j["audit_inventory"]
+assert inv["sessions_total"] == 10
+assert inv["active_in_progress_sessions"] == []
+assert inv["physical_transmissions"] == 9
+assert inv["readback_verified"] == 9
+assert inv["readback_mismatches"] == 0 and inv["uncertain_outcomes"] == 0
+assert [m["value"] for m in j["mode_transitions"]] == [
+    0, 3, 0, 4, 3, 4, 3, 0, 3, 4]
+assert j["final_mode_readback"]["value"] == 4
+assert j["threshold_0x1130_readback_present"] is False
+cmp = j["comparisons"]
+p200 = cmp["peak_mode4_load200_minus_self_use_load200"]
+assert abs(p200["battery1_power"]["delta_mean"] - 0.7227) < 0.02
+assert abs(p200["inverter_active_power_total"]["delta_mean"] - (-0.1222)) < 0.02
+p260 = cmp["peak_post_restore_load260_minus_self_use_load260"]
+assert abs(p260["battery1_power"]["delta_mean"] - (-1.7036)) < 0.02
+blo = cmp["passive_127_400_minus_passive_63_400"]
+assert abs(blo["battery1_power"]["delta_mean"] - 54.133) < 0.02
+assert abs(blo["pcc_active_power_total"]["delta_mean"] - (-53.3989)) < 0.02
+seg = j["segments"]["passive_127_400_1411"]["metrics"]
+assert abs(seg["battery1_power"]["mean"] - 117.75) < 0.01
+assert abs(seg["pcc_import_w"]["mean"] - 54.25) < 0.01
+print("  Labor physical mode/schedule evidence checks passed")
+PY9
+else
+  echo "  skipped Labor physical handover bundle check: bundle not present"
 fi
 
 echo "[8/8] Research script path hygiene check"

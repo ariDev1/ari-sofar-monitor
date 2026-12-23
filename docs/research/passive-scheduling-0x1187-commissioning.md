@@ -220,3 +220,36 @@ build. `0x11A9` has no runtime consumer. The existing reviewed six-word
 path is implemented but not offered/commissioned and must not be treated as
 firmware-supported. See [passive-mode-registers](passive-mode-registers.md)
 §9.27.
+
+## 2026-12-23 physical Labor 0x1187/6 validation and authorization corrections
+
+Physical Labor V112351 evidence (private handover bundle preserved with SHA-256;
+detailed report [labor-mode4-physical-20261223](labor-mode4-physical-20261223.md))
+confirms the exact six-word `0x1187/6` path after the authorization/UI
+corrections:
+
+- Session `1fadbeb1` (`10:05:35–10:09:30 UTC`) wrote only `0x1110` `0→3` with
+  stored schedule `0/0/0` and restored `3→0`; both FC16 writes returned
+  immediate FC03 readback match (`[3]`, `[0]`). No schedule write was sent.
+- Session `0ff28218` (`14:09:06–14:11:39 UTC`) wrote six-word `0x1187/6`:
+  `0/0/0 → [0,0,0,63,0,400]` (`01 10 11 87 00 06 0C 00 00 00 00 00 00 00 3F
+  00 00 01 90 60 E9`, readback `[0,0,0,63,0,400]`) and then
+  `0/63/400 → [0,0,0,127,0,400]` (`... 00 7F ...`, readback
+  `[0,0,0,127,0,400]`). The ten-word candidate shown at review was **not**
+  transmitted; raw FC16 length was exactly six words.
+- Ordered restoration wrote `0x1187/6` back to `[0,0,0,0,0,0]` (readback match)
+  before restoring `0x1110` to original Mode 4 (readback `[4]`); no unresolved
+  restoration or uncertain outcome remained.
+- Reported telemetry (zero PV, 10 W quantisation, no independent meter) showed
+  a clear schedule response: at ~260 W reported LOAD/EPS, `0/63/400` gave
+  battery mean `+63.62 W` (median `+60 W`) and raw PCC `−0.85 W`; raising Blo
+  to `127 W` with `0/127/400` gave battery `+117.75 W` (median `+120 W`),
+  inverter `−106.75 W`, raw PCC `−54.25 W` (import ~54 W). Mode 0 Self-use
+  with stored schedule inactive gave battery `+46.90 W`, inverter `−38.10 W`,
+  raw PCC `+0.34 W`.
+- Authorization corrections separated Mode 4 selection/restoration
+  (`peak_shaving_mode`) from persistent threshold modification
+  (`peak_shaving_thresholds`), exposed independent checkboxes and ensured a
+  mode-only session grants no threshold scope. Preparation-only sessions
+  transmitted zero writes; threshold capability/acceptance remained
+  unavailable on Labor and no `0x1130/4` rule was deployed.

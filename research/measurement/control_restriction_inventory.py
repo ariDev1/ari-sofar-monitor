@@ -227,11 +227,27 @@ def build_inventory(root: Path) -> dict[str, Any]:
         "peak_mode4_ari_identity_hardcoded": {
             "value": ('str(device_id or "") == "inverter_home"' in operating_text and
                       'raw["device_id"].strip() == "inverter_home"' in gateway_text),
+            "detail": ("post-2026-12-23 correction parameterizes reviewed ARI/Labor "
+                       "Mode 4 identities; baseline hardcode no longer present"),
             "evidence": [
                 f"{files['operating_modes'].relative_to(root)}:"
-                f"{_find_line(files['operating_modes'], 'str(device_id or \"\") == \"inverter_home\"')}",
+                f"{_find_line(files['operating_modes'], 'PEAK_SHAVING_MODE4_IDENTITY_PROTOCOLS')}",
                 f"{files['gateway_config'].relative_to(root)}:"
-                f"{_find_line(files['gateway_config'], 'raw[\"device_id\"].strip() == \"inverter_home\"')}",
+                f"{_find_line(files['gateway_config'], 'peak_shaving_mode4_identity_supported')}",
+            ],
+        },
+        "peak_mode4_reviewed_dual_identity_present": {
+            "value": (
+                '("inverter_home", "V120005"): "01.36"' in operating_text and
+                '("inverter_lab", "V112351"): "01.08"' in operating_text and
+                "inverter_home/V120005/01.36 or inverter_lab/V112351/01.08"
+                in gateway_text),
+            "detail": "both reviewed identities are explicit in capability/gateway validation",
+            "evidence": [
+                f"{files['operating_modes'].relative_to(root)}:"
+                f"{_find_line(files['operating_modes'], 'PEAK_SHAVING_MODE4_IDENTITY_PROTOCOLS')}",
+                f"{files['gateway_config'].relative_to(root)}:"
+                f"{_find_line(files['gateway_config'], 'inverter_home/V120005/01.36 or inverter_lab')}",
             ],
         },
         "peak_100w_is_strict_boundary_non_engaging": {

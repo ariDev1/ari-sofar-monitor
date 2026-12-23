@@ -731,3 +731,40 @@ falsify measurement).
    independent calibrated 3-phase AC/PCC (plus native CHINT) and DC battery
    metering during an already-authorized operating point; software restriction
    changes cannot replace this physical evidence.
+
+## 10. Post-audit implementation, deployment and physical validation (2026-12-23)
+
+This addendum records status after the initial audit; the audit matrix itself
+is preserved as the baseline snapshot.
+
+- **Deployed Software/config:** Viewer updated via official lifecycle to
+  `3652833` (separate Mode 4 vs persistent-threshold authorization, mode-only
+  restoration, independent threshold editing and review-refusal fixes). Labor
+  gateway updated to `3652833`; only `0x1110/1` allowed values widened
+  `[0,3] → [0,3,4]` after validation; no `0x1130/4` rule, no
+  `peak_shaving_thresholds` commissioning and no classification-B acceptance
+  was added. ARI gateway, private configs and EMS limits were preserved.
+- **R13/R14 resolution status:** literal ARI-only Mode 4 identity hardcoding
+  was parameterized for reviewed ARI/Labor identities, and mode-only
+  restoration with unchanged observed thresholds was physically validated on
+  Labor. Persistent `0x1130/4` threshold modification remains separately
+  gated/not physically tested; class-C exact-threshold-restoration limitation
+  is unchanged.
+- **Physical follow-up evidence:** 9/9 Labor FC16 commands physically
+  acknowledged with immediate FC03 readback match; session `0ff28218`
+  performed Mode `4→3`, six-word `0x1187/6` schedule `0/0/0→0/63/400`,
+  Mode `3→0`, Mode `0→3`, schedule `0/63/400→0/127/400`, then ordered restore
+  schedule `0/0/0` then Mode `4`. No `0x1130` or ten-word write occurred.
+  Reported telemetry at zero PV/low power showed Mode 4 and Self-use within
+  ~1–2.4 W mean battery/inverter differences, while Passive `0/127/400`
+  raised battery to `+117.75 W` mean and raw PCC to `−54.25 W` (import ~54 W).
+  A short restoration transient (`14:11:39–14:11:48`, including one cycle
+  battery `−220 W`/raw PCC `+220 W`) settled back to the low-power state.
+  Details: [labor-mode4-physical-20261223](labor-mode4-physical-20261223.md).
+- **What this does not resolve:** actual stored Labor `0x1130/4` thresholds
+  were not read back (LCD `000.1 kW` is display-only; predicted `[0,100] W` is
+  conditional); no independent calibrated AC/DC meter or energy balance;
+  restoration-transient cause, brief `10:13:27–10:15:44` Mode-3 diagnostics
+  readbacks and persistent threshold write/restoration remain unresolved.
+  Earlier recommendations P1/P2 remain open except Mode 4 parameterization and
+  mode-only physical path now evidenced.
