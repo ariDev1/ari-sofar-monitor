@@ -5536,6 +5536,11 @@ mixed-sign conditions without a real resistive load.
   ```
   Bup stays `+Pmax`, Gdes=0. Config/status/threshold identities and unit
   scaling are unproven; Labor is V112 and does not execute this branch.
+  **Resolved 2026-12-23:** exact gate/threshold origin, 10 W-unit scaling and
+  apparent raw-count/Watt mismatch, discharge-side propagation, default
+  `0x4051=1` disable state, historical/current activation assessment and
+  numerical law comparison are in
+  [`selfuse-conditional-branch-0x15a2-20261223.md`](selfuse-conditional-branch-0x15a2-20261223.md).
 * **Shared/ bypassed paths:** both mode-0 handlers bypass ARM Passive mode-3
   (`0x2730C`/`0x26968`) and the `0x1187` write path, and emit the same
   `B2/00` schedule frame (dispatcher `0x35760`/`0x3580C`, builder

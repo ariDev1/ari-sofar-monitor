@@ -69,7 +69,21 @@ publication; both RS485 gateways remain running.
   −17.01 W, PCC active −91.73 W, reported system load `0x04AF` 74.69 W,
   external generation `0x04AE` 0, LOAD/EPS 233.15 W, DC bus 672.12 V.
   DC balance `187.8 PV + 17.0 AC rectifier ≈ 204.8 W` matches battery V×I
-  204.55 W (V×I residual −0.28 W; P-word residual −4.83 W).
+  204.55 W (V×I residual −0.28 W; P-word residual −4.83 W). **Actual mode/
+  schedule in this preserved 16:35–16:45 UTC window:** mode `3` Passive,
+  schedule `Gdes=0 / Blo=200 / Bup=400 W`, timeout `0/0`, allowed feed-in/
+  import `0/0`; the +200 W battery plateau is the explicit Passive target and
+  the V120 Self-use `0x15A2` branch was not executed. Control audit shows
+  restoration to schedule `0/0/0` and mode `0` at 16:48:59–16:49:00 UTC;
+  post-restoration Selfuse DC-supported window 16:49:05–16:56:46 UTC had PV1
+  193.0 W, battery mean +90.6 W (range −140…+360 W), inverter +75.6 W,
+  PCC +1.5 W, `0x04AF` 77.4 W (private bundle
+  `.private-evidence/ari-dc-supported-selfuse-postrestore-20261223T1649Z-1657Z`).
+  The 0x15A2 follow-up report `docs/research/selfuse-conditional-branch-0x15a2-20261223.md`
+  shows the branch is gated by internal nibble `0x20014292 bits3..6==3` and
+  default-disabled config word `0x4051==0`, is a discharge-side cap rather
+  than a charging booster, and is unlikely active in historical/current
+  Self-use; Passive bypasses it but leaves V120 DS law unchanged.
 - **New static/measured `0x04AF` result:** `0x04AF` is exactly the derived
   reporting residual `max(0, inverter_total - PCC_phase_sum +
   external_generation)` in both V120005 and V112351, read only by AC response

@@ -301,7 +301,15 @@ below.
 A bounded read-only production snapshot was preserved privately at
 `.private-evidence/ari-dc-supported-20261223T1635Z-1645Z` (785 cycles,
 16:35–16:45 UTC, 2026-12-23, read-only SQLite WAL transaction; SHA-256 manifest
-included). This is current DC-supported evidence, not a zero-PV experiment.
+included). **Actual mode/schedule in this preserved window (established later
+in the 0x15A2 follow-up report):** mode `3` Passive with persisted schedule
+`Gdes=0 W, Blo=200 W, Bup=400 W`, timeout `0/0`, allowed feed-in/import `0/0`
+(in-window diagnostics: `energy_storage_mode=[3]` 147/147 blocks;
+`passive_setpoints=[0,0,0,200,0,400]` 46/46 blocks). The +200 W battery plateau
+is therefore the explicit Passive `Blo=200` target; the V120 Self-use
+conditional branch was not executed. Control audit shows schedule/mode
+restored to `0/0/0` and mode `0` at 16:48:59–16:49:00 UTC. This is current
+DC-supported evidence, not a zero-PV experiment.
 
 | Quantity (mean; range where useful) | Current ARI DC-supported (n=785) | Historical ARI zero-PV Self-use 09:25–10:03 UTC (n=2300) | Labor Phase C zero-PV 2026-12-22 (n=249) |
 |---|---:|---:|---:|

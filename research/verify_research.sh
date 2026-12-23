@@ -39,6 +39,7 @@ RUN_TEST_PRESET=0
 RUN_TEST_HISTORICAL=0
 RUN_TEST_MANUAL=0
 RUN_TEST_LABOR_MODE4=0
+RUN_TEST_SELFUSE_BRANCH=0
 RUN_TEST_INVENTORY=0
 RUN_TEST_FIRMWARE=0
 RUN_TEST_COMPARE=0
@@ -76,6 +77,7 @@ enable_public() {
   RUN_TEST_HISTORICAL=1
   RUN_TEST_MANUAL=1
   RUN_TEST_LABOR_MODE4=1
+  RUN_TEST_SELFUSE_BRANCH=1
   RUN_TEST_INVENTORY=1
   RUN_TEST_FIRMWARE=1
   RUN_TEST_COMPARE=1
@@ -132,6 +134,7 @@ while [[ $# -gt 0 ]]; do
       RUN_TEST_HISTORICAL=1
       RUN_TEST_MANUAL=1
       RUN_TEST_LABOR_MODE4=1
+      RUN_TEST_SELFUSE_BRANCH=1
       RUN_TEST_INVENTORY=1
       RUN_TEST_COMPARE=1
       RUN_MEASUREMENT_BASIC=1
@@ -226,6 +229,8 @@ if [[ "$MODE_CHANGED" = 1 ]]; then
         RUN_LABOR_MODE4=1; RUN_TEST_LABOR_MODE4=1
         ;;
       research/measurement/test_labor_mode4_physical.py) RUN_TEST_LABOR_MODE4=1 ;;
+      research/measurement/analyze_selfuse_conditional_branch.py|research/measurement/test_selfuse_conditional_branch.py)
+        RUN_TEST_SELFUSE_BRANCH=1 ;;
       research/measurement/compare_grid_intervals.py|research/measurement/test_compare_grid_intervals.py)
         RUN_TEST_COMPARE=1
         ;;
@@ -318,6 +323,9 @@ if [ "$RUN_TEST_COMPARE" = 1 ]; then
 fi
 if [ "$RUN_TEST_LABOR_MODE4" = 1 ]; then
   PYTHONPYCACHEPREFIX="$TMP/pycache" python3 research/measurement/test_labor_mode4_physical.py
+fi
+if [ "$RUN_TEST_SELFUSE_BRANCH" = 1 ]; then
+  PYTHONPYCACHEPREFIX="$TMP/pycache" python3 research/measurement/test_selfuse_conditional_branch.py
 fi
 if [ "$RUN_TEST_INVENTORY" = 1 ]; then
   PYTHONPYCACHEPREFIX="$TMP/pycache" python3 research/measurement/test_control_restriction_inventory.py

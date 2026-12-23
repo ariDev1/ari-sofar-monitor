@@ -381,7 +381,10 @@ resistive load.
   and unit scaling of the config/status/threshold fields and Pmax helper are
   not symbol-proven; this branch is a conditional V120-only static path, not
   evidence that it was active in Labor (a V112 device) or in any historical
-  ARI window.
+  ARI window. **Follow-up 2026-12-23:** exact gates (`0x20014292` nibble==3
+  and `0x200142A2`/`0x4051`==0 default disabled), threshold source/units,
+  discharge-cap effect and historical/current activation are resolved in
+  [`selfuse-conditional-branch-0x15a2-20261223.md`](selfuse-conditional-branch-0x15a2-20261223.md).
 * In both variants the ARM Passive mode-3 handler (`0x2730C` V120 /
   `0x26968` V112) and the `0x1187` Modbus schedule-write path are **bypassed**
   in Self-use. The dispatcher emits a schedule frame directly from the

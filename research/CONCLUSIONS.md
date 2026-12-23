@@ -3,6 +3,47 @@
 This is a concise index of current conclusions; authoritative derivations,
 addresses and evidence classifications remain in `docs/research/`.
 
+## V120005 Self-use conditional branch 0x15A2 (2026-12-23)
+
+Full report: [`docs/research/selfuse-conditional-branch-0x15a2-20261223.md`](../docs/research/selfuse-conditional-branch-0x15a2-20261223.md);
+offline analyzer/test `research/measurement/analyze_selfuse_conditional_branch.py`
+/ `test_selfuse_conditional_branch.py`.
+
+- **Conditions:** only mode 0 Self-use handler `0x1574` executes `0x15A2`;
+  it requires `bits3..6` of byte `0x20014292` (internal slave-1 poll register
+  `0xA1` low byte) == 3 **and** halfword `0x200142A2` == 0 (0x2001429C+6;
+  mapped from manufacturer block `0x4040–0x4053` word **`0x4051`**, reset
+  default **1**). No other gate; the branch only overrides `Blo`, leaving
+  `Gdes=0`, `Bup=+Pmax`.
+- **Threshold:** signed dword `0x20014276` (`0x20014228+0x4E`) =
+  `int32(big-endian internal slave-1 registers 0x0093–0x0094)/10` via
+  `0x504CC`; 10 W/LSB, runtime-polled, not fixed/NVM/Modbus user-settable;
+  numeric runtime value not in telemetry. The raw-count residual
+  `max(0, t_raw-threshold_raw)` is stored directly into the Watt-valued `Blo`
+  field (`t_raw` mean 7.42 for ARI historical Selfuse = ~7 numeric W, not
+  70 W): verified static unit mismatch.
+- **Effect:** `Blo = -min(Pmax, max(0, t_raw-threshold_raw))` is a
+  **discharge-side cap** (`final_arg` range `[-Bup, avail]`), not a charging
+  promoter; `Blo=0` prevents positive discharge-side request while leaving
+  charge-side range.
+- **Historical/current activation:** historical ARI zero-PV Self-use battery
+  −51.67 W mean/min −350 W is inconsistent with any active nonnegative-
+  threshold cap (threshold 0 mean cap ~7.7 numeric W); branch would make ARI
+  *less* discharging, opposite to observed Labor advantage. Current preserved
+  16:35–16:45 DC window was actually **mode 3 Passive, schedule 0/200/400**
+  (battery exactly +200 W; branch not called); restored at 16:49 to mode0/
+  0/0/0; post-restore DC-supported Selfuse has battery mean +90.6 W with
+  −140 W discharge excursions (also inconsistent with active cap). Branch
+  almost certainly inactive / not cause of opposite ARI/Labor directions.
+- **Offline law comparison:** synthetic equal-feedback grid under symmetric
+  ±10000 W bounds gives V120/V112 `final_arg` sign differences in 70/441
+  (15.9%) points; DS law divergence can reverse direction for some hidden
+  states but is not proven causal (internal `3B7/3BD/3C4/3C5/3C6` unobserved).
+  Passive mode 3 bypasses the branch and is the supported direct charge
+  control; it does not change V120 DS law. Practical continuation: keep DC
+  connected; use Passive target with independent metering; do not write
+  `0x4051`/`0x4052`; V112 migration remains NO-GO.
+
 ## Register `0x04AF` origin, control relevance and current DC-supported ARI condition (2026-12-23)
 
 Full report: [`docs/research/register-0x04af-origin-control-relevance-20261223.md`](../docs/research/register-0x04af-origin-control-relevance-20261223.md).
@@ -27,7 +68,8 @@ zero-PV and current 2026-12-23 DC-supported evidence resolves the open
   LCD display/formatting (`0x9410` V120, `0x9882` V112), not by DS battery
   regulation `0x87BA5/0x88507`, DM active-power/grid limits or the allocator.
   V120 Self-use mode-0 `0x15A2` reads the source fields `0x0485/0x0488/0x04AE`
-  directly in an unproven conditional `Blo` cap; no path reads `0x04AF`.
+  directly in a conditional `Blo` discharge-side cap (resolved in the 0x15A2
+  section below); no path reads `0x04AF`.
   `0x1069` PCC bias / `0x1062` CT ratio can shift reported PCC and therefore
   `0x04AF` inversely without changing physical charging; `0x1060` has no ARM
   consumer and no setting makes `0x04AF` a charge controller.
@@ -42,11 +84,15 @@ zero-PV and current 2026-12-23 DC-supported evidence resolves the open
   historically and charges +200 W at 672 V now.
 - **Current temporary 200 W DC-supported ARI condition:** preserved private
   read-only window `.private-evidence/ari-dc-supported-20261223T1635Z-1645Z`
-  (16:35–16:45 UTC, 785 cycles): PV1 187.82 W (PV2 0), battery +200.00 W
+  (16:35–16:45 UTC, 785 cycles): **actual mode 3 Passive, schedule
+  Gdes=0/Blo=200/Bup=400 W**, timeout 0/0, allowed feed-in/import 0/0 (so the
+  +200 W plateau is the explicit Passive target; 0x15A2 not executed);
+  PV1 187.82 W (PV2 0), battery +200.00 W
   (V×I 204.55 W, 401.43 V, 0.51 A, SOC 69.7), inverter AC -17.01 W, PCC
   -91.73 W, `0x04AF` 74.69 W, external `0x04AE` 0, LOAD/EPS 233.15 W,
   DC bus 672.12 V; DC balance `187.8 PV + 17.0 AC rectifier ≈ 204.8 W` vs
   204.55 W battery V×I (residual -0.28 W; P-word residual -4.83 W).
+  Restored at 16:48:59–16:49:00 UTC to schedule `0/0/0`, mode 0.
   `0x04AF` stayed ~75 W despite battery changing from -51.7 W historical
   zero-PV discharge to +200 W current charge, proving it measures neither DC
   input nor battery charging. The DC supply is accounted for separately and
