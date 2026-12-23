@@ -6193,9 +6193,15 @@ class InteractiveControlManager:
         try:
             max_commands = bounded_int("max_commands", 1, MAX_SESSION_COMMANDS,
                                        DEFAULT_SESSION_COMMANDS)
-            max_session_duration_s = bounded_int(
-                "max_session_duration_s", 1, MAX_SESSION_DURATION_S,
-                DEFAULT_SESSION_DURATION_S)
+            raw_duration = body.get("max_session_duration_s",
+                                    DEFAULT_SESSION_DURATION_S)
+            if isinstance(raw_duration, bool) or not isinstance(raw_duration, int) or \
+                    not 1 <= raw_duration <= MAX_SESSION_DURATION_S:
+                raise ValueError(
+                    "max_session_duration_s must be an integer within 1.."
+                    f"{MAX_SESSION_DURATION_S} seconds "
+                    f"(1..{MAX_SESSION_DURATION_S // 60} minutes)")
+            max_session_duration_s = raw_duration
             raw_validity = body.get("validity_s")
             if raw_validity is None:
                 # Derive a bounded validity covering the selected duration plus
@@ -6211,7 +6217,11 @@ class InteractiveControlManager:
                         not math.isfinite(float(raw_validity)) or \
                         not 1 <= float(raw_validity) <= MAX_AUTHORIZATION_VALIDITY_S:
                     raise ValueError(
-                        f"validity_s must be within 1..{MAX_AUTHORIZATION_VALIDITY_S:g} seconds")
+                        "validity_s must be within 1.."
+                        f"{MAX_AUTHORIZATION_VALIDITY_S:g} seconds "
+                        f"(up to {int(MAX_AUTHORIZATION_VALIDITY_S // 60)} minutes: "
+                        f"{MAX_SESSION_DURATION_S // 60} min session + "
+                        f"{int(RESTORATION_VALIDITY_ALLOWANCE_S // 60)} min restoration allowance)")
                 validity_s = float(raw_validity)
         except ValueError as exc:
             return {"request_status": "failure", "error_category": "invalid_request",

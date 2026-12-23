@@ -202,15 +202,18 @@ uses the existing WebSocket-triggered refresh. No physical write occurred.
 
 ### Session bounds
 
-Reviewed experimental authorization maxima are now **30 commands**, **120 min
-(7200 s) session** and **135 min (8100 s) validity** including a 15-minute
-restoration allowance (viewer defaults 20 commands / 60 min / 75 min).
+Reviewed experimental authorization maxima are now **30 commands**, **180 min
+(10800 s) session** and **195 min (11700 s) validity** including a 15-minute
+restoration allowance (viewer defaults 20 commands / 60 min / 75 min). The
+2026-12-23 alignment also raises gateway grant validation and continuous
+read-only control hold to 11700 s; restoration-only grants remain 600 s /
+900 s.
 Restoration-only authorization remains separately bounded at
 600 s session / 900 s validity: two commands for legacy mode+schedule
 sessions, or three commands when a complete captured `0x1105/5` remote block
 is also present (remote block restored first, then schedule, then mode). Normal Apply reserves both
 commands and time for restoration; continuous read-only control hold is
-bounded to 1800 s. Longer sessions retain all owner confirmations, exact
+bounded to 11700 s. Longer sessions retain all owner confirmations, exact
 command scopes, fresh-measurement and electrical protections, readback
 verification and restoration recovery.
 

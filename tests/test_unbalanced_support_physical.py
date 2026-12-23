@@ -3009,9 +3009,9 @@ def test_operator_authorization_workflow_and_restored_finish_simulated(tmp_path)
             setup = state["manual_research"]["authorization_setup"]
             assert setup["configured"] is True
             assert setup["limits"] == {
-                "max_commands": 30, "max_session_duration_s": 7200,
-                "max_validity_s": 8100.0,
-                "max_session_duration_minutes": 120,
+                "max_commands": 30, "max_session_duration_s": 10800,
+                "max_validity_s": 11700.0,
+                "max_session_duration_minutes": 180,
                 "restoration_allowance_s": 900.0}
             assert setup["defaults"]["max_commands"] == 20
             assert setup["defaults"]["max_session_duration_s"] == 3600
@@ -3024,8 +3024,9 @@ def test_operator_authorization_workflow_and_restored_finish_simulated(tmp_path)
             # requests over the reviewed maxima remain refused.
             for invalid in (
                     {"max_commands": 31},
-                    {"max_session_duration_s": 7201},
-                    {"validity_s": 8101}):
+                    {"max_session_duration_s": 10801},
+                    {"max_session_duration_s": 10860},
+                    {"validity_s": 11701}):
                 refused_limit = await (await client.post(
                     f"/api/v1/ems/devices/{home.id}/control/authorization",
                     json={"operator": "owner-on-site",
@@ -3041,14 +3042,14 @@ def test_operator_authorization_workflow_and_restored_finish_simulated(tmp_path)
                 json={"operator": "owner-on-site",
                       "experiment_id": "extended-laboratory-session",
                       "max_commands": 30,
-                      "max_session_duration_s": 7200,
-                      "validity_s": 8100,
+                      "max_session_duration_s": 10800,
+                      "validity_s": 11700,
                       "operator_on_site": True,
                       "independent_shutdown_ready": True,
                       "explicit_write_authorization": True})).json()
             assert extended["request_status"] == "success", extended
             assert extended["authorization"]["max_commands"] == 30
-            assert extended["authorization"]["max_session_duration_s"] == 7200
+            assert extended["authorization"]["max_session_duration_s"] == 10800
             revoked_extended = await (await client.post(
                 f"/api/v1/ems/devices/{home.id}/control/authorization/revoke",
                 json={})).json()
@@ -5190,41 +5191,57 @@ def test_simplified_authorization_long_session_derived_validity_and_expiry_bound
                 f"/api/v1/ems/devices/{home.id}/control")).json()
             setup = state["manual_research"]["authorization_setup"]
             assert setup["defaults"]["session_duration_minutes"] == 60
-            assert setup["limits"]["max_session_duration_minutes"] == 120
-            assert setup["limits"]["max_session_duration_s"] == 7200
-            assert setup["limits"]["max_validity_s"] == 8100.0
+            assert setup["limits"]["max_session_duration_minutes"] == 180
+            assert setup["limits"]["max_session_duration_s"] == 10800
+            assert setup["limits"]["max_validity_s"] == 11700.0
             assert setup["restoration_allowance_s"] == 900.0
 
             # Default new manual authorization uses characterization and derives
             # validity from selected duration + bounded restoration allowance.
-            created = await (await client.post(
+            # Operator-selected 60, 120 and 180 minute sessions are accepted
+            # with derived 75, 135 and 195 minute validity; 181 minutes is
+            # refused before any authorization file is written.
+            for minutes in (60, 120, 180):
+                created = await (await client.post(
+                    f"/api/v1/ems/devices/{home.id}/control/authorization",
+                    json={"experiment_id": f"session-{minutes}m",
+                          "max_commands": 12,
+                          "max_session_duration_s": minutes * 60,
+                          "operator_on_site": True,
+                          "independent_shutdown_ready": True,
+                          "explicit_write_authorization": True})).json()
+                assert created["request_status"] == "success", (minutes, created)
+                auth = created["authorization"]
+                assert auth["operator"] == "owner-on-site"
+                assert auth["experimental_policy"] == "inverter_characterization"
+                assert auth["max_session_duration_s"] == minutes * 60
+                validity = (
+                    datetime.fromisoformat(auth["expires_at"]) -
+                    datetime.fromisoformat(auth["issued_at"])).total_seconds()
+                assert validity == minutes * 60 + 900
+                assert fake_client.writes == []
+                revoked = await (await client.post(
+                    f"/api/v1/ems/devices/{home.id}/control/authorization/revoke",
+                    json={})).json()
+                assert revoked["request_status"] == "success"
+
+            # Explicit validity shorter than duration + restoration allowance is
+            # refused; 181 minutes and over-limit values remain refused with a
+            # clear pre-authorization validation message.
+            refused_181 = await (await client.post(
                 f"/api/v1/ems/devices/{home.id}/control/authorization",
-                json={"experiment_id": "long-characterization",
-                      "max_commands": 12,
-                      "max_session_duration_s": 7200,
+                json={"max_session_duration_s": 181 * 60,
                       "operator_on_site": True,
                       "independent_shutdown_ready": True,
                       "explicit_write_authorization": True})).json()
-            assert created["request_status"] == "success", created
-            auth = created["authorization"]
-            assert auth["operator"] == "owner-on-site"
-            assert auth["experimental_policy"] == "inverter_characterization"
-            assert auth["max_session_duration_s"] == 7200
-            validity = (
-                datetime.fromisoformat(auth["expires_at"]) -
-                datetime.fromisoformat(auth["issued_at"])).total_seconds()
-            assert validity == 8100.0
-            assert fake_client.writes == []
-            revoked = await (await client.post(
-                f"/api/v1/ems/devices/{home.id}/control/authorization/revoke",
-                json={})).json()
-            assert revoked["request_status"] == "success"
-
-            # Explicit validity shorter than duration + restoration allowance is
-            # refused; over-limit session durations remain refused.
+            assert refused_181["request_status"] == "failure"
+            assert refused_181["error_category"] == "invalid_request"
+            assert "10800" in refused_181["error_message"]
+            assert "180 minutes" in refused_181["error_message"]
+            assert not auth_path.exists()
             for invalid in (
-                    {"max_session_duration_s": 7201},
-                    {"max_session_duration_s": 7200, "validity_s": 7200},
+                    {"max_session_duration_s": 10801},
+                    {"max_session_duration_s": 10800, "validity_s": 10800},
                     {"max_session_duration_s": 600, "validity_s": 1499}):
                 refused = await (await client.post(
                     f"/api/v1/ems/devices/{home.id}/control/authorization",
@@ -5260,7 +5277,7 @@ def test_simplified_authorization_long_session_derived_validity_and_expiry_bound
                 f"/api/v1/ems/devices/{home.id}/control/authorization",
                 json={"experiment_id": "long-session",
                       "max_commands": 12,
-                      "max_session_duration_s": 7200,
+                      "max_session_duration_s": 10800,
                       "operator_on_site": True,
                       "independent_shutdown_ready": True,
                       "explicit_write_authorization": True})).json()
@@ -5272,10 +5289,10 @@ def test_simplified_authorization_long_session_derived_validity_and_expiry_bound
             assert started["session"]["experimental_policy"] == (
                 "inverter_characterization")
             assert acquisition_control.control_hold["active"] is True
-            assert 7200.0 <= acquisition_control.control_hold["duration_s"] <= 8100.0
+            assert 10800.0 <= acquisition_control.control_hold["duration_s"] <= 11700.0
             manual = (await (await client.get(
                 f"/api/v1/ems/devices/{home.id}/control")).json())["manual_research"]
-            assert manual["authorization"]["session_duration_limit_s"] == 7200
+            assert manual["authorization"]["session_duration_limit_s"] == 10800
             assert manual["authorization"]["restoration_warning_s"] == 600.0
             assert manual["authorization"]["restoration_allowance_s"] == 900.0
             assert manual["experimental_policy"] == "inverter_characterization"
@@ -5298,7 +5315,7 @@ def test_simplified_authorization_long_session_derived_validity_and_expiry_bound
             # reserved restoration window; no additional write occurs.
             with manager._lock:
                 manager._sessions[home.id]["physical_execution"]["started_at"] = (
-                    datetime.now(timezone.utc) - timedelta(seconds=7170)).isoformat()
+                    datetime.now(timezone.utc) - timedelta(seconds=10770)).isoformat()
             await client.post(
                 f"/api/v1/ems/devices/{home.id}/control/propose",
                 json={"values": {"gdes_w": 0, "blo_w": 0, "bup_w": 100}})
@@ -5315,7 +5332,7 @@ def test_simplified_authorization_long_session_derived_validity_and_expiry_bound
             # allowance: Apply remains refused, restoration still succeeds.
             with manager._lock:
                 manager._sessions[home.id]["physical_execution"]["started_at"] = (
-                    datetime.now(timezone.utc) - timedelta(seconds=7220)).isoformat()
+                    datetime.now(timezone.utc) - timedelta(seconds=10820)).isoformat()
             expired_apply = await (await client.post(
                 f"/api/v1/ems/devices/{home.id}/control/apply", json={})).json()
             assert expired_apply["status"] == "REFUSED_SESSION_DURATION_EXCEEDED"

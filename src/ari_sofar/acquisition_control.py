@@ -15,8 +15,8 @@ import time
 from typing import Mapping
 
 # Bounded read-only control hold upper limit; matches the maximum research
-# authorization interval (120 min session + 15 min restoration allowance).
-MAX_CONTROL_HOLD_DURATION_S = 8100.0
+# authorization interval (180 min session + 15 min restoration allowance).
+MAX_CONTROL_HOLD_DURATION_S = 11700.0
 
 
 class AcquisitionPaused(RuntimeError):

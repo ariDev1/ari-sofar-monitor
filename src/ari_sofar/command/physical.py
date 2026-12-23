@@ -388,7 +388,8 @@ def validate_physical_grant(grant: WriteAuthorizationGrant | Mapping[str, Any],
     if issued is None or expires is None or expires <= issued:
         raise PhysicalCommissioningError("Physical grant timestamps invalid")
     if (expires - issued).total_seconds() > MAX_GRANT_VALIDITY_S:
-        raise PhysicalCommissioningError("Physical grant is not short-lived")
+        raise PhysicalCommissioningError(
+            f"Physical grant validity exceeds short-lived maximum ({MAX_GRANT_VALIDITY_S:g} s)")
     max_commands = data.get("max_commands")
     if isinstance(max_commands, bool) or not isinstance(max_commands, int) or \
             not 1 <= max_commands <= MAX_PHYSICAL_COMMANDS:

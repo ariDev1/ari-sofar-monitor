@@ -192,7 +192,8 @@ route exists.
 6. **Authorization generation** (`create_physical_authorization`): owner-only
    short-lived file, exact device/firmware/protocol/channel/FC16 identity,
    scopes/bounds clipped by EMS max limits, optional opt-in scopes, explicit
-   confirmations, 1..30 commands, 1..7200 s session, ≤8100 s validity;
+   confirmations, 1..30 commands, 1..10800 s (180 min) session, ≤11700 s
+   (195 min) validity; updated 2026-12-23 from 7200/8100 s;
    restoration-only grant bound to captured snapshot.
 7. **Device capabilities/commissioning** (`control/capabilities.py`,
    `operating_modes.py`, `devices.py`): exact firmware profile key, explicit
@@ -271,7 +272,7 @@ classifications are noted in brackets after the primary class used for counts.
 | R29 | `0x1069` PCC bias and `0x106A/0x106B` purchase control read-only/masked; no write path | both | mask/registry/restrictions; calibration must not falsify measurements | Both ARM response builders populate/consume them; masks declare unsupported; 0x106B raw0 conflicts ARI LCD 3.0 kW; 0x1069 DM bias ±300 W affects reported PCC/DM limits, not DS battery law | **B** [A/E] high | Blocking bias prevents measurement falsification; not a missing battery-charge axis; purchase control internal limit semantics unresolved | Keep read-only; do not use calibration as control; P2 manufacturer/readback mapping inquiry only if purchase control is considered |
 | R30 | `0x1060` PCC Meter Control/source read-only, mask unsupported | both | inventory/mask | V120 persisted boolean with no ARM consumer found; V112 unwritten placeholder; mask unsupported; not a mode selector | **E** [A] medium | Cannot infer Labor meter disabled from zero; no proven selectable source; possible uninvestigated DM/DS consumer | Keep read-only; no write; clarify docs; only revisit if manufacturer/consumer evidence found |
 | R31 | SVG bits 3–5/8 and `0x110C` excluded; ARM accepts bits but DM consumes only 0–2; mask unsupported | both | flag validation 0..7, profile/mask | STAT DM path references only bits0–2; `0x110C` mask-unsupported; V1.22-only; no SVG consumer found | **A** high | Prevents writing unverified/unconsumed flags; no demonstrated missing control | Keep bits0–2 only; never write bits3+ |
-| R32 | Interactive session budgets: 1..30 commands, 1..7200 s session, ≤8100 s validity incl.900 s restoration allowance; restore-only 2+ dynamic commands/600 s/900 s | both | authorization/management budget; operational safety policy | No hardware/manufacturer basis; designed to bound manual experimentation/restoration | **C** high | 2 h/30 commands limits long or high-count experiments; restore reserve warns/denies near expiry; did not limit past 320–350 W sessions | Keep safeguards; if long holds needed use repeated authorized sessions or operator-approved lifecycle; do not conflate with device limits; validate budget tests |
+| R32 | Interactive session budgets: 1..30 commands, 1..10800 s (180 min) session, ≤11700 s (195 min) validity incl. 900 s restoration allowance; restore-only 2+ dynamic commands/600 s/900 s | both | authorization/management budget; operational safety policy | No hardware/manufacturer basis; designed to bound manual experimentation/restoration | **C** low (updated 2026-12-23: operator-selectable 180 min implemented) | Previous 2 h limit blocked 180 min; session budget still bounded by 30 commands; restore reserve warns/denies near expiry | Keep safeguards; 180 min maximum aligned with gateway grants/hold; do not conflate with device limits; validate budget tests |
 | R33 | Legacy `WriteRatePolicy`: 5 s min interval, 6/min, 50/session, duplicate 30 s, EEPROM caution; active interactive 30 commands; legacy Phase5/6 50/600/900/10000 values | both (legacy/bench only) | rate limiter used in sandbox/command bench, not direct Viewer path; docs/tests | Passive Gdes/Blo/Bup RAM-only (STAT) supersedes some EEPROM concern; other NVM fields still persist; duplicate limits conflict | **D** [C] medium | Not currently a live Viewer throttle, but confusing/stale contract; could be mistakenly applied later and cap long runs at 50 vs 30 | P0/P1: reconcile legacy/active budgets, remove or document dormant policy; align tests/docs; keep change-only writes/no retries |
 | R34 | Preflight requires fresh control measurements, grid-connected state 2, no active/unknown faults, BMS protection clear, fresh BMS dynamic and configured current limits; no automatic retry | both | preflight/readiness/backend; genuine protection | Critical electrical/BMS/fault protection; missing/stale evidence must fail closed; no manufacturer SOC/temp numeric bound in this gate | **B** [A] high | Directly protects equipment/battery; not an artificial research cap; some stale telemetry gates can delay scripts | Keep unchanged; validate with synthetic fault/BMS/stale/current-exceedance tests; improve operator plain-language blockers only |
 | R35 | EMS SOC default 0..100/temp unset; local 10–95%/0–45 °C and example 5–45 °C `soc_min/max`/temperature warnings | both | EMS shadow strategies/constraints only; not manual command gate | Research policy, not manufacturer BMS; manual preflight fresh measurement/fault/BMS checks separately | **C** high | Does not restrict Viewer manual charging; could restrict future EMS advisory proposals if enabled; documentation clarity needed | Keep as advisory research screening; label clearly not BMS protection/manufacturer limit; do not apply as hidden manual cap |
@@ -427,12 +428,13 @@ D/C/E notes in other rows indicate additional self-introduced components.
   `RESTORATION_TIME_RESERVE_S=60`, `RESTORATION_WARNING_S=600`,
   `DEFAULT_RESTORE_RECOVERY_WAIT_S=90`, `DEFAULT_APPLY_RECOVERY_WAIT_S=20`,
   `DEFAULT_POST_WRITE_REFRESH_WAIT_S=25`) and `acquisition_control.py:17-19`
-  (`MAX_CONTROL_HOLD_DURATION_S=8100`); transport 20 ms gap, 1 s serial /
+  (`MAX_CONTROL_HOLD_DURATION_S=11700`); transport 20 ms gap, 1 s serial /
   4 s network timeouts, gateway 50/s burst100. Genuine operational safety;
   keep.
-* **Budgets:** `unbalanced_support.py:261-275`: 30 commands max, 7200 s max
-  session, 8100 s max validity, default 20/3600/4500, restore-only 600 s /
-  900 s and dynamic restoration command count; frontend mirrors defaults.
+* **Budgets:** `unbalanced_support.py:261-275`: 30 commands max, 10800 s
+  (180 min) max session, 11700 s (195 min) max validity, default
+  20/3600/4500, restore-only 600 s / 900 s (aligned 2026-12-23; gateway grant
+  max also 11700 s) and dynamic restoration command count; frontend mirrors defaults.
   Introduced `f66bea4`, `57c4df4`, `438818c`; operational policy C, no
   manufacturer basis; keep unless operator needs longer holds.
 * **Legacy rate policy:** `control/rate_limit.py:14-22`: 5 s min interval,
@@ -708,7 +710,7 @@ falsify measurement).
 | Peak Shaving writes | Keep `100..65535 W` manufacturer range; 100 W warning non-engaging; special V112 `<100`/zero restoration only after explicit evidence | Firmware V120 min100/max655000, V112 min0/max655000; docs V1.41/V1.43; NVM restoration class C |
 | AC remote | Keep Q `-1000..1000` raw (±100%), PF `-100..100` (±1.00), active limits `0..1000` (0–100%); evaluate V1.43 1100 only on compatible firmware evidence; exclude bits3+ and 0x110A/B until commissioning | Manufacturer docs/firmware DM consumption/physical bounds |
 | Feed-in | Keep modes0/1 and nonnegative 100 W step/raw0..32767; Stage 1 auth cap `0..1000 W`, Stage 2 up to `5000 W` with meter/grid validation; mode2 only after manufacturer/firmware semantics | Firmware first word≤2, scale conflict resolution, physical ARI 100 W proof |
-| Session/timing | Keep current 30 commands/7200 s/8100 s validity/restoration reserve unless operator approves longer; reconcile legacy 50-command policy separately | Operational safety policy, not device limit |
+| Session/timing | Current 30 commands/10800 s (180 min) session/11700 s validity/restoration reserve; reconcile legacy 50-command policy separately | Operational safety policy, not device limit; 180 min aligned 2026-12-23 |
 
 ## 9. Unresolved questions / decisive next evidence
 

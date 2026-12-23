@@ -1074,6 +1074,12 @@ assert w['reproduction_settled_120s']['metrics']['battery1_power']['mean'] == 10
 assert w['zero_schedule_idle']['metrics']['battery1_power']['mean'] == 0.0
 assert j['emonio_snapshot']['covers_new_reproduction_2115z'] is False
 assert j['emonio_snapshot']['last_record_utc'].startswith('2026-12-23T20:53:08')
+hist = j['direct_schedule_history_review']
+assert hist['all_target_transitions_count'] == 17
+assert hist['direct_zero_schedule_to_target_count'] == 1
+assert hist['direct_zero_schedule_to_target_without_prior_high_blo_count'] == 0
+assert hist['target_without_prior_high_blo_count'] == 3
+assert hist['can_distinguish_persistent_activation_from_direct_step'] is False
 print('  restoration/direct-reapply reproduction checks passed')
 PYREPRO
   else

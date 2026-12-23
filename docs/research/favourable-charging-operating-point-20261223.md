@@ -42,9 +42,19 @@ configuration remain outside Git.
 > bundle supersede the earlier claim that schedule `0/0/0` alone resets the
 > tracked state.
 
+> **Experimental boundary note (operator estimate only, 2026-12-23):** the
+> MacBook running Omarchy and its continuously connected AC power adapter are
+> a potential additional consumer within the Emonio measurement boundary.
+> The operator estimates approximately **20 W**; this is an operator estimate,
+> not a measurement, and is **not subtracted** from any measured
+> Emonio/SOFAR/grid value. No adapter disconnection experiment was requested
+> or performed. It remains an additional boundary/load uncertainty alongside
+> the low-PF Emonio/SOFAR phase-angle/scale discrepancy.
+
 Related authoritative documents:
 
 - [ARI/Labor internal power regulation, DC-bus diagnostics and PCC/fallback review](ari-labor-internal-power-regulation-dc-bus.md)
+- [Passive autonomy, direct-step evidence and persistent Self-use alternatives](passive-autonomy-direct-step-20261223.md)
 - [Battery converter channel state machine and ARI transition 2026-12-23](battery-converter-channel-state-machine-20261223.md)
 - [Register `0x04AF` origin and ARI DC-supported condition 2026-12-23](register-0x04af-origin-control-relevance-20261223.md)
 - [V120005 vs V112351 DS regulation sign regions 2026-12-23](ds-regulation-sign-regions-20261223.md)

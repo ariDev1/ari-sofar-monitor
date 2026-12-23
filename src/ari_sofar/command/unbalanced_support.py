@@ -261,10 +261,11 @@ PASSIVE_EXTENDED_POLICY = {
 COMMAND_EXECUTION_CLASSIFICATION = "physical_inverter_commissioning"
 # Bounded restoration allowance added to the selected experimental session
 # duration when deriving authorization validity.  The restoration-only grant
-# remains separately bounded to 600 s session / 900 s validity.
+# remains separately bounded to 600 s session / 900 s validity.  Experimental
+# sessions are operator-selectable up to 180 minutes; 60 minutes is the default.
 RESTORATION_VALIDITY_ALLOWANCE_S = 900.0
 MAX_SESSION_COMMANDS = 30
-MAX_SESSION_DURATION_S = 7200
+MAX_SESSION_DURATION_S = 10800
 DEFAULT_SESSION_COMMANDS = 20
 DEFAULT_SESSION_DURATION_S = 3600
 MAX_AUTHORIZATION_VALIDITY_S = (
@@ -1576,7 +1577,8 @@ def load_physical_command_authorization(
                       if purpose == "restore_only" else MAX_AUTHORIZATION_VALIDITY_S)
     if (expires - issued).total_seconds() > validity_limit:
         raise PhysicalCommandError(
-            "Physical authorization validity exceeds short-lived maximum")
+            "Physical authorization validity exceeds short-lived maximum "
+            f"({validity_limit:g} seconds)")
     if current < issued or current >= expires:
         raise PhysicalCommandError("Physical authorization is not currently valid")
     max_commands = data["max_commands"]
@@ -1591,7 +1593,8 @@ def load_physical_command_authorization(
             not 1 <= duration <= duration_limit:
         raise PhysicalCommandError(
             f"Physical authorization max_session_duration_s must be 1.."
-            f"{duration_limit}")
+            f"{duration_limit} seconds"
+            + (f" ({duration_limit // 60} minutes)" if purpose != "restore_only" else ""))
     if data.get("revoked") is True:
         raise PhysicalCommandError("Physical authorization is revoked")
     return PhysicalCommandAuthorization(

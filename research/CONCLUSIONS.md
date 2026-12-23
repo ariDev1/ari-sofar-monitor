@@ -72,6 +72,37 @@ analyzer/test `research/measurement/analyze_ari_reproduction_20261223.py` /
   high-`Blo`, compared with post-high-`Blo` direct write and varied zero dwell.
   Distinction preserved: software session state changed; physical mode 3 and
   regulation history persisted; restoration verified only `0x1187/6=0/0/0`.
+- **Historical direct-step review (2026-12-23):** full audit snapshot
+  (779 `inverter_home` commands, 2026-12-17–2026-12-23) has 17 transitions to
+  exact `−100/100/400`; only ONE is direct simultaneous
+  `0/0/0 → −100/100/400` (this 21:15:05 reproduction), and it had the prior
+  `Blo=250` in the same continuous mode-3 entry. Zero direct transitions
+  without prior high-`Blo` exist; the three non-direct target transitions
+  without prior high-`Blo` began from `0/100/400` or `−50/100/400` (known
+  low-branch cases). Existing evidence therefore **cannot distinguish** a
+  persistent internal activation latch from a direct-step effect; a fresh
+  mode-3 entry after mode transition with direct `−100/100/400` and no prior
+  high-`Blo` remains the missing discriminating experiment.
+- **Autonomous operation / persistent Self-use:** Passive mode 3 remains
+  active across software sessions; mode and timeout/action are NVM-persisted
+  (static firmware), while `0x1187` Gdes/Blo/Bup are RAM-only and timeout
+  `0/0` disables watchdog fallback. Current +100 W operation is firmware-native
+  while the inverter remains powered, not proven to survive a power cycle and
+  not dependent on a continuous high-`Blo` command. Self-use mode 0 has no
+  writable battery/grid target; its V120 `0x15A2` branch caps discharge only
+  and is default-disabled; Peak Shaving mode 4 has persistent thresholds but
+  did not reproduce the favourable Passive plateau. No supported persistent
+  Self-use/Peak-Shaving path to +100 W was found; a restart-persistent
+  deployment would need an external supervised controller or manufacturer
+  persistent schedule support, neither deployed here. Full report:
+  [`docs/research/passive-autonomy-direct-step-20261223.md`](../docs/research/passive-autonomy-direct-step-20261223.md).
+- **Emonio boundary uncertainty (operator estimate only):** the MacBook running
+  Omarchy and its continuously connected AC power adapter are a potential
+  additional consumer within the Emonio measurement boundary, estimated ~20 W
+  by operator only; not a measurement, not subtracted from raw/derived values,
+  no adapter disconnection experiment requested/performed. It remains an
+  additional boundary/load uncertainty alongside the low-PF Emonio/SOFAR
+  discrepancy (do not adjust measured values).
 
 ## Favourable ARI charging operating point at ~2026-12-23 20:31 UTC
 

@@ -1297,7 +1297,7 @@ function mountSkeleton() {
     autocomplete: "off", readonly: "readonly"});
   const experimentInput = el("input", {type: "text", id: "control-auth-experiment", maxlength: "200", autocomplete: "off"});
   const maxCommandsInput = el("input", {type: "number", id: "control-auth-max-commands", min: "1", max: "30", step: "1"});
-  const durationInput = el("input", {type: "number", id: "control-auth-duration", min: "1", max: "120", step: "1"});
+  const durationInput = el("input", {type: "number", id: "control-auth-duration", min: "1", max: "180", step: "1"});
   for (const [label, input] of [
     ["Experiment name", experimentInput],
     ["Session duration (minutes)", durationInput],
@@ -2230,7 +2230,29 @@ function authorizationWarningThreshold(manual) {
   return Number.isFinite(value) && value > 0 ? value : DEFAULT_SESSION_WARNING_S;
 }
 
-function updateAuthorizationValidityDetail() {
+function authorizationInputValidation(e, limits = {}) {
+  const minutes = Number(e?.durationInput?.value ?? "");
+  const maxFromInput = Number(e?.durationInput?.max);
+  const maxMinutes = Number.isInteger(maxFromInput) && maxFromInput > 0
+    ? maxFromInput
+    : Math.max(1, Math.round(Number(limits.max_session_duration_s ?? 10800) / 60));
+  if (!Number.isInteger(minutes) || minutes < 1 || minutes > maxMinutes) {
+    return {valid: false, field: "duration",
+      message: `Session duration must be a whole number from 1 to ${maxMinutes} minutes.`};
+  }
+  const commands = Number(e?.maxCommandsInput?.value ?? "");
+  const maxCommandsFromInput = Number(e?.maxCommandsInput?.max);
+  const maxCommands = Number.isInteger(maxCommandsFromInput) && maxCommandsFromInput > 0
+    ? maxCommandsFromInput
+    : Math.max(1, Math.round(Number(limits.max_commands ?? 30)));
+  if (!Number.isInteger(commands) || commands < 1 || commands > maxCommands) {
+    return {valid: false, field: "max_commands",
+      message: `Maximum physical commands must be a whole number from 1 to ${maxCommands}.`};
+  }
+  return {valid: true};
+}
+
+function updateAuthorizationValidityDetail(validation = null) {
   const e = state.elements;
   if (!e?.authValidityDetail) return;
   const payload = currentPayload();
@@ -2238,12 +2260,17 @@ function updateAuthorizationValidityDetail() {
   const limits = setup.limits || {};
   const allowance = Number(setup.restoration_allowance_s ??
     limits.restoration_allowance_s ?? 900);
-  const minutes = Number(e.durationInput?.value);
-  if (!Number.isFinite(minutes) || minutes <= 0) {
-    sameText(e.authValidityDetail, "Authorization validity: —");
+  const result = validation || authorizationInputValidation(e, limits);
+  if (!result.valid) {
+    if (result.field === "duration") e.durationInput?.setAttribute("aria-invalid", "true");
+    if (result.field === "max_commands") e.maxCommandsInput?.setAttribute("aria-invalid", "true");
+    sameText(e.authValidityDetail, result.message);
     return;
   }
-  const maxValidity = Number(limits.max_validity_s ?? 8100);
+  e.durationInput?.removeAttribute("aria-invalid");
+  e.maxCommandsInput?.removeAttribute("aria-invalid");
+  const minutes = Number(e.durationInput.value);
+  const maxValidity = Number(limits.max_validity_s ?? 11700);
   const validitySeconds = Math.min(maxValidity, minutes * 60 + allowance);
   sameText(e.authValidityDetail,
     `Authorization validity: ${formatRemaining(validitySeconds)} ` +
@@ -2266,8 +2293,10 @@ function updateAuthorizationButtons() {
     (payload?.control_capabilities?.available_commands === undefined ||
      payload.control_capabilities.available_commands.length > 0));
   const confirmed = Boolean(e.authorizeAck?.checked);
+  const limits = setup.limits || {};
+  const formValidation = authorizationInputValidation(e, limits);
   e.authorizeStart.disabled = Boolean(!allowed || !writeAvailable || state.busy || session || auth.granted ||
-    !setup.configured || !confirmed || compatibility.incompatible);
+    !setup.configured || !confirmed || compatibility.incompatible || !formValidation.valid);
   e.authorizeRestore.disabled = Boolean(!allowed || state.busy ||
     !manual.restoration_renewal_available || !confirmed || !setup.configured ||
     compatibility.incompatible);
@@ -2277,7 +2306,7 @@ function updateAuthorizationButtons() {
   e.authorizeRestore.hidden = !manual.restoration_renewal_available;
   e.startSession.hidden = Boolean(!auth.granted || session);
   e.cancelAuth.hidden = Boolean(!auth.granted || session);
-  updateAuthorizationValidityDetail();
+  updateAuthorizationValidityDetail(formValidation);
 }
 
 function renderAuthorization(payload, manual, session) {
@@ -2304,7 +2333,7 @@ function renderAuthorization(payload, manual, session) {
   const limits = setup.limits || {};
   const setupBounds = scheduleBoundsFromSetup(setup);
   const maxMinutes = limits.max_session_duration_minutes ??
-    Math.max(1, Math.round(Number(limits.max_session_duration_s ?? 7200) / 60));
+    Math.max(1, Math.round(Number(limits.max_session_duration_s ?? 10800) / 60));
   const allowance = Number(setup.restoration_allowance_s ??
     limits.restoration_allowance_s ?? 900);
   const warningThreshold = authorizationWarningThreshold(manual);
@@ -2498,7 +2527,7 @@ function renderAuthorization(payload, manual, session) {
             : ` Persistent Peak Shaving 0x1130/4 available by opt-in${peakShavingCap.persistent_configuration_accepted ? " (classification B accepted)" : ""}.`)
           : " Persistent Peak Shaving thresholds unavailable without accepted device decision, deployment and opt-in.") +
         ` Bounded session up to ` +
-        `${formatRemaining(limits.max_session_duration_s ?? 7200)} and ` +
+        `${formatRemaining(limits.max_session_duration_s ?? 10800)} and ` +
         `${limits.max_commands ?? 30} commands including reserved restoration.`
       : (capabilityNote || `Authorization setup unavailable: ${setup.error || "server template not configured"}`));
   sameText(e.authorizeAckText,

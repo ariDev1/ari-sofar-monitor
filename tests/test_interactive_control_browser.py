@@ -934,7 +934,7 @@ def test_integrated_control_original_proportions_policy_and_fine_adjustment(tmp_
                 assert ack.is_visible() and not ack.is_checked()
                 assert page.locator("#control-authorize-start").is_disabled()
                 assert page.locator("#control-auth-duration").input_value() == "60"
-                assert page.locator("#control-auth-duration").get_attribute("max") == "120"
+                assert page.locator("#control-auth-duration").get_attribute("max") == "180"
                 assert page.locator("#control-auth-max-commands").input_value() == "20"
                 assert page.locator("#control-auth-experiment").input_value() == (
                     "manual-research-control")
@@ -966,7 +966,7 @@ def test_integrated_control_original_proportions_policy_and_fine_adjustment(tmp_
                 assert "Gdes -500..400 W" in scope_note
                 assert "0x1105/5" in scope_note
                 assert "1800 s" not in scope_note and "2700 s" not in scope_note
-                assert "2 h" in scope_note
+                assert "3 h" in scope_note
                 assert "restoration allowance" in page.locator(
                     "#control-auth-validity-detail").text_content().lower()
                 ack_text = page.locator("#control-authorize-ack-text").inner_text().lower()
@@ -1438,10 +1438,26 @@ def test_simplified_authorization_minute_session_expiry_warning_and_no_write_bef
                 assert not service["auth_path"].exists()
                 assert service["fake_client"].writes == []
                 ack.check()
-                page.locator("#control-auth-experiment").fill("synthetic-long-session")
-                page.locator("#control-auth-max-commands").fill("12")
+                # Live validation covers 60 default, 120, 180 and 181 minutes
+                # before any authorization file is written.
+                assert page.locator("#control-auth-duration").input_value() == "60"
+                assert "1 h 15 min" in page.locator(
+                    "#control-auth-validity-detail").text_content()
+                page.locator("#control-auth-duration").fill("181")
+                assert page.locator("#control-authorize-start").is_disabled()
+                assert "Session duration must be a whole number from 1 to 180 minutes." in (
+                    page.locator("#control-auth-validity-detail").text_content())
+                assert not service["auth_path"].exists()
                 page.locator("#control-auth-duration").fill("120")
                 assert page.locator("#control-authorize-start").is_enabled()
+                assert "2 h 15 min" in page.locator(
+                    "#control-auth-validity-detail").text_content()
+                page.locator("#control-auth-duration").fill("180")
+                assert page.locator("#control-authorize-start").is_enabled()
+                assert "3 h 15 min" in page.locator(
+                    "#control-auth-validity-detail").text_content()
+                page.locator("#control-auth-experiment").fill("synthetic-long-session")
+                page.locator("#control-auth-max-commands").fill("12")
                 page.locator("#control-authorize-start").click()
                 page.wait_for_function("""() => document.getElementById(
                     'control-status-badge')?.textContent?.trim() === 'Session active'""",
@@ -1451,17 +1467,17 @@ def test_simplified_authorization_minute_session_expiry_warning_and_no_write_bef
                 assert stored["operator"] == "owner-on-site"
                 assert stored["experiment_id"] == "synthetic-long-session"
                 assert stored["max_commands"] == 12
-                assert stored["max_session_duration_s"] == 7200
+                assert stored["max_session_duration_s"] == 10800
                 assert stored["experimental_policy"] == "inverter_characterization"
                 validity = (
                     datetime.fromisoformat(stored["expires_at"]) -
                     datetime.fromisoformat(stored["issued_at"])
                 ).total_seconds()
-                assert validity == 8100.0
+                assert validity == 11700.0
                 assert service["fake_client"].writes == []
                 state_text = page.locator("#control-state-strip").inner_text()
-                assert "2 h" in state_text
-                assert "7200 s" not in state_text and "8100 s" not in state_text
+                assert "3 h" in state_text
+                assert "10800 s" not in state_text and "11700 s" not in state_text
 
                 # Bring the existing authorization close to expiry (no renewal
                 # or extension): a clear advance warning appears in minutes.

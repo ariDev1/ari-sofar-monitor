@@ -553,7 +553,7 @@ class CommandGatewayRuntime:
                 raise ValueError("Grant requires valid issued_at/expires_at")
             if (expires - issued).total_seconds() > MAX_GRANT_VALIDITY_S:
                 raise ValueError(
-                    "Grant validity exceeds short-lived bench maximum")
+                    f"Grant validity exceeds short-lived bench maximum ({MAX_GRANT_VALIDITY_S:g} s)")
             if any(item not in self.policy.allowed_ranges
                    for item in grant.register_ranges):
                 raise ValueError("Grant register range outside bench policy")
@@ -687,7 +687,7 @@ class CommandGatewayRuntime:
                                  "Another bench control session is active",
                                  request_id=request_id)
         remaining = (parse_timestamp(grant.expires_at) - self._now()).total_seconds()
-        ttl = max(0.1, min(remaining, 3600.0))
+        ttl = max(0.1, min(remaining, MAX_GRANT_VALIDITY_S))
         try:
             lease = self.ownership.acquire(
                 grant.device_id, BENCH_CONTROL,

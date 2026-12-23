@@ -400,6 +400,113 @@ def transition_cycles(telemetry, transition: dict) -> dict:
     }
 
 
+
+def review_direct_schedule_transitions(db_path: Path, *,
+                                       initial_mode: int = 0) -> dict:
+    """Review all preserve-audit schedule commands for direct 0/0/0 -> -100/100/400.
+
+    Tracks mode changes and high-Blo commands since the most recent entry into
+    Passive mode (mode 3). The function is offline and uses only the audit
+    snapshot; it never sends a command.
+    """
+    if not db_path.exists():
+        return {'available': False}
+    con = sqlite3.connect(f'file:{db_path}?mode=ro', uri=True)
+    con.row_factory = sqlite3.Row
+    rows = []
+    for row in con.execute(
+            "SELECT recorded_at, session_id, command_type, payload_json "
+            "FROM physical_commands WHERE device_id=? ORDER BY recorded_at",
+            ('inverter_home',)):
+        payload = json.loads(row['payload_json'] or '{}')
+        rows.append({
+            'time': parse_ts(row['recorded_at']),
+            'session_id': row['session_id'],
+            'command_type': row['command_type'],
+            'proposed': payload.get('proposed_value'),
+        })
+    con.close()
+    mode = initial_mode
+    mode3_entry = None
+    last_mode_change = None
+    high_blo = None
+    schedule = (0, 0, 0)
+    direct = []
+    all_target = []
+    mode3_entries = 0
+    for row in rows:
+        prop = row['proposed']
+        if not isinstance(prop, dict):
+            continue
+        if 'energy_storage_mode' in prop:
+            new_mode = prop['energy_storage_mode']
+            if new_mode != mode:
+                mode = new_mode
+                last_mode_change = row['time']
+                if mode == 3:
+                    mode3_entry = row['time']
+                    mode3_entries += 1
+                    high_blo = None
+                else:
+                    mode3_entry = None
+                    high_blo = None
+            continue
+        if 'gdes_w' not in prop:
+            continue
+        new_schedule = (prop.get('gdes_w'), prop.get('blo_w'), prop.get('bup_w'))
+        if new_schedule == (-100, 100, 400):
+            item = {
+                'time_utc': iso(row['time']),
+                'mode': mode,
+                'last_mode_change_utc': iso(last_mode_change) if last_mode_change else None,
+                'last_mode3_entry_utc': iso(mode3_entry) if mode3_entry else None,
+                'previous_schedule': list(schedule),
+                'new_schedule': list(new_schedule),
+                'preceding_high_blo_since_mode3_entry': (
+                    {'time_utc': iso(high_blo['time']), 'blo_w': high_blo['blo_w'],
+                     'gdes_w': high_blo['gdes_w'], 'bup_w': high_blo['bup_w']}
+                    if high_blo else None),
+                'direct_from_zero_schedule': schedule == (0, 0, 0),
+            }
+            all_target.append(item)
+            if schedule == (0, 0, 0):
+                direct.append(item)
+        if mode == 3 and isinstance(new_schedule[1], int) and new_schedule[1] >= 240:
+            high_blo = {
+                'time': row['time'], 'blo_w': new_schedule[1],
+                'gdes_w': new_schedule[0], 'bup_w': new_schedule[2],
+            }
+        schedule = new_schedule
+    direct_without_high = [x for x in direct if x['preceding_high_blo_since_mode3_entry'] is None]
+    target_without_high = [
+        x for x in all_target if x['preceding_high_blo_since_mode3_entry'] is None
+    ]
+    return {
+        'available': True,
+        'initial_mode_assumption': initial_mode,
+        'physical_command_count': len(rows),
+        'first_command_utc': iso(rows[0]['time']) if rows else None,
+        'last_command_utc': iso(rows[-1]['time']) if rows else None,
+        'mode3_entry_count': mode3_entries,
+        'direct_zero_schedule_to_target': direct,
+        'direct_zero_schedule_to_target_count': len(direct),
+        'direct_zero_schedule_to_target_without_prior_high_blo_count': len(direct_without_high),
+        'all_target_transitions_count': len(all_target),
+        'all_target_transitions': all_target,
+        'target_transitions_without_prior_high_blo_since_mode3_entry': target_without_high,
+        'target_without_prior_high_blo_count': len(target_without_high),
+        'can_distinguish_persistent_activation_from_direct_step': bool(
+            direct_without_high) and any(
+            x['preceding_high_blo_since_mode3_entry'] is not None for x in direct),
+        'interpretation': (
+            'Only direct 0/0/0 -> -100/100/400 transitions are compared. '
+            'Historical low-branch target schedules began from 0/100/400 or '
+            '-50/100/400 and changed another field, so they do not isolate a '
+            'direct simultaneous step. A fresh mode-3 entry (no prior high-Blo) '
+            'followed by direct 0/0/0 -> -100/100/400 is absent from preserved '
+            'evidence.'),
+    }
+
 def emonio_snapshot_summary(bundle: Path) -> dict:
     rec_dir = bundle / 'emonio-recording-snapshot'
     csv_path = rec_dir / 'measurements.csv'
@@ -430,6 +537,8 @@ def emonio_snapshot_summary(bundle: Path) -> dict:
 def analyze_bundle(bundle: Path, reference_bundle: Path | None = None) -> dict:
     chronology = audit_chronology(bundle / 'audit' / 'control-audit.sqlite')
     transition = derive_transition(chronology)
+    direct_history = review_direct_schedule_transitions(
+        bundle / 'audit' / 'control-audit.sqlite')
     aux = load_aux_timeline(bundle)
     tel_new = load_telemetry(bundle, 'inverter_home')
     if tel_new is None:
@@ -538,6 +647,7 @@ def analyze_bundle(bundle: Path, reference_bundle: Path | None = None) -> dict:
         'auxiliary_timeline': aux,
         'windows': windows,
         'equal_120s_delta_reproduction_minus_reference': delta,
+        'direct_schedule_history_review': direct_history,
         'emonio_snapshot': emonio_snapshot_summary(bundle),
         'assessment': conclusion,
     }

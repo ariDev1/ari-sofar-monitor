@@ -141,6 +141,14 @@ The Emonio recording stopped at `20:53:08 UTC` and does **not** cover the
 network fetch was performed; the independent-meter gap for the new case
 remains.
 
+**Additional Emonio-boundary consumer (operator estimate only):** the MacBook
+running Omarchy and its continuously connected AC power adapter are a
+potential additional consumer within the Emonio measurement boundary. The
+operator estimates approximately **20 W**, but this is **not a measurement**
+and is **not subtracted** from any measured Emonio/SOFAR/grid value; no
+adapter disconnection experiment was requested or performed. It remains an
+additional boundary/load uncertainty.
+
 ## 3. Exact chronology and verified register values
 
 ### 3.1 First successful session and restoration
@@ -330,6 +338,17 @@ exists for this window.
   mode-transition reset, long retention and direct-step activation. No such
   command was sent here; do not assume the former DC supply is connected or
   alter the active session.
+- **Historical direct-transition review and autonomy assessment:** the full
+  preserved audit contains 17 transitions to exact `−100/100/400`, but only
+  this reproduction is a direct simultaneous `0/0/0 → −100/100/400`; it had
+  the prior high-`Blo` in the same mode-3 entry, and zero direct transitions
+  without prior high-`Blo` exist. The preserved evidence therefore cannot
+  distinguish persistent internal activation from direct-step activation.
+  Passive mode stays active across software sessions, while `0x1187` schedule
+  values are RAM-only and timeout `0/0` disables fallback; no supported
+  persistent Self-use target to the same +100 W point was found. See
+  [Passive autonomy, direct-step evidence and persistent Self-use alternatives
+  2026-12-23](passive-autonomy-direct-step-20261223.md).
 
 ## 8. Verified findings vs inference vs unresolved
 
@@ -358,4 +377,5 @@ exists for this window.
 - [Battery converter channel state machine and ARI transition 2026-12-23](battery-converter-channel-state-machine-20261223.md)
 - [V120005 vs V112351 DS regulation sign regions and internal variables 2026-12-23](ds-regulation-sign-regions-20261223.md)
 - [Register `0x04AF` origin and ARI DC-supported condition 2026-12-23](register-0x04af-origin-control-relevance-20261223.md)
+- [Passive autonomy, direct-step evidence and persistent Self-use alternatives](passive-autonomy-direct-step-20261223.md)
 - [Consolidated research conclusions](../../research/CONCLUSIONS.md)

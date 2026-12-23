@@ -299,6 +299,13 @@ def test_phase6_authorization_expiry_revocation_and_grant_limits():
 
     grant = make_grant(now)
     assert validate_physical_grant(grant, policy)["device_id"] == ARI_DEVICE_ID
+    # The gateway grant envelope covers the full 180-minute interactive
+    # session plus 15-minute restoration allowance.
+    from ari_sofar.command.policy import MAX_GRANT_VALIDITY_S
+    assert MAX_GRANT_VALIDITY_S == 11700.0
+    long_grant = make_grant(
+        now, expires_at=(now + timedelta(seconds=MAX_GRANT_VALIDITY_S - 10)).isoformat())
+    assert validate_physical_grant(long_grant, policy)["device_id"] == ARI_DEVICE_ID
     for override in (
             {"device_id": "inverter_lab"},
             {"slave_id": 2},
@@ -308,7 +315,7 @@ def test_phase6_authorization_expiry_revocation_and_grant_limits():
             {"register_ranges": ((0x1187, 6), (0x1104, 1))},
             {"revoked": True},
             {"max_rate_per_minute": 7},
-            {"expires_at": (now + timedelta(hours=3)).isoformat()}):
+            {"expires_at": (now + timedelta(seconds=MAX_GRANT_VALIDITY_S + 1)).isoformat()}):
         params = dict(override)
         with pytest.raises(PhysicalCommissioningError):
             validate_physical_grant(make_grant(now, **params), policy)

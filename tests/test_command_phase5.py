@@ -949,6 +949,36 @@ def test_command_gateway_session_expiry_and_clock_advance(tmp_path):
             assert status["ownership"]["active"] == {}
 
 
+def test_command_gateway_grant_and_lease_cover_180_minute_session(tmp_path):
+    from ari_sofar.command.policy import MAX_GRANT_VALIDITY_S
+    assert MAX_GRANT_VALIDITY_S == 11700.0
+    policy = BenchCommandPolicy()
+    now = datetime.now(timezone.utc)
+    state = {"wall": now, "mono": 100.0}
+    grant = make_grant(
+        "sess-long", issued_at=now.isoformat(),
+        expires_at=(now + timedelta(seconds=MAX_GRANT_VALIDITY_S)).isoformat())
+    with VirtualSerialBench() as bench:
+        with running_command_gateway(
+                tmp_path, bench, policy=policy, grants=(grant,),
+                clock=lambda: state["mono"],
+                wall_clock=lambda: state["wall"]) as gateway:
+            client = CommandGatewayClient(
+                port=gateway["port"], token=gateway["token"], policy=policy)
+            client.start_session(session_id="sess-long")
+            # The former 3600 s lease cap must no longer terminate a
+            # 180-minute session grant prematurely.
+            state["wall"] = now + timedelta(seconds=3601)
+            state["mono"] += 3601.0
+            live = client.status()
+            assert [item["session_id"] for item in live["sessions"]] == ["sess-long"]
+            # The session still ends at the grant expiry boundary.
+            state["wall"] = now + timedelta(seconds=MAX_GRANT_VALIDITY_S + 1)
+            state["mono"] += MAX_GRANT_VALIDITY_S + 1 - 3601
+            expired = client.status()
+            assert expired["sessions"] == []
+
+
 # ---- End-to-end bench session through HTTP gateway + PTY ------------------
 
 def _session_grant(session_id="sess-bench", **overrides):

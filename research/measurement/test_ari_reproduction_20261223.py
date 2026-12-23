@@ -163,9 +163,39 @@ def test_emonio_summary(mod):
         assert out['covers_new_reproduction_2115z'] is False
 
 
+
+def test_direct_schedule_history_review(mod):
+    with tempfile.TemporaryDirectory() as td:
+        db = Path(td) / 'audit.sqlite'
+        con = mod.sqlite3.connect(db)
+        con.execute('CREATE TABLE physical_commands (recorded_at TEXT, session_id TEXT, device_id TEXT, command_type TEXT, payload_json TEXT)')
+        rows = [
+            ('2026-12-23T10:00:00+00:00', {'energy_storage_mode': 3}),
+            ('2026-12-23T10:01:00+00:00', {'gdes_w': -100, 'blo_w': 250, 'bup_w': 400}),
+            ('2026-12-23T10:02:00+00:00', {'gdes_w': 0, 'blo_w': 0, 'bup_w': 0}),
+            ('2026-12-23T10:03:00+00:00', {'gdes_w': -100, 'blo_w': 100, 'bup_w': 400}),
+            ('2026-12-23T10:04:00+00:00', {'energy_storage_mode': 0}),
+            ('2026-12-23T10:05:00+00:00', {'energy_storage_mode': 3}),
+            ('2026-12-23T10:06:00+00:00', {'gdes_w': 0, 'blo_w': 0, 'bup_w': 0}),
+            ('2026-12-23T10:07:00+00:00', {'gdes_w': -100, 'blo_w': 100, 'bup_w': 400}),
+        ]
+        for index, (stamp, payload) in enumerate(rows):
+            con.execute('INSERT INTO physical_commands VALUES (?,?,?,?,?)',
+                        (stamp, 'session', 'inverter_home',
+                         'prepare_combined_passive_target', json.dumps({'proposed_value': payload})))
+        con.commit(); con.close()
+        out = mod.review_direct_schedule_transitions(db)
+        assert out['direct_zero_schedule_to_target_count'] == 2
+        assert out['direct_zero_schedule_to_target_without_prior_high_blo_count'] == 1
+        assert out['can_distinguish_persistent_activation_from_direct_step'] is True
+        without = out['direct_zero_schedule_to_target'][1]
+        assert without['preceding_high_blo_since_mode3_entry'] is None
+        assert without['previous_schedule'] == [0, 0, 0]
+
+
 def main():
     mod = load_module()
-    tests = [test_transition_derivation, test_transition_cycles, test_window_and_outputs, test_emonio_summary]
+    tests = [test_transition_derivation, test_transition_cycles, test_window_and_outputs, test_emonio_summary, test_direct_schedule_history_review]
     for fn in tests:
         fn(mod)
         print(f'passed {fn.__name__}')

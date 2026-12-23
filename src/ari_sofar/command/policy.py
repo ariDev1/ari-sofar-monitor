@@ -23,7 +23,9 @@ COMMAND_STATUS_ENDPOINT = "/v1/command/status"
 EXECUTION_ENVIRONMENT = "virtual_serial_bench"
 PRODUCTION_DEVICE_IDS = frozenset({"inverter_home", "inverter_lab"})
 ALLOWED_EXECUTION_CLASSIFICATIONS = frozenset(EXECUTION_CLASSIFICATIONS)
-MAX_GRANT_VALIDITY_S = 3600.0
+# Gateway grants cover the evaluated authorization interval (180-minute
+# maximum session plus 15-minute restoration allowance).
+MAX_GRANT_VALIDITY_S = 11700.0
 
 
 class BenchPolicyError(ValueError):

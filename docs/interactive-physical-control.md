@@ -704,9 +704,11 @@ functions.
   values differ from the captured original, and keeps the session/hold active.
 
 The reviewed experimental authorization bounds are up to **30 commands**,
-**120 minutes (7200 s) session duration** and **135 minutes (8100 s)
+**180 minutes (10800 s) session duration** and **195 minutes (11700 s)
 authorization validity**: validity is the selected session duration plus a
-bounded **15-minute (900 s) restoration allowance**. The viewer pre-fills
+bounded **15-minute (900 s) restoration allowance**. The viewer validates the
+whole-number minute range before enabling authorization and shows the derived
+validity/limit message before a request is sent. The viewer pre-fills
 practical defaults (20 commands, 60-minute session, 75-minute validity) and
 shows session/authorization time in minutes and hours; explicit requests above
 the reviewed maxima or with validity shorter than the selected duration plus
@@ -721,7 +723,7 @@ authorization expiry, through an explicit restoration-only grant. Longer
 sessions do not relax owner authorization, exact command scopes,
 electrical/protection/freshness requirements, physical readback verification,
 restoration reserve or independent shutdown readiness. The continuous read-only
-control hold is bounded to at most 8100 s and remains limited by the active
+control hold is bounded to at most 11700 s and remains limited by the active
 authorization; mandatory electrical protections and freshness thresholds are
 unchanged.
 
@@ -1128,7 +1130,7 @@ performed.
 * **One concise authorization dialog.** The three repetitive confirmation
   checkboxes were removed from the visible dialog. The dialog now primarily
   contains experiment name, session duration in minutes (default 60, maximum
-  120), maximum physical commands (bounded at 30), a concise authorized
+  180), maximum physical commands (bounded at 30), a concise authorized
   control scope and one deliberate **Authorize & start session** action. A
   single visible acknowledgment statement (unchecked by default) explicitly
   covers on-site presence, independent electrical shutdown readiness and
@@ -1150,10 +1152,12 @@ performed.
   controls. Previously authorized strict sessions and missing-policy legacy
   authorization/recovery evidence retain strict semantics.
 * **Longer bounded sessions.** Default session duration is 60 minutes, maximum
-  is 120 minutes, and authorization validity is derived as the selected
-  duration plus a bounded 15-minute restoration allowance (maximum 8100 s).
-  The read-only acquisition hold maximum was raised to 8100 s to cover the
-  full authorization window. Session/authorization time is displayed in
+  is 180 minutes (updated 2026-12-23 from the previous 120-minute limit), and
+  authorization validity is derived as the selected duration plus a bounded
+  15-minute restoration allowance (maximum 11700 s / 195 minutes). Gateway
+  grant validation and the continuous read-only acquisition hold are aligned
+  to 11700 s to cover the full authorization window; restoration-only grants
+  remain 600 s session / 900 s validity. Session/authorization time is displayed in
   minutes and hours, with a 10-minute advance warning before expiry and an
   explicit session-duration-reached warning. Experimental Apply still stops at
   the session duration and reserves restoration commands and time; restoration
@@ -1717,7 +1721,7 @@ decisions.
   `commands_reserved_for_restoration` is the current plan requirement, while
   the backend Apply check remains authoritative for the proposed next state.
 * **Operator configurability:** the operator can already choose 1–30 commands
-  per authorization session (and session duration 1–120 min within the
+  per authorization session (and session duration 1–180 min within the
   reviewed maxima) in the authorization dialog; the 20-command value is only
   the default, not a fixed cap. A single grant cannot exceed 30 commands
   without a code/policy change, and the original authorization/restoration

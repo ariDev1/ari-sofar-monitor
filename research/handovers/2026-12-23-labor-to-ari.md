@@ -229,6 +229,29 @@ publication; both RS485 gateways remain running.
   unresolved. No inverter command, service restart, Emonio fetch or DC-supply
   change was made by this research; operator's active session was not
   interrupted.
+- **Follow-up autonomy / direct-step research (2026-12-23):** report
+  [Passive autonomy, direct-step evidence and persistent Self-use alternatives](../../docs/research/passive-autonomy-direct-step-20261223.md).
+  Full preserved audit (779 commands, 2026-12-17–2026-12-23) has 17 transitions
+  to exact `−100/100/400`; only the 21:15:05 reproduction is direct simultaneous
+  `0/0/0 → −100/100/400`, and it had the prior `Blo=250` in the same mode-3
+  entry; zero direct transitions without prior high-`Blo` exist. Three target
+  transitions without prior high-`Blo` were non-direct low-branch entries from
+  `0/100/400` or `−50/100/400`. Existing evidence cannot distinguish persistent
+  internal activation from direct-step activation; fresh mode-3 entry after
+  mode transition with direct `−100/100/400` and no prior high-`Blo` is the
+  missing test (not executed). Autonomous assessment: Passive mode 3 remains
+  active across software sessions; mode/timeout/action are NVM-persisted
+  (static), `0x1187` schedule is RAM-only and timeout `0/0` disables fallback,
+  so Viewer-free operation while powered is plausible but power-cycle
+  persistence is not established; Self-use has no writable charging target and
+  its V120 `0x15A2` branch is a default-disabled discharge cap only; Peak
+  Shaving has persistent thresholds but did not reproduce the favourable
+  Passive plateau. No persistent Self-use path to +100 W found; no deployment,
+  commands or restarts performed. Emonio boundary note: MacBook running Omarchy
+  and continuously connected AC adapter are a potential additional consumer
+  inside the Emonio measurement boundary, operator-estimated ~20 W only; not a
+  measurement, not subtracted from any value, no disconnection experiment
+  requested/performed.
 
 ## 2. Workstation-specific configuration / EMS / commissioning checklist for ARI
 
