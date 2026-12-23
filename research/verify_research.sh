@@ -43,6 +43,8 @@ RUN_TEST_SELFUSE_BRANCH=0
 RUN_TEST_REGIONS=0
 RUN_TEST_SOFAR_FEEDBACK=0
 RUN_TEST_CHANNEL_TRANSITION=0
+RUN_TEST_FAVOURABLE=0
+RUN_FAVOURABLE=0
 RUN_CHANNEL_EVIDENCE=0
 RUN_TEST_INVENTORY=0
 RUN_TEST_FIRMWARE=0
@@ -85,6 +87,7 @@ enable_public() {
   RUN_TEST_REGIONS=1
   RUN_TEST_SOFAR_FEEDBACK=1
   RUN_TEST_CHANNEL_TRANSITION=1
+  RUN_TEST_FAVOURABLE=1
   RUN_TEST_INVENTORY=1
   RUN_TEST_FIRMWARE=1
   RUN_TEST_COMPARE=1
@@ -107,6 +110,7 @@ enable_all() {
   RUN_ADAPTIVE_REPLAY=1
   RUN_LABOR_MODE4=1
   RUN_CHANNEL_EVIDENCE=1
+  RUN_FAVOURABLE=1
 }
 
 if [[ $# -eq 0 ]]; then
@@ -146,9 +150,10 @@ while [[ $# -gt 0 ]]; do
       RUN_TEST_REGIONS=1
       RUN_TEST_SOFAR_FEEDBACK=1
       RUN_TEST_CHANNEL_TRANSITION=1
-      RUN_CHANNEL_EVIDENCE=1
+      RUN_TEST_FAVOURABLE=1
       RUN_TEST_INVENTORY=1
       RUN_TEST_COMPARE=1
+      RUN_FAVOURABLE=1
       RUN_MEASUREMENT_BASIC=1
       RUN_CORRELATIONS=1
       RUN_PASSIVE_MIN=1
@@ -250,6 +255,9 @@ if [[ "$MODE_CHANGED" = 1 ]]; then
         RUN_TEST_SOFAR_FEEDBACK=1 ;;
       research/measurement/analyze_channel_transition.py|research/measurement/test_channel_transition.py)
         RUN_TEST_CHANNEL_TRANSITION=1; RUN_CHANNEL_EVIDENCE=1 ;;
+      research/measurement/analyze_favourable_charging_20261223.py)
+        RUN_TEST_FAVOURABLE=1; RUN_FAVOURABLE=1 ;;
+      research/measurement/test_favourable_charging_20261223.py) RUN_TEST_FAVOURABLE=1 ;;
       research/measurement/compare_grid_intervals.py|research/measurement/test_compare_grid_intervals.py)
         RUN_TEST_COMPARE=1
         ;;
@@ -356,6 +364,9 @@ if [ "$RUN_TEST_SOFAR_FEEDBACK" = 1 ]; then
 fi
 if [ "$RUN_TEST_CHANNEL_TRANSITION" = 1 ]; then
   PYTHONPYCACHEPREFIX="$TMP/pycache" python3 research/measurement/test_channel_transition.py
+fi
+if [ "$RUN_TEST_FAVOURABLE" = 1 ]; then
+  PYTHONPYCACHEPREFIX="$TMP/pycache" python3 research/measurement/test_favourable_charging_20261223.py
 fi
 if [ "$RUN_TEST_INVENTORY" = 1 ]; then
   PYTHONPYCACHEPREFIX="$TMP/pycache" python3 research/measurement/test_control_restriction_inventory.py
@@ -953,6 +964,66 @@ PY9
 else
   echo "  skipped Labor physical handover bundle check: bundle not present"
 fi
+fi
+
+if [ "$RUN_FAVOURABLE" = 1 ]; then
+  FAV_BUNDLE="$EVIDENCE_ROOT/observation-20261223T2031Z-ari-favourable-charging"
+  FAV_CONTEXT="$EVIDENCE_ROOT/observation-20261223T2031Z-ari-context-1500Z-1945Z"
+  if [ -f "$FAV_BUNDLE/telemetry/cycles.jsonl.gz" ] && \
+     [ -f "$FAV_BUNDLE/emonio-recording-20261223T203306Z/measurements.csv" ] && \
+     [ -f "$FAV_CONTEXT/SHA256SUMS" ]; then
+    echo "[favourable-20261223] Preserved-evidence observation, Emonio, context and historical comparison"
+    (cd "$FAV_BUNDLE" && sha256sum -c SHA256SUMS >/dev/null)
+    (cd "$FAV_CONTEXT" && sha256sum -c SHA256SUMS >/dev/null)
+    FAV_FOLLOWUP="$EVIDENCE_ROOT/observation-20261223T2031Z-ari-favourable-charging-followup-20261223T205340Z"
+    if [ -f "$FAV_FOLLOWUP/SHA256SUMS" ]; then
+      (cd "$FAV_FOLLOWUP" && sha256sum -c SHA256SUMS >/dev/null)
+    fi
+    python3 research/measurement/analyze_favourable_charging_20261223.py \
+      --evidence-root "$EVIDENCE_ROOT" --output-dir "$TMP/favourable" >/dev/null
+    python3 - "$TMP/favourable/summary.json" <<'PYFAV'
+import json, sys
+j = json.load(open(sys.argv[1]))
+assert j['contract'] == 'ari_favourable_charging_observation_20261223_v1'
+assert j['read_only'] is True and j['physical_control'] is False
+m = j['observation']['metrics']
+assert m['n_cycles'] == 810
+assert abs(m['metrics']['battery1_power']['mean'] - 100.0) < 1e-9
+assert abs(m['metrics']['inverter_active_power_total']['mean'] - (-86.6049)) < 0.01
+assert abs(m['metrics']['pcc_active_power_total']['mean'] - (-159.9877)) < 0.01
+assert m['metrics']['pv1_power']['mean'] == 0.0
+assert abs(m['derived']['residual_p_bat_plus_inv_minus_pv_w'] - 13.3951) < 0.01
+assert abs(m['derived']['battery_vi_w'] - 103.7979) < 0.01
+assert abs(m['energy_wh']['battery1_power']['energy_wh_rectangular_over_span'] - 17.1229) < 0.01
+assert m['phase_estimates']['estimated_apparent_total_va'] > 7300
+assert j['emonio']['recording_snapshot']['covers_2031z_observation'] is False
+assert j['emonio']['recording_snapshot']['n_valid'] == 80
+op = j['emonio']['operator_snapshot_check']
+assert abs(op['active_difference_sofar_import_minus_emonio_w'] - 151.1358) < 1e-6
+assert abs(op['equivalent_phase_angle_deg_at_operator_q'] - 0.995) < 0.001
+ov = j['emonio']['overlap_comparison']['total']
+assert abs(ov['active_difference_emonio_minus_sofar_import_w'] - (-140.4002)) < 0.01
+assert abs(ov['equivalent_phase_angle_deg_at_emonio_q'] - (-0.9473)) < 0.001
+assert abs(j['emonio']['overlap_comparison']['scale']['emonio_over_sofar_apparent_ratio'] - 1.1553) < 0.001
+hist = j['identical_schedule_history']
+if hist['summary']['dec22_total'] == 15:
+    assert hist['summary']['dec22_tracking_100w'] == 12
+    assert hist['summary']['dec22_low_branch'] == 3
+    ta = hist['summary']['trigger_association']
+    assert ta['tracking_with_high_blo_since_mode3_entry'] == 13
+    assert ta['low_with_high_blo_since_mode3_entry'] == 0
+low = [x for x in hist['dec22_historical_intervals'] if x['outcome'] == 'low_branch']
+if low:
+    assert {x['window_start_utc'][11:19] for x in low} == {'16:35:26', '17:00:32', '18:12:40'}
+ctx = j['context']
+assert ctx['pv1_power_transitions'][0]['time_utc'] == '2026-12-23T15:05:25.719597+00:00'
+assert ctx['pv1_power_transitions'][1]['time_utc'] == '2026-12-23T17:15:49.843020+00:00'
+assert j['energy']['interpretation']['no_net_energy_gain_claimed'] is True
+print('  favourable-charging observation reproducibility checks passed')
+PYFAV
+  else
+    echo "  skipped favourable-charging observation check: private bundles not present"
+  fi
 fi
 
 echo "[hygiene] Research script path hygiene check"

@@ -34,6 +34,7 @@ Detailed topic conclusions, source maps and unresolved questions remain in
 - [V120005 vs V112351 DS regulation sign regions, internal variables and control options 2026-12-23](../docs/research/ds-regulation-sign-regions-20261223.md)
 - [Reviewed matched-feedback findings 2026-12-23](../docs/research/sofar_feedback_findings.md)
 - [Battery converter channel state machine and ARI transition 2026-12-23](../docs/research/battery-converter-channel-state-machine-20261223.md)
+- [Favourable ARI charging operating point 2026-12-23 ~20:31 UTC](../docs/research/favourable-charging-operating-point-20261223.md)
 - [ARI supported-command control authority 2026-12-22](../docs/research/ari-supported-command-control-authority-20261222.md)
 - [State-specific authority correction and V112351 migration reassessment (§9.22)](../docs/research/ari-labor-internal-power-regulation-dc-bus.md)
 - [ARI physical execution of the supervised 100 W charging preset 2026-12-22](../docs/research/ari-charging-preset-physical-execution-20261222.md) (historical report; also §9.24; presets removed in §9.27)

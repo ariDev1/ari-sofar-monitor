@@ -3,6 +3,66 @@
 This is a concise index of current conclusions; authoritative derivations,
 addresses and evidence classifications remain in `docs/research/`.
 
+## Favourable ARI charging operating point at ~2026-12-23 20:31 UTC
+
+Full report: [`docs/research/favourable-charging-operating-point-20261223.md`](../docs/research/favourable-charging-operating-point-20261223.md);
+analyzer/test `research/measurement/analyze_favourable_charging_20261223.py`
+/ `test_favourable_charging_20261223.py`.
+
+- **Preserved evidence:** read-only SHA-256-verified private observation
+  bundle 19:45–20:38 UTC (3,351 cycles; 179,151 measurements; 33/33 commands
+  readback-matched; audit/system-log/recovery/config snapshots; Emonio P3
+  recording snapshot starting 20:33:06 UTC) and supplementary context bundle
+  15:00–19:45 UTC (17,989 cycles). External DC/PV1 reported ~190 W from
+  15:05:25 to 17:15:49 UTC then zero; physical DC-supply state at 20:31
+  requires operator confirmation (reported DC = 0 W preserved separately).
+- **Settled observation (20:28:00–20:38:16 UTC, 810 cycles):** Passive mode 3,
+  `0x1187=[65535,65436,0,100,0,400]` (Gdes −100/Blo +100/Bup +400 W);
+  battery +100.0 W (`399.60 V`, `0.260 A`, V×I 103.80 W, SOC 70 %, 7 °C);
+  inverter AC −86.60 W; PCC raw −159.99 W (import); `0x04AF` +73.41 W;
+  PV reported 0 W; DC bus 672.87 V; PCC currents ~10.97/10.83/10.85 A →
+  calculated S 7343 VA/PF 0.022; residual `P_bat+P_inv−P_pv` +13.40 W
+  (V×I +17.19 W). Nearest internal snapshot 20:19:25: ±bus 337.0/337.0 V,
+  balance 0 A, leakage 1 mA; dynamic charge limit 2.66 A; faults all zero;
+  BMS alarms [4096,0].
+- **History dependence (decisive):** exact `-100/100/400` zero-PV Passive
+  occurred 16 preserved times (15 Dec22 + observation). Dec22: 12 tracked
+  +100 W, 3 low branch (+18.65…+22.18 W at 16:35:26, 17:00:32, 18:12:40).
+  All 13 tracked intervals (12 + today) had a preceding high-Blo ≥250–350 W
+  trigger since current mode-3 entry; 0/3 low intervals did. Today
+  low-branch Blo100/Gdes −50…+50 gave +4.4…+12.1 W; 20:27:13 Blo250/Gdes−100
+  triggered (~+218 W transient), Blo160→~+165 W, then 20:27:44 Blo100 held
+  +100 W. Mode 0/4/3 transitions and schedule 0/0/0 reset tracked states to
+  low branch (Dec23 17:20/17:25 and pre-20:27 history). Final schedule alone
+  is not sufficient; hidden DS/channel latch remains not directly readable.
+- **Emonio/SOFAR discrepancy:** operator 20:31 snapshot P +18.8642 W,
+  Q −8701.7881 var, S 8701.8438 VA, PF 0.0022 vs SOFAR PCC −170 W raw →
+  difference 151.1358 W = 0.995° at Q. Preserved Emonio recording
+  (20:33:08–20:39:42, 80 VALID, after observation) overlaps SOFAR
+  20:33:08–20:38:16 (62 records/408 cycles): Emonio P +18.55 W,
+  Q −8490.76 var vs SOFAR PCC import 158.95 W → difference 140.40 W =
+  0.947°; per-phase 0.65–1.24°; Emonio currents uniformly 1.151–1.156×
+  SOFAR and S 1.155×. Consistent with low-PF CT/phase/scale/boundary
+  sensitivity (~1° at 8.5 kvar ≈ 148 W), not proof of zero-grid charging.
+  Delta 3×50 µF ideal Q −7176 var at 390.2 V vs observed −8491 var
+  (implied ~59.2 µF including other paths); reactive bank cannot supply
+  net real energy. No values corrected.
+- **Energy:** over 616.4 s SOFAR reports battery +17.12 Wh (V×I ~17.77 Wh),
+  inverter draw 14.83 Wh, 0x04AF system load 12.57 Wh, PCC import 27.39 Wh,
+  PV 0 Wh; AC partition closes (inv−pcc−0x04AF −0.025 W). Emonio overlap
+  energy 1.59 Wh cannot supply inverter draw 7.45 Wh + load 6.18 Wh; no net
+  energy gain established. Proposed next decisive experiment: read-only
+  synchronized calibrated 3-phase AC at CHINT/GRID boundary + Emonio P3 +
+  receive-only native CHINT + calibrated DC battery shunt + transformer/DC
+  branch measurement during a settled hold, with optional separately
+  authorized reset/low-vs-trigger reproducibility test. No writes/restarts/
+  DC changes were made. Follow-up 20:38:17–20:53:39 UTC (1,201 cycles, no new
+  commands) confirmed SOFAR `+100 W` tracking persisted ~25.9 min total
+  (battery 100, inverter −88.1, PCC −161.2 W, PV 0), while Emonio indicated
+  active drifted from ~19–20 W to ~50–75 W (one 482.66 W VALID outlier)
+  without any SOFAR/register change—additional evidence that the low-PF
+  Emonio active display is not a stable state/gain indicator.
+
 ## Matched-feedback review and battery converter channel state machine (2026-12-23)
 
 Review report: [`docs/research/sofar_feedback_findings.md`](../docs/research/sofar_feedback_findings.md);

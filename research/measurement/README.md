@@ -28,6 +28,7 @@ under `.private-evidence/` (ignored by Git).
 | `analyze_channel_transition.py` | Offline ARI channel-state transition evidence: extracts zero-PV low-pinned vs Blo-tracking intervals/request bracket from preserved 2026-12-22 manual bundles, representative transition indicators, and separates current DC-supported bundle; synthetic test `test_channel_transition.py` | Preserved `latest-manual-experiments-20261222T20261222T175123Z`, `...182332Z-post-edad858` (and optional `ari-dc-supported-20261223T1635Z-1645Z`); no live access |
 | `sofar_matched_feedback.py` | Reviewed restricted matched-feedback model (phase products→regulator), exact synthetic counts/bus checks and `--repo` dynamic simulator validation; regression test `test_sofar_matched_feedback.py` | Repository `research/models/simulate_ds_passive.py`; no private evidence required for tests |
 | `analyze_ds_regulation_regions.py` | Offline DS `87BA5`/`88507` sign-region math: exact closed forms, 70/441 decomposition (40 strict + 30 boundary), `3BD@16` sensitivity, Passive `Blo=50/100/200/Bup=400` control sweep, and conditional map of preserved ARI/Labor windows onto `x=3B7@00` proxy regions; synthetic test `test_ds_regulation_regions.py` | Same preserved historical/current bundles as above plus documented Labor Phase C means; optional private read only, no live database/device/network access |
+| `analyze_favourable_charging_20261223.py` | Read-only 2026-12-23 ~20:31 UTC ARI favourable-charging case analyzer: observation settled metrics/energy, full command/aux transitions, Emonio P3 recording overlap and low-PF phase-angle/scale check, identical `-100/100/400` history (12 tracked vs 3 low-branch 2026-12-22 intervals + observation), context PV transition/zero-PV windows, selected historical comparisons and sanitized JSON/CSV outputs; synthetic test `test_favourable_charging_20261223.py` | Private `observation-20261223T2031Z-ari-favourable-charging` and `observation-20261223T2031Z-ari-context-1500Z-1945Z` bundles plus earlier preserved Dec19/21/22/23 bundles; no device/network access |
 
 
 Every script accepts explicit paths:
@@ -72,6 +73,9 @@ python3 research/measurement/test_ds_regulation_regions.py
 python3 research/measurement/analyze_channel_transition.py \
   --evidence-root .private-evidence --output /tmp/research-output/channel-transition.json
 python3 research/measurement/test_channel_transition.py
+python3 research/measurement/analyze_favourable_charging_20261223.py \
+  --evidence-root .private-evidence --output-dir /tmp/research-output/favourable-charging
+python3 research/measurement/test_favourable_charging_20261223.py
 python3 research/measurement/test_sofar_matched_feedback.py
 python3 research/models/simulate_ds_passive.py --channel-state
 ```
