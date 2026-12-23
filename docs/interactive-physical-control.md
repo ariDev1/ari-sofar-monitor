@@ -1973,7 +1973,10 @@ restoration or audit contracts.
   local desired state and never transmits. The header and mode card keep the
   verified active mode distinct from the desired selection and pending Apply.
   Unavailable actions are explained through the pending-action reason instead
-  of hiding offered modes.
+  of hiding offered modes. Mode-specific editor visibility follows the local
+  desired selection, not the verified mode: selecting Passive immediately shows
+  all three Passive fields from Self-use or Peak Shaving, never waits for Peak
+  Shaving threshold setup and never transmits a command by itself.
 * **Mode-specific settings:** Self-use shows a concise autonomous-operation
   description. Passive shows all three atomic `0x1187/6` settings together as
   `Grid power target (Gdes)`, `Battery minimum (Blo)` and `Maximum battery
@@ -2016,7 +2019,8 @@ restoration or audit contracts.
   restoration obligations remain visible.
 
 Focused browser coverage lives in
-`tests/test_control_operator_redesign_browser.py` along with the adapted
+`tests/test_control_operator_redesign_browser.py` and
+`tests/test_passive_controls_regression_browser.py` along with the adapted
 operator-header, control-progress, response-chart, interactive-control and
 Peak Shaving browser suites. No deployment, service restart, private
 configuration change or physical command is implied by this UI documentation
