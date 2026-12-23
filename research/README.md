@@ -29,6 +29,7 @@ Detailed topic conclusions, source maps and unresolved questions remain in
 - [Labor sustained charging energy balance](../docs/research/labor-sustained-charging-energy-balance.md)
 - [Labor Self-use R/C load and delta-capacitor experiment 2026-12-22](../docs/research/labor-selfuse-rc-load-experiment-20261222.md)
 - [Labor Self-use phase control and matched ARI zero-PV comparison 2026-12-22](../docs/research/labor-selfuse-phase-control-and-ari-comparison-20261222.md)
+- [Register `0x04AF` origin, control relevance and 2026-12-23 ARI DC-supported condition](../docs/research/register-0x04af-origin-control-relevance-20261223.md)
 - [ARI supported-command control authority 2026-12-22](../docs/research/ari-supported-command-control-authority-20261222.md)
 - [State-specific authority correction and V112351 migration reassessment (§9.22)](../docs/research/ari-labor-internal-power-regulation-dc-bus.md)
 - [ARI physical execution of the supervised 100 W charging preset 2026-12-22](../docs/research/ari-charging-preset-physical-execution-20261222.md) (historical report; also §9.24; presets removed in §9.27)

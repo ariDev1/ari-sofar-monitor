@@ -3,6 +3,61 @@
 This is a concise index of current conclusions; authoritative derivations,
 addresses and evidence classifications remain in `docs/research/`.
 
+## Register `0x04AF` origin, control relevance and current DC-supported ARI condition (2026-12-23)
+
+Full report: [`docs/research/register-0x04af-origin-control-relevance-20261223.md`](../docs/research/register-0x04af-origin-control-relevance-20261223.md).
+Read-only instruction-level trace in V120005/V112351 ARM plus preserved
+zero-PV and current 2026-12-23 DC-supported evidence resolves the open
+`0x04AF` question:
+
+- **Exact formula (both versions):** `raw_0x04AF = max(0, inverter_total_raw
+  - (PCC_L1_raw + PCC_L2_raw + PCC_L3_raw) + external_generation_raw)`, all
+  terms 10 W/LSB; signed 32-bit subtraction/addition, signed `<0 → 0` clamp,
+  stored as 16-bit non-negative word. V120 parser base `0x040016E8`/AC
+  source `0x040016F0` (equation `0x25F5C..0x25F6C`, store `P+0x60` = `0x04001748`);
+  V112 parser base `0x04002DF8`/AC source `0x04002E00` (equation
+  `0x24B5C..0x24B70`, store `P+0x5E` = `0x04002E56`). V120 sums the full
+  signed 32-bit sum of reported signed-16 PCC phase words; V112 subtracts a
+  signed-16 PCC total from raw 32-bit phase fields divided once by 10
+  (quantization/truncation-order difference only; same sign/clamp law).
+  `0x04AE` is the external-generation register, **not** PV1/PV2 DC input.
+  Negative intermediates exist transiently in registers and are clamped before
+  storage; no signed negative `0x04AF` is preserved or reported.
+- **Control relevance:** `0x04AF` is read only by AC response construction and
+  LCD display/formatting (`0x9410` V120, `0x9882` V112), not by DS battery
+  regulation `0x87BA5/0x88507`, DM active-power/grid limits or the allocator.
+  V120 Self-use mode-0 `0x15A2` reads the source fields `0x0485/0x0488/0x04AE`
+  directly in an unproven conditional `Blo` cap; no path reads `0x04AF`.
+  `0x1069` PCC bias / `0x1062` CT ratio can shift reported PCC and therefore
+  `0x04AF` inversely without changing physical charging; `0x1060` has no ARM
+  consumer and no setting makes `0x04AF` a charge controller.
+- **Historical ARI/Labor difference:** the 129.34 W battery difference equals
+  the 133.57 W inverter AC sign/magnitude difference plus a 4.23 W residual
+  difference (`ΔP_bat = -ΔP_inv + ΔResidual`). ARI `0x04AF` 75.41 W is
+  `max(0, +73.93 - (-0.27))`; Labor Phase C unclamped `-60.20 W` clamps to 0.
+  The 0x04AF gap is a reporting consequence, not an energy source or control
+  cause. Historical ~72–75 W ARI Passive `0x04AF` is likewise the
+  `inverter - PCC` residual (e.g. 100 W state: `-83.86 - (-155.78) = +71.92 W`).
+  DC-bus gap (~671 vs 692 V) is not causal: ARI was at 671 V while discharging
+  historically and charges +200 W at 672 V now.
+- **Current temporary 200 W DC-supported ARI condition:** preserved private
+  read-only window `.private-evidence/ari-dc-supported-20261223T1635Z-1645Z`
+  (16:35–16:45 UTC, 785 cycles): PV1 187.82 W (PV2 0), battery +200.00 W
+  (V×I 204.55 W, 401.43 V, 0.51 A, SOC 69.7), inverter AC -17.01 W, PCC
+  -91.73 W, `0x04AF` 74.69 W, external `0x04AE` 0, LOAD/EPS 233.15 W,
+  DC bus 672.12 V; DC balance `187.8 PV + 17.0 AC rectifier ≈ 204.8 W` vs
+  204.55 W battery V×I (residual -0.28 W; P-word residual -4.83 W).
+  `0x04AF` stayed ~75 W despite battery changing from -51.7 W historical
+  zero-PV discharge to +200 W current charge, proving it measures neither DC
+  input nor battery charging. The DC supply is accounted for separately and
+  must remain connected until an alternative is identified and the operator
+  authorizes removal. Recommended next steps: keep DC connected; read-only
+  synchronized independent metering (AC/PCC, native CHINT, DC input and battery
+  shunts); one supervised authorized DC-supported Passive `Blo=100`
+  interaction test; optionally safe AC-load/phase investigation; later
+  zero-PV validation with independent energy balance only after a viable
+  solution and explicit operator authorization.
+
 ## Control restriction audit (2026-12-23)
 
 Read-only audit of baseline `4fd87f7` across Viewer → `computePendingPlan()`/
@@ -362,8 +417,11 @@ analyzer `research/measurement/analyze_labor_mode4_physical.py`.
 
 ## Open questions / next decisive evidence
 
-1. `0x04AF` internal firmware source: confirm whether it is derived/clamped
-   from inverter/PCC powers or an independent boundary measurement.
+1. ~~`0x04AF` internal firmware source~~ **Resolved 2026-12-23:** it is the
+   derived/clamped `max(0, inverter_total - PCC_phase_sum +
+   external_generation)` reporting residual, not an independent boundary or
+   whole-house load measurement and not a control input; see
+   `docs/research/register-0x04af-origin-control-relevance-20261223.md`.
 2. Runtime internal `3B7/3BD/3C4/3C5/3C6/3DF/3DE/3E8/3E9` states and channel
    labels are not in Modbus telemetry; runtime capture or manufacturer
    definition is required for causal uniqueness.

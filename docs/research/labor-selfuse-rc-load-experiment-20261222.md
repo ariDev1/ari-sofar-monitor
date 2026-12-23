@@ -585,8 +585,11 @@ Thus `0x04AF` does not equal the external resistive load, does not subtract the
 ~57 W no-load contribution, and clamps negative values to zero; however its
 **change** across Phase A→B (+119 W) is close to the measured ~120 W added
 load and better than the 90 W absolute `0x0504` reading. This is an observed
-arithmetic relation; the exact internal firmware equation for `0x04AF`
-remains unproven (consistent with the prior §9.17 caveat).
+arithmetic relation; at the time of this analysis the exact internal firmware
+equation was not yet traced. **Resolved 2026-12-23:** the exact equation is
+now traced in both firmwares as `max(0, inverter_total - PCC_phase_sum +
+external_generation)`; see
+[`register-0x04af-origin-control-relevance-20261223.md`](register-0x04af-origin-control-relevance-20261223.md).
 
 ### D. Battery-power change when capacitors are reconnected
 
@@ -816,17 +819,20 @@ measured consumption.
 
 **Observed behavior vs inferred internal state.**
 
-1. **`0x04AF` system-load partition/clamping (unconfirmed internal equation).**
-   Observed relation across all phases: `0x04AF` equals `max(0, inverter total
-   − PCC total)` in mean and within 10 W quantisation in 98.7% baseline cycles
-   and 100% Phase C cycles; Phase B mean is exactly `inverter−PCC` (176.72 W);
-   Phase A mean is 57.23 W vs 57.02 W. When `inverter−PCC` is negative
-   (baseline mean −10.17 W, Phase C −60.20 W), `0x04AF` reads 0 W. This
-   directly supports the prior inference that `0x04AF` is a clamped/partitioned
-   system-load variable rather than resistive LOAD/EPS; it does not prove the
-   exact internal firmware register/formula. It also explains why `0x04AF`
-   failed to represent the 90 W `0x0504` load in Phase B and read zero in
-   capacitor-connected charging Phase C.
+1. **`0x04AF` system-load partition/clamping (internal equation resolved
+   2026-12-23).** Observed relation across all phases: `0x04AF` equals
+   `max(0, inverter total − PCC total)` in mean and within 10 W quantisation in
+   98.7% baseline cycles and 100% Phase C cycles; Phase B mean is exactly
+   `inverter−PCC` (176.72 W); Phase A mean is 57.23 W vs 57.02 W. When
+   `inverter−PCC` is negative (baseline mean −10.17 W, Phase C −60.20 W),
+   `0x04AF` reads 0 W. This directly supports the prior inference that `0x04AF`
+   is a clamped/partitioned system-load variable rather than resistive
+   LOAD/EPS. The later static trace in
+   [`register-0x04af-origin-control-relevance-20261223.md`](register-0x04af-origin-control-relevance-20261223.md)
+   confirms the exact formula `max(0, inverter_total - PCC_phase_sum +
+   external_generation)` in both V120005 and V112351; it also explains why
+   `0x04AF` failed to represent the 90 W `0x0504` load in Phase B and read zero
+   in capacitor-connected charging Phase C.
 2. **Hidden converter/channel allocation and minimum thresholds.** §9.18
    documented `bit9`/`bit7/F15E` helper override paths (upper/lower bound
    ±22,000, per-channel `F146/F14E`, F26 hysteresis), derating factor

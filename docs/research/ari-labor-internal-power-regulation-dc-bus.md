@@ -4833,7 +4833,11 @@ Two verified data relations sharply constrain interpretation:
    negative on every cycle and is either clamped/unsigned or represents a
    different internal boundary. This is a verified arithmetic pattern, not
    yet a proven firmware equation; the mapping of Modbus `0x04AF` to an
-   internal DS/DM variable was not traced in this pass.
+   internal DS/DM variable was not traced in this pass. **Resolved
+   2026-12-23:** the exact ARM equation is `max(0, inverter_total -
+   PCC_phase_sum + external_generation)` in both V120005 and V112351, with
+   zero clamp before the 16-bit store and no control consumer; see
+   [`register-0x04af-origin-control-relevance-20261223.md`](register-0x04af-origin-control-relevance-20261223.md).
 2. **The 94.8 W difference decomposes almost entirely into the `0x04AF`/PCC
    partition, not into battery or inverter AC total.** With raw sign
    convention, `inverter_raw` differs by only `−0.383 W`; the reported
@@ -4872,7 +4876,8 @@ reflected in the cross-document note below.
 1. **Reported PCC/system-load partition and CHINT/`p45A` path differences**
    — strongly supported by the exact ARI identity, the Labor zero clamp and
    the 10 W/500-sample mixing/quantisation chain; mechanism inside `0x04AF`
-   not yet statically traced.
+   was not yet statically traced at this pass (resolved 2026-12-23 in
+   [`register-0x04af-origin-control-relevance-20261223.md`](register-0x04af-origin-control-relevance-20261223.md)).
 2. **Phase-angle/current/CT/meter-ratio boundary difference in a large
    reactive-current regime** — supported by ~1° phase-angle and ~13 %
    current differences; requires synchronized CHINT/native/independent meter

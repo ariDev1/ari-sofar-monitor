@@ -50,6 +50,41 @@ publication; both RS485 gateways remain running.
   limits were preserved. This handover commit adds documentation/tooling only;
   it does not deploy or restart anything on ARI.
 
+## 1b. Current temporary ARI DC-supported operating condition (2026-12-23)
+
+- **Operator context / electrical condition:** ARI (SOFAR HYD 10KTL-3PH,
+  V120005, protocol 01.36, permanently connected delta capacitors on AC LOAD)
+  currently has approximately **200 W constant external DC input** connected
+  to the PV input to maintain battery charging. This supply must remain
+  connected until a viable alternative charging solution is identified and the
+  operator authorizes removal. Do not request removal, issue inverter commands
+  or change configuration as part of this research condition.
+- **Preserved current evidence:** bounded read-only production window exported
+  privately to `.private-evidence/ari-dc-supported-20261223T1635Z-1645Z`
+  (2026-12-23 16:35–16:45 UTC, 785 cycles, SHA-256 manifest). This is
+  DC-supported data and must never be combined with historical zero-PV
+  datasets without explicitly accounting for the ~188 W PV1 DC term.
+- **Measured DC-supported state (means):** PV1 187.82 W (PV2 0), battery
+  +200.00 W (V×I 204.55 W, 401.43 V, 0.51 A, SOC 69.7 %), inverter AC
+  −17.01 W, PCC active −91.73 W, reported system load `0x04AF` 74.69 W,
+  external generation `0x04AE` 0, LOAD/EPS 233.15 W, DC bus 672.12 V.
+  DC balance `187.8 PV + 17.0 AC rectifier ≈ 204.8 W` matches battery V×I
+  204.55 W (V×I residual −0.28 W; P-word residual −4.83 W).
+- **New static/measured `0x04AF` result:** `0x04AF` is exactly the derived
+  reporting residual `max(0, inverter_total - PCC_phase_sum +
+  external_generation)` in both V120005 and V112351, read only by AC response
+  building and LCD formatting, with no battery/PCC/allocator control consumer.
+  Full trace, evidence and recommendations:
+  `docs/research/register-0x04af-origin-control-relevance-20261223.md` and
+  `research/CONCLUSIONS.md`. `0x04AF` stayed ~75 W across historical zero-PV
+  discharge (−51.7 W battery) and current DC-supported +200 W battery charging,
+  so it is not a physical load/DC-input/battery-charge control signal.
+- **Next work with DC connected:** read-only synchronized independent metering
+  (AC/PCC, native CHINT, DC input and battery shunts), and only under separate
+  explicit authorization one supervised Passive `Blo=100 W/Bup=400 W/Gdes=0`
+  interaction test with exact restoration; later zero-PV validation only after
+  a viable solution is identified and DC removal is explicitly authorized.
+
 ## 2. Workstation-specific configuration / EMS / commissioning checklist for ARI
 
 These are sanitized field-level checks; do not copy private config files,
@@ -112,7 +147,9 @@ tokens, absolute paths, serials or network details into Git.
   and persistent threshold writing/restoration remains gated/untested.
 - Need independent calibrated AC/PCC and DC battery metering to resolve energy
   balance, restoration-transient cause, LCD label mapping and low-power
-  state-dependent behavior.
+  state-dependent behavior. ARI currently remains on the temporary ~200 W
+  external DC input described in §1b; do not remove it or fold its energy into
+  historical zero-PV comparisons.
 - Do not enable `0x1130/4` writes, classification-B acceptance, extended
   ten-word Passive, UBS, watchdog, feed-in mode2, TOU/timed modes or firmware
   migration without separate decisions/evidence.
