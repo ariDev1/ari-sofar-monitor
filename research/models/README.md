@@ -48,7 +48,12 @@ helper array-sum path with the verified `F146/F14E` loop/gating and
   1/2 or 5/sub1; `3BD@18` = unfiltered sum for states 3/4 or 5/sub2.
   `F146[i]=max(3C5@04*EF00[i],0.001)`; helper array path exact `F14E` rewrite
   and `bit7/F15E[r]` summation/cap rules; helper default sources `U/L`,
-  `±3E6/3E5@08`, `0`, or `+22000` by flag order.
+  `±3E6/3E5@08`, `0`, or `+22000` by flag order. 2026-12-23 channel-state
+  extension exposes individual F146/F15E/bit7 slot contributions,
+  `F146`/EF00 scaling, reciprocal reference `F45A/F41A =
+  F248*F2D6/max(EF00,1)` and a synthetic alternative-path→default transition
+  scenario (`--channel-state`); all are synthetic scenarios, not runtime
+  hidden-state measurements.
 - **Allocator/downstream:** V120 `876AA` / V112 `87BEB` written limits
   `3CF/3CE@26/@28` from `final_arg` and offset `3C2@3A/22`, special ±22,000
   branch, per-channel state 3/4 processing and structural channel-share
@@ -80,6 +85,7 @@ python3 research/models/simulate_ds_passive.py --extended
 python3 research/models/simulate_ds_passive.py --active-feedback
 python3 research/models/simulate_ds_passive.py --passive-minimum
 python3 research/models/simulate_ds_passive.py --self-use
+python3 research/models/simulate_ds_passive.py --channel-state
 python3 research/models/test_ds_passive_invariants.py
 python3 research/models/test_selfuse_invariants.py
 python3 research/models/adaptive_ems_controller.py --scenarios

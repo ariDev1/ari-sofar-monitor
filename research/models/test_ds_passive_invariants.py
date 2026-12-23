@@ -122,6 +122,62 @@ class TestHelperBounds(unittest.TestCase):
         self.assertEqual(m.populate_f146(2.0, [10.0, -5.0, 0.0, 3.0]),
                          [20.0, 0.001, 0.001, 6.0])
 
+    def test_channel_state_f146_individual_and_f15e_matrix(self):
+        # F146 individual contributions and floor from EF00*3C5@04.
+        r = m.f146_individual_contributions(2.0, [10.0, -5.0, 0.0, 3.0])
+        self.assertEqual(r['f146'], [20.0, 0.001, 0.001, 6.0])
+        self.assertEqual(r['total'], 26.002)
+        self.assertEqual(r['floor_indices'], [1, 2])
+        # Exact F15E/bit7/F14E per-slot contributions.
+        f146 = [12.5, 7.5, 5.0, 2.5]
+        a = m.array_path_contributions(f146, [1, 0, 0, 0], 0, 50.0, 0.0)
+        self.assertTrue(a['path_selected'])
+        self.assertEqual(a['contributions_by_index'], [12.5, 50.0, 0.0, 0.0])
+        self.assertEqual(a['sources'], ['F146', 'F14E', 'skipped', 'skipped'])
+        b = m.array_path_contributions(f146, [1, 1, 0, 0], 0, 50.0, 0.0)
+        self.assertEqual(b['total_lower'], 20.0)
+        c = m.array_path_contributions(f146, [0, 0, 1, 0], 0, 50.0, 0.0)
+        self.assertFalse(c['path_selected'])
+        d = m.array_path_contributions(f146, [1, 0, 1, 0], 0, 0.5, 20.0,
+                                       [9.0, 9.0, 9.0, 9.0])
+        # F14E[0]=max(20-7.5,0)=12.5; F14E[1]=max(20-12.5,0)=7.5; r2 F146 added.
+        self.assertEqual(d['updated_f14e'], [12.5, 7.5, 9.0, 9.0])
+        self.assertEqual(d['contributions_by_index'], [12.5, 7.5, 5.0, 0.0])
+        # bit7=1 sums all four F146 regardless F15E; cap applies in helper.
+        e = m.array_path_contributions(f146, [0, 0, 0, 0], 1, 50.0, 0.0)
+        self.assertEqual(e['total_lower'], 27.5)
+        self.assertEqual(e['sources'], ['F146'] * 4)
+
+    def test_channel_state_alternative_path_vs_default_and_ef00_scaling(self):
+        # Synthetic candidate switch: bit7 array path gives Blo-independent
+        # ~10 W, default U/L gives Blo tracking. Not a runtime-state claim.
+        for variant in ('v120', 'v112'):
+            s = m.State(f146=[2.5] * 4)
+            h = m.handler_v120 if variant == 'v120' else m.handler_v112
+            step = m.reg_v120 if variant == 'v120' else m.reg_v112
+            h(s, 400, 50, 0)
+            for _ in range(1200):
+                step(s, m.RegInput(), {'bit3c5_7': 1})
+            self.assertAlmostEqual(s.final_arg, -10.0, places=6)
+            h(s, 400, 100, 0)
+            for _ in range(1200):
+                step(s, m.RegInput(), {'bit3c5_7': 1})
+            self.assertAlmostEqual(s.final_arg, -10.0, places=6)
+            h(s, 400, 100, 0)
+            for _ in range(1200):
+                step(s, m.RegInput(), {})
+            self.assertAlmostEqual(s.final_arg, -100.0, places=6)
+            h(s, 400, 50, 0)
+            for _ in range(1200):
+                step(s, m.RegInput(), {})
+            self.assertAlmostEqual(s.final_arg, -50.0, places=6)
+        # EF00 scaling input changes F146 linearly; reciprocal reference uses
+        # max(EF00,1) denominator.
+        self.assertEqual(m.f146_individual_contributions(0.5, [20.0, 4.0])['f146'],
+                         [10.0, 2.0, 0.001, 0.001])
+        self.assertAlmostEqual(m.reciprocal_channel_reference(100.0, 0.5, 0.0), 50.0)
+        self.assertAlmostEqual(m.reciprocal_channel_reference(100.0, 0.5, 5.0), 10.0)
+
 
 class TestFactorUpdate(unittest.TestCase):
     def test_bypass_gate_forces_factor_one(self):

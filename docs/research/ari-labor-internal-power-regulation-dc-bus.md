@@ -7075,3 +7075,21 @@ ARI Passive `0/200/400` (+200 W) and Labor `0/50/400` (+44.33 W). Supported
 external EMS route: mode 3 Passive with reviewed `Blo=100` target and
 independent AC/DC metering; no config selector reproduces V112 internals;
 V112 migration remains NO-GO.
+
+**2026-12-23 battery converter channel state machine follow-up.** Further
+offline analysis of `F146/F15E/3C5@22 bit7/EF00` and downstream converter
+current requests is in
+[`battery-converter-channel-state-machine-20261223.md`](battery-converter-channel-state-machine-20261223.md)
+(analyzer/test `research/measurement/analyze_channel_transition.py`,
+`research/measurement/test_channel_transition.py`; model `--channel-state`).
+Key additions: exact F146 individual-slot formula/floor; asymmetric F15E
+selection/F14E rewrite; new ARM `2A96C` bit8-10 flag sources (bit8 from
+`0x20001059`; inspected builder does not set F15E/F15A bits 11-14); full
+verified allocator/channel-reference chain; preserved zero-PV ARI low branch
+4.631-27.826 W with non-triggering Blo up to 209 W and low→tracking triggers
+at Blo 250-350 W (one direct Blo240 tracking), reset across mode restore.
+Two hidden-state mechanisms remain consistent (bit7/F15E alternative helper
+path vs downstream channel-state/EF00/factor cap); no Modbus telemetry
+distinguishes them. Reviewed matched-feedback follow-up is in
+[`sofar_feedback_findings.md`](sofar_feedback_findings.md) and §10 of
+[`ds-regulation-sign-regions-20261223.md`](ds-regulation-sign-regions-20261223.md).

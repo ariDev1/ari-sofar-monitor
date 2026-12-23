@@ -98,6 +98,17 @@ publication; both RS485 gateways remain running.
   explicit authorization one supervised Passive `Blo=100 W/Bup=400 W/Gdes=0`
   interaction test with exact restoration; later zero-PV validation only after
   a viable solution is identified and DC removal is explicitly authorized.
+- **2026-12-23 channel-state follow-up:** [Battery converter channel
+  state machine](../../docs/research/battery-converter-channel-state-machine-20261223.md)
+  traces F146/F15E/3C5@22 bit7/EF00 and allocator→channel current-request
+  references; ARI zero-PV low branch is 4.6–27.8 W, non-triggering Blo up to
+  209 W, low→tracking triggers at Blo 250–350 W (one direct 240 W), reset at
+  mode0/restore; hidden bit7/F15E alternative path vs downstream
+  channel-state/EF00 cap remain indistinguishable in Modbus telemetry. The
+  reviewed matched-feedback contribution is corrected/integrated in
+  `docs/research/sofar_feedback_findings.md` and
+  `docs/research/ds-regulation-sign-regions-20261223.md` §10. Keep DC supply
+  connected; no physical command performed.
 - **2026-12-23 DS sign-region follow-up:** [DS regulation sign regions and
   internal variables](../../docs/research/ds-regulation-sign-regions-20261223.md)
   decomposes the 70/441 sign-difference points into 40 strict (`1<x/y<2`) and

@@ -41,6 +41,9 @@ RUN_TEST_MANUAL=0
 RUN_TEST_LABOR_MODE4=0
 RUN_TEST_SELFUSE_BRANCH=0
 RUN_TEST_REGIONS=0
+RUN_TEST_SOFAR_FEEDBACK=0
+RUN_TEST_CHANNEL_TRANSITION=0
+RUN_CHANNEL_EVIDENCE=0
 RUN_TEST_INVENTORY=0
 RUN_TEST_FIRMWARE=0
 RUN_TEST_COMPARE=0
@@ -80,6 +83,8 @@ enable_public() {
   RUN_TEST_LABOR_MODE4=1
   RUN_TEST_SELFUSE_BRANCH=1
   RUN_TEST_REGIONS=1
+  RUN_TEST_SOFAR_FEEDBACK=1
+  RUN_TEST_CHANNEL_TRANSITION=1
   RUN_TEST_INVENTORY=1
   RUN_TEST_FIRMWARE=1
   RUN_TEST_COMPARE=1
@@ -101,6 +106,7 @@ enable_all() {
   RUN_MANUAL=1
   RUN_ADAPTIVE_REPLAY=1
   RUN_LABOR_MODE4=1
+  RUN_CHANNEL_EVIDENCE=1
 }
 
 if [[ $# -eq 0 ]]; then
@@ -138,6 +144,9 @@ while [[ $# -gt 0 ]]; do
       RUN_TEST_LABOR_MODE4=1
       RUN_TEST_SELFUSE_BRANCH=1
       RUN_TEST_REGIONS=1
+      RUN_TEST_SOFAR_FEEDBACK=1
+      RUN_TEST_CHANNEL_TRANSITION=1
+      RUN_CHANNEL_EVIDENCE=1
       RUN_TEST_INVENTORY=1
       RUN_TEST_COMPARE=1
       RUN_MEASUREMENT_BASIC=1
@@ -153,6 +162,7 @@ while [[ $# -gt 0 ]]; do
       RUN_MANUAL=1
       RUN_ADAPTIVE_REPLAY=1
       RUN_LABOR_MODE4=1
+      RUN_CHANNEL_EVIDENCE=1
       ;;
     --firmware)
       COMPILE_ALL=1
@@ -236,6 +246,10 @@ if [[ "$MODE_CHANGED" = 1 ]]; then
         RUN_TEST_SELFUSE_BRANCH=1 ;;
       research/measurement/analyze_ds_regulation_regions.py|research/measurement/test_ds_regulation_regions.py)
         RUN_TEST_REGIONS=1 ;;
+      research/measurement/sofar_matched_feedback.py|research/measurement/test_sofar_matched_feedback.py)
+        RUN_TEST_SOFAR_FEEDBACK=1 ;;
+      research/measurement/analyze_channel_transition.py|research/measurement/test_channel_transition.py)
+        RUN_TEST_CHANNEL_TRANSITION=1; RUN_CHANNEL_EVIDENCE=1 ;;
       research/measurement/compare_grid_intervals.py|research/measurement/test_compare_grid_intervals.py)
         RUN_TEST_COMPARE=1
         ;;
@@ -266,6 +280,8 @@ if [ "$RUN_MODELS_DS" = 1 ]; then
   cmp "$TMP/minimum.txt" research/models/expected/passive_minimum_output.txt
   python3 research/models/simulate_ds_passive.py --self-use > "$TMP/selfuse.txt"
   cmp "$TMP/selfuse.txt" research/models/expected/selfuse_output.txt
+  python3 research/models/simulate_ds_passive.py --channel-state > "$TMP/channel_state.txt"
+  cmp "$TMP/channel_state.txt" research/models/expected/simulate_ds_passive_channel_state_output.txt
 fi
 
 if [ "$RUN_INVENTORY" = 1 ]; then
@@ -334,6 +350,12 @@ if [ "$RUN_TEST_SELFUSE_BRANCH" = 1 ]; then
 fi
 if [ "$RUN_TEST_REGIONS" = 1 ]; then
   PYTHONPYCACHEPREFIX="$TMP/pycache" python3 research/measurement/test_ds_regulation_regions.py
+fi
+if [ "$RUN_TEST_SOFAR_FEEDBACK" = 1 ]; then
+  PYTHONPYCACHEPREFIX="$TMP/pycache" python3 research/measurement/test_sofar_matched_feedback.py >/dev/null
+fi
+if [ "$RUN_TEST_CHANNEL_TRANSITION" = 1 ]; then
+  PYTHONPYCACHEPREFIX="$TMP/pycache" python3 research/measurement/test_channel_transition.py
 fi
 if [ "$RUN_TEST_INVENTORY" = 1 ]; then
   PYTHONPYCACHEPREFIX="$TMP/pycache" python3 research/measurement/test_control_restriction_inventory.py
@@ -439,6 +461,30 @@ print('  Labor R/C experiment reproducibility checks passed')
 PY2
   else
     echo "  skipped Labor R/C experiment: bundle not present"
+  fi
+fi
+
+if [ "$RUN_CHANNEL_EVIDENCE" = 1 ]; then
+  if [ -d "$EVIDENCE_ROOT/latest-manual-experiments-20261222T20261222T175123Z" ] && \
+     [ -d "$EVIDENCE_ROOT/latest-manual-experiments-20261222T20261222T182332Z-post-edad858" ]; then
+    echo "[channel-transition] Preserved-evidence ARI low-branch/tracking transition analysis"
+    python3 research/measurement/analyze_channel_transition.py \
+      --evidence-root "$EVIDENCE_ROOT" --output "$TMP/channel_transition.json" >/dev/null
+    python3 - "$TMP/channel_transition.json" <<'PYCH'
+import json, sys
+j = json.load(open(sys.argv[1]))
+br = j['dec22_transition_evidence']['request_bracket']
+assert br['max_low_pinned_blo_w'] == 209, br
+assert br['min_low_to_tracking_trigger_blo_w'] == 250, br
+assert br['low_pinned_count'] == 42, br
+assert len(j['dec22_transition_evidence']['same_session_transitions']) == 9, br
+dc = j['current_dc_supported_bundle']
+assert dc is None or (abs(dc['battery_power_w_mean_range'][0] - 200.0) < 0.01
+                      and abs(dc['pv1_power_w_mean'] - 187.82165605095543) < 0.1)
+print('  channel-transition evidence reproducibility checks passed')
+PYCH
+  else
+    echo "  skipped channel-transition evidence: 2026-12-22 bundles not present"
   fi
 fi
 

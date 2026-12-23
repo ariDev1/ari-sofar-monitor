@@ -1,0 +1,33 @@
+== BATTERY CONVERTER CHANNEL STATE / ALTERNATIVE PATH MODEL ==
+All values are synthetic scenarios; no runtime hidden state is measured.
+
+-- F146 individual contributions from 3C5@04 and EF00[0..3] --
+  scale= 1.00 EF00=[10.0, 5.0, 0.0, -5.0] -> F146=[10.0, 5.0, 0.001, 0.001] total=15.002 floor_idx=[2, 3]
+  scale= 2.00 EF00=[10.0, 5.0, 0.0, 3.0] -> F146=[20.0, 10.0, 0.001, 6.0] total=36.001 floor_idx=[2]
+  scale= 0.25 EF00=[12.5, 12.5, 12.5, 12.5] -> F146=[3.125, 3.125, 3.125, 3.125] total=12.500 floor_idx=[]
+  scale= 1.00 EF00=[12.5, 0.0, 0.0, 0.0] -> F146=[12.5, 0.001, 0.001, 0.001] total=12.503 floor_idx=[1, 2, 3]
+
+-- F15E / bit7 / F14E per-slot contributions (F146=[12.5,7.5,5,2.5]) --
+  bit7=1, L=50, arg=0                 selected=True contrib=[12.5, 7.5, 5.0, 2.5] sources=['F146', 'F146', 'F146', 'F146'] total=27.50 F14E=[50.0, 50.0, 50.0, 50.0]
+  F15E=[1,0,0,0], L=50, arg=0         selected=True contrib=[12.5, 50.0, 0.0, 0.0] sources=['F146', 'F14E', 'skipped', 'skipped'] total=62.50 F14E=[50.0, 50.0, 50.0, 50.0]
+  F15E=[1,1,0,0], L=50, arg=0         selected=True contrib=[12.5, 7.5, 0.0, 0.0] sources=['F146', 'F146', 'skipped', 'skipped'] total=20.00 F14E=[50.0, 50.0, 50.0, 50.0]
+  F15E=[1,1,1,1], L=50, arg=0         selected=True contrib=[12.5, 7.5, 5.0, 2.5] sources=['F146', 'F146', 'F146', 'F146'] total=27.50 F14E=[50.0, 50.0, 50.0, 50.0]
+  F15E=[0,0,1,0] (not path)           selected=False contrib=[50.0, 50.0, 5.0, 0.0] sources=['F14E', 'F14E', 'F146', 'skipped'] total=105.00 F14E=[50.0, 50.0, 50.0, 50.0]
+  F15E=[1,0,1,0], L=0.5, arg=20       selected=True contrib=[12.5, 7.5, 5.0, 0.0] sources=['F146', 'F14E', 'F146', 'skipped'] total=25.00 F14E=[12.5, 7.5, 3, 4]
+  F15E=[1,0,0,1], L=0.5, arg=20       selected=True contrib=[12.5, 7.5, 0.0, 2.5] sources=['F146', 'F14E', 'skipped', 'F146'] total=22.50 F14E=[12.5, 7.5, 3, 4]
+
+-- Synthetic pre/post alternative-path switch (F146=[2.5]*4) --
+  v120: bit7 pre Blo50=-10.00 Blo100=-10.00 | default post Blo100=-100.00 Blo50=-50.00
+  v112: bit7 pre Blo50=-10.00 Blo100=-10.00 | default post Blo100=-100.00 Blo50=-50.00
+
+-- EF00 scaling and reciprocal reference examples --
+  F248=100.0 F2D6=0.5 EF00=[0.0, 5.0, 10.0] -> reference=[50.0, 10.0, 5.0]
+  F248=50.0 F2D6=1.0 EF00=[12.5, 12.5] -> reference=[4.0, 4.0]
+
+-- Downstream channel eligibility and allocator pair --
+  states=[4, 4, 4, 4] active=[0, 1, 2, 3] share=12.50 structural_delivered=50.00
+  states=[4, 0, 0, 0] active=[0] share=12.50 structural_delivered=12.50
+  states=[3, 3, 0, 0] active=[0, 1] share=12.50 structural_delivered=25.00
+  final_arg= -50.0 offset=0 -> V120 charge_limit=-50.00 discharge_limit=440.00
+  final_arg= -10.0 offset=0 -> V120 charge_limit=-10.00 discharge_limit=440.00
+  final_arg=  50.0 offset=0 -> V120 charge_limit=-440.00 discharge_limit=50.00

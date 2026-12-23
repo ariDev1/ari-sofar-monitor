@@ -3,6 +3,57 @@
 This is a concise index of current conclusions; authoritative derivations,
 addresses and evidence classifications remain in `docs/research/`.
 
+## Matched-feedback review and battery converter channel state machine (2026-12-23)
+
+Review report: [`docs/research/sofar_feedback_findings.md`](../docs/research/sofar_feedback_findings.md);
+channel report: [`docs/research/battery-converter-channel-state-machine-20261223.md`](../docs/research/battery-converter-channel-state-machine-20261223.md);
+tests/model: `research/measurement/test_sofar_matched_feedback.py`,
+`research/measurement/analyze_channel_transition.py` / `test_channel_transition.py`,
+`research/models/simulate_ds_passive.py --channel-state`.
+
+- **Reviewed matched-feedback file corrected/clarified:** under restricted
+  Self-use baseline (Gdes=P4=P5=0, default flags, zero scale/offsets, shared
+  phase products X/S/A, common k in y only, common b>=0, no x correction),
+  `F120=clamp(x-2y120-b)`, `F112=clamp(2(x-y112)-b)`; with `k=b=0`, `F112>=0`
+  off-grid (cannot charge in this restricted model, not a general V112 claim);
+  with common k/b, `F120-F112<=-x`, so x>=0 excludes `F120>0>F112`. 27,951
+  combinations: reverse 13,520, same-positive 13,520; 120 dynamic cases match
+  simulator. **F146[i]=max(3C5@04*EF00[i],0.001)**; EF00 also denominator of
+  `F45A/F41A=F248*F2D6/max(EF00,1)`; both unexposed in Modbus telemetry.
+- **F15E/bit7 alternative path:** only `F15E[0]/[1]` select array path;
+  `bit7=1` sums all four F146 independent of Blo; F15E[0] alone combines
+  `F146[0] + L`; F15E[0/1] both combine `F146[0]+F146[1]`; entries 2/3 skipped
+  unless selected while path active; L<=0.9 rewrites only F14E[0/1]. New V120
+  ARM `2A96C` disassembly verified flag word `0x040003E6` bit8 (→3C5@22 bit7)
+  is set iff ARM byte `0x20001059` nonzero; bit9 from `[0x04000084+2]==0xB`;
+  bit10 from `[0x04000084+0x18]∈{0,4,5,6}` when that word zero; inspected
+  builder does not set bits11-14 (F15E/F15A likely zero absent another writer);
+  `0x20001059` writer/physical meaning unproven.
+- **Downstream limits→requests:** allocator `876AA/87BEB` writes signed
+  `3CF/3CE@26/28` (offset ±5/pass, special ±22000 branch); only channel state
+  3/4 enters body; per-channel helper `89571/891BC` counters/thresholds
+  25/170/200/300/440/780, factors/limits, reciprocal ref F45A/F41A;
+  V120 `91A02` bounds `3CF@24/@2A`, `91B0C` references from 3B9@1E,
+  EF00/EF40/EF48, bit13/14, F440; exact PWM/current conversion unproven.
+  `final_arg=-50` offset0 gives charge limit -50, so allocator alone does not
+  attenuate Blo to ~10 W.
+- **ARI transition evidence (reported):** zero-PV low branch 4.631-27.826 W
+  for Blo>=50; non-triggering Blo up to 209 W; low→tracking triggers at
+  Blo 250-350 W (one direct initial tracking at Blo240; 9 transitions;
+  Dec19 pre max136/trigger320); post-trigger 1:1 tracking down to 50 W; reset
+  across mode0/restore. Observable proxy: battery/inverter/PCC response
+  tracking ratio; SOC/temp/DC bus/readable BMS alarms/limits/operating state
+  unchanged; BMS realtime current transient unreliable; no direct Modbus
+  register for bit7/F15E/F146/EF00/channel state. Two consistent hidden-state
+  causes: alternative helper path (bit7/F15E/F146 ~10-28 W cleared at trigger)
+  vs default U/L (-Blo) with downstream channel-state/EF00/factor cap;
+  no unique attribution without internal capture/manufacturer definitions.
+- **Controls:** mode3 Passive + high Blo request (verified trigger lever,
+  separately authorized only); mode0/0/0 restore resets latch; Gdes below
+  threshold/Bup alone not trigger; Q/PF/feed-in/remote limits/UBS/0x1069 no
+  verified channel path; keep 200 W DC supply connected. Current DC Passive
+  0/200/400 (+200 W, PV1 187.8 W) is separate from zero-PV threshold evidence.
+
 ## V120005 vs V112351 DS regulation sign regions (2026-12-23)
 
 Full report: [`docs/research/ds-regulation-sign-regions-20261223.md`](../docs/research/ds-regulation-sign-regions-20261223.md);

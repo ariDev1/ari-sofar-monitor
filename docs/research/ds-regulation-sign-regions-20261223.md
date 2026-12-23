@@ -487,3 +487,55 @@ still connected and independent boundary metering.**
 - **Safety/scope:** no physical command, configuration/NVM/firmware change,
   service restart or DC removal performed. Any physical test requires separate
   owner authorization, exact readbacks, restoration and independent metering.
+
+
+## 10. Matched-feedback follow-up (reviewed external research)
+
+The independently contributed `research/measurement/sofar_matched_feedback.py`
+and `docs/research/sofar_feedback_findings.md` were reviewed against the
+simulator and corrected/clarified. Under an explicitly restricted baseline
+(Self-use mode 0, `Gdes=P4=P5=0`, default flags, zero scale and offsets,
+shared phase products with V120 signed `S=ΣP2_i` and V112
+`A=Σ|P2_i|`, common additive correction `k` in `y` only, common nonnegative
+`b`, and no firmware-specific correction added to `x`), the laws reduce to:
+
+```text
+x = q(X),  y120 = q(X - S + k),  y112 = q(X - A + k)
+F120 = clamp(x - 2*y120 - b, ±10000)
+F112 = clamp(2*(x - y112) - b, ±10000)
+```
+
+with monotone 10 W truncation `q`. Consequences (synthetic model, not a new
+physical calibration):
+
+- With `k=b=0`, `A>=0` implies `y112 <= x`, so **F112 >= 0** off-grid too;
+  this restricted Self-use baseline cannot generate a negative V112 argument.
+  This does **not** claim V112 cannot charge: Mode 3 Passive bounds, offsets,
+  scale, helper/factor state, `Z`, `b>0`, residual paths and plant lie outside
+  the baseline.
+- More generally `A>=S` implies `y120>=y112`, so `F120 - F112 <= -x` (before
+  symmetric clipping); for `x>=0`, even common nonzero `k,b` cannot produce
+  `F120>0>F112`. Variant-specific corrections/offsets/scale/feedback lie
+  outside this theorem, so it does not replace the full firmware law.
+- Exhaustive 27,951 zero-correction signed-phase combinations: zero yielded
+  `F120>0>F112`; `F120<0<F112` occurred 13,520 times and same-positive
+  13,520 times, with the remainder zero/boundary cases. 136,041 truncation
+  comparisons and 72,500 varied common-correction nonnegative-X cases passed.
+- 120 phase→packet→regulator dynamic cases match the repository simulator;
+  history replay from direct 50 W and 350→150→50 converges by pass 50 to
+  −50 W (default) or −10 W synthetic array flag; zero-offset allocator limits
+  for `F=-50/+50` are `[-50,+440]`/`[-440,+50]`. These are model consistency
+  results, not hardware validation.
+- Reported-residual means are +22.26 W (ARI zero-PV Self-use 09:25), +18.03 W
+  (Labor Phase C), −4.83 W (ARI DC Passive), −26.82 W (ARI DC Self-use);
+  ARI 08:47 zero-PV Self-use separately has +11.92 W. A constant correction
+  cannot zero all; Labor +18.03 W over 248.507 s = 4.48 kJ would require
+  ~18.7 mF equivalent bus capacitance for full collapse from 692.21 V to zero
+  at mean voltage—a scale check, not measured bus-storage attribution.
+- Historical ARI and Labor `x` proxy signs differ (+74 W vs −60 W); they are
+  not a matched pair. The earlier 70-point synthetic sign divergence remains a
+  model capability result, not proof of historical causality.
+
+Focused regression test: `research/measurement/test_sofar_matched_feedback.py`.
+See also the channel-state follow-up
+[`battery-converter-channel-state-machine-20261223.md`](battery-converter-channel-state-machine-20261223.md).

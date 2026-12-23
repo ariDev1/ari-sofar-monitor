@@ -270,6 +270,142 @@ def handler_v112(s: State, bup, blo, gdes, p4=0.0, p5=0.0, flag=1, f15a_nonzero=
         s.t_up = bup; s.t_lo = blo
     return s
 
+def f146_individual_contributions(scale_3c5_04: float, ef00: list[float]) -> dict:
+    """Per-channel F146 contributions from the verified population loop.
+
+    F146[i] = max(3C5@04 * EF00[i], 0.001).  The returned list preserves the
+    four channel slots; a non-positive EF00 entry becomes the 0.001 floor.
+    Units/physical identity of EF00[i] and 3C5@04 remain unproven; no arbitrary
+    calibration is applied here.
+    """
+    vals = (list(ef00) + [0.0] * 4)[:4]
+    contrib = [max(float(scale_3c5_04) * float(v), 0.001) for v in vals]
+    return {
+        'scale_3c5_04': float(scale_3c5_04),
+        'ef00': vals,
+        'f146': contrib,
+        'total': sum(contrib),
+        'floor_indices': [i for i, v in enumerate(vals)
+                          if max(float(scale_3c5_04) * float(v), 0.001) == 0.001],
+    }
+
+
+def array_path_contributions(f146: list[float], f15e, bit7: int,
+                             l_ramp: float, arg: float,
+                             f14e: list[float] | None = None) -> dict:
+    """Exact per-slot contributions in helper array path (0x8AF8C/0x8AF50).
+
+    Selection prerequisite (checked by caller): bit7 != 0 or F15E[0]/[1]
+    nonzero.  F14E[0..1] are rewritten only when L<=0.9 using max(arg -
+    F146[1-r], 0); when L>0.9 all four F14E are written with L.  Summation adds
+    F146[r] when bit7 or F15E[r] is nonzero; otherwise F14E[r] is added only
+    for r in {0,1}; r=2/3 are skipped unless bit7/F15E[r] selects them.
+    """
+    f15e4 = (list(f15e) + [0, 0, 0, 0])[:4]
+    f146_4 = (list(f146) + [0.0] * 4)[:4]
+    old_f14e = (list(f14e) if f14e is not None else [0.0] * 4)
+    old_f14e = (old_f14e + [0.0] * 4)[:4]
+    if l_ramp > 0.9:
+        updated = [float(l_ramp)] * 4
+    else:
+        updated = list(old_f14e)
+        for r in (0, 1):
+            updated[r] = max(float(arg) - f146_4[1 - r], 0.0)
+    contributions = []
+    for r in range(4):
+        if bit7 or f15e4[r]:
+            contributions.append(f146_4[r])
+        elif (r & 0xFFFE) == 0:
+            contributions.append(updated[r])
+        else:
+            contributions.append(0.0)
+    return {
+        'path_selected': bool(bit7 or f15e4[0] or f15e4[1]),
+        'updated_f14e': updated,
+        'contributions_by_index': contributions,
+        'sources': [('F146' if (bit7 or f15e4[r]) else
+                     ('F14E' if (r & 0xFFFE) == 0 else 'skipped'))
+                    for r in range(4)],
+        'total_lower': sum(contributions),
+    }
+
+
+def reciprocal_channel_reference(f248: float, f2d6: float,
+                                 ef00: float) -> float:
+    """Verified reciprocal reference form F45A/F41A = F248*F2D6/max(EF00,1)."""
+    return float(f248) * float(f2d6) / max(float(ef00), 1.0)
+
+
+def channel_state_transition_scenarios() -> None:
+    print('== BATTERY CONVERTER CHANNEL STATE / ALTERNATIVE PATH MODEL ==')
+    print('All values are synthetic scenarios; no runtime hidden state is measured.')
+    print('\n-- F146 individual contributions from 3C5@04 and EF00[0..3] --')
+    for scale, ef00 in [(1.0, [10.0, 5.0, 0.0, -5.0]),
+                        (2.0, [10.0, 5.0, 0.0, 3.0]),
+                        (0.25, [12.5, 12.5, 12.5, 12.5]),
+                        (1.0, [12.5, 0.0, 0.0, 0.0])]:
+        r = f146_individual_contributions(scale, ef00)
+        print(f'  scale={scale:>5.2f} EF00={ef00} -> F146={[round(x,3) for x in r["f146"]]} '
+              f'total={r["total"]:.3f} floor_idx={r["floor_indices"]}')
+    print('\n-- F15E / bit7 / F14E per-slot contributions (F146=[12.5,7.5,5,2.5]) --')
+    f146 = [12.5, 7.5, 5.0, 2.5]
+    scenarios = [
+        ('bit7=1, L=50, arg=0', dict(bit7=1, f15e=[0, 0, 0, 0], l_ramp=50, arg=0)),
+        ('F15E=[1,0,0,0], L=50, arg=0', dict(bit7=0, f15e=[1, 0, 0, 0], l_ramp=50, arg=0)),
+        ('F15E=[1,1,0,0], L=50, arg=0', dict(bit7=0, f15e=[1, 1, 0, 0], l_ramp=50, arg=0)),
+        ('F15E=[1,1,1,1], L=50, arg=0', dict(bit7=0, f15e=[1, 1, 1, 1], l_ramp=50, arg=0)),
+        ('F15E=[0,0,1,0] (not path)', dict(bit7=0, f15e=[0, 0, 1, 0], l_ramp=50, arg=0)),
+        ('F15E=[1,0,1,0], L=0.5, arg=20', dict(bit7=0, f15e=[1, 0, 1, 0], l_ramp=0.5, arg=20, f14e=[1, 2, 3, 4])),
+        ('F15E=[1,0,0,1], L=0.5, arg=20', dict(bit7=0, f15e=[1, 0, 0, 1], l_ramp=0.5, arg=20, f14e=[1, 2, 3, 4])),
+    ]
+    for name, kw in scenarios:
+        r = array_path_contributions(f146, kw['f15e'], kw['bit7'], kw['l_ramp'], kw['arg'], kw.get('f14e'))
+        print(f'  {name:<35} selected={r["path_selected"]} '
+              f'contrib={[round(x,2) for x in r["contributions_by_index"]]} '
+              f'sources={r["sources"]} total={r["total_lower"]:.2f} '
+              f'F14E={[round(x,2) for x in r["updated_f14e"]]}')
+    print('\n-- Synthetic pre/post alternative-path switch (F146=[2.5]*4) --')
+    for variant in ('v120', 'v112'):
+        s = State(f146=[2.5] * 4)
+        h = handler_v120 if variant == 'v120' else handler_v112
+        step = reg_v120 if variant == 'v120' else reg_v112
+        h(s, 400, 50, 0)
+        for _ in range(1200):
+            step(s, RegInput(), {'bit3c5_7': 1})
+        pre50 = s.final_arg
+        h(s, 400, 100, 0)
+        for _ in range(1200):
+            step(s, RegInput(), {'bit3c5_7': 1})
+        pre100 = s.final_arg
+        # Synthetic switch example: clear bit7 path at high request, then
+        # default U/L tracks Blo 100 and later 50.
+        h(s, 400, 100, 0)
+        for _ in range(1200):
+            step(s, RegInput(), {})
+        post100 = s.final_arg
+        h(s, 400, 50, 0)
+        for _ in range(1200):
+            step(s, RegInput(), {})
+        post50 = s.final_arg
+        print(f'  {variant}: bit7 pre Blo50={pre50:.2f} Blo100={pre100:.2f} | '
+              f'default post Blo100={post100:.2f} Blo50={post50:.2f}')
+    print('\n-- EF00 scaling and reciprocal reference examples --')
+    for f248, f2d6, ef00 in [(100.0, 0.5, [0.0, 5.0, 10.0]),
+                             (50.0, 1.0, [12.5, 12.5])]:
+        vals = [reciprocal_channel_reference(f248, f2d6, e) for e in ef00]
+        print(f'  F248={f248} F2D6={f2d6} EF00={ef00} -> reference={[round(x,3) for x in vals]}')
+    print('\n-- Downstream channel eligibility and allocator pair --')
+    for states in ([4, 4, 4, 4], [4, 0, 0, 0], [3, 3, 0, 0]):
+        c = channel_allocation_counterfactual(50.0, states, allocation_count=4)
+        print(f'  states={states} active={c["active_channel_indices"]} '
+              f'share={c["per_channel_share"]:.2f} structural_delivered={c["structural_delivered_estimate"]:.2f}')
+    for arg in (-50.0, -10.0, 50.0):
+        s = State()
+        lim = allocator_limits(s, 'v120', arg, {'b3b9_1e': -20})
+        print(f'  final_arg={arg:>6.1f} offset=0 -> V120 charge_limit={lim["charge_limit"]:.2f} '
+              f'discharge_limit={lim["discharge_limit"]:.2f}')
+
+
 # ---------------- helper bound filters (0x8AF8C / 0x8AF50) ----------------
 def helper_bounds(s: State, inp: float, variant: str, inp_fb: RegInput, flags: dict):
     """Verified V120 0x8AF8C / V112 0x8AF50 bound helper.
@@ -295,20 +431,10 @@ def helper_bounds(s: State, inp: float, variant: str, inp_fb: RegInput, flags: d
     if bit9:
         up = lo = 22000.0
     elif bit7 or f15e[0] or f15e[1]:
-        if s.l > 0.9:
-            s.f14e = [s.l, s.l, s.l, s.l]
-        else:
-            # loop processes r=0,1 ((r & 0xFFFE) == 0); index in F146 is 1-r
-            for r in (0, 1):
-                s.f14e[r] = max(inp - s.f146[1 - r], 0.0)
-        total = 0.0
-        for r in range(4):
-            if bit7 or f15e[r]:
-                total += s.f146[r]
-            elif (r & 0xFFFE) == 0:
-                total += s.f14e[r]
+        arr = array_path_contributions(s.f146, f15e, bit7, s.l, inp, s.f14e)
+        s.f14e = arr['updated_f14e']
         up = 22000.0
-        lo = min(total, 22000.0)
+        lo = min(arr['total_lower'], 22000.0)
     elif s.f26 != 0:
         up = lo = 0.0
     elif s.flag38 == 0 or s.flag3e9 != 0 or s.l > 0.9:
@@ -1402,6 +1528,9 @@ def selfuse_experiments():
 
 
 if __name__ == '__main__':
+    if '--channel-state' in sys.argv:
+        channel_state_transition_scenarios()
+        sys.exit(0)
     if '--self-use' in sys.argv:
         selfuse_experiments()
         sys.exit(0)
