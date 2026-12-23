@@ -1925,8 +1925,20 @@ the complete atomic four-word `0x1130/4` FC16 command, preserving the unchanged
 threshold from verified current state; partial writes remain impossible.
 Changed-field validation rejects missing, stale, contradictory or invalid
 values while retaining the verified Self-use prerequisite for physical writes.
-When verified Peak Shaving mode 4 is active, the panel displays
-`Switch to Self-use before changing thresholds.` and threshold Apply remains
-disabled; mode and threshold commands stay separate, and classification-B
-restoration continues to retain configured thresholds. See
+
+With Peak Shaving active and selected, edit either limit and choose
+**Update thresholds**. Confirm the displayed import and export values.
+This requires a class B session with persistent threshold and mode 0/4
+permission, three available experimental commands and the restoration reserve.
+Unchanged values cause no writes.
+
+The Viewer switches to Self-use, saves both limits, then returns to Peak
+Shaving. Each command requires its own review and matching readback. The
+Viewer sends `expected_session_id` and `expected_review_id` on Apply so a
+replacement review stops the sequence. No further command starts after
+30 seconds. Keep the workspace open until the result appears.
+
+On interruption, check the verified mode and thresholds before continuing.
+Self-use may remain active. **Restore & finish** retains saved class B limits.
+There is no automatic retry or rollback. For the original manual procedure see
 [Peak Shaving §9.32](research/peak-shaving-0x1130-mode4-20261222.md#12-932-independent-peak-shaving-threshold-editing-2026-12-23).

@@ -3511,22 +3511,26 @@ function renderSettings(payload, manual, session) {
       } else {
         peakReason = "Writes unavailable.";
       }
-    } else if (Number(verifiedMode) !== 0) {
-      peakReason = Number(verifiedMode) === 4
-        ? "Switch to Self-use before changing thresholds."
-        : "Switch to verified Self-use mode before applying thresholds.";
+    } else if (verifiedMode === 4) {
+      peakReason = selectedMode === 4 ? peakUpdateBlock(payload)
+        : "Select Peak Shaving to update its thresholds.";
+    } else if (verifiedMode !== 0) {
+      peakReason = "Switch to verified Self-use mode before applying thresholds.";
     }
+    const updating = verifiedMode === 4;
+    sameText(e.peakApply, updating ? "Update thresholds" : "Apply persistent settings");
+    const updateHint = "Self-use → save and verify both limits → Peak Shaving";
     e.peakApply.disabled = Boolean(peakReason);
-    e.peakApply.title = peakReason ||
-      "Apply both thresholds together in verified Self-use mode.";
+    e.peakApply.title = peakReason || (updating ? updateHint :
+      "Apply both thresholds together in verified Self-use mode.");
     if (e.peakStatus) {
       sameText(e.peakStatus, !peak.software_implemented
         ? "Not commissioned — threshold writes are not implemented."
-        : peakReason ||
+        : peakReason || (updating ? updateHint :
           "Supervised commissioning required — persistent thresholds apply only in verified Self-use mode; " +
           (restoration.mode_only_restore
             ? "restore returns to the original mode and retains them."
-            : "restore the original mode before restoring thresholds."));
+            : "restore the original mode before restoring thresholds.")));
       e.peakStatus.dataset.status = peakReason ? "unavailable" : "idle";
     }
     const lastApply = session?.last_apply || {};
@@ -5267,6 +5271,115 @@ async function runPhysicalSequence(values, label) {
   }
 }
 
+function peakUpdateBlock(payload) {
+  const manual = payload.manual_research || {};
+  const session = payload.session;
+  const scopes = payload.physical_command?.authorization?.allowed_commands || [];
+  const modes = scopes.find(s => s.kind === "operating_mode")?.allowed_values || [];
+  if (!session?.session_id || !session.peak_restoration_classification?.startsWith("B_") ||
+      !payload.peak_shaving_control?.physical_threshold_writes_available ||
+      !modes.includes(0) || !modes.includes(4)) {
+    return "Authorize persistent thresholds and Peak Shaving mode.";
+  }
+  const budget = manual.command_budget || manual.authorization;
+  if (!(budget?.commands_available_for_experiments >= 3)) {
+    return "Three experimental commands required, plus restoration reserve.";
+  }
+  return definitiveApplyBlock(payload, manual);
+}
+
+// Three independent reviewed commands. Never issue a compensating write
+// after an error, even if a previous step was verified.
+async function updateActivePeak(payload, limits) {
+  const {deviceId, generation} = state;
+  if (state.busy || !state.active || !deviceId || peakUpdateBlock(payload)) return;
+  const sessionId = payload.session.session_id;
+  const old = payload.session.current_verified_values;
+  const keys = PEAK_SHAVING_FIELDS.map(spec => spec.key);
+  if (old?.energy_storage_mode !== 4 || keys.some(k => !Number.isInteger(old[k]))) return;
+  if (keys.every(k => limits[k] === old[k])) {
+    state.message = "Thresholds unchanged. No write sent.";
+    render();
+    return;
+  }
+  const [buy, sell] = keys.map(k => limits[k]);
+  if (!window.confirm(`Switch to Self-use, save import ${buy} W and export ${sell} W, ` +
+      "verify both, then return to Peak Shaving? Limits persist after Restore & finish. " +
+      "A failure can leave Self-use active.")) return;
+
+  const steps = [
+    ["Self-use", {energy_storage_mode: 0}, 0x1110, [0]],
+    ["Save limits", limits, 0x1130, [0, buy, 0, sell]],
+    ["Peak Shaving", {energy_storage_mode: 4}, 0x1110, [4]],
+  ];
+  state.busy = true;
+  const phase = startOperation(deviceId, "Updating thresholds");
+  const deadline = performance.now() + 30000;
+  const expected = {...old};
+  const active = () => state.active && state.deviceId === deviceId &&
+    state.generation === generation && currentPayload()?.session?.session_id === sessionId;
+  function check(result) {
+    if (!active() || result.state?.session?.session_id !== sessionId) {
+      throw new Error("Session or device changed.");
+    }
+    applyControlResult(result);
+    if (result.request_status !== "success" || result.outcome_unknown) {
+      throw new Error(result.error_message || result.error_category || "Verify command outcome.");
+    }
+    const current = result.state.session.current_verified_values;
+    if (["energy_storage_mode", ...keys].some(k => current?.[k] !== expected[k])) {
+      throw new Error("Verified values changed.");
+    }
+  }
+  let stage;
+  let verified = false;
+  try {
+    for (const [index, [name, values, address, words]] of steps.entries()) {
+      stage = `${index + 1}/3 ${name}`;
+      state.message = stage;
+      render();
+      if (!active()) throw new Error("Control workspace changed.");
+      if (performance.now() > deadline) throw new Error("Update timed out.");
+      check(await interactiveControlPropose(deviceId, values, phase(stage)));
+      if (performance.now() > deadline) throw new Error("Update timed out.");
+      const response = await interactiveControlReview(deviceId, phase(stage));
+      check(response);
+      const review = response.review;
+      if (!review?.executable) throw new Error(reviewRefusalReason(response));
+      const command = review.commands?.[0];
+      if (!review.review_id || review.commands?.length !== 1 ||
+          command.register_address !== address ||
+          JSON.stringify(command.raw_encoded_words) !== JSON.stringify(words)) {
+        throw new Error("Reviewed command differs from confirmed update.");
+      }
+      if (performance.now() > deadline) throw new Error("Update timed out.");
+      const result = await interactiveControlApply(deviceId, phase(stage), {
+        expected_review_id: review.review_id, expected_session_id: sessionId,
+      });
+      Object.assign(expected, values);
+      check(result);
+      if (result.physical_transmission !== true || result.readback?.match !== true ||
+          result.readback.register_address !== address ||
+          JSON.stringify(result.readback.raw_words) !== JSON.stringify(words)) {
+        throw new Error("Readback unverified.");
+      }
+    }
+    verified = true;
+    state.modeDraft = null;
+    for (const k of keys) state.peakShavingDrafts[k] = null;
+    state.message = `Peak Shaving verified · import ${buy} W · export ${sell} W`;
+  } catch (error) {
+    if (state.deviceId === deviceId) {
+      state.message = `Stopped at ${stage} · ${error.message} Check mode and limits before Restore & finish.`;
+    }
+  } finally {
+    window.dispatchEvent(new CustomEvent("ari:control-command-completed", {
+      detail: {deviceId, verified},
+    }));
+    finishOperation(deviceId);
+  }
+}
+
 async function applyPeakShaving() {
   const payload = currentPayload();
   if (!payload) return;
@@ -5290,6 +5403,9 @@ async function applyPeakShaving() {
     }
     values[spec.key] = value;
     state.peakShavingDrafts[spec.key] = value;
+  }
+  if (verifiedActualMode(payload, payload.manual_research) === 4) {
+    return updateActivePeak(payload, values);
   }
   await runPhysicalSequence(values,
     `Persistent Peak Shaving Import limit ${values.peak_shaving_threshold_1_w} W / ` +

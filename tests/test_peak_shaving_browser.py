@@ -493,8 +493,9 @@ def test_passive_mode_precise_review_refusal_and_stale_peak_proposal_browser(
         service["stop"]()
 
 
+@pytest.mark.parametrize("replace_review", [False, True])
 def test_peak_shaving_independent_threshold_edits_and_active_mode_message_browser(
-        tmp_path):
+        tmp_path, replace_review):
     playwright = pytest.importorskip("playwright.sync_api")
     service = _start_control_service(tmp_path, with_template=True)
     _seed_energy_storage_mode(service["production"], service["home"].id, 0)
@@ -579,21 +580,49 @@ def test_peak_shaving_independent_threshold_edits_and_active_mode_message_browse
             assert fake.writes[-1] == (0x1110, [4])
             assert fake.registers[0x1110] == [4]
 
-            # Active Peak Shaving: concise explanation, inputs remain editable,
-            # and threshold Apply is disabled without transmitting anything.
-            page.wait_for_function("""() => (document.getElementById(
-                'control-peak-status')?.textContent || '').includes(
-                'Switch to Self-use before changing thresholds.')""",
-                timeout=5000)
-            peak = page.locator("#control-peak-shaving-block")
-            assert "Switch to Self-use before changing thresholds." in (
-                page.locator("#control-peak-status").inner_text())
-            assert page.locator("#control-peak-apply").is_disabled()
+            button = page.locator("#control-peak-apply")
+            assert button.inner_text() == "Update thresholds"
+            assert button.is_enabled(), button.get_attribute("title")
             assert first.is_enabled() and second.is_enabled()
+            before = list(fake.writes)
+            button.click()
+            assert fake.writes == before
             first.fill("110")
-            page.wait_for_timeout(200)
-            assert fake.writes[-1] == (0x1110, [4])
-            first.fill("100")
+            page.once("dialog", lambda dialog: dialog.dismiss())
+            button.click()
+            assert fake.writes == before
+            if replace_review:
+                # A second tab reviews the proposal after our review and
+                # before the threshold Apply reaches the command lock.
+                def compete(route):
+                    if fake.registers[0x1110] == [0]:
+                        assert route.request.post_data_json["expected_review_id"]
+                        response = page.request.post(
+                            route.request.url.rsplit("/", 1)[0] + "/review",
+                            data={})
+                        assert response.json()["review"]["executable"]
+                    route.continue_()
+                page.route("**/control/apply", compete)
+            page.once("dialog", lambda dialog: dialog.accept())
+            button.click()
+            page.wait_for_function("""() => /Stopped at|Peak Shaving verified/.test(
+                document.getElementById('control-message').textContent)""",
+                timeout=20000)
+            message = page.locator("#control-message").inner_text()
+            if replace_review:
+                assert "Stopped at 2/3" in message, message
+                assert "review changed" in message
+                assert fake.writes == before + [(0x1110, [0])]
+                assert fake.registers[0x1130] == [0, 100, 0, 300]
+                assert page.locator("#control-restore-finish").is_enabled()
+                assert errors == []
+                browser.close()
+                return
+            assert "Peak Shaving verified" in message, message
+            assert fake.writes[len(before):] == [
+                (0x1110, [0]), (0x1130, [0, 110, 0, 300]), (0x1110, [4])]
+            assert button.is_disabled()
+            assert "Three experimental" in button.get_attribute("title")
 
             # Classification-B restoration returns to Self-use and retains the
             # configured thresholds; no second threshold write occurs.
@@ -619,12 +648,15 @@ def test_peak_shaving_independent_threshold_edits_and_active_mode_message_browse
                 "peak_shaving_threshold_1_w": 200,
                 "peak_shaving_threshold_2_w": 200}
             assert restored["retained_threshold_values"] == {
-                "peak_shaving_threshold_1_w": 100,
+                "peak_shaving_threshold_1_w": 110,
                 "peak_shaving_threshold_2_w": 300}
             assert result["ended"]["request_status"] == "success"
             assert fake.writes == [
                 (0x1130, [0, 100, 0, 200]),
                 (0x1130, [0, 100, 0, 300]),
+                (0x1110, [4]),
+                (0x1110, [0]),
+                (0x1130, [0, 110, 0, 300]),
                 (0x1110, [4]),
                 (0x1110, [0])]
             assert not service["auth_path"].exists()

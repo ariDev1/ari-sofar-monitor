@@ -139,8 +139,8 @@ export const interactiveControlPropose = (id, values, trace) =>
   postJson(`${controlPath(id)}/propose`, {values}, trace);
 export const interactiveControlReview = (id, trace) =>
   postJson(`${controlPath(id)}/review`, {}, trace);
-export const interactiveControlApply = (id, trace) =>
-  postJson(`${controlPath(id)}/apply`, {}, trace);
+export const interactiveControlApply = (id, trace, guard = {}) =>
+  postJson(`${controlPath(id)}/apply`, guard, trace);
 export const interactiveControlRestore = (id, trace) =>
   postJson(`${controlPath(id)}/restore`, {}, trace);
 export const interactiveControlEnd = (id, body = {}, trace) =>

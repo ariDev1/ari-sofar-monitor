@@ -11522,6 +11522,17 @@ class InteractiveControlManager:
             if error is not None:
                 return {"request_status": "failure", "error_category": "session_or_control_error",
                         "error_message": str(error), "state": self.state(device_id)}
+            # A supervised multi-step client must never apply a different
+            # tab's replacement review. Compare under the same command lock
+            # as execution, before the ordinary fallback review path.
+            if isinstance(body, Mapping) and "expected_review_id" in body:
+                expected = body["expected_review_id"]
+                if (not expected or expected != (session.get("last_review") or {}).get("review_id")
+                        or body.get("expected_session_id") != session["session_id"]):
+                    return {"request_status": "failure", "physical_transmission": False,
+                            "error_category": "review_changed",
+                            "error_message": "Session or review changed. Review again.",
+                            "state": self.state(device_id)}
             if session.get("recovery_requires_reconciliation"):
                 return {"request_status": "failure",
                         "error_category": "recovered_session_restoration_only",
