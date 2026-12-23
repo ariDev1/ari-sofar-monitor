@@ -7,6 +7,24 @@ service restart, electrical change, DC-supply removal or operator-session
 interruption was performed by this investigation. Raw evidence and private
 configuration remain outside Git.
 
+> **Operator confirmation update (2026-12-23, after the initial report):**
+> The operator confirmed that the temporary 200 W external DC supply was
+> **physically disconnected** for the capacitor-only experiments, including
+> the 20:31 UTC observation. The current ARI experimental baseline is:
+> external DC supply physically disconnected; zero PV input; delta capacitors
+> connected to AC LOAD; normal grid-connected operation. Earlier DC-supported
+> experiments (reported PV1 ~188–193 W; preserved private bundles
+> `ari-dc-supported-20261223T1635Z-1645Z` and
+> `ari-dc-supported-selfuse-postrestore-20261223T1649Z-1657Z`) remain
+> separate historical evidence, are not part of this observation, and must
+> not be assumed to be the current connection state. The 20:31 zero DC/PV
+> input is now both **register-reported zero** and **operator-confirmed
+> physical disconnection**; those two evidence layers remain explicitly
+> distinguished below. The energy balance and hypotheses are updated
+> accordingly: the former external DC supply is closed as an unmeasured
+> source explanation for the 20:31 observation and must not be assumed
+> connected in future investigations.
+
 Related authoritative documents:
 
 - [ARI/Labor internal power regulation, DC-bus diagnostics and PCC/fallback review](ari-labor-internal-power-regulation-dc-bus.md)
@@ -88,25 +106,29 @@ marked where used. No measurement value was corrected or replaced.
    corresponds to only `1.59 Wh`, while SOFAR reports inverter AC draw
    `7.45 Wh` plus system load `6.18 Wh` = PCC import `13.63 Wh`, and battery
    charging `8.57 Wh` (reported; `V×I` ~`8.9 Wh`). Emonio's 1.59 Wh cannot
-   supply even the reported inverter AC draw, let alone load + battery,
-   without an unmeasured source or a large AC phase/scale/boundary error.
-   Reported PV1/PV2 are zero throughout the observation, but the physical
-   state of the previously connected external DC supply **requires operator
-   confirmation**; reported zero DC input is preserved separately and is not
-   treated as proof of physical disconnection.
+   supply even the reported inverter AC draw, let alone load + battery. The
+   operator has confirmed the temporary external 200 W DC supply was
+   physically disconnected for this observation, and reported PV1/PV2 are
+   zero; there is therefore no external DC source term in this balance. The
+   discrepancy must be explained by AC measurement phase/scale/boundary/
+   processing effects (or another unmeasured AC path), not by hidden DC
+   input. Register-reported zero input and operator-confirmed physical
+   disconnection are separately preserved evidence.
 6. **Energy accumulation in the settled window:** over `616.4 s` SOFAR
    reports battery energy `+17.12 Wh` (reported power; `V×I` ≈`+17.77 Wh`),
    inverter AC draw `14.83 Wh`, system load `12.57 Wh`, PCC import
-   `27.39 Wh`, PV `0 Wh`. The reported AC partition closes
+   `27.39 Wh`, PV `0 Wh`, with the external DC supply operator-confirmed
+   physically disconnected. The reported AC partition closes
    (`inverter − PCC − 0x04AF = −0.025 W` mean), so about `160 W` grid import
    supplies inverter draw `~87 W` plus reported system load `~73 W`; battery
    charging exceeds inverter AC draw by the `+13.4 W` residual. No source
    in the preserved evidence supplies free energy; the reactive capacitor
-   bank can only exchange reactive energy.
+   bank can only exchange reactive energy, and the former DC supply cannot
+   account for the residual because it was physically disconnected.
 7. **Ranked leading hypothesis for the "favourable" observation:** the
    ~19 W Emonio active indication is primarily a low-PF phase-angle/CT-scale
-   measurement effect (with possible boundary contribution from the
-   upstream transformer-fed branch), while the `+100 W` battery state itself
+   measurement effect (with possible AC boundary contribution from the
+   upstream measurement arrangement), while the `+100 W` battery state itself
    is a real SOFAR-reported tracked mode-3 state enabled by the preceding
    high-`Blo` trigger. The observation did not demonstrate net energy gain,
    zero-grid operation or a new inverter power-production mechanism.
@@ -152,7 +174,7 @@ is a derived reporting field, not an independent load meter.
 | Calculated PCC apparent / PF / \|Q\| | `7342.73 VA` / `0.0218` / `7340.99 var` | 810 | calculated from reported V and PCC I; reported Q/S/PF registers are raw zero/unavailable |
 | System load `0x04AF` | **+73.41 W** (60…90) | 810 | derived `max(0, inv − pcc_phase_sum + ext)`; reporting boundary |
 | LOAD/EPS reported total | `237.30 W` (230…240) | 810 | P2-derived reporting; L1/L2/L3 `98.01/79.22/60.07 W`; not independent |
-| PV1/PV2 reported | **0 W / 0 V / 0 A** all cycles | 810 | physical external DC supply state unconfirmed |
+| PV1/PV2 reported | **0 W / 0 V / 0 A** all cycles | 810 | register-reported zero; operator separately confirmed the temporary external DC supply was physically disconnected |
 | DC bus voltage | `672.87 V` (668.3…676.7) | 209 | stable; no midpoint imbalance seen in nearest internal snapshot |
 | Derived AC partition `inv − pcc − 0x04AF` | `−0.025 W` mean | 810 | reported stream internally coherent at reporting layer |
 | Derived residual `P_bat + P_inv − P_pv` | **+13.40 W** mean | 810 | `V×I` form `+17.19 W`; unresolved measurement/energy residual |
@@ -258,10 +280,16 @@ and schedule `0/0/0` at 20:03:34; the system then stayed low-branch for
   PV1 reported nonzero from `15:05:25.720 UTC` (190 W; voltage 342.2 V), mean
   `191.54 W` over 8,975 cycles for a reported `416.28 Wh` over the 2 h 10 m
   24 s interval, then **zero from `17:15:49.843 UTC`**; PV1 voltage stayed
-  nonzero until `17:16:50.843 UTC` and then read 0 V. The physical state of
-  the external DC supply during the 20:31 observation is not recorded by
-  telemetry and requires operator confirmation; this context is preserved
-  separately from the 20:31 reported PV = 0 W.
+  nonzero until `17:16:50.843 UTC` and then read 0 V. The operator has now
+  confirmed the temporary 200 W external DC supply was physically
+  disconnected for the capacitor-only experiments, including the 20:31 UTC
+  observation; the earlier 15:05–17:15 UTC DC-supported windows are preserved
+  as separate historical evidence. The reported zero from 17:15:49–17:16:50
+  UTC is consistent with removal before those zero-PV/capacitor-only tests,
+  but the exact physical disconnection instant is not inferred beyond the
+  reported transition and operator confirmation. The 20:31 register-reported
+  zero and the operator-confirmed physical disconnection remain distinct
+  evidence records.
 - **Mode-3 zero-PV tracking/low tests after PV1 fell to zero:** actual
   auxiliary mode readback switched to 3 at `17:16:01 UTC` (not present as a
   local audit mode command; panel/device or another actor; actual readback
@@ -320,6 +348,12 @@ register settings are not sufficient and that preceding trigger history /
 hidden channel state determines the outcome.
 
 ### 5.2 Other preserved successful and unsuccessful charging situations
+
+The 2026-12-23 16:35–16:45 and 16:49–16:56 UTC rows below are the earlier
+**historical DC-supported** bundles (reported PV1 ~188–193 W), preserved
+separately; they are not the current 20:31 baseline. The current baseline is
+operator-confirmed external DC supply physically disconnected, zero PV input,
+delta capacitors connected to AC LOAD, normal grid-connected operation.
 
 | Reference window | Mode / schedule | DC/PV context | bat W | inv W | PCC raw W | `0x04AF` W | Calc. S VA | Residual W |
 |---|---|---|---:|---:|---:|---:|---:|---:|
@@ -408,14 +442,16 @@ charging again required `~−150 W` PCC import and inverter draw.
    `49.997 Hz` (range 49.95–50.03 Hz), stable across observation and
    preceding low-branch interval; no grid event or fault occurred at the
    trigger. Emonio frequency ~49.97 Hz; voltage ratio to SOFAR ~1.001.
-9. **Actual DC input history:** reported PV1/PV2 *exactly zero* throughout
+9. **Actual DC input history:** reported PV1/PV2 are *exactly zero* throughout
    19:45–20:38; preserving context shows reported PV1 was ~190 W from
-   15:05:25 to 17:15:49, then zero (voltage zero from 17:16:50). Physical
-   external DC supply state during 20:31 is unconfirmed; reported zero is
-   retained separately. If physically disconnected/off, the energy source
-   for reported battery charging is AC grid through inverter draw (~87 W)
-   plus the unresolved residual; if physically delivering power, it is
-   unmeasured in reported PV registers and must be independently metered.
+   15:05:25 to 17:15:49, then zero (voltage zero from 17:16:50). The operator
+   confirmed the temporary 200 W external DC supply was physically
+   disconnected for the capacitor-only experiments, including the 20:31
+   observation. There is therefore no unmeasured external DC source term at
+   20:31; the energy source for reported battery charging is AC grid through
+   inverter draw (~87 W) plus the unresolved residual (measurement/reporting/
+   DC-bus balance), not the former DC supply. The historical DC-supported
+   windows remain separate evidence.
 10. **Internal firmware states capable of retaining conditions:** static
     firmware analysis already identified unexposed DS helper/factor/channel
     state (`3C5@22 bit7`, `F15E`, `F146/F14E`, `F154/F45A`, channel states
@@ -450,13 +486,15 @@ charging again required `~−150 W` PCC import and inverter draw.
    branch would require it to export ~139 W under the preserved sign
    convention, which is not established and is unlikely for an off/disconnected
    supply.
-4. **H4 — external DC supply physical state (unresolved, operator
-   confirmation required).** It was previously connected and reported ~190 W
-   until 17:15:49; reported PV is zero during observation. Its physical
-   state could change the energy source accounting but does not explain the
-   history-dependent battery/Blo tracking or the Emonio/SOFAR phase-angle
-   scale unless it adds a reactive path; do not infer physical disconnection
-   from zero registers and do not touch the supply.
+4. **H4 — external DC supply physical state: closed/eliminated for the
+   20:31 observation by operator confirmation.** The temporary 200 W supply
+   was physically disconnected for the capacitor-only experiments, including
+   20:31 UTC. It is not an unmeasured energy source explaining the residual
+   or the battery/PCC state; it also does not explain the history-dependent
+   battery/Blo tracking. Earlier 15:05–17:15 UTC DC-supported experiments are
+   separate historical evidence and must not be assumed connected in future
+   investigations. Any residual AC boundary contribution from an upstream
+   branch still requires metering, but no DC input term exists at 20:31.
 5. **H5 — battery/grid/DC-bus/SOC/temperature/limits (not discriminating).**
    These values are stable or unchanged across the 20:27:13 state change
    and across low/tracked Dec22 intervals; they do not separate outcomes.
@@ -474,7 +512,7 @@ charging again required `~−150 W` PCC import and inverter draw.
 | Total reactive | `−8701.7881 var` | SOFAR reported Q raw `0`/unsupported; est. `~7.34 kvar` from V×I | `atan(151.1358/8701.7881)=0.995°` |
 | Apparent / PF | `8701.8438 VA` / `0.0022` | SOFAR reported S raw `0`; est. ~7.3–7.4 kVA | `18.8642/8701.8438=0.002168`; `asin`/PF angle ~`89.876°` |
 | Phase active / current | L1 `+10.7795 W / 12.9875 A`; L2 `−5.3898 W / 12.8081 A`; L3 `+13.4744 W / 12.8741 A` | PCC currents ~`10.97/10.83/10.85 A` in telemetry near 20:31 | per-phase current ratio ~`1.18–1.20` at snapshot; ~`1.15` over recording overlap |
-| Device state | Passive 3; Gdes −100, Blo +100, Bup +400; battery +100 W; inverter AC −90 W; reported DC input 0 W | matches preserved telemetry/readbacks; physical DC supply unconfirmed | separate reported zero from physical confirmation |
+| Device state | Passive 3; Gdes −100, Blo +100, Bup +400; battery +100 W; inverter AC −90 W; reported DC input 0 W | matches preserved telemetry/readbacks; operator confirmed external DC supply physically disconnected | register-reported zero and operator-confirmed physical disconnection kept as separate evidence |
 
 ### 6.2 Preserved Emonio recording (20:33:08–20:39:42 UTC) and overlap
 
@@ -518,12 +556,16 @@ Observations:
 - **Boundary/processing:** Emonio P3 is upstream of both the experimental
   transformer-fed DC branch and the CHINT DTSU666/inverter GRID branch;
   SOFAR PCC is an inverter-reported processed quantity (Q/S/PF unsupported
-  raw zero; configured CT ratio 40 is not physical calibration proof). If
-  the transformer-fed branch is inactive/disconnected, boundary difference
-  should be small; explaining Emonio being 140 W lower solely by that branch
-  would require ~`−140 W` export from that branch, not established. A native
-  receive-only CHINT capture and synchronized independent meter are required
-  to assign the residual between meters/CTs/boundaries.
+  raw zero; configured CT ratio 40 is not physical calibration proof). The
+  operator confirmed the external DC supply was physically disconnected for
+  this capacitor-only observation, so no external DC delivered power enters
+  the Emonio sum. Any remaining AC boundary/transformer-path reactive or
+  standby contribution is not independently measured; explaining Emonio
+  being ~140 W lower solely by that branch would require ~`−140 W` export
+  from it under preserved signs, which is not established and is inconsistent
+  with an unpowered DC supply. A native receive-only CHINT capture and
+  synchronized independent meter are required to assign the residual between
+  meters/CTs/AC boundaries.
 - **Harmonics/sampling/filtering/firmware:** not separable from the preserved
   register/CSV data; SOFAR active is 10 W quantised (one step ~6% of 160 W,
   too small alone for 140–151 W), sequential block timing (~0.1–0.4 s) and
@@ -565,7 +607,7 @@ unresolved.
 | Inverter AC at Blo100 | ~`−75…−90 W` | ~`−1…+10 W` | Yes (coupled) |
 | PCC raw at Blo100 | ~`−150…−160 W` | ~`−55…−60 W` | Yes (coupled) |
 | PCC current / calculated S | ~`7.6–11.0 A` / `5.25–7.4 kVA` (load/voltage/reactive path dependent) | ~`7.3–11.0 A` / similar range | **No** (reactive regime present in both) |
-| PV reported | 0 W (external DC supply historical off/zero) | 0 W | No (physical state unconfirmed) |
+| PV reported / external DC supply | 0 W; operator-confirmed physically disconnected (register zero separate) | 0 W; same confirmed baseline | No (no DC source term; not assumed connected) |
 | DC bus | ~675–678 V today; ~672–674 V Dec23 zero-PV | ~674–676 V | No |
 | Battery V / current / SOC / temp / limits | ~400 V / 0.26 A / 70 % / 7 °C / 2.66 A limit | same during low branch | No |
 | Grid V / frequency | 225/223/226 V, 50.00 Hz | same | No |
@@ -579,18 +621,23 @@ an instruction to modify the active session. It uses only existing Passive
 mode/schedule controls with owner authorization, readback verification and
 restoration:
 
-1. **Preconditions/record:** confirm and document physical external DC supply
-   state and all AC/DC metering boundaries; preserve fresh mode `3`, current
-   schedule, battery SOC/temp/current limits, faults/BMS alarms, DC bus and
-   grid conditions. Verify no active fault/protection blocker. Record a
-   baseline settled window; confirm whether battery is low branch or already
+1. **Preconditions/record:** record the operator-confirmed physical DC
+   supply state and all AC/DC metering boundaries. The current ARI
+   experimental baseline is: external DC supply physically disconnected; zero
+   PV input; delta capacitors connected to AC LOAD; normal grid-connected
+   operation. Do not assume the former 200 W supply is connected or reconnect
+   it without separate explicit authorization. Preserve fresh mode `3`,
+   current schedule, battery SOC/temp/current limits, faults/BMS alarms, DC
+   bus and grid conditions. Verify no active fault/protection blocker. Record
+   a baseline settled window; confirm whether battery is low branch or already
    tracking.
 2. **Reset only if necessary (known baseline):** if starting from an
    unknown/old latch, restore mode 0 + schedule `0/0/0`, verify readback, then
    enter mode 3 and observe low branch ~5–12 W. This makes the starting state
    explicit (mode-0/0/0 reset is preserved as the observed latch-reset
    boundary; you may also test the current state first without reset).
-3. **Activation:** in mode 3 with PV/DC state recorded, apply one
+3. **Activation:** in mode 3 with PV zero and operator-confirmed physical
+   DC-disconnection baseline recorded, apply one
    supervisor-authorized high-`Blo` request known to trigger in preserved
    evidence (observed triggers 250–350 W; **lowest observed trigger 250 W**
    today/Dec22; non-triggering observed up to 209 W in prior windows, 169 W
@@ -629,9 +676,11 @@ restoration:
   inverter state loss without independent metering.
 - Not yet tested/unknown: power-cycle/firmware reboot, battery reaching
   SOC/temperature/current limits, BMS protection/alarm changes, DC-bus
-  excursions, grid/frequency disturbance, changing external DC supply/load/
-  capacitor state, retention beyond the ~26 min observed. These remain
-  disappearance risk conditions to monitor, not proven causes.
+  excursions, grid/frequency disturbance, changing AC load/capacitor state,
+  retention beyond the ~26 min observed. Do not assume or change the external
+  DC supply state (current baseline: physically disconnected); any future
+  DC-supported experiment is separate historical/authorized work, not the
+  assumed baseline.
 
 ### 7.3 Could automatic external regulation maintain this state?
 
@@ -666,8 +715,8 @@ rectangular mean×span; raw rows/counts preserved; no missingness imputation):
 | System load `0x04AF` (derived) | +73.41 | **+12.57** | reported load partition, not independent meter |
 | PCC raw (negative = import) | −159.99 | **−27.39** | reported grid import; ≈ inverter draw + `0x04AF` |
 | LOAD/EPS reported total | +237.30 | +40.63 | P2-derived reporting; differs from `0x04AF`, not independent load |
-| PV1/PV2 reported | 0 / 0 | **0.00** | external DC supply physical state unconfirmed |
-| Residual `P_bat+P_inv−P_pv` | +13.40 | +2.29 | same sign/scale as historical zero-PV residual; unresolved |
+| PV1/PV2 reported | 0 / 0 | **0.00** | register zero; operator-confirmed external DC supply physically disconnected (no DC source term) |
+| Residual `P_bat+P_inv−P_pv` | +13.40 | +2.29 | same sign/scale as historical zero-PV residual; unresolved measurement/reporting balance |
 
 Over the Emonio/SOFAR overlap (`308.59 s`): Emonio active import `18.55 W`
 → `1.59 Wh`; SOFAR PCC import `158.95 W` → `13.63 Wh`; inverter AC draw
@@ -680,10 +729,14 @@ exceeds inverter AC draw by ~13 W, the unresolved residual/measurement
 offset seen historically. Emonio's ~19 W active indication cannot supply
 even the inverter AC draw plus load, so it cannot be accepted as proof of
 near-zero grid charging without calibrated synchronized metering; the
-reactive capacitor bank cannot supply net real energy. The actual energy
-source for battery charging in reported terms is AC mains via inverter draw
-(plus possible external DC input if physically active and unmeasured);
-operator confirmation of the external DC supply is required.
+reactive capacitor bank cannot supply net real energy. The operator has
+confirmed the temporary 200 W external DC supply was physically
+disconnected for this observation, so there is no external DC source term
+and the former supply cannot be invoked to explain the residual. The
+actual energy source for battery charging in reported terms is AC mains via
+inverter draw; the positive ~13.4 W residual remains measurement/reporting/
+DC-bus balance uncertainty to be resolved by independent calibrated metering
+(not an external DC supply and not net generation).
 
 ## 8. Next decisive experiment (proposal only; not executed)
 
@@ -699,17 +752,21 @@ no writes, no state change by this investigation):**
    GRID boundary; (b) Emonio P3 read-only Modbus/TCP recording with per-phase
    P/Q/S/V/I and native timestamps; (c) receive-only native CHINT DTSU666 raw
    registers (no second RS485 master/transmit); (d) calibrated DC battery
-   shunt/clamp measuring battery V/I/P; (e) DC-input and transformer-branch
-   AC/DC state measurement to settle the external DC supply physical state;
-   (f) preserved SOFAR Modbus cycles/raw words.
+   shunt/clamp measuring battery V/I/P; (e) read-only verification of the
+   operator-confirmed physical baseline (external DC supply disconnected,
+   zero PV, delta capacitors on AC LOAD) and, if the upstream AC branch
+   remains energized, measurement of its boundary/reactive/standby state
+   without reconnecting the former DC supply; (f) preserved SOFAR Modbus
+   cycles/raw words.
 3. Compute matched window energy balance
    `P_AC_grid + P_DC_input_measured − P_battery_measured − P_load_measured`
-   with uncertainties, per-phase active/reactive/phase-angle comparison, and
-   CT ratio/orientation verification. Success criterion for the measurement
-   question: quantify whether the ~140–151 W Emonio/SOFAR active difference
-   is a ~1° phase/scale/processing discrepancy (and its sign/owner), or a
-   real boundary/energy term; no zero-grid claim unless independently
-   supported.
+   with uncertainties (current baseline: `P_DC_input_measured = 0` because
+   the external supply is physically disconnected), per-phase
+   active/reactive/phase-angle comparison, and CT ratio/orientation
+   verification. Success criterion for the measurement question: quantify
+   whether the ~140–151 W Emonio/SOFAR active difference is a ~1°
+   phase/scale/processing discrepancy (and its sign/owner), or a real AC
+   boundary/energy term; no zero-grid claim unless independently supported.
 4. **Secondary controlled reproducibility test (only with separate owner
    authorization):** starting from verified mode 0/`0/0/0` reset, compare one
    supervised low branch (`mode 3`, `Gdes=-100`, `Blo=100`, `Bup=400`, no
@@ -739,12 +796,16 @@ no writes, no state change by this investigation):**
 - **Operator-supplied external evidence:** the 20:31 Emonio P3 snapshot;
   no raw record at 20:31 exists, while the preserved recording from 20:33:06
   independently confirms the same regime.
-- **Unproven/unresolved:** physical external DC supply state at 20:31;
-  assignment of phase-angle/CT scale error between Emonio/SOFAR/CHINT/
-  transformer boundary; harmonics/waveform contribution; exact hidden DS
-  flag/channel identity; long-duration retention and failure conditions;
-  independent calibrated DC battery/AC grid energy balance (not yet
-  captured). No measurement was arbitrarily corrected.
+- **Operator-confirmed physical baseline (separate from register telemetry):**
+  temporary 200 W external DC supply physically disconnected for the
+  capacitor-only experiments including 20:31 UTC; zero PV input; delta
+  capacitors connected to AC LOAD; normal grid-connected operation. Earlier
+  DC-supported 2026-12-23 windows remain separate historical evidence.
+- **Unproven/unresolved:** assignment of phase-angle/CT scale error between
+  Emonio/SOFAR/CHINT/upstream AC boundary; harmonics/waveform contribution;
+  exact hidden DS flag/channel identity; long-duration retention and failure
+  conditions; independent calibrated DC battery/AC grid energy balance (not
+  yet captured). No measurement was arbitrarily corrected.
 
 Reusable analyzer/test (read-only; synthetic test uses no private data):
 
@@ -756,4 +817,9 @@ python3 research/measurement/analyze_favourable_charging_20261223.py \
 
 The analyzer writes sanitized `summary.json`, `observation_timeline.csv`,
 `identical_schedule_history.csv` and `comparison_windows.csv`; raw evidence
-remains outside Git.
+remains outside Git. The analyzer/tooling was produced before the operator
+confirmation and its JSON retains the pre-confirmation field wording
+`external_dc_supply_physical_state: requires operator confirmation` and a note
+that reported zero is not proof of disconnection. This documentation-only
+update leaves tooling code unchanged; the operator-confirmed physical
+disconnection and current baseline above supersede that field.

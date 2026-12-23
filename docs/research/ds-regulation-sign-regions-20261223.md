@@ -4,8 +4,15 @@ Status: 2026-12-23, read-only offline firmware, model and preserved-evidence
 investigation on branch `research/external-energy-management`, following
 commit `16c60b8`. No Modbus write, inverter/gateway configuration change,
 firmware modification/deployment, service restart, electrical change or
-DC-supply removal was performed. The ~200 W external DC supply on ARI must
-remain connected.
+DC-supply removal was performed.
+
+> **Current-baseline note (operator confirmation, 2026-12-23):** the temporary
+> 200 W external DC supply was **physically disconnected** for the
+> capacitor-only experiments, including the 20:31 UTC observation. The current
+> ARI baseline is external DC supply physically disconnected, zero PV input,
+> delta capacitors connected to AC LOAD, normal grid-connected operation. The
+> DC-supported windows in this report are preserved historical evidence only;
+> do not assume the former supply is connected in future investigations.
 
 This report follows the completed P1/P2/headroom/0x15A2 work and does not
 repeat it. It extends:
@@ -25,7 +32,7 @@ grid results below use explicitly synthetic internal feedback; they are not
 measured ARI/Labor internal states and are not physical power predictions.
 *Physically measured/reported:* preserved ARI/Labor telemetry windows are
 reported-register values unless marked independent metering; historical
-zero-PV and current DC-supported windows are kept separate. *Unproven:*
+zero-PV and historical DC-supported windows are kept separate. *Unproven:*
 runtime `3B7/3BD/3C4/3C5/3C6` values, hidden flags/channel states, DS pass rate
 and physical mapping from `final_arg` to delivered battery watts.
 
@@ -339,8 +346,8 @@ claim measured `y`, `b,c`, flags or physical energy balance.
 | ARI Passive L12 0/50/400, zero-PV historical triggered | 841 | **+50.02** | -34.96 / -60..-20 | charge | Passive bound region: default `final_arg=-Blo=-50` predicts charge-side; matches nominal 50 W magnitude. Not a Self-use divergence test. |
 | ARI Passive S1 0/50/400, zero-PV historical pre-trigger | ~577 (documented) | **+10.82** | +7.45 (reconstructed window) | charge | Default Passive `-50` is contradicted by +10.8 W; hidden helper-array/channel/plant state dominates (see §9.18), so default model mapping not justified. |
 | Labor Passive 0/50/400, zero-PV 2026-12-21 | 271 | **+44.33** | -34.58 / -50..-20 | charge | Passive bound region; default `-50` nominal, reported 44.33 W with 10 W quantization/derating/plant. Not a Self-use law test. |
-| ARI current DC-supported Passive 0/200/400 | 785 | **+200.00** | -17.01 / -30..0 | charge | Passive explicit bound `final=-200`; actual mode3, branch not executed. PV1 187.82 W is separate DC input; PCC raw -91.73 W. |
-| ARI current DC-supported post-restore Self-use (stored 0/0/0, mode0) | 460 | **+90.59** | **+75.59** / -150..260 | charge (with PV1 193 W) | V120 charge needs `y > 37.79 W`; strict divergence `(37.79,75.59)` would make V120 charge/V112 discharge (consistent with observed V120 charge), whereas `y>75.59` both charge. `y=0` projection `+75.6/+151.3` would discharge, so observed DC-supported charge is not a zero-feedback y=0 state; PV/DC and hidden state affect it. |
+| ARI historical DC-supported Passive 0/200/400 | 785 | **+200.00** | -17.01 / -30..0 | charge | Passive explicit bound `final=-200`; actual mode3, branch not executed. PV1 187.82 W is separate DC input; PCC raw -91.73 W. |
+| ARI historical DC-supported post-restore Self-use (stored 0/0/0, mode0) | 460 | **+90.59** | **+75.59** / -150..260 | charge (with PV1 193 W) | V120 charge needs `y > 37.79 W`; strict divergence `(37.79,75.59)` would make V120 charge/V112 discharge (consistent with observed V120 charge), whereas `y>75.59` both charge. `y=0` projection `+75.6/+151.3` would discharge, so observed DC-supported charge is not a zero-feedback y=0 state; PV/DC and hidden state affect it. |
 
 Key conclusions from the map:
 
@@ -417,10 +424,13 @@ helper branch** (hidden `3C5@22 bit7/bit9`, `F15E/F146` per-channel array,
   observer must detect lack of response and use bounded state/trigger
   procedures only if separately authorized.
 
-### 7.3 Practical recommendation for the current DC-supported ARI condition
+### 7.3 Practical recommendation from the historical DC-supported ARI condition (superseded baseline)
 
-1. Keep the ~200 W external DC supply connected; do not combine this energy
-   with historical zero-PV data.
+1. Preserve the DC-supported window as separate historical evidence; do not
+   combine that energy with zero-PV data. **Operator confirmation (2026-12-23):
+   the temporary ~200 W external DC supply is physically disconnected and must
+   not be assumed connected; current baseline is zero PV, delta capacitors on
+   AC LOAD, normal grid-connected operation.**
 2. Prefer **Passive mode 3** with an explicit reviewed target:
    `Gdes=0, Blo=100 W, Bup=400 W`, timeout `0/0`, existing allowed feed-in/
    import `0/0`, under separate owner authorization and exact readback.
@@ -435,12 +445,19 @@ helper branch** (hidden `3C5@22 bit7/bit9`, `F15E/F146` per-channel array,
    to V112. Functional charging can be achieved on V120 with Passive schedule,
    not by reproducing V112 internals.
 
-## 8. One decisive next experiment (proposal only; not executed)
+## 8. One decisive next experiment (historical proposal only; not executed; current baseline in top note)
 
-**Single supervised authorized ARI Passive `Blo=100` test with the DC supply
-still connected and independent boundary metering.**
+**Single supervised authorized ARI Passive `Blo=100` test with independent
+boundary metering. This proposal was written during the historical DC-supported
+period; under the current operator-confirmed baseline the external DC supply is
+physically disconnected (zero PV, delta capacitors on AC LOAD, normal
+grid-connected operation). Do not reconnect the former supply; execute any
+future test only under separate authorization and with the current zero-PV
+physical-state verification.**
 
-- Preconditions: current ARI configuration, DC supply remains connected;
+- Preconditions: current ARI configuration verified, external DC supply
+  physically disconnected (do not assume connected), zero PV, capacitors on AC
+  LOAD;
   preserve current mode/schedule baseline and confirm no faults/alarms; fast
   read-only SOFAR telemetry plus synchronized calibrated 3-phase AC/PCC meter
   and independent DC input/battery clamp/shunt; maintain 20 ms RS485 gap and
@@ -450,16 +467,19 @@ still connected and independent boundary metering.**
   hold settled ≥5 min → restore `0/0/0` schedule and previous mode with exact
   readback, preserving evidence.
 - Required outcome: sustained reported battery ≈+100 W, **and** independent
-  AC/PCC grid import and DC input/battery power measured so the 100 W charging
-  energy is accounted; compare with current Passive `0/200/400` (reported PCC
-  import 91.73 W) and post-restore Self-use. If battery tracks 100 W while
-  grid active import is lower than at 200 W and the independent balance closes
-  to measurement uncertainty, V120 has a supported functional route to the
-  target. If `Blo=100` is attenuated by the hidden pre-trigger branch, the
+  AC/PCC grid import and calibrated DC battery power measured so the 100 W
+  charging energy is accounted (DC input term = 0 under the confirmed
+  disconnected-supply baseline); compare with the historical DC-supported
+  Passive `0/200/400` (reported PCC import 91.73 W) and historical
+  post-restore Self-use only as separate evidence. If battery tracks 100 W
+  while grid active import is lower than at 200 W and the independent balance
+  closes to measurement uncertainty, V120 has a supported functional route to
+  the target. If `Blo=100` is attenuated by the hidden pre-trigger branch, the
   result identifies that the blocker is hidden DS/channel state (not the
   70-point law or `0x15A2`) and only then would a separately authorized
-  trigger/state procedure or manufacturer confirmation be justified. Later
-  zero-PV validation requires an explicit decision to remove the DC supply.
+  trigger/state procedure or manufacturer confirmation be justified. The
+  current baseline is already zero-PV/disconnected-DC; do not reconnect the
+  former supply.
 
 ## 9. Evidence classification and open items
 
@@ -475,7 +495,7 @@ still connected and independent boundary metering.**
   internal states or physical power.
 - **Verified measured/reported arithmetic:** preserved historical ARI/Labor
   window means/ranges, `x` proxy sign distributions and conditional `y`
-  thresholds; current DC-supported Passive +200 W and post-restore Self-use
+  thresholds; historical DC-supported Passive +200 W and post-restore Self-use
   +90.59 W with PV1 193 W; documented Labor Phase C means; S1 pre-trigger
   counterexample. All are reported telemetry unless marked otherwise; no
   raw Labor Phase C bundle is present in this checkout (documented means used).
@@ -483,7 +503,7 @@ still connected and independent boundary metering.**
   `3C6` values/flags/channel states, `K` bias, P2/CAN internals, DS pass rate,
   physical converter/PWM mapping and independent AC/DC energy balance;
   causal uniqueness of historical ARI/Labor battery signs; hidden-state
-  behavior under current DC-supported Self-use.
+  behavior under historical DC-supported Self-use.
 - **Safety/scope:** no physical command, configuration/NVM/firmware change,
   service restart or DC removal performed. Any physical test requires separate
   owner authorization, exact readbacks, restoration and independent metering.

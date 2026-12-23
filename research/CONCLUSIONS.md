@@ -14,17 +14,25 @@ analyzer/test `research/measurement/analyze_favourable_charging_20261223.py`
   readback-matched; audit/system-log/recovery/config snapshots; Emonio P3
   recording snapshot starting 20:33:06 UTC) and supplementary context bundle
   15:00–19:45 UTC (17,989 cycles). External DC/PV1 reported ~190 W from
-  15:05:25 to 17:15:49 UTC then zero; physical DC-supply state at 20:31
-  requires operator confirmation (reported DC = 0 W preserved separately).
+  15:05:25 to 17:15:49 UTC then zero; **operator confirmed the temporary
+  200 W external DC supply was physically disconnected for the capacitor-only
+  experiments, including 20:31 UTC.** Register-reported zero DC input and
+  operator-confirmed physical disconnection remain separate evidence records.
+  **Current ARI experimental baseline:** external DC supply physically
+  disconnected; zero PV input; delta capacitors connected to AC LOAD; normal
+  grid-connected operation. Earlier DC-supported experiments (16:35–16:45
+  and 16:49–16:56 UTC preserved bundles; reported PV1 ~188–193 W) are
+  separate historical evidence and must not be assumed connected in future.
 - **Settled observation (20:28:00–20:38:16 UTC, 810 cycles):** Passive mode 3,
   `0x1187=[65535,65436,0,100,0,400]` (Gdes −100/Blo +100/Bup +400 W);
   battery +100.0 W (`399.60 V`, `0.260 A`, V×I 103.80 W, SOC 70 %, 7 °C);
   inverter AC −86.60 W; PCC raw −159.99 W (import); `0x04AF` +73.41 W;
-  PV reported 0 W; DC bus 672.87 V; PCC currents ~10.97/10.83/10.85 A →
-  calculated S 7343 VA/PF 0.022; residual `P_bat+P_inv−P_pv` +13.40 W
-  (V×I +17.19 W). Nearest internal snapshot 20:19:25: ±bus 337.0/337.0 V,
-  balance 0 A, leakage 1 mA; dynamic charge limit 2.66 A; faults all zero;
-  BMS alarms [4096,0].
+  PV reported 0 W (and operator-confirmed physically disconnected supply);
+  DC bus 672.87 V; PCC currents ~10.97/10.83/10.85 A → calculated S 7343 VA/
+  PF 0.022; residual `P_bat+P_inv−P_pv` +13.40 W (V×I +17.19 W), with no
+  external DC input term available to explain it. Nearest internal snapshot
+  20:19:25: ±bus 337.0/337.0 V, balance 0 A, leakage 1 mA; dynamic charge
+  limit 2.66 A; faults all zero; BMS alarms [4096,0].
 - **History dependence (decisive):** exact `-100/100/400` zero-PV Passive
   occurred 16 preserved times (15 Dec22 + observation). Dec22: 12 tracked
   +100 W, 3 low branch (+18.65…+22.18 W at 16:35:26, 17:00:32, 18:12:40).
@@ -51,17 +59,23 @@ analyzer/test `research/measurement/analyze_favourable_charging_20261223.py`
   inverter draw 14.83 Wh, 0x04AF system load 12.57 Wh, PCC import 27.39 Wh,
   PV 0 Wh; AC partition closes (inv−pcc−0x04AF −0.025 W). Emonio overlap
   energy 1.59 Wh cannot supply inverter draw 7.45 Wh + load 6.18 Wh; no net
-  energy gain established. Proposed next decisive experiment: read-only
-  synchronized calibrated 3-phase AC at CHINT/GRID boundary + Emonio P3 +
-  receive-only native CHINT + calibrated DC battery shunt + transformer/DC
-  branch measurement during a settled hold, with optional separately
-  authorized reset/low-vs-trigger reproducibility test. No writes/restarts/
-  DC changes were made. Follow-up 20:38:17–20:53:39 UTC (1,201 cycles, no new
-  commands) confirmed SOFAR `+100 W` tracking persisted ~25.9 min total
-  (battery 100, inverter −88.1, PCC −161.2 W, PV 0), while Emonio indicated
-  active drifted from ~19–20 W to ~50–75 W (one 482.66 W VALID outlier)
-  without any SOFAR/register change—additional evidence that the low-PF
-  Emonio active display is not a stable state/gain indicator.
+  energy gain established. With the supply operator-confirmed physically
+  disconnected, the former DC supply is closed/eliminated as an unmeasured
+  source explanation for the 20:31 energy balance and residual; the grid
+  inverter draw remains the reported source and the +13.4 W residual remains
+  measurement/reporting/DC-bus uncertainty. Proposed next decisive experiment:
+  read-only synchronized calibrated 3-phase AC at CHINT/GRID boundary + Emonio
+  P3 + receive-only native CHINT + calibrated DC battery shunt during a
+  settled zero-PV hold under the confirmed disconnected-supply baseline (no
+  DC input term; do not assume/reconnect the former supply), with optional
+  separately authorized reset/low-vs-trigger reproducibility test. No writes/
+  restarts/DC-supply changes were made by this research. Follow-up
+  20:38:17–20:53:39 UTC (1,201 cycles, no new commands) confirmed SOFAR
+  `+100 W` tracking persisted ~25.9 min total (battery 100, inverter −88.1,
+  PCC −161.2 W, PV 0), while Emonio indicated active drifted from ~19–20 W
+  to ~50–75 W (one 482.66 W VALID outlier) without any SOFAR/register
+  change—additional evidence that the low-PF Emonio active display is not a
+  stable state/gain indicator.
 
 ## Matched-feedback review and battery converter channel state machine (2026-12-23)
 
@@ -111,8 +125,11 @@ tests/model: `research/measurement/test_sofar_matched_feedback.py`,
 - **Controls:** mode3 Passive + high Blo request (verified trigger lever,
   separately authorized only); mode0/0/0 restore resets latch; Gdes below
   threshold/Bup alone not trigger; Q/PF/feed-in/remote limits/UBS/0x1069 no
-  verified channel path; keep 200 W DC supply connected. Current DC Passive
-  0/200/400 (+200 W, PV1 187.8 W) is separate from zero-PV threshold evidence.
+  verified channel path. The earlier 2026-12-23 DC-supported Passive
+  0/200/400 (+200 W, PV1 187.8 W) window is separate historical evidence;
+  **current operator-confirmed baseline is external DC supply physically
+  disconnected, zero PV, delta capacitors connected to AC LOAD, normal
+  grid-connected operation. Do not assume the former supply is connected.**
 
 ## V120005 vs V112351 DS regulation sign regions (2026-12-23)
 
@@ -150,29 +167,32 @@ offline analyzer/test `research/measurement/analyze_ds_regulation_regions.py`
   `(-59.64,-29.82)` matches Labor direction but is not uniquely implied.
   Opposite `x` signs alone already give opposite output signs under either
   law at `y≈0`, so historical opposite battery directions do not prove the
-  70-point divergence. Passive L12/Labor 0/50/400 and current Passive
-  0/200/400 (+200 W) are bound-dominated; ARI S1 +10.8 W contradicts default
-  Passive -50, proving hidden channel/flag/plant state matters. Current
-  DC-supported post-restore Self-use (+90.59 W battery, x +75.59 W, PV1 193 W)
-  is not zero-PV; V120 charge needs y>37.79 (divergence `(37.79,75.59)` V120
-  charge/V112 discharge consistent) or y>75.59 common.
+  70-point divergence. Passive L12/Labor 0/50/400 and the historical ARI
+  Passive 0/200/400 (+200 W, DC-supported window) are bound-dominated; ARI
+  S1 +10.8 W contradicts default Passive -50, proving hidden channel/flag/
+  plant state matters. The historical DC-supported post-restore Self-use
+  window (+90.59 W battery, x +75.59 W, PV1 193 W) is not zero-PV; V120 charge
+  needs y>37.79 (divergence `(37.79,75.59)` V120 charge/V112 discharge
+  consistent) or y>75.59 common.
 - **Control/external EMS:** synthetic Passive `Blo=50/100/200, Bup=400`
   returns charge-side `final_arg` in `[-400,-Blo]` across all 441 grid points
   in both versions (default helper branch; mixed feedback too), conditional
-  on hidden flags/channel state; current ARI Passive 0/200/400 +200 W and
-  Labor 0/50/400 +44.33 W physically support it. Supported external EMS can
-  functionally reproduce Labor/V112 charging behavior using mode 3 Passive
-  with reviewed `Blo=100` target and closed-loop independent AC/DC metering,
-  but cannot set V112 internal law/residual/`abs(P2)`/hidden state without
-  firmware change. No supported Q/PF/UBS/`0x1069` selector reproduces V112;
-  do not write `0x4051`/`0x4052`; V112351 migration remains NO-GO.
+  on hidden flags/channel state; the historical ARI Passive 0/200/400 +200 W
+  DC-supported window and Labor 0/50/400 +44.33 W physically support it.
+  Supported external EMS can functionally reproduce Labor/V112 charging
+  behavior using mode 3 Passive with reviewed `Blo=100` target and closed-loop
+  independent AC/DC metering, but cannot set V112 internal law/residual/
+  `abs(P2)`/hidden state without firmware change. No supported Q/PF/UBS/
+  `0x1069` selector reproduces V112; do not write `0x4051`/`0x4052`; V112351
+  migration remains NO-GO.
 - **Decisive next experiment (proposal, not executed):** one supervised
-  authorized ARI Passive mode3 `Gdes=0, Blo=100, Bup=400` with DC supply
-  still connected, synchronized independent 3-phase AC/PCC and DC input/
-  battery metering, hold ≥5 min settled, verify sustained ~100 W battery
-  with accounted grid active energy, then restore exact `0/0/0` + mode0.
-  Zero-PV validation only after a viable solution and explicit DC-removal
-  authorization.
+  authorized ARI Passive mode3 `Gdes=0, Blo=100, Bup=400` under the current
+  operator-confirmed zero-PV/disconnected-DC-supply baseline, with
+  synchronized independent 3-phase AC/PCC and calibrated DC battery metering,
+  hold ≥5 min settled, verify sustained ~100 W battery with accounted grid
+  active energy, then restore exact `0/0/0` + mode0. Do not assume or
+  reconnect the former 200 W DC supply; historical DC-supported experiments
+  remain separate evidence.
 
 ## V120005 Self-use conditional branch 0x15A2 (2026-12-23)
 
@@ -200,26 +220,30 @@ offline analyzer/test `research/measurement/analyze_selfuse_conditional_branch.p
 - **Historical/current activation:** historical ARI zero-PV Self-use battery
   −51.67 W mean/min −350 W is inconsistent with any active nonnegative-
   threshold cap (threshold 0 mean cap ~7.7 numeric W); branch would make ARI
-  *less* discharging, opposite to observed Labor advantage. Current preserved
-  16:35–16:45 DC window was actually **mode 3 Passive, schedule 0/200/400**
-  (battery exactly +200 W; branch not called); restored at 16:49 to mode0/
-  0/0/0; post-restore DC-supported Selfuse has battery mean +90.6 W with
-  −140 W discharge excursions (also inconsistent with active cap). Branch
-  almost certainly inactive / not cause of opposite ARI/Labor directions.
+  *less* discharging, opposite to observed Labor advantage. The historical
+  preserved 16:35–16:45 DC window was actually **mode 3 Passive, schedule
+  0/200/400** (battery exactly +200 W; branch not called); restored at 16:49
+  to mode0/0/0; historical post-restore DC-supported Selfuse has battery mean
+  +90.6 W with −140 W discharge excursions (also inconsistent with active
+  cap). These DC-supported windows are separate historical evidence; current
+  ARI baseline has the external DC supply physically disconnected and zero
+  PV. Branch almost certainly inactive / not cause of opposite ARI/Labor
+  directions.
 - **Offline law comparison:** synthetic equal-feedback grid under symmetric
   ±10000 W bounds gives V120/V112 `final_arg` sign differences in 70/441
   (15.9%) points; DS law divergence can reverse direction for some hidden
   states but is not proven causal (internal `3B7/3BD/3C4/3C5/3C6` unobserved).
   Passive mode 3 bypasses the branch and is the supported direct charge
-  control; it does not change V120 DS law. Practical continuation: keep DC
-  connected; use Passive target with independent metering; do not write
-  `0x4051`/`0x4052`; V112 migration remains NO-GO.
+  control; it does not change V120 DS law. Practical continuation: use the
+  current operator-confirmed zero-PV/disconnected-DC-supply baseline with
+  Passive target and independent metering; do not assume/reconnect the former
+  DC supply; do not write `0x4051`/`0x4052`; V112 migration remains NO-GO.
 
-## Register `0x04AF` origin, control relevance and current DC-supported ARI condition (2026-12-23)
+## Register `0x04AF` origin, control relevance and historical DC-supported ARI condition (2026-12-23)
 
 Full report: [`docs/research/register-0x04af-origin-control-relevance-20261223.md`](../docs/research/register-0x04af-origin-control-relevance-20261223.md).
 Read-only instruction-level trace in V120005/V112351 ARM plus preserved
-zero-PV and current 2026-12-23 DC-supported evidence resolves the open
+zero-PV and the historical 2026-12-23 DC-supported evidence resolves the open
 `0x04AF` question:
 
 - **Exact formula (both versions):** `raw_0x04AF = max(0, inverter_total_raw
@@ -252,8 +276,10 @@ zero-PV and current 2026-12-23 DC-supported evidence resolves the open
   cause. Historical ~72–75 W ARI Passive `0x04AF` is likewise the
   `inverter - PCC` residual (e.g. 100 W state: `-83.86 - (-155.78) = +71.92 W`).
   DC-bus gap (~671 vs 692 V) is not causal: ARI was at 671 V while discharging
-  historically and charges +200 W at 672 V now.
-- **Current temporary 200 W DC-supported ARI condition:** preserved private
+  historically and charged +200 W at 672 V in the historical DC-supported
+  window.
+- **Historical temporary 200 W DC-supported ARI condition (2026-12-23
+  15:05–17:15 UTC; separate historical evidence):** preserved private
   read-only window `.private-evidence/ari-dc-supported-20261223T1635Z-1645Z`
   (16:35–16:45 UTC, 785 cycles): **actual mode 3 Passive, schedule
   Gdes=0/Blo=200/Bup=400 W**, timeout 0/0, allowed feed-in/import 0/0 (so the
@@ -265,15 +291,18 @@ zero-PV and current 2026-12-23 DC-supported evidence resolves the open
   204.55 W battery V×I (residual -0.28 W; P-word residual -4.83 W).
   Restored at 16:48:59–16:49:00 UTC to schedule `0/0/0`, mode 0.
   `0x04AF` stayed ~75 W despite battery changing from -51.7 W historical
-  zero-PV discharge to +200 W current charge, proving it measures neither DC
-  input nor battery charging. The DC supply is accounted for separately and
-  must remain connected until an alternative is identified and the operator
-  authorizes removal. Recommended next steps: keep DC connected; read-only
-  synchronized independent metering (AC/PCC, native CHINT, DC input and battery
-  shunts); one supervised authorized DC-supported Passive `Blo=100`
-  interaction test; optionally safe AC-load/phase investigation; later
-  zero-PV validation with independent energy balance only after a viable
-  solution and explicit operator authorization.
+  zero-PV discharge to +200 W charging in that DC-supported window, proving
+  it measures neither DC input nor battery charging. **Operator later
+  confirmed the temporary 200 W external DC supply was physically
+  disconnected for the capacitor-only experiments, including the 20:31 UTC
+  favourable observation; current ARI baseline is disconnected supply, zero
+  PV, delta capacitors on AC LOAD, normal grid-connected operation. Do not
+  assume the former supply is connected.** Recommended next steps under this
+  baseline: read-only synchronized independent metering (AC/PCC, native
+  CHINT, calibrated DC battery shunt) without assuming DC input; supervised
+  zero-PV Passive target/phase investigation; keep earlier DC-supported
+  windows separate historical evidence and do not reconnect without explicit
+  operator authorization.
 
 ## Control restriction audit (2026-12-23)
 

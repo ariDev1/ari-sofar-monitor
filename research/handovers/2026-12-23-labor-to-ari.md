@@ -50,20 +50,34 @@ publication; both RS485 gateways remain running.
   limits were preserved. This handover commit adds documentation/tooling only;
   it does not deploy or restart anything on ARI.
 
-## 1b. Current temporary ARI DC-supported operating condition (2026-12-23)
+## 1b. Historical temporary ARI DC-supported operating condition (2026-12-23 15:05–17:15 UTC; separate historical evidence)
 
-- **Operator context / electrical condition:** ARI (SOFAR HYD 10KTL-3PH,
-  V120005, protocol 01.36, permanently connected delta capacitors on AC LOAD)
-  currently has approximately **200 W constant external DC input** connected
-  to the PV input to maintain battery charging. This supply must remain
-  connected until a viable alternative charging solution is identified and the
-  operator authorizes removal. Do not request removal, issue inverter commands
-  or change configuration as part of this research condition.
-- **Preserved current evidence:** bounded read-only production window exported
-  privately to `.private-evidence/ari-dc-supported-20261223T1635Z-1645Z`
-  (2026-12-23 16:35–16:45 UTC, 785 cycles, SHA-256 manifest). This is
-  DC-supported data and must never be combined with historical zero-PV
-  datasets without explicitly accounting for the ~188 W PV1 DC term.
+> **Superseded current-baseline note (operator confirmation, 2026-12-23):**
+> The temporary 200 W external DC supply was **physically disconnected** for
+> the capacitor-only experiments, including the 20:31 UTC observation. The
+> current ARI experimental baseline is: external DC supply physically
+> disconnected; zero PV input; delta capacitors connected to AC LOAD; normal
+> grid-connected operation. Register-reported zero input and operator-confirmed
+> physical disconnection are separate evidence records. The measurements in
+> this §1b are preserved **historical DC-supported evidence only**. Do not
+> assume the former 200 W supply is connected or reconnect it in future
+> investigations without separate explicit operator authorization. Earlier
+> DC-supported experiments must not be combined with current zero-PV cases
+> without an explicit historical DC term.
+
+- **Historical operator context / electrical condition:** ARI (SOFAR HYD
+  10KTL-3PH, V120005, protocol 01.36, permanently connected delta capacitors
+  on AC LOAD) had approximately **200 W constant external DC input** connected
+  to the PV input during the historical 15:05–17:15 UTC period to maintain
+  battery charging. That connection state is superseded by the operator
+  confirmation above; no removal, inverter command or configuration change was
+  performed by this research investigation.
+- **Preserved historical DC-supported evidence:** bounded read-only production
+  window exported privately to
+  `.private-evidence/ari-dc-supported-20261223T1635Z-1645Z` (2026-12-23
+  16:35–16:45 UTC, 785 cycles, SHA-256 manifest). This is DC-supported
+  historical data and must never be combined with current zero-PV datasets
+  without explicitly accounting for the ~188 W PV1 DC term.
 - **Measured DC-supported state (means):** PV1 187.82 W (PV2 0), battery
   +200.00 W (V×I 204.55 W, 401.43 V, 0.51 A, SOC 69.7 %), inverter AC
   −17.01 W, PCC active −91.73 W, reported system load `0x04AF` 74.69 W,
@@ -91,13 +105,14 @@ publication; both RS485 gateways remain running.
   Full trace, evidence and recommendations:
   `docs/research/register-0x04af-origin-control-relevance-20261223.md` and
   `research/CONCLUSIONS.md`. `0x04AF` stayed ~75 W across historical zero-PV
-  discharge (−51.7 W battery) and current DC-supported +200 W battery charging,
+  discharge (−51.7 W battery) and the historical DC-supported +200 W charging window,
   so it is not a physical load/DC-input/battery-charge control signal.
-- **Next work with DC connected:** read-only synchronized independent metering
-  (AC/PCC, native CHINT, DC input and battery shunts), and only under separate
-  explicit authorization one supervised Passive `Blo=100 W/Bup=400 W/Gdes=0`
-  interaction test with exact restoration; later zero-PV validation only after
-  a viable solution is identified and DC removal is explicitly authorized.
+- **Historical next-work notes from the DC-supported period (superseded):**
+  read-only synchronized independent metering (AC/PCC, native CHINT, DC input
+  and battery shunts) and a supervised Passive `Blo=100 W/Bup=400 W/Gdes=0`
+  interaction test were proposed while the DC supply was connected. After
+  operator confirmation of physical disconnection, current next steps are in
+  §1c below; do not assume the supply is connected or reconnect it.
 - **2026-12-23 channel-state follow-up:** [Battery converter channel
   state machine](../../docs/research/battery-converter-channel-state-machine-20261223.md)
   traces F146/F15E/3C5@22 bit7/EF00 and allocator→channel current-request
@@ -107,8 +122,10 @@ publication; both RS485 gateways remain running.
   channel-state/EF00 cap remain indistinguishable in Modbus telemetry. The
   reviewed matched-feedback contribution is corrected/integrated in
   `docs/research/sofar_feedback_findings.md` and
-  `docs/research/ds-regulation-sign-regions-20261223.md` §10. Keep DC supply
-  connected; no physical command performed.
+  `docs/research/ds-regulation-sign-regions-20261223.md` §10. That was written
+  during the historical DC-supported period; current baseline is the
+  operator-confirmed physically disconnected supply described in §1c. No
+  physical command was performed.
 - **2026-12-23 DS sign-region follow-up:** [DS regulation sign regions and
   internal variables](../../docs/research/ds-regulation-sign-regions-20261223.md)
   decomposes the 70/441 sign-difference points into 40 strict (`1<x/y<2`) and
@@ -120,9 +137,60 @@ publication; both RS485 gateways remain running.
   divergence; ARI's positive `x` strict-divergence region predicts V120
   charge (opposite historical discharge). Passive `Blo=50/100/200/Bup=400`
   forces charge-side output across the synthetic grid and physically matches
-  current ARI +200 W and Labor +44 W; the recommended supported EMS route is
-  Passive mode3 `Gdes=0/Blo=100/Bup=400` with independent AC/DC metering.
-  Q/PF/UBS/`0x1069` do not select the V112 law; V112 migration remains NO-GO.
+  the historical DC-supported ARI +200 W window and Labor +44 W; the
+  recommended supported EMS route is Passive mode3 `Gdes=0/Blo=100/Bup=400`
+  with independent AC/DC metering under the current zero-PV/disconnected-DC
+  baseline (do not assume the former supply connected). Q/PF/UBS/`0x1069` do
+  not select the V112 law; V112 migration remains NO-GO.
+
+## 1c. Operator-confirmed current ARI baseline and 2026-12-23 ~20:31 favourable case
+
+- **Current operator-confirmed baseline (post-2026-12-23 ~17:15 UTC and at
+  20:31 UTC):** temporary external 200 W DC supply **physically disconnected**;
+  zero PV input; delta capacitors connected to AC LOAD; normal grid-connected
+  operation. Do not assume the former 200 W supply is still connected or
+  reconnect it in future investigations without separate explicit operator
+  authorization. Preserve earlier DC-supported experiments as separate
+  historical evidence; distinguish register-reported zero input from
+  operator-confirmed physical disconnection.
+- **Dedicated report and tools:** [Favourable charging operating point at ARI
+  2026-12-23 ~20:31 UTC](../../docs/research/favourable-charging-operating-point-20261223.md);
+  consolidated findings in `research/CONCLUSIONS.md`; read-only analyzer/test
+  `research/measurement/analyze_favourable_charging_20261223.py` /
+  `test_favourable_charging_20261223.py`.
+- **Preserved private evidence:** observation bundle
+  `.private-evidence/observation-20261223T2031Z-ari-favourable-charging`
+  (19:45–20:38 UTC; 3,351 cycles; 33/33 commands immediate-readback matched;
+  audit/System Log/recovery/config snapshots; Emonio P3 recording snapshot
+  starting 20:33:06 UTC), follow-up
+  `.private-evidence/observation-20261223T2031Z-ari-favourable-charging-followup-20261223T205340Z`
+  (20:38–20:53 UTC; 1,201 cycles; no new commands), and context
+  `.private-evidence/observation-20261223T2031Z-ari-context-1500Z-1945Z`
+  (15:00–19:45 UTC; preserves the historical PV/DC reported transition).
+- **Decisive findings:** SOFAR `+100 W` battery at mode 3 `-100/100/400` was
+  a post-trigger tracked state: across 16 preserved zero-PV `-100/100/400`
+  intervals, 13 tracked (+100 W; all preceded by high-Blo ≥250–350 W since
+  mode-3 entry) and 3 were low branch (+18.65…+22.18 W; none triggered);
+  today's 20:27:13 `Blo=250/Gdes=-100` triggered after the 20:21–20:27 low
+  branch, then Blo160→~165 W and Blo100→+100 W. Mode 4/0/3 and schedule
+  `0/0/0` resets clear the tracking state. With operator-confirmed physical
+  DC disconnection, the former 200 W supply is closed as an unmeasured energy
+  source for the 20:31 observation: reported grid import (~160 W) supplies
+  inverter draw (~87 W) + `0x04AF` load (~73 W); battery +100 W exceeds
+  inverter draw by the unresolved +13.4 W residual, and Emonio ~18.9 W at
+  Q ~−8.7 kvar is consistent with ~0.995° phase-angle + ~1.15× scale
+  sensitivity (overlap 0.947°; Emonio overlap energy 1.59 Wh cannot supply
+  inverter draw 7.45 Wh + load 6.18 Wh). No net energy gain is established.
+  Follow-up confirmed SOFAR `+100 W` persisted ~25.9 min while Emonio
+  indicated active drifted from ~19–20 W to ~50–75 W (one 482.66 W VALID
+  outlier) without SOFAR/register change.
+- **Next work under current baseline:** read-only synchronized calibrated
+  3-phase AC at CHINT/GRID boundary, Emonio P3, receive-only native CHINT and
+  calibrated DC battery shunt during a settled zero-PV hold (DC input term = 0;
+  verify physical disconnection and do not reconnect the former supply);
+  optional separately authorized reset/low-vs-trigger reproducibility test.
+  No inverter command, service restart or DC-supply change was made by this
+  research.
 
 ## 2. Workstation-specific configuration / EMS / commissioning checklist for ARI
 
@@ -186,9 +254,13 @@ tokens, absolute paths, serials or network details into Git.
   and persistent threshold writing/restoration remains gated/untested.
 - Need independent calibrated AC/PCC and DC battery metering to resolve energy
   balance, restoration-transient cause, LCD label mapping and low-power
-  state-dependent behavior. ARI currently remains on the temporary ~200 W
-  external DC input described in §1b; do not remove it or fold its energy into
-  historical zero-PV comparisons.
+  state-dependent behavior. The temporary ~200 W external DC input described
+  in §1b is **historical only** (physical disconnection operator-confirmed).
+  Current ARI baseline is zero PV input, delta capacitors connected to AC
+  LOAD, normal grid-connected operation, external DC supply physically
+  disconnected (see §1c). Do not assume the former supply is connected or
+  reconnect it; do not fold historical DC-supported energy into current
+  zero-PV comparisons.
 - Do not enable `0x1130/4` writes, classification-B acceptance, extended
   ten-word Passive, UBS, watchdog, feed-in mode2, TOU/timed modes or firmware
   migration without separate decisions/evidence.

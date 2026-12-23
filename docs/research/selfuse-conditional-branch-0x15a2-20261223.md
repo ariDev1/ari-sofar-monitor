@@ -3,9 +3,15 @@
 Status: 2026-12-23, read-only offline firmware and preserved-evidence
 investigation on branch `research/external-energy-management`. No Modbus write,
 inverter/gateway configuration change, firmware modification/deployment,
-service restart, electrical change or DC-supply removal was performed. The
-temporary ~200 W external DC supply remains connected per operator context and
-must not be removed at this stage.
+service restart, electrical change or DC-supply removal was performed.
+
+> **Current-baseline note (operator confirmation, 2026-12-23):** the temporary
+> 200 W external DC supply was **physically disconnected** for the
+> capacitor-only experiments, including the 20:31 UTC observation. The current
+> ARI baseline is external DC supply physically disconnected, zero PV input,
+> delta capacitors connected to AC LOAD, normal grid-connected operation. The
+> DC-supported windows in this report are preserved historical evidence only;
+> do not assume the former supply is connected in future investigations.
 
 This report follows commit `c22add7` and does not repeat the completed
 `0x04AF` origin research; it extends:
@@ -286,7 +292,7 @@ stored Passive schedule `0/0/0`): PV1 mean `193.0 W`, battery mean `+90.59 W`
 `77.43 W`. The negative discharge excursions to −140 W are again inconsistent
 with an active non-negative-threshold conditional cap (default `0x4051=1`
 also keeps it disabled). Therefore the branch is almost certainly inactive
-under the current DC-supported Self-use state as well; the +90 W charging is
+under the historical DC-supported Self-use state as well; the +90 W charging is
 from DC/PV energy, not from `0x15A2`. Exact runtime condition bits remain
 unobserved because they are not in Modbus telemetry.
 
@@ -381,10 +387,13 @@ branch.
   that gives direct deterministic battery targeting and bypasses any residual
   Self-use uncertainty. The most promising practical path is to use Passive
   mode with an explicit reviewed target (e.g. Blo=100 W/Bup=400 W, or the
-  currently justified target) under independent AC/PCC and DC metering,
-  keeping the 200 W DC supply connected until a no-DC solution is proven.
-  Do not write `0x4051` or `0x4052`; do not rely on the Self-use branch or
-  `0x04AF`; V112 migration remains NO-GO pending written SOFAR confirmation.
+  currently justified target) under independent AC/PCC and calibrated DC
+  battery metering. Under the operator-confirmed current baseline, the former
+  200 W external DC supply is physically disconnected and zero PV input applies;
+  preserve earlier DC-supported windows separately and do not assume/reconnect
+  the former supply. Do not write `0x4051` or `0x4052`; do not rely on the
+  Self-use branch or `0x04AF`; V112 migration remains NO-GO pending written
+  SOFAR confirmation.
 
 ## 9. Evidence classification and open items
 

@@ -6,6 +6,14 @@ inverter/gateway configuration change, firmware modification/deployment,
 service restart, electrical change or removal of the temporary DC supply was
 performed. Firmware binaries and raw evidence remain outside Git.
 
+> **Current-baseline note (operator confirmation, 2026-12-23):** the temporary
+> 200 W external DC supply was **physically disconnected** for the
+> capacitor-only experiments, including the 20:31 UTC observation. The current
+> ARI baseline is external DC supply physically disconnected, zero PV input,
+> delta capacitors connected to AC LOAD, normal grid-connected operation. The
+> DC-supported windows in this report are preserved historical evidence only;
+> do not assume the former supply is connected in future investigations.
+
 This report extends, without replacing:
 
 - [ARI/Labor internal power regulation, DC-bus diagnostics and PCC/fallback review](ari-labor-internal-power-regulation-dc-bus.md)
@@ -57,7 +65,7 @@ This report extends, without replacing:
    `inverter AC = -17.0 W`, `PCC = -91.7 W`, `0x04AF = 74.7 W`. The DC input
    is measured at the PV input registers, feeds the DC bus/battery converter,
    and is **not** an input to the `0x04AF` formula. The near-identical
-   `0x04AF` value in historical zero-PV discharge and current DC-supported
+   `0x04AF` value in historical zero-PV discharge and historical DC-supported
    charging is direct proof that it measures neither external DC input nor
    battery charging.
 6. **The historical DC-bus difference is not the charging-sign cause.**
@@ -289,14 +297,18 @@ partition and DM limits without creating or representing real battery energy;
 changing them to manipulate `0x04AF` would be a reporting distortion, not a
 charging solution.
 
-## 5. Current temporary DC-supported ARI condition (2026-12-23)
+## 5. Historical temporary DC-supported ARI condition (2026-12-23 15:05–17:15 UTC; separate historical evidence)
 
-Operator context: a temporary approximately 200 W constant external DC supply is
-connected to the ARI PV input to maintain battery charging; it must remain
-connected until an alternative is identified and the operator authorizes
-removal. Labor remains zero-PV in its documented reference experiments; the
-datasets are kept separate and the additional DC energy is accounted explicitly
-below.
+Historical operator context at the time of this report: a temporary
+approximately 200 W constant external DC supply was connected to the ARI PV
+input to maintain battery charging. **Operator confirmation (2026-12-23,
+after this report): that supply was physically disconnected for the
+capacitor-only experiments, including the 20:31 UTC observation; current ARI
+baseline is zero PV input, delta capacitors connected to AC LOAD, normal
+grid-connected operation. Do not assume or reconnect the former supply.**
+Labor remains zero-PV in its documented reference experiments; the datasets
+are kept separate and the additional historical DC energy is accounted
+explicitly below.
 
 A bounded read-only production snapshot was preserved privately at
 `.private-evidence/ari-dc-supported-20261223T1635Z-1645Z` (785 cycles,
@@ -347,7 +359,7 @@ Key accounting and interpretation:
   It raises PV1 reported power, supplies the battery converter, changes
   inverter AC from output to a small draw, and shifts PCC to import ~92 W;
   `0x04AF` still equals `max(0, inv - pcc)` and remains ~75 W.
-- **DC-bus check:** current ARI DC bus is 672.1 V, only ~1 V above historical
+- **DC-bus check:** historical DC-supported ARI DC bus was 672.1 V, only ~1 V above historical
   ARI zero-PV 671.1 V and ~20 V below Labor Phase C 692.2 V. Battery voltage
   rose 4.4 V and SOC rose; nevertheless the bus stayed near the historical ARI
   level while battery charging is +200 W. The historical ~21 V ARI/Labor bus
@@ -355,31 +367,31 @@ Key accounting and interpretation:
   battery-voltage difference, not an absence of charging power, and it does not
   explain the historical battery sign difference.
 
-## 6. Ranked practical solutions using existing hardware/firmware
+## 6. Ranked practical solutions from the historical DC-supported period (superseded baseline; see current-baseline note)
 
 1. **Treat `0x04AF` as derived reporting only; do not build control around
    it.** Use the verified equation and separate inverter AC/PCC/battery/DC
    measurements for any EMS or manual interpretation. In particular, do not
    try to raise battery charging by changing `0x1069`/`0x1062` to move
    `0x04AF`; that only distorts reporting/DM limits.
-2. **Keep the 200 W DC supply connected as the safe bridge and first minimize
-   avoidable grid import under the current DC-supported condition.** Current
-   battery charging is already +200 W (above the 100 W initial target), while
-   grid import is ~92 W, of which ~75 W is the AC load-side residual and ~17 W
-   the inverter AC draw. Reducing/shifting local AC load during charging
-   (existing hardware, operator-controlled, no inverter writes) can reduce grid
-   import toward the ~17 W inverter draw while preserving >100 W battery
-   charging; this is an interim energy-minimization step, not the final
-   no-additional-DC solution.
-3. **Run one supervised, independently metered Passive-schedule interaction
-   test while the DC supply remains connected.** With separate owner
-   authorization and exact readback/restoration, hold Passive `Blo=100 W,
-   Bup=400 W, Gdes=0` (or the already reviewed equivalent) for ≥5 min and
-   compare against the current DC-supported Self-use baseline and historical
-   zero-PV Passive `Blo=100` point. This will test whether the DC input is
-   allocated to the battery target, whether surplus DC is exported/absorbed,
-   and how inverter/PCC/`0x04AF` respond. Do not perform broad sweeps without
-   independent AC/DC metering.
+2. **Historical DC-supported recommendation (superseded): preserve that
+   200 W DC-supplied window as separate evidence and do not assume the supply
+   remains connected.** In the historical DC-supported window battery charging
+   was +200 W (above the 100 W initial target), while grid import was ~92 W,
+   of which ~75 W was the AC load-side residual and ~17 W the inverter AC
+   draw; AC-load reduction was an interim minimization idea for that historical
+   condition, not the current baseline (operator confirmed the supply is now
+   physically disconnected; current ARI baseline is zero PV, delta capacitors
+   on AC LOAD, normal grid-connected operation).
+3. **Historical proposal: one supervised, independently metered
+   Passive-schedule interaction test from the DC-supported period.** The
+   original proposal assumed the DC supply remained connected; that baseline is
+   superseded. Under the current zero-PV/disconnected-supply baseline, do not
+   reconnect the former supply; any new test requires separate owner
+   authorization, exact readback/restoration, physical-state verification and
+   independent calibrated AC/PCC plus DC battery metering. The historical
+   `Blo=100 W/Bup=400 W/Gdes=0` comparison remains useful context, with DC
+   input term explicitly zero.
 4. **Investigate the physical/control operating-point difference with existing
    hardware before considering firmware migration.** Labor matches favorable
    charging with ~7.45 A capacitive PCC current, near-zero PCC active, negative
@@ -399,61 +411,56 @@ Key accounting and interpretation:
    feed-in mode 2, TOU/timed modes, watchdog/ramp/response settings and SVG
    bits remain uncommissioned/unverified for this objective.
 
-## 7. Experiments possible with the 200 W DC input connected
+## 7. Historical DC-connected experiment proposals (superseded; current baseline disconnected, zero PV)
 
-1. **E1 — synchronized independent energy-balance capture (read-only, now).**
-   During current DC-supported operation (prefer ≥30 min across natural
-   load/SOC variation), record SOFAR Modbus cycles plus native CHINT raw
-   registers, independent calibrated 3-phase AC/PCC meter and calibrated DC
-   shunts/clamps on the battery and the temporary DC input. Verify
-   `PV_DC_input + AC_rectifier ≈ battery_V×I + losses`, separate conversion
-   losses from the ~75 W AC load residual and phase-angle/CT error, and validate
-   the `0x04AF` equation against true measurements. No inverter writes and no
-   removal of the DC supply.
-2. **E2 — read-only DC-supported vs zero-PV comparison (now).** Extend the
-   preserved current window over natural load steps (or preserve another
-   bounded private window) and compare `0x04AF`, inverter AC, PCC, LOAD/EPS and
-   battery across DC-supported and zero-PV historical windows. The already
-   preserved 10-minute window proves the key invariance; a longer window
-   quantifies minimum grid import versus load and battery SOC.
-3. **E3 — supervised DC-supported charge-target experiment (separate
-   authorization; no broad sweep).** From a verified restored baseline, apply
-   one reviewed Passive target (e.g. `Blo=100 W/Bup=400 W/Gdes=0`) with the DC
-   supply connected, hold ≥5 min with synchronized independent metering, then
-   restore and verify exact readback. Compare with current DC-supported
-   Self-use and historical zero-PV Passive; record whether battery holds 100 W,
-   whether surplus DC changes inverter AC/PCC/export and whether grid import
-   falls. Preserve a private bundled research record/summary.
-4. **E4 — optional safe AC-load perturbation with DC connected.** Only with
-   electrical safety approval and existing safe load controls, vary one
-   external AC load (not the DC supply) under the same DC-supported baseline to
-   quantify how `inv - pcc` and `0x04AF` respond and whether battery stays
-   supported by DC. This tests the AC residual/phase boundary without removing
-   the DC input; do not disconnect permanently wired delta capacitors unless
-   separately authorized and safely supervised.
-5. **E5 — later zero-PV validation (only after a viable no-DC solution is
-   identified and the operator explicitly authorizes removal of the 200 W DC
-   supply).** Procedure below.
+1. **E1 — historical synchronized energy-balance capture proposal.** The
+   DC-supported version proposed recording SOFAR Modbus cycles plus native
+   CHINT raw registers, calibrated 3-phase AC/PCC and DC shunts on the battery
+   and temporary DC input. Under the current operator-confirmed baseline the
+   external DC supply is physically disconnected (`P_DC_input = 0`): use
+   synchronized AC/PCC, native CHINT and calibrated DC battery metering only,
+   and do not reconnect the former supply.
+2. **E2 — historical DC-supported vs zero-PV comparison.** Compare the
+   preserved historical DC-supported window with current zero-PV windows while
+   keeping the historical ~188 W PV1 term explicit. Do not assume a DC input
+   in current data.
+3. **E3 — supervised charge-target experiment (historical proposal; current
+   baseline has no DC supply).** Apply any reviewed Passive target (e.g.
+   `Blo=100 W/Bup=400 W/Gdes=0`) only under separate authorization with the
+   DC supply physically disconnected, zero PV, verified physical state,
+   synchronized independent AC/PCC and calibrated DC battery metering, and
+   exact restoration; do not assume/reconnect the former supply.
+4. **E4 — optional safe AC-load perturbation (historical DC-connected
+   proposal).** AC-load perturbation under the current zero-PV/disconnected
+   baseline remains a separate authorized passive investigation; do not
+   disconnect permanently wired delta capacitors or touch the former DC supply
+   without separate safety authorization.
+5. **E5 — zero-PV validation (current baseline is already zero-PV/disconnected
+   DC; any future validation must preserve that state and not reconnect the
+   former 200 W supply).** Procedure below.
 
-## 8. Proposed later zero-PV validation procedure
+## 8. Proposed zero-PV validation procedure (current operator-confirmed baseline already has external DC supply physically disconnected)
 
-Preconditions (all required before removal of the DC supply):
+Preconditions:
 
 1. A candidate solution is documented and reviewed; the operator explicitly
-   authorizes removal/disconnection of the temporary DC source and the
-   supervised experiment window.
+   authorizes the supervised experiment window. The former external 200 W DC
+   supply remains physically disconnected and must not be reconnected or
+   assumed connected.
 2. Independent calibrated meters are in place and synchronized: 3-phase
    AC/PCC meter at the CHINT/installation boundary, receive-only native CHINT
    raw tap if available, calibrated battery DC shunt/clamp and DC-bus/PV-input
    verification. Clock offsets and CT orientation/phase labels are recorded.
-3. Baseline capture with DC connected is preserved; target state, settings,
-   restoration procedure and safety/authorization constraints are documented;
-   no automatic writes/retries. BMS protection words and dynamic limits are
-   fresh and safe; `0x1029`/EPS/fault status checked read-only.
-4. Operator removes/verifies the DC supply physically and confirms independent
-   DC-input measurement ≈0 and PV1/PV2 reported ≈0 before the validation
-   window begins. Do not combine DC-supported and zero-PV data without the
-   explicit DC term.
+3. Baseline capture with the operator-confirmed disconnected DC supply is
+   preserved; target state, settings, restoration procedure and
+   safety/authorization constraints are documented; no automatic writes/retries.
+   BMS protection words and dynamic limits are fresh and safe; `0x1029`/EPS/
+   fault status checked read-only.
+4. Operator verifies the DC supply remains physically disconnected and
+   independent DC-input measurement ≈0 and PV1/PV2 reported ≈0 before the
+   validation window begins. Keep historical DC-supported and zero-PV data
+   separate with the historical DC term explicit; do not reconnect the former
+   supply.
 
 Validation run:
 

@@ -4,8 +4,15 @@ Status: 2026-12-23, read-only offline firmware/model/preserved-evidence
 investigation on branch `research/external-energy-management`, following
 commit `e39d46b` and the reviewed matched-feedback contribution. No physical
 command, configuration change, firmware modification/deployment, service
-restart, electrical change or DC-supply removal was performed. The ~200 W
-external DC supply on ARI must remain connected.
+restart, electrical change or DC-supply removal was performed.
+
+> **Current-baseline note (operator confirmation, 2026-12-23):** the temporary
+> 200 W external DC supply was **physically disconnected** for the
+> capacitor-only experiments, including the 20:31 UTC observation. The current
+> ARI baseline is external DC supply physically disconnected, zero PV input,
+> delta capacitors connected to AC LOAD, normal grid-connected operation. This
+> report's DC-supported measurements are preserved historical evidence only;
+> do not assume the former supply is connected in future investigations.
 
 Related authoritative documents:
 
@@ -346,10 +353,12 @@ request (tracking ratio) and coupled electrical changes.
 - **External operating conditions:** PV/DC input, load/capacitor topology,
   battery SOC/voltage/current/BMS limits, phase currents, DC-bus level and
   temperature alter physical feedback and voltage/current response. The
-  current 200 W DC supply changes PV1/DC operating point; keep it connected and
-  separate from zero-PV trigger evidence. No readable BMS permission change
-  explains the preserved zero-PV trigger; unread dynamic BMS permissions are
-  an explicit gap.
+  historical 200 W DC-supported window changed PV1/DC operating point and must
+  remain separate from zero-PV trigger evidence; that supply is now
+  operator-confirmed physically disconnected (current baseline: zero PV,
+  delta capacitors on AC LOAD, normal grid-connected operation). Do not assume
+  it connected. No readable BMS permission change explains the preserved
+  zero-PV trigger; unread dynamic BMS permissions are an explicit gap.
 
 ## 7. Proposed next discriminating investigation (offline/authorized only)
 
@@ -387,7 +396,7 @@ request (tracking ratio) and coupled electrical changes.
   runtime state.
 - **Verified measured/reported arithmetic:** 2026-12-22 and 2026-12-19
   low-branch/trigger/tracking intervals, request bracket, transition deltas,
-  timing, BMS/aux unchanged states, current DC-supported 0/200/400 +200 W
+  timing, BMS/aux unchanged states, historical DC-supported 0/200/400 +200 W
   window kept separate; all reported telemetry unless marked independent;
   no independent calibrated AC/DC meter exists.
 - **Unproven/unavailable:** runtime bit7/F15E/F146/F14E/EF00/3C5@04,
