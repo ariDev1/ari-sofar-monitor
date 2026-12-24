@@ -2387,6 +2387,19 @@ class AutonomousExecutionManager:
         self._command_transaction_active = True
         self._transaction_snapshot = transaction
         try:
+            # The protected transaction reads through the direct gateway
+            # client after local acquisition is paused.  Drop any idle cached
+            # keep-alive socket first: the gateway may have closed it while
+            # the controller was monitoring, and a stale first read would
+            # otherwise make realtime_sysinfo_mask/fault coverage unavailable
+            # even though the next read would reconnect.  This is a local
+            # socket reset before the single bounded preflight, not a retry or
+            # a protection bypass.
+            transaction_read_client = self._default_transaction_read_client()
+            reset_connection = getattr(transaction_read_client,
+                                       "reset_connection", None)
+            if callable(reset_connection):
+                reset_connection()
             # Revalidate independent gateway command ownership immediately
             # before the protected dispatch.
             if self._gateway_ownership_supported():

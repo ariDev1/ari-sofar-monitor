@@ -1711,6 +1711,194 @@ def test_supervised_execution_reads_use_local_acquisition_proxy(
         controller.close()
 
 
+def test_supervised_restoration_resets_stale_transaction_gateway_connection(
+        tmp_path):
+    """Regression for the two failed live Stop & Restore attempts.
+
+    The protected transaction reuses its cached GatewayReadClient.  If the
+    gateway closes that idle keep-alive socket between activation and later
+    restoration, the first preflight read (realtime_sysinfo_mask 0x0400) must
+    not fail on the stale socket while every later read reconnects.  A fresh
+    read-only socket is established after ownership pause, with the same
+    protection/readback checks and no command retry.
+    """
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import socket
+
+    from ari_sofar.ems_controller.client import GatewayReadClient
+
+    gateway = FakeAutonomousGateway()
+
+    class FakeGatewayHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, format, *args):  # noqa: A002
+            return
+
+        def setup(self):
+            super().setup()
+            with self.server.lock:  # type: ignore[attr-defined]
+                self.server.next_conn += 1  # type: ignore[attr-defined]
+                self.conn_id = self.server.next_conn  # type: ignore[attr-defined]
+                self.server.connections.add(self.connection)  # type: ignore[attr-defined]
+
+        def finish(self):
+            try:
+                super().finish()
+            finally:
+                with self.server.lock:  # type: ignore[attr-defined]
+                    self.server.connections.discard(self.connection)  # type: ignore[attr-defined]
+
+        def do_POST(self):  # noqa: N802
+            if self.path != "/v1/read-holding-registers":
+                self.send_error(404)
+                return
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                payload = json.loads(self.rfile.read(length) or b"{}")
+            except (ValueError, UnicodeDecodeError):
+                self.send_error(400)
+                return
+            address = int(payload.get("register_address"))
+            quantity = int(payload.get("quantity"))
+            outcome = self.server.gateway.read(address, quantity)  # type: ignore[attr-defined]
+            with self.server.lock:  # type: ignore[attr-defined]
+                self.server.requests.append((self.conn_id, address, quantity))  # type: ignore[attr-defined]
+            envelope = {
+                "protocol": "ari-rtu-gateway/1",
+                "request_status": "success" if outcome.ok else "failure",
+                "communication_outcome": "success" if outcome.ok else "failure",
+                "request_id": payload.get("request_id"),
+                "gateway_session_id": "synthetic-stale-session",
+                "channel": payload.get("channel"),
+                "slave_id": payload.get("slave_id"),
+                "register_address": address,
+                "quantity": quantity,
+                "raw_words": (outcome.raw_words if outcome.ok else None),
+            }
+            if not outcome.ok:
+                envelope["error_category"] = outcome.category or "communication_error"
+                envelope["error_message"] = outcome.message or "synthetic failure"
+            encoded = json.dumps(envelope, separators=(",", ":")).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(encoded)))
+            self.end_headers()
+            self.wfile.write(encoded)
+            self.wfile.flush()
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), FakeGatewayHandler)
+    server.daemon_threads = True
+    server.gateway = gateway  # type: ignore[attr-defined]
+    server.requests = []  # type: ignore[attr-defined]
+    server.connections = set()  # type: ignore[attr-defined]
+    server.next_conn = 0  # type: ignore[attr-defined]
+    server.lock = threading.Lock()  # type: ignore[attr-defined]
+
+    def drop_connections():
+        with server.lock:  # type: ignore[attr-defined]
+            connections = list(server.connections)  # type: ignore[attr-defined]
+            server.connections.clear()  # type: ignore[attr-defined]
+        for connection in connections:
+            try:
+                connection.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                connection.close()
+            except OSError:
+                pass
+
+    server_thread = threading.Thread(
+        target=server.serve_forever, kwargs={"poll_interval": 0.05},
+        daemon=True)
+    server_thread.start()
+
+    class PausingOwnership(FakeOwnership):
+        def pause_for_command(self, owner_id, *, ttl_s, reason,
+                              wait_timeout_s=3.0):
+            assert self.holder == owner_id
+            self.mode = "manual_control"
+            self.history.append(("pause", owner_id, reason))
+            return {"request_status": "success", "ownership": {
+                "lease": {"mode": "manual_control", "owner_id": owner_id,
+                          "write_authority": False},
+                "handover": {"local_acquisition_yielded": True,
+                             "mode": "manual_control", "owner_id": owner_id},
+                "local_acquisition_allowed": False,
+            }}
+
+        def resume_after_command(self, owner_id, *, ttl_s, reason):
+            assert self.holder == owner_id
+            self.mode = "autonomous_control"
+            self.history.append(("resume", owner_id, reason))
+            return {"request_status": "success", "ownership": {
+                "lease": {"mode": "autonomous_control", "owner_id": owner_id,
+                          "write_authority": False},
+                "local_acquisition_allowed": True,
+            }}
+
+    ownership = PausingOwnership()
+    config_path = _write_supervised_config(tmp_path, source="gateway")
+    config = load_controller_config(config_path)
+    config = replace(
+        config, gateway=replace(config.gateway,
+                                port=server.server_address[1]))
+    transaction_client = GatewayReadClient(config.gateway)
+    clock = FakeClock()
+    controller = ShadowController(
+        config, transport=__import__("test_ems_controller").ReadOnlyFakeTransport(),
+        execution_reader=gateway, execution_writer=gateway,
+        execution_ownership=ownership,
+        execution_transaction_reader=transaction_client,
+        clock=clock.monotonic, wall_clock=clock.wall)
+    try:
+        started = controller.start_ems()
+        assert started["request_status"] == "success", started
+        assert gateway.mode() == 3
+        assert gateway.schedule() == {"gdes_w": 0, "blo_w": 100, "bup_w": 400}
+        activation_connections = {
+            conn_id for conn_id, _address, _quantity in server.requests}
+        # Simulate the gateway closing the idle keep-alive connection left by
+        # the activation transaction (the client socket is now stale).
+        drop_connections()
+        time.sleep(0.05)
+        restored = controller.stop_and_restore_ems()
+        assert restored["request_status"] == "success", restored
+        assert restored["physical_transmission"] is True
+        assert gateway.mode() == 0
+        assert gateway.schedule() == {"gdes_w": 0, "blo_w": 0, "bup_w": 0}
+        restoration_writes = gateway.writes[-2:]
+        assert restoration_writes == [
+            (0x1187, encode_schedule({"gdes_w": 0, "blo_w": 0, "bup_w": 0})),
+            (0x1110, [0]),
+        ]
+        # The first restoration preflight read is on a fresh connection and
+        # reaches the realtime capability mask (not a silent stale-socket
+        # failure followed by reconnect on later blocks).
+        restoration_requests = [
+            item for item in server.requests
+            if item[0] not in activation_connections]
+        assert restoration_requests
+        assert restoration_requests[0][1] == 0x0400
+        assert restoration_requests[0][2] == 4
+        assert any(item[0] > max(activation_connections)
+                   for item in restoration_requests)
+        status = controller.execution_status()
+        assert status["state"] == STATE_MONITORING
+        assert status["restoration_required"] is False
+        assert status["restoration_verified"] is True
+        assert status["unresolved_write"] is None
+        assert any(item[0] == "pause" for item in ownership.history)
+        assert any(item[0] == "resume" for item in ownership.history)
+    finally:
+        drop_connections()
+        server.shutdown()
+        server.server_close()
+        server_thread.join(2.0)
+        controller.close()
+
+
 def test_supervised_frontend_javascript_module_loading_and_mode_contract():
     js_dir = ROOT / "src/ari_sofar/web/frontend/js"
     for path in sorted(js_dir.glob("*.js")):

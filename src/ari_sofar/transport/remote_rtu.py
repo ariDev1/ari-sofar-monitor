@@ -256,6 +256,12 @@ class RemoteRtuTransport(RegisterTransport):
             except Exception:
                 pass
 
+    def reset_connection(self) -> None:
+        """Close an idle keep-alive socket so the next read uses a fresh one."""
+        if self._disconnected:
+            return
+        self._close_connection()
+
     def _raise_gateway_failure(self, envelope: dict, network_rtt_ms: float,
                                gateway_session_id: str | None) -> None:
         category = envelope.get("error_category")

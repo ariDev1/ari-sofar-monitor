@@ -110,6 +110,14 @@ class GatewayReadClient:
                                retryable_communication_error=True)
         return ReadOutcome(True, list(raw))
 
+    def reset_connection(self) -> None:
+        """Drop an idle gateway keep-alive socket before fresh read-only work."""
+        if self._closed:
+            return
+        reset = getattr(self._transport, "reset_connection", None)
+        if callable(reset):
+            reset()
+
     def close(self) -> None:
         if self._closed:
             return
