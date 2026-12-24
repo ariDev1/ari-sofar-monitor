@@ -558,6 +558,12 @@ class GatedTransport:
         diagnostics = getattr(self.transport, "diagnostics", None)
         return diagnostics() if callable(diagnostics) else {}
 
+    def snapshot_provenance(self, address, count):
+        provider = getattr(self.transport, "snapshot_provenance", None)
+        if callable(provider):
+            return provider(address, count)
+        return None
+
     def cancel(self):
         cancel = getattr(self.transport, "cancel", None)
         if callable(cancel):

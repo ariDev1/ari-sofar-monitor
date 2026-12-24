@@ -165,7 +165,7 @@ def _write_local_config(tmp_path: Path, **overrides) -> Path:
         "[api]",
         "enabled = true",
         'bind_address = "127.0.0.1"',
-        "port = 18082",
+        "port = 28082",
         f'token_file = "{api_token}"',
         "request_timeout_s = 4.0",
         "[event_log]",
@@ -649,8 +649,18 @@ def test_monitor_acquire_cycle_preserves_snapshot_timestamps_and_history(tmp_pat
         poll_interval=1.0)
     catalogue = load_catalogue(ROOT / "registers/sofar_hyd_g3_v06.toml")
     store = Store(tmp_path / "history.sqlite")
+
+    class _GateStub:
+        def begin_request(self):
+            return None
+
+        def end_request(self):
+            return None
+
+    from ari_sofar.acquisition_control import GatedTransport
+    gated = GatedTransport(_GateStub(), shared)
     try:
-        cycle_id, blocks, overrun = acquire_cycle(device, shared, catalogue, store)
+        cycle_id, blocks, overrun = acquire_cycle(device, gated, catalogue, store)
         assert len(blocks) >= 8
         assert all(block.outcome == "success" for block in blocks)
         assert overrun is False
