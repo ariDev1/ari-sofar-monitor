@@ -392,6 +392,31 @@ class EmsControllerProxy:
             raise
 
 
+    def execution_action(self, action: str, payload: Mapping[str, Any] | None = None
+                         ) -> dict[str, Any]:
+        allowed = {"start", "transfer-activate", "pause", "manual-control",
+                   "stop-restore", "reconcile"}
+        if action not in allowed:
+            raise EmsControllerProxyError(
+                "Unsupported EMS action", category="invalid_action", status=400)
+        try:
+            self._require_enabled()
+            body = dict(payload or {})
+            result = self.client.request(
+                "POST", f"/v1/actions/{action}",
+                token_file=self.config.config_token_file, payload=body)
+            return {
+                **result,
+                "viewer_proxy_contract": "ems_controller_viewer_v1",
+                "action": action,
+                "shadow_reference_only": True,
+                "physical_write_capability": bool(
+                    (result.get("execution") or {}).get(
+                        "physical_write_capability")),
+            }
+        except EmsControllerProxyError:
+            raise
+
     def transfer_verified_profile(self, payload: Mapping[str, Any]
                                   ) -> dict[str, Any]:
         try:
@@ -512,9 +537,71 @@ def register_ems_controller_routes(app: web.Application) -> None:
             }, status=status)
         return web.json_response(result)
 
+    async def execution_action(request):
+        action = request.match_info.get("action", "")
+        body = await request.read()
+        if len(body) > MAX_REQUEST_BYTES:
+            raise web.HTTPRequestEntityTooLarge(
+                max_size=MAX_REQUEST_BYTES, actual_size=len(body))
+        try:
+            payload = json.loads(body.decode("utf-8")) if body else {}
+        except (UnicodeDecodeError, ValueError) as exc:
+            raise web.HTTPBadRequest(text="valid JSON object required") from exc
+        if not isinstance(payload, dict):
+            raise web.HTTPBadRequest(text="JSON object required")
+        runtime = request.app[RUNTIME]
+        if action == "transfer-activate":
+            try:
+                from ari_sofar.control.ems_transfer import (
+                    capture_candidate_from_runtime)
+                devices = getattr(getattr(runtime, "settings", None),
+                                  "devices", ()) or ()
+                device = next((item for item in devices
+                               if getattr(item, "id", None) == "inverter_home"),
+                              None)
+                if device is not None:
+                    candidate = await asyncio.to_thread(
+                        capture_candidate_from_runtime, runtime, device)
+                    if candidate.get("ready") and candidate.get("values"):
+                        payload.setdefault("desired", dict(candidate["values"]))
+                    manager = getattr(runtime, "interactive_control", None)
+                    if manager is not None and hasattr(
+                            manager, "manual_restoration_snapshot"):
+                        snapshot = await asyncio.to_thread(
+                            manager.manual_restoration_snapshot, device.id)
+                        if isinstance(snapshot, dict) and \
+                                snapshot.get("original_snapshot"):
+                            payload.setdefault(
+                                "original_snapshot",
+                                snapshot["original_snapshot"])
+                            if snapshot.get("session_id"):
+                                payload.setdefault(
+                                    "manual_session_id",
+                                    snapshot["session_id"])
+            except Exception:
+                # Enrichment is best effort; controller still validates the
+                # payload and fails closed if restoration evidence is absent.
+                pass
+        try:
+            result = await asyncio.to_thread(
+                proxy(request).execution_action, action, payload)
+        except EmsControllerProxyError as exc:
+            status_code = 400 if exc.category in (
+                "invalid_action", "configuration_rejected") else (
+                409 if exc.status == 409 else 503)
+            return web.json_response({
+                "contract": "ems_controller_viewer_v1",
+                "action": action,
+                "error": {"category": exc.category, "message": str(exc)},
+                "physical_write_capability": False,
+            }, status=status_code)
+        return web.json_response(result)
+
     app.router.add_get("/api/v1/ems-controller/status", status)
     app.router.add_get("/api/v1/ems-controller/events", events)
     app.router.add_get("/api/v1/ems-controller/configuration",
                        configuration_get)
     app.router.add_put("/api/v1/ems-controller/configuration",
                        configuration_put)
+    app.router.add_post("/api/v1/ems-controller/actions/{action}",
+                        execution_action)

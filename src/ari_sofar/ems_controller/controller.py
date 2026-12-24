@@ -24,6 +24,7 @@ from .config import EmsControllerConfig
 from .desired import (DesiredConfigError, DesiredConfigStore, EDITABLE_BOUNDS,
                       FIXED_FIELDS, validate_desired_payload)
 from .events import EventLog
+from .execution import AutonomousExecutionManager
 from .plan import (
     BLOCK_ORDER, BLOCK_SPECS, CONFIG_BLOCKS, MASK_ORDER, MASK_SPECS,
     BlockSpec, decode_block, full_block_supported, mask_self_bits_set,
@@ -45,7 +46,11 @@ class ShadowController:
                  transport: Any | None = None,
                  clock: Callable[[], float] = time.monotonic,
                  wall_clock: Callable[[], datetime] | None = None,
-                 sleeper: Callable[[float], None] = time.sleep):
+                 sleeper: Callable[[float], None] = time.sleep,
+                 execution_manager: Any | None = None,
+                 execution_reader: Any | None = None,
+                 execution_writer: Any | None = None,
+                 execution_ownership: Any | None = None):
         self.clock = clock
         self.desired_store = DesiredConfigStore(
             Path(config.state_dir).expanduser() / "desired.json",
@@ -86,6 +91,21 @@ class ShadowController:
             config.events_dir, max_bytes=config.event_log.max_bytes,
             max_files=config.event_log.max_files, fsync=config.event_log.fsync,
             wall_clock=self.wall_clock, monotonic_clock=self.clock)
+        if execution_manager is not None:
+            self.execution = execution_manager
+        else:
+            if execution_reader is not None:
+                manager_reader = execution_reader
+            elif config.source == "gateway" and isinstance(
+                    self.client, GatewayReadClient):
+                manager_reader = self.client
+            else:
+                manager_reader = None
+            self.execution = AutonomousExecutionManager(
+                config, desired_provider=lambda: dict(self.config.desired),
+                emit=self._emit, read_client=manager_reader,
+                writer=execution_writer, ownership=execution_ownership,
+                clock=self.clock, wall_clock=self.wall_clock)
 
         previous = self.state_store.load()
         self.restart_count = int(previous.get("restart_count", 0)) + 1
@@ -450,10 +470,15 @@ class ShadowController:
                 self._last_persisted_mono is None or
                 now_mono - self._last_persisted_mono >=
                 self.config.state_persist_interval_s)
+            if self.config.execution.enabled:
+                try:
+                    self.execution.supervise()
+                except Exception:
+                    pass
             if changed:
                 self._persist(report, changed=True)
             self._last_persisted_comm_state = self.communication_state
-            return report
+            return self._build_report(now_mono, now_dt)
 
     def next_poll_interval(self) -> float:
         with self._lock:
@@ -716,15 +741,22 @@ class ShadowController:
             "last_error_category": self.last_error_category,
             "last_error_message": self.last_error_message,
         }
+        execution_status = self.execution.status()
+        execution_write_capable = bool(
+            execution_status.get("enabled") and
+            execution_status.get("configured"))
         return {
             "contract": CONTROLLER_CONTRACT,
             "service": SERVICE_NAME,
             "service_version": VERSION,
             "generated_at": now_dt,
-            "shadow_only": True,
-            "physical_write_capability": False,
+            "shadow_only": not execution_write_capable,
+            "physical_write_capability": execution_write_capable,
             "physical_transmission": False,
-            "command_credentials_configured": False,
+            "command_credentials_configured": bool(
+                self.config.execution.enabled and
+                self.config.execution.write_token_file),
+            "execution": execution_status,
             "acquisition": {
                 "source": self.config.source,
                 "snapshot": getattr(self.client, "last_snapshot_metadata", None),
@@ -782,6 +814,34 @@ class ShadowController:
         with self._lock:
             report = self._build_report(self.clock(), _iso(self.wall_clock))
             return report
+
+    def execution_status(self) -> dict[str, Any]:
+        return self.execution.status()
+
+    def execution_action(self, action: str,
+                         payload: Mapping[str, Any] | None = None) -> dict[str, Any]:
+        return self.execution.execute_action(action, payload)
+
+    def start_ems(self, payload: Mapping[str, Any] | None = None) -> dict[str, Any]:
+        return self.execution.execute_action("start", payload)
+
+    def transfer_and_activate_ems(self, payload: Mapping[str, Any] | None = None
+                                  ) -> dict[str, Any]:
+        return self.execution.execute_action("transfer-activate", payload)
+
+    def pause_ems(self) -> dict[str, Any]:
+        return self.execution.execute_action("pause")
+
+    def manual_control_ems(self) -> dict[str, Any]:
+        return self.execution.execute_action("manual-control")
+
+    def stop_and_restore_ems(self, payload: Mapping[str, Any] | None = None
+                             ) -> dict[str, Any]:
+        return self.execution.execute_action("stop-restore", payload)
+
+    def reconcile_ems(self, payload: Mapping[str, Any] | None = None
+                      ) -> dict[str, Any]:
+        return self.execution.execute_action("reconcile", payload)
 
     def configuration_payload(self) -> dict[str, Any]:
         with self._lock:
@@ -1187,5 +1247,9 @@ class ShadowController:
                 "poll_count": self.poll_count,
                 "overall_status": report.get("overall_status"),
             })
+            try:
+                self.execution.close()
+            except Exception:
+                pass
             self._closed = True
             self.client.close()

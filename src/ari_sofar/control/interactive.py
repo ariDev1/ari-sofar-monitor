@@ -3572,6 +3572,56 @@ class InteractiveControlManager:
                 "session_id": session.get("session_id"),
             }
 
+    def manual_restoration_snapshot(self, device_id: str
+                                    ) -> dict[str, Any] | None:
+        """Return the active manual session's immutable restoration snapshot.
+
+        Read-only: used by Transfer & Activate to preserve the operator's
+        original restoration obligation on the autonomous controller without
+        performing an intermediate manual restoration.
+        """
+        with self._lock:
+            session = self._sessions.get(device_id)
+            if not isinstance(session, Mapping):
+                return None
+            original = session.get("original") or {}
+            keys = ("energy_storage_mode", "gdes_w", "blo_w", "bup_w",
+                    "timeout_s", "timeout_action")
+            if not all(isinstance(original.get(key), int) and
+                       not isinstance(original.get(key), bool)
+                       for key in keys):
+                return None
+            mode = original["energy_storage_mode"]
+            gdes = original["gdes_w"]
+            blo = original["blo_w"]
+            bup = original["bup_w"]
+            timeout = original["timeout_s"]
+            action = original["timeout_action"]
+            schedule_raw = encode_passive_setpoints(gdes, blo, bup)
+            return {
+                "session_id": session.get("session_id"),
+                "status": session.get("status"),
+                "original_snapshot": {
+                    "mode": mode, "gdes_w": gdes, "blo_w": blo,
+                    "bup_w": bup, "timeout_s": timeout,
+                    "timeout_action": action,
+                    "raw_words": {
+                        "mode": [mode],
+                        "schedule": list(schedule_raw),
+                        "timeout": [timeout, action],
+                    },
+                    "source": "manual_inverter_control_original_snapshot",
+                },
+                "current_verified": {
+                    key: (session.get("current_verified") or {}).get(key)
+                    for key in keys
+                },
+                "restoration_required": bool(
+                    (session.get("restoration_plan") or {}).get("steps") or
+                    self._restoration_differences(session)),
+                "physical_transmission": False,
+            }
+
     @progress.measured("state", "Updating control state")
     def state(self, device_id: str) -> dict[str, Any]:
         device = self._device(device_id)

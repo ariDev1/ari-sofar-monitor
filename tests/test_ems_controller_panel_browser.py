@@ -79,10 +79,13 @@ network_timeout_s = 4.0
             assert "Acquisition" in page.locator("#ems-acquisition-health").inner_text()
             assert page.locator("#ems-manual-control-open").is_visible()
             assert page.locator("#ems-transfer-to-ems").is_visible()
-            future = page.locator(".ems-future")
-            assert future.count() == 3
-            for index in range(3):
-                assert future.nth(index).is_disabled()
+            assert page.locator("#ems-execution-state").is_visible()
+            assert "Monitoring" in page.locator("#ems-execution-state").inner_text()
+            for action_id in ("ems-start-ems", "ems-transfer-activate",
+                              "ems-pause-ems", "ems-stop-restore",
+                              "ems-reconcile"):
+                assert page.locator(f"#{action_id}").count() == 1
+                assert page.locator(f"#{action_id}").is_disabled()
             for section in ("acquisition", "technical", "editor", "events"):
                 details = page.locator(f"details[data-section='{section}']")
                 assert details.count() == 1

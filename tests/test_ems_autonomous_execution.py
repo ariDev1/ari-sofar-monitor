@@ -1,0 +1,837 @@
+"""Focused synthetic Phase 5A autonomous execution/lifecycle tests.
+
+All gateways, ownership leases and authorization files are loopback/in-memory
+fixtures. No serial port, real gateway, inverter, production config/database
+or service is touched.
+"""
+from __future__ import annotations
+
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone
+import json
+from pathlib import Path
+import stat
+import urllib.error
+import urllib.request
+
+import pytest
+
+from ari_sofar.control.interactive import InteractiveControlManager
+from ari_sofar.ems_controller.api import StatusApi
+from ari_sofar.ems_controller.client import ReadOutcome
+from ari_sofar.ems_controller.config import (
+    ControllerConfigError, FIXED_PASSIVE, load_controller_config,
+)
+from ari_sofar.ems_controller.controller import ShadowController
+from ari_sofar.ems_controller.desired import validate_desired_payload
+from ari_sofar.ems_controller.execution import (
+    AUTONOMOUS_AUTHORIZATION_SCHEMA, REQUIRED_COMMISSIONING_GATES,
+    STATE_ACTIVE, STATE_COMMUNICATION_LOST, STATE_FAULT,
+    STATE_MANUAL_OWNERSHIP, STATE_MONITORING, STATE_PAUSED,
+    STATE_RECOVERING, STATE_RECOVERY_REQUIRED,
+    AutonomousAuthorizationError, AutonomousGatewayWriteClient,
+    bms_safety_blockers, decode_schedule, encode_schedule,
+    load_autonomous_authorization,
+)
+from ari_sofar.gateway.security import load_owner_only_token
+from ari_sofar.local_acquisition.client import SnapshotClientError
+from test_ems_controller import FakeClock, ReadOnlyFakeTransport
+
+ROOT = Path(__file__).parents[1]
+
+
+class FakeAutonomousGateway:
+    def __init__(self, *, write_mode: str | None = None):
+        self.clock = FakeClock()
+        self.blocks = {
+            0x1110: [0], 0x1184: [0, 0], 0x1187: [0, 0, 0, 0, 0, 0],
+            0x0404: [2], 0x0604: [4000, 0, 0, 7, 70, 99],
+            0x0405: [0] * 18, 0x0432: [0] * 12,
+            0x900E: [70, 4000, 0, 25, 70, 99, 0, 0],
+            0x9016: [0, 0], 0x0644: [266, 1333],
+            0x0400: [0xFFFF] * 4, 0x0640: [0xFFFF] * 4,
+            0x9000: [0xFFFF] * 4, 0x1100: [0xFFFF] * 4,
+            0x1180: [0xFFFF] * 4,
+        }
+        self.fail_read = False
+        self.write_mode = write_mode
+        self.reads: list[tuple[int, int]] = []
+        self.write_attempts: list[tuple[int, list[int]]] = []
+        self.writes: list[tuple[int, list[int]]] = []
+
+    def read(self, address: int, count: int) -> ReadOutcome:
+        self.reads.append((address, count))
+        if self.fail_read:
+            return ReadOutcome(
+                False, None, "timeout", "synthetic gateway timeout",
+                retryable_communication_error=True)
+        words = list(self.blocks.get(address, [0] * count))
+        if len(words) != count:
+            if len(words) > count:
+                words = words[:count]
+            else:
+                words.extend([0] * (count - len(words)))
+        return ReadOutcome(True, words)
+
+    def write_words(self, register_address: int, words: list[int], *,
+                    request_id: str | None = None,
+                    nonce: str | None = None) -> dict:
+        words = list(words)
+        self.write_attempts.append((register_address, words))
+        if self.write_mode == "outcome_unknown":
+            return {
+                "request_status": "failure",
+                "error_category": "write_outcome_unknown",
+                "error_message": "synthetic write outcome unknown",
+                "physical_transmission": True,
+                "outcome_unknown": True,
+                "write_acknowledged": True,
+                "request_id": request_id,
+            }
+        if self.write_mode == "readback_mismatch":
+            self.blocks[register_address] = words
+            wrong = list(words)
+            wrong[-1] ^= 1
+            return {
+                "request_status": "success",
+                "protocol": "ari-rtu-gateway/1",
+                "request_id": request_id,
+                "operation": "write",
+                "function_code": 16,
+                "register_address": register_address,
+                "quantity": len(words),
+                "words": words,
+                "write_acknowledged": True,
+                "physical_transmission": True,
+                "readback_raw_words": wrong,
+            }
+        self.blocks[register_address] = words
+        self.writes.append((register_address, words))
+        return {
+            "request_status": "success",
+            "protocol": "ari-rtu-gateway/1",
+            "request_id": request_id,
+            "operation": "write",
+            "function_code": 16,
+            "register_address": register_address,
+            "quantity": len(words),
+            "words": words,
+            "write_acknowledged": True,
+            "physical_transmission": True,
+            "readback_raw_words": words,
+        }
+
+    def mode(self) -> int:
+        return self.blocks[0x1110][0]
+
+    def schedule(self) -> dict[str, int]:
+        return decode_schedule(self.blocks[0x1187])
+
+    def set_schedule(self, gdes: int, blo: int, bup: int) -> None:
+        self.blocks[0x1187] = encode_schedule(
+            {"gdes_w": gdes, "blo_w": blo, "bup_w": bup})
+
+
+class FakeOwnership:
+    def __init__(self):
+        self.holder: str | None = None
+        self.mode: str | None = None
+        self.history: list[tuple] = []
+        self.fail_release = False
+
+    def acquire(self, owner_id: str, *, ttl_s: float, reason: str) -> dict:
+        if self.holder is not None and (
+                self.holder != owner_id or self.mode != "autonomous_control"):
+            self.history.append(("conflict", owner_id, self.holder, self.mode))
+            raise SnapshotClientError(
+                "Active acquisition ownership lease held by "
+                f"{self.mode}:{self.holder}",
+                category="ownership_conflict")
+        self.holder = owner_id
+        self.mode = "autonomous_control"
+        self.history.append(("acquire", owner_id, ttl_s, reason))
+        return {"request_status": "success", "ownership": {
+            "lease": {"mode": self.mode, "owner_id": owner_id,
+                      "write_authority": False}}}
+
+    def release(self, owner_id: str) -> dict:
+        if self.fail_release:
+            raise SnapshotClientError(
+                "simulated release failure", category="ownership_release_failed")
+        if self.holder != owner_id:
+            raise SnapshotClientError(
+                "Cannot release another owner's lease",
+                category="ownership_conflict")
+        self.history.append(("release", owner_id))
+        self.holder = None
+        self.mode = None
+        return {"request_status": "success", "ownership": {"released": True}}
+
+    def close(self) -> None:
+        pass
+
+
+def _authorization_payload(*, gates: dict | None = None,
+                           device_id: str = "inverter_home",
+                           firmware: str = "V120005") -> dict:
+    gate_values = {name: True for name in REQUIRED_COMMISSIONING_GATES}
+    if gates:
+        gate_values.update(gates)
+    return {
+        "schema": AUTONOMOUS_AUTHORIZATION_SCHEMA,
+        "device_id": device_id,
+        "firmware": firmware,
+        "protocol_version": "01.36",
+        "gateway_channel": "inverter_1",
+        "slave_id": 1,
+        "profile": "fixed_passive",
+        "issued_at": "2026-12-01T00:00:00+00:00",
+        "expires_at": "2099-01-01T00:00:00+00:00",
+        "restoration_allowed_modes": [0, 3],
+        "scopes": [
+            {"kind": "operating_mode", "register_address": 0x1110,
+             "width": 1, "function_code": 16, "allowed_values": [0, 3]},
+            {"kind": "passive_schedule", "register_address": 0x1187,
+             "width": 6, "function_code": 16, "require_blo_le_bup": True,
+             "bounds": {"gdes_w": [-500, 400], "blo_w": [-200, 400],
+                        "bup_w": [0, 400]}},
+        ],
+        "limits": {
+            "soc_min_pct": 10, "soc_max_pct": 90,
+            "battery_temp_min_c": 0, "battery_temp_max_c": 45,
+            "max_charge_power_w": 400, "max_discharge_power_w": 400,
+        },
+        "commissioning_gate": gate_values,
+        "max_commands": 32,
+    }
+
+
+def _write_controller_config(tmp_path: Path, *, gates: dict | None = None,
+                             api_enabled: bool = False) -> Path:
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    read_token = tmp_path / "gateway.token"
+    read_token.write_text("read-token")
+    read_token.chmod(0o600)
+    write_token = tmp_path / "autonomous-write.token"
+    write_token.write_text("autonomous-write-token")
+    write_token.chmod(0o600)
+    ownership_token = tmp_path / "ownership.token"
+    ownership_token.write_text("ownership-token")
+    ownership_token.chmod(0o600)
+    auth = tmp_path / "autonomous-authorization.json"
+    auth.write_text(json.dumps(_authorization_payload(gates=gates)))
+    auth.chmod(0o600)
+    api_token = tmp_path / "api.token"
+    api_token.write_text("api-token")
+    api_token.chmod(0o600)
+    config_token = tmp_path / "configuration.token"
+    config_token.write_text("configuration-token")
+    config_token.chmod(0o600)
+    path = tmp_path / "controller.toml"
+    path.write_text(f'''enabled = true
+device_id = "inverter_home"
+profile = "fixed_passive"
+source = "gateway"
+poll_interval_s = 1.0
+freshness_max_age_s = 15.0
+mask_refresh_s = 300.0
+mask_max_age_s = 360.0
+comm_backoff_s = [1.0, 2.0, 5.0, 10.0, 30.0]
+state_persist_interval_s = 60.0
+state_dir = "{tmp_path / 'state'}"
+
+[desired]
+mode = 3
+gdes_w = 0
+blo_w = 100
+bup_w = 400
+timeout_s = 0
+timeout_action = 0
+
+[gateway]
+address = "127.0.0.1"
+port = 18080
+channel = "inverter_1"
+slave_id = 1
+token_file = "{read_token}"
+use_tls = false
+network_timeout_s = 4.0
+
+[execution]
+enabled = true
+authorization_file = "{auth}"
+write_token_file = "{write_token}"
+ownership_address = "127.0.0.1"
+ownership_port = 18082
+ownership_token_file = "{ownership_token}"
+ownership_ttl_s = 30.0
+write_cooldown_s = 0.0
+max_writes_per_boot = 10
+verify_interval_s = 1.0
+startup_preflight_timeout_s = 10.0
+communication_loss_limit = 3
+
+[api]
+enabled = {str(api_enabled).lower()}
+bind_address = "127.0.0.1"
+port = 18090
+token_file = "{api_token}"
+configuration_token_file = "{config_token}"
+
+[event_log]
+max_bytes = 1048576
+max_files = 4
+fsync = false
+''', encoding="utf-8")
+    return path
+
+
+def _controller(tmp_path: Path, *, gateway: FakeAutonomousGateway | None = None,
+                ownership: FakeOwnership | None = None,
+                gates: dict | None = None, api_enabled: bool = False):
+    gateway = gateway or FakeAutonomousGateway()
+    ownership = ownership or FakeOwnership()
+    config = load_controller_config(
+        _write_controller_config(tmp_path, gates=gates, api_enabled=api_enabled))
+    if config.api.enabled:
+        config = replace(config, api=replace(config.api, port=0))
+    clock = FakeClock()
+    controller = ShadowController(
+        config, transport=ReadOnlyFakeTransport(),
+        execution_reader=gateway, execution_writer=gateway,
+        execution_ownership=ownership, clock=clock.monotonic,
+        wall_clock=clock.wall)
+    return controller, gateway, ownership, clock
+
+
+def test_execution_authorization_and_commissioning_gates_fail_closed(tmp_path):
+    example = load_controller_config(ROOT / "config.ems-controller.example.toml")
+    assert example.execution.enabled is False
+    assert example.public_dict()["shadow_only"] is True
+    assert example.public_dict()["physical_write_capability"] is False
+
+    # Incomplete execution configuration is rejected at load time.
+    bad = tmp_path / "bad-missing.toml"
+    bad.write_text((_write_controller_config(tmp_path / "x")).read_text().replace(
+        'authorization_file = ', '# authorization_file = '))
+    with pytest.raises(ControllerConfigError):
+        load_controller_config(bad)
+
+    # Unresolved commissioning gates explicitly lock execution and block writes.
+    controller, gateway, ownership, _ = _controller(
+        tmp_path / "gates",
+        gates={"bms_alarm_bit28_resolved": False})
+    try:
+        status = controller.execution_status()
+        assert status["enabled"] is True
+        assert status["configured"] is False
+        assert "bms_alarm_bit28_resolved" in \
+            status["authorization"]["commissioning_blockers"]
+        result = controller.start_ems()
+        assert result["request_status"] == "failure"
+        assert result["error_category"] == "commissioning_requirements_unresolved"
+        assert any("bms_alarm_bit28_resolved" in item
+                   for item in result["blockers"])
+        assert gateway.write_attempts == []
+        assert ownership.history == []
+        assert controller.execution_status()["state"] == STATE_MONITORING
+    finally:
+        controller.close()
+
+    # Owner-only auth permission and identity binding are enforced.
+    controller2, gateway2, ownership2, _ = _controller(tmp_path / "perm")
+    try:
+        (tmp_path / "perm" / "autonomous-authorization.json").chmod(0o644)
+        result = controller2.start_ems()
+        assert result["request_status"] == "failure"
+        assert result["error_category"] == "authorization_invalid"
+        assert gateway2.write_attempts == []
+        assert ownership2.history == []
+    finally:
+        controller2.close()
+
+    # Wrong identity fails closed before any ownership acquisition/write.
+    controller3, gateway3, ownership3, _ = _controller(tmp_path / "identity")
+    try:
+        auth3 = tmp_path / "identity" / "autonomous-authorization.json"
+        data3 = json.loads(auth3.read_text())
+        data3["device_id"] = "inverter_lab"
+        auth3.write_text(json.dumps(data3))
+        result = controller3.start_ems()
+        assert result["request_status"] == "failure"
+        assert result["error_category"] == "authorization_identity_mismatch"
+        assert gateway3.write_attempts == []
+        assert ownership3.history == []
+    finally:
+        controller3.close()
+
+    # Local write token must be owner-only when the real gateway writer is
+    # constructed; the synthetic injected writer is not used here.
+    write_token = tmp_path / "tok" / "autonomous-write.token"
+    controller4, gateway4, ownership4, _ = _controller(tmp_path / "tok")
+    try:
+        write_token.chmod(0o644)
+        auth4 = load_autonomous_authorization(controller4.config)
+        with pytest.raises(AutonomousAuthorizationError) as exc_info:
+            AutonomousGatewayWriteClient(controller4.config, auth4)
+        assert exc_info.value.category == "authorization_invalid"
+        assert gateway4.write_attempts == []
+        assert ownership4.history == []
+    finally:
+        controller4.close()
+
+
+def test_start_ems_change_only_original_snapshot_and_unchanged_supervision(tmp_path):
+    controller, gateway, ownership, _ = _controller(tmp_path)
+    try:
+        result = controller.start_ems()
+        assert result["request_status"] == "success", result
+        execution = controller.execution_status()
+        assert execution["state"] == STATE_ACTIVE
+        assert execution["active_regulation"] is True
+        assert execution["ownership"]["held"] is True
+        assert ownership.holder.startswith("ems-autonomous:inverter_home:")
+        assert ownership.mode == "autonomous_control"
+        assert [(addr, words) for addr, words in gateway.writes] == [
+            (0x1110, [3]),
+            (0x1187, encode_schedule(FIXED_PASSIVE)),
+        ]
+        assert gateway.mode() == 3
+        assert gateway.schedule() == {
+            "gdes_w": 0, "blo_w": 100, "bup_w": 400}
+        # Fresh read after each command/verification.
+        assert gateway.reads.count((0x1110, 1)) >= 2
+        assert gateway.reads.count((0x1187, 6)) >= 2
+
+        original_path = tmp_path / "state" / "original-snapshot.json"
+        assert original_path.is_file()
+        assert stat.S_IMODE(original_path.stat().st_mode) == 0o600
+        original_doc = json.loads(original_path.read_text())
+        assert original_doc["original"]["mode"] == 0
+        assert original_doc["original"]["gdes_w"] == 0
+        assert original_doc["original"]["blo_w"] == 0
+        assert original_doc["original"]["bup_w"] == 0
+        assert original_doc["original"]["timeout_s"] == 0
+        assert original_doc["original"]["timeout_action"] == 0
+        assert len(original_doc["capture_sha256"]) == 64
+        original_hash = original_path.read_bytes()
+        assert execution["restoration_required"] is True
+        assert execution["original_snapshot"]["present"] is True
+
+        # Unchanged supervision performs zero writes (no continuous rewriting).
+        writes_before = len(gateway.writes)
+        writes_attempted_before = len(gateway.write_attempts)
+        status = controller.execution.supervise()
+        assert status["state"] == STATE_ACTIVE
+        assert len(gateway.writes) == writes_before
+        assert len(gateway.write_attempts) == writes_attempted_before
+        assert original_path.read_bytes() == original_hash
+        assert controller.execution_status()["write_count_boot"] == 2
+        events = [e["event"] for e in controller.events(limit=100)["events"]]
+        assert "autonomous_ems_activated" in events
+        assert "autonomous_command_verified" in events
+        assert "autonomous_original_snapshot_persisted" in events
+    finally:
+        controller.close()
+    # Ordinary close releases ownership but never restores the inverter.
+    assert ownership.holder is None
+    assert gateway.mode() == 3
+
+
+def test_transfer_activate_failed_handover_then_no_intermediate_restoration(tmp_path):
+    gateway = FakeAutonomousGateway()
+    gateway.blocks[0x1110] = [3]
+    gateway.set_schedule(0, 100, 400)
+    ownership = FakeOwnership()
+    ownership.holder = "operator-manual"
+    ownership.mode = "manual_control"
+    controller, gateway, ownership, _ = _controller(
+        tmp_path, gateway=gateway, ownership=ownership)
+    original = {
+        "mode": 0, "gdes_w": 0, "blo_w": 0, "bup_w": 0,
+        "timeout_s": 0, "timeout_action": 0,
+        "raw_words": {"mode": [0],
+                      "schedule": encode_schedule(
+                          {"gdes_w": 0, "blo_w": 0, "bup_w": 0}),
+                      "timeout": [0, 0]},
+    }
+    try:
+        failed = controller.transfer_and_activate_ems({
+            "desired": dict(FIXED_PASSIVE), "original_snapshot": original})
+        assert failed["request_status"] == "failure"
+        assert failed["error_category"] == "ownership_conflict"
+        assert ownership.holder == "operator-manual"
+        assert ownership.mode == "manual_control"
+        assert gateway.write_attempts == []
+        assert not (tmp_path / "state" / "original-snapshot.json").exists()
+        assert controller.execution_status()["state"] == STATE_MONITORING
+
+        # Owner releases manual lease; Transfer & Activate adopts the durable
+        # restoration obligation and sees current settings already match.
+        ownership.holder = None
+        ownership.mode = None
+        result = controller.transfer_and_activate_ems({
+            "desired": dict(FIXED_PASSIVE), "original_snapshot": original})
+        assert result["request_status"] == "success", result
+        assert result["no_change"] is True
+        assert result["changed"] is False
+        assert gateway.write_attempts == []  # no intermediate restore/no rewrite
+        execution = controller.execution_status()
+        assert execution["state"] == STATE_ACTIVE
+        assert execution["ownership"]["held"] is True
+        assert execution["restoration_required"] is True
+        snapshot_doc = json.loads(
+            (tmp_path / "state" / "original-snapshot.json").read_text())
+        assert snapshot_doc["original"]["mode"] == 0
+        assert snapshot_doc["original"]["gdes_w"] == 0
+        assert snapshot_doc["original"]["blo_w"] == 0
+        assert snapshot_doc["original"]["bup_w"] == 0
+        digest = snapshot_doc["capture_sha256"]
+
+        # Pause suspends regulation without changing settings/restoration.
+        paused = controller.pause_ems()
+        assert paused["request_status"] == "success"
+        assert controller.execution_status()["state"] == STATE_PAUSED
+        assert ownership.holder is None
+        assert gateway.mode() == 3
+        assert gateway.schedule() == {"gdes_w": 0, "blo_w": 100, "bup_w": 400}
+        assert gateway.write_attempts == []
+        # Manual Control handover leaves ownership available for Inverter Control.
+        manual = controller.manual_control_ems()
+        assert manual["request_status"] == "success"
+        assert manual["manual_handover_ready"] is True
+        assert controller.execution_status()["state"] == STATE_MANUAL_OWNERSHIP
+        assert ownership.holder is None
+        ownership.acquire("operator-manual", ttl_s=10.0,
+                          reason="manual takeover test")
+        assert ownership.holder == "operator-manual"
+        assert json.loads(
+            (tmp_path / "state" / "original-snapshot.json").read_text()
+        )["capture_sha256"] == digest
+    finally:
+        ownership.holder = None
+        controller.close()
+
+
+def test_stop_restore_ordered_fresh_verification_and_failure_no_retry(tmp_path):
+    controller, gateway, ownership, _ = _controller(tmp_path / "restore")
+    try:
+        assert controller.start_ems()["request_status"] == "success"
+        assert gateway.mode() == 3
+        assert gateway.schedule() == {"gdes_w": 0, "blo_w": 100, "bup_w": 400}
+        writes_before_restore = len(gateway.writes)
+        result = controller.stop_and_restore_ems()
+        assert result["request_status"] == "success", result
+        restore_writes = gateway.writes[writes_before_restore:]
+        # Ordered restoration: schedule block while Passive mode still 3,
+        # then original mode 0.  Timeout/action is never written.
+        assert [addr for addr, _ in restore_writes] == [0x1187, 0x1110]
+        assert restore_writes[0][1] == encode_schedule(
+            {"gdes_w": 0, "blo_w": 0, "bup_w": 0})
+        assert restore_writes[1][1] == [0]
+        assert all(addr != 0x1184 for addr, _ in gateway.writes)
+        assert gateway.mode() == 0
+        assert gateway.schedule() == {"gdes_w": 0, "blo_w": 0, "bup_w": 0}
+        execution = controller.execution_status()
+        assert execution["state"] == STATE_MONITORING
+        assert execution["restoration_required"] is False
+        assert execution["restoration_verified"] is True
+        assert execution["ownership"]["held"] is False
+        assert ownership.holder is None
+        events = [e["event"] for e in controller.events(limit=100)["events"]]
+        assert "autonomous_restoration_verified" in events
+    finally:
+        controller.close()
+
+    # Readback mismatch during restoration enters explicit recovery, persists
+    # the unresolved write, and never retries automatically.
+    controller2, gateway2, ownership2, _ = _controller(tmp_path / "fail")
+    try:
+        assert controller2.start_ems()["request_status"] == "success"
+        gateway2.write_mode = "readback_mismatch"
+        failed = controller2.stop_and_restore_ems()
+        assert failed["request_status"] == "failure"
+        assert controller2.execution_status()["state"] == STATE_RECOVERY_REQUIRED
+        assert controller2.execution_status()["unresolved_write"] is not None
+        attempts = len(gateway2.write_attempts)
+        assert attempts > 0
+        # Subsequent supervision/pause/stop-restore must not retry writes.
+        controller2.execution.supervise()
+        controller2.pause_ems()
+        controller2.stop_and_restore_ems()
+        assert len(gateway2.write_attempts) == attempts
+        reconcile = controller2.reconcile_ems({"confirm": True})
+        assert reconcile["request_status"] == "success"
+        assert reconcile["physical_transmission"] is False
+        assert controller2.execution_status()["unresolved_write"] is None
+        assert len(gateway2.write_attempts) == attempts
+    finally:
+        controller2.close()
+
+
+def test_autonomous_supervision_restart_comm_loss_bms_and_external_change(tmp_path):
+    controller, gateway, ownership, _ = _controller(tmp_path / "supervision")
+    try:
+        assert controller.start_ems()["request_status"] == "success"
+        initial_writes = len(gateway.writes)
+        # Unchanged tick: zero writes.
+        controller.execution.supervise()
+        assert len(gateway.write_attempts) == initial_writes
+
+        # Inverter restart/state transition: schedule RAM lost, state not yet
+        # on-grid -> recovering with no write; on-grid fresh preflight reapplies
+        # change-only schedule once and verifies.
+        gateway.set_schedule(0, 0, 0)
+        gateway.blocks[0x0404] = [1]
+        status = controller.execution.supervise()
+        assert status["state"] == STATE_RECOVERING
+        assert len(gateway.write_attempts) == initial_writes
+        gateway.blocks[0x0404] = [2]
+        status = controller.execution.supervise()
+        assert status["state"] == STATE_ACTIVE
+        assert gateway.write_attempts[-1][0] == 0x1187
+        assert gateway.write_attempts[-1][1] == encode_schedule(FIXED_PASSIVE)
+        assert len(gateway.writes) == initial_writes + 1
+        events = [e["event"] for e in controller.events(limit=100)["events"]]
+        assert "inverter_restart_or_state_transition_detected" in events
+        assert "autonomous_recovery_verified" in events
+
+        # Communication loss stops writes; recovery with unchanged readings
+        # requires fresh verification and sends zero writes.
+        writes_before_loss = len(gateway.attempts if hasattr(
+            gateway, "attempts") else gateway.write_attempts)
+        gateway.fail_read = True
+        status = controller.execution.supervise()
+        assert status["state"] == STATE_COMMUNICATION_LOST
+        assert "autonomous_communication_lost" in [
+            e["event"] for e in controller.events(limit=100)["events"]]
+        assert len(gateway.write_attempts) == writes_before_loss
+        gateway.fail_read = False
+        status = controller.execution.supervise()
+        assert status["state"] == STATE_ACTIVE
+        assert len(gateway.write_attempts) == writes_before_loss
+        assert "autonomous_communication_recovered" in [
+            e["event"] for e in controller.events(limit=100)["events"]]
+
+        # External operator change without operating-state transition: yield,
+        # never overwrite; ownership released and original obligation kept.
+        gateway.set_schedule(-10, 90, 350)
+        writes_before_external = len(gateway.write_attempts)
+        status = controller.execution.supervise()
+        assert status["state"] == STATE_MANUAL_OWNERSHIP
+        assert status["reason"] == "external_operator_change_detected"
+        assert len(gateway.write_attempts) == writes_before_external
+        assert ownership.holder is None
+        assert status["restoration_required"] is True
+        assert "external_operator_change_detected" in [
+            e["event"] for e in controller.events(limit=100)["events"]]
+    finally:
+        controller.close()
+
+    # BMS alarm bit 28 raw set (ARI evidence) blocks autonomous start and is
+    # never assumed harmless.
+    assert "bms_alarm_bit28_unresolved" in bms_safety_blockers({
+        "bms_protection_0_raw": 0, "bms_protection_1_raw": 0,
+        "bms_alarms_raw": 0x10000000})
+    gateway_bms = FakeAutonomousGateway()
+    gateway_bms.blocks[0x9016] = [4096, 0]
+    controller_bms, gateway_bms, ownership_bms, _ = _controller(
+        tmp_path / "bms", gateway=gateway_bms)
+    try:
+        blocked = controller_bms.start_ems()
+        assert blocked["request_status"] == "failure"
+        assert blocked["error_category"] == "preflight_blocked"
+        assert "bms_alarm_bit28_unresolved" in blocked["blockers"]
+        assert gateway_bms.write_attempts == []
+        assert ownership_bms.holder is None
+    finally:
+        controller_bms.close()
+
+    # Uncertain write outcome: persist unresolved state, no automatic retry.
+    gateway_uncertain = FakeAutonomousGateway(write_mode="outcome_unknown")
+    controller_u, gateway_u, ownership_u, _ = _controller(
+        tmp_path / "uncertain", gateway=gateway_uncertain)
+    try:
+        failed = controller_u.start_ems()
+        assert failed["request_status"] == "failure"
+        execution = controller_u.execution_status()
+        assert execution["state"] == STATE_RECOVERY_REQUIRED
+        assert execution["unresolved_write"]["no_automatic_retry"] is True
+        attempts = len(gateway_u.write_attempts)
+        assert attempts == 1
+        controller_u.execution.supervise()
+        controller_u.pause_ems()
+        controller_u.stop_and_restore_ems()
+        assert len(gateway_u.write_attempts) == attempts
+        reconciled = controller_u.reconcile_ems({"confirm": True})
+        assert reconciled["request_status"] == "success"
+        assert reconciled["physical_transmission"] is False
+        assert len(gateway_u.write_attempts) == attempts
+    finally:
+        controller_u.close()
+
+
+def test_controller_restart_recovery_preserves_original_no_automatic_restore(tmp_path):
+    controller, gateway, ownership, clock = _controller(tmp_path / "restart")
+    original_path = tmp_path / "restart" / "state" / "original-snapshot.json"
+    try:
+        assert controller.start_ems()["request_status"] == "success"
+        digest = json.loads(original_path.read_text())["capture_sha256"]
+        writes_after_start = len(gateway.writes)
+        controller.close()
+    except Exception:
+        controller.close()
+        raise
+    # Ordinary close releases ownership, does not restore inverter settings.
+    assert ownership.holder is None
+    assert gateway.mode() == 3
+    assert gateway.schedule() == {"gdes_w": 0, "blo_w": 100, "bup_w": 400}
+    assert len(gateway.writes) == writes_after_start
+
+    # Crash/restart: state recovers with fresh preflight; original snapshot
+    # remains immutable. Simulate RAM schedule loss while controller was down.
+    gateway.set_schedule(0, 0, 0)
+    ownership2 = FakeOwnership()
+    config = controller.config
+    controller2 = ShadowController(
+        config, transport=ReadOnlyFakeTransport(),
+        execution_reader=gateway, execution_writer=gateway,
+        execution_ownership=ownership2, clock=clock.monotonic,
+        wall_clock=clock.wall)
+    try:
+        assert controller2.execution_status()["state"] == STATE_RECOVERING
+        assert controller2.execution_status()["original_snapshot"]["digest"] == \
+            digest
+        recovered = controller2.execution.recover_on_start()
+        assert recovered["state"] == STATE_ACTIVE
+        assert gateway.mode() == 3
+        assert gateway.schedule() == {"gdes_w": 0, "blo_w": 100, "bup_w": 400}
+        assert json.loads(original_path.read_text())["capture_sha256"] == digest
+        assert controller2.execution_status()["restoration_required"] is True
+        assert ownership2.holder is not None
+    finally:
+        controller2.close()
+
+
+def test_execution_api_action_auth_and_manual_restoration_snapshot(tmp_path):
+    controller, gateway, ownership, _ = _controller(
+        tmp_path / "api", api_enabled=True)
+    api = StatusApi(controller.config.api, controller).start()
+    base = f"http://127.0.0.1:{api.port}"
+    config_token = (tmp_path / "api" / "configuration.token").read_text()
+    api_token = (tmp_path / "api" / "api.token").read_text()
+
+    def http(path, *, method="GET", token=None, payload=None):
+        data = None if payload is None else json.dumps(payload).encode()
+        req = urllib.request.Request(base + path, data=data, method=method)
+        if token:
+            req.add_header("Authorization", f"Bearer {token}")
+        if data is not None:
+            req.add_header("Content-Type", "application/json")
+        try:
+            with urllib.request.urlopen(req, timeout=5) as response:
+                return response.status, json.loads(response.read())
+        except urllib.error.HTTPError as exc:
+            return exc.code, json.loads(exc.read())
+
+    try:
+        status, payload = http("/v1/status", token=api_token)
+        assert status == 200
+        assert payload["execution"]["state"] == STATE_MONITORING
+        assert payload["shadow_only"] is False
+        # Action endpoints require the separate configuration token.
+        status, _ = http("/v1/actions/start", method="POST",
+                         token=api_token, payload={})
+        assert status == 401
+        status, started = http("/v1/actions/start", method="POST",
+                               token=config_token, payload={})
+        assert status == 200
+        assert started["request_status"] == "success"
+        assert started["execution"]["state"] == STATE_ACTIVE
+        assert gateway.mode() == 3
+        assert gateway.schedule() == {"gdes_w": 0, "blo_w": 100, "bup_w": 400}
+        status, paused = http("/v1/actions/pause", method="POST",
+                              token=config_token, payload={})
+        assert status == 200
+        assert paused["execution"]["state"] == STATE_PAUSED
+        status, _ = http("/v1/actions/unknown", method="POST",
+                         token=config_token, payload={})
+        assert status == 404
+    finally:
+        api.stop()
+        controller.close()
+
+    # Manual session snapshot extraction preserves the original obligation
+    # without mutating session state.
+    manager = InteractiveControlManager(type("Runtime", (), {
+        "queries": type("Queries", (), {
+            "path": str(tmp_path / "history.sqlite")})(),
+    })())
+    session = {
+        "session_id": "manual-session-1", "status": "active_preparation_only",
+        "original": {"energy_storage_mode": 0, "gdes_w": 0, "blo_w": 0,
+                     "bup_w": 0, "timeout_s": 0, "timeout_action": 0},
+        "current_verified": {"energy_storage_mode": 3, "gdes_w": 0,
+                             "blo_w": 100, "bup_w": 400, "timeout_s": 0,
+                             "timeout_action": 0},
+        "restoration_plan": {"steps": [{"kind": "passive_schedule"}]},
+    }
+    manager._sessions["inverter_home"] = session
+    snapshot = manager.manual_restoration_snapshot("inverter_home")
+    assert snapshot["original_snapshot"]["mode"] == 0
+    assert snapshot["original_snapshot"]["blo_w"] == 0
+    assert snapshot["original_snapshot"]["raw_words"]["schedule"] == \
+        encode_schedule({"gdes_w": 0, "blo_w": 0, "bup_w": 0})
+    assert manager._sessions["inverter_home"] is session
+
+
+def test_battery_limits_block_autonomous_start_without_writes(tmp_path):
+    gateway = FakeAutonomousGateway()
+    gateway.blocks[0x0604] = [4000, 0, 0, 60, 70, 99]  # 60 C > 45 C limit
+    controller, gateway, ownership, _ = _controller(
+        tmp_path / "battery", gateway=gateway)
+    try:
+        result = controller.start_ems()
+        assert result["request_status"] == "failure"
+        assert result["error_category"] == "preflight_blocked"
+        assert "battery_temperature_out_of_bounds" in result["blockers"]
+        assert gateway.write_attempts == []
+        assert ownership.holder is None
+    finally:
+        controller.close()
+
+
+def test_viewer_proxy_execution_action_contract(tmp_path):
+    from ari_sofar.web.ems_controller import (
+        EmsControllerProxy, EmsControllerProxyError,
+        EmsControllerViewConfig,
+    )
+    token = tmp_path / "config.token"
+    token.write_text("config-token")
+    token.chmod(0o600)
+
+    class FakeClient:
+        def __init__(self):
+            self.calls = []
+
+        def request(self, method, path, *, token_file, payload=None):
+            self.calls.append((method, path, token_file, dict(payload or {})))
+            return {
+                "request_status": "success",
+                "message": "ok",
+                "execution": {"state": STATE_ACTIVE,
+                              "physical_write_capability": True},
+            }
+
+    client = FakeClient()
+    proxy = EmsControllerProxy(EmsControllerViewConfig(
+        enabled=True, config_token_file=str(token)), client=client)
+    result = proxy.execution_action("start", {})
+    assert result["request_status"] == "success"
+    assert result["action"] == "start"
+    assert result["shadow_reference_only"] is True
+    assert client.calls == [
+        ("POST", "/v1/actions/start", str(token), {})]
+    with pytest.raises(EmsControllerProxyError) as exc_info:
+        proxy.execution_action("not-an-action", {})
+    assert exc_info.value.category == "invalid_action"

@@ -41,6 +41,14 @@ def _check_config(config) -> None:
         if config.resolved_configuration_token_file:
             from ..gateway.security import load_owner_only_token
             load_owner_only_token(config.resolved_configuration_token_file)
+    if config.execution.enabled:
+        from .execution import load_autonomous_authorization
+        from ..gateway.security import load_owner_only_token
+        load_autonomous_authorization(config)
+        if config.resolved_write_token_file:
+            load_owner_only_token(config.resolved_write_token_file)
+        if config.resolved_ownership_token_file:
+            load_owner_only_token(config.resolved_ownership_token_file)
     # Parent of state/events must be creatable or already exist; do not create
     # or write anything during --check.
     state = Path(config.state_dir).expanduser()
@@ -55,11 +63,14 @@ def main(argv=None) -> int:
         config = load_controller_config(args.config)
         if args.check:
             _check_config(config)
+            public = config.public_dict()
             print(json.dumps({
                 "configuration": "valid",
-                "shadow_only": True,
-                "physical_write_capability": False,
-                "command_credentials_configured": False,
+                "shadow_only": public["shadow_only"],
+                "physical_write_capability": public["physical_write_capability"],
+                "command_credentials_configured": public[
+                    "command_credentials_configured"],
+                "execution": public["execution"],
                 "profile": config.profile,
                 "desired": config.desired,
                 "source": config.source,

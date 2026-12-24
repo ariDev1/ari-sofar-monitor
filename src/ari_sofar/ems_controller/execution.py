@@ -1,0 +1,2846 @@
+"""Phase 5A autonomous Fixed Passive execution and ownership lifecycle.
+
+Safety boundary:
+* execution is disabled by default and additionally requires an owner-only
+  autonomous authorization file whose commissioning gates explicitly resolve
+  the outstanding BMS/watchdog/restart/failure-mode questions;
+* only Fixed Passive mode 3 and the six-word 0x1187/6 block are writeable via
+  exact gateway rules; timeout/action 0x1184/2 is never written;
+* writes are change-only, fresh-readback verified after every command, never
+  automatically retried after an uncertain outcome, and bounded by a per-boot
+  budget/cooldown;
+* autonomous ownership is a durable local-owner lease with
+  ``autonomous_control`` mode; manual control yields/release is explicit and
+  failed handover never overwrites another owner's lease;
+* the captured original restoration snapshot is immutable and persisted
+  owner-only with a digest before any autonomous write.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+import hashlib
+import http.client
+import json
+import os
+from pathlib import Path
+import socket
+import ssl
+import threading
+import time
+import uuid
+from typing import Any, Callable, Mapping
+
+from ..gateway.security import load_owner_only_token
+from ..local_acquisition.client import SnapshotClient, SnapshotClientError
+from .config import EmsControllerConfig, ExecutionConfig
+from .desired import DesiredConfigError, validate_desired_payload
+from .plan import (
+    BLOCK_SPECS, decode_block, full_block_supported, mask_self_bits_set,
+    mask_words_valid,
+)
+
+EXECUTION_SCHEMA = "ari_sofar_ems_controller_execution_v1"
+ORIGINAL_SNAPSHOT_SCHEMA = "ari_sofar_ems_controller_original_v1"
+AUTONOMOUS_AUTHORIZATION_SCHEMA = (
+    "ari_sofar_ems_controller_autonomous_authorization_v1"
+)
+AUTONOMOUS_OWNERSHIP_MODE = "autonomous_control"
+
+STATE_MONITORING = "monitoring"
+STATE_STARTING = "starting"
+STATE_ACTIVATING = "activating"
+STATE_ACTIVE = "active_regulation"
+STATE_PAUSED = "paused"
+STATE_MANUAL_OWNERSHIP = "manual_ownership"
+STATE_RECOVERING = "recovering"
+STATE_COMMUNICATION_LOST = "communication_lost"
+STATE_FAULT = "fault"
+STATE_RECOVERY_REQUIRED = "recovery_required"
+STATE_RESTORING = "restoring"
+
+STATE_LABELS = {
+    STATE_MONITORING: "Monitoring",
+    STATE_STARTING: "Starting",
+    STATE_ACTIVATING: "Activating",
+    STATE_ACTIVE: "Active regulation",
+    STATE_PAUSED: "Paused",
+    STATE_MANUAL_OWNERSHIP: "Manual ownership",
+    STATE_RECOVERING: "Recovering",
+    STATE_COMMUNICATION_LOST: "Communication lost",
+    STATE_FAULT: "Fault / blocked",
+    STATE_RECOVERY_REQUIRED: "Recovery required",
+    STATE_RESTORING: "Restoring",
+}
+
+REQUIRED_COMMISSIONING_GATES = (
+    "bms_alarm_bit28_resolved",
+    "bms_protection_and_limits_verified",
+    "passive_watchdog_disabled_failure_mode_accepted",
+    "inverter_restart_behavior_verified",
+    "communication_loss_behavior_verified",
+    "controller_restart_recovery_verified",
+    "independent_electrical_shutdown_ready",
+    "operator_commissioning_approved",
+)
+COMMISSIONING_REQUIREMENTS_REMAINING = (
+    "Resolve BMS alarm word 0x9016 bit 28 semantics using manufacturer/"
+    "firmware evidence; raw bit 28 is persistent on ARI and is not treated "
+    "as harmless or as a proven unconditional charge prohibition.",
+    "Validate BMS protection, dynamic permission and operating-limit "
+    "override behaviour with 0x1187/6 Blo/Bup targets.",
+    "Define and verify communication-loss/controller-crash behavior while "
+    "Passive timeout/action remains 0/0 disabled (no firmware fallback).",
+    "Perform a supervised inverter power-cycle test to verify persisted mode "
+    "and RAM-only schedule recovery.",
+    "Confirm whether independent electrical/PCC feedback is required in "
+    "addition to readback verification.",
+)
+REQUIRED_LOCAL_BLOCKS = (
+    ("energy_storage_mode", 0x1110, 1),
+    ("passive_schedule", 0x1187, 6),
+    ("passive_timeout_action", 0x1184, 2),
+    ("operating_state", 0x0404, 1),
+    ("battery_status", 0x0604, 6),
+    ("fault_words_1_18", 0x0405, 18),
+    ("fault_words_19_30", 0x0432, 12),
+    ("bms_realtime", 0x900E, 8),
+    ("bms_alarms", 0x9016, 2),
+    ("battery_current_limits", 0x0644, 2),
+)
+REQUIRED_MASKS = (
+    ("realtime_sysinfo_mask", 0x0400, 4),
+    ("battery_totals_mask", 0x0640, 4),
+    ("bms_system_mask", 0x9000, 4),
+    ("remote_control_mask", 0x1100, 4),
+    ("remote3_mask", 0x1180, 4),
+)
+WRITE_ENDPOINT = "/v1/command/" + "write"
+WRITE_PROTOCOL = "ari-rtu-gateway/1"
+MAX_RESPONSE_BYTES = 262144
+
+
+class AutonomousAuthorizationError(ValueError):
+    def __init__(self, message: str, *, category: str = "authorization_invalid",
+                 blockers: list[str] | None = None):
+        super().__init__(message)
+        self.category = category
+        self.blockers = list(blockers or [])
+
+
+def _utc_iso(wall_clock: Callable[[], datetime]) -> str:
+    value = wall_clock()
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc).isoformat()
+
+
+def _parse_iso(value: Any) -> datetime | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def _fsync_directory(path: Path) -> None:
+    if os.name != "posix":
+        return
+    fd = None
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def _atomic_json(path: Path, payload: Mapping[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        path.parent.chmod(0o700)
+    except OSError:
+        pass
+    encoded = (json.dumps(dict(payload), sort_keys=True, indent=2,
+                          ensure_ascii=True) + "\n").encode("utf-8")
+    temp = path.with_name(
+        f".{path.name}.tmp.{os.getpid()}.{threading.get_ident()}")
+    fd = os.open(temp, os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o600)
+    try:
+        os.write(fd, encoded)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    try:
+        temp.chmod(0o600)
+    except OSError:
+        pass
+    os.replace(temp, path)
+    _fsync_directory(path.parent)
+
+
+def _canonical_digest(payload: Mapping[str, Any]) -> str:
+    return hashlib.sha256(json.dumps(
+        dict(payload), sort_keys=True, separators=(",", ":"),
+        ensure_ascii=True).encode("utf-8")).hexdigest()
+
+
+def encode_i32(value: int) -> list[int]:
+    if isinstance(value, bool) or not isinstance(value, int) or \
+            not -2147483648 <= value <= 2147483647:
+        raise ValueError("signed 32-bit integer required")
+    raw = value & 0xFFFFFFFF
+    return [(raw >> 16) & 0xFFFF, raw & 0xFFFF]
+
+
+def decode_i32(words: list[int]) -> int:
+    raw = (int(words[0]) << 16) | int(words[1])
+    return raw - 0x100000000 if raw >= 0x80000000 else raw
+
+
+def encode_schedule(values: Mapping[str, Any]) -> list[int]:
+    return (encode_i32(int(values["gdes_w"])) +
+            encode_i32(int(values["blo_w"])) +
+            encode_i32(int(values["bup_w"])))
+def decode_schedule(words: list[int]) -> dict[str, int]:
+    if not isinstance(words, list) or len(words) != 6:
+        raise ValueError("schedule requires six words")
+    return {
+        "gdes_w": decode_i32(words[0:2]),
+        "blo_w": decode_i32(words[2:4]),
+        "bup_w": decode_i32(words[4:6]),
+    }
+
+
+def bms_safety_blockers(protection: Mapping[str, Any] | None) -> list[str]:
+    """Fail-closed BMS protection/alarm interpretation.
+
+    BMS alarm bit 28 (0x9016 word 0 bit 28 = 0x10000000) is persistently set
+    on ARI in existing register evidence.  Manufacturer/firmware bit meanings
+    are unresolved; existing telemetry shows charging while the bit is set,
+    so it is not proven to be an unconditional charge prohibition, and it is
+    not proven harmless.  Autonomous execution therefore refuses any nonzero
+    unresolved alarm word, with an explicit bit-28 blocker.
+    """
+    if not isinstance(protection, Mapping):
+        return ["bms_status_missing"]
+    blockers: list[str] = []
+    p0 = protection.get("bms_protection_0_raw")
+    p1 = protection.get("bms_protection_1_raw")
+    if p0 is None or p1 is None:
+        blockers.append("bms_protection_status_unknown")
+    elif p0 or p1:
+        blockers.append("bms_protection_active")
+    alarms = protection.get("bms_alarms_raw")
+    if alarms is None:
+        blockers.append("bms_alarm_status_unknown")
+    elif isinstance(alarms, int) and not isinstance(alarms, bool) and alarms:
+        blockers.append("bms_alarm_bits_unresolved")
+        if alarms & (1 << 28):
+            blockers.append("bms_alarm_bit28_unresolved")
+    elif isinstance(alarms, bool) or not isinstance(alarms, int):
+        blockers.append("bms_alarm_status_invalid")
+    return blockers
+
+
+def _owner_only_file(path: Path) -> Path:
+    resolved = path.expanduser()
+    try:
+        info = resolved.lstat()
+    except OSError as exc:
+        raise AutonomousAuthorizationError(
+            f"file is missing or unreadable: {resolved.name}",
+            category="authorization_missing") from exc
+    if not resolved.is_file():
+        raise AutonomousAuthorizationError(
+            f"not a regular file: {resolved.name}",
+            category="authorization_invalid")
+    if info.st_mode & 0o077:
+        raise AutonomousAuthorizationError(
+            f"file permissions are too open: {resolved.name}",
+            category="authorization_invalid")
+    return resolved
+
+
+def load_autonomous_authorization(config: EmsControllerConfig, *,
+                                  now: datetime | None = None
+                                  ) -> dict[str, Any]:
+    """Load and validate the dedicated owner-only autonomous authorization."""
+    execution = config.execution
+    if not execution.enabled:
+        raise AutonomousAuthorizationError(
+            "autonomous execution is disabled by configuration",
+            category="execution_disabled")
+    path = config.resolved_authorization_file
+    if not path:
+        raise AutonomousAuthorizationError(
+            "autonomous authorization_file is not configured",
+            category="authorization_missing")
+    try:
+        file_path = _owner_only_file(Path(path))
+        data = json.loads(file_path.read_text(encoding="utf-8"))
+    except AutonomousAuthorizationError:
+        raise
+    except (OSError, ValueError) as exc:
+        raise AutonomousAuthorizationError(
+            f"cannot read autonomous authorization: {exc}",
+            category="authorization_invalid") from exc
+    if not isinstance(data, Mapping):
+        raise AutonomousAuthorizationError(
+            "autonomous authorization must be a JSON object",
+            category="authorization_invalid")
+    allowed = {
+        "schema", "device_id", "firmware", "protocol_version",
+        "gateway_channel", "slave_id", "profile", "issued_at", "expires_at",
+        "scopes", "restoration_allowed_modes", "limits",
+        "commissioning_gate", "max_commands",
+    }
+    unknown = sorted(set(data) - allowed)
+    if unknown:
+        raise AutonomousAuthorizationError(
+            "unsupported authorization field(s): " + ", ".join(unknown),
+            category="authorization_invalid")
+    if data.get("schema") != AUTONOMOUS_AUTHORIZATION_SCHEMA:
+        raise AutonomousAuthorizationError(
+            "unsupported autonomous authorization schema",
+            category="authorization_invalid")
+    expected_identity = {
+        "device_id": config.device_id,
+        "firmware": "V120005",
+        "protocol_version": "01.36",
+        "gateway_channel": config.gateway.channel,
+        "slave_id": config.gateway.slave_id,
+    }
+    for key, expected in expected_identity.items():
+        if data.get(key) != expected:
+            raise AutonomousAuthorizationError(
+                f"autonomous authorization {key} does not match ARI "
+                "identity/binding",
+                category="authorization_identity_mismatch")
+    if data.get("profile") != "fixed_passive":
+        raise AutonomousAuthorizationError(
+            "autonomous authorization profile must be fixed_passive",
+            category="authorization_invalid")
+    current = now or datetime.now(timezone.utc)
+    if current.tzinfo is None:
+        current = current.replace(tzinfo=timezone.utc)
+    issued = _parse_iso(data.get("issued_at"))
+    if issued is None:
+        raise AutonomousAuthorizationError(
+            "autonomous authorization issued_at is required",
+            category="authorization_invalid")
+    expires = _parse_iso(data.get("expires_at"))
+    if expires is None:
+        raise AutonomousAuthorizationError(
+            "autonomous authorization expires_at is required",
+            category="authorization_invalid")
+    if current < issued or current >= expires:
+        raise AutonomousAuthorizationError(
+            "autonomous authorization is not currently valid",
+            category="authorization_expired")
+    modes = data.get("restoration_allowed_modes")
+    if not isinstance(modes, list) or not modes or any(
+            isinstance(mode, bool) or mode not in (0, 3) for mode in modes):
+        raise AutonomousAuthorizationError(
+            "restoration_allowed_modes must be a non-empty subset of [0, 3]",
+            category="authorization_invalid")
+    scopes = data.get("scopes")
+    if not isinstance(scopes, list) or len(scopes) != 2:
+        raise AutonomousAuthorizationError(
+            "autonomous authorization must define exactly mode and six-word "
+            "schedule scopes",
+            category="authorization_invalid")
+    normalized_scopes: list[dict[str, Any]] = []
+    for scope in scopes:
+        if not isinstance(scope, Mapping):
+            raise AutonomousAuthorizationError(
+                "authorization scope must be an object",
+                category="authorization_invalid")
+        kind = scope.get("kind")
+        if kind == "operating_mode":
+            if (scope.get("register_address") != 0x1110 or
+                    scope.get("width") != 1 or
+                    scope.get("function_code") != 16 or
+                    sorted(scope.get("allowed_values") or []) != [0, 3]):
+                raise AutonomousAuthorizationError(
+                    "operating_mode scope must be exact 0x1110/1 FC16 {0,3}",
+                    category="authorization_scope_mismatch")
+            normalized_scopes.append({
+                "kind": "operating_mode", "register_address": 0x1110,
+                "width": 1, "function_code": 16,
+                "allowed_values": [0, 3],
+            })
+        elif kind == "passive_schedule":
+            bounds = scope.get("bounds")
+            if (scope.get("register_address") != 0x1187 or
+                    scope.get("width") != 6 or
+                    scope.get("function_code") != 16 or
+                    scope.get("require_blo_le_bup", True) is not True or
+                    not isinstance(bounds, Mapping)):
+                raise AutonomousAuthorizationError(
+                    "passive_schedule scope must be exact 0x1187/6 FC16 with "
+                    "explicit bounds and Blo<=Bup",
+                    category="authorization_scope_mismatch")
+            allowed_bounds = {
+                "gdes_w": (-500, 400), "blo_w": (-200, 400),
+                "bup_w": (0, 400),
+            }
+            normalized_bounds: dict[str, list[int]] = {}
+            for key, (review_low, review_high) in allowed_bounds.items():
+                pair = bounds.get(key)
+                if not isinstance(pair, (list, tuple)) or len(pair) != 2:
+                    raise AutonomousAuthorizationError(
+                        f"schedule bound {key} must be [min,max]",
+                        category="authorization_scope_mismatch")
+                low, high = pair
+                if isinstance(low, bool) or isinstance(high, bool) or \
+                        not isinstance(low, int) or not isinstance(high, int):
+                    raise AutonomousAuthorizationError(
+                        f"schedule bound {key} must be integers",
+                        category="authorization_scope_mismatch")
+                if low < review_low or high > review_high or low > high:
+                    raise AutonomousAuthorizationError(
+                        f"schedule bound {key} outside reviewed Fixed Passive "
+                        "envelope",
+                        category="authorization_scope_mismatch")
+                normalized_bounds[key] = [low, high]
+            normalized_scopes.append({
+                "kind": "passive_schedule", "register_address": 0x1187,
+                "width": 6, "function_code": 16,
+                "bounds": normalized_bounds, "require_blo_le_bup": True,
+            })
+        else:
+            raise AutonomousAuthorizationError(
+                f"unsupported autonomous command scope: {kind!r}",
+                category="authorization_scope_mismatch")
+    limits = data.get("limits")
+    if not isinstance(limits, Mapping):
+        raise AutonomousAuthorizationError(
+            "autonomous authorization limits are required",
+            category="authorization_invalid")
+    allowed_limits = {
+        "soc_min_pct", "soc_max_pct", "battery_temp_min_c",
+        "battery_temp_max_c", "max_charge_power_w",
+        "max_discharge_power_w",
+    }
+    if set(limits) != allowed_limits:
+        raise AutonomousAuthorizationError(
+            "autonomous authorization limits must define exactly "
+            + ", ".join(sorted(allowed_limits)),
+            category="authorization_invalid")
+    normalized_limits: dict[str, float] = {}
+    for key in allowed_limits:
+        value = limits.get(key)
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise AutonomousAuthorizationError(
+                f"authorization limit {key} must be numeric",
+                category="authorization_invalid")
+        normalized_limits[key] = float(value)
+    if not (0 <= normalized_limits["soc_min_pct"] <
+            normalized_limits["soc_max_pct"] <= 100):
+        raise AutonomousAuthorizationError(
+            "authorization SOC limits must satisfy 0 <= min < max <= 100",
+            category="authorization_invalid")
+    if normalized_limits["battery_temp_min_c"] >= \
+            normalized_limits["battery_temp_max_c"]:
+        raise AutonomousAuthorizationError(
+            "authorization battery temperature limits must have min < max",
+            category="authorization_invalid")
+    if normalized_limits["max_charge_power_w"] <= 0 or \
+            normalized_limits["max_discharge_power_w"] <= 0:
+        raise AutonomousAuthorizationError(
+            "authorization battery power limits must be positive",
+            category="authorization_invalid")
+    gate = data.get("commissioning_gate")
+    if not isinstance(gate, Mapping):
+        raise AutonomousAuthorizationError(
+            "autonomous authorization commissioning_gate is required",
+            category="commissioning_requirements_unresolved",
+            blockers=list(REQUIRED_COMMISSIONING_GATES))
+    gate_blockers = [name for name in REQUIRED_COMMISSIONING_GATES
+                     if gate.get(name) is not True]
+    if gate_blockers:
+        raise AutonomousAuthorizationError(
+            "outstanding autonomous commissioning requirements are unresolved: "
+            + ", ".join(gate_blockers),
+            category="commissioning_requirements_unresolved",
+            blockers=gate_blockers)
+    max_commands = data.get("max_commands", 32)
+    if isinstance(max_commands, bool) or not isinstance(max_commands, int) or \
+            not 1 <= max_commands <= 256:
+        raise AutonomousAuthorizationError(
+            "max_commands must be an integer 1..256",
+            category="authorization_invalid")
+    return {
+        "authorization_sha256": _canonical_digest(dict(data)),
+        "issued_at": issued.isoformat(),
+        "expires_at": expires.isoformat(),
+        "scopes": normalized_scopes,
+        "restoration_allowed_modes": sorted(int(mode) for mode in modes),
+        "limits": normalized_limits,
+        "max_commands": max_commands,
+        "commissioning_gate": {key: True for key in
+                               REQUIRED_COMMISSIONING_GATES},
+    }
+
+
+def _scope_words_valid(scope: Mapping[str, Any], words: list[int]) -> bool:
+    if not isinstance(words, list) or len(words) != scope.get("width") or any(
+            isinstance(word, bool) or not isinstance(word, int) or
+            not 0 <= word <= 0xFFFF for word in words):
+        return False
+    if scope["kind"] == "operating_mode":
+        return len(words) == 1 and words[0] in scope.get("allowed_values", [])
+    if scope["kind"] == "passive_schedule":
+        if len(words) != 6:
+            return False
+        values = decode_schedule(words)
+        bounds = scope.get("bounds") or {}
+        for key, (low, high) in bounds.items():
+            if not low <= values[key] <= high:
+                return False
+        return values["blo_w"] <= values["bup_w"]
+    return False
+
+
+class AutonomousGatewayWriteClient:
+    """Narrow exact-scope HTTP writer for the local ARI gateway.
+
+    Only the mode 3 FC16 and six-word Passive schedule FC16 command rules can
+    be represented.  One request is attempted per call; there is no retry and
+    no generic endpoint or serial access.
+    """
+
+    def __init__(self, config: EmsControllerConfig, authorization: Mapping[str, Any],
+                 *, token_file: str | None = None, network_timeout_s: float = 4.0):
+        self.config = config
+        self.scopes = {scope["kind"]: scope
+                       for scope in authorization["scopes"]}
+        self.address = config.gateway.address
+        self.port = int(config.gateway.port)
+        self.channel = config.gateway.channel
+        self.slave_id = int(config.gateway.slave_id)
+        self.use_tls = bool(config.gateway.use_tls)
+        self.ca_file = config.gateway.ca_file
+        self.network_timeout_s = max(
+            4.0, float(config.gateway.network_timeout_s))
+        if self.use_tls is False and self.address not in (
+                "127.0.0.1", "::1", "localhost"):
+            raise AutonomousAuthorizationError(
+                "plaintext autonomous gateway endpoint must be loopback",
+                category="authorization_invalid")
+        token_path = token_file or config.resolved_write_token_file
+        if not token_path:
+            raise AutonomousAuthorizationError(
+                "autonomous write credential file is not configured",
+                category="authorization_missing")
+        try:
+            load_owner_only_token(token_path)
+            self._token = load_owner_only_token(token_path)
+        except Exception as exc:
+            raise AutonomousAuthorizationError(
+                f"autonomous write credential invalid: {exc}",
+                category="authorization_invalid") from exc
+        self._ssl_context = None
+        if self.use_tls:
+            try:
+                self._ssl_context = ssl.create_default_context(
+                    cafile=self.ca_file)
+                self._ssl_context.check_hostname = True
+                self._ssl_context.verify_mode = ssl.CERT_REQUIRED
+            except (OSError, ssl.SSLError) as exc:
+                raise AutonomousAuthorizationError(
+                    f"autonomous write TLS configuration invalid: {exc}",
+                    category="authorization_invalid") from exc
+
+    @staticmethod
+    def _truthy_flag(envelope: Mapping[str, Any], key: str) -> bool | None:
+        value = envelope.get(key)
+        return value if isinstance(value, bool) else None
+
+    def write_words(self, register_address: int, words: list[int], *,
+                    request_id: str | None = None,
+                    nonce: str | None = None) -> dict[str, Any]:
+        if register_address == 0x1110 and len(words) == 1:
+            scope = self.scopes.get("operating_mode")
+        elif register_address == 0x1187 and len(words) == 6:
+            scope = self.scopes.get("passive_schedule")
+        else:
+            return {
+                "request_status": "failure", "error_category": "scope_not_allowed",
+                "error_message": "autonomous command scope not allowed",
+                "physical_transmission": False, "outcome_unknown": False,
+                "write_acknowledged": False,
+            }
+        if scope is None or not _scope_words_valid(scope, list(words)):
+            return {
+                "request_status": "failure", "error_category": "value_not_allowed",
+                "error_message": "autonomous command outside reviewed scope/bounds",
+                "physical_transmission": False, "outcome_unknown": False,
+                "write_acknowledged": False,
+            }
+        request_id = request_id or str(uuid.uuid4())
+        nonce = nonce or str(uuid.uuid4())
+        payload = {
+            "protocol": WRITE_PROTOCOL,
+            "request_id": request_id,
+            "nonce": nonce,
+            "device_id": self.config.device_id,
+            "firmware": "V120005",
+            "protocol_version": "01.36",
+            "channel": self.channel,
+            "slave_id": self.slave_id,
+            "register_address": register_address,
+            "quantity": len(words),
+            "function_code": 16,
+            "words": list(words),
+        }
+        body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        headers = {
+            "Accept": "application/json",
+            "Authorization": f"Bearer {self._token}",
+            "Content-Type": "application/json",
+            "Connection": "close",
+        }
+        connection = None
+        sent = False
+        status = None
+        raw = b""
+        try:
+            if self.use_tls:
+                connection = http.client.HTTPSConnection(
+                    self.address, self.port,
+                    timeout=self.network_timeout_s,
+                    context=self._ssl_context)
+            else:
+                connection = http.client.HTTPConnection(
+                    self.address, self.port,
+                    timeout=self.network_timeout_s)
+            connection.request("POST", WRITE_ENDPOINT, body=body, headers=headers)
+            sent = True
+            response = connection.getresponse()
+            raw = response.read(MAX_RESPONSE_BYTES + 1)
+            status = response.status
+        except (socket.timeout, TimeoutError) as exc:
+            return {
+                "request_status": "failure", "error_category": "network_timeout",
+                "error_message": f"autonomous gateway timeout: {exc}",
+                "physical_transmission": None if sent else False,
+                "outcome_unknown": bool(sent), "write_acknowledged": False,
+            }
+        except (OSError, ssl.SSLError, http.client.HTTPException) as exc:
+            return {
+                "request_status": "failure", "error_category": "transport_error",
+                "error_message": (f"autonomous gateway transport failure: "
+                                  f"{type(exc).__name__}: {exc}"),
+                "physical_transmission": None if sent else False,
+                "outcome_unknown": bool(sent), "write_acknowledged": False,
+            }
+        finally:
+            if connection is not None:
+                try:
+                    connection.close()
+                except Exception:
+                    pass
+        if len(raw) > MAX_RESPONSE_BYTES:
+            return {
+                "request_status": "failure", "error_category": "invalid_response",
+                "error_message": "autonomous gateway response exceeded bound",
+                "physical_transmission": None, "outcome_unknown": True,
+                "write_acknowledged": False,
+            }
+        try:
+            envelope = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            return {
+                "request_status": "failure", "error_category": "invalid_response",
+                "error_message": "autonomous gateway returned invalid JSON",
+                "physical_transmission": None, "outcome_unknown": bool(sent),
+                "write_acknowledged": False, "status": status,
+            }
+        if not isinstance(envelope, dict):
+            return {
+                "request_status": "failure", "error_category": "invalid_response",
+                "error_message": "autonomous gateway response is not an object",
+                "physical_transmission": None, "outcome_unknown": True,
+                "write_acknowledged": False, "status": status,
+            }
+        if envelope.get("request_status") != "success":
+            return {
+                **envelope,
+                "request_status": "failure",
+                "outcome_unknown": bool(envelope.get("outcome_unknown")),
+                "physical_transmission": self._truthy_flag(
+                    envelope, "physical_transmission"),
+                "write_acknowledged": self._truthy_flag(
+                    envelope, "write_acknowledged"),
+            }
+        if envelope.get("protocol") != WRITE_PROTOCOL or \
+                envelope.get("request_id") != request_id or \
+                envelope.get("operation") != "write" or \
+                envelope.get("function_code") != 16 or \
+                envelope.get("register_address") != register_address or \
+                envelope.get("quantity") != len(words) or \
+                envelope.get("words") != list(words) or \
+                envelope.get("write_acknowledged") is not True or \
+                envelope.get("physical_transmission") is not True:
+            return {
+                "request_status": "failure",
+                "error_category": "invalid_response",
+                "error_message": "autonomous gateway write response failed exact verification",
+                "physical_transmission": True, "outcome_unknown": True,
+                "write_acknowledged": True, "envelope": envelope,
+            }
+        readback = envelope.get("readback_raw_words")
+        if not isinstance(readback, list) or len(readback) != len(words) or any(
+                isinstance(word, bool) or not isinstance(word, int) or
+                not 0 <= word <= 0xFFFF for word in readback):
+            return {
+                "request_status": "failure",
+                "error_category": "invalid_response",
+                "error_message": "autonomous gateway write response lacks valid immediate readback",
+                "physical_transmission": True, "outcome_unknown": True,
+                "write_acknowledged": True, "envelope": envelope,
+            }
+        return envelope
+
+
+class LocalOwnershipAdapter:
+    """Local acquisition owner autonomous_control lease adapter."""
+
+    def __init__(self, config: EmsControllerConfig):
+        execution = config.execution
+        token_file = config.resolved_ownership_token_file
+        if not token_file:
+            raise AutonomousAuthorizationError(
+                "ownership token file is not configured",
+                category="ownership_unavailable")
+        try:
+            self._client = SnapshotClient(
+                execution.ownership_address,
+                port=execution.ownership_port, token_file=token_file,
+                use_tls=False, network_timeout_s=4.0)
+        except Exception as exc:
+            raise AutonomousAuthorizationError(
+                f"ownership client unavailable: {exc}",
+                category="ownership_unavailable") from exc
+
+    def acquire(self, owner_id: str, *, ttl_s: float, reason: str) -> dict[str, Any]:
+        return self._client.acquire_ownership(
+            AUTONOMOUS_OWNERSHIP_MODE, owner_id, ttl_s=ttl_s,
+            reason=reason, wait_timeout_s=3.0)
+
+    def release(self, owner_id: str) -> dict[str, Any]:
+        return self._client.release_ownership(owner_id, AUTONOMOUS_OWNERSHIP_MODE)
+
+    def close(self) -> None:
+        close = getattr(self._client, "close", None)
+        if callable(close):
+            try:
+                close()
+            except Exception:
+                pass
+
+
+class OriginalSnapshotStore:
+    """Immutable owner-only original restoration snapshot with digest."""
+
+    def __init__(self, path: Path, *, device_id: str):
+        self.path = path
+        self.device_id = device_id
+        self._lock = threading.RLock()
+
+    def load(self) -> dict[str, Any] | None:
+        with self._lock:
+            if not self.path.is_file():
+                return None
+            try:
+                data = json.loads(self.path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                return None
+            if not isinstance(data, dict) or \
+                    data.get("schema") != ORIGINAL_SNAPSHOT_SCHEMA or \
+                    data.get("device_id") != self.device_id:
+                return None
+            digest = data.get("capture_sha256")
+            payload = {key: value for key, value in data.items()
+                       if key != "capture_sha256"}
+            if not isinstance(digest, str) or digest != _canonical_digest(payload):
+                return None
+            original = data.get("original")
+            if not isinstance(original, dict):
+                return None
+            return dict(data)
+
+    def save(self, snapshot: Mapping[str, Any], *, captured_at: str,
+             source: str) -> dict[str, Any]:
+        with self._lock:
+            payload = {
+                "schema": ORIGINAL_SNAPSHOT_SCHEMA,
+                "device_id": self.device_id,
+                "profile": "fixed_passive",
+                "captured_at": captured_at,
+                "source": source,
+                "original": dict(snapshot),
+            }
+            payload["capture_sha256"] = _canonical_digest(payload)
+            _atomic_json(self.path, payload)
+            return payload
+
+
+class AutonomousExecutionManager:
+    """Fixed Passive autonomous execution FSM, ownership and restoration."""
+
+    def __init__(self, config: EmsControllerConfig, *,
+                 desired_provider: Callable[[], Mapping[str, Any]],
+                 emit: Callable[[str, str, Mapping[str, Any]], None],
+                 read_client: Any | None = None,
+                 writer: Any | None = None,
+                 ownership: Any | None = None,
+                 clock: Callable[[], float] = time.monotonic,
+                 wall_clock: Callable[[], datetime] | None = None):
+        self.config = config
+        self.execution_config = config.execution
+        self._desired_provider = desired_provider
+        self._emit_callback = emit
+        self.clock = clock
+        self.wall_clock = wall_clock or (lambda: datetime.now(timezone.utc))
+        self._read_client = read_client
+        self._writer = writer
+        self._ownership = ownership
+        self._lock = threading.RLock()
+        self._closed = False
+        state_dir = Path(config.state_dir).expanduser()
+        self.state_path = state_dir / "execution.json"
+        self.original_store = OriginalSnapshotStore(
+            state_dir / "original-snapshot.json",
+            device_id=config.device_id)
+        self._state = self._load_state()
+        self._write_count_boot = int(self._state.get("write_count_boot", 0))
+        self._restart_write_count = int(
+            self._state.get("restart_recovery_writes", 0))
+        self._last_write_mono: float | None = None
+        self._last_verified_actual: dict[str, Any] | None = \
+            self._state.get("last_verified_actual")
+        self._last_verified_at: str | None = self._state.get("last_verified_at")
+        self._last_verified_operating_state: int | None = (
+            (self._state.get("last_verified_actual") or {}).get(
+                "operating_state"))
+        self._comm_failures = 0
+        self._unresolved_write = self._state.get("unresolved_write")
+        self._original = self.original_store.load()
+        self._original_error: str | None = None
+        if self._original is not None:
+            original = self._original.get("original") or {}
+            if not self._validate_original_snapshot_dict(original):
+                self._original_error = "restoration_snapshot_invalid"
+                self._original = None
+        if self._state.get("original_snapshot_digest") and \
+                self._original is None:
+            self._original_error = "restoration_snapshot_corrupt"
+        if self._original is not None and \
+                self._state.get("original_snapshot_digest") != \
+                self._original.get("capture_sha256"):
+            self._original_error = "restoration_snapshot_digest_mismatch"
+            self._original = None
+        if self._state.get("state") in (STATE_ACTIVE, STATE_COMMUNICATION_LOST,
+                                        STATE_RECOVERING, STATE_ACTIVATING):
+            # Ordinary service restart/crash: do not restore or replay writes
+            # blindly; recover via fresh preflight on next supervision tick.
+            self._state["state"] = STATE_RECOVERING
+            self._state["reason"] = "controller_restarted_recovery_pending"
+            self._state["ownership_held"] = False
+        if self._unresolved_write:
+            self._state["state"] = STATE_RECOVERY_REQUIRED
+            self._state["reason"] = "unresolved_physical_write_requires_reconciliation"
+
+    def _emit(self, event: str, severity: str = "info",
+              details: Mapping[str, Any] | None = None) -> None:
+        try:
+            self._emit_callback(event, severity, details or {})
+        except Exception:
+            pass
+
+    def _default_state(self) -> dict[str, Any]:
+        return {
+            "schema": EXECUTION_SCHEMA,
+            "device_id": self.config.device_id,
+            "profile": "fixed_passive",
+            "state": STATE_MONITORING,
+            "reason": "shadow_monitoring" if not self.execution_config.enabled
+            else "execution_configured_not_started",
+            "generation": 0,
+            "owner_id": None,
+            "ownership_held": False,
+            "original_snapshot_digest": None,
+            "restoration_required": False,
+            "restoration_verified": False,
+            "last_restoration_verified_at": None,
+            "unresolved_write": None,
+            "last_verified_actual": None,
+            "last_verified_at": None,
+            "last_preflight_blockers": [],
+            "write_count_boot": 0,
+            "restart_recovery_writes": 0,
+            "last_authorization_sha256": None,
+        }
+
+    def _load_state(self) -> dict[str, Any]:
+        if not self.state_path.is_file():
+            return self._default_state()
+        try:
+            data = json.loads(self.state_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return self._default_state()
+        if not isinstance(data, dict) or \
+                data.get("schema") != EXECUTION_SCHEMA or \
+                data.get("device_id") != self.config.device_id:
+            return self._default_state()
+        base = self._default_state()
+        base.update(data)
+        return base
+
+    def _persist(self) -> None:
+        self._state["write_count_boot"] = self._write_count_boot
+        self._state["restart_recovery_writes"] = self._restart_write_count
+        self._state["unresolved_write"] = self._unresolved_write
+        self._state["last_verified_actual"] = self._last_verified_actual
+        self._state["last_verified_at"] = self._last_verified_at
+        if self._original is not None:
+            self._state["original_snapshot_digest"] = \
+                self._original.get("capture_sha256")
+        self._state["updated_at"] = _utc_iso(self.wall_clock)
+        try:
+            _atomic_json(self.state_path, self._state)
+        except OSError:
+            pass
+
+    def _ensure_authorization(self) -> dict[str, Any]:
+        return load_autonomous_authorization(self.config, now=self.wall_clock())
+
+    def _authorization_summary(self) -> dict[str, Any]:
+        if not self.execution_config.enabled:
+            return {
+                "configured": bool(self.execution_config.authorization_file),
+                "valid": False,
+                "category": "execution_disabled",
+                "blockers": ["execution_disabled"],
+                "commissioning_blockers": list(REQUIRED_COMMISSIONING_GATES),
+                "authorization_sha256": None,
+            }
+        try:
+            auth = self._ensure_authorization()
+        except AutonomousAuthorizationError as exc:
+            return {
+                "configured": True,
+                "valid": False,
+                "category": exc.category,
+                "blockers": list(exc.blockers or [exc.category]),
+                "commissioning_blockers": (
+                    list(exc.blockers) if exc.category ==
+                    "commissioning_requirements_unresolved" else
+                    list(REQUIRED_COMMISSIONING_GATES)),
+                "authorization_sha256": None,
+                "message": str(exc),
+            }
+        return {
+            "configured": True,
+            "valid": True,
+            "category": None,
+            "blockers": [],
+            "commissioning_blockers": [],
+            "authorization_sha256": auth["authorization_sha256"],
+            "issued_at": auth["issued_at"],
+            "expires_at": auth["expires_at"],
+            "limits": dict(auth["limits"]),
+            "scopes": [scope["kind"] for scope in auth["scopes"]],
+        }
+
+    def _ensure_clients(self, authorization: Mapping[str, Any] | None = None
+                        ) -> tuple[Any, Any]:
+        if self._read_client is None:
+            from .client import GatewayReadClient
+            self._read_client = GatewayReadClient(self.config.gateway)
+        if self._writer is None:
+            if authorization is None:
+                authorization = self._ensure_authorization()
+            self._writer = AutonomousGatewayWriteClient(
+                self.config, authorization)
+        if self._ownership is None:
+            self._ownership = LocalOwnershipAdapter(self.config)
+        return self._read_client, self._writer
+
+    def _read_single(self, address: int, quantity: int):
+        from .client import ReadOutcome
+        if self._read_client is None:
+            from .client import GatewayReadClient
+            self._read_client = GatewayReadClient(self.config.gateway)
+        try:
+            outcome = self._read_client.read(address, quantity)
+        except Exception as exc:
+            return ReadOutcome(
+                False, None, "communication_error",
+                f"{type(exc).__name__}: {exc}",
+                retryable_communication_error=True)
+        if isinstance(outcome, Mapping):
+            return ReadOutcome(
+                bool(outcome.get("ok")), outcome.get("raw_words"),
+                outcome.get("category"), outcome.get("message"),
+                retryable_communication_error=bool(
+                    outcome.get("retryable_communication_error")),
+                source=outcome.get("source"),
+                age_s=outcome.get("age_s"))
+        return outcome
+
+    def _read_fresh_snapshot(self) -> tuple[dict[str, Any], list[str], bool]:
+        blockers: list[str] = []
+        comm_failure = False
+        raw_blocks: dict[str, Any] = {}
+        decoded_blocks: dict[str, Any] = {}
+        masks: dict[str, list[int]] = {}
+        for name, address, count in REQUIRED_LOCAL_BLOCKS:
+            outcome = self._read_single(address, count)
+            if not outcome.ok:
+                category = str(outcome.category or "read_failed")
+                is_comm = bool(outcome.retryable_communication_error) or \
+                    category in (
+                        "communication_error", "timeout", "connection_lost",
+                        "connection_error", "gateway_unavailable",
+                        "gateway_timeout", "network_timeout", "gateway_busy")
+                comm_failure = comm_failure or is_comm
+                blockers.append(
+                    f"{'communication_unavailable' if is_comm else 'evidence_read_failed'}:{name}")
+                continue
+            if outcome.age_s is not None and \
+                    outcome.age_s > self.config.freshness_max_age_s:
+                blockers.append(f"stale_evidence:{name}")
+                continue
+            words = outcome.raw_words
+            try:
+                decoded = decode_block(BLOCK_SPECS[name], words)
+            except Exception:
+                blockers.append(f"invalid_evidence:{name}")
+                continue
+            raw_blocks[name] = list(words) if isinstance(words, list) else words
+            decoded_blocks[name] = decoded
+        for name, address, count in REQUIRED_MASKS:
+            outcome = self._read_single(address, count)
+            if not outcome.ok:
+                category = str(outcome.category or "read_failed")
+                is_comm = bool(outcome.retryable_communication_error) or \
+                    category in (
+                        "communication_error", "timeout", "connection_lost",
+                        "connection_error", "gateway_unavailable",
+                        "gateway_timeout", "network_timeout", "gateway_busy")
+                comm_failure = comm_failure or is_comm
+                blockers.append(
+                    f"{'communication_unavailable' if is_comm else 'mask_unavailable'}:{name}")
+                continue
+            words = outcome.raw_words
+            if not mask_words_valid(words) or \
+                    not mask_self_bits_set(words, address):
+                blockers.append(f"mask_invalid:{name}")
+                continue
+            masks[name] = list(words)
+        if "remote_control_mask" in masks and \
+                "energy_storage_mode" in BLOCK_SPECS:
+            if not full_block_supported(
+                    BLOCK_SPECS["energy_storage_mode"],
+                    masks["remote_control_mask"], 0x1100):
+                blockers.append("mask_unsupported:energy_storage_mode")
+        if "remote3_mask" in masks:
+            for block_name in ("passive_schedule", "passive_timeout_action"):
+                if not full_block_supported(
+                        BLOCK_SPECS[block_name], masks["remote3_mask"], 0x1180):
+                    blockers.append(f"mask_unsupported:{block_name}")
+        if "bms_system_mask" in masks:
+            for block_name in ("bms_realtime", "bms_alarms"):
+                if not full_block_supported(
+                        BLOCK_SPECS[block_name], masks["bms_system_mask"], 0x9000):
+                    blockers.append(f"mask_unsupported:{block_name}")
+        if "realtime_sysinfo_mask" in masks:
+            for block_name in ("operating_state", "fault_words_1_18",
+                               "fault_words_19_30"):
+                if not full_block_supported(
+                        BLOCK_SPECS[block_name],
+                        masks["realtime_sysinfo_mask"], 0x0400):
+                    blockers.append(f"mask_unsupported:{block_name}")
+        if "battery_totals_mask" in masks and not full_block_supported(
+                BLOCK_SPECS["battery_current_limits"],
+                masks["battery_totals_mask"], 0x0640):
+            blockers.append("mask_unsupported:battery_current_limits")
+        mode_dec = decoded_blocks.get("energy_storage_mode") or {}
+        schedule_dec = decoded_blocks.get("passive_schedule") or {}
+        timeout_dec = decoded_blocks.get("passive_timeout_action") or {}
+        operating_dec = decoded_blocks.get("operating_state") or {}
+        battery_dec = decoded_blocks.get("battery_status") or {}
+        bms_dec = decoded_blocks.get("bms_realtime") or {}
+        alarms_dec = decoded_blocks.get("bms_alarms") or {}
+        limits_dec = decoded_blocks.get("battery_current_limits") or {}
+        fault_count = 0
+        for block_name in ("fault_words_1_18", "fault_words_19_30"):
+            fault = decoded_blocks.get(block_name) or {}
+            fault_count += int(fault.get("active_count", 0))
+            fault_count += int(fault.get("unknown_active_count", 0))
+        protection = None
+        if bms_dec or alarms_dec or limits_dec:
+            protection = {
+                "bms_protection_0_raw": bms_dec.get("protection_0_raw"),
+                "bms_protection_1_raw": bms_dec.get("protection_1_raw"),
+                "bms_protection_nonzero": bms_dec.get("protection_nonzero"),
+                "bms_alarms_raw": alarms_dec.get("alarms_raw"),
+                "bms_alarms_nonzero": alarms_dec.get("nonzero"),
+                "battery_charge_current_limit_a": limits_dec.get(
+                    "charge_current_limit_a"),
+                "battery_discharge_current_limit_a": limits_dec.get(
+                    "discharge_current_limit_a"),
+            }
+        snapshot = {
+            "observed_at": _utc_iso(self.wall_clock),
+            "mode": mode_dec.get("mode"),
+            "mode_raw": raw_blocks.get("energy_storage_mode"),
+            "gdes_w": schedule_dec.get("gdes_w"),
+            "blo_w": schedule_dec.get("blo_w"),
+            "bup_w": schedule_dec.get("bup_w"),
+            "schedule_raw": raw_blocks.get("passive_schedule"),
+            "timeout_s": timeout_dec.get("timeout_s"),
+            "timeout_action": timeout_dec.get("timeout_action"),
+            "timeout_raw": raw_blocks.get("passive_timeout_action"),
+            "operating_state": operating_dec.get("operating_state"),
+            "battery": battery_dec or None,
+            "protection": protection,
+            "fault_count": fault_count,
+            "masks_valid": len(masks) == len(REQUIRED_MASKS),
+            "raw_blocks": raw_blocks,
+            "decoded_blocks": decoded_blocks,
+        }
+        blockers.extend(bms_safety_blockers(protection))
+        if fault_count:
+            blockers.append("inverter_fault_present")
+        if snapshot["mode"] is None or snapshot["gdes_w"] is None or \
+                snapshot["timeout_s"] is None or \
+                snapshot["timeout_action"] is None:
+            blockers.append("required_configuration_evidence_missing")
+        if snapshot["timeout_s"] != 0 or snapshot["timeout_action"] != 0:
+            blockers.append("timeout_action_precondition")
+        if snapshot["operating_state"] is None:
+            blockers.append("operating_state_missing")
+        if not battery_dec:
+            blockers.append("battery_telemetry_missing")
+        return snapshot, list(dict.fromkeys(blockers)), comm_failure
+
+    def _battery_limit_blockers(self, snapshot: Mapping[str, Any],
+                                authorization: Mapping[str, Any]) -> list[str]:
+        battery = snapshot.get("battery")
+        if not isinstance(battery, Mapping):
+            return ["battery_telemetry_missing"]
+        limits = authorization.get("limits") or {}
+        blockers: list[str] = []
+        soc = battery.get("soc_pct")
+        temp = battery.get("temperature_c")
+        if not isinstance(soc, (int, float)) or isinstance(soc, bool):
+            blockers.append("battery_soc_missing")
+        elif not limits["soc_min_pct"] <= float(soc) <= limits["soc_max_pct"]:
+            blockers.append("battery_soc_out_of_bounds")
+        if not isinstance(temp, (int, float)) or isinstance(temp, bool):
+            blockers.append("battery_temperature_missing")
+        elif not limits["battery_temp_min_c"] <= float(temp) <= \
+                limits["battery_temp_max_c"]:
+            blockers.append("battery_temperature_out_of_bounds")
+        power = battery.get("power_w")
+        if isinstance(power, (int, float)) and not isinstance(power, bool):
+            if float(power) > limits["max_charge_power_w"]:
+                blockers.append("battery_charge_power_limit_exceeded")
+            if float(power) < -limits["max_discharge_power_w"]:
+                blockers.append("battery_discharge_power_limit_exceeded")
+        return blockers
+
+    @staticmethod
+    def _validate_original_snapshot_dict(original: Any) -> bool:
+        if not isinstance(original, Mapping):
+            return False
+        required = ("mode", "gdes_w", "blo_w", "bup_w", "timeout_s",
+                    "timeout_action")
+        for key in required:
+            value = original.get(key)
+            if isinstance(value, bool) or not isinstance(value, int):
+                return False
+        if original["mode"] not in (0, 3):
+            return False
+        if original["timeout_s"] != 0 or original["timeout_action"] != 0:
+            return False
+        if original["blo_w"] > original["bup_w"]:
+            return False
+        if not -2147483648 <= original["gdes_w"] <= 2147483647 or \
+                not -2147483648 <= original["blo_w"] <= 2147483647 or \
+                not -2147483648 <= original["bup_w"] <= 2147483647:
+            return False
+        return True
+
+    def _normalize_external_original(self, payload: Mapping[str, Any]
+                                     ) -> dict[str, Any] | None:
+        raw = payload.get("original_snapshot")
+        if raw is None:
+            return None
+        if not isinstance(raw, Mapping):
+            raise ValueError("original_snapshot must be an object")
+        values = raw.get("original") if isinstance(raw.get("original"), Mapping) else raw
+        original = {}
+        for key in ("mode", "gdes_w", "blo_w", "bup_w", "timeout_s",
+                    "timeout_action"):
+            value = values.get(key)
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise ValueError(f"original_snapshot.{key} must be an integer")
+            original[key] = value
+        if not self._validate_original_snapshot_dict(original):
+            raise ValueError("original_snapshot is outside reviewed restoration scope")
+        raw_words = values.get("raw_words")
+        if not isinstance(raw_words, Mapping):
+            raw_words = {}
+        schedule_words = raw_words.get("schedule")
+        if not isinstance(schedule_words, list) or len(schedule_words) != 6:
+            schedule_words = encode_schedule(original)
+        timeout_words = raw_words.get("timeout")
+        if not isinstance(timeout_words, list) or len(timeout_words) != 2:
+            timeout_words = [original["timeout_s"], original["timeout_action"]]
+        mode_words = raw_words.get("mode")
+        if not isinstance(mode_words, list) or len(mode_words) != 1:
+            mode_words = [original["mode"]]
+        return {
+            **original,
+            "raw_words": {
+                "mode": list(mode_words),
+                "schedule": list(schedule_words),
+                "timeout": list(timeout_words),
+            },
+            "source": str(values.get("source") or "transferred_manual_snapshot"),
+        }
+
+    def _snapshot_original_from_read(self, snapshot: Mapping[str, Any]) -> dict[str, Any]:
+        original = {
+            "mode": snapshot["mode"],
+            "gdes_w": snapshot["gdes_w"],
+            "blo_w": snapshot["blo_w"],
+            "bup_w": snapshot["bup_w"],
+            "timeout_s": snapshot["timeout_s"],
+            "timeout_action": snapshot["timeout_action"],
+            "raw_words": {
+                "mode": list(snapshot.get("mode_raw") or []),
+                "schedule": list(snapshot.get("schedule_raw") or []),
+                "timeout": list(snapshot.get("timeout_raw") or []),
+            },
+            "operating_state": snapshot.get("operating_state"),
+            "source": "fresh_direct_gateway_readback_before_first_autonomous_write",
+        }
+        if not self._validate_original_snapshot_dict(original):
+            raise ValueError("current settings are outside reviewed restoration scope")
+        return original
+
+    def _persist_original(self, original: Mapping[str, Any], *, source: str
+                          ) -> dict[str, Any]:
+        record = self.original_store.save(
+            original, captured_at=_utc_iso(self.wall_clock), source=source)
+        self._original = record
+        self._original_error = None
+        self._state["original_snapshot_digest"] = record["capture_sha256"]
+        self._state["restoration_required"] = True
+        self._state["restoration_verified"] = False
+        self._emit("autonomous_original_snapshot_persisted", "info", {
+            "capture_sha256": record["capture_sha256"],
+            "source": source,
+            "original": dict(record["original"]),
+            "restoration_obligation_preserved": True,
+            "physical_transmission": False,
+        })
+        return record
+
+    def _ownership_acquire(self, *, generation: int, reason: str) -> dict[str, Any]:
+        if self._ownership is None:
+            self._ownership = LocalOwnershipAdapter(self.config)
+        owner_id = f"ems-autonomous:{self.config.device_id}:{generation}"
+        result = self._ownership.acquire(
+            owner_id, ttl_s=self.execution_config.ownership_ttl_s,
+            reason=reason)
+        self._state["owner_id"] = owner_id
+        self._state["ownership_held"] = True
+        self._state["ownership_acquired_at"] = _utc_iso(self.wall_clock)
+        self._state["ownership_last_error"] = None
+        self._emit("autonomous_ownership_acquired", "info", {
+            "owner_id": owner_id, "mode": AUTONOMOUS_OWNERSHIP_MODE,
+            "reason": reason, "lease": result,
+            "write_authority": False,
+        })
+        return result
+
+    def _ownership_release(self, reason: str, *, best_effort: bool = False
+                           ) -> bool:
+        owner_id = self._state.get("owner_id")
+        if not owner_id or not self._state.get("ownership_held"):
+            return True
+        if self._ownership is None:
+            self._ownership = LocalOwnershipAdapter(self.config)
+        try:
+            self._ownership.release(owner_id)
+        except Exception as exc:
+            self._state["ownership_last_error"] = (
+                f"{type(exc).__name__}: {exc}"[:300])
+            self._emit("autonomous_ownership_release_failed", "warning", {
+                "owner_id": owner_id, "error": self._state["ownership_last_error"],
+            })
+            if best_effort:
+                return False
+            return False
+        self._state["ownership_held"] = False
+        self._state["ownership_released_at"] = _utc_iso(self.wall_clock)
+        self._emit("autonomous_ownership_released", "info", {
+            "owner_id": owner_id, "reason": reason,
+        })
+        return True
+
+    def _authorization_scope(self, authorization: Mapping[str, Any],
+                             register_address: int) -> dict[str, Any] | None:
+        for scope in authorization.get("scopes", []):
+            if scope.get("register_address") == register_address:
+                return scope
+        return None
+
+    def _write_words(self, authorization: Mapping[str, Any], register_address: int,
+                     words: list[int], *, pre_write_words: list[int] | None,
+                     request_id: str | None = None,
+                     enforce_cooldown: bool = False) -> dict[str, Any]:
+        scope = self._authorization_scope(authorization, register_address)
+        if scope is None or not _scope_words_valid(scope, list(words)):
+            return {
+                "request_status": "failure",
+                "error_category": "command_scope_or_value_rejected",
+                "message": "Autonomous command is outside the reviewed scope/bounds",
+                "physical_transmission": False,
+            }
+        if self._write_count_boot >= self.execution_config.max_writes_per_boot:
+            return {
+                "request_status": "failure",
+                "error_category": "write_budget_exhausted",
+                "message": "Per-boot autonomous write budget is exhausted",
+                "physical_transmission": False,
+            }
+        if enforce_cooldown and self._last_write_mono is not None and \
+                self.clock() - self._last_write_mono < \
+                self.execution_config.write_cooldown_s:
+            return {
+                "request_status": "failure",
+                "error_category": "write_cooldown_active",
+                "message": "Autonomous write cooldown is still active",
+                "physical_transmission": False,
+                "retry_later": True,
+            }
+        if self._writer is None:
+            self._writer = AutonomousGatewayWriteClient(
+                self.config, authorization)
+        request_id = request_id or str(uuid.uuid4())
+        nonce = str(uuid.uuid4())
+        try:
+            result = self._writer.write_words(
+                register_address, list(words), request_id=request_id,
+                nonce=nonce)
+        except Exception as exc:
+            result = {
+                "request_status": "failure",
+                "error_category": "write_outcome_unknown",
+                "error_message": f"{type(exc).__name__}: {exc}",
+                "physical_transmission": True,
+                "outcome_unknown": True,
+                "write_acknowledged": True,
+            }
+        self._write_count_boot += 1
+        self._last_write_mono = self.clock()
+        if not isinstance(result, Mapping):
+            result = {
+                "request_status": "failure",
+                "error_category": "invalid_response",
+                "error_message": "Autonomous writer returned invalid result",
+                "physical_transmission": True,
+                "outcome_unknown": True,
+                "write_acknowledged": True,
+            }
+        success = (result.get("request_status") == "success" and
+                   result.get("words") == list(words) if "words" in result else
+                   result.get("request_status") == "success")
+        acknowledged = bool(result.get("write_acknowledged") is True)
+        transmitted = result.get("physical_transmission")
+        outcome_unknown = bool(
+            result.get("outcome_unknown") or
+            (result.get("request_status") != "success" and
+             (acknowledged or transmitted is True)))
+        if success:
+            readback = result.get("readback_raw_words")
+            if not isinstance(readback, list) or readback != list(words):
+                self._register_unresolved_write(
+                    register_address, words, pre_write_words, request_id,
+                    "readback_mismatch",
+                    "Immediate gateway readback does not match written words",
+                    transmission=dict(result))
+                return {
+                    "request_status": "failure",
+                    "error_category": "readback_mismatch",
+                    "message": "Immediate readback did not match the written value; no retry",
+                    "physical_transmission": True,
+                }
+            # Independent fresh read after the command (never trust only the
+            # write envelope's readback).
+            outcome = self._read_single(register_address, len(words))
+            if not outcome.ok or outcome.raw_words != list(words):
+                self._register_unresolved_write(
+                    register_address, words, pre_write_words, request_id,
+                    "fresh_readback_failed",
+                    "Fresh readback after command failed or did not match",
+                    transmission=dict(result))
+                return {
+                    "request_status": "failure",
+                    "error_category": "fresh_readback_failed",
+                    "message": "Fresh readback after command failed; no retry",
+                    "physical_transmission": True,
+                }
+            self._emit("autonomous_command_verified", "info", {
+                "register_address": register_address,
+                "register_hex": f"0x{register_address:04X}",
+                "words": list(words),
+                "request_id": request_id,
+                "immediate_readback_raw_words": list(readback),
+                "fresh_readback_raw_words": list(outcome.raw_words or []),
+                "write_count_boot": self._write_count_boot,
+                "physical_transmission": True,
+                "no_automatic_retry": True,
+            })
+            return result
+        category = str(result.get("error_category") or "command_failed")
+        message = str(result.get("error_message") or category)
+        if outcome_unknown or acknowledged or transmitted is True:
+            self._register_unresolved_write(
+                register_address, words, pre_write_words, request_id,
+                category, message, transmission=dict(result))
+        else:
+            self._emit("autonomous_command_refused", "warning", {
+                "register_address": register_address,
+                "register_hex": f"0x{register_address:04X}",
+                "words": list(words),
+                "error_category": category,
+                "error_message": message,
+                "physical_transmission": False,
+                "no_automatic_retry": True,
+            })
+        return {
+            "request_status": "failure",
+            "error_category": category,
+            "message": message,
+            "physical_transmission": transmitted,
+            "outcome_unknown": outcome_unknown,
+        }
+
+    def _register_unresolved_write(self, register_address: int,
+                                   expected_words: list[int],
+                                   pre_write_words: list[int] | None,
+                                   request_id: str, category: str,
+                                   message: str,
+                                   transmission: Mapping[str, Any] | None = None
+                                   ) -> None:
+        self._unresolved_write = {
+            "register_address": register_address,
+            "register_hex": f"0x{register_address:04X}",
+            "register_width": len(expected_words),
+            "expected_words": list(expected_words),
+            "pre_write_words": (list(pre_write_words)
+                                if pre_write_words is not None else None),
+            "request_id": request_id,
+            "error_category": category,
+            "message": message,
+            "recorded_at": _utc_iso(self.wall_clock),
+            "transmission": dict(transmission or {}),
+            "no_automatic_retry": True,
+        }
+        self._state["state"] = STATE_RECOVERY_REQUIRED
+        self._state["reason"] = "physical_write_outcome_unknown_or_unverified"
+        self._state["last_preflight_blockers"] = ["recovery_required"]
+        self._emit("autonomous_write_outcome_uncertain_no_retry", "error", {
+            **dict(self._unresolved_write),
+            "restoration_obligation_preserved": True,
+        })
+        self._persist()
+
+    def _profile_matches(self, snapshot: Mapping[str, Any],
+                         desired: Mapping[str, Any]) -> bool:
+        return all(snapshot.get(key) == desired.get(key) for key in (
+            "mode", "gdes_w", "blo_w", "bup_w", "timeout_s",
+            "timeout_action"))
+
+    def _profile_differences(self, snapshot: Mapping[str, Any],
+                             desired: Mapping[str, Any]) -> list[str]:
+        return [key for key in ("mode", "gdes_w", "blo_w", "bup_w",
+                                "timeout_s", "timeout_action")
+                if snapshot.get(key) != desired.get(key)]
+
+    def _preflight(self, snapshot: Mapping[str, Any],
+                   read_blockers: list[str],
+                   authorization: Mapping[str, Any],
+                   desired: Mapping[str, Any],
+                   *, restoration_target: Mapping[str, Any] | None = None
+                   ) -> list[str]:
+        blockers = list(read_blockers)
+        blockers.extend(self._battery_limit_blockers(snapshot, authorization))
+        blockers.extend(bms_safety_blockers(snapshot.get("protection")))
+        if snapshot.get("fault_count"):
+            blockers.append("inverter_fault_present")
+        if snapshot.get("timeout_s") != 0 or \
+                snapshot.get("timeout_action") != 0:
+            blockers.append("timeout_action_precondition")
+        if not snapshot.get("masks_valid"):
+            blockers.append("capability_masks_not_usable")
+        if snapshot.get("operating_state") != 2:
+            blockers.append("inverter_not_on_grid_operating_state_2")
+        try:
+            validate_desired_payload(desired)
+        except DesiredConfigError as exc:
+            blockers.append("desired_profile_invalid:" + str(exc))
+        if desired.get("mode") != 3:
+            blockers.append("desired_mode_not_fixed_passive")
+        if restoration_target is not None:
+            if not self._validate_original_snapshot_dict(restoration_target):
+                blockers.append("restoration_snapshot_invalid")
+            elif restoration_target.get("mode") not in \
+                    authorization.get("restoration_allowed_modes", []):
+                blockers.append("restoration_mode_not_authorized")
+        if self._original_error:
+            blockers.append(self._original_error)
+        return list(dict.fromkeys(blockers))
+
+    def _apply_desired_profile(self, authorization: Mapping[str, Any],
+                               desired: Mapping[str, Any],
+                               snapshot: Mapping[str, Any],
+                               *, enforce_cooldown: bool = False
+                               ) -> tuple[bool, dict[str, Any], dict[str, Any]]:
+        """Change-only ordered activation (mode 3 then six-word schedule)."""
+        current = dict(snapshot)
+        timeout_ok = current.get("timeout_s") == 0 and \
+            current.get("timeout_action") == 0
+        if not timeout_ok:
+            return False, current, {
+                "error_category": "timeout_action_precondition",
+                "message": "Stored Passive timeout/action is not 0/0; no write sent",
+            }
+        if current.get("mode") != desired["mode"]:
+            result = self._write_words(
+                authorization, 0x1110, [desired["mode"]],
+                pre_write_words=current.get("mode_raw"),
+                enforce_cooldown=enforce_cooldown)
+            if result.get("request_status") != "success":
+                return False, current, result
+            read = self._read_single(0x1110, 1)
+            if not read.ok or read.raw_words != [desired["mode"]]:
+                self._register_unresolved_write(
+                    0x1110, [desired["mode"]], current.get("mode_raw"),
+                    result.get("request_id", str(uuid.uuid4())),
+                    "mode_readback_failed",
+                    "Fresh mode readback failed after command")
+                return False, current, {
+                    "error_category": "fresh_readback_failed",
+                    "message": "Fresh mode readback failed after command; no retry",
+                }
+            current["mode"] = desired["mode"]
+            current["mode_raw"] = [desired["mode"]]
+        if current.get("mode") != 3:
+            return False, current, {
+                "error_category": "mode_3_not_verified",
+                "message": "Passive schedule write refused because mode 3 is not verified",
+            }
+        if any(current.get(key) != desired[key]
+               for key in ("gdes_w", "blo_w", "bup_w")):
+            words = encode_schedule(desired)
+            result = self._write_words(
+                authorization, 0x1187, words,
+                pre_write_words=current.get("schedule_raw"),
+                enforce_cooldown=enforce_cooldown)
+            if result.get("request_status") != "success":
+                return False, current, result
+            read = self._read_single(0x1187, 6)
+            if not read.ok or read.raw_words != words:
+                self._register_unresolved_write(
+                    0x1187, words, current.get("schedule_raw"),
+                    result.get("request_id", str(uuid.uuid4())),
+                    "schedule_readback_failed",
+                    "Fresh schedule readback failed after command")
+                return False, current, {
+                    "error_category": "fresh_readback_failed",
+                    "message": "Fresh schedule readback failed after command; no retry",
+                }
+            current.update(decode_schedule(words))
+            current["schedule_raw"] = list(words)
+        if not self._profile_matches(current, desired):
+            return False, current, {
+                "error_category": "profile_verification_failed",
+                "message": "Fresh readback does not match the desired profile",
+            }
+        return True, current, {"request_status": "success"}
+
+    def _result(self, request_status: str, *, error_category: str | None = None,
+                message: str, **extra: Any) -> dict[str, Any]:
+        payload = {
+            "request_status": request_status,
+            "error_category": error_category,
+            "message": message,
+            "state": self._state.get("state"),
+            "execution": self.status(),
+            "physical_write_capability": bool(
+                self.execution_config.configured),
+        }
+        payload.update(extra)
+        return payload
+
+    def _blocked_result(self, category: str, message: str,
+                        blockers: list[str] | None = None, **extra: Any
+                        ) -> dict[str, Any]:
+        return self._result(
+            "failure", error_category=category, message=message,
+            blockers=list(dict.fromkeys(blockers or [])),
+            physical_transmission=False, **extra)
+
+    def _validate_ready(self) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+        if not self.execution_config.enabled:
+            return None, self._blocked_result(
+                "execution_disabled",
+                "Autonomous execution is disabled by configuration",
+                ["execution_disabled"])
+        try:
+            authorization = self._ensure_authorization()
+        except AutonomousAuthorizationError as exc:
+            return None, self._blocked_result(
+                exc.category, str(exc), exc.blockers or [exc.category])
+        if self._unresolved_write:
+            return None, self._blocked_result(
+                "recovery_required",
+                "An unresolved physical write must be reconciled before new writes",
+                ["recovery_required"])
+        if self._original_error:
+            return None, self._blocked_result(
+                self._original_error,
+                "Captured original restoration snapshot is missing or invalid",
+                [self._original_error])
+        return authorization, None
+
+    def _current_desired(self) -> dict[str, int]:
+        desired = dict(self._desired_provider())
+        return validate_desired_payload(desired)
+
+    def start_ems(self, payload: Mapping[str, Any] | None = None) -> dict[str, Any]:
+        with self._lock:
+            payload = dict(payload or {})
+            authorization, blocked = self._validate_ready()
+            if blocked is not None:
+                return blocked
+            if self._state.get("state") == STATE_ACTIVE:
+                return self._result(
+                    "success", message="EMS is already active; no change needed",
+                    no_change=True)
+            try:
+                desired = (validate_desired_payload(payload["desired"])
+                           if "desired" in payload else self._current_desired())
+            except (DesiredConfigError, KeyError, TypeError) as exc:
+                return self._blocked_result(
+                    "desired_profile_invalid", str(exc))
+            old_state = self._state.get("state")
+            old_owner = self._state.get("owner_id")
+            old_ownership_held = bool(self._state.get("ownership_held"))
+            generation = int(self._state.get("generation", 0)) + 1
+            self._state["state"] = STATE_STARTING
+            self._state["reason"] = "start_ems_requested"
+            self._state["generation"] = generation
+            self._state["last_authorization_sha256"] = \
+                authorization["authorization_sha256"]
+            self._persist()
+            acquired = False
+            try:
+                self._ensure_clients(authorization)
+                self._ownership_acquire(
+                    generation=generation, reason="Start EMS autonomous lease")
+                acquired = True
+            except Exception as exc:
+                # Failed handover leaves any existing ownership intact.
+                category = getattr(exc, "category", None) or "ownership_conflict"
+                if isinstance(exc, SnapshotClientError):
+                    category = exc.category
+                self._state["state"] = old_state or STATE_MONITORING
+                self._state["reason"] = "ownership_handover_failed"
+                self._state["owner_id"] = old_owner
+                self._state["ownership_held"] = old_ownership_held
+                self._state["last_preflight_blockers"] = [category]
+                self._persist()
+                self._emit("autonomous_handover_failed", "warning", {
+                    "category": category, "message": str(exc),
+                    "existing_ownership_preserved": True,
+                })
+                return self._blocked_result(
+                    category,
+                    "Could not acquire autonomous ownership; existing ownership "
+                    "was left intact and no write was sent",
+                    [category])
+            snapshot, read_blockers, comm_failure = self._read_fresh_snapshot()
+            blockers = self._preflight(
+                snapshot, read_blockers, authorization, desired)
+            if blockers:
+                if comm_failure:
+                    self._state["state"] = STATE_COMMUNICATION_LOST
+                    self._state["reason"] = "start_preflight_communication_failed"
+                else:
+                    self._state["state"] = STATE_FAULT
+                    self._state["reason"] = "start_preflight_blocked"
+                self._state["last_preflight_blockers"] = blockers
+                self._ownership_release("start_preflight_blocked", best_effort=True)
+                self._persist()
+                self._emit("autonomous_start_blocked", "warning", {
+                    "blockers": blockers,
+                    "physical_transmission": False,
+                })
+                return self._blocked_result(
+                    "preflight_blocked",
+                    "Start EMS blocked by fresh preflight/safety requirements",
+                    blockers)
+            if self._original is None or not self._state.get("restoration_required"):
+                try:
+                    original = self._snapshot_original_from_read(snapshot)
+                except ValueError as exc:
+                    self._state["state"] = STATE_FAULT
+                    self._state["reason"] = "original_snapshot_invalid"
+                    self._ownership_release("original_snapshot_invalid", best_effort=True)
+                    self._persist()
+                    return self._blocked_result(
+                        "original_snapshot_invalid", str(exc))
+                self._persist_original(original, source="start_ems_before_write")
+            self._state["state"] = STATE_ACTIVATING
+            self._state["reason"] = "activating_fixed_passive"
+            self._persist()
+            profile_was_matching = self._profile_matches(snapshot, desired)
+            ok, current, apply_result = self._apply_desired_profile(
+                authorization, desired, snapshot)
+            if not ok:
+                if self._unresolved_write:
+                    self._state["state"] = STATE_RECOVERY_REQUIRED
+                else:
+                    self._state["state"] = STATE_FAULT
+                self._state["reason"] = str(
+                    apply_result.get("error_category") or "activation_failed")
+                self._state["last_preflight_blockers"] = [
+                    str(apply_result.get("error_category") or "activation_failed")]
+                self._last_verified_actual = self._public_actual(current)
+                self._ownership_release("activation_failed", best_effort=True)
+                self._persist()
+                self._emit("autonomous_activation_failed", "error", {
+                    "error_category": apply_result.get("error_category"),
+                    "message": apply_result.get("message"),
+                    "physical_transmission": bool(
+                        apply_result.get("physical_transmission")),
+                })
+                return self._blocked_result(
+                    str(apply_result.get("error_category") or "activation_failed"),
+                    str(apply_result.get("message") or "Activation failed"),
+                    [str(apply_result.get("error_category") or "activation_failed")])
+            self._state["state"] = STATE_ACTIVE
+            self._state["reason"] = "active_fixed_passive"
+            self._state["ownership_held"] = True
+            self._state["restoration_required"] = True
+            self._state["last_preflight_blockers"] = []
+            self._last_verified_actual = self._public_actual(current)
+            self._last_verified_at = _utc_iso(self.wall_clock)
+            self._last_verified_operating_state = current.get("operating_state")
+            self._persist()
+            self._emit("autonomous_ems_activated", "info", {
+                "state": STATE_ACTIVE,
+                "desired": dict(desired),
+                "original_snapshot_digest": (
+                    self._original or {}).get("capture_sha256"),
+                "change_only": True,
+                "physical_transmission": bool(
+                    apply_result.get("physical_transmission")),
+                "message": ("Autonomous Fixed Passive EMS active (change-only, "
+                            "readback verified, restoration obligation preserved)"),
+            })
+            return self._result(
+                "success",
+                message="EMS started; Fixed Passive profile active and verified",
+                changed=not profile_was_matching,
+                no_change=profile_was_matching,
+                physical_transmission=bool(
+                    apply_result.get("physical_transmission")),
+                snapshot=self._public_actual(current))
+
+    def transfer_and_activate(self, payload: Mapping[str, Any] | None = None
+                              ) -> dict[str, Any]:
+        with self._lock:
+            payload = dict(payload or {})
+            authorization, blocked = self._validate_ready()
+            if blocked is not None:
+                return blocked
+            try:
+                desired = (validate_desired_payload(payload["desired"])
+                           if "desired" in payload else self._current_desired())
+            except (DesiredConfigError, KeyError, TypeError) as exc:
+                return self._blocked_result(
+                    "desired_profile_invalid", str(exc))
+            try:
+                transferred_original = self._normalize_external_original(payload)
+            except ValueError as exc:
+                return self._blocked_result(
+                    "original_snapshot_invalid", str(exc))
+            existing_original = self._original
+            if existing_original is not None and \
+                    self._state.get("restoration_required") and \
+                    transferred_original is not None:
+                # Preserve the existing durable restoration obligation if it
+                # differs; never silently replace it.
+                existing_values = existing_original.get("original") or {}
+                if any(existing_values.get(key) != transferred_original.get(key)
+                       for key in ("mode", "gdes_w", "blo_w", "bup_w",
+                                   "timeout_s", "timeout_action")):
+                    return self._blocked_result(
+                        "restoration_snapshot_conflict",
+                        "Existing durable restoration obligation differs from "
+                        "the transferred manual snapshot; preserve or explicitly "
+                        "reconcile it first",
+                        ["restoration_snapshot_conflict"])
+            old_state = self._state.get("state")
+            old_owner = self._state.get("owner_id")
+            old_ownership_held = bool(self._state.get("ownership_held"))
+            generation = int(self._state.get("generation", 0)) + 1
+            self._state["state"] = STATE_STARTING
+            self._state["reason"] = "transfer_and_activate_requested"
+            self._state["generation"] = generation
+            self._state["last_authorization_sha256"] = \
+                authorization["authorization_sha256"]
+            self._persist()
+            try:
+                self._ensure_clients(authorization)
+                self._ownership_acquire(
+                    generation=generation,
+                    reason="Transfer & Activate manual settings and ownership")
+            except Exception as exc:
+                category = getattr(exc, "category", None) or "ownership_conflict"
+                if isinstance(exc, SnapshotClientError):
+                    category = exc.category
+                self._state["state"] = old_state or STATE_MONITORING
+                self._state["reason"] = "ownership_handover_failed"
+                self._state["owner_id"] = old_owner
+                self._state["ownership_held"] = old_ownership_held
+                self._state["last_preflight_blockers"] = [category]
+                self._persist()
+                self._emit("autonomous_handover_failed", "warning", {
+                    "category": category, "message": str(exc),
+                    "existing_ownership_preserved": True,
+                    "operation": "transfer_and_activate",
+                })
+                return self._blocked_result(
+                    category,
+                    "Could not hand over ownership for Transfer & Activate; "
+                    "existing ownership was left intact and no write was sent",
+                    [category])
+            snapshot, read_blockers, comm_failure = self._read_fresh_snapshot()
+            blockers = self._preflight(
+                snapshot, read_blockers, authorization, desired)
+            if blockers:
+                self._state["state"] = (
+                    STATE_COMMUNICATION_LOST if comm_failure else STATE_FAULT)
+                self._state["reason"] = "transfer_preflight_blocked"
+                self._state["last_preflight_blockers"] = blockers
+                self._ownership_release("transfer_preflight_blocked",
+                                        best_effort=True)
+                self._persist()
+                return self._blocked_result(
+                    "preflight_blocked",
+                    "Transfer & Activate blocked by fresh preflight/safety "
+                    "requirements",
+                    blockers)
+            # Persist original restoration obligation before any write.  If
+            # manual transfer provides one and there is no pending immutable
+            # obligation, adopt it without intermediate restoration.
+            if self._original is None or not self._state.get("restoration_required"):
+                if transferred_original is not None:
+                    original = {
+                        **{key: transferred_original[key] for key in (
+                            "mode", "gdes_w", "blo_w", "bup_w", "timeout_s",
+                            "timeout_action")},
+                        "raw_words": transferred_original["raw_words"],
+                        "source": "transferred_manual_restoration_snapshot",
+                    }
+                    try:
+                        original = self._normalize_external_original(
+                            {"original_snapshot": original})
+                    except ValueError as exc:
+                        self._state["state"] = STATE_FAULT
+                        self._ownership_release("original_snapshot_invalid",
+                                                best_effort=True)
+                        self._persist()
+                        return self._blocked_result(
+                            "original_snapshot_invalid", str(exc))
+                    self._persist_original(
+                        original, source="transferred_manual_restoration_snapshot")
+                else:
+                    try:
+                        original = self._snapshot_original_from_read(snapshot)
+                    except ValueError as exc:
+                        self._state["state"] = STATE_FAULT
+                        self._ownership_release("original_snapshot_invalid",
+                                                best_effort=True)
+                        self._persist()
+                        return self._blocked_result(
+                            "original_snapshot_invalid", str(exc))
+                    self._persist_original(
+                        original, source="transfer_and_activate_pre_write_readback")
+            self._state["state"] = STATE_ACTIVATING
+            self._state["reason"] = "transfer_and_activate_fixed_passive"
+            self._persist()
+            no_change = self._profile_matches(snapshot, desired)
+            ok, current, apply_result = self._apply_desired_profile(
+                authorization, desired, snapshot)
+            if not ok:
+                self._state["state"] = (
+                    STATE_RECOVERY_REQUIRED if self._unresolved_write else
+                    STATE_FAULT)
+                self._state["reason"] = str(
+                    apply_result.get("error_category") or "activation_failed")
+                self._state["last_preflight_blockers"] = [
+                    str(apply_result.get("error_category") or "activation_failed")]
+                self._last_verified_actual = self._public_actual(current)
+                self._ownership_release("transfer_activation_failed",
+                                        best_effort=True)
+                self._persist()
+                return self._blocked_result(
+                    str(apply_result.get("error_category") or "activation_failed"),
+                    str(apply_result.get("message") or "Activation failed"),
+                    [str(apply_result.get("error_category") or "activation_failed")])
+            self._state["state"] = STATE_ACTIVE
+            self._state["reason"] = "active_fixed_passive"
+            self._state["ownership_held"] = True
+            self._state["restoration_required"] = True
+            self._state["last_preflight_blockers"] = []
+            self._last_verified_actual = self._public_actual(current)
+            self._last_verified_at = _utc_iso(self.wall_clock)
+            self._last_verified_operating_state = current.get("operating_state")
+            self._persist()
+            self._emit("autonomous_manual_transfer_activated", "info", {
+                "state": STATE_ACTIVE,
+                "desired": dict(desired),
+                "original_snapshot_digest": (
+                    self._original or {}).get("capture_sha256"),
+                "no_intermediate_restoration": True,
+                "change_only": True,
+                "no_change": no_change,
+                "physical_transmission": bool(
+                    apply_result.get("physical_transmission")),
+                "message": ("Verified manual settings transferred to autonomous "
+                            "Fixed Passive operation without intermediate "
+                            "restoration; original obligation preserved"),
+            })
+            return self._result(
+                "success",
+                message=("Transfer & Activate complete; autonomous Fixed Passive "
+                         "active with original restoration obligation preserved"),
+                no_change=no_change,
+                changed=not no_change,
+                physical_transmission=bool(
+                    apply_result.get("physical_transmission")),
+                original_snapshot_digest=(
+                    self._original or {}).get("capture_sha256"),
+                snapshot=self._public_actual(current))
+
+    def pause_ems(self) -> dict[str, Any]:
+        with self._lock:
+            state = self._state.get("state")
+            if state == STATE_RECOVERY_REQUIRED:
+                return self._blocked_result(
+                    "recovery_required",
+                    "Pause refused while unresolved recovery requires operator "
+                    "reconciliation",
+                    ["recovery_required"])
+            if state in (STATE_PAUSED, STATE_MONITORING):
+                return self._result(
+                    "success", message="EMS is already paused/monitoring",
+                    no_change=True)
+            released = self._ownership_release("operator_pause_ems",
+                                               best_effort=False)
+            if not released:
+                self._state["state"] = STATE_FAULT
+                self._state["reason"] = "ownership_release_failed"
+                self._persist()
+                return self._blocked_result(
+                    "ownership_release_failed",
+                    "Could not release autonomous ownership; existing ownership "
+                    "left intact, no settings changed",
+                    ["ownership_release_failed"])
+            self._state["state"] = STATE_PAUSED
+            self._state["reason"] = "paused_by_operator"
+            self._state["last_preflight_blockers"] = []
+            self._persist()
+            self._emit("autonomous_ems_paused", "info", {
+                "reason": "operator_pause_ems",
+                "settings_changed": False,
+                "restoration_obligation_preserved": bool(
+                    self._state.get("restoration_required")),
+                "physical_transmission": False,
+            })
+            return self._result(
+                "success",
+                message="EMS paused; settings unchanged and restoration "
+                        "obligation preserved",
+                settings_changed=False, physical_transmission=False)
+
+    def manual_control(self) -> dict[str, Any]:
+        with self._lock:
+            state = self._state.get("state")
+            if state == STATE_RECOVERY_REQUIRED:
+                return self._blocked_result(
+                    "recovery_required",
+                    "Manual handover requires recovery reconciliation first",
+                    ["recovery_required"])
+            if self._state.get("ownership_held"):
+                if not self._ownership_release("manual_control_handover",
+                                               best_effort=False):
+                    # Existing ownership remains intact; explicit fail-closed
+                    # state, never claim handover completed.
+                    self._state["state"] = STATE_FAULT
+                    self._state["reason"] = "manual_handover_release_failed"
+                    self._persist()
+                    return self._blocked_result(
+                        "ownership_release_failed",
+                        "Manual handover failed; autonomous ownership remains "
+                        "intact and no write was sent",
+                        ["ownership_release_failed"])
+            self._state["state"] = STATE_MANUAL_OWNERSHIP
+            self._state["reason"] = "manual_control_handover_ready"
+            self._state["last_preflight_blockers"] = []
+            self._persist()
+            self._emit("autonomous_manual_handover_ready", "info", {
+                "autonomous_writes_stopped": True,
+                "ownership_released": not bool(
+                    self._state.get("ownership_held")),
+                "restoration_obligation_preserved": bool(
+                    self._state.get("restoration_required")),
+                "physical_transmission": False,
+            })
+            return self._result(
+                "success",
+                message="Manual ownership ready; autonomous writes stopped and "
+                        "ownership released to Inverter Control",
+                manual_handover_ready=True,
+                physical_transmission=False)
+
+    def _restoration_steps(self, current: Mapping[str, Any],
+                           original: Mapping[str, Any]) -> list[dict[str, Any]]:
+        steps: list[dict[str, Any]] = []
+        schedule_differs = any(current.get(key) != original[key]
+                               for key in ("gdes_w", "blo_w", "bup_w"))
+        mode_differs = current.get("mode") != original["mode"]
+        original_mode = original["mode"]
+        schedule_words = original.get("raw_words", {}).get("schedule") or \
+            encode_schedule(original)
+        if schedule_words != encode_schedule(original):
+            schedule_words = encode_schedule(original)
+        if original_mode == 3:
+            if mode_differs:
+                steps.append({"kind": "mode", "address": 0x1110,
+                              "words": [3], "target": "mode_3_for_restore"})
+            if schedule_differs:
+                steps.append({"kind": "schedule", "address": 0x1187,
+                              "words": list(schedule_words),
+                              "target": "restore_schedule"})
+        else:
+            if schedule_differs:
+                if current.get("mode") != 3:
+                    steps.append({"kind": "mode", "address": 0x1110,
+                                  "words": [3],
+                                  "target": "mode_3_for_schedule_restore"})
+                steps.append({"kind": "schedule", "address": 0x1187,
+                              "words": list(schedule_words),
+                              "target": "restore_schedule"})
+            if mode_differs:
+                steps.append({"kind": "mode", "address": 0x1110,
+                              "words": [original_mode],
+                              "target": "restore_original_mode"})
+        return steps
+
+    def stop_and_restore(self, payload: Mapping[str, Any] | None = None
+                         ) -> dict[str, Any]:
+        with self._lock:
+            payload = dict(payload or {})
+            authorization, blocked = self._validate_ready()
+            if blocked is not None:
+                return blocked
+            if self._unresolved_write or self._state.get("state") == \
+                    STATE_RECOVERY_REQUIRED:
+                return self._blocked_result(
+                    "recovery_required",
+                    "Stop & Restore refused while an unresolved write requires "
+                    "operator reconciliation; no automatic retry",
+                    ["recovery_required"])
+            if self._original is None or not self._state.get("restoration_required"):
+                return self._blocked_result(
+                    "restoration_snapshot_unavailable",
+                    "No captured original restoration obligation is available",
+                    ["restoration_snapshot_unavailable"])
+            original = dict(self._original.get("original") or {})
+            if not self._validate_original_snapshot_dict(original):
+                return self._blocked_result(
+                    "restoration_snapshot_invalid",
+                    "Captured original restoration snapshot is invalid",
+                    ["restoration_snapshot_invalid"])
+            state = self._state.get("state")
+            if state not in (STATE_ACTIVE, STATE_PAUSED, STATE_MANUAL_OWNERSHIP,
+                             STATE_COMMUNICATION_LOST, STATE_FAULT):
+                return self._blocked_result(
+                    "restoration_state_invalid",
+                    f"Stop & Restore is not available from state {state!r}",
+                    ["restoration_state_invalid"])
+            acquired_here = False
+            if not self._state.get("ownership_held"):
+                generation = int(self._state.get("generation", 0)) + 1
+                self._state["generation"] = generation
+                try:
+                    self._ensure_clients(authorization)
+                    self._ownership_acquire(
+                        generation=generation,
+                        reason="Stop & Restore autonomous ownership")
+                    acquired_here = True
+                except Exception as exc:
+                    category = getattr(exc, "category", None) or "ownership_conflict"
+                    if isinstance(exc, SnapshotClientError):
+                        category = exc.category
+                    self._persist()
+                    self._emit("autonomous_restoration_ownership_conflict",
+                               "warning", {
+                        "category": category, "message": str(exc),
+                        "existing_ownership_preserved": True,
+                    })
+                    return self._blocked_result(
+                        category,
+                        "Stop & Restore could not acquire exclusive ownership; "
+                        "existing ownership was left intact and no write was sent",
+                        [category])
+            try:
+                snapshot, read_blockers, comm_failure = \
+                    self._read_fresh_snapshot()
+                blockers = self._preflight(
+                    snapshot, read_blockers, authorization,
+                    {"mode": 3, "gdes_w": original["gdes_w"],
+                     "blo_w": original["blo_w"], "bup_w": original["bup_w"],
+                     "timeout_s": 0, "timeout_action": 0},
+                    restoration_target=original)
+                if blockers:
+                    self._state["last_preflight_blockers"] = blockers
+                    self._state["reason"] = "restoration_preflight_blocked"
+                    if acquired_here:
+                        self._ownership_release(
+                            "restoration_preflight_blocked",
+                            best_effort=True)
+                    self._persist()
+                    return self._blocked_result(
+                        "restoration_preflight_blocked",
+                        "Stop & Restore blocked by fresh preflight/safety "
+                        "requirements; no write was sent",
+                        blockers)
+                current = dict(snapshot)
+                steps = self._restoration_steps(current, original)
+                if current.get("timeout_s") != original["timeout_s"] or \
+                        current.get("timeout_action") != original["timeout_action"]:
+                    if acquired_here:
+                        self._ownership_release(
+                            "restoration_timeout_action_mismatch",
+                            best_effort=True)
+                    self._state["state"] = STATE_RECOVERY_REQUIRED
+                    self._state["reason"] = "restoration_timeout_action_mismatch"
+                    self._persist()
+                    return self._blocked_result(
+                        "restoration_timeout_action_mismatch",
+                        "Stored timeout/action differs from captured original; "
+                        "this scope is never written and requires operator recovery",
+                        ["restoration_timeout_action_mismatch"])
+                self._state["state"] = STATE_RESTORING
+                self._state["reason"] = "ordered_restoration_in_progress"
+                self._persist()
+                completed_steps: list[dict[str, Any]] = []
+                for step in steps:
+                    result = self._write_words(
+                        authorization, step["address"], step["words"],
+                        pre_write_words=(current.get("mode_raw") if
+                                         step["address"] == 0x1110 else
+                                         current.get("schedule_raw")))
+                    if result.get("request_status") != "success":
+                        category = str(
+                            result.get("error_category") or "restoration_failed")
+                        self._state["state"] = (
+                            STATE_RECOVERY_REQUIRED if self._unresolved_write
+                            else STATE_FAULT)
+                        self._state["reason"] = category
+                        self._state["last_preflight_blockers"] = [category]
+                        self._last_verified_actual = self._public_actual(current)
+                        if acquired_here or self._state.get("ownership_held"):
+                            self._ownership_release(
+                                "restoration_failed", best_effort=True)
+                        self._persist()
+                        self._emit("autonomous_restoration_failed", "error", {
+                            "error_category": category,
+                            "completed_steps": completed_steps,
+                            "no_automatic_retry": True,
+                            "physical_transmission": bool(
+                                result.get("physical_transmission")),
+                        })
+                        return self._blocked_result(
+                            category,
+                            "Restoration failed; no automatic retry; operator "
+                            "reconciliation required",
+                            [category], completed_steps=completed_steps)
+                    if step["address"] == 0x1110:
+                        current["mode"] = step["words"][0]
+                        current["mode_raw"] = list(step["words"])
+                    else:
+                        current.update(decode_schedule(step["words"]))
+                        current["schedule_raw"] = list(step["words"])
+                    read = self._read_single(
+                        step["address"], len(step["words"]))
+                    if not read.ok or read.raw_words != step["words"]:
+                        self._register_unresolved_write(
+                            step["address"], step["words"],
+                            current.get("mode_raw")
+                            if step["address"] == 0x1110 else
+                            current.get("schedule_raw"),
+                            str(uuid.uuid4()), "restoration_fresh_readback_failed",
+                            "Fresh restoration readback failed after command")
+                        if acquired_here or self._state.get("ownership_held"):
+                            self._ownership_release(
+                                "restoration_readback_failed",
+                                best_effort=True)
+                        return self._blocked_result(
+                            "restoration_readback_failed",
+                            "Fresh readback after restoration command failed; "
+                            "no retry",
+                            ["restoration_readback_failed"],
+                            completed_steps=completed_steps)
+                    completed_steps.append(dict(step))
+                final = self._read_single(0x1110, 1)
+                final_schedule = self._read_single(0x1187, 6)
+                final_timeout = self._read_single(0x1184, 2)
+                final_ok = (
+                    final.ok and final.raw_words == [original["mode"]] and
+                    final_schedule.ok and
+                    final_schedule.raw_words == encode_schedule(original) and
+                    final_timeout.ok and
+                    final_timeout.raw_words == [original["timeout_s"],
+                                                original["timeout_action"]])
+                if not final_ok:
+                    self._state["state"] = STATE_RECOVERY_REQUIRED
+                    self._state["reason"] = "restoration_final_readback_failed"
+                    self._state["last_preflight_blockers"] = [
+                        "restoration_final_readback_failed"]
+                    self._persist()
+                    self._emit("autonomous_restoration_failed", "error", {
+                        "error_category": "restoration_final_readback_failed",
+                        "completed_steps": completed_steps,
+                        "no_automatic_retry": True,
+                    })
+                    return self._blocked_result(
+                        "restoration_final_readback_failed",
+                        "Final restoration verification failed; no retry",
+                        ["restoration_final_readback_failed"],
+                        completed_steps=completed_steps)
+                self._state["state"] = STATE_MONITORING
+                self._state["reason"] = "restored_and_stopped"
+                self._state["restoration_required"] = False
+                self._state["restoration_verified"] = True
+                self._state["last_restoration_verified_at"] = \
+                    _utc_iso(self.wall_clock)
+                self._state["last_preflight_blockers"] = []
+                self._last_verified_actual = self._public_actual(current)
+                self._last_verified_at = _utc_iso(self.wall_clock)
+                self._last_verified_operating_state = current.get(
+                    "operating_state")
+                self._ownership_release("stop_and_restore_complete",
+                                        best_effort=True)
+                self._persist()
+                self._emit("autonomous_restoration_verified", "info", {
+                    "steps": completed_steps,
+                    "final_readback_verified": True,
+                    "restored_original": {
+                        key: original.get(key) for key in (
+                            "mode", "gdes_w", "blo_w", "bup_w", "timeout_s",
+                            "timeout_action")},
+                    "original_snapshot_digest": (
+                        self._original or {}).get("capture_sha256"),
+                    "physical_transmission": bool(completed_steps),
+                    "no_automatic_retry": True,
+                })
+                return self._result(
+                    "success",
+                    message="Original configuration restored and freshly verified; EMS stopped",
+                    restored_verified=True,
+                    completed_steps=completed_steps,
+                    no_automatic_retry=True,
+                    physical_transmission=bool(completed_steps))
+            except Exception as exc:
+                if acquired_here or self._state.get("ownership_held"):
+                    self._ownership_release("restoration_exception",
+                                            best_effort=True)
+                self._state["state"] = STATE_RECOVERY_REQUIRED
+                self._state["reason"] = "restoration_exception"
+                self._state["last_preflight_blockers"] = [
+                    f"{type(exc).__name__}"]
+                self._persist()
+                self._emit("autonomous_restoration_failed", "error", {
+                    "error_category": type(exc).__name__,
+                    "message": str(exc)[:300],
+                    "no_automatic_retry": True,
+                })
+                return self._blocked_result(
+                    "restoration_exception",
+                    "Restoration raised an unexpected error; no automatic retry",
+                    [type(exc).__name__])
+
+    def _public_actual(self, snapshot: Mapping[str, Any]) -> dict[str, Any]:
+        return {
+            key: snapshot.get(key) for key in (
+                "mode", "gdes_w", "blo_w", "bup_w", "timeout_s",
+                "timeout_action", "operating_state", "observed_at")
+        } | {
+            "mode_raw": snapshot.get("mode_raw"),
+            "schedule_raw": snapshot.get("schedule_raw"),
+            "timeout_raw": snapshot.get("timeout_raw"),
+        }
+
+    def supervise(self) -> dict[str, Any]:
+        """One autonomous supervision cycle; no write when unchanged/safe."""
+        with self._lock:
+            if self._closed or not self.execution_config.enabled:
+                return self.status()
+            state = self._state.get("state")
+            if state in (STATE_MONITORING, STATE_PAUSED,
+                         STATE_MANUAL_OWNERSHIP, STATE_FAULT):
+                return self.status()
+            if state == STATE_RECOVERY_REQUIRED:
+                return self.status()
+            try:
+                authorization = self._ensure_authorization()
+            except AutonomousAuthorizationError as exc:
+                self._state["state"] = STATE_FAULT
+                self._state["reason"] = exc.category
+                self._state["last_preflight_blockers"] = (
+                    list(exc.blockers) if exc.blockers else [exc.category])
+                if self._state.get("ownership_held"):
+                    self._ownership_release("authorization_invalid",
+                                            best_effort=True)
+                self._persist()
+                return self.status()
+            if state == STATE_RECOVERING:
+                return self._supervise_recovery(authorization)
+            if state == STATE_COMMUNICATION_LOST:
+                return self._supervise_communication_recovery(authorization)
+            if state != STATE_ACTIVE:
+                return self.status()
+            # Renew ownership lease; conflict means another owner (e.g.
+            # operator manual control) has priority -> yield without writing.
+            try:
+                if self._ownership is None:
+                    self._ownership = LocalOwnershipAdapter(self.config)
+                self._ownership.acquire(
+                    str(self._state.get("owner_id")), ttl_s=float(
+                        self.execution_config.ownership_ttl_s),
+                    reason="autonomous supervision lease renewal")
+                self._state["ownership_held"] = True
+            except Exception as exc:
+                category = getattr(exc, "category", None) or "ownership_conflict"
+                if isinstance(exc, SnapshotClientError) and \
+                        exc.category == "ownership_conflict" or \
+                        "conflict" in category.lower() or \
+                        "held by" in str(exc).lower():
+                    self._state["state"] = STATE_MANUAL_OWNERSHIP
+                    self._state["reason"] = "ownership_conflict_or_manual_takeover"
+                    self._state["ownership_held"] = False
+                    self._state["last_preflight_blockers"] = [category]
+                    self._persist()
+                    self._emit("autonomous_yielded_to_manual_ownership",
+                               "warning", {
+                        "category": category, "message": str(exc),
+                        "physical_transmission": False,
+                    })
+                    return self.status()
+                self._state["state"] = STATE_COMMUNICATION_LOST
+                self._state["reason"] = "ownership_renewal_failed"
+                self._state["last_preflight_blockers"] = [category]
+                self._persist()
+                return self.status()
+            snapshot, read_blockers, comm_failure = self._read_fresh_snapshot()
+            if comm_failure:
+                self._comm_failures += 1
+                self._state["last_preflight_blockers"] = read_blockers
+                if self._comm_failures >= \
+                        self.execution_config.communication_loss_limit:
+                    self._state["state"] = STATE_FAULT
+                    self._state["reason"] = "communication_lost_limit_exceeded"
+                    self._ownership_release("communication_lost_limit",
+                                            best_effort=True)
+                else:
+                    self._state["state"] = STATE_COMMUNICATION_LOST
+                    self._state["reason"] = "communication_lost"
+                    # Passive timeout/action 0/0 disables firmware fallback:
+                    # do not assume any automatic restore; hold no writes.
+                self._persist()
+                self._emit("autonomous_communication_lost", "warning", {
+                    "consecutive_failures": self._comm_failures,
+                    "blockers": read_blockers,
+                    "passive_watchdog_timeout_s": 0,
+                    "firmware_fallback_expected": False,
+                    "writes_sent": 0,
+                    "message": ("Communication lost; autonomous writes stopped. "
+                                "Stored Passive timeout 0/0 disables firmware "
+                                "fallback; inverter may hold last RAM schedule."),
+                })
+                return self.status()
+            self._comm_failures = 0
+            desired = self._current_desired()
+            actual_op_state = snapshot.get("operating_state")
+            last_op_state = self._last_verified_operating_state
+            if last_op_state is not None and \
+                    actual_op_state != last_op_state:
+                self._state["state"] = STATE_RECOVERING
+                self._state["reason"] = "inverter_restart_or_state_transition_detected"
+                self._state["last_preflight_blockers"] = []
+                self._persist()
+                self._emit("inverter_restart_or_state_transition_detected",
+                           "warning", {
+                    "previous_operating_state": last_op_state,
+                    "observed_operating_state": actual_op_state,
+                    "observed_mode": snapshot.get("mode"),
+                    "observed_schedule": {
+                        key: snapshot.get(key)
+                        for key in ("gdes_w", "blo_w", "bup_w")},
+                    "physical_transmission": False,
+                })
+                return self._supervise_recovery(
+                    authorization, snapshot=snapshot,
+                    read_blockers=read_blockers)
+            blockers = self._preflight(
+                snapshot, read_blockers, authorization, desired)
+            if blockers:
+                self._state["state"] = STATE_FAULT
+                self._state["reason"] = "supervision_preflight_blocked"
+                self._state["last_preflight_blockers"] = blockers
+                self._ownership_release("supervision_preflight_blocked",
+                                        best_effort=True)
+                self._persist()
+                self._emit("autonomous_supervision_blocked", "error", {
+                    "blockers": blockers,
+                    "physical_transmission": False,
+                })
+                return self.status()
+            if not self._profile_matches(snapshot, desired):
+                # Divergence without an operating-state transition while no
+                # manual lease is active is an external operator change: yield,
+                # record, and never overwrite it.
+                self._state["state"] = STATE_MANUAL_OWNERSHIP
+                self._state["reason"] = "external_operator_change_detected"
+                self._state["last_preflight_blockers"] = [
+                    "external_operator_change_detected"]
+                self._last_verified_actual = self._public_actual(snapshot)
+                self._ownership_release("external_operator_change",
+                                        best_effort=True)
+                self._persist()
+                self._emit("external_operator_change_detected", "warning", {
+                    "differences": self._profile_differences(snapshot, desired),
+                    "observed": self._public_actual(snapshot),
+                    "desired": dict(desired),
+                    "restoration_obligation_preserved": bool(
+                        self._state.get("restoration_required")),
+                    "physical_transmission": False,
+                })
+                return self.status()
+            # Exact match: zero writes; refresh verified state.
+            self._last_verified_actual = self._public_actual(snapshot)
+            self._last_verified_at = _utc_iso(self.wall_clock)
+            self._last_verified_operating_state = actual_op_state
+            self._state["state"] = STATE_ACTIVE
+            self._state["reason"] = "active_fixed_passive_verified_unchanged"
+            self._state["last_preflight_blockers"] = []
+            self._persist()
+            return self.status()
+
+    def _supervise_recovery(self, authorization: Mapping[str, Any], *,
+                            snapshot: Mapping[str, Any] | None = None,
+                            read_blockers: list[str] | None = None
+                            ) -> dict[str, Any]:
+        desired = self._current_desired()
+        if snapshot is None:
+            try:
+                if self._ownership is None:
+                    self._ownership = LocalOwnershipAdapter(self.config)
+                if not self._state.get("ownership_held"):
+                    generation = int(self._state.get("generation", 0)) + 1
+                    self._state["generation"] = generation
+                    self._ownership_acquire(
+                        generation=generation,
+                        reason="controller_restart_recovery")
+                else:
+                    self._ownership.acquire(
+                        str(self._state.get("owner_id")),
+                        ttl_s=float(self.execution_config.ownership_ttl_s),
+                        reason="controller_restart_recovery_renewal")
+                self._ensure_clients(authorization)
+            except Exception as exc:
+                category = getattr(exc, "category", None) or "ownership_conflict"
+                if isinstance(exc, SnapshotClientError):
+                    category = exc.category
+                self._state["state"] = STATE_FAULT
+                self._state["reason"] = "recovery_ownership_handover_failed"
+                self._state["last_preflight_blockers"] = [category]
+                self._persist()
+                return self.status()
+            snapshot, read_blockers, comm_failure = self._read_fresh_snapshot()
+            if comm_failure:
+                self._state["state"] = STATE_COMMUNICATION_LOST
+                self._state["reason"] = "recovery_communication_lost"
+                self._state["last_preflight_blockers"] = read_blockers
+                self._persist()
+                return self.status()
+        blockers = self._preflight(
+            snapshot, read_blockers or [], authorization, desired)
+        if blockers:
+            self._state["state"] = (
+                STATE_RECOVERING
+                if "inverter_not_on_grid_operating_state_2" in blockers
+                else STATE_FAULT)
+            self._state["reason"] = "recovery_preflight_blocked"
+            self._state["last_preflight_blockers"] = blockers
+            self._persist()
+            return self.status()
+        if self._restart_write_count >= \
+                self.execution_config.max_writes_per_boot:
+            self._state["state"] = STATE_FAULT
+            self._state["reason"] = "restart_recovery_write_budget_exhausted"
+            self._state["last_preflight_blockers"] = [
+                "restart_recovery_write_budget_exhausted"]
+            self._ownership_release("restart_budget_exhausted",
+                                    best_effort=True)
+            self._persist()
+            return self.status()
+        enforce_cooldown = bool(
+            self._last_write_mono is not None and
+            self.execution_config.write_cooldown_s > 0)
+        ok, current, apply_result = self._apply_desired_profile(
+            authorization, desired, snapshot,
+            enforce_cooldown=enforce_cooldown)
+        if not ok:
+            if apply_result.get("error_category") == "write_cooldown_active":
+                self._state["state"] = STATE_RECOVERING
+                self._state["reason"] = "recovery_write_cooldown_active"
+                self._persist()
+                return self.status()
+            self._state["state"] = (
+                STATE_RECOVERY_REQUIRED if self._unresolved_write else STATE_FAULT)
+            self._state["reason"] = str(
+                apply_result.get("error_category") or "recovery_failed")
+            self._state["last_preflight_blockers"] = [
+                str(apply_result.get("error_category") or "recovery_failed")]
+            self._last_verified_actual = self._public_actual(current)
+            self._ownership_release("recovery_failed", best_effort=True)
+            self._persist()
+            return self.status()
+        self._restart_write_count += 1
+        self._state["state"] = STATE_ACTIVE
+        self._state["reason"] = "recovered_fixed_passive_verified"
+        self._state["last_preflight_blockers"] = []
+        self._last_verified_actual = self._public_actual(current)
+        self._last_verified_at = _utc_iso(self.wall_clock)
+        self._last_verified_operating_state = current.get("operating_state")
+        self._persist()
+        self._emit("autonomous_recovery_verified", "info", {
+            "state": STATE_ACTIVE,
+            "restart_recovery_writes": self._restart_write_count,
+            "original_snapshot_preserved": True,
+            "physical_transmission": bool(
+                apply_result.get("physical_transmission")),
+        })
+        return self.status()
+
+    def _supervise_communication_recovery(self, authorization: Mapping[str, Any]
+                                          ) -> dict[str, Any]:
+        snapshot, read_blockers, comm_failure = self._read_fresh_snapshot()
+        if comm_failure:
+            self._comm_failures += 1
+            self._state["last_preflight_blockers"] = read_blockers
+            if self._comm_failures >= \
+                    self.execution_config.communication_loss_limit:
+                self._state["state"] = STATE_FAULT
+                self._state["reason"] = "communication_lost_limit_exceeded"
+                self._ownership_release("communication_lost_limit",
+                                        best_effort=True)
+            self._persist()
+            return self.status()
+        self._comm_failures = 0
+        desired = self._current_desired()
+        actual_op_state = snapshot.get("operating_state")
+        if self._last_verified_operating_state is not None and \
+                actual_op_state != self._last_verified_operating_state:
+            self._state["state"] = STATE_RECOVERING
+            self._state["reason"] = "communication_recovery_state_transition"
+            self._persist()
+            return self._supervise_recovery(
+                authorization, snapshot=snapshot,
+                read_blockers=read_blockers)
+        blockers = self._preflight(
+            snapshot, read_blockers, authorization, desired)
+        if blockers:
+            self._state["state"] = STATE_FAULT
+            self._state["reason"] = "communication_recovery_preflight_blocked"
+            self._state["last_preflight_blockers"] = blockers
+            self._ownership_release("communication_recovery_blocked",
+                                    best_effort=True)
+            self._persist()
+            return self.status()
+        if not self._profile_matches(snapshot, desired):
+            self._state["state"] = STATE_MANUAL_OWNERSHIP
+            self._state["reason"] = "external_operator_change_detected"
+            self._state["last_preflight_blockers"] = [
+                "external_operator_change_detected"]
+            self._ownership_release("external_operator_change",
+                                    best_effort=True)
+            self._persist()
+            self._emit("external_operator_change_detected", "warning", {
+                "differences": self._profile_differences(snapshot, desired),
+                "observed": self._public_actual(snapshot),
+                "physical_transmission": False,
+            })
+            return self.status()
+        self._state["state"] = STATE_ACTIVE
+        self._state["reason"] = "communication_recovered_verified_unchanged"
+        self._state["last_preflight_blockers"] = []
+        self._last_verified_actual = self._public_actual(snapshot)
+        self._last_verified_at = _utc_iso(self.wall_clock)
+        self._last_verified_operating_state = actual_op_state
+        self._persist()
+        self._emit("autonomous_communication_recovered", "info", {
+            "state": STATE_ACTIVE, "writes_sent": 0,
+            "physical_transmission": False,
+        })
+        return self.status()
+
+    def recover_on_start(self) -> dict[str, Any]:
+        """Explicit startup recovery check; no blind write/replay."""
+        with self._lock:
+            if not self.execution_config.enabled:
+                return self.status()
+            if self._unresolved_write:
+                self._state["state"] = STATE_RECOVERY_REQUIRED
+                self._state["reason"] = "unresolved_write_recovery_required"
+                self._persist()
+                return self.status()
+            if self._state.get("state") == STATE_RECOVERING:
+                authorization, blocked = self._validate_ready()
+                if authorization is not None:
+                    return self._supervise_recovery(authorization)
+            return self.status()
+
+    def reconcile(self, payload: Mapping[str, Any] | None = None) -> dict[str, Any]:
+        """Read-only reconciliation of an uncertain write; never writes."""
+        with self._lock:
+            payload = dict(payload or {})
+            if not self._unresolved_write:
+                return self._result(
+                    "success", message="No unresolved physical write to reconcile",
+                    no_change=True)
+            record = dict(self._unresolved_write)
+            outcome = self._read_single(
+                int(record["register_address"]), int(record["register_width"]))
+            if not outcome.ok:
+                return self._blocked_result(
+                    "reconciliation_read_failed",
+                    "Fresh read-only reconciliation failed; unresolved write remains",
+                    ["reconciliation_read_failed"])
+            words = list(outcome.raw_words or [])
+            expected = list(record.get("expected_words") or [])
+            matched = words == expected
+            if payload.get("confirm") is not True:
+                return self._blocked_result(
+                    "reconciliation_confirmation_required",
+                    "Read-only reconciliation completed; confirm after review "
+                    "to clear the unresolved write state",
+                    ["reconciliation_confirmation_required"],
+                    observed_words=words, expected_words=expected,
+                    matched_expected=matched, physical_transmission=False)
+            self._emit("autonomous_write_reconciled_read_only", "info", {
+                **record,
+                "observed_words": words,
+                "matched_expected": matched,
+                "physical_transmission": False,
+                "no_automatic_retry": True,
+            })
+            self._unresolved_write = None
+            self._state["unresolved_write"] = None
+            self._state["state"] = STATE_PAUSED
+            self._state["reason"] = "unresolved_write_reconciled_read_only"
+            self._state["last_preflight_blockers"] = []
+            self._last_verified_actual = self._public_actual({
+                "mode": None, "gdes_w": None, "blo_w": None, "bup_w": None,
+                "timeout_s": None, "timeout_action": None,
+                "operating_state": None, "observed_at": _utc_iso(self.wall_clock),
+                "mode_raw": None, "schedule_raw": None, "timeout_raw": None,
+            })
+            if self._state.get("ownership_held"):
+                self._ownership_release("reconciled", best_effort=True)
+            self._persist()
+            return self._result(
+                "success",
+                message="Unresolved write reconciled read-only; EMS paused "
+                        "and no automatic retry performed",
+                observed_words=words, expected_words=expected,
+                matched_expected=matched, no_automatic_retry=True,
+                physical_transmission=False)
+
+    def execute_action(self, action: str, payload: Mapping[str, Any] | None = None
+                       ) -> dict[str, Any]:
+        if action == "start":
+            return self.start_ems(payload)
+        if action == "transfer-activate":
+            return self.transfer_and_activate(payload)
+        if action == "pause":
+            return self.pause_ems()
+        if action == "manual-control":
+            return self.manual_control()
+        if action == "stop-restore":
+            return self.stop_and_restore(payload)
+        if action == "reconcile":
+            return self.reconcile(payload)
+        return self._blocked_result(
+            "unknown_action", f"Unsupported EMS action: {action!r}",
+            ["unknown_action"])
+
+    def _actions_status(self, summary: Mapping[str, Any]) -> dict[str, Any]:
+        configured = bool(self.execution_config.enabled and summary.get("valid"))
+        state = self._state.get("state")
+        reason = None
+        if not configured:
+            reason = (summary.get("category") or "execution_disabled")
+        def action(available: bool, why: str | None = None) -> dict[str, Any]:
+            return {"available": bool(available), "reason": None if available else why}
+        return {
+            "start": action(
+                configured and state not in (
+                    STATE_ACTIVE, STATE_RECOVERY_REQUIRED),
+                reason or "already_active_or_recovery_required"),
+            "transfer-activate": action(
+                configured and state not in (
+                    STATE_ACTIVE, STATE_RECOVERY_REQUIRED),
+                reason or "already_active_or_recovery_required"),
+            "pause": action(
+                configured and state in (
+                    STATE_ACTIVE, STATE_COMMUNICATION_LOST, STATE_RECOVERING),
+                reason or "not_active"),
+            "manual-control": action(
+                configured and state in (
+                    STATE_ACTIVE, STATE_PAUSED, STATE_RECOVERING,
+                    STATE_COMMUNICATION_LOST),
+                reason or "not_active"),
+            "stop-restore": action(
+                configured and bool(self._original) and
+                self._state.get("restoration_required") and
+                state in (STATE_ACTIVE, STATE_PAUSED),
+                reason or "restoration_not_available"),
+            "reconcile": action(
+                bool(self._unresolved_write or state == STATE_RECOVERY_REQUIRED),
+                "no_unresolved_write"),
+        }
+
+    def status(self) -> dict[str, Any]:
+        authorization = self._authorization_summary()
+        desired = self._desired_provider()
+        original = self._original.get("original") if self._original else None
+        state = self._state.get("state", STATE_MONITORING)
+        return {
+            "contract": "ems_controller_execution_v1",
+            "enabled": bool(self.execution_config.enabled),
+            "configured": bool(authorization.get("valid")),
+            "authorization": authorization,
+            "state": state,
+            "state_label": STATE_LABELS.get(state, state),
+            "reason": self._state.get("reason"),
+            "desired": dict(desired),
+            "shadow_monitoring": state in (STATE_MONITORING, STATE_PAUSED,
+                                           STATE_MANUAL_OWNERSHIP),
+            "active_regulation": state in (STATE_ACTIVE, STATE_ACTIVATING,
+                                           STATE_STARTING, STATE_RESTORING),
+            "paused": state == STATE_PAUSED,
+            "manual_ownership": state == STATE_MANUAL_OWNERSHIP,
+            "recovery_required": state in (
+                STATE_RECOVERY_REQUIRED, STATE_FAULT,
+                STATE_COMMUNICATION_LOST, STATE_RECOVERING),
+            "ownership": {
+                "held": bool(self._state.get("ownership_held")),
+                "mode": AUTONOMOUS_OWNERSHIP_MODE,
+                "owner_id": self._state.get("owner_id"),
+                "acquired_at": self._state.get("ownership_acquired_at"),
+                "released_at": self._state.get("ownership_released_at"),
+                "last_error": self._state.get("ownership_last_error"),
+            },
+            "original_snapshot": {
+                "present": self._original is not None,
+                "digest": ((self._original or {}).get("capture_sha256")),
+                "captured_at": ((self._original or {}).get("captured_at")),
+                "source": ((self._original or {}).get("source")),
+                "original": dict(original) if isinstance(original, dict) else None,
+                "error": self._original_error,
+            },
+            "restoration_required": bool(
+                self._state.get("restoration_required")),
+            "restoration_verified": bool(
+                self._state.get("restoration_verified")),
+            "last_restoration_verified_at": self._state.get(
+                "last_restoration_verified_at"),
+            "unresolved_write": dict(self._unresolved_write)
+            if self._unresolved_write else None,
+            "last_verified_actual": self._last_verified_actual,
+            "last_verified_at": self._last_verified_at,
+            "last_preflight_blockers": list(
+                self._state.get("last_preflight_blockers") or []),
+            "write_count_boot": self._write_count_boot,
+            "max_writes_per_boot": self.execution_config.max_writes_per_boot,
+            "write_cooldown_s": self.execution_config.write_cooldown_s,
+            "restart_recovery_writes": self._restart_write_count,
+            "bms_alarm_bit28_policy": (
+                "block_unattended_execution_until_resolved"),
+            "passive_watchdog_behavior": (
+                "stored timeout/action 0/0 disabled; no automatic firmware "
+                "fallback assumed on communication/controller loss"),
+            "commissioning_requirements_remaining": list(
+                COMMISSIONING_REQUIREMENTS_REMAINING),
+            "actions": self._actions_status(authorization),
+            "physical_write_capability": bool(
+                self.execution_config.configured),
+        }
+
+    def close(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            # Ordinary service stop/restart never restores the inverter; it
+            # releases ownership so local acquisition/manual coordination can
+            # resume while the inverter retains its last verified settings.
+            if self._state.get("ownership_held"):
+                self._ownership_release("controller_service_stop",
+                                        best_effort=True)
+            self._persist()
+            close = getattr(self._ownership, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception:
+                    pass
+            self._closed = True

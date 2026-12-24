@@ -157,6 +157,57 @@ class EventLogConfig:
 
 
 @dataclass(frozen=True)
+class ExecutionConfig:
+    """Explicitly opt-in autonomous execution configuration (disabled default).
+
+    Even when enabled, execution remains fail-closed until a separate
+    owner-only autonomous authorization file with resolved commissioning gates
+    is present and valid.  No command token or write path is opened by merely
+    loading configuration or status.
+    """
+    enabled: bool = False
+    authorization_file: str | None = None
+    write_token_file: str | None = None
+    ownership_address: str = "127.0.0.1"
+    ownership_port: int = 18082
+    ownership_token_file: str | None = None
+    ownership_ttl_s: float = 30.0
+    write_cooldown_s: float = 30.0
+    max_writes_per_boot: int = 8
+    verify_interval_s: float = 10.0
+    startup_preflight_timeout_s: float = 60.0
+    communication_loss_limit: int = 3
+
+    @property
+    def configured(self) -> bool:
+        return bool(self.enabled and self.authorization_file and
+                    self.write_token_file and self.ownership_token_file)
+
+    def public_dict(self) -> dict[str, Any]:
+        return {
+            "enabled": self.enabled,
+            "configured": self.configured,
+            "authorization_file_configured": bool(self.authorization_file),
+            "autonomous_write_credential_configured": bool(
+                self.write_token_file),
+            "ownership_endpoint": {
+                "address": self.ownership_address,
+                "port": self.ownership_port,
+                "credential_configured": bool(self.ownership_token_file),
+                "mode": "autonomous_control",
+            },
+            "ownership_ttl_s": self.ownership_ttl_s,
+            "write_cooldown_s": self.write_cooldown_s,
+            "max_writes_per_boot": self.max_writes_per_boot,
+            "verify_interval_s": self.verify_interval_s,
+            "startup_preflight_timeout_s": self.startup_preflight_timeout_s,
+            "communication_loss_limit": self.communication_loss_limit,
+            "requires_separate_authorization": True,
+            "unattended_enabled_by_default": False,
+        }
+
+
+@dataclass(frozen=True)
 class EmsControllerConfig:
     enabled: bool
     device_id: str
@@ -174,6 +225,7 @@ class EmsControllerConfig:
     event_log: EventLogConfig = field(default_factory=EventLogConfig)
     source: str = "gateway"
     snapshot: SnapshotSourceConfig | None = None
+    execution: ExecutionConfig = field(default_factory=ExecutionConfig)
     config_path: str | None = None
     config_digest: str | None = None
 
@@ -195,7 +247,26 @@ class EmsControllerConfig:
             return None
         return str(Path(self.api.configuration_token_file).expanduser())
 
+    @property
+    def resolved_authorization_file(self) -> str | None:
+        if self.execution.authorization_file is None:
+            return None
+        return str(Path(self.execution.authorization_file).expanduser())
+
+    @property
+    def resolved_write_token_file(self) -> str | None:
+        if self.execution.write_token_file is None:
+            return None
+        return str(Path(self.execution.write_token_file).expanduser())
+
+    @property
+    def resolved_ownership_token_file(self) -> str | None:
+        if self.execution.ownership_token_file is None:
+            return None
+        return str(Path(self.execution.ownership_token_file).expanduser())
+
     def public_dict(self) -> dict[str, Any]:
+        write_configured = bool(self.execution.configured)
         return {
             "enabled": self.enabled,
             "device_id": self.device_id,
@@ -222,9 +293,11 @@ class EmsControllerConfig:
                 "max_files": self.event_log.max_files,
                 "fsync": self.event_log.fsync,
             },
-            "shadow_only": True,
-            "physical_write_capability": False,
-            "command_credentials_configured": False,
+            "execution": self.execution.public_dict(),
+            "shadow_only": not write_configured,
+            "physical_write_capability": write_configured,
+            "command_credentials_configured": bool(
+                self.execution.enabled and self.execution.write_token_file),
         }
 
 
@@ -368,6 +441,67 @@ def _load_backoff(value: Any) -> tuple[float, ...]:
     return result
 
 
+def _load_execution(data: Mapping[str, Any]) -> ExecutionConfig:
+    raw = _table(data, "execution")
+    _reject_unknown(raw, {
+        "enabled", "authorization_file", "write_token_file",
+        "ownership_address", "ownership_port", "ownership_token_file",
+        "ownership_ttl_s", "write_cooldown_s", "max_writes_per_boot",
+        "verify_interval_s", "startup_preflight_timeout_s",
+        "communication_loss_limit"}, "execution")
+    enabled = _boolean(raw.get("enabled", False), "execution.enabled")
+    authorization_file = raw.get("authorization_file")
+    write_token_file = raw.get("write_token_file")
+    ownership_token_file = raw.get("ownership_token_file")
+    for key, value in (("authorization_file", authorization_file),
+                       ("write_token_file", write_token_file),
+                       ("ownership_token_file", ownership_token_file)):
+        if value is not None:
+            _string(value, f"execution.{key}")
+    ownership_address = _string(
+        raw.get("ownership_address", "127.0.0.1"),
+        "execution.ownership_address")
+    if not is_loopback_host(ownership_address):
+        raise ControllerConfigError(
+            "execution.ownership_address must be loopback (local owner API)")
+    ownership_port = _integer(
+        raw.get("ownership_port", 18082), "execution.ownership_port",
+        minimum=1, maximum=65535)
+    ownership_ttl = _finite(
+        raw.get("ownership_ttl_s", 30.0), "execution.ownership_ttl_s",
+        minimum=2.0, maximum=3600.0)
+    cooldown = _finite(
+        raw.get("write_cooldown_s", 30.0), "execution.write_cooldown_s",
+        minimum=0.0, maximum=3600.0)
+    max_writes = _integer(
+        raw.get("max_writes_per_boot", 8), "execution.max_writes_per_boot",
+        minimum=1, maximum=32)
+    verify = _finite(
+        raw.get("verify_interval_s", 10.0), "execution.verify_interval_s",
+        minimum=1.0, maximum=3600.0)
+    preflight = _finite(
+        raw.get("startup_preflight_timeout_s", 60.0),
+        "execution.startup_preflight_timeout_s", minimum=1.0, maximum=600.0)
+    comm_limit = _integer(
+        raw.get("communication_loss_limit", 3),
+        "execution.communication_loss_limit", minimum=1, maximum=20)
+    if enabled and not (authorization_file and write_token_file and
+                        ownership_token_file):
+        raise ControllerConfigError(
+            "execution.enabled requires authorization_file, write_token_file "
+            "and ownership_token_file; no incomplete write configuration is "
+            "accepted")
+    return ExecutionConfig(
+        enabled=enabled, authorization_file=authorization_file,
+        write_token_file=write_token_file,
+        ownership_address=ownership_address, ownership_port=ownership_port,
+        ownership_token_file=ownership_token_file,
+        ownership_ttl_s=ownership_ttl, write_cooldown_s=cooldown,
+        max_writes_per_boot=max_writes, verify_interval_s=verify,
+        startup_preflight_timeout_s=preflight,
+        communication_loss_limit=comm_limit)
+
+
 def load_controller_config(path: str | Path) -> EmsControllerConfig:
     """Load and validate a shadow controller TOML configuration."""
     config_path = Path(path)
@@ -385,7 +519,7 @@ def load_controller_config(path: str | Path) -> EmsControllerConfig:
         raise ControllerConfigError("Controller configuration must be a TOML table")
     _reject_unknown(data, {
         "enabled", "device_id", "profile", "desired", "gateway", "api",
-        "state_dir", "source", "snapshot", "poll_interval_s",
+        "state_dir", "source", "snapshot", "execution", "poll_interval_s",
         "freshness_max_age_s", "mask_refresh_s", "mask_max_age_s",
         "comm_backoff_s", "state_persist_interval_s", "event_log"},
         "controller configuration")
@@ -434,6 +568,7 @@ def load_controller_config(path: str | Path) -> EmsControllerConfig:
                       "state_persist_interval_s", minimum=1.0,
                       maximum=86400.0)
     backoff = _load_backoff(data.get("comm_backoff_s"))
+    execution = _load_execution(data)
     event_log = _load_event_log(data)
     digest = hashlib.sha256(raw_bytes).hexdigest()
     if source == "snapshot":
@@ -445,7 +580,7 @@ def load_controller_config(path: str | Path) -> EmsControllerConfig:
     return EmsControllerConfig(
         enabled=enabled, device_id=device_id, profile=profile,
         desired=desired, gateway=gateway, api=api, state_dir=state_dir,
-        source=source, snapshot=snapshot,
+        source=source, snapshot=snapshot, execution=execution,
         poll_interval_s=poll, freshness_max_age_s=freshness,
         mask_refresh_s=mask_refresh, mask_max_age_s=mask_max,
         comm_backoff_s=backoff, state_persist_interval_s=persist,

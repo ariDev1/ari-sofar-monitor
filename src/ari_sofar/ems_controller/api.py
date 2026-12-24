@@ -106,12 +106,65 @@ class _StatusHandler(BaseHTTPRequestHandler):
         if path == "/v1/configuration":
             self._json(200, controller.configuration_payload())
             return
+        if path == "/v1/execution":
+            self._json(200, controller.execution_status())
+            return
         self._json(404, {
             "contract": CONTROLLER_CONTRACT,
             "error": "not_found",
         })
 
     def do_POST(self):  # noqa: N802
+        parsed = urlparse(self.path)
+        allowed_actions = {
+            "start": "start", "transfer-activate": "transfer-activate",
+            "pause": "pause", "manual-control": "manual-control",
+            "stop-restore": "stop-restore", "reconcile": "reconcile",
+        }
+        if parsed.path.startswith("/v1/actions/"):
+            action = parsed.path[len("/v1/actions/"):]
+            if not self._authenticated_configuration():
+                self._json(401, {
+                    "contract": "ems_controller_execution_v1",
+                    "error": "configuration_authentication_required",
+                    "separate_configuration_token_required": True,
+                }, authenticate=True)
+                return
+            if action not in allowed_actions:
+                self._json(404, {
+                    "contract": "ems_controller_execution_v1",
+                    "error": "unknown_action",
+                })
+                return
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+            except ValueError:
+                length = -1
+            if length < 0 or length > 8192:
+                self._json(400, {
+                    "contract": "ems_controller_execution_v1",
+                    "error": "bounded_json_required",
+                })
+                return
+            try:
+                payload = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
+            except (UnicodeDecodeError, ValueError):
+                self._json(400, {
+                    "contract": "ems_controller_execution_v1",
+                    "error": "invalid_json",
+                })
+                return
+            if not isinstance(payload, dict):
+                self._json(400, {
+                    "contract": "ems_controller_execution_v1",
+                    "error": "invalid_request",
+                })
+                return
+            controller = self.server.controller  # type: ignore[attr-defined]
+            result = controller.execution_action(action, payload)
+            status = 200 if result.get("request_status") == "success" else 409
+            self._json(status, result)
+            return
         self._method_not_allowed()
 
     def do_PUT(self):  # noqa: N802

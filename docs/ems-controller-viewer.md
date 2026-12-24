@@ -25,8 +25,13 @@ The Phase 4B panel is deliberately compact (no default scrolling target at
   rows with explicit DIFFERS highlighting;
 * one-line shared-acquisition health (source, outcome, fresh blocks, sequence,
   ownership) plus stale/evidence/communication warnings;
-* `Manual Control` and `Transfer to EMS` actions, plus disabled future
-  `Start`, `Pause` and `Stop & Restore` slots (prepared UI only; no writes);
+* `Manual Control` and `Transfer to EMS` actions plus Phase 5A lifecycle
+  actions `Start EMS`, `Transfer & Activate`, `Pause EMS`, `Stop & Restore`
+  and read-only `Reconcile`; actions fail closed and are disabled unless the
+  controller has a valid owner-only autonomous authorization/commissioning
+  gates. The execution badge and hero line distinguish monitoring, active
+  regulation, paused, manual ownership and recovery/fault states separately
+  from the stored-reference comparison;
 * collapsible `Local acquisition details`, technical/communication/rollback
   details, stored-reference editor and human-readable recent events.
 

@@ -127,3 +127,4 @@
     minmax(56px, .8fr) minmax(64px, .7fr); }
   .ems-event-row { grid-template-columns: minmax(0, 1fr); }
 }
+.ems-danger { border-color: var(--danger); color: var(--danger); background: var(--danger-soft); }

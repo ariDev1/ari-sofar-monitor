@@ -8,6 +8,13 @@ permission change, command credential, service installation, production
 database access or deployment is part of this work.** ARI is the only control
 target; Labor is read-only and unchanged; Emonio remains optional.
 
+Phase 5A gated autonomous Fixed Passive execution/lifecycle, ownership
+handover, restoration, failure handling, BMS alarm bit 28 review and remaining
+commissioning requirements are documented in
+[phase5a autonomous commissioning](phase5a-autonomous-commissioning.md).
+Unattended execution remains disabled by default until those commissioning
+requirements are explicitly resolved.
+
 This document designs a lightweight, independent, local EMS controller that can
 run continuously on the Omarchy laptop without the Viewer, browser, monitor
 database or network. It follows the read-only/physical-control separation in

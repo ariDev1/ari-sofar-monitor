@@ -3,7 +3,7 @@
 // Editing persists only shadow reference values; no inverter writes exist.
 import {
   emsControllerStatus, emsControllerConfiguration,
-  emsControllerSaveConfiguration,
+  emsControllerSaveConfiguration, emsControllerAction,
 } from "./api.js";
 
 const REFRESH_MS = 5000;
@@ -22,6 +22,7 @@ const state = {
   editing: false,
   dirty: false,
   busy: false,
+  actionBusy: false,
   message: "",
   error: "",
   timer: null,
@@ -62,6 +63,97 @@ function fmtTime(value) {
 function modeLabel(value, label) {
   if (value === null || value === undefined) return "—";
   return label ? `${value} · ${label}` : String(value);
+}
+
+function executionStateInfo(controller) {
+  const execution = controller?.execution || {};
+  const rawState = execution.state || "monitoring";
+  const labels = {
+    monitoring: "Monitoring",
+    starting: "Starting",
+    activating: "Activating",
+    active_regulation: "Active regulation",
+    paused: "Paused",
+    manual_ownership: "Manual ownership",
+    recovering: "Recovering",
+    communication_lost: "Communication lost",
+    fault: "Fault / blocked",
+    recovery_required: "Recovery required",
+    restoring: "Restoring",
+  };
+  const tone = rawState === "active_regulation" ? "good" :
+    rawState === "monitoring" ? "good" :
+    ["paused", "manual_ownership"].includes(rawState) ? "warning" :
+    ["recovering", "communication_lost", "fault", "recovery_required"].includes(rawState)
+      ? "danger" : "warning";
+  return {
+    state: rawState,
+    label: execution.state_label || labels[rawState] || rawState,
+    tone,
+    execution,
+    configured: Boolean(execution.configured),
+    enabled: Boolean(execution.enabled),
+  };
+}
+
+function actionAvailability(execution, action) {
+  const entry = execution?.actions?.[action] || {};
+  if (entry.available) return {available: true, reason: ""};
+  const reasons = {
+    execution_disabled: "Autonomous execution is disabled by configuration",
+    commissioning_requirements_unresolved:
+      "Commissioning requirements are unresolved; execution remains locked",
+    authorization_missing: "Autonomous authorization file is missing",
+    authorization_invalid: "Autonomous authorization is invalid",
+    authorization_expired: "Autonomous authorization has expired",
+    authorization_scope_mismatch: "Autonomous authorization scope is invalid",
+    already_active_or_recovery_required: "Not available in the current state",
+    not_active: "EMS is not active",
+    restoration_not_available: "No captured restoration obligation is available",
+    no_unresolved_write: "No unresolved write requires reconciliation",
+  };
+  return {
+    available: false,
+    reason: reasons[entry.reason] || entry.reason ||
+      "Action is not available in the current execution state",
+  };
+}
+
+function sanitizeMessage(error, fallback) {
+  const message = typeof error?.message === "string" ? error.message.trim() : "";
+  if (!message || message.includes("{") || message.includes("}") ||
+      /^HTTP \d+/i.test(message)) return fallback;
+  return message;
+}
+
+function openManualControlPanel() {
+  const panel = document.getElementById("inverter-control-panel");
+  if (panel?.hidden) document.getElementById("control-open")?.click();
+}
+
+async function runExecutionAction(action, label, {
+  confirmText = "", openManual = false, payload = {},
+} = {}) {
+  if (state.actionBusy) return;
+  if (confirmText && !window.confirm(confirmText)) return;
+  state.actionBusy = true;
+  state.message = "";
+  state.error = "";
+  render();
+  try {
+    const result = await emsControllerAction(action, payload);
+    if (result?.request_status !== "success") {
+      throw new Error(result?.message || `${label} was refused`);
+    }
+    state.message = result.message || `${label} complete`;
+    if (openManual || action === "manual-control") openManualControlPanel();
+    window.dispatchEvent(new CustomEvent("ari:ems-controller-updated"));
+  } catch (error) {
+    state.error = sanitizeMessage(error, `${label} could not be completed`);
+  } finally {
+    state.actionBusy = false;
+    await refreshStatus();
+  }
 }
 
 function configValues() {
@@ -291,49 +383,131 @@ function renderPanel() {
   const freshCount = blockValues.filter(item => item?.usable).length;
   const stale = (controller.freshness?.stale_or_unusable_blocks) || [];
 
-  // Primary controller identity, connection and state.
-  const hero = el("section", {className: `ems-hero ${overall === "matches" ? "good" : overall === "differs" ? "warning" : "danger"}`});
+  // Primary controller identity, connection and distinct execution state.
+  const executionInfo = executionStateInfo(controller);
+  const execution = executionInfo.execution;
+  const heroTone = executionInfo.configured ? executionInfo.tone :
+    (overall === "matches" ? "good" : overall === "differs" ? "warning" : "danger");
+  const hero = el("section", {className: `ems-hero ${heroTone}`});
   const heroTop = el("div", {className: "ems-hero-top"});
   heroTop.append(el("strong", {className: "ems-controller-name"},
     `${controller.service || "EMS controller"} ${controller.service_version || ""}`.trim()));
   heroTop.append(el("span", {className: "ems-connection-badge"},
     `${status.service_status || "online"} · ${status.endpoint?.address || "loopback"}:${status.endpoint?.port || "—"}`));
-  heroTop.append(el("span", {className: `ems-state-badge ${overall === "matches" ? "good" : overall === "differs" ? "warning" : "danger"}`},
-    overall.replaceAll("_", " ")));
+  heroTop.append(el("span", {
+    className: `ems-state-badge ${executionInfo.tone}`,
+    id: "ems-execution-state",
+    title: `Execution state: ${executionInfo.state}`,
+  }, executionInfo.configured ? executionInfo.label :
+    `${executionInfo.label} · shadow`));
+  heroTop.append(el("span", {
+    className: `ems-state-badge ${overall === "matches" ? "good" : overall === "differs" ? "warning" : "danger"}`,
+    title: "Stored reference comparison (separate from execution state)",
+  }, overall.replaceAll("_", " ")));
   hero.append(heroTop);
-  hero.append(el("div", {className: "ems-hero-sub"},
-    `${controller.shadow_only ? "Shadow only (unarmed)" : "State unknown"} · no inverter write capability`));
+  const executionSub = executionInfo.state === "active_regulation"
+    ? "Autonomous Fixed Passive active · change-only writes · fresh readback verified"
+    : executionInfo.state === "paused"
+      ? "Paused · automatic regulation suspended · settings unchanged"
+      : executionInfo.state === "manual_ownership"
+        ? "Manual ownership · autonomous writes stopped · restoration obligation preserved"
+        : executionInfo.recovery_required
+          ? "Recovery required · autonomous writes stopped"
+          : executionInfo.configured
+            ? "Autonomous execution configured; not actively regulating"
+            : "Monitoring only · autonomous execution not commissioned/enabled";
+  hero.append(el("div", {className: "ems-hero-sub",
+    `${executionSub} · ${execution.physical_write_capability ? "write path configured" : "no inverter write capability"}`}));
   host.append(hero);
 
-  // Primary actions: Manual Control / Transfer to EMS, plus disabled future slots.
+  // Primary lifecycle actions; all fail closed when commissioning gates or
+  // authorization are unresolved.  Manual Control still opens the existing
+  // Inverter Control workspace after coordinated ownership handover.
   const actions = el("div", {className: "ems-actions", id: "ems-controller-actions"});
-  const manual = el("button", {type: "button", className: "ems-primary",
-    id: "ems-manual-control-open",
-    title: "Open manual Inverter Control (shared acquisition handover remains coordinated)"},
-    "Manual Control");
+  const actionButton = (action, label, id, {primary = false, danger = false,
+    title = "", confirmText = "", openManual = false, payload = {}} = {}) => {
+    const availability = actionAvailability(execution, action);
+    const button = el("button", {
+      type: "button",
+      className: `${primary ? "ems-primary" : "ems-secondary"}${danger ? " ems-danger" : ""}`,
+      id,
+      title: availability.available ? (title || label) : availability.reason,
+      disabled: !availability.available || state.actionBusy ? "disabled" : undefined,
+      "aria-disabled": String(!availability.available || state.actionBusy),
+    }, state.actionBusy ? `${label}…` : label);
+    button.addEventListener("click", () => {
+      runExecutionAction(action, label, {
+        confirmText, openManual, payload,
+      }).catch(console.error);
+    });
+    return button;
+  };
+  const manualAvailability = actionAvailability(execution, "manual-control");
+  const manual = el("button", {
+    type: "button", className: "ems-primary", id: "ems-manual-control-open",
+    title: manualAvailability.available
+      ? "Stop autonomous writes, release ownership and open manual Inverter Control"
+      : (execution.configured ? manualAvailability.reason :
+        "Open manual Inverter Control (shared acquisition handover coordinated)"),
+  }, "Manual Control");
   manual.addEventListener("click", () => {
-    const panel = document.getElementById("inverter-control-panel");
-    if (panel?.hidden) document.getElementById("control-open")?.click();
+    if (execution.configured && manualAvailability.available) {
+      runExecutionAction("manual-control", "Manual Control", {
+        openManual: true,
+      }).catch(console.error);
+    } else {
+      openManualControlPanel();
+    }
   });
   const transfer = el("button", {type: "button", className: "ems-secondary",
     id: "ems-transfer-to-ems",
-    title: "Open verified manual settings transfer to EMS shadow reference"},
+    title: "Open verified manual settings transfer to EMS stored reference"},
     "Transfer to EMS");
   transfer.addEventListener("click", () => {
     const panel = document.getElementById("inverter-control-panel");
     if (panel?.hidden) document.getElementById("control-open")?.click();
     window.dispatchEvent(new CustomEvent("ari:ems-transfer-open"));
   });
-  const futures = [
-    ["Start", "Future phase slot — regulation is not enabled and no writes are permitted"],
-    ["Pause", "Future phase slot — regulation is not enabled and no writes are permitted"],
-    ["Stop & Restore", "Future phase slot — automated restoration is not enabled"],
-  ].map(([label, title]) => el("button", {
-    type: "button", className: "ems-secondary ems-future", disabled: "disabled",
-    title, "aria-disabled": "true",
-  }, label));
-  actions.append(manual, transfer, ...futures);
+  actions.append(
+    actionButton("start", "Start EMS", "ems-start-ems", {
+      primary: true,
+      title: "Load stored Fixed Passive profile, capture original obligation and start",
+      confirmText: "Start autonomous Fixed Passive EMS? The controller will acquire exclusive ownership and write only settings that differ.",
+    }),
+    actionButton("transfer-activate", "Transfer & Activate", "ems-transfer-activate", {
+      primary: true,
+      title: "Transfer verified manual settings/ownership without intermediate restoration",
+      confirmText: "Transfer verified manual settings and ownership to autonomous EMS now?",
+    }),
+    actionButton("pause", "Pause EMS", "ems-pause-ems", {
+      title: "Suspend automatic regulation without changing inverter settings",
+    }),
+    manual,
+    actionButton("stop-restore", "Stop & Restore", "ems-stop-restore", {
+      danger: true,
+      title: "Restore captured original settings in order and stop EMS",
+      confirmText: "Stop autonomous EMS and restore the captured original inverter configuration?",
+    }),
+    actionButton("reconcile", "Reconcile", "ems-reconcile", {
+      title: "Read-only reconciliation of an unresolved physical write",
+      confirmText: "Reconcile the unresolved write using a fresh read-only read? No write will be sent.",
+      payload: {confirm: true},
+    }),
+    transfer,
+  );
   host.append(actions);
+  if (!executionInfo.configured && executionInfo.enabled) {
+    const blocker = (execution.authorization?.commissioning_blockers || []);
+    host.append(el("p", {className: "ems-inline-warning", id: "ems-execution-blocker"},
+      `Execution locked · ${blocker.length
+        ? `commissioning requirements unresolved (${blocker.length})`
+        : (execution.authorization?.message || execution.authorization?.category ||
+           "authorization required")}`));
+  }
+  if (execution.unresolved_write) {
+    host.append(el("p", {className: "ems-inline-warning", id: "ems-unresolved-write"},
+      "Unresolved physical write present — no automatic retry; read-only reconciliation/recovery required."));
+  }
 
   // Visible protection warnings are never hidden in collapsible sections.
   const protectionActive = Boolean(protection.bms_protection_nonzero);
@@ -451,6 +625,16 @@ function renderPanel() {
           `Blo ${configuration.previous_profile.desired.blo_w} W, ` +
           `Bup ${configuration.previous_profile.desired.bup_w} W)`
         : "none recorded"}`,
+      `Execution: ${executionInfo.label} · ownership ${execution.ownership?.held ? "held by controller" : "released/not held"} · ` +
+        `restoration obligation ${execution.restoration_required ? "preserved" : "none"} · ` +
+        `writes this boot ${execution.write_count_boot ?? 0}/${execution.max_writes_per_boot ?? "—"}`,
+      `Captured original restoration snapshot: ${execution.original_snapshot?.present
+        ? `${execution.original_snapshot.digest?.slice(0, 12) || "present"} (${execution.original_snapshot.source || "captured"})`
+        : "not captured"}`,
+      ...(execution.last_preflight_blockers?.length
+        ? [`Execution blockers: ${execution.last_preflight_blockers.join(", ")}`] : []),
+      `Watchdog/failure policy: ${execution.passive_watchdog_behavior || "timeout 0/0 disabled"}`,
+      ...(execution.commissioning_requirements_remaining || []).map(item => `Commissioning: ${item}`),
     ];
     for (const line of lines) body.append(el("p", {className: "ems-hint"}, line));
   });
@@ -499,7 +683,7 @@ function refreshLoop() {
   if (state.timer !== null) return;
   state.timer = window.setInterval(() => {
     if (document.visibilityState === "hidden") return;
-    if (!state.open || state.busy || state.dirty) return;
+    if (!state.open || state.busy || state.actionBusy || state.dirty) return;
     refreshStatus();
   }, REFRESH_MS);
 }

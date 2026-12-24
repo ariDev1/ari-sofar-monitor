@@ -128,6 +128,27 @@ export async function emsControllerSaveConfiguration(payload) {
   }
   return data;
 }
+export async function emsControllerAction(action, payload = {}) {
+  const response = await fetch(
+    `/api/v1/ems-controller/actions/${encodeURIComponent(action)}`, {
+      method: "POST", credentials: "same-origin",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify(payload || {}),
+    });
+  let data = null;
+  try { data = await response.json(); } catch { data = null; }
+  if (!response.ok) {
+    const message =
+      (typeof data?.error?.message === "string" && data.error.message.trim()) ||
+      (typeof data?.message === "string" && data.message.trim()) ||
+      (response.status === 409
+        ? "EMS action was refused by the controller."
+        : "EMS action could not be completed. Please try again.");
+    throw new Error(message);
+  }
+  return data;
+}
+
 const controlPath = id => `/api/v1/ems/devices/${encodeURIComponent(id)}/control`;
 export const interactiveControlState = (id, signal) => get(controlPath(id), signal);
 export const interactiveControlSession = (id, body = {}) =>

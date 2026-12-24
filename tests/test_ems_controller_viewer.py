@@ -384,6 +384,15 @@ def test_viewer_config_validation_and_frontend_panel_static_contract(tmp_path):
     assert "Evidence age" not in inverter_js
     assert "freshness max" not in inverter_js
     assert "function transferHumanError" in inverter_js
+    assert "emsControllerAction" in api_js
+    for token_text in ("ems-start-ems", "ems-transfer-activate",
+                       "ems-pause-ems", "ems-stop-restore", "ems-execution-state",
+                       "Active regulation", "Manual ownership", "Recovery required"):
+        assert token_text in js, token_text
+    web_proxy = (Path(__file__).parents[1] /
+                 "src/ari_sofar/web/ems_controller.py").read_text()
+    assert "/api/v1/ems-controller/actions/{action}" in web_proxy
+    assert "def execution_action" in web_proxy
 
 
 def test_manual_control_separate_and_shared_snapshot_transport_limitation():
