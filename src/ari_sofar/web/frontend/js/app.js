@@ -610,7 +610,10 @@ async function init() {
   if (initialDevice) await select(initialDevice);
   connect();
   document.addEventListener("visibilitychange", () => {
-    if (document.visibilityState !== "visible") return;
+    if (document.visibilityState === "hidden") {
+      abortActiveRefresh();
+      return;
+    }
     if (!socket || socket.readyState === WebSocket.CLOSED ||
         socket.readyState === WebSocket.CLOSING) {
       if (reconnectTimer !== null) {
