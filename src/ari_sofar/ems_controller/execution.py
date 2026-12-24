@@ -36,7 +36,10 @@ from ..gateway.ownership import (
 )
 from ..gateway.security import load_owner_only_token
 from ..local_acquisition.client import SnapshotClient, SnapshotClientError
-from .config import EmsControllerConfig, ExecutionConfig
+from .config import (
+    EXECUTION_MODE_PERMANENT, EXECUTION_MODE_SUPERVISED, FIXED_PASSIVE,
+    ExecutionConfig, EmsControllerConfig,
+)
 from .desired import DesiredConfigError, validate_desired_payload
 from .plan import (
     BLOCK_SPECS, decode_block, full_block_supported, mask_self_bits_set,
@@ -51,6 +54,9 @@ EXECUTION_SCHEMA = "ari_sofar_ems_controller_execution_v1"
 ORIGINAL_SNAPSHOT_SCHEMA = "ari_sofar_ems_controller_original_v1"
 AUTONOMOUS_AUTHORIZATION_SCHEMA = (
     "ari_sofar_ems_controller_autonomous_authorization_v1"
+)
+SUPERVISED_COMMISSIONING_AUTHORIZATION_SCHEMA = (
+    "ari_sofar_ems_controller_supervised_commissioning_authorization_v1"
 )
 AUTONOMOUS_OWNERSHIP_MODE = "autonomous_control"
 
@@ -89,6 +95,41 @@ REQUIRED_COMMISSIONING_GATES = (
     "controller_restart_recovery_verified",
     "independent_electrical_shutdown_ready",
     "operator_commissioning_approved",
+)
+PERMANENT_UNATTENDED_COMMISSIONING_GATES = REQUIRED_COMMISSIONING_GATES
+SUPERVISED_COMMISSIONING_GATES = (
+    "operator_present_direct_supervision",
+    "single_bounded_activation_attempt_accepted",
+    "continuous_battery_protection_monitoring_accepted",
+    "manual_stop_and_restore_ready",
+)
+SUPERVISED_COMMISSIONING_REQUIREMENTS_REMAINING = (
+    "Maintain direct operator supervision for the entire bounded activation "
+    "window and be ready to execute Stop & Restore immediately.",
+    "Confirm one single bounded Start EMS attempt only; no automatic retry, "
+    "communication-loss recovery write or unattended reactivation occurs.",
+    "Continuously monitor battery temperature/SOC/power and BMS protection/"
+    "alarm words; any monitoring violation blocks writes and requires "
+    "explicit operator action.",
+    "Verify the captured original restoration snapshot and Stop & Restore "
+    "readback path before commissioning; timeout/action 0x1184/2 remains "
+    "untouched and battery/BMS preflight protections remain enforced.",
+)
+PERMANENT_UNATTENDED_REQUIREMENTS_REMAINING = (
+    "Resolve BMS alarm word 0x9016 word-0 bit 12 / combined U32 bit 28 "
+    "runtime charging-permission and temperature-threshold behavior; raw "
+    "nonzero alarm words remain fail-closed.",
+    "Validate BMS protection, dynamic permission and operating-limit "
+    "override behaviour with 0x1187/6 Blo/Bup targets, including 0x0644/"
+    "0x0645 dynamic current limits and measured battery power.",
+    "Define and verify communication-loss/controller-crash behavior while "
+    "Passive timeout/action remains 0/0 disabled (no firmware fallback).",
+    "Perform a supervised inverter power-cycle test to verify persisted mode "
+    "and RAM-only schedule recovery.",
+    "Confirm whether independent electrical/PCC feedback is required in "
+    "addition to readback verification.",
+    "Complete all permanent unattended commissioning gates and separate "
+    "owner-only autonomous authorization/write credentials.",
 )
 COMMISSIONING_REQUIREMENTS_REMAINING = (
     "BMS 0x9016 word-0 bit 12 (mask 0x1000; combined U32 bit 28) is "
@@ -500,6 +541,7 @@ def load_autonomous_authorization(config: EmsControllerConfig, *,
             "max_commands must be an integer 1..256",
             category="authorization_invalid")
     return {
+        "mode": EXECUTION_MODE_PERMANENT,
         "authorization_sha256": _canonical_digest(dict(data)),
         "issued_at": issued.isoformat(),
         "expires_at": expires.isoformat(),
@@ -510,6 +552,260 @@ def load_autonomous_authorization(config: EmsControllerConfig, *,
         "commissioning_gate": {key: True for key in
                                REQUIRED_COMMISSIONING_GATES},
     }
+
+
+def load_supervised_commissioning_authorization(
+        config: EmsControllerConfig, *, now: datetime | None = None
+) -> dict[str, Any]:
+    """Load the separate explicit operator-supervised commissioning grant.
+
+    This schema is intentionally distinct from permanent unattended
+    authorization: its gates cover operator presence, a single bounded
+    activation attempt, continuous battery/protection monitoring and manual
+    Stop & Restore.  Runtime battery/BMS preflight blockers are still enforced
+    by the execution path and can never be waived by this authorization.
+    """
+    execution = config.execution
+    if not execution.enabled:
+        raise AutonomousAuthorizationError(
+            "execution is disabled by configuration",
+            category="execution_disabled")
+    if execution.mode != EXECUTION_MODE_SUPERVISED:
+        raise AutonomousAuthorizationError(
+            "supervised commissioning authorization requires execution.mode="
+            "'supervised_commissioning'",
+            category="authorization_invalid")
+    path = config.resolved_authorization_file
+    if not path:
+        raise AutonomousAuthorizationError(
+            "supervised authorization_file is not configured",
+            category="authorization_missing")
+    try:
+        file_path = _owner_only_file(Path(path))
+        data = json.loads(file_path.read_text(encoding="utf-8"))
+    except AutonomousAuthorizationError:
+        raise
+    except (OSError, ValueError) as exc:
+        raise AutonomousAuthorizationError(
+            f"cannot read supervised authorization: {exc}",
+            category="authorization_invalid") from exc
+    if not isinstance(data, Mapping):
+        raise AutonomousAuthorizationError(
+            "supervised authorization must be a JSON object",
+            category="authorization_invalid")
+    allowed = {
+        "schema", "authorization_id", "operator_id", "device_id", "firmware",
+        "protocol_version", "gateway_channel", "slave_id", "profile",
+        "issued_at", "expires_at", "scopes", "restoration_allowed_modes",
+        "limits", "supervised_commissioning_gate", "max_commands",
+    }
+    unknown = sorted(set(data) - allowed)
+    if unknown:
+        raise AutonomousAuthorizationError(
+            "unsupported supervised authorization field(s): "
+            + ", ".join(unknown), category="authorization_invalid")
+    if data.get("schema") != SUPERVISED_COMMISSIONING_AUTHORIZATION_SCHEMA:
+        raise AutonomousAuthorizationError(
+            "unsupported supervised commissioning authorization schema",
+            category="authorization_invalid")
+    authorization_id = data.get("authorization_id")
+    operator_id = data.get("operator_id")
+    if not isinstance(authorization_id, str) or not authorization_id.strip():
+        raise AutonomousAuthorizationError(
+            "supervised authorization_id is required",
+            category="authorization_invalid")
+    if not isinstance(operator_id, str) or not operator_id.strip():
+        raise AutonomousAuthorizationError(
+            "supervised operator_id is required",
+            category="authorization_invalid")
+    expected_identity = {
+        "device_id": config.device_id,
+        "firmware": "V120005",
+        "protocol_version": "01.36",
+        "gateway_channel": config.gateway.channel,
+        "slave_id": config.gateway.slave_id,
+    }
+    for key, expected in expected_identity.items():
+        if data.get(key) != expected:
+            raise AutonomousAuthorizationError(
+                f"supervised authorization {key} does not match ARI "
+                "identity/binding",
+                category="authorization_identity_mismatch")
+    if data.get("profile") != "fixed_passive":
+        raise AutonomousAuthorizationError(
+            "supervised authorization profile must be fixed_passive",
+            category="authorization_invalid")
+    current = now or datetime.now(timezone.utc)
+    if current.tzinfo is None:
+        current = current.replace(tzinfo=timezone.utc)
+    issued = _parse_iso(data.get("issued_at"))
+    expires = _parse_iso(data.get("expires_at"))
+    if issued is None or expires is None:
+        raise AutonomousAuthorizationError(
+            "supervised authorization issued_at/expires_at are required",
+            category="authorization_invalid")
+    if expires <= issued:
+        raise AutonomousAuthorizationError(
+            "supervised authorization expires_at must be after issued_at",
+            category="authorization_invalid")
+    if current < issued or current >= expires:
+        raise AutonomousAuthorizationError(
+            "supervised authorization is not currently valid",
+            category="authorization_expired")
+    modes = data.get("restoration_allowed_modes")
+    if not isinstance(modes, list) or not modes or any(
+            isinstance(mode, bool) or mode not in (0, 3) for mode in modes):
+        raise AutonomousAuthorizationError(
+            "restoration_allowed_modes must be a non-empty subset of [0, 3]",
+            category="authorization_invalid")
+    scopes = data.get("scopes")
+    if not isinstance(scopes, list) or len(scopes) != 2:
+        raise AutonomousAuthorizationError(
+            "supervised authorization must define exactly mode and six-word "
+            "schedule scopes", category="authorization_invalid")
+    normalized_scopes: list[dict[str, Any]] = []
+    for scope in scopes:
+        if not isinstance(scope, Mapping):
+            raise AutonomousAuthorizationError(
+                "supervised authorization scope must be an object",
+                category="authorization_invalid")
+        kind = scope.get("kind")
+        if kind == "operating_mode":
+            if (scope.get("register_address") != 0x1110 or
+                    scope.get("width") != 1 or
+                    scope.get("function_code") != 16 or
+                    sorted(scope.get("allowed_values") or []) != [0, 3]):
+                raise AutonomousAuthorizationError(
+                    "operating_mode scope must be exact 0x1110/1 FC16 {0,3}",
+                    category="authorization_scope_mismatch")
+            normalized_scopes.append({
+                "kind": "operating_mode", "register_address": 0x1110,
+                "width": 1, "function_code": 16, "allowed_values": [0, 3]})
+        elif kind == "passive_schedule":
+            bounds = scope.get("bounds")
+            if (scope.get("register_address") != 0x1187 or
+                    scope.get("width") != 6 or
+                    scope.get("function_code") != 16 or
+                    scope.get("require_blo_le_bup", True) is not True or
+                    not isinstance(bounds, Mapping)):
+                raise AutonomousAuthorizationError(
+                    "passive_schedule scope must be exact 0x1187/6 FC16 with "
+                    "explicit bounds and Blo<=Bup",
+                    category="authorization_scope_mismatch")
+            allowed_bounds = {
+                "gdes_w": (-500, 400), "blo_w": (-200, 400),
+                "bup_w": (0, 400)}
+            normalized_bounds: dict[str, list[int]] = {}
+            for key, (review_low, review_high) in allowed_bounds.items():
+                pair = bounds.get(key)
+                if not isinstance(pair, (list, tuple)) or len(pair) != 2:
+                    raise AutonomousAuthorizationError(
+                        f"schedule bound {key} must be [min,max]",
+                        category="authorization_scope_mismatch")
+                low, high = pair
+                if isinstance(low, bool) or isinstance(high, bool) or \
+                        not isinstance(low, int) or not isinstance(high, int):
+                    raise AutonomousAuthorizationError(
+                        f"schedule bound {key} must be integers",
+                        category="authorization_scope_mismatch")
+                if low < review_low or high > review_high or low > high:
+                    raise AutonomousAuthorizationError(
+                        f"schedule bound {key} outside reviewed Fixed Passive "
+                        "envelope", category="authorization_scope_mismatch")
+                normalized_bounds[key] = [low, high]
+            normalized_scopes.append({
+                "kind": "passive_schedule", "register_address": 0x1187,
+                "width": 6, "function_code": 16,
+                "bounds": normalized_bounds, "require_blo_le_bup": True})
+        else:
+            raise AutonomousAuthorizationError(
+                f"unsupported supervised command scope: {kind!r}",
+                category="authorization_scope_mismatch")
+    limits = data.get("limits")
+    if not isinstance(limits, Mapping):
+        raise AutonomousAuthorizationError(
+            "supervised authorization limits are required",
+            category="authorization_invalid")
+    allowed_limits = {
+        "soc_min_pct", "soc_max_pct", "battery_temp_min_c",
+        "battery_temp_max_c", "max_charge_power_w", "max_discharge_power_w"}
+    if set(limits) != allowed_limits:
+        raise AutonomousAuthorizationError(
+            "supervised authorization limits must define exactly "
+            + ", ".join(sorted(allowed_limits)),
+            category="authorization_invalid")
+    normalized_limits: dict[str, float] = {}
+    for key in allowed_limits:
+        value = limits.get(key)
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise AutonomousAuthorizationError(
+                f"authorization limit {key} must be numeric",
+                category="authorization_invalid")
+        normalized_limits[key] = float(value)
+    if not (0 <= normalized_limits["soc_min_pct"] <
+            normalized_limits["soc_max_pct"] <= 100):
+        raise AutonomousAuthorizationError(
+            "authorization SOC limits must satisfy 0 <= min < max <= 100",
+            category="authorization_invalid")
+    if normalized_limits["battery_temp_min_c"] >= \
+            normalized_limits["battery_temp_max_c"]:
+        raise AutonomousAuthorizationError(
+            "authorization battery temperature limits must have min < max",
+            category="authorization_invalid")
+    if normalized_limits["max_charge_power_w"] <= 0 or \
+            normalized_limits["max_discharge_power_w"] <= 0:
+        raise AutonomousAuthorizationError(
+            "authorization battery power limits must be positive",
+            category="authorization_invalid")
+    gate = data.get("supervised_commissioning_gate")
+    if not isinstance(gate, Mapping):
+        raise AutonomousAuthorizationError(
+            "supervised_commissioning_gate is required",
+            category="supervised_commissioning_requirements_unresolved",
+            blockers=list(SUPERVISED_COMMISSIONING_GATES))
+    unknown_gate = sorted(set(gate) - set(SUPERVISED_COMMISSIONING_GATES))
+    if unknown_gate:
+        raise AutonomousAuthorizationError(
+            "unsupported supervised commissioning gate field(s): "
+            + ", ".join(unknown_gate), category="authorization_invalid")
+    gate_blockers = [name for name in SUPERVISED_COMMISSIONING_GATES
+                     if gate.get(name) is not True]
+    if gate_blockers:
+        raise AutonomousAuthorizationError(
+            "outstanding supervised commissioning requirements are unresolved: "
+            + ", ".join(gate_blockers),
+            category="supervised_commissioning_requirements_unresolved",
+            blockers=gate_blockers)
+    max_commands = data.get("max_commands", 4)
+    if isinstance(max_commands, bool) or not isinstance(max_commands, int) or \
+            not 1 <= max_commands <= 32:
+        raise AutonomousAuthorizationError(
+            "max_commands must be an integer 1..32 for supervised "
+            "commissioning", category="authorization_invalid")
+    return {
+        "mode": EXECUTION_MODE_SUPERVISED,
+        "authorization_id": authorization_id.strip(),
+        "operator_id": operator_id.strip(),
+        "authorization_sha256": _canonical_digest(dict(data)),
+        "issued_at": issued.isoformat(),
+        "expires_at": expires.isoformat(),
+        "scopes": normalized_scopes,
+        "restoration_allowed_modes": sorted(int(mode) for mode in modes),
+        "limits": normalized_limits,
+        "max_commands": max_commands,
+        "commissioning_gate": {key: True for key in
+                               SUPERVISED_COMMISSIONING_GATES},
+        "single_activation_attempt": True,
+        "unattended_reactivation_allowed": False,
+    }
+
+
+def load_execution_authorization(config: EmsControllerConfig, *,
+                                 now: datetime | None = None
+                                 ) -> dict[str, Any]:
+    if config.execution.mode == EXECUTION_MODE_SUPERVISED:
+        return load_supervised_commissioning_authorization(config, now=now)
+    return load_autonomous_authorization(config, now=now)
 
 
 def _scope_words_valid(scope: Mapping[str, Any], words: list[int]) -> bool:
@@ -920,6 +1216,11 @@ class AutonomousExecutionManager:
             state_dir / "original-snapshot.json",
             device_id=config.device_id)
         self._state = self._load_state()
+        if not self._state.get("execution_mode"):
+            self._state["execution_mode"] = self.execution_config.mode
+        if self._state.get("state") in (STATE_MONITORING, STATE_PAUSED) and \
+                not self._state.get("supervised_attempt"):
+            self._state["execution_mode"] = self.execution_config.mode
         self._write_count_boot = int(self._state.get("write_count_boot", 0))
         self._restart_write_count = int(
             self._state.get("restart_recovery_writes", 0))
@@ -949,11 +1250,23 @@ class AutonomousExecutionManager:
             self._original = None
         if self._state.get("state") in (STATE_ACTIVE, STATE_COMMUNICATION_LOST,
                                         STATE_RECOVERING, STATE_ACTIVATING):
-            # Ordinary service restart/crash: do not restore or replay writes
-            # blindly; recover via fresh preflight on next supervision tick.
-            self._state["state"] = STATE_RECOVERING
-            self._state["reason"] = "controller_restarted_recovery_pending"
-            self._state["ownership_held"] = False
+            if self._state.get("execution_mode") == \
+                    EXECUTION_MODE_SUPERVISED or \
+                    self.execution_config.mode == EXECUTION_MODE_SUPERVISED:
+                # Supervised commissioning never auto-recovers or reactivates:
+                # an operator must inspect and explicitly Stop & Restore or
+                # issue a fresh authorization/attempt.
+                self._state["state"] = STATE_FAULT
+                self._state["reason"] = (
+                    "supervised_session_interrupted_no_automatic_reactivation")
+                self._state["ownership_held"] = False
+                self._state["gateway_ownership"] = None
+            else:
+                # Ordinary service restart/crash: do not restore or replay writes
+                # blindly; recover via fresh preflight on next supervision tick.
+                self._state["state"] = STATE_RECOVERING
+                self._state["reason"] = "controller_restarted_recovery_pending"
+                self._state["ownership_held"] = False
         if self._unresolved_write:
             self._state["state"] = STATE_RECOVERY_REQUIRED
             self._state["reason"] = "unresolved_physical_write_requires_reconciliation"
@@ -970,6 +1283,7 @@ class AutonomousExecutionManager:
             "schema": EXECUTION_SCHEMA,
             "device_id": self.config.device_id,
             "profile": "fixed_passive",
+            "execution_mode": self.execution_config.mode,
             "state": STATE_MONITORING,
             "reason": "shadow_monitoring" if not self.execution_config.enabled
             else "execution_configured_not_started",
@@ -987,7 +1301,23 @@ class AutonomousExecutionManager:
             "last_preflight_blockers": [],
             "write_count_boot": 0,
             "restart_recovery_writes": 0,
+            "authorization_sha256": None,
+            "authorization_write_count": 0,
             "last_authorization_sha256": None,
+            "supervised_attempt": None,
+            "supervised_monitor": {
+                "checks": 0,
+                "last_checked_at": None,
+                "last_blockers": [],
+                "battery_temperature_c": None,
+                "battery_soc_pct": None,
+                "battery_power_w": None,
+                "bms_protection_0_raw": None,
+                "bms_protection_1_raw": None,
+                "bms_alarms_raw": None,
+                "bms_flag_set": None,
+                "bms_operator_message": None,
+            },
         }
 
     def _load_state(self) -> dict[str, Any]:
@@ -1021,34 +1351,115 @@ class AutonomousExecutionManager:
             pass
 
     def _ensure_authorization(self) -> dict[str, Any]:
-        return load_autonomous_authorization(self.config, now=self.wall_clock())
+        return load_execution_authorization(
+            self.config, now=self.wall_clock())
+
+    def _mode_requirements(self) -> tuple[tuple[str, ...], tuple[str, ...]]:
+        if self.execution_config.mode == EXECUTION_MODE_SUPERVISED:
+            return (SUPERVISED_COMMISSIONING_GATES,
+                    SUPERVISED_COMMISSIONING_REQUIREMENTS_REMAINING)
+        return (PERMANENT_UNATTENDED_COMMISSIONING_GATES,
+                PERMANENT_UNATTENDED_REQUIREMENTS_REMAINING)
+
+    def _is_supervised_session(self) -> bool:
+        return bool(
+            self.execution_config.mode == EXECUTION_MODE_SUPERVISED or
+            self._state.get("execution_mode") == EXECUTION_MODE_SUPERVISED)
+
+    def _supervised_attempt(self) -> dict[str, Any] | None:
+        value = self._state.get("supervised_attempt")
+        return dict(value) if isinstance(value, Mapping) else None
+
+    def _supervised_attempt_consumed(self,
+                                     authorization: Mapping[str, Any] | None
+                                     ) -> bool:
+        attempt = self._supervised_attempt()
+        if attempt is None or authorization is None:
+            return False
+        return bool(
+            attempt.get("consumed") is True and
+            attempt.get("authorization_sha256") ==
+            authorization.get("authorization_sha256"))
+
+    def _update_supervised_attempt(self, **fields: Any) -> None:
+        if not isinstance(self._state.get("supervised_attempt"), Mapping):
+            return
+        self._state["supervised_attempt"] = {
+            **dict(self._state["supervised_attempt"]), **fields}
+
+    def _supervised_monitor_snapshot(self,
+                                     snapshot: Mapping[str, Any]) -> dict[str, Any]:
+        battery = snapshot.get("battery") if isinstance(
+            snapshot.get("battery"), Mapping) else {}
+        protection = snapshot.get("protection") if isinstance(
+            snapshot.get("protection"), Mapping) else {}
+        low_temperature = protection.get("bms_low_temperature_charging")
+        if not isinstance(low_temperature, Mapping):
+            low_temperature = interpret_bms_low_temperature_indication(
+                protection.get("bms_alarms_raw"),
+                battery_temperature_c=battery.get("temperature_c"))
+        thresholds = low_temperature.get("thresholds")
+        return {
+            "battery_temperature_c": battery.get("temperature_c"),
+            "battery_soc_pct": battery.get("soc_pct"),
+            "battery_power_w": battery.get("power_w"),
+            "bms_protection_0_raw": protection.get("bms_protection_0_raw"),
+            "bms_protection_1_raw": protection.get("bms_protection_1_raw"),
+            "bms_alarms_raw": protection.get("bms_alarms_raw"),
+            "bms_flag_set": low_temperature.get("flag_set"),
+            "bms_operator_message": low_temperature.get("operator_message"),
+            "bms_temperature_thresholds_defaults_only": thresholds,
+            "bms_temperature_thresholds_runtime_verified": False,
+        }
 
     def _authorization_summary(self) -> dict[str, Any]:
+        mode = self.execution_config.mode
+        gates, requirements = self._mode_requirements()
+        attempt = self._supervised_attempt()
+        attempt_consumed = bool(
+            attempt and attempt.get("consumed") and
+            attempt.get("authorization_sha256") ==
+            self._state.get("last_authorization_sha256"))
         if not self.execution_config.enabled:
             return {
+                "mode": mode,
                 "configured": bool(self.execution_config.authorization_file),
                 "valid": False,
                 "category": "execution_disabled",
                 "blockers": ["execution_disabled"],
-                "commissioning_blockers": list(REQUIRED_COMMISSIONING_GATES),
+                "commissioning_blockers": list(gates),
                 "authorization_sha256": None,
+                "supervised_commissioning": (
+                    mode == EXECUTION_MODE_SUPERVISED),
+                "single_activation_attempt_consumed": attempt_consumed,
             }
         try:
             auth = self._ensure_authorization()
         except AutonomousAuthorizationError as exc:
+            gate_category = (
+                "supervised_commissioning_requirements_unresolved"
+                if mode == EXECUTION_MODE_SUPERVISED else
+                "commissioning_requirements_unresolved")
             return {
+                "mode": mode,
                 "configured": True,
                 "valid": False,
                 "category": exc.category,
                 "blockers": list(exc.blockers or [exc.category]),
                 "commissioning_blockers": (
-                    list(exc.blockers) if exc.category ==
-                    "commissioning_requirements_unresolved" else
-                    list(REQUIRED_COMMISSIONING_GATES)),
+                    list(exc.blockers) if exc.category == gate_category else
+                    list(gates)),
+                "permanent_unattended_blockers": list(
+                    PERMANENT_UNATTENDED_COMMISSIONING_GATES),
                 "authorization_sha256": None,
                 "message": str(exc),
+                "supervised_commissioning": (
+                    mode == EXECUTION_MODE_SUPERVISED),
+                "single_activation_attempt_consumed": attempt_consumed,
             }
-        return {
+        consumed = self._supervised_attempt_consumed(auth)
+        summary = {
+            "mode": auth.get("mode", mode),
             "configured": True,
             "valid": True,
             "category": None,
@@ -1059,7 +1470,23 @@ class AutonomousExecutionManager:
             "expires_at": auth["expires_at"],
             "limits": dict(auth["limits"]),
             "scopes": [scope["kind"] for scope in auth["scopes"]],
+            "supervised_commissioning": (
+                auth.get("mode") == EXECUTION_MODE_SUPERVISED),
+            "single_activation_attempt_consumed": consumed,
         }
+        if auth.get("mode") == EXECUTION_MODE_SUPERVISED:
+            summary.update({
+                "authorization_id": auth["authorization_id"],
+                "operator_id": auth["operator_id"],
+                "supervised_commissioning_gate": dict(
+                    auth["commissioning_gate"]),
+                "supervised_commissioning_blockers": [],
+                "permanent_unattended_blockers": list(
+                    PERMANENT_UNATTENDED_COMMISSIONING_GATES),
+                "single_activation_attempt": True,
+                "unattended_reactivation_allowed": False,
+            })
+        return summary
 
     def _ensure_clients(self, authorization: Mapping[str, Any] | None = None
                         ) -> tuple[Any, Any]:
@@ -1536,6 +1963,22 @@ class AutonomousExecutionManager:
                 "message": "Per-boot autonomous write budget is exhausted",
                 "physical_transmission": False,
             }
+        authorization_digest = authorization.get("authorization_sha256")
+        if authorization_digest != self._state.get("authorization_sha256"):
+            self._state["authorization_sha256"] = authorization_digest
+            self._state["authorization_write_count"] = 0
+        authorization_limit = authorization.get("max_commands")
+        if isinstance(authorization_limit, int) and \
+                not isinstance(authorization_limit, bool) and \
+                int(self._state.get("authorization_write_count", 0)) >= \
+                authorization_limit:
+            return {
+                "request_status": "failure",
+                "error_category": "authorization_command_limit_exhausted",
+                "message": ("Authorization command limit is exhausted; "
+                            "no further write is permitted"),
+                "physical_transmission": False,
+            }
         if enforce_cooldown and self._last_write_mono is not None and \
                 self.clock() - self._last_write_mono < \
                 self.execution_config.write_cooldown_s:
@@ -1565,7 +2008,10 @@ class AutonomousExecutionManager:
                 "write_acknowledged": True,
             }
         self._write_count_boot += 1
+        self._state["authorization_write_count"] = (
+            int(self._state.get("authorization_write_count", 0)) + 1)
         self._last_write_mono = self.clock()
+        self._persist()
         if not isinstance(result, Mapping):
             result = {
                 "request_status": "failure",
@@ -1838,6 +2284,40 @@ class AutonomousExecutionManager:
                 [self._original_error])
         return authorization, None
 
+    def _restoration_authorization(
+            self) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+        if not self.execution_config.enabled:
+            return None, self._blocked_result(
+                "execution_disabled",
+                "Execution is disabled by configuration",
+                ["execution_disabled"])
+        try:
+            authorization = self._ensure_authorization()
+        except AutonomousAuthorizationError as exc:
+            stored = self._state.get("supervised_restoration_authorization")
+            if self._is_supervised_session() and \
+                    isinstance(stored, Mapping) and \
+                    stored.get("mode") == EXECUTION_MODE_SUPERVISED and \
+                    self._original is not None and \
+                    self._state.get("restoration_required") and \
+                    exc.category in (
+                        "authorization_expired", "authorization_missing"):
+                authorization = dict(stored)
+            else:
+                return None, self._blocked_result(
+                    exc.category, str(exc), exc.blockers or [exc.category])
+        if self._unresolved_write:
+            return None, self._blocked_result(
+                "recovery_required",
+                "An unresolved physical write must be reconciled before new writes",
+                ["recovery_required"])
+        if self._original_error:
+            return None, self._blocked_result(
+                self._original_error,
+                "Captured original restoration snapshot is missing or invalid",
+                [self._original_error])
+        return authorization, None
+
     def _current_desired(self) -> dict[str, int]:
         desired = dict(self._desired_provider())
         return validate_desired_payload(desired)
@@ -1848,6 +2328,16 @@ class AutonomousExecutionManager:
             authorization, blocked = self._validate_ready()
             if blocked is not None:
                 return blocked
+            supervised = (
+                authorization.get("mode") == EXECUTION_MODE_SUPERVISED)
+            if supervised and self._supervised_attempt_consumed(authorization):
+                return self._blocked_result(
+                    "supervised_activation_already_attempted",
+                    "Single supervised activation attempt for this "
+                    "authorization was already consumed; no retry or "
+                    "unattended reactivation is permitted. A fresh explicit "
+                    "operator authorization is required.",
+                    ["supervised_activation_already_attempted"])
             if self._state.get("state") == STATE_ACTIVE:
                 return self._result(
                     "success", message="EMS is already active; no change needed",
@@ -1858,15 +2348,76 @@ class AutonomousExecutionManager:
             except (DesiredConfigError, KeyError, TypeError) as exc:
                 return self._blocked_result(
                     "desired_profile_invalid", str(exc))
+            if desired != FIXED_PASSIVE:
+                return self._blocked_result(
+                    "desired_profile_invalid",
+                    "Supervised/autonomous execution supports only the stored "
+                    "Fixed Passive 0/100/400 profile",
+                    ["desired_profile_not_fixed_passive"])
             old_state = self._state.get("state")
             old_owner = self._state.get("owner_id")
             old_ownership_held = bool(self._state.get("ownership_held"))
             generation = int(self._state.get("generation", 0)) + 1
             self._state["state"] = STATE_STARTING
-            self._state["reason"] = "start_ems_requested"
+            self._state["reason"] = (
+                "supervised_start_ems_requested" if supervised else
+                "start_ems_requested")
+            self._state["execution_mode"] = authorization.get(
+                "mode", EXECUTION_MODE_PERMANENT)
             self._state["generation"] = generation
             self._state["last_authorization_sha256"] = \
                 authorization["authorization_sha256"]
+            if supervised:
+                self._state["authorization_sha256"] = \
+                    authorization["authorization_sha256"]
+                self._state["authorization_write_count"] = 0
+                # Persist only the bounded restoration scope captured from the
+                # explicit operator authorization so an authorization that
+                # expires during the supervised session cannot prevent the
+                # mandatory Stop & Restore of captured original settings.
+                self._state["supervised_restoration_authorization"] = {
+                    "mode": EXECUTION_MODE_SUPERVISED,
+                    "authorization_id": authorization.get("authorization_id"),
+                    "operator_id": authorization.get("operator_id"),
+                    "authorization_sha256":
+                        authorization["authorization_sha256"],
+                    "scopes": [dict(scope)
+                               for scope in authorization["scopes"]],
+                    "restoration_allowed_modes": list(
+                        authorization["restoration_allowed_modes"]),
+                    "limits": dict(authorization["limits"]),
+                    "max_commands": authorization.get("max_commands"),
+                }
+                attempt_id = uuid.uuid4().hex
+                self._state["supervised_attempt"] = {
+                    "attempt_id": attempt_id,
+                    "authorization_id": authorization.get("authorization_id"),
+                    "authorization_sha256":
+                        authorization["authorization_sha256"],
+                    "operator_id": authorization.get("operator_id"),
+                    "consumed": True,
+                    "state": "starting",
+                    "started_at": _utc_iso(self.wall_clock),
+                    "max_commands": authorization.get("max_commands"),
+                    "single_activation_attempt": True,
+                    "no_automatic_retry": True,
+                    "unattended_reactivation_allowed": False,
+                    "physical_transmission": False,
+                    "restoration_required": False,
+                    "desired": dict(desired),
+                }
+                self._state["supervised_monitor"] = {
+                    **self._default_state()["supervised_monitor"],
+                }
+                self._emit("supervised_commissioning_attempt_started", "info", {
+                    "attempt_id": attempt_id,
+                    "authorization_id": authorization.get("authorization_id"),
+                    "operator_id": authorization.get("operator_id"),
+                    "single_activation_attempt": True,
+                    "no_automatic_retry": True,
+                    "unattended_reactivation_allowed": False,
+                    "physical_transmission": False,
+                })
             self._persist()
             acquired = False
             try:
@@ -1884,6 +2435,12 @@ class AutonomousExecutionManager:
                 self._state["owner_id"] = old_owner
                 self._state["ownership_held"] = old_ownership_held
                 self._state["last_preflight_blockers"] = [category]
+                if supervised:
+                    self._update_supervised_attempt(
+                        state="ownership_handover_failed",
+                        failed_at=_utc_iso(self.wall_clock),
+                        error_category=category,
+                        physical_transmission=False)
                 self._persist()
                 self._emit("autonomous_handover_failed", "warning", {
                     "category": category, "message": str(exc),
@@ -1905,6 +2462,19 @@ class AutonomousExecutionManager:
                     self._state["state"] = STATE_FAULT
                     self._state["reason"] = "start_preflight_blocked"
                 self._state["last_preflight_blockers"] = blockers
+                if supervised:
+                    self._update_supervised_attempt(
+                        state="preflight_blocked",
+                        failed_at=_utc_iso(self.wall_clock),
+                        error_category="preflight_blocked",
+                        blockers=list(blockers),
+                        physical_transmission=False)
+                    self._state["supervised_monitor"] = {
+                        **self._state.get("supervised_monitor", {}),
+                        **self._supervised_monitor_snapshot(snapshot),
+                        "last_checked_at": _utc_iso(self.wall_clock),
+                        "last_blockers": list(blockers),
+                    }
                 self._ownership_release("start_preflight_blocked", best_effort=True)
                 self._persist()
                 self._emit("autonomous_start_blocked", "warning", {
@@ -1921,6 +2491,12 @@ class AutonomousExecutionManager:
                 except ValueError as exc:
                     self._state["state"] = STATE_FAULT
                     self._state["reason"] = "original_snapshot_invalid"
+                    if supervised:
+                        self._update_supervised_attempt(
+                            state="original_snapshot_invalid",
+                            failed_at=_utc_iso(self.wall_clock),
+                            error_category="original_snapshot_invalid",
+                            physical_transmission=False)
                     self._ownership_release("original_snapshot_invalid", best_effort=True)
                     self._persist()
                     return self._blocked_result(
@@ -1942,6 +2518,17 @@ class AutonomousExecutionManager:
                 self._state["last_preflight_blockers"] = [
                     str(apply_result.get("error_category") or "activation_failed")]
                 self._last_verified_actual = self._public_actual(current)
+                if supervised:
+                    self._update_supervised_attempt(
+                        state="activation_failed",
+                        failed_at=_utc_iso(self.wall_clock),
+                        error_category=str(
+                            apply_result.get("error_category") or
+                            "activation_failed"),
+                        physical_transmission=bool(
+                            apply_result.get("physical_transmission")),
+                        restoration_required=bool(
+                            self._state.get("restoration_required")))
                 self._ownership_release("activation_failed", best_effort=True)
                 self._persist()
                 self._emit("autonomous_activation_failed", "error", {
@@ -1955,28 +2542,73 @@ class AutonomousExecutionManager:
                     str(apply_result.get("message") or "Activation failed"),
                     [str(apply_result.get("error_category") or "activation_failed")])
             self._state["state"] = STATE_ACTIVE
-            self._state["reason"] = "active_fixed_passive"
+            self._state["reason"] = (
+                "active_fixed_passive_supervised" if supervised else
+                "active_fixed_passive")
             self._state["ownership_held"] = True
             self._state["restoration_required"] = True
             self._state["last_preflight_blockers"] = []
             self._last_verified_actual = self._public_actual(current)
             self._last_verified_at = _utc_iso(self.wall_clock)
             self._last_verified_operating_state = current.get("operating_state")
+            if supervised:
+                monitor = self._supervised_monitor_snapshot(snapshot)
+                monitor["checks"] = 1
+                monitor["last_checked_at"] = _utc_iso(self.wall_clock)
+                monitor["last_blockers"] = []
+                self._state["supervised_monitor"] = monitor
+                self._update_supervised_attempt(
+                    state="succeeded",
+                    activated_at=_utc_iso(self.wall_clock),
+                    original_snapshot_digest=(
+                        self._original or {}).get("capture_sha256"),
+                    restoration_required=True,
+                    changed=not profile_was_matching,
+                    physical_transmission=bool(
+                        apply_result.get("physical_transmission")))
             self._persist()
             self._emit("autonomous_ems_activated", "info", {
                 "state": STATE_ACTIVE,
+                "execution_mode": authorization.get(
+                    "mode", EXECUTION_MODE_PERMANENT),
                 "desired": dict(desired),
                 "original_snapshot_digest": (
                     self._original or {}).get("capture_sha256"),
                 "change_only": True,
                 "physical_transmission": bool(
                     apply_result.get("physical_transmission")),
-                "message": ("Autonomous Fixed Passive EMS active (change-only, "
-                            "readback verified, restoration obligation preserved)"),
+                "message": (
+                    "Supervised commissioning Fixed Passive EMS active "
+                    "(single bounded attempt, readback verified, operator "
+                    "supervision required, restoration obligation preserved)"
+                    if supervised else
+                    "Autonomous Fixed Passive EMS active (change-only, "
+                    "readback verified, restoration obligation preserved)"),
             })
+            if supervised:
+                self._emit("supervised_ems_activated", "warning", {
+                    "state": STATE_ACTIVE,
+                    "execution_mode": EXECUTION_MODE_SUPERVISED,
+                    "operator_id": authorization.get("operator_id"),
+                    "authorization_id": authorization.get("authorization_id"),
+                    "single_activation_attempt": True,
+                    "no_automatic_retry": True,
+                    "unattended_reactivation_allowed": False,
+                    "continuous_battery_and_protection_monitoring": True,
+                    "restoration_required": True,
+                    "physical_transmission": bool(
+                        apply_result.get("physical_transmission")),
+                })
             return self._result(
                 "success",
-                message="EMS started; Fixed Passive profile active and verified",
+                message=(
+                    "Supervised commissioning EMS started; Fixed Passive "
+                    "profile active, readback verified and continuous "
+                    "monitoring active"
+                    if supervised else
+                    "EMS started; Fixed Passive profile active and verified"),
+                execution_mode=authorization.get(
+                    "mode", EXECUTION_MODE_PERMANENT),
                 changed=not profile_was_matching,
                 no_change=profile_was_matching,
                 physical_transmission=bool(
@@ -1990,6 +2622,12 @@ class AutonomousExecutionManager:
             authorization, blocked = self._validate_ready()
             if blocked is not None:
                 return blocked
+            if authorization.get("mode") == EXECUTION_MODE_SUPERVISED:
+                return self._blocked_result(
+                    "supervised_commissioning_only_supports_start",
+                    "Supervised commissioning mode supports only Start EMS "
+                    "and Stop & Restore; Transfer & Activate is not available",
+                    ["supervised_commissioning_only_supports_start"])
             try:
                 desired = (validate_desired_payload(payload["desired"])
                            if "desired" in payload else self._current_desired())
@@ -2280,7 +2918,7 @@ class AutonomousExecutionManager:
                          ) -> dict[str, Any]:
         with self._lock:
             payload = dict(payload or {})
-            authorization, blocked = self._validate_ready()
+            authorization, blocked = self._restoration_authorization()
             if blocked is not None:
                 return blocked
             if self._unresolved_write or self._state.get("state") == \
@@ -2490,6 +3128,17 @@ class AutonomousExecutionManager:
                 self._last_verified_at = _utc_iso(self.wall_clock)
                 self._last_verified_operating_state = current.get(
                     "operating_state")
+                if isinstance(self._state.get("supervised_attempt"), Mapping):
+                    self._update_supervised_attempt(
+                        state="restored",
+                        restored_at=_utc_iso(self.wall_clock),
+                        restoration_verified=True,
+                        restoration_required=False,
+                        restoration_physical_transmission=bool(completed_steps),
+                        final_restored_original={
+                            key: original.get(key) for key in (
+                                "mode", "gdes_w", "blo_w", "bup_w",
+                                "timeout_s", "timeout_action")})
                 self._ownership_release("stop_and_restore_complete",
                                         best_effort=True)
                 self._persist()
@@ -2542,11 +3191,148 @@ class AutonomousExecutionManager:
             "timeout_raw": snapshot.get("timeout_raw"),
         }
 
+    def _supervise_supervised(self) -> dict[str, Any]:
+        """Continuous read-only battery/protection monitoring for supervised mode.
+
+        This path never writes, never retries and never automatically recovers
+        or reactivates.  Any safety communication/measurement violation stops
+        writes, releases ownership and preserves the restoration obligation for
+        explicit operator Stop & Restore.
+        """
+        state = self._state.get("state")
+        if state != STATE_ACTIVE:
+            return self.status()
+        try:
+            authorization = self._ensure_authorization()
+        except AutonomousAuthorizationError as exc:
+            self._state["state"] = STATE_FAULT
+            self._state["reason"] = "supervised_authorization_invalid"
+            self._state["last_preflight_blockers"] = (
+                list(exc.blockers) if exc.blockers else [exc.category])
+            if self._state.get("ownership_held"):
+                self._ownership_release("supervised_authorization_invalid",
+                                        best_effort=True)
+            self._persist()
+            self._emit("supervised_monitoring_blocked", "error", {
+                "error_category": exc.category,
+                "blockers": self._state["last_preflight_blockers"],
+                "writes_sent": 0,
+                "no_automatic_retry": True,
+                "unattended_reactivation_allowed": False,
+                "physical_transmission": False,
+            })
+            return self.status()
+        try:
+            self._ownership_renew("supervised commissioning monitoring lease")
+        except Exception as exc:
+            category = getattr(exc, "category", None) or "ownership_conflict"
+            if isinstance(exc, SnapshotClientError) and \
+                    exc.category == "ownership_conflict" or \
+                    "conflict" in category.lower() or \
+                    "held by" in str(exc).lower():
+                self._state["state"] = STATE_MANUAL_OWNERSHIP
+                self._state["reason"] = (
+                    "ownership_conflict_or_manual_takeover")
+                self._state["ownership_held"] = False
+                self._state["gateway_ownership"] = None
+                self._state["last_preflight_blockers"] = [category]
+                try:
+                    if self._ownership is not None:
+                        self._ownership.release(str(
+                            self._state.get("owner_id")))
+                except Exception:
+                    pass
+            else:
+                self._state["state"] = STATE_FAULT
+                self._state["reason"] = (
+                    "supervised_monitoring_ownership_renewal_failed")
+                self._state["last_preflight_blockers"] = [category]
+                self._ownership_release("supervised_monitoring_stopped",
+                                        best_effort=True)
+            self._persist()
+            self._emit("supervised_monitoring_blocked", "warning", {
+                "error_category": category,
+                "blockers": [category],
+                "writes_sent": 0,
+                "no_automatic_retry": True,
+                "unattended_reactivation_allowed": False,
+                "physical_transmission": False,
+            })
+            return self.status()
+        snapshot, read_blockers, comm_failure = self._read_fresh_snapshot()
+        desired = self._current_desired()
+        blockers = self._preflight(
+            snapshot, read_blockers, authorization, desired)
+        monitor = self._supervised_monitor_snapshot(snapshot)
+        previous_monitor = dict(self._state.get("supervised_monitor") or {})
+        monitor["checks"] = int(previous_monitor.get("checks", 0)) + 1
+        monitor["last_checked_at"] = _utc_iso(self.wall_clock)
+        monitor["last_blockers"] = list(blockers)
+        monitor["monitoring_active"] = not bool(blockers)
+        self._state["supervised_monitor"] = monitor
+        if blockers:
+            battery_protection = list(dict.fromkeys(
+                self._battery_limit_blockers(snapshot, authorization) +
+                bms_safety_blockers(snapshot.get("protection"))))
+            self._state["state"] = (
+                STATE_COMMUNICATION_LOST if comm_failure else STATE_FAULT)
+            self._state["reason"] = (
+                "supervised_communication_lost_no_automatic_recovery"
+                if comm_failure else
+                "supervised_battery_or_protection_monitoring_blocked")
+            self._state["last_preflight_blockers"] = blockers
+            self._ownership_release("supervised_monitoring_blocked",
+                                    best_effort=True)
+            self._persist()
+            self._emit("supervised_monitoring_blocked", "error", {
+                "blockers": blockers,
+                "battery_protection_blockers": battery_protection,
+                "monitor": monitor,
+                "writes_sent": 0,
+                "automatic_restoration_performed": False,
+                "no_automatic_retry": True,
+                "unattended_reactivation_allowed": False,
+                "restoration_obligation_preserved": bool(
+                    self._state.get("restoration_required")),
+                "physical_transmission": False,
+            })
+            return self.status()
+        if not self._profile_matches(snapshot, desired):
+            self._state["state"] = STATE_MANUAL_OWNERSHIP
+            self._state["reason"] = "external_operator_change_detected"
+            self._state["last_preflight_blockers"] = [
+                "external_operator_change_detected"]
+            self._last_verified_actual = self._public_actual(snapshot)
+            self._ownership_release("external_operator_change",
+                                    best_effort=True)
+            self._persist()
+            self._emit("external_operator_change_detected", "warning", {
+                "differences": self._profile_differences(snapshot, desired),
+                "observed": self._public_actual(snapshot),
+                "desired": dict(desired),
+                "restoration_obligation_preserved": bool(
+                    self._state.get("restoration_required")),
+                "writes_sent": 0,
+                "no_automatic_retry": True,
+                "physical_transmission": False,
+            })
+            return self.status()
+        self._last_verified_actual = self._public_actual(snapshot)
+        self._last_verified_at = _utc_iso(self.wall_clock)
+        self._last_verified_operating_state = snapshot.get("operating_state")
+        self._state["state"] = STATE_ACTIVE
+        self._state["reason"] = "supervised_fixed_passive_verified_unchanged"
+        self._state["last_preflight_blockers"] = []
+        self._persist()
+        return self.status()
+
     def supervise(self) -> dict[str, Any]:
         """One autonomous supervision cycle; no write when unchanged/safe."""
         with self._lock:
             if self._closed or not self.execution_config.enabled:
                 return self.status()
+            if self._is_supervised_session():
+                return self._supervise_supervised()
             state = self._state.get("state")
             if state in (STATE_MONITORING, STATE_PAUSED,
                          STATE_MANUAL_OWNERSHIP, STATE_FAULT):
@@ -2862,6 +3648,11 @@ class AutonomousExecutionManager:
         with self._lock:
             if not self.execution_config.enabled:
                 return self.status()
+            if self._is_supervised_session():
+                # Supervised commissioning never automatically recovers or
+                # reactivates after restart; operator must inspect and
+                # explicitly Stop & Restore or issue a fresh authorization.
+                return self.status()
             if self._unresolved_write:
                 self._state["state"] = STATE_RECOVERY_REQUIRED
                 self._state["reason"] = "unresolved_write_recovery_required"
@@ -2953,17 +3744,28 @@ class AutonomousExecutionManager:
         reason = None
         if not configured:
             reason = (summary.get("category") or "execution_disabled")
+        supervised = bool(summary.get("supervised_commissioning"))
+        attempt_consumed = bool(
+            summary.get("single_activation_attempt_consumed"))
         def action(available: bool, why: str | None = None) -> dict[str, Any]:
             return {"available": bool(available), "reason": None if available else why}
+        start_available = (
+            configured and state not in (
+                STATE_ACTIVE, STATE_RECOVERY_REQUIRED) and
+            not (supervised and attempt_consumed))
+        start_reason = reason or (
+            "single_activation_attempt_consumed"
+            if supervised and attempt_consumed and
+            state not in (STATE_ACTIVE, STATE_RECOVERY_REQUIRED) else
+            "already_active_or_recovery_required")
         return {
-            "start": action(
-                configured and state not in (
-                    STATE_ACTIVE, STATE_RECOVERY_REQUIRED),
-                reason or "already_active_or_recovery_required"),
+            "start": action(start_available, start_reason),
             "transfer-activate": action(
-                configured and state not in (
+                (not supervised) and configured and state not in (
                     STATE_ACTIVE, STATE_RECOVERY_REQUIRED),
-                reason or "already_active_or_recovery_required"),
+                "supervised_commissioning_only_supports_start"
+                if supervised else
+                (reason or "already_active_or_recovery_required")),
             "pause": action(
                 configured and state in (
                     STATE_ACTIVE, STATE_COMMUNICATION_LOST, STATE_RECOVERING),
@@ -2976,7 +3778,8 @@ class AutonomousExecutionManager:
             "stop-restore": action(
                 configured and bool(self._original) and
                 self._state.get("restoration_required") and
-                state in (STATE_ACTIVE, STATE_PAUSED),
+                state in (STATE_ACTIVE, STATE_PAUSED, STATE_MANUAL_OWNERSHIP,
+                          STATE_COMMUNICATION_LOST, STATE_FAULT),
                 reason or "restoration_not_available"),
             "reconcile": action(
                 bool(self._unresolved_write or state == STATE_RECOVERY_REQUIRED),
@@ -2988,11 +3791,28 @@ class AutonomousExecutionManager:
         desired = self._desired_provider()
         original = self._original.get("original") if self._original else None
         state = self._state.get("state", STATE_MONITORING)
+        supervised = self._is_supervised_session()
+        mode_gates, mode_requirements = self._mode_requirements()
         return {
             "contract": "ems_controller_execution_v1",
             "enabled": bool(self.execution_config.enabled),
             "configured": bool(authorization.get("valid")),
             "authorization": authorization,
+            "execution_mode": self.execution_config.mode,
+            "supervised_commissioning": supervised,
+            "supervised_commissioning_requirements": list(
+                SUPERVISED_COMMISSIONING_REQUIREMENTS_REMAINING),
+            "supervised_commissioning_gates_required": list(
+                SUPERVISED_COMMISSIONING_GATES),
+            "permanent_unattended_requirements_remaining": list(
+                PERMANENT_UNATTENDED_REQUIREMENTS_REMAINING),
+            "permanent_unattended_gates_required": list(
+                PERMANENT_UNATTENDED_COMMISSIONING_GATES),
+            "supervised_attempt": self._supervised_attempt(),
+            "single_activation_attempt_consumed": bool(
+                authorization.get("single_activation_attempt_consumed")),
+            "supervised_monitor": dict(
+                self._state.get("supervised_monitor") or {}),
             "state": state,
             "state_label": STATE_LABELS.get(state, state),
             "reason": self._state.get("reason"),
@@ -3054,8 +3874,8 @@ class AutonomousExecutionManager:
             "passive_watchdog_behavior": (
                 "stored timeout/action 0/0 disabled; no automatic firmware "
                 "fallback assumed on communication/controller loss"),
-            "commissioning_requirements_remaining": list(
-                COMMISSIONING_REQUIREMENTS_REMAINING),
+            "commissioning_requirements_remaining": list(mode_requirements),
+            "commissioning_gates_required": list(mode_gates),
             "actions": self._actions_status(authorization),
             "physical_write_capability": bool(
                 self.execution_config.configured),

@@ -25,6 +25,9 @@ FIXED_PASSIVE = {
     "timeout_s": 0,
     "timeout_action": 0,
 }
+EXECUTION_MODE_PERMANENT = "permanent_autonomous"
+EXECUTION_MODE_SUPERVISED = "supervised_commissioning"
+EXECUTION_MODES = (EXECUTION_MODE_PERMANENT, EXECUTION_MODE_SUPERVISED)
 DEFAULT_CONTROLLER_ID = "inverter_home"
 DEFAULT_GATEWAY_CHANNEL = "inverter_1"
 DEFAULT_SLAVE_ID = 1
@@ -166,6 +169,7 @@ class ExecutionConfig:
     loading configuration or status.
     """
     enabled: bool = False
+    mode: str = EXECUTION_MODE_PERMANENT
     authorization_file: str | None = None
     write_token_file: str | None = None
     ownership_address: str = "127.0.0.1"
@@ -186,6 +190,9 @@ class ExecutionConfig:
     def public_dict(self) -> dict[str, Any]:
         return {
             "enabled": self.enabled,
+            "mode": self.mode,
+            "supervised_commissioning": (
+                self.mode == EXECUTION_MODE_SUPERVISED),
             "configured": self.configured,
             "authorization_file_configured": bool(self.authorization_file),
             "autonomous_write_credential_configured": bool(
@@ -444,12 +451,18 @@ def _load_backoff(value: Any) -> tuple[float, ...]:
 def _load_execution(data: Mapping[str, Any]) -> ExecutionConfig:
     raw = _table(data, "execution")
     _reject_unknown(raw, {
-        "enabled", "authorization_file", "write_token_file",
+        "enabled", "mode", "authorization_file", "write_token_file",
         "ownership_address", "ownership_port", "ownership_token_file",
         "ownership_ttl_s", "write_cooldown_s", "max_writes_per_boot",
         "verify_interval_s", "startup_preflight_timeout_s",
         "communication_loss_limit"}, "execution")
     enabled = _boolean(raw.get("enabled", False), "execution.enabled")
+    mode = _string(raw.get("mode", EXECUTION_MODE_PERMANENT),
+                   "execution.mode")
+    if mode not in EXECUTION_MODES:
+        raise ControllerConfigError(
+            "execution.mode must be 'permanent_autonomous' or "
+            "'supervised_commissioning'")
     authorization_file = raw.get("authorization_file")
     write_token_file = raw.get("write_token_file")
     ownership_token_file = raw.get("ownership_token_file")
@@ -492,7 +505,7 @@ def _load_execution(data: Mapping[str, Any]) -> ExecutionConfig:
             "and ownership_token_file; no incomplete write configuration is "
             "accepted")
     return ExecutionConfig(
-        enabled=enabled, authorization_file=authorization_file,
+        enabled=enabled, mode=mode, authorization_file=authorization_file,
         write_token_file=write_token_file,
         ownership_address=ownership_address, ownership_port=ownership_port,
         ownership_token_file=ownership_token_file,

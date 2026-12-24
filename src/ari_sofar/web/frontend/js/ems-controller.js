@@ -93,6 +93,8 @@ function executionStateInfo(controller) {
     execution,
     configured: Boolean(execution.configured),
     enabled: Boolean(execution.enabled),
+    supervised: Boolean(execution.supervised_commissioning ||
+      execution.execution_mode === "supervised_commissioning"),
   };
 }
 
@@ -107,6 +109,14 @@ function actionAvailability(execution, action) {
     authorization_invalid: "Autonomous authorization is invalid",
     authorization_expired: "Autonomous authorization has expired",
     authorization_scope_mismatch: "Autonomous authorization scope is invalid",
+    supervised_commissioning_requirements_unresolved:
+      "Supervised commissioning requirements are unresolved",
+    supervised_activation_already_attempted:
+      "Single supervised activation attempt already consumed; fresh operator authorization required",
+    single_activation_attempt_consumed:
+      "Single supervised activation attempt already consumed; fresh operator authorization required",
+    supervised_commissioning_only_supports_start:
+      "Supervised commissioning mode supports Start EMS and Stop & Restore only",
     already_active_or_recovery_required: "Not available in the current state",
     not_active: "EMS is not active",
     restoration_not_available: "No captured restoration obligation is available",
@@ -386,6 +396,7 @@ function renderPanel() {
   // Primary controller identity, connection and distinct execution state.
   const executionInfo = executionStateInfo(controller);
   const execution = executionInfo.execution;
+  const supervised = executionInfo.supervised;
   const heroTone = executionInfo.configured ? executionInfo.tone :
     (overall === "matches" ? "good" : overall === "differs" ? "warning" : "danger");
   const hero = el("section", {className: `ems-hero ${heroTone}`});
@@ -398,7 +409,8 @@ function renderPanel() {
     className: `ems-state-badge ${executionInfo.tone}`,
     id: "ems-execution-state",
     title: `Execution state: ${executionInfo.state}`,
-  }, executionInfo.configured ? executionInfo.label :
+  }, executionInfo.configured ?
+    `${executionInfo.label}${supervised ? " · supervised" : ""}` :
     `${executionInfo.label} · shadow`));
   heroTop.append(el("span", {
     className: `ems-state-badge ${overall === "matches" ? "good" : overall === "differs" ? "warning" : "danger"}`,
@@ -406,15 +418,21 @@ function renderPanel() {
   }, overall.replaceAll("_", " ")));
   hero.append(heroTop);
   const executionSub = executionInfo.state === "active_regulation"
-    ? "Autonomous Fixed Passive active · change-only writes · fresh readback verified"
+    ? (supervised
+      ? "Supervised commissioning active · operator supervision required · single bounded attempt · manual Stop & Restore required"
+      : "Autonomous Fixed Passive active · change-only writes · fresh readback verified")
     : executionInfo.state === "paused"
       ? "Paused · automatic regulation suspended · settings unchanged"
       : executionInfo.state === "manual_ownership"
         ? "Manual ownership · autonomous writes stopped · restoration obligation preserved"
         : executionInfo.recovery_required
-          ? "Recovery required · autonomous writes stopped"
+          ? (supervised
+            ? "Supervised commissioning stopped · no automatic retry/reactivation · manual Stop & Restore required"
+            : "Recovery required · autonomous writes stopped")
           : executionInfo.configured
-            ? "Autonomous execution configured; not actively regulating"
+            ? (supervised
+              ? "Supervised commissioning configured · one bounded Start EMS attempt · direct operator supervision required"
+              : "Autonomous execution configured; not actively regulating")
             : "Monitoring only · autonomous execution not commissioned/enabled";
   hero.append(el("div", {className: "ems-hero-sub"},
     `${executionSub} · ${execution.physical_write_capability ? "write path configured" : "no inverter write capability"}`));
@@ -469,11 +487,16 @@ function renderPanel() {
     window.dispatchEvent(new CustomEvent("ari:ems-transfer-open"));
   });
   actions.append(
-    actionButton("start", "Start EMS", "ems-start-ems", {
-      primary: true,
-      title: "Load stored Fixed Passive profile, capture original obligation and start",
-      confirmText: "Start autonomous Fixed Passive EMS? The controller will acquire exclusive ownership and write only settings that differ.",
-    }),
+    actionButton("start", supervised ? "Start Supervised EMS" : "Start EMS",
+      "ems-start-ems", {
+        primary: true,
+        title: supervised
+          ? "Start one bounded supervised Fixed Passive commissioning attempt with fresh preflight, readback verification and continuous battery/protection monitoring"
+          : "Load stored Fixed Passive profile, capture original obligation and start",
+        confirmText: supervised
+          ? "Start supervised EMS commissioning? This consumes the single bounded activation attempt for the current authorization, writes only the stored Fixed Passive 0/100/400 differences after fresh preflight, verifies readback immediately, continuously monitors battery/protection, and requires explicit manual Stop & Restore. No automatic retry or unattended reactivation occurs."
+          : "Start autonomous Fixed Passive EMS? The controller will acquire exclusive ownership and write only settings that differ.",
+      }),
     actionButton("transfer-activate", "Transfer & Activate", "ems-transfer-activate", {
       primary: true,
       title: "Transfer verified manual settings/ownership without intermediate restoration",
@@ -646,6 +669,9 @@ function renderPanel() {
           `Blo ${configuration.previous_profile.desired.blo_w} W, ` +
           `Bup ${configuration.previous_profile.desired.bup_w} W)`
         : "none recorded"}`,
+      `Execution mode: ${execution.execution_mode || "permanent_autonomous"} · ` +
+        `supervised ${execution.supervised_commissioning ? "yes" : "no"} · ` +
+        `single attempt consumed ${execution.single_activation_attempt_consumed ? "yes" : "no"}`,
       `Execution: ${executionInfo.label} · ownership ${execution.ownership?.held ? "held by controller" : "released/not held"} · ` +
         `restoration obligation ${execution.restoration_required ? "preserved" : "none"} · ` +
         `writes this boot ${execution.write_count_boot ?? 0}/${execution.max_writes_per_boot ?? "—"}`,
@@ -654,8 +680,17 @@ function renderPanel() {
         : "not captured"}`,
       ...(execution.last_preflight_blockers?.length
         ? [`Execution blockers: ${execution.last_preflight_blockers.join(", ")}`] : []),
+      ...(execution.supervised_monitor?.last_checked_at
+        ? [`Supervised monitor: ${execution.supervised_monitor.checks ?? 0} check(s) · ` +
+           `${execution.supervised_monitor.battery_temperature_c ?? "—"} °C · ` +
+           `SOC ${execution.supervised_monitor.battery_soc_pct ?? "—"} % · ` +
+           `protection ${execution.supervised_monitor.bms_protection_0_raw ?? "—"}/` +
+           `${execution.supervised_monitor.bms_protection_1_raw ?? "—"} · ` +
+           `alarms ${execution.supervised_monitor.bms_alarms_raw ?? "—"}`] : []),
       `Watchdog/failure policy: ${execution.passive_watchdog_behavior || "timeout 0/0 disabled"}`,
       ...(execution.commissioning_requirements_remaining || []).map(item => `Commissioning: ${item}`),
+      ...(execution.supervised_commissioning_requirements || []).map(item => `Supervised commissioning: ${item}`),
+      ...(execution.permanent_unattended_requirements_remaining || []).map(item => `Permanent unattended: ${item}`),
     ];
     for (const line of lines) body.append(el("p", {className: "ems-hint"}, line));
   });

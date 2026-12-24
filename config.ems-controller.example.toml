@@ -30,6 +30,14 @@ bup_w = 400
 timeout_s = 0
 timeout_action = 0
 
+# Optional gated execution (disabled by default; no credential is implied):
+# [execution]
+# enabled = false
+# mode = "permanent_autonomous"  # or "supervised_commissioning"
+# authorization_file = "/etc/ari-sofar-ems-controller/authorization.json"
+# write_token_file = "/etc/ari-sofar-ems-controller/write.token"
+# ownership_token_file = "/etc/ari-sofar-ems-controller/ownership.token"
+
 [gateway]
 # Existing local gateway read-only endpoint. This credential is the gateway
 # READ token only; do not configure a command token.

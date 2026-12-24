@@ -70,6 +70,39 @@ the channel lock immediately before physical dispatch; see
 Deployment/verification of the updated gateway remains a commissioning
 requirement before unattended enablement.
 
+## Supervised commissioning mode (separate from permanent unattended operation)
+
+`[execution] mode = "supervised_commissioning"` selects a distinct
+operator-supervised path for ARI using the existing exact-command execution
+infrastructure and the stored Fixed Passive `0/100/400` profile. It requires a
+separate owner-only authorization schema
+(`ari_sofar_ems_controller_supervised_commissioning_authorization_v1`) with
+explicit `authorization_id`, `operator_id`, expiry, bounded scopes/limits and
+the supervised gates:
+
+* `operator_present_direct_supervision`
+* `single_bounded_activation_attempt_accepted`
+* `continuous_battery_protection_monitoring_accepted`
+* `manual_stop_and_restore_ready`
+
+Supervised authorization consumes one bounded Start EMS attempt per
+authorization digest. It still uses fresh preflight, change-only writes,
+immediate/fresh readback verification, captured original restoration snapshot
+and Stop & Restore. `supervise()` continuously checks battery temperature/SOC/
+power and BMS protection/alarm words; any violation or communication loss
+stops writes, releases ownership and never retries, recovers, restores
+automatically or reactivates. Controller restart during an active supervised
+session likewise enters a non-recovering fault state with the original
+restoration obligation preserved.
+
+Supervised gates are deliberately separate from the permanent unattended
+`REQUIRED_COMMISSIONING_GATES` (BMS bit-28 permission/runtime resolution,
+dynamic protection/limits validation, watchdog/comm-loss/restart/recovery
+verification, independent electrical shutdown, permanent operator approval).
+Supervised mode does **not** bypass runtime BMS alarm/protection blockers,
+battery safety limits or fixed profile/timeout preconditions and does not
+satisfy permanent unattended gates.
+
 ## BMS alarm bit 28 investigation
 
 Existing register evidence in [battery and BMS coverage](battery-bms-coverage.md),

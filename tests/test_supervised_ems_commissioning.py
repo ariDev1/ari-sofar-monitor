@@ -1,0 +1,733 @@
+"""Focused synthetic tests for supervised ARI EMS commissioning mode.
+
+All gateways, ownership leases, snapshot acquisition and authorizations are
+loopback/in-memory/temporary fixtures. No serial port, real gateway, inverter,
+production database/config/service is touched.
+"""
+from __future__ import annotations
+
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone
+import json
+from pathlib import Path
+import subprocess
+
+import pytest
+
+from ari_sofar.ems_controller.client import ReadOutcome
+from ari_sofar.ems_controller.config import (
+    ControllerConfigError, EXECUTION_MODE_PERMANENT,
+    EXECUTION_MODE_SUPERVISED, FIXED_PASSIVE, load_controller_config,
+)
+from ari_sofar.ems_controller.controller import ShadowController
+from ari_sofar.ems_controller.execution import (
+    PERMANENT_UNATTENDED_COMMISSIONING_GATES,
+    PERMANENT_UNATTENDED_REQUIREMENTS_REMAINING,
+    STATE_ACTIVE, STATE_COMMUNICATION_LOST, STATE_FAULT,
+    STATE_MANUAL_OWNERSHIP, STATE_MONITORING, STATE_PAUSED,
+    STATE_RECOVERY_REQUIRED,
+    SUPERVISED_COMMISSIONING_AUTHORIZATION_SCHEMA,
+    SUPERVISED_COMMISSIONING_GATES,
+    SUPERVISED_COMMISSIONING_REQUIREMENTS_REMAINING,
+    encode_schedule, load_execution_authorization,
+)
+from ari_sofar.ems_controller.snapshot_client import SnapshotReadClient
+from test_ems_autonomous_execution import (
+    FakeAutonomousGateway, FakeOwnership,
+)
+from test_ems_controller import FakeClock
+from test_shared_acquisition import (
+    FakeReadTransport, _OwnerSnapshotClient, _owner,
+)
+
+ROOT = Path(__file__).parents[1]
+
+
+def _supervised_authorization_payload(*, gates: dict | None = None,
+                                      authorization_id: str = "sup-1",
+                                      operator_id: str = "operator-a",
+                                      operator_present: bool = True) -> dict:
+    gate_values = {name: True for name in SUPERVISED_COMMISSIONING_GATES}
+    if not operator_present:
+        gate_values["operator_present_direct_supervision"] = False
+    if gates:
+        gate_values.update(gates)
+    return {
+        "schema": SUPERVISED_COMMISSIONING_AUTHORIZATION_SCHEMA,
+        "authorization_id": authorization_id,
+        "operator_id": operator_id,
+        "device_id": "inverter_home",
+        "firmware": "V120005",
+        "protocol_version": "01.36",
+        "gateway_channel": "inverter_1",
+        "slave_id": 1,
+        "profile": "fixed_passive",
+        "issued_at": "2026-12-01T00:00:00+00:00",
+        "expires_at": "2099-01-01T00:00:00+00:00",
+        "restoration_allowed_modes": [0, 3],
+        "scopes": [
+            {"kind": "operating_mode", "register_address": 0x1110,
+             "width": 1, "function_code": 16, "allowed_values": [0, 3]},
+            {"kind": "passive_schedule", "register_address": 0x1187,
+             "width": 6, "function_code": 16, "require_blo_le_bup": True,
+             "bounds": {"gdes_w": [-500, 400], "blo_w": [-200, 400],
+                        "bup_w": [0, 400]}},
+        ],
+        "limits": {
+            "soc_min_pct": 10, "soc_max_pct": 90,
+            "battery_temp_min_c": 0, "battery_temp_max_c": 45,
+            "max_charge_power_w": 400, "max_discharge_power_w": 400,
+        },
+        "supervised_commissioning_gate": gate_values,
+        "max_commands": 4,
+    }
+
+
+def _write_supervised_config(tmp_path: Path, *,
+                             gates: dict | None = None,
+                             authorization_id: str = "sup-1",
+                             source: str = "gateway",
+                             snapshot_port: int = 28082,
+                             api_enabled: bool = False) -> Path:
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    read_token = tmp_path / "gateway.token"
+    read_token.write_text("read-token")
+    read_token.chmod(0o600)
+    write_token = tmp_path / "commissioning-write.token"
+    write_token.write_text("commissioning-write-token")
+    write_token.chmod(0o600)
+    ownership_token = tmp_path / "ownership.token"
+    ownership_token.write_text("ownership-token")
+    ownership_token.chmod(0o600)
+    auth = tmp_path / "supervised-authorization.json"
+    auth.write_text(json.dumps(_supervised_authorization_payload(
+        gates=gates, authorization_id=authorization_id)))
+    auth.chmod(0o600)
+    api_token = tmp_path / "api.token"
+    api_token.write_text("api-token")
+    api_token.chmod(0o600)
+    config_token = tmp_path / "configuration.token"
+    config_token.write_text("configuration-token")
+    config_token.chmod(0o600)
+    snapshot_block = ""
+    if source == "snapshot":
+        snapshot_block = f'''
+[snapshot]
+address = "127.0.0.1"
+port = {snapshot_port}
+token_file = "{tmp_path / 'api.token'}"
+use_tls = false
+network_timeout_s = 4.0
+'''
+    path = tmp_path / "controller.toml"
+    path.write_text(f'''enabled = true
+device_id = "inverter_home"
+profile = "fixed_passive"
+source = "{source}"
+poll_interval_s = 1.0
+freshness_max_age_s = 30.0
+mask_refresh_s = 300.0
+mask_max_age_s = 360.0
+comm_backoff_s = [1.0, 2.0, 5.0, 10.0, 30.0]
+state_persist_interval_s = 60.0
+state_dir = "{tmp_path / 'controller-state'}"
+
+[desired]
+mode = 3
+gdes_w = 0
+blo_w = 100
+bup_w = 400
+timeout_s = 0
+timeout_action = 0
+
+[gateway]
+address = "127.0.0.1"
+port = 18080
+channel = "inverter_1"
+slave_id = 1
+token_file = "{read_token}"
+use_tls = false
+network_timeout_s = 4.0
+{snapshot_block}
+[execution]
+enabled = true
+mode = "supervised_commissioning"
+authorization_file = "{auth}"
+write_token_file = "{write_token}"
+ownership_address = "127.0.0.1"
+ownership_port = 18082
+ownership_token_file = "{ownership_token}"
+ownership_ttl_s = 30.0
+write_cooldown_s = 0.0
+max_writes_per_boot = 10
+verify_interval_s = 1.0
+startup_preflight_timeout_s = 10.0
+communication_loss_limit = 3
+
+[api]
+enabled = {str(api_enabled).lower()}
+bind_address = "127.0.0.1"
+port = 18090
+token_file = "{api_token}"
+configuration_token_file = "{config_token}"
+
+[event_log]
+max_bytes = 1048576
+max_files = 4
+fsync = false
+''', encoding="utf-8")
+    return path
+
+
+def _supervised_controller(tmp_path: Path, *,
+                           gateway: FakeAutonomousGateway | None = None,
+                           ownership: FakeOwnership | None = None,
+                           gates: dict | None = None,
+                           authorization_id: str = "sup-1",
+                           source: str = "gateway",
+                           clock: FakeClock | None = None):
+    gateway = gateway or FakeAutonomousGateway()
+    ownership = ownership or FakeOwnership()
+    config = load_controller_config(_write_supervised_config(
+        tmp_path, gates=gates, authorization_id=authorization_id,
+        source=source))
+    clock = clock or FakeClock()
+    controller = ShadowController(
+        config, transport=__import__("test_ems_controller").ReadOnlyFakeTransport(),
+        execution_reader=gateway, execution_writer=gateway,
+        execution_ownership=ownership, clock=clock.monotonic,
+        wall_clock=clock.wall)
+    return controller, gateway, ownership, clock
+
+
+class SimulatedCommandTransport:
+    """Simulated command transport over the local snapshot's register words.
+
+    No network/serial transport is opened; write acknowledgements and immediate
+    readback are represented in-memory and update the same words consumed by
+    the local acquisition snapshot owner.
+    """
+
+    def __init__(self, words: dict[int, int]):
+        self.words = words
+        self.reads: list[tuple[int, int]] = []
+        self.write_attempts: list[tuple[int, list[int]]] = []
+        self.writes: list[tuple[int, list[int]]] = []
+        self._lease: dict | None = None
+
+    def read(self, address: int, count: int) -> ReadOutcome:
+        self.reads.append((address, count))
+        return ReadOutcome(True, [self.words.get(address + offset, 0)
+                                  for offset in range(count)])
+
+    def write_words(self, register_address: int, words: list[int], *,
+                    request_id: str | None = None,
+                    nonce: str | None = None) -> dict:
+        words = list(words)
+        self.write_attempts.append((register_address, words))
+        for offset, word in enumerate(words):
+            self.words[register_address + offset] = word
+        self.writes.append((register_address, words))
+        return {
+            "request_status": "success",
+            "protocol": "ari-rtu-gateway/1",
+            "request_id": request_id,
+            "operation": "write",
+            "function_code": 16,
+            "register_address": register_address,
+            "quantity": len(words),
+            "words": words,
+            "write_acknowledged": True,
+            "physical_transmission": True,
+            "readback_raw_words": words,
+        }
+
+    def acquire_command_ownership(self, owner_id: str, *, ttl_s: float,
+                                  reason: str | None = None) -> dict:
+        self._lease = {
+            "lease_id": "sim-lease-1", "owner_id": owner_id,
+            "mode": "autonomous_control", "ttl_s": ttl_s,
+            "channel": "inverter_1", "slave_id": 1,
+            "device_id": "inverter_home", "firmware": "V120005",
+            "protocol_version": "01.36",
+        }
+        return {"ownership": dict(self._lease)}
+
+    def renew_command_ownership(self, owner_id: str, *, ttl_s: float,
+                                reason: str | None = None) -> dict:
+        return self.acquire_command_ownership(
+            owner_id, ttl_s=ttl_s, reason=reason)
+
+    def release_command_ownership(self, *, reason: str | None = None) -> dict:
+        self._lease = None
+        return {"ownership": {"released": True}}
+
+
+def test_supervised_config_authorization_and_requirement_separation(tmp_path):
+    example = load_controller_config(ROOT / "config.ems-controller.example.toml")
+    assert example.execution.mode == EXECUTION_MODE_PERMANENT
+    assert example.execution.enabled is False
+    assert example.public_dict()["execution"]["mode"] == \
+        EXECUTION_MODE_PERMANENT
+
+    controller, gateway, ownership, _ = _supervised_controller(tmp_path / "ok")
+    try:
+        auth = load_execution_authorization(controller.config)
+        assert auth["mode"] == EXECUTION_MODE_SUPERVISED
+        assert auth["operator_id"] == "operator-a"
+        assert auth["authorization_id"] == "sup-1"
+        assert auth["single_activation_attempt"] is True
+        assert auth["unattended_reactivation_allowed"] is False
+        status = controller.execution_status()
+        assert status["execution_mode"] == EXECUTION_MODE_SUPERVISED
+        assert status["supervised_commissioning"] is True
+        assert status["enabled"] is True
+        assert status["configured"] is True
+        assert status["authorization"]["mode"] == EXECUTION_MODE_SUPERVISED
+        assert status["authorization"]["operator_id"] == "operator-a"
+        assert status["authorization"]["supervised_commissioning_blockers"] == []
+        assert status["permanent_unattended_gates_required"] == list(
+            PERMANENT_UNATTENDED_COMMISSIONING_GATES)
+        assert status["permanent_unattended_requirements_remaining"] == list(
+            PERMANENT_UNATTENDED_REQUIREMENTS_REMAINING)
+        assert status["supervised_commissioning_requirements"] == list(
+            SUPERVISED_COMMISSIONING_REQUIREMENTS_REMAINING)
+        assert status["supervised_commissioning_gates_required"] == list(
+            SUPERVISED_COMMISSIONING_GATES)
+        # Supervised gates are separate from permanent unattended gates; the
+        # latter remain visible and are not falsely marked satisfied.
+        assert not (set(status["supervised_commissioning_gates_required"]) &
+                    set(status["permanent_unattended_gates_required"]))
+        assert gateway.write_attempts == []
+        assert ownership.history == []
+    finally:
+        controller.close()
+
+    # Missing supervised supervision gate fails closed without writes.
+    missing, gateway2, ownership2, _ = _supervised_controller(
+        tmp_path / "missing", gates={"operator_present_direct_supervision": False})
+    try:
+        status = missing.execution_status()
+        assert status["configured"] is False
+        assert status["authorization"]["category"] == \
+            "supervised_commissioning_requirements_unresolved"
+        assert "operator_present_direct_supervision" in \
+            status["authorization"]["commissioning_blockers"]
+        result = missing.start_ems()
+        assert result["request_status"] == "failure"
+        assert result["error_category"] == \
+            "supervised_commissioning_requirements_unresolved"
+        assert "operator_present_direct_supervision" in result["blockers"]
+        assert gateway2.write_attempts == []
+        assert ownership2.history == []
+    finally:
+        missing.close()
+
+    # A permanent schema cannot satisfy supervised mode (and vice versa).
+    bad = tmp_path / "wrong-schema"
+    bad.mkdir()
+    path = _write_supervised_config(bad)
+    auth_path = bad / "supervised-authorization.json"
+    data = json.loads(auth_path.read_text())
+    data["schema"] = "ari_sofar_ems_controller_autonomous_authorization_v1"
+    auth_path.write_text(json.dumps(data))
+    controller_bad = ShadowController(
+        load_controller_config(path),
+        transport=__import__("test_ems_controller").ReadOnlyFakeTransport(),
+        execution_reader=FakeAutonomousGateway(),
+        execution_writer=FakeAutonomousGateway(),
+        execution_ownership=FakeOwnership(), clock=FakeClock().monotonic,
+        wall_clock=FakeClock().wall)
+    try:
+        result = controller_bad.start_ems()
+        assert result["request_status"] == "failure"
+        assert result["error_category"] == "authorization_invalid"
+    finally:
+        controller_bad.close()
+
+    invalid_mode = tmp_path / "invalid-mode"
+    invalid_mode.mkdir()
+    path2 = _write_supervised_config(invalid_mode)
+    path2.write_text(path2.read_text().replace(
+        'mode = "supervised_commissioning"', 'mode = "unsafe"'))
+    with pytest.raises(ControllerConfigError):
+        load_controller_config(path2)
+
+
+def test_supervised_single_attempt_continuous_monitoring_and_restore(tmp_path):
+    controller, gateway, ownership, _ = _supervised_controller(tmp_path)
+    try:
+        started = controller.start_ems()
+        assert started["request_status"] == "success", started
+        assert started["execution_mode"] == EXECUTION_MODE_SUPERVISED
+        assert gateway.mode() == 3
+        assert gateway.schedule() == {"gdes_w": 0, "blo_w": 100, "bup_w": 400}
+        assert [(addr, words) for addr, words in gateway.writes] == [
+            (0x1110, [3]), (0x1187, encode_schedule(FIXED_PASSIVE))]
+        assert all(addr != 0x1184 for addr, _ in gateway.writes)
+        status = controller.execution_status()
+        assert status["state"] == STATE_ACTIVE
+        assert status["supervised_attempt"]["consumed"] is True
+        assert status["supervised_attempt"]["state"] == "succeeded"
+        assert status["supervised_attempt"]["authorization_id"] == "sup-1"
+        assert status["supervised_attempt"]["operator_id"] == "operator-a"
+        assert status["single_activation_attempt_consumed"] is True
+        assert status["supervised_monitor"]["checks"] == 1
+        assert status["supervised_monitor"]["battery_temperature_c"] == 7
+        assert status["supervised_monitor"]["bms_protection_0_raw"] == 0
+        assert status["supervised_monitor"]["bms_protection_1_raw"] == 0
+        assert status["supervised_monitor"]["bms_alarms_raw"] == 0
+        assert status["restoration_required"] is True
+        original = json.loads(
+            (tmp_path / "controller-state" / "original-snapshot.json").read_text())
+        assert original["original"]["mode"] == 0
+        assert original["original"]["gdes_w"] == 0
+        assert original["original"]["blo_w"] == 0
+        assert original["original"]["bup_w"] == 0
+
+        # Continuous safe monitoring: zero writes, no reactivation.
+        writes_before = len(gateway.write_attempts)
+        monitored = controller.execution.supervise()
+        assert monitored["state"] == STATE_ACTIVE
+        assert monitored["supervised_monitor"]["checks"] == 2
+        assert monitored["supervised_monitor"]["monitoring_active"] is True
+        assert len(gateway.write_attempts) == writes_before
+
+        # Battery safety violation is detected and stops writes with no
+        # automatic retry/reactivation; restoration obligation remains.
+        gateway.blocks[0x0604] = [4000, 0, 0, 60, 70, 99]
+        blocked = controller.execution.supervise()
+        assert blocked["state"] == STATE_FAULT
+        assert blocked["reason"] == \
+            "supervised_battery_or_protection_monitoring_blocked"
+        assert "battery_temperature_out_of_bounds" in \
+            blocked["last_preflight_blockers"]
+        assert blocked["supervised_monitor"]["monitoring_active"] is False
+        assert blocked["ownership"]["held"] is False
+        assert ownership.holder is None
+        assert len(gateway.write_attempts) == writes_before
+        assert blocked["restoration_required"] is True
+        events = [e["event"] for e in controller.events(limit=100)["events"]]
+        assert "supervised_monitoring_blocked" in events
+        assert "autonomous_command_verified" in events
+
+        # Further supervision does nothing automatically.
+        assert controller.execution.supervise()["state"] == STATE_FAULT
+        assert len(gateway.write_attempts) == writes_before
+
+        # Restore requires a safe fresh preflight (battery temp back in range).
+        gateway.blocks[0x0604] = [4000, 0, 0, 7, 70, 99]
+        restored = controller.stop_and_restore_ems()
+        assert restored["request_status"] == "success", restored
+        restore_writes = gateway.writes[writes_before:]
+        assert [addr for addr, _ in restore_writes] == [0x1187, 0x1110]
+        assert restore_writes[0][1] == encode_schedule(
+            {"gdes_w": 0, "blo_w": 0, "bup_w": 0})
+        assert restore_writes[1][1] == [0]
+        assert gateway.mode() == 0
+        assert gateway.schedule() == {"gdes_w": 0, "blo_w": 0, "bup_w": 0}
+        final = controller.execution_status()
+        assert final["state"] == STATE_MONITORING
+        assert final["restoration_required"] is False
+        assert final["restoration_verified"] is True
+        assert final["supervised_attempt"]["state"] == "restored"
+        assert final["supervised_attempt"]["restoration_verified"] is True
+        assert final["ownership"]["held"] is False
+        assert ownership.holder is None
+
+        # Reusing the same explicit authorization cannot start a second
+        # supervised attempt.
+        retry = controller.start_ems()
+        assert retry["request_status"] == "failure"
+        assert retry["error_category"] == \
+            "supervised_activation_already_attempted"
+        assert "supervised_activation_already_attempted" in retry["blockers"]
+        assert len(gateway.write_attempts) == writes_before + 2
+        assert controller.execution_status()["actions"]["start"]["available"] \
+            is False
+        assert controller.execution_status()["actions"]["start"]["reason"] == \
+            "single_activation_attempt_consumed"
+    finally:
+        controller.close()
+
+
+def test_supervised_preserves_bms_and_battery_blockers_without_bypass(tmp_path):
+    # BMS alarm bit 12/28 set: supervised authorization gates cannot bypass.
+    gateway = FakeAutonomousGateway()
+    gateway.blocks[0x9016] = [4096, 0]
+    controller, gateway, ownership, _ = _supervised_controller(
+        tmp_path / "bms", gateway=gateway)
+    try:
+        result = controller.start_ems()
+        assert result["request_status"] == "failure"
+        assert result["error_category"] == "preflight_blocked"
+        assert "bms_alarm_bits_unresolved" in result["blockers"]
+        assert "bms_alarm_bit28_unresolved" in result["blockers"]
+        assert result["physical_transmission"] is False
+        assert gateway.write_attempts == []
+        assert ownership.holder is None
+        status = controller.execution_status()
+        assert status["state"] == STATE_FAULT
+        assert status["supervised_attempt"]["consumed"] is True
+        assert status["supervised_attempt"]["state"] == "preflight_blocked"
+        assert status["restoration_required"] is False
+        # Single attempt is consumed even though preflight blocked writes.
+        again = controller.start_ems()
+        assert again["request_status"] == "failure"
+        assert again["error_category"] == \
+            "supervised_activation_already_attempted"
+        assert gateway.write_attempts == []
+    finally:
+        controller.close()
+
+    # Battery temperature violation also fails closed before ownership/write.
+    gateway2 = FakeAutonomousGateway()
+    gateway2.blocks[0x0604] = [4000, 0, 0, 60, 70, 99]
+    controller2, gateway2, ownership2, _ = _supervised_controller(
+        tmp_path / "battery", gateway=gateway2)
+    try:
+        result = controller2.start_ems()
+        assert result["request_status"] == "failure"
+        assert result["error_category"] == "preflight_blocked"
+        assert "battery_temperature_out_of_bounds" in result["blockers"]
+        assert gateway2.write_attempts == []
+        assert ownership2.holder is None
+    finally:
+        controller2.close()
+
+    # Continuous monitoring detects BMS alarm/protection appearing while active
+    # and stops writes without automatic retry/restore.
+    gateway3 = FakeAutonomousGateway()
+    controller3, gateway3, ownership3, _ = _supervised_controller(
+        tmp_path / "monitor-bms", gateway=gateway3)
+    try:
+        assert controller3.start_ems()["request_status"] == "success"
+        writes_before = len(gateway3.write_attempts)
+        gateway3.blocks[0x9016] = [4096, 0]
+        status = controller3.execution.supervise()
+        assert status["state"] == STATE_FAULT
+        assert status["reason"] == \
+            "supervised_battery_or_protection_monitoring_blocked"
+        assert "bms_alarm_bit28_unresolved" in status["last_preflight_blockers"]
+        assert len(gateway3.write_attempts) == writes_before
+        assert ownership3.holder is None
+        assert status["restoration_required"] is True
+    finally:
+        controller3.close()
+
+
+def test_supervised_restart_and_communication_loss_never_auto_reactivate(
+        tmp_path):
+    controller, gateway, ownership, clock = _supervised_controller(
+        tmp_path / "restart")
+    original_path = tmp_path / "restart" / "controller-state" / \
+        "original-snapshot.json"
+    try:
+        assert controller.start_ems()["request_status"] == "success"
+        assert gateway.mode() == 3
+        assert gateway.schedule() == {"gdes_w": 0, "blo_w": 100, "bup_w": 400}
+        digest = json.loads(original_path.read_text())["capture_sha256"]
+        writes_after_start = len(gateway.write_attempts)
+        # Communication loss in supervised mode stops writes and never enters
+        # automatic recovery/reactivation.
+        gateway.fail_read = True
+        lost = controller.execution.supervise()
+        assert lost["state"] == STATE_COMMUNICATION_LOST
+        assert lost["reason"] == \
+            "supervised_communication_lost_no_automatic_recovery"
+        assert len(gateway.write_attempts) == writes_after_start
+        assert ownership.holder is None
+        gateway.fail_read = False
+        # Even after communication returns, supervise does not reactivate.
+        again = controller.execution.supervise()
+        assert again["state"] == STATE_COMMUNICATION_LOST
+        assert len(gateway.write_attempts) == writes_after_start
+        assert again["restoration_required"] is True
+        # Explicit Stop & Restore remains available and restores original.
+        restored = controller.stop_and_restore_ems()
+        assert restored["request_status"] == "success", restored
+        assert gateway.mode() == 0
+        assert gateway.schedule() == {"gdes_w": 0, "blo_w": 0, "bup_w": 0}
+        assert json.loads(original_path.read_text())["capture_sha256"] == digest
+    finally:
+        controller.close()
+
+    # Controller restart while supervised-active: no automatic recovery write.
+    controller2, gateway2, ownership2, clock2 = _supervised_controller(
+        tmp_path / "restart-active")
+    try:
+        assert controller2.start_ems()["request_status"] == "success"
+        writes_after_start = len(gateway2.write_attempts)
+        config = controller2.config
+        controller2.close()
+    except Exception:
+        controller2.close()
+        raise
+    restarted = ShadowController(
+        config, transport=__import__("test_ems_controller").ReadOnlyFakeTransport(),
+        execution_reader=gateway2, execution_writer=gateway2,
+        execution_ownership=FakeOwnership(), clock=clock2.monotonic,
+        wall_clock=clock2.wall)
+    try:
+        status = restarted.execution_status()
+        assert status["state"] == STATE_FAULT
+        assert status["reason"] == \
+            "supervised_session_interrupted_no_automatic_reactivation"
+        assert status["restoration_required"] is True
+        assert status["ownership"]["held"] is False
+        assert restarted.execution.supervise()["state"] == STATE_FAULT
+        assert restarted.execution.recover_on_start()["state"] == STATE_FAULT
+        assert len(gateway2.write_attempts) == writes_after_start
+        restored = restarted.stop_and_restore_ems()
+        assert restored["request_status"] == "success", restored
+        assert gateway2.mode() == 0
+    finally:
+        restarted.close()
+
+
+def test_supervised_end_to_end_acquisition_snapshots_and_simulated_transport(
+        tmp_path):
+    owner_dir = tmp_path / "owner"
+    owner_dir.mkdir()
+    clock = FakeClock()
+    transport = FakeReadTransport()
+    # ARI original state before supervised commissioning: mode 0, zero schedule,
+    # clear BMS alarm/protection words, safe battery temperature.
+    transport.words[0x1110] = 0
+    for address in range(0x1187, 0x118D):
+        transport.words[address] = 0
+    transport.words[0x0404] = 2
+    transport.words[0x9014] = 0
+    transport.words[0x9015] = 0
+    transport.words[0x9016] = 0
+    transport.words[0x9017] = 0
+    transport.words[0x0607] = 7
+    owner, _ = _owner(owner_dir, transport, clock, poll_interval_s=1.0,
+                      mode_interval_s=5.0, battery_limits_interval_s=5.0,
+                      passive_fault_bms_interval_s=10.0)
+    owner.run_cycle()
+
+    sim = SimulatedCommandTransport(transport.words)
+    controller_dir = tmp_path / "controller"
+    controller_dir.mkdir()
+    config = load_controller_config(_write_supervised_config(
+        controller_dir, source="snapshot", snapshot_port=18082))
+    snapshot_adapter = SnapshotReadClient(
+        config.snapshot, client=_OwnerSnapshotClient(owner),
+        clock=clock.monotonic, wall_clock=clock.wall)
+    ownership = FakeOwnership()
+    controller = ShadowController(
+        config, client=snapshot_adapter,
+        execution_reader=sim, execution_writer=sim,
+        execution_ownership=ownership, clock=clock.monotonic,
+        wall_clock=clock.wall)
+    try:
+        initial = controller.run_cycle()
+        assert initial["overall_status"] == "differs"
+        assert initial["configuration"]["actual"]["mode"] == 0
+        assert initial["configuration"]["actual"]["blo_w"] == 0
+        assert initial["acquisition"]["source"] == "snapshot"
+        assert initial["acquisition"]["snapshot"]["sequence"] == 1
+
+        started = controller.start_ems()
+        assert started["request_status"] == "success", started
+        assert [(addr, words) for addr, words in sim.writes] == [
+            (0x1110, [3]), (0x1187, encode_schedule(FIXED_PASSIVE))]
+        assert sim.write_attempts == sim.writes
+        assert sim.reads.count((0x1110, 1)) >= 2
+        assert sim.reads.count((0x1187, 6)) >= 2
+        assert sim._lease is not None
+        assert controller.execution_status()["state"] == STATE_ACTIVE
+        original = json.loads(
+            (controller_dir / "controller-state" /
+             "original-snapshot.json").read_text())
+        assert original["original"]["mode"] == 0
+        assert original["original"]["blo_w"] == 0
+        assert original["original"]["bup_w"] == 0
+
+        # Owner produces the next real acquisition snapshot from the updated
+        # simulated transport words; controller consumes it and verifies.
+        clock.advance(11.0)
+        owner.run_cycle()
+        matched = controller.run_cycle()
+        assert matched["overall_status"] == "matches"
+        assert matched["configuration"]["status"] == "matches"
+        assert matched["evidence"]["blocks"]["energy_storage_mode"]["decoded"][
+            "mode"] == 3
+        assert matched["evidence"]["blocks"]["passive_schedule"]["decoded"] == {
+            "gdes_w": 0, "blo_w": 100, "bup_w": 400,
+            "word_order": "high_first"}
+        writes_after_activation = len(sim.write_attempts)
+        monitored = controller.execution.supervise()
+        assert monitored["state"] == STATE_ACTIVE
+        assert monitored["supervised_monitor"]["checks"] >= 2
+        assert len(sim.write_attempts) == writes_after_activation
+
+        restored = controller.stop_and_restore_ems()
+        assert restored["request_status"] == "success", restored
+        restore_writes = sim.writes[writes_after_activation:]
+        assert [addr for addr, _ in restore_writes] == [0x1187, 0x1110]
+        assert restore_writes[0][1] == encode_schedule(
+            {"gdes_w": 0, "blo_w": 0, "bup_w": 0})
+        assert restore_writes[1][1] == [0]
+        assert all(addr != 0x1184 for addr, _ in sim.writes)
+        assert sim._lease is None
+        clock.advance(11.0)
+        owner.run_cycle()
+        final = controller.run_cycle()
+        assert final["configuration"]["actual"]["mode"] == 0
+        assert final["configuration"]["actual"]["blo_w"] == 0
+        assert final["configuration"]["actual"]["bup_w"] == 0
+        final_exec = controller.execution_status()
+        assert final_exec["state"] == STATE_MONITORING
+        assert final_exec["restoration_required"] is False
+        assert final_exec["restoration_verified"] is True
+        assert final_exec["supervised_attempt"]["state"] == "restored"
+    finally:
+        controller.close()
+        owner.close()
+
+
+def test_supervised_authorization_expiry_still_allows_stop_restore(tmp_path):
+    controller, gateway, ownership, _ = _supervised_controller(
+        tmp_path / "expiry")
+    try:
+        assert controller.start_ems()["request_status"] == "success"
+        writes_after_start = len(gateway.write_attempts)
+        auth_path = tmp_path / "expiry" / "supervised-authorization.json"
+        data = json.loads(auth_path.read_text())
+        data["expires_at"] = "2026-12-02T00:00:00+00:00"
+        auth_path.write_text(json.dumps(data))
+        # Monitoring stops writes on authorization expiry without automatic
+        # recovery/reactivation.
+        blocked = controller.execution.supervise()
+        assert blocked["state"] == STATE_FAULT
+        assert blocked["reason"] == "supervised_authorization_invalid"
+        assert len(gateway.write_attempts) == writes_after_start
+        assert ownership.holder is None
+        # Explicit Stop & Restore remains safe using the captured original
+        # settings and the bounded restoration scope recorded at start.
+        restored = controller.stop_and_restore_ems()
+        assert restored["request_status"] == "success", restored
+        assert gateway.mode() == 0
+        assert gateway.schedule() == {"gdes_w": 0, "blo_w": 0, "bup_w": 0}
+        assert all(addr != 0x1184 for addr, _ in gateway.writes)
+    finally:
+        controller.close()
+
+
+def test_supervised_frontend_javascript_module_loading_and_mode_contract():
+    js_dir = ROOT / "src/ari_sofar/web/frontend/js"
+    for path in sorted(js_dir.glob("*.js")):
+        result = subprocess.run(
+            ["node", "--input-type=module", "--check"],
+            input=path.read_text(encoding="utf-8"), text=True,
+            capture_output=True)
+        assert result.returncode == 0, (path.name, result.stderr)
+    ems_js = (js_dir / "ems-controller.js").read_text(encoding="utf-8")
+    assert "supervised_commissioning" in ems_js
+    assert "Start Supervised EMS" in ems_js
+    assert "single_activation_attempt_consumed" in ems_js
+    assert "supervised_activation_already_attempted" in ems_js
+    assert "Supervised commissioning" in ems_js
+    assert "Permanent unattended" in ems_js
