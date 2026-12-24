@@ -98,6 +98,11 @@ _CONTROL_EVIDENCE_INDEXES = (
     ("cycles_device_started_id", """CREATE INDEX IF NOT EXISTS
         cycles_device_started_id
         ON cycles(device_id,started_at DESC,cycle_id DESC)"""),
+    ("measurements_operating_state_time", """CREATE INDEX IF NOT EXISTS
+        measurements_operating_state_time
+        ON measurements(device_id,response_received_at,measurement_id,
+            value,cycle_id)
+        WHERE name='inverter_operating_state'"""),
 )
 
 SCHEMA_INDEXES = (

@@ -1958,82 +1958,24 @@ def _derive_state_events(queries_path, devices, start, end,
                          *, with_status: bool = False):
     if not queries_path or not Path(queries_path).is_file() or not devices:
         return ([], False) if with_status else []
-    names = {item["id"]: item.get("name") for item in devices}
-    ids = [item["id"] for item in devices]
-    try:
-        uri = Path(queries_path).resolve().as_uri()
-        separator = "&" if "?" in uri else "?"
-        db = sqlite3.connect(f"{uri}{separator}mode=ro", uri=True,
-                             timeout=10, check_same_thread=False)
-        db.row_factory = sqlite3.Row
-    except (OSError, sqlite3.Error):
-        return ([], False) if with_status else []
+    from ari_sofar.control.activity import operating_state_transitions
     events: list[dict[str, Any]] = []
     truncated = False
-    try:
-        for device_id in ids:
-            try:
-                rows = db.execute(
-                    """SELECT m.measurement_id,m.cycle_id,m.response_received_at,
-                              m.value,m.raw_words_json,m.catalogue_id,
-                              m.catalogue_version,m.semantic_status
-                       FROM measurements m
-                       JOIN cycles c ON c.cycle_id=m.cycle_id
-                       WHERE m.device_id=?
-                         AND m.name='inverter_operating_state'
-                         AND c.completed_at IS NOT NULL
-                         AND (? IS NULL OR m.response_received_at>=?)
-                         AND (? IS NULL OR m.response_received_at<=?)
-                       ORDER BY m.response_received_at DESC,m.measurement_id DESC
-                       LIMIT ?""",
-                    (device_id, start, start, end, end,
-                     STATE_QUERY_LIMIT + 1)).fetchall()
-            except sqlite3.Error:
-                continue
-            if len(rows) > STATE_QUERY_LIMIT:
-                truncated = True
-                rows = rows[:STATE_QUERY_LIMIT]
-            if not rows:
-                continue
-            rows = list(reversed(rows))
-            first = rows[0]
-            previous_row = db.execute(
-                """SELECT m.measurement_id,m.cycle_id,m.response_received_at,
-                          m.value,m.raw_words_json
-                   FROM measurements m
-                   JOIN cycles c ON c.cycle_id=m.cycle_id
-                   WHERE m.device_id=?
-                     AND m.name='inverter_operating_state'
-                     AND c.completed_at IS NOT NULL
-                     AND (m.response_received_at<? OR
-                          (m.response_received_at=? AND m.measurement_id<?))
-                   ORDER BY m.response_received_at DESC,m.measurement_id DESC
-                   LIMIT 1""",
-                (device_id, first["response_received_at"],
-                 first["response_received_at"],
-                 first["measurement_id"])).fetchone()
-            for row in rows:
-                if previous_row is not None:
-                    previous_value = previous_row["value"]
-                    if (previous_value is not None and row["value"] is not None
-                            and row["value"] != previous_value):
-                        item = dict(row)
-                        item["raw_words"] = _load_json(
-                            item.get("raw_words_json"), []) or []
-                        item["previous_value"] = previous_value
-                        item["previous_measurement_id"] = previous_row["measurement_id"]
-                        item["previous_cycle_id"] = previous_row["cycle_id"]
-                        item["previous_response_received_at"] = \
-                            previous_row["response_received_at"]
-                        item["previous_raw_words"] = _load_json(
-                            previous_row["raw_words_json"], []) or []
-                        events.append(_state_event(
-                            device_id, names.get(device_id), item))
-                previous_row = row
-    except sqlite3.Error:
-        pass
-    finally:
-        db.close()
+    for device in devices:
+        device_id = device.get("id")
+        if not device_id:
+            continue
+        rows, was_truncated = operating_state_transitions(
+            queries_path, device_id, start, end, limit=STATE_QUERY_LIMIT)
+        truncated = truncated or was_truncated
+        for row in rows:
+            item = dict(row)
+            item["raw_words"] = _load_json(
+                item.get("raw_words_json"), []) or []
+            item["previous_raw_words"] = _load_json(
+                item.get("previous_raw_words_json"), []) or []
+            events.append(_state_event(
+                device_id, device.get("name"), item))
     return (events, truncated) if with_status else events
 
 

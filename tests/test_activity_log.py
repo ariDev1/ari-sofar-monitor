@@ -720,6 +720,43 @@ def test_activity_log_csv_jsonl_export_contract(tmp_path):
     asyncio.run(run())
 
 
+def test_operating_state_transition_cache_invalidates_on_new_measurement(tmp_path):
+    from ari_sofar.control.activity import operating_state_transitions
+    app, home, lab, production = _service(tmp_path)
+    base = datetime.now(timezone.utc) - timedelta(seconds=30)
+    _seed_observed_operating_states(production, home.id, base)
+    first, truncated = operating_state_transitions(
+        production, home.id, limit=100)
+    assert truncated is False and len(first) == 1
+    assert first[0]["previous_value"] == 2.0 and first[0]["value"] == 3.0
+    store = Store(production)
+    try:
+        at = base + timedelta(seconds=5)
+        cycle_id = "cache-invalidated-cycle"
+        store.db.execute(
+            """INSERT INTO cycles(cycle_id,device_id,started_at,completed_at,
+               catalogue_id,catalogue_version,decoder_version,communication_outcome)
+               VALUES(?,?,?,?,?,?,?,?)""",
+            (cycle_id, home.id, at.isoformat(), at.isoformat(),
+             "test", "1", "test", "success"))
+        store.db.execute(
+            """INSERT INTO measurements(cycle_id,device_id,name,raw_address,
+               raw_words_json,value,unit,decoder_version,semantic_status,
+               catalogue_version,catalogue_id,request_started_at,
+               response_received_at,sign_status,validation_status)
+               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (cycle_id, home.id, "inverter_operating_state", 0x0200,
+             json.dumps([2]), 2.0, "code", "test", "validated", "1", "test",
+             at.isoformat(), at.isoformat(), "not_applicable", "validated"))
+        store.db.commit()
+    finally:
+        store.close()
+    second, truncated = operating_state_transitions(
+        production, home.id, limit=100)
+    assert truncated is False and len(second) == 2
+    assert [item["value"] for item in second] == [3.0, 2.0]
+
+
 def test_audit_hash_chain_serializes_concurrent_writers(tmp_path):
     import threading
     path = tmp_path / "concurrent-audit.sqlite"
