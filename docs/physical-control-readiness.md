@@ -1,5 +1,15 @@
 # ARI SOFAR physical control readiness (Phase 4)
 
+> **Phase 2E reconciliation note:** This is a historical Phase 4 design/readiness
+> record written before supervised physical commissioning. Current read-only
+> acquisition/EMS research boundaries and the separate independently authorized
+> physical-control workflow (with per-device commissioning status) are
+> authoritative in [architecture](architecture.md),
+> [interactive physical control](interactive-physical-control.md) and
+> [control commissioning baseline](control-commissioning-baseline.md). Statements
+> below such as "no write endpoint" describe the Phase 4 baseline at that date,
+> not the later opt-in command-gateway mode.
+
 Status: 2026-12-16. Branch `research/external-energy-management`. Application
 version is `0.9.2.5`; production database schema remains v9; EMS research
 schema remains v1. This phase implemented readiness, restricted command

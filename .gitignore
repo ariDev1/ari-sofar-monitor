@@ -6,6 +6,9 @@ dist/
 build/
 *.egg-info/
 config.toml
+config.gateway.toml
+gateway.toml
+gateway.*.toml
 config.ems.toml
 *.sqlite
 *.sqlite3

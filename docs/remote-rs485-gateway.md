@@ -1,5 +1,13 @@
 # Remote RS485 Gateway and Flexible Communication Interfaces
 
+> **Phase 2E reconciliation note:** The default `ari-sofar-gateway` read protocol
+> and all acquisition/research paths remain FC03 read-only. The optional
+> separately configured `[command]` mode and standalone
+> `ari-sofar-command-gateway` described near the end of this document add only
+> exact owner-authorized, device-bound FC16/FC06 rules for the independently
+> authorized physical-control workflow. They are never selected by direct
+> acquisition, diagnostics, CHINT capture or EMS research.
+
 Authoritative reference for v0.9.2.5: native `modbus_rtu`,
 existing `solarman_v5`, and the authenticated `remote_rtu` transport.
 

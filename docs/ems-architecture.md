@@ -1,5 +1,17 @@
 # Independent ARI EMS architecture and safety design (research/design only)
 
+> **Phase 2E reconciliation note:** The EMS research runtime described here
+> remains shadow/simulation/read-only and never performs autonomous physical
+> writes. Separately, the production monitor exposes an explicitly enabled,
+> independently authorized operator physical-control workflow through the
+> restricted command gateway; see [architecture](architecture.md),
+> [interactive physical control](interactive-physical-control.md),
+> [control commissioning baseline](control-commissioning-baseline.md) and
+> [remote RS485 gateway](remote-rs485-gateway.md). Historical design statements
+> below about the monitor/gateway having no write endpoint refer to the
+> read-only default/EMS research boundary, not the separate command-gateway
+> mode.
+
 Status: Phase 2 read-only EMS foundation implemented; Phase 3 live shadow
 commissioned; Phase 4 control-readiness/restricted command preparation
 implemented and simulated, 2026-12-16. **No write-capable EMS component,
