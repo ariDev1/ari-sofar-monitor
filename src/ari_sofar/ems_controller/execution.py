@@ -31,6 +31,9 @@ import time
 import uuid
 from typing import Any, Callable, Mapping
 
+from ..gateway.ownership import (
+    CommandOwnershipClient, CommandOwnershipClientError,
+)
 from ..gateway.security import load_owner_only_token
 from ..local_acquisition.client import SnapshotClient, SnapshotClientError
 from .config import EmsControllerConfig, ExecutionConfig
@@ -561,6 +564,69 @@ class AutonomousGatewayWriteClient:
                 raise AutonomousAuthorizationError(
                     f"autonomous write TLS configuration invalid: {exc}",
                     category="authorization_invalid") from exc
+        try:
+            self._ownership_client = CommandOwnershipClient(
+                address=self.address, port=self.port,
+                device_id=self.config.device_id, firmware="V120005",
+                protocol_version="01.36", gateway_channel=self.channel,
+                slave_id=self.slave_id, token=self._token,
+                use_tls=self.use_tls, ca_file=self.ca_file,
+                network_timeout_s=self.network_timeout_s)
+        except CommandOwnershipClientError as exc:
+            raise AutonomousAuthorizationError(
+                f"autonomous command ownership client invalid: {exc}",
+                category="authorization_invalid") from exc
+        self._ownership: dict[str, Any] | None = None
+
+    def acquire_command_ownership(self, owner_id: str, *, ttl_s: float,
+                                  reason: str | None = None) -> dict[str, Any]:
+        try:
+            envelope = self._ownership_client.acquire(
+                mode=AUTONOMOUS_OWNERSHIP_MODE, owner_id=owner_id,
+                ttl_s=ttl_s, reason=reason)
+        except CommandOwnershipClientError as exc:
+            raise
+        lease = dict(envelope["ownership"])
+        self._ownership = {
+            key: lease.get(key) for key in (
+                "lease_id", "channel", "slave_id", "device_id", "firmware",
+                "protocol_version", "mode", "owner_id", "ttl_s",
+                "acquired_at", "renewed_at", "remaining_s")
+        }
+        return envelope
+
+    def renew_command_ownership(self, owner_id: str, *, ttl_s: float,
+                                reason: str | None = None) -> dict[str, Any]:
+        if self._ownership is not None and \
+                self._ownership.get("owner_id") != owner_id:
+            raise CommandOwnershipClientError(
+                "Autonomous command ownership owner mismatch",
+                category="command_ownership_mismatch")
+        # A same-owner/same-mode gateway acquire renews the active lease in
+        # place.  If the prior lease had already expired and was pruned, the
+        # gateway issues a fresh lease_id; callers still perform fresh
+        # readback/preflight before any write, while old lease commands fail
+        # closed with command_ownership_expired.
+        return self.acquire_command_ownership(
+            owner_id, ttl_s=ttl_s, reason=reason)
+
+    def release_command_ownership(self, *, reason: str | None = None
+                                  ) -> dict[str, Any] | None:
+        if self._ownership is None:
+            return None
+        lease = dict(self._ownership)
+        try:
+            envelope = self._ownership_client.release(
+                lease_id=lease["lease_id"], owner_id=lease["owner_id"],
+                mode=lease["mode"], reason=reason)
+        except CommandOwnershipClientError as exc:
+            raise
+        self._ownership = None
+        return envelope
+
+    @property
+    def ownership(self) -> dict[str, Any] | None:
+        return dict(self._ownership) if self._ownership is not None else None
 
     @staticmethod
     def _truthy_flag(envelope: Mapping[str, Any], key: str) -> bool | None:
@@ -588,6 +654,14 @@ class AutonomousGatewayWriteClient:
                 "physical_transmission": False, "outcome_unknown": False,
                 "write_acknowledged": False,
             }
+        if self._ownership is None:
+            return {
+                "request_status": "failure",
+                "error_category": "command_ownership_required",
+                "error_message": "autonomous gateway command ownership lease is required",
+                "physical_transmission": False, "outcome_unknown": False,
+                "write_acknowledged": False,
+            }
         request_id = request_id or str(uuid.uuid4())
         nonce = nonce or str(uuid.uuid4())
         payload = {
@@ -603,6 +677,11 @@ class AutonomousGatewayWriteClient:
             "quantity": len(words),
             "function_code": 16,
             "words": list(words),
+            "ownership": {
+                "lease_id": str(self._ownership["lease_id"]),
+                "owner_id": str(self._ownership["owner_id"]),
+                "mode": str(self._ownership["mode"]),
+            },
         }
         body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
         headers = {
@@ -881,6 +960,7 @@ class AutonomousExecutionManager:
             "generation": 0,
             "owner_id": None,
             "ownership_held": False,
+            "gateway_ownership": None,
             "original_snapshot_digest": None,
             "restoration_required": False,
             "restoration_verified": False,
@@ -1263,6 +1343,23 @@ class AutonomousExecutionManager:
         })
         return record
 
+    def _gateway_ownership_supported(self) -> bool:
+        return callable(getattr(
+            self._writer, "acquire_command_ownership", None)) and callable(
+                getattr(self._writer, "release_command_ownership", None))
+
+    @staticmethod
+    def _gateway_lease_summary(lease: Mapping[str, Any] | None
+                               ) -> dict[str, Any] | None:
+        if not isinstance(lease, Mapping):
+            return None
+        return {
+            key: lease.get(key) for key in (
+                "lease_id", "channel", "slave_id", "device_id", "firmware",
+                "protocol_version", "mode", "owner_id", "ttl_s",
+                "acquired_at", "renewed_at", "remaining_s")
+        }
+
     def _ownership_acquire(self, *, generation: int, reason: str) -> dict[str, Any]:
         if self._ownership is None:
             self._ownership = LocalOwnershipAdapter(self.config)
@@ -1270,15 +1367,63 @@ class AutonomousExecutionManager:
         result = self._ownership.acquire(
             owner_id, ttl_s=self.execution_config.ownership_ttl_s,
             reason=reason)
+        gateway_lease = None
+        if self._gateway_ownership_supported():
+            try:
+                gateway_envelope = self._writer.acquire_command_ownership(
+                    owner_id,
+                    ttl_s=self.execution_config.ownership_ttl_s,
+                    reason=reason)
+                gateway_lease = self._gateway_lease_summary(
+                    gateway_envelope.get("ownership"))
+            except Exception:
+                try:
+                    self._ownership.release(owner_id)
+                except Exception:
+                    pass
+                raise
         self._state["owner_id"] = owner_id
         self._state["ownership_held"] = True
         self._state["ownership_acquired_at"] = _utc_iso(self.wall_clock)
+        self._state["gateway_ownership"] = gateway_lease
         self._state["ownership_last_error"] = None
         self._emit("autonomous_ownership_acquired", "info", {
             "owner_id": owner_id, "mode": AUTONOMOUS_OWNERSHIP_MODE,
             "reason": reason, "lease": result,
+            "gateway_lease": gateway_lease,
+            "gateway_command_ownership_enforced": bool(
+                self._gateway_ownership_supported()),
             "write_authority": False,
         })
+        return result
+
+    def _ownership_renew(self, reason: str) -> dict[str, Any]:
+        owner_id = self._state.get("owner_id")
+        if not owner_id or not self._state.get("ownership_held"):
+            raise AutonomousAuthorizationError(
+                "autonomous ownership lease is not held",
+                category="ownership_conflict")
+        if self._ownership is None:
+            self._ownership = LocalOwnershipAdapter(self.config)
+        result = self._ownership.acquire(
+            owner_id, ttl_s=float(self.execution_config.ownership_ttl_s),
+            reason=reason)
+        if self._gateway_ownership_supported():
+            renew = getattr(self._writer, "renew_command_ownership", None)
+            if callable(renew):
+                gateway_envelope = renew(
+                    owner_id,
+                    ttl_s=self.execution_config.ownership_ttl_s,
+                    reason=reason)
+            else:
+                gateway_envelope = self._writer.acquire_command_ownership(
+                    owner_id,
+                    ttl_s=self.execution_config.ownership_ttl_s,
+                    reason=reason)
+            self._state["gateway_ownership"] = self._gateway_lease_summary(
+                gateway_envelope.get("ownership"))
+        self._state["ownership_held"] = True
+        self._state["ownership_last_error"] = None
         return result
 
     def _ownership_release(self, reason: str, *, best_effort: bool = False
@@ -1288,6 +1433,39 @@ class AutonomousExecutionManager:
             return True
         if self._ownership is None:
             self._ownership = LocalOwnershipAdapter(self.config)
+        if self._gateway_ownership_supported() and \
+                self._state.get("gateway_ownership"):
+            try:
+                self._writer.release_command_ownership(reason=reason)
+            except Exception as exc:
+                category = str(getattr(exc, "category", "") or "")
+                # If the gateway lease is already expired/revoked/missing or
+                # belongs to another owner after expiry, our command authority
+                # is already gone; allow the local reservation to be released
+                # so an explicit manual handover is not left blocked. Generic
+                # transport/release failures still keep ownership intact.
+                if category not in (
+                        "command_ownership_missing",
+                        "command_ownership_revoked",
+                        "command_ownership_expired",
+                        "command_ownership_mismatch"):
+                    self._state["ownership_last_error"] = (
+                        f"{type(exc).__name__}: {exc}"[:300])
+                    self._emit("autonomous_ownership_release_failed",
+                               "warning", {
+                        "owner_id": owner_id,
+                        "scope": "gateway_command_ownership",
+                        "error": self._state["ownership_last_error"],
+                    })
+                    return False
+                self._emit("autonomous_gateway_ownership_already_lost",
+                           "warning", {
+                    "owner_id": owner_id, "category": category,
+                    "reason": reason,
+                })
+            self._state["gateway_ownership"] = None
+            self._state["gateway_ownership_released_at"] = _utc_iso(
+                self.wall_clock)
         try:
             self._ownership.release(owner_id)
         except Exception as exc:
@@ -2129,6 +2307,26 @@ class AutonomousExecutionManager:
                         "Stop & Restore could not acquire exclusive ownership; "
                         "existing ownership was left intact and no write was sent",
                         [category])
+            else:
+                try:
+                    self._ownership_renew(
+                        "Stop & Restore autonomous ownership renewal")
+                except Exception as exc:
+                    category = getattr(exc, "category", None) or "ownership_conflict"
+                    if isinstance(exc, SnapshotClientError):
+                        category = exc.category
+                    self._state["last_preflight_blockers"] = [category]
+                    self._persist()
+                    self._emit("autonomous_restoration_ownership_conflict",
+                               "warning", {
+                        "category": category, "message": str(exc),
+                        "existing_ownership_preserved": True,
+                    })
+                    return self._blocked_result(
+                        category,
+                        "Stop & Restore could not renew exclusive ownership; "
+                        "existing ownership was left intact and no write was sent",
+                        [category])
             try:
                 snapshot, read_blockers, comm_failure = \
                     self._read_fresh_snapshot()
@@ -2347,16 +2545,11 @@ class AutonomousExecutionManager:
                 return self._supervise_communication_recovery(authorization)
             if state != STATE_ACTIVE:
                 return self.status()
-            # Renew ownership lease; conflict means another owner (e.g.
-            # operator manual control) has priority -> yield without writing.
+            # Renew local + independent gateway command ownership; conflict
+            # means another owner (e.g. operator manual control) has priority
+            # -> yield without writing.
             try:
-                if self._ownership is None:
-                    self._ownership = LocalOwnershipAdapter(self.config)
-                self._ownership.acquire(
-                    str(self._state.get("owner_id")), ttl_s=float(
-                        self.execution_config.ownership_ttl_s),
-                    reason="autonomous supervision lease renewal")
-                self._state["ownership_held"] = True
+                self._ownership_renew("autonomous supervision lease renewal")
             except Exception as exc:
                 category = getattr(exc, "category", None) or "ownership_conflict"
                 if isinstance(exc, SnapshotClientError) and \
@@ -2366,7 +2559,16 @@ class AutonomousExecutionManager:
                     self._state["state"] = STATE_MANUAL_OWNERSHIP
                     self._state["reason"] = "ownership_conflict_or_manual_takeover"
                     self._state["ownership_held"] = False
+                    self._state["gateway_ownership"] = None
                     self._state["last_preflight_blockers"] = [category]
+                    # Best-effort release of our local reservation only; never
+                    # touch another owner's gateway lease.
+                    try:
+                        if self._ownership is not None:
+                            self._ownership.release(str(
+                                self._state.get("owner_id")))
+                    except Exception:
+                        pass
                     self._persist()
                     self._emit("autonomous_yielded_to_manual_ownership",
                                "warning", {
@@ -2481,8 +2683,7 @@ class AutonomousExecutionManager:
         desired = self._current_desired()
         if snapshot is None:
             try:
-                if self._ownership is None:
-                    self._ownership = LocalOwnershipAdapter(self.config)
+                self._ensure_clients(authorization)
                 if not self._state.get("ownership_held"):
                     generation = int(self._state.get("generation", 0)) + 1
                     self._state["generation"] = generation
@@ -2490,11 +2691,8 @@ class AutonomousExecutionManager:
                         generation=generation,
                         reason="controller_restart_recovery")
                 else:
-                    self._ownership.acquire(
-                        str(self._state.get("owner_id")),
-                        ttl_s=float(self.execution_config.ownership_ttl_s),
-                        reason="controller_restart_recovery_renewal")
-                self._ensure_clients(authorization)
+                    self._ownership_renew(
+                        "controller_restart_recovery_renewal")
             except Exception as exc:
                 category = getattr(exc, "category", None) or "ownership_conflict"
                 if isinstance(exc, SnapshotClientError):
@@ -2788,6 +2986,12 @@ class AutonomousExecutionManager:
                 "owner_id": self._state.get("owner_id"),
                 "acquired_at": self._state.get("ownership_acquired_at"),
                 "released_at": self._state.get("ownership_released_at"),
+                "gateway_lease": (
+                    dict(self._state.get("gateway_ownership"))
+                    if isinstance(self._state.get("gateway_ownership"), Mapping)
+                    else None),
+                "gateway_lease_released_at": self._state.get(
+                    "gateway_ownership_released_at"),
                 "last_error": self._state.get("ownership_last_error"),
             },
             "original_snapshot": {

@@ -525,7 +525,16 @@ duplicate/replayed writes; no automatic retries, broadcasts, FC06, addresses
 outside configured reviewed rules or unrestricted writes exist. Gateway
 independently validates schedule bounds/order, five-word signed/flags semantics,
 feed-in mode/power bounds and four-word Peak Shaving threshold field bounds
-before serial transmission. Gateway `/v1/status`
+before serial transmission. Phase 5B additionally requires an authenticated
+exclusive per-channel command ownership lease (`POST
+/v1/command/ownership/acquire`, `/release`, `/revoke`; `GET
+/v1/command/ownership`) carrying `manual_control` or `autonomous_control`
+mode; every command readback/write must include the matching
+`ownership {lease_id, owner_id, mode}` and is revalidated inside the channel
+lock immediately before serial dispatch. Missing, expired, revoked and
+mismatched leases fail closed with zero transmission; normal FC03
+`/v1/read-holding-registers` monitoring/local acquisition does not require or
+get blocked by the command lease. Gateway `/v1/status`
 reports the configured identity and rules; the monitor refuses mismatched
 `device_id`, `firmware`, `protocol_version`, channel or missing rules. The
 existing read-only allowlist contract is unchanged except for the five reviewed

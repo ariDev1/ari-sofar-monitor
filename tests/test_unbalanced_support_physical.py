@@ -25,7 +25,8 @@ from ari_sofar.ems.config import EmsConfig, EmsDeviceConfig, EmsLimits
 from ari_sofar.ems.simulator import encode_passive_setpoints
 from ari_sofar.gateway.config import GatewayConfigurationError, load_gateway_config
 from ari_sofar.gateway.protocol import (
-    PROTOCOL_VERSION, READBACK_ENDPOINT, READ_ENDPOINT, WRITE_ENDPOINT,
+    COMMAND_OWNERSHIP_ACQUIRE_ENDPOINT, PROTOCOL_VERSION,
+    READBACK_ENDPOINT, READ_ENDPOINT, WRITE_ENDPOINT,
 )
 from ari_sofar.gateway.server import create_gateway_app
 from ari_sofar.storage import Store
@@ -312,6 +313,29 @@ def _http(port, method, path, *, token, body=None):
         connection.close()
 
 
+def _acquire_gateway_ownership(port, *, token="write-token",
+                               mode="manual_control",
+                               owner_id="test-manual-owner", ttl_s=120.0,
+                               device_id="inverter_home",
+                               firmware="V120005",
+                               protocol_version="01.36",
+                               channel="inverter_1", slave_id=1):
+    status, envelope = _http(
+        port, "POST", COMMAND_OWNERSHIP_ACQUIRE_ENDPOINT, token=token,
+        body={
+            "protocol": PROTOCOL_VERSION,
+            "request_id": f"own-{uuid.uuid4().hex}",
+            "device_id": device_id, "firmware": firmware,
+            "protocol_version": protocol_version, "channel": channel,
+            "slave_id": slave_id, "mode": mode, "owner_id": owner_id,
+            "ttl_s": ttl_s,
+        })
+    assert status == 200 and envelope["request_status"] == "success", envelope
+    lease = envelope["ownership"]
+    return {"lease_id": lease["lease_id"], "owner_id": lease["owner_id"],
+            "mode": lease["mode"]}
+
+
 def test_gateway_command_config_supports_labor_identity_and_reviewed_rules(tmp_path):
     rules = [
         {"register_address": 0x1038, "allowed_values": [0, 1]},
@@ -390,6 +414,7 @@ def test_gateway_command_endpoints_enforce_token_allowlist_replay_and_readback(t
         "channel": "inverter_1", "slave_id": 1,
         "register_address": 0x1038, "quantity": 1,
     }
+    base["ownership"] = _acquire_gateway_ownership(port)
     try:
         # Read token cannot authorize command readback or write.
         status, envelope = _http(port, "POST", READBACK_ENDPOINT, token="read-token",
@@ -511,6 +536,7 @@ def test_gateway_command_endpoints_allow_exact_0x1110_values_and_reject_others(t
         "channel": "inverter_1", "slave_id": 1,
         "register_address": 0x1110, "quantity": 1,
     }
+    base["ownership"] = _acquire_gateway_ownership(port)
     try:
         status, envelope = _http(port, "POST", READBACK_ENDPOINT,
                                  token="write-token",
@@ -1694,6 +1720,7 @@ def test_gateway_command_endpoints_exact_five_word_remote_power_and_reject_outsi
         "channel": "inverter_1", "slave_id": 1,
         "register_address": 0x1105, "quantity": 5,
     }
+    base["ownership"] = _acquire_gateway_ownership(port)
     try:
         status, envelope = _http(port, "POST", READBACK_ENDPOINT,
                                  token="write-token",
@@ -1824,6 +1851,7 @@ def test_gateway_command_endpoints_exact_six_word_schedule_and_reject_outside(tm
         "channel": "inverter_1", "slave_id": 1,
         "register_address": 0x1187, "quantity": 6,
     }
+    base["ownership"] = _acquire_gateway_ownership(port)
     try:
         status, envelope = _http(port, "POST", READBACK_ENDPOINT,
                                  token="write-token",
@@ -5967,6 +5995,7 @@ def test_gateway_command_config_and_endpoint_exact_extended_ten_word_schedule(tm
         "channel": "inverter_1", "slave_id": 1,
         "register_address": 0x1187, "quantity": 10,
     }
+    base["ownership"] = _acquire_gateway_ownership(port)
     try:
         words = [0, 0, 0, 100, 0, 100, 0xFFFF, 0xFF9C, 0, 200]
         status, envelope = _http(port, "POST", WRITE_ENDPOINT,
@@ -6426,6 +6455,7 @@ def test_feed_in_limit_complete_gateway_command_path_simulated_hardware(tmp_path
         "channel": "inverter_1", "slave_id": 1,
         "register_address": 0x1023, "quantity": 2,
     }
+    base["ownership"] = _acquire_gateway_ownership(port)
     try:
         # Fresh pre-write readback through command endpoint.
         status, envelope = _http(port, "POST", READBACK_ENDPOINT,
@@ -7848,6 +7878,7 @@ def test_remote_on_off_gateway_command_path_simulated_hardware(tmp_path):
         "channel": "inverter_1", "slave_id": 1,
         "register_address": 0x1104, "quantity": 1,
     }
+    base["ownership"] = _acquire_gateway_ownership(port)
     try:
         status, envelope = _http(port, "POST", READBACK_ENDPOINT,
                                  token="write-token",

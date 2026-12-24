@@ -43,6 +43,9 @@ from ari_sofar.ems.simulator import (
     decode_passive_scheduling, decode_passive_setpoints,
     encode_passive_scheduling, encode_passive_setpoints,
 )
+from ari_sofar.gateway.ownership import (
+    CommandOwnershipClient, CommandOwnershipClientError,
+)
 from ari_sofar.gateway.protocol import (
     PROTOCOL_VERSION, READBACK_ENDPOINT, WRITE_ENDPOINT,
 )
@@ -1710,8 +1713,102 @@ class PhysicalCommandClient:
             self._ssl_context = ssl.create_default_context(cafile=ca_file)
             self._ssl_context.check_hostname = True
             self._ssl_context.verify_mode = ssl.CERT_REQUIRED
+        self._ownership: dict[str, Any] | None = None
+        self._ownership_client_instance: CommandOwnershipClient | None = None
 
-    def _post(self, path: str, payload: Mapping[str, Any]) -> dict[str, Any]:
+    def _ownership_client(self) -> CommandOwnershipClient:
+        if self._ownership_client_instance is None:
+            try:
+                self._ownership_client_instance = CommandOwnershipClient(
+                    address=self.address, port=self.port,
+                    device_id=self.device_id, firmware=self.firmware,
+                    protocol_version=self.protocol_version,
+                    gateway_channel=self.gateway_channel,
+                    slave_id=self.slave_id, token=self._token,
+                    use_tls=self.use_tls, ca_file=self.ca_file,
+                    network_timeout_s=self.network_timeout_s)
+            except CommandOwnershipClientError as exc:
+                raise PhysicalCommandError(str(exc)) from exc
+        return self._ownership_client_instance
+
+    @staticmethod
+    def _ownership_transport_error(
+            exc: CommandOwnershipClientError) -> PhysicalCommandTransportError:
+        return PhysicalCommandTransportError(
+            str(exc), category=exc.category, envelope=exc.envelope,
+            status=exc.status, physical_transmission=False,
+            outcome_unknown=exc.outcome_unknown, write_acknowledged=False)
+
+    @staticmethod
+    def _lease_record(lease: Mapping[str, Any]) -> dict[str, Any]:
+        return {
+            key: lease.get(key) for key in (
+                "lease_id", "channel", "slave_id", "device_id", "firmware",
+                "protocol_version", "mode", "owner_id", "ttl_s",
+                "acquired_at", "renewed_at", "remaining_s")
+        }
+
+    def acquire_ownership(self, *, owner_id: str,
+                          mode: str = "manual_control",
+                          ttl_s: float = 120.0,
+                          reason: str | None = None) -> dict[str, Any]:
+        if self._ownership is not None:
+            raise PhysicalCommandError(
+                "Command ownership lease is already active on this client")
+        try:
+            envelope = self._ownership_client().acquire(
+                mode=mode, owner_id=owner_id, ttl_s=ttl_s, reason=reason)
+        except CommandOwnershipClientError as exc:
+            raise self._ownership_transport_error(exc) from exc
+        self._ownership = self._lease_record(envelope["ownership"])
+        return envelope
+
+    def renew_ownership(self, *, ttl_s: float = 120.0,
+                        reason: str | None = None) -> dict[str, Any]:
+        if self._ownership is None:
+            raise PhysicalCommandError(
+                "Command ownership lease is not active on this client")
+        old = dict(self._ownership)
+        try:
+            envelope = self._ownership_client().acquire(
+                mode=old["mode"], owner_id=old["owner_id"], ttl_s=ttl_s,
+                reason=reason)
+        except CommandOwnershipClientError as exc:
+            raise self._ownership_transport_error(exc) from exc
+        lease = dict(envelope["ownership"])
+        self._ownership = self._lease_record(lease)
+        return envelope
+
+    def release_ownership(self, *, reason: str | None = None
+                          ) -> dict[str, Any] | None:
+        if self._ownership is None:
+            return None
+        lease = dict(self._ownership)
+        try:
+            envelope = self._ownership_client().release(
+                lease_id=lease["lease_id"], owner_id=lease["owner_id"],
+                mode=lease["mode"], reason=reason)
+        except CommandOwnershipClientError as exc:
+            raise self._ownership_transport_error(exc) from exc
+        self._ownership = None
+        return envelope
+
+    @property
+    def ownership(self) -> dict[str, Any] | None:
+        return dict(self._ownership) if self._ownership is not None else None
+
+    def _ownership_payload(self) -> dict[str, str]:
+        if self._ownership is None:
+            raise PhysicalCommandError(
+                "Gateway command ownership lease is required before command readback/write")
+        return {
+            "lease_id": str(self._ownership["lease_id"]),
+            "owner_id": str(self._ownership["owner_id"]),
+            "mode": str(self._ownership["mode"]),
+        }
+
+    def _post_envelope(self, path: str, payload: Mapping[str, Any]
+                       ) -> tuple[dict[str, Any], int]:
         body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
         headers = {
             "Accept": "application/json",
@@ -1764,6 +1861,10 @@ class PhysicalCommandClient:
                 category="invalid_response", status=status,
                 physical_transmission=None if sent else False,
                 outcome_unknown=bool(sent))
+        return envelope, status
+
+    def _post(self, path: str, payload: Mapping[str, Any]) -> dict[str, Any]:
+        envelope, status = self._post_envelope(path, payload)
         if envelope.get("request_status") != "success":
             category = str(envelope.get("error_category") or "command_failed")
             raise PhysicalCommandTransportError(
@@ -1832,7 +1933,10 @@ class PhysicalCommandClient:
                  request_id: str | None = None) -> dict[str, Any]:
         scope = self._scope_for(register_address, register_width)
         request_id = request_id or str(uuid.uuid4())
-        payload = self._base_payload(request_id, scope)
+        payload = {
+            **self._base_payload(request_id, scope),
+            "ownership": self._ownership_payload(),
+        }
         envelope = self._post(READBACK_ENDPOINT, payload)
         if envelope.get("operation") != "readback":
             raise PhysicalCommandTransportError(
@@ -1868,6 +1972,7 @@ class PhysicalCommandClient:
         nonce = nonce or str(uuid.uuid4())
         payload = {
             **self._base_payload(request_id, scope),
+            "ownership": self._ownership_payload(),
             "nonce": nonce,
             "function_code": COMMAND_FUNCTION_CODE,
             "words": words,

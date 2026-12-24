@@ -222,6 +222,12 @@ class AcquisitionOwnership:
                 existing["renewed_at"] = now.isoformat()
                 self._write_locked(existing)
                 return self._public(existing), True
+            # Command-only autonomous ownership does not interrupt normal
+            # read-only local acquisition / Viewer measurement snapshots.
+            # The gateway serializes individual FC03/FC16 transactions and
+            # independently enforces the command lease before dispatch.
+            if existing.get("mode") == AUTONOMOUS_CONTROL:
+                return self._public(existing), True
             return self._public(existing), False
 
         return self._with_lock(mutate)
@@ -231,8 +237,10 @@ class AcquisitionOwnership:
             existing = self._read_locked()
             if existing is None:
                 return True
-            return (existing.get("mode") == LOCAL_ACQUISITION and
-                    existing.get("owner_id") == owner_id)
+            return (
+                (existing.get("mode") == LOCAL_ACQUISITION and
+                 existing.get("owner_id") == owner_id) or
+                existing.get("mode") == AUTONOMOUS_CONTROL)
         return self._with_lock(read)
 
     def status(self) -> dict[str, Any]:
@@ -240,8 +248,12 @@ class AcquisitionOwnership:
         return {
             "active": lease is not None,
             "lease": lease,
-            "local_acquisition_allowed": (
-                lease is None or lease.get("mode") == LOCAL_ACQUISITION),
+            "local_acquisition_allowed": bool(
+                lease is None or lease.get("mode") in (
+                    LOCAL_ACQUISITION, AUTONOMOUS_CONTROL)),
+            "local_acquisition_paused_for_manual": bool(
+                lease is not None and lease.get("mode") in (
+                    MANUAL_CONTROL, DIAGNOSTICS_RESERVED)),
             "control_reservation_active": bool(
                 lease is not None and lease.get("mode") in CONTROL_MODES),
             "write_authority": False,

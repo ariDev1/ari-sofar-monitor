@@ -1,10 +1,15 @@
 # Autonomous ARI acquisition ownership decision
 
-Status: architecture decision only, 2026-12-24, branch
-`feature/autonomous-ems-controller` from `ff8b9df`. No implementation, tests,
-hardware communication, deployment, gateway change or production access was
-performed. This decision resolves the acquisition/ownership question left open
-by [ems-controller](ems-controller.md) and
+Status: architecture decision, 2026-12-24, branch
+`feature/autonomous-ems-controller` from `ff8b9df`; Phase 3B shared acquisition
+and Phase 5B gateway command ownership are implemented offline with focused
+synthetic tests only (no hardware communication, deployment or production
+access). Phase 5B refines gateway enforcement to an explicit per-channel
+**command** lease so autonomous ownership does not interrupt normal read-only
+Viewer measurements or shared acquisition while serializing physical commands;
+see [phase5b-gateway-command-ownership](phase5b-gateway-command-ownership.md).
+This decision resolves the acquisition/ownership question left open by
+[ems-controller](ems-controller.md) and
 [autonomous-ems-controller](autonomous-ems-controller.md).
 
 ## 1. Recommendation
@@ -23,10 +28,13 @@ handover**.
   consumes the same local core snapshots for ARI instead of re-reading those
   blocks over RS485, while retaining its own SQLite history/decoding,
   diagnostics/experimental reads, controls and unchanged Labor acquisition.
-* The gateway enforces an explicit per-channel control-ownership lease
-  (autonomous controller vs manual operator/Viewer command session). Normal
-  acquisition yields during a command reservation; manual takeover always
-  wins; ambiguous/released/expired leases fail closed.
+* The gateway enforces an explicit per-channel command-ownership lease
+  (autonomous controller vs manual operator/Viewer command session). Per
+  Phase 5B, normal read-only acquisition/Viewer snapshots continue during an
+  autonomous command lease while physical command dispatch is serialized and
+  validated against the lease; manual handover pauses local acquisition via
+  the existing local-owner handover; ambiguous/released/expired leases fail
+  closed.
 
 This preserves the existing Viewer, historical database, diagnostics,
 experimental controls and Labor installation. It avoids the duplicate traffic

@@ -524,38 +524,45 @@ class LocalAcquisitionOwner:
                                   ttl_s: float = 120.0,
                                   reason: str | None = None,
                                   wait_timeout_s: float = 3.0) -> dict[str, Any]:
-        from .ownership import LOCAL_ACQUISITION, OwnershipError, VALID_MODES
+        from .ownership import (AUTONOMOUS_CONTROL, LOCAL_ACQUISITION,
+                                OwnershipError, VALID_MODES)
         if mode not in VALID_MODES or mode == LOCAL_ACQUISITION:
             raise OwnershipError(
                 "Control handover requires manual_control, autonomous_control "
                 "or diagnostics_reserved mode")
         lease = self.ownership.acquire(mode, owner_id, ttl_s=ttl_s,
                                        reason=reason)
-        deadline = time.monotonic() + max(0.1, float(wait_timeout_s))
-        with self._condition:
-            while self._gateway_busy and time.monotonic() < deadline:
-                self._condition.wait(timeout=0.05)
-            if self._gateway_busy:
-                try:
-                    self.ownership.release(owner_id, mode)
-                except Exception:
-                    pass
-                raise OwnershipError(
-                    "Local acquisition did not yield gateway ownership within "
-                    "the bounded wait")
-            self._paused_for_ownership = True
-            self._fail_pending(
-                "ownership_paused",
-                "Local acquisition yielded to another ownership lease")
-            self._condition.notify_all()
+        if mode != AUTONOMOUS_CONTROL:
+            deadline = time.monotonic() + max(0.1, float(wait_timeout_s))
+            with self._condition:
+                while self._gateway_busy and time.monotonic() < deadline:
+                    self._condition.wait(timeout=0.05)
+                if self._gateway_busy:
+                    try:
+                        self.ownership.release(owner_id, mode)
+                    except Exception:
+                        pass
+                    raise OwnershipError(
+                        "Local acquisition did not yield gateway ownership within "
+                        "the bounded wait")
+                self._paused_for_ownership = True
+                self._fail_pending(
+                    "ownership_paused",
+                    "Local acquisition yielded to another ownership lease")
+                self._condition.notify_all()
+        # Autonomous control owns command-writing authority only; normal
+        # read-only local acquisition/Viewer measurements continue serialized
+        # through the gateway and are not paused by this lease.
         self._emit("ownership_acquired_for_control", "info", {
             "mode": mode, "owner_id": owner_id, "ttl_s": float(ttl_s),
             "reason": reason, "write_authority": False,
+            "local_acquisition_continues": mode == AUTONOMOUS_CONTROL,
         })
         status = self.ownership.status()
         status["handover"] = {
             "mode": mode, "owner_id": owner_id,
-            "local_acquisition_yielded": True,
+            "local_acquisition_yielded": mode != AUTONOMOUS_CONTROL,
+            "local_acquisition_continues": mode == AUTONOMOUS_CONTROL,
             "lease": lease,
         }
         return status

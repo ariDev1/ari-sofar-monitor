@@ -17,8 +17,13 @@ from aiohttp import web
 
 from .channels import GatewayChannelManager, GatewayChannelManagerClosed
 from .config import GatewayConfig, GatewayConfigurationError
+from .ownership import CommandOwnershipError, CommandOwnershipStore
 from .security import TokenFileError, load_owner_only_token
 from .protocol import (
+    COMMAND_OWNERSHIP_ACQUIRE_ENDPOINT,
+    COMMAND_OWNERSHIP_RELEASE_ENDPOINT,
+    COMMAND_OWNERSHIP_REVOKE_ENDPOINT,
+    COMMAND_OWNERSHIP_STATUS_ENDPOINT,
     ERROR_RESPONSE_STATUS,
     PROTOCOL_VERSION,
     READ_ENDPOINT,
@@ -30,6 +35,9 @@ from .protocol import (
     failure_envelope,
     payload_fingerprint,
     success_envelope,
+    validate_command_ownership_acquire_request,
+    validate_command_ownership_release_request,
+    validate_command_ownership_revoke_request,
     validate_command_readback_request,
     validate_command_write_request,
     validate_request,
@@ -175,7 +183,9 @@ def _status_for_envelope(envelope: dict) -> int:
 def create_gateway_app(config: GatewayConfig, *, token: str | None = None,
                        command_token: str | None = None,
                        channel_manager: GatewayChannelManager | None = None,
-                       serial_factories: dict | None = None) -> web.Application:
+                       serial_factories: dict | None = None,
+                       ownership_store: CommandOwnershipStore | None = None
+                       ) -> web.Application:
     if config.server.protocol_version != PROTOCOL_VERSION:
         raise GatewayConfigurationError("Unsupported gateway protocol version")
     auth_token = token if token is not None else load_gateway_token(config.server.token_file)
@@ -195,6 +205,7 @@ def create_gateway_app(config: GatewayConfig, *, token: str | None = None,
     gateway_session_id = __import__("uuid").uuid4().hex
     manager = channel_manager or GatewayChannelManager(
         config, serial_factories=serial_factories)
+    command_ownership = ownership_store or CommandOwnershipStore()
     registry = RequestRegistry(
         ttl_s=config.server.duplicate_cache_ttl_s,
         max_entries=config.server.duplicate_cache_max_entries)
@@ -228,6 +239,12 @@ def create_gateway_app(config: GatewayConfig, *, token: str | None = None,
     app = web.Application(client_max_size=config.server.max_request_bytes)
 
     def failure_response(*, request_id, category, message, status=None, **extra):
+        if category.startswith("command_ownership_"):
+            extra.setdefault("physical_transmission", False)
+            extra.setdefault("serial_transmission", False)
+            extra.setdefault("outcome_unknown", False)
+            extra.setdefault("write_acknowledged", False)
+            extra.setdefault("outcome", "not_transmitted")
         envelope = failure_envelope(
             request_id=request_id,
             gateway_session_id=gateway_session_id,
@@ -329,7 +346,7 @@ def create_gateway_app(config: GatewayConfig, *, token: str | None = None,
                 request_id=None, category="invalid_json",
                 message="Request body must be valid UTF-8 JSON")
 
-    def command_identity_failure(request_payload, parsed):
+    def command_identity_failure(request_payload, parsed, *, require_rule=True):
         if command_config is None:
             return ("command_not_configured",
                     "Gateway command endpoint is not configured")
@@ -348,11 +365,19 @@ def create_gateway_app(config: GatewayConfig, *, token: str | None = None,
         for key, expected, category, message in checks:
             if parsed.get(key) != expected:
                 return category, message
-        if command_config.rule_for(parsed.get("register_address"),
-                                   parsed.get("quantity")) is None:
+        if require_rule and command_config.rule_for(
+                parsed.get("register_address"),
+                parsed.get("quantity")) is None:
             return ("register_not_allowed",
                     "Register/width is outside the exact command allowlist")
         return None
+
+    def validate_command_ownership(parsed):
+        return command_ownership.validate(
+            ownership=parsed.get("ownership"),
+            channel=parsed["channel"], slave_id=parsed["slave_id"],
+            device_id=parsed["device_id"], firmware=parsed["firmware"],
+            protocol_version=parsed["protocol_version"])
 
     def command_rule_for(parsed):
         if command_config is None:
@@ -443,7 +468,9 @@ def create_gateway_app(config: GatewayConfig, *, token: str | None = None,
                             channel_id=request_payload["channel"],
                             slave_id=request_payload["slave_id"],
                             register_address=request_payload["register_address"],
-                            quantity=request_payload["quantity"]))
+                            quantity=request_payload["quantity"],
+                            ownership_validator=lambda: validate_command_ownership(
+                                request_payload)))
                 else:
                     rule = command_config.rule_for(
                         request_payload["register_address"],
@@ -456,7 +483,9 @@ def create_gateway_app(config: GatewayConfig, *, token: str | None = None,
                             function_code=request_payload["function_code"],
                             words=request_payload["words"],
                             readback_address=rule.register_address,
-                            readback_quantity=rule.width))
+                            readback_quantity=rule.width,
+                            ownership_validator=lambda: validate_command_ownership(
+                                request_payload)))
             except GatewayChannelManagerClosed:
                 envelope = failure_envelope(
                     request_id=key, gateway_session_id=gateway_session_id,
@@ -522,6 +551,11 @@ def create_gateway_app(config: GatewayConfig, *, token: str | None = None,
             return failure_response(
                 request_id=payload["request_id"], category=identity[0],
                 message=identity[1])
+        ownership_error = validate_command_ownership(payload)
+        if ownership_error is not None:
+            return failure_response(
+                request_id=payload["request_id"], category=ownership_error[0],
+                message=ownership_error[1])
         if not limiter.allow(request.remote or "unknown"):
             return failure_response(
                 request_id=payload["request_id"], category="rate_limited",
@@ -625,6 +659,11 @@ def create_gateway_app(config: GatewayConfig, *, token: str | None = None,
             return failure_response(
                 request_id=payload["request_id"], category="value_not_allowed",
                 message=message)
+        ownership_error = validate_command_ownership(payload)
+        if ownership_error is not None:
+            return failure_response(
+                request_id=payload["request_id"], category=ownership_error[0],
+                message=ownership_error[1])
         if not limiter.allow(request.remote or "unknown"):
             return failure_response(
                 request_id=payload["request_id"], category="rate_limited",
@@ -690,6 +729,212 @@ def create_gateway_app(config: GatewayConfig, *, token: str | None = None,
                 outcome_unknown=True, write_acknowledged=False,
                 operation="write")
             return web.json_response(envelope, status=504)
+
+    async def command_ownership_acquire(request: web.Request):
+        if command_config is None:
+            return failure_response(
+                request_id=None, category="command_not_configured",
+                message="Gateway command endpoint is not configured")
+        denied = check_command_client_and_auth(request)
+        if denied is not None:
+            return denied
+        if manager._closed:
+            return failure_response(
+                request_id=None, category="gateway_busy",
+                message="Gateway is shutting down")
+        raw_payload, error = await read_json_body(request)
+        if error is not None:
+            return error
+        try:
+            payload = validate_command_ownership_acquire_request(raw_payload)
+        except GatewayProtocolError as exc:
+            return failure_response(
+                request_id=exc.request_id, category=exc.category,
+                message=str(exc))
+        identity = command_identity_failure(payload, payload, require_rule=False)
+        if identity is not None:
+            return failure_response(
+                request_id=payload["request_id"], category=identity[0],
+                message=identity[1])
+        if not limiter.allow(request.remote or "unknown"):
+            return failure_response(
+                request_id=payload["request_id"], category="rate_limited",
+                message="Gateway rate limit exceeded")
+        try:
+            lease, renewed = command_ownership.acquire(
+                channel=payload["channel"], slave_id=payload["slave_id"],
+                device_id=payload["device_id"], firmware=payload["firmware"],
+                protocol_version=payload["protocol_version"],
+                mode=payload["mode"], owner_id=payload["owner_id"],
+                ttl_s=payload["ttl_s"], reason=payload.get("reason"))
+        except CommandOwnershipError as exc:
+            return failure_response(
+                request_id=payload["request_id"], category=exc.category,
+                message=str(exc))
+        envelope = {
+            "protocol": PROTOCOL_VERSION,
+            "request_id": payload["request_id"],
+            "gateway_session_id": gateway_session_id,
+            "request_status": "success",
+            "operation": "ownership_acquire",
+            "device_id": payload["device_id"],
+            "firmware": payload["firmware"],
+            "protocol_version": payload["protocol_version"],
+            "channel": payload["channel"],
+            "slave_id": payload["slave_id"],
+            "ownership": lease,
+            "renewed": bool(renewed),
+            "physical_transmission": False,
+        }
+        _LOGGER.info(
+            "event=gateway_command_ownership_acquired lease_id=%s channel=%s "
+            "mode=%s owner=%s ttl_s=%s renewed=%s",
+            lease["lease_id"], payload["channel"], payload["mode"],
+            payload["owner_id"], payload["ttl_s"], renewed)
+        return web.json_response(envelope, status=200)
+
+    async def command_ownership_release(request: web.Request):
+        if command_config is None:
+            return failure_response(
+                request_id=None, category="command_not_configured",
+                message="Gateway command endpoint is not configured")
+        denied = check_command_client_and_auth(request)
+        if denied is not None:
+            return denied
+        if manager._closed:
+            return failure_response(
+                request_id=None, category="gateway_busy",
+                message="Gateway is shutting down")
+        raw_payload, error = await read_json_body(request)
+        if error is not None:
+            return error
+        try:
+            payload = validate_command_ownership_release_request(raw_payload)
+        except GatewayProtocolError as exc:
+            return failure_response(
+                request_id=exc.request_id, category=exc.category,
+                message=str(exc))
+        identity = command_identity_failure(payload, payload, require_rule=False)
+        if identity is not None:
+            return failure_response(
+                request_id=payload["request_id"], category=identity[0],
+                message=identity[1])
+        if not limiter.allow(request.remote or "unknown"):
+            return failure_response(
+                request_id=payload["request_id"], category="rate_limited",
+                message="Gateway rate limit exceeded")
+        try:
+            released = command_ownership.release(
+                channel=payload["channel"], lease_id=payload["lease_id"],
+                owner_id=payload["owner_id"], mode=payload["mode"],
+                reason=payload.get("reason"))
+        except CommandOwnershipError as exc:
+            return failure_response(
+                request_id=payload["request_id"], category=exc.category,
+                message=str(exc))
+        envelope = {
+            "protocol": PROTOCOL_VERSION,
+            "request_id": payload["request_id"],
+            "gateway_session_id": gateway_session_id,
+            "request_status": "success",
+            "operation": "ownership_release",
+            "device_id": payload["device_id"],
+            "firmware": payload["firmware"],
+            "protocol_version": payload["protocol_version"],
+            "channel": payload["channel"],
+            "slave_id": payload["slave_id"],
+            "ownership": released,
+            "physical_transmission": False,
+        }
+        _LOGGER.info(
+            "event=gateway_command_ownership_released lease_id=%s channel=%s "
+            "mode=%s owner=%s",
+            payload["lease_id"], payload["channel"], payload["mode"],
+            payload["owner_id"])
+        return web.json_response(envelope, status=200)
+
+    async def command_ownership_revoke(request: web.Request):
+        if command_config is None:
+            return failure_response(
+                request_id=None, category="command_not_configured",
+                message="Gateway command endpoint is not configured")
+        denied = check_command_client_and_auth(request)
+        if denied is not None:
+            return denied
+        if manager._closed:
+            return failure_response(
+                request_id=None, category="gateway_busy",
+                message="Gateway is shutting down")
+        raw_payload, error = await read_json_body(request)
+        if error is not None:
+            return error
+        try:
+            payload = validate_command_ownership_revoke_request(raw_payload)
+        except GatewayProtocolError as exc:
+            return failure_response(
+                request_id=exc.request_id, category=exc.category,
+                message=str(exc))
+        identity = command_identity_failure(payload, payload, require_rule=False)
+        if identity is not None:
+            return failure_response(
+                request_id=payload["request_id"], category=identity[0],
+                message=identity[1])
+        if not limiter.allow(request.remote or "unknown"):
+            return failure_response(
+                request_id=payload["request_id"], category="rate_limited",
+                message="Gateway rate limit exceeded")
+        try:
+            revoked = command_ownership.revoke(
+                channel=payload["channel"], lease_id=payload["lease_id"],
+                reason=payload.get("reason"))
+        except CommandOwnershipError as exc:
+            return failure_response(
+                request_id=payload["request_id"], category=exc.category,
+                message=str(exc))
+        envelope = {
+            "protocol": PROTOCOL_VERSION,
+            "request_id": payload["request_id"],
+            "gateway_session_id": gateway_session_id,
+            "request_status": "success",
+            "operation": "ownership_revoke",
+            "device_id": payload["device_id"],
+            "firmware": payload["firmware"],
+            "protocol_version": payload["protocol_version"],
+            "channel": payload["channel"],
+            "slave_id": payload["slave_id"],
+            "ownership": revoked,
+            "physical_transmission": False,
+        }
+        _LOGGER.info(
+            "event=gateway_command_ownership_revoked lease_id=%s channel=%s",
+            payload["lease_id"], payload["channel"])
+        return web.json_response(envelope, status=200)
+
+    async def command_ownership_status(request: web.Request):
+        if command_config is None:
+            return failure_response(
+                request_id=None, category="command_not_configured",
+                message="Gateway command endpoint is not configured")
+        denied = check_command_client_and_auth(request)
+        if denied is not None:
+            return denied
+        if not limiter.allow(request.remote or "unknown"):
+            return failure_response(
+                request_id=None, category="rate_limited",
+                message="Gateway rate limit exceeded")
+        return web.json_response({
+            "protocol": PROTOCOL_VERSION,
+            "gateway_session_id": gateway_session_id,
+            "request_status": "success",
+            "operation": "ownership_status",
+            "device_id": command_config.device_id,
+            "firmware": command_config.firmware,
+            "protocol_version": command_config.protocol_version,
+            "channel": command_config.channel,
+            "slave_id": command_config.slave_id,
+            "ownership": command_ownership.status(),
+            "physical_transmission": False,
+        }, status=200)
 
     async def execute_and_cache(request_payload: dict, channel_id: str):
         key = request_payload["request_id"]
@@ -875,6 +1120,7 @@ def create_gateway_app(config: GatewayConfig, *, token: str | None = None,
                 "rules": [rule.to_public_dict()
                           for rule in command_config.rules],
                 "registry": command_registry.snapshot(),
+                "ownership": command_ownership.status(),
             } if command_config is not None else {"configured": False}),
             "note": ("Gateway health/status does not initiate physical inverter "
                      "register reads; a reachable gateway does not prove inverter "
@@ -887,6 +1133,14 @@ def create_gateway_app(config: GatewayConfig, *, token: str | None = None,
     if command_config is not None:
         app.router.add_post(READBACK_ENDPOINT, command_readback)
         app.router.add_post(WRITE_ENDPOINT, command_write)
+        app.router.add_get(COMMAND_OWNERSHIP_STATUS_ENDPOINT,
+                           command_ownership_status)
+        app.router.add_post(COMMAND_OWNERSHIP_ACQUIRE_ENDPOINT,
+                            command_ownership_acquire)
+        app.router.add_post(COMMAND_OWNERSHIP_RELEASE_ENDPOINT,
+                            command_ownership_release)
+        app.router.add_post(COMMAND_OWNERSHIP_REVOKE_ENDPOINT,
+                            command_ownership_revoke)
 
     async def cleanup(_app):
         # Stop accepting work first, wait for bounded in-flight serial operations

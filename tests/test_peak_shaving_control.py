@@ -361,7 +361,9 @@ def test_peak_shaving_gateway_config_and_device_acceptance_validation(tmp_path):
 
     # Gateway endpoint accepts the exact block and rejects out-of-bounds values.
     from ari_sofar.gateway.server import create_gateway_app
-    from ari_sofar.gateway.protocol import PROTOCOL_VERSION, WRITE_ENDPOINT
+    from ari_sofar.gateway.protocol import (
+        COMMAND_OWNERSHIP_ACQUIRE_ENDPOINT, PROTOCOL_VERSION, WRITE_ENDPOINT,
+    )
     import threading
     import time
     fake_serial = CommandSerial()
@@ -394,6 +396,19 @@ def test_peak_shaving_gateway_config_and_device_acceptance_validation(tmp_path):
         "channel": "inverter_1", "slave_id": 1,
         "register_address": 0x1130, "quantity": 4, "function_code": 16,
     }
+    status, owned = _http(
+        ready["port"], "POST", COMMAND_OWNERSHIP_ACQUIRE_ENDPOINT,
+        token="write-token",
+        body={"protocol": PROTOCOL_VERSION, "request_id": "peak-own-1",
+              "device_id": "inverter_home", "firmware": "V120005",
+              "protocol_version": "01.36", "channel": "inverter_1",
+              "slave_id": 1, "mode": "manual_control",
+              "owner_id": "peak-test-owner", "ttl_s": 120.0})
+    assert status == 200
+    lease = owned["ownership"]
+    base["ownership"] = {"lease_id": lease["lease_id"],
+                         "owner_id": lease["owner_id"],
+                         "mode": lease["mode"]}
     try:
         status, envelope = _http(
             ready["port"], "POST", WRITE_ENDPOINT, token="write-token",

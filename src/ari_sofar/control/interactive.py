@@ -8665,6 +8665,42 @@ class InteractiveControlManager:
             except Exception:
                 pass
 
+    def _acquire_gateway_command_ownership(self, client, device, session,
+                                           reason: str):
+        acquire = getattr(client, "acquire_ownership", None)
+        if not callable(acquire):
+            # Injected synthetic clients without ownership endpoints retain
+            # their legacy unit-test contract.
+            return None
+        session_id = (session or {}).get("session_id") or getattr(
+            device, "id", "manual")
+        owner_id = (
+            f"viewer-manual-control-gateway:{session_id}:"
+            f"{uuid.uuid4().hex[:8]}")
+        try:
+            result = acquire(
+                owner_id=owner_id, mode="manual_control", ttl_s=120.0,
+                reason=reason)
+        except Exception as exc:
+            raise PhysicalCommandError(
+                f"Gateway command ownership handover failed: {exc}") from exc
+        return {
+            "client": client, "mode": "manual_control",
+            "owner_id": owner_id, "result": result,
+        }
+
+    def _release_gateway_command_ownership(self, ownership) -> None:
+        if not isinstance(ownership, Mapping):
+            return
+        client = ownership.get("client")
+        release = getattr(client, "release_ownership", None)
+        if not callable(release):
+            return
+        try:
+            release(reason="manual control command complete")
+        except Exception:
+            pass
+
     @staticmethod
     def _fsync_directory(path: Path) -> None:
         """Persist a rename/replace directory entry where supported."""
@@ -10551,9 +10587,14 @@ class InteractiveControlManager:
         gate_released = False
         channel_lock_released = False
         local_handover = None
+        command_ownership = None
 
         def release_gate():
             nonlocal gate_released, channel_lock_released, local_handover
+            nonlocal command_ownership
+            if command_ownership is not None:
+                self._release_gateway_command_ownership(command_ownership)
+                command_ownership = None
             if local_handover is not None:
                 try:
                     self._release_local_ownership(local_handover)
@@ -10608,6 +10649,32 @@ class InteractiveControlManager:
                     {"mode": local_handover.get("mode"),
                      "owner_id": local_handover.get("owner_id"),
                      "local_acquisition_yielded": True})
+            # Independent gateway command ownership is acquired before any
+            # pre-write command readback and released after command readback.
+            ownership_started = time.perf_counter()
+            try:
+                command_ownership = self._acquire_gateway_command_ownership(
+                    client, device, session,
+                    "manual Inverter Control physical command")
+            except PhysicalCommandError as exc:
+                if timing is not None:
+                    timing["gateway_command_ownership_handover_s"] = round(
+                        time.perf_counter() - ownership_started, 3)
+                release_gate()
+                return refused(
+                    "REFUSED_GATEWAY_COMMAND_OWNERSHIP",
+                    "gateway_command_ownership_handover_failed", str(exc),
+                    blockers=[{"code": "gateway_command_ownership_handover_failed",
+                               "detail": str(exc)}],
+                    preflight=preflight,
+                    extra={"recovery_wait": recovery_wait_info})
+            if timing is not None:
+                timing["gateway_command_ownership_handover_s"] = round(
+                    time.perf_counter() - ownership_started, 3)
+                timing["gateway_command_ownership"] = (
+                    None if command_ownership is None else
+                    {"mode": command_ownership.get("mode"),
+                     "owner_id": command_ownership.get("owner_id")})
             # Fresh live readback immediately before transmission. No write yet.
             progress.stage("Reading current register values")
             pre_readback_started = time.perf_counter()
@@ -12049,9 +12116,14 @@ class InteractiveControlManager:
         gate_released = False
         channel_lock_released = False
         local_handover = None
+        command_ownership = None
 
         def release_gate():
             nonlocal gate_released, channel_lock_released, local_handover
+            nonlocal command_ownership
+            if command_ownership is not None:
+                self._release_gateway_command_ownership(command_ownership)
+                command_ownership = None
             if local_handover is not None:
                 try:
                     self._release_local_ownership(local_handover)
@@ -12077,6 +12149,17 @@ class InteractiveControlManager:
                 return {
                     "attempted": True, "reconciled": False,
                     "error_category": "local_acquisition_ownership_handover_failed",
+                    "error_message": str(exc), "entries": [],
+                    "no_automatic_retry": True,
+                }
+            try:
+                command_ownership = self._acquire_gateway_command_ownership(
+                    client, device, session,
+                    "manual read-only uncertain-write reconciliation")
+            except PhysicalCommandError as exc:
+                return {
+                    "attempted": True, "reconciled": False,
+                    "error_category": "gateway_command_ownership_handover_failed",
                     "error_message": str(exc), "entries": [],
                     "no_automatic_retry": True,
                 }

@@ -55,6 +55,7 @@ class GatewayChannel:
             "command_readback_requests": 0,
             "command_readback_successful": 0,
             "command_readback_failed": 0,
+            "command_ownership_rejections": 0,
         }
 
     def _timing_base(self, *, serial_call_ms: float | None = None,
@@ -403,8 +404,28 @@ class GatewayChannel:
                 self.config.recovery_window_s, RECOVERY_WINDOW_S)
         return quarantined
 
+    @staticmethod
+    def _ownership_rejection(validator):
+        if not callable(validator):
+            return None
+        try:
+            rejected = validator()
+        except Exception as exc:  # noqa: BLE001 - fail closed
+            return ("command_ownership_invalid",
+                    f"Command ownership validation failed: {type(exc).__name__}")
+        if rejected is None:
+            return None
+        if isinstance(rejected, tuple) and rejected:
+            category = str(rejected[0] or "command_ownership_invalid")
+            message = (str(rejected[1]) if len(rejected) > 1 and rejected[1]
+                       else "Command ownership validation rejected the request")
+            return category, message
+        return ("command_ownership_invalid",
+                "Command ownership validation rejected the request")
+
     def execute_command_readback(self, *, slave_id: int,
-                                 register_address: int, quantity: int) -> dict:
+                                 register_address: int, quantity: int,
+                                 ownership_validator=None) -> dict:
         started = time.monotonic()
         invalid = self._validate_command_request(
             slave_id=slave_id, register_address=register_address, width=quantity)
@@ -427,11 +448,23 @@ class GatewayChannel:
             common = self._command_common_failure(started, wait_ms, operation="readback")
             if common is not None:
                 return common
-            with self._state_lock:
-                self.statistics["command_readback_requests"] += 1
             try:
                 if self._transport is None:
                     self._transport = self._new_transport()
+                # Ownership is validated immediately before physical dispatch,
+                # under the exclusive channel lock.
+                rejected = self._ownership_rejection(ownership_validator)
+                if rejected is not None:
+                    category, message = rejected
+                    with self._state_lock:
+                        self.statistics["command_ownership_rejections"] += 1
+                    return self._command_failure(
+                        category, message,
+                        timing=self._timing_base(
+                            channel_wait_ms=wait_ms,
+                            processing_ms=(time.monotonic() - started) * 1000.0))
+                with self._state_lock:
+                    self.statistics["command_readback_requests"] += 1
                 serial_started = time.monotonic()
                 words = self._transport.read_holding_registers(register_address, quantity)
             except Exception as exc:
@@ -481,7 +514,8 @@ class GatewayChannel:
     def execute_command_write(self, *, slave_id: int, register_address: int,
                               function_code: int, words: list[int],
                               readback_address: int,
-                              readback_quantity: int = 1) -> dict:
+                              readback_quantity: int = 1,
+                              ownership_validator=None) -> dict:
         started = time.monotonic()
         invalid = self._validate_command_request(
             slave_id=slave_id, register_address=register_address,
@@ -516,12 +550,24 @@ class GatewayChannel:
             common = self._command_common_failure(started, wait_ms, operation="write")
             if common is not None:
                 return common
-            with self._state_lock:
-                self.statistics["command_write_requests"] += 1
             serial_started = time.monotonic()
             try:
                 if self._transport is None:
                     self._transport = self._new_transport()
+                # Authoritative ownership validation immediately before the
+                # physical FC16 dispatch, while holding the channel lock.
+                rejected = self._ownership_rejection(ownership_validator)
+                if rejected is not None:
+                    category, message = rejected
+                    with self._state_lock:
+                        self.statistics["command_ownership_rejections"] += 1
+                    return self._command_failure(
+                        category, message,
+                        timing=self._timing_base(
+                            channel_wait_ms=wait_ms,
+                            processing_ms=(time.monotonic() - started) * 1000.0))
+                with self._state_lock:
+                    self.statistics["command_write_requests"] += 1
                 serial_started = time.monotonic()
                 write_result = self._transport.write_multiple_registers(
                     register_address, list(words))
@@ -742,19 +788,22 @@ class GatewayChannelManager:
                                quantity=quantity)
 
     def execute_command_readback(self, *, channel_id: str, slave_id: int,
-                                 register_address: int, quantity: int) -> dict:
+                                 register_address: int, quantity: int,
+                                 ownership_validator=None) -> dict:
         if self._closed:
             raise GatewayChannelManagerClosed("Gateway channel manager is closed")
         channel = self.channels.get(channel_id)
         if channel is None:
             raise KeyError(channel_id)
         return channel.execute_command_readback(
-            slave_id=slave_id, register_address=register_address, quantity=quantity)
+            slave_id=slave_id, register_address=register_address,
+            quantity=quantity, ownership_validator=ownership_validator)
 
     def execute_command_write(self, *, channel_id: str, slave_id: int,
                               register_address: int, function_code: int,
                               words: list[int], readback_address: int,
-                              readback_quantity: int = 1) -> dict:
+                              readback_quantity: int = 1,
+                              ownership_validator=None) -> dict:
         if self._closed:
             raise GatewayChannelManagerClosed("Gateway channel manager is closed")
         channel = self.channels.get(channel_id)
@@ -764,7 +813,8 @@ class GatewayChannelManager:
             slave_id=slave_id, register_address=register_address,
             function_code=function_code, words=words,
             readback_address=readback_address,
-            readback_quantity=readback_quantity)
+            readback_quantity=readback_quantity,
+            ownership_validator=ownership_validator)
 
     def status(self) -> list[dict]:
         return [channel.status_snapshot() for channel in self.channels.values()]

@@ -8,6 +8,15 @@ READ_ENDPOINT = "/v1/read-holding-registers"
 STATUS_ENDPOINT = "/v1/status"
 READBACK_ENDPOINT = "/v1/command/readback"
 WRITE_ENDPOINT = "/v1/command/write"
+COMMAND_OWNERSHIP_ACQUIRE_ENDPOINT = "/v1/command/ownership/acquire"
+COMMAND_OWNERSHIP_RELEASE_ENDPOINT = "/v1/command/ownership/release"
+COMMAND_OWNERSHIP_REVOKE_ENDPOINT = "/v1/command/ownership/revoke"
+COMMAND_OWNERSHIP_STATUS_ENDPOINT = "/v1/command/ownership"
+
+COMMAND_OWNERSHIP_MODES = ("manual_control", "autonomous_control")
+COMMAND_OWNERSHIP_MIN_TTL_S = 0.05
+COMMAND_OWNERSHIP_MAX_TTL_S = 3600.0
+COMMAND_OWNERSHIP_DEFAULT_TTL_S = 120.0
 
 MAX_REGISTER_ADDRESS = 0xFFFF
 MAX_QUANTITY = 125
@@ -117,7 +126,7 @@ def _validate_request_id(value):
     return value
 
 
-def _validate_command_identity(payload: dict) -> dict:
+def _validate_command_identity_base(payload: dict) -> dict:
     if not isinstance(payload, dict):
         raise GatewayProtocolError("JSON object request required",
                                    category="invalid_request")
@@ -153,6 +162,12 @@ def _validate_command_identity(payload: dict) -> dict:
         raise GatewayProtocolError("slave_id must be 1..247; broadcast 0 is forbidden",
                                    category="slave_not_allowed", request_id=request_id)
     result["slave_id"] = slave_id
+    return result
+
+
+def _validate_command_identity(payload: dict) -> dict:
+    result = _validate_command_identity_base(payload)
+    request_id = result["request_id"]
     address = payload.get("register_address")
     if isinstance(address, bool) or not isinstance(address, int) or \
             not 0 <= address <= MAX_REGISTER_ADDRESS:
@@ -170,20 +185,65 @@ def _validate_command_identity(payload: dict) -> dict:
     return result
 
 
+def _bounded_printable(value, name: str, *, request_id: str,
+                       limit: int = MAX_REQUEST_ID_LENGTH) -> str:
+    if (not isinstance(value, str) or not value.strip()
+            or len(value) > limit
+            or any(ord(char) < 32 or ord(char) > 126 for char in value)):
+        raise GatewayProtocolError(
+            f"{name} must be a bounded printable string",
+            category="invalid_request", request_id=request_id)
+    return value
+
+
+def _validate_command_ownership_block(payload: dict, request_id: str) -> dict:
+    if "ownership" not in payload:
+        raise GatewayProtocolError(
+            "Command ownership lease is required",
+            category="command_ownership_required", request_id=request_id)
+    value = payload.get("ownership")
+    if not isinstance(value, dict):
+        raise GatewayProtocolError(
+            "ownership must be a JSON object",
+            category="invalid_request", request_id=request_id)
+    allowed = {"lease_id", "owner_id", "mode"}
+    extra = sorted(set(value) - allowed)
+    missing = sorted(allowed - set(value))
+    if extra or missing:
+        raise GatewayProtocolError(
+            "ownership must contain exactly lease_id, owner_id and mode"
+            + (f"; unsupported: {', '.join(extra)}" if extra else "")
+            + (f"; missing: {', '.join(missing)}" if missing else ""),
+            category="invalid_request", request_id=request_id)
+    lease_id = _bounded_printable(value["lease_id"], "ownership.lease_id",
+                                  request_id=request_id)
+    owner_id = _bounded_printable(value["owner_id"], "ownership.owner_id",
+                                  request_id=request_id)
+    mode = value["mode"]
+    if mode not in COMMAND_OWNERSHIP_MODES:
+        raise GatewayProtocolError(
+            "ownership.mode must be manual_control or autonomous_control",
+            category="command_ownership_mismatch", request_id=request_id)
+    return {"lease_id": lease_id, "owner_id": owner_id, "mode": mode}
+
+
 def validate_command_readback_request(payload) -> dict:
     if not isinstance(payload, dict):
         raise GatewayProtocolError("JSON object request required",
                                    category="invalid_request")
     allowed = {"protocol", "request_id", "device_id", "firmware",
                "protocol_version", "channel", "slave_id", "register_address",
-               "quantity"}
+               "quantity", "ownership"}
     extra = sorted(set(payload) - allowed)
     if extra:
         raise GatewayProtocolError("Unsupported request field(s): " + ", ".join(extra),
                                    category="invalid_request",
                                    request_id=payload.get("request_id")
                                    if isinstance(payload.get("request_id"), str) else None)
-    return _validate_command_identity(payload)
+    result = _validate_command_identity(payload)
+    result["ownership"] = _validate_command_ownership_block(
+        payload, result["request_id"])
+    return result
 
 
 def validate_command_write_request(payload) -> dict:
@@ -192,7 +252,7 @@ def validate_command_write_request(payload) -> dict:
                                    category="invalid_request")
     allowed = {"protocol", "request_id", "nonce", "device_id", "firmware",
                "protocol_version", "channel", "slave_id", "register_address",
-               "quantity", "function_code", "words"}
+               "quantity", "function_code", "words", "ownership"}
     extra = sorted(set(payload) - allowed)
     if extra:
         raise GatewayProtocolError("Unsupported request field(s): " + ", ".join(extra),
@@ -200,6 +260,8 @@ def validate_command_write_request(payload) -> dict:
                                    request_id=payload.get("request_id")
                                    if isinstance(payload.get("request_id"), str) else None)
     result = _validate_command_identity(payload)
+    result["ownership"] = _validate_command_ownership_block(
+        payload, result["request_id"])
     nonce = payload.get("nonce")
     if (not isinstance(nonce, str) or not nonce.strip() or len(nonce) > MAX_REQUEST_ID_LENGTH
             or any(ord(char) < 32 or ord(char) > 126 for char in nonce)):
@@ -224,6 +286,106 @@ def validate_command_write_request(payload) -> dict:
     return result
 
 
+def validate_command_ownership_acquire_request(payload) -> dict:
+    if not isinstance(payload, dict):
+        raise GatewayProtocolError("JSON object request required",
+                                   category="invalid_request")
+    allowed = {"protocol", "request_id", "device_id", "firmware",
+               "protocol_version", "channel", "slave_id", "mode", "owner_id",
+               "ttl_s", "reason"}
+    extra = sorted(set(payload) - allowed)
+    if extra:
+        raise GatewayProtocolError(
+            "Unsupported request field(s): " + ", ".join(extra),
+            category="invalid_request",
+            request_id=payload.get("request_id")
+            if isinstance(payload.get("request_id"), str) else None)
+    result = _validate_command_identity_base(payload)
+    request_id = result["request_id"]
+    mode = payload.get("mode")
+    if mode not in COMMAND_OWNERSHIP_MODES:
+        raise GatewayProtocolError(
+            "mode must be manual_control or autonomous_control",
+            category="invalid_request", request_id=request_id)
+    owner_id = _bounded_printable(payload.get("owner_id"), "owner_id",
+                                  request_id=request_id)
+    ttl_s = payload.get("ttl_s", COMMAND_OWNERSHIP_DEFAULT_TTL_S)
+    if (isinstance(ttl_s, bool) or not isinstance(ttl_s, (int, float)) or
+            not (COMMAND_OWNERSHIP_MIN_TTL_S <= float(ttl_s) <=
+                 COMMAND_OWNERSHIP_MAX_TTL_S)):
+        raise GatewayProtocolError(
+            "ttl_s must be a finite number in "
+            f"{COMMAND_OWNERSHIP_MIN_TTL_S:g}..{COMMAND_OWNERSHIP_MAX_TTL_S:g} s",
+            category="invalid_request", request_id=request_id)
+    reason = payload.get("reason")
+    if reason is not None:
+        reason = _bounded_printable(reason, "reason", request_id=request_id,
+                                    limit=256)
+    result.update({"mode": mode, "owner_id": owner_id,
+                   "ttl_s": float(ttl_s), "reason": reason})
+    return result
+
+
+def validate_command_ownership_release_request(payload) -> dict:
+    if not isinstance(payload, dict):
+        raise GatewayProtocolError("JSON object request required",
+                                   category="invalid_request")
+    allowed = {"protocol", "request_id", "device_id", "firmware",
+               "protocol_version", "channel", "slave_id", "lease_id",
+               "owner_id", "mode", "reason"}
+    extra = sorted(set(payload) - allowed)
+    if extra:
+        raise GatewayProtocolError(
+            "Unsupported request field(s): " + ", ".join(extra),
+            category="invalid_request",
+            request_id=payload.get("request_id")
+            if isinstance(payload.get("request_id"), str) else None)
+    result = _validate_command_identity_base(payload)
+    request_id = result["request_id"]
+    lease_id = _bounded_printable(payload.get("lease_id"), "lease_id",
+                                  request_id=request_id)
+    owner_id = _bounded_printable(payload.get("owner_id"), "owner_id",
+                                  request_id=request_id)
+    mode = payload.get("mode")
+    if mode not in COMMAND_OWNERSHIP_MODES:
+        raise GatewayProtocolError(
+            "mode must be manual_control or autonomous_control",
+            category="invalid_request", request_id=request_id)
+    reason = payload.get("reason")
+    if reason is not None:
+        reason = _bounded_printable(reason, "reason", request_id=request_id,
+                                    limit=256)
+    result.update({"lease_id": lease_id, "owner_id": owner_id, "mode": mode,
+                   "reason": reason})
+    return result
+
+
+def validate_command_ownership_revoke_request(payload) -> dict:
+    if not isinstance(payload, dict):
+        raise GatewayProtocolError("JSON object request required",
+                                   category="invalid_request")
+    allowed = {"protocol", "request_id", "device_id", "firmware",
+               "protocol_version", "channel", "slave_id", "lease_id",
+               "reason"}
+    extra = sorted(set(payload) - allowed)
+    if extra:
+        raise GatewayProtocolError(
+            "Unsupported request field(s): " + ", ".join(extra),
+            category="invalid_request",
+            request_id=payload.get("request_id")
+            if isinstance(payload.get("request_id"), str) else None)
+    result = _validate_command_identity_base(payload)
+    request_id = result["request_id"]
+    lease_id = _bounded_printable(payload.get("lease_id"), "lease_id",
+                                  request_id=request_id)
+    reason = payload.get("reason")
+    if reason is not None:
+        reason = _bounded_printable(reason, "reason", request_id=request_id,
+                                    limit=256)
+    result.update({"lease_id": lease_id, "reason": reason})
+    return result
+
+
 def command_payload_fingerprint(request: dict) -> str:
     keys = ("protocol", "device_id", "firmware", "protocol_version", "channel",
             "slave_id", "register_address", "quantity")
@@ -232,6 +394,10 @@ def command_payload_fingerprint(request: dict) -> str:
     canonical = "|".join(str(request[key]) for key in keys)
     if "words" in request:
         canonical += "|" + ",".join(str(word) for word in request["words"])
+    ownership = request.get("ownership")
+    if isinstance(ownership, dict):
+        canonical += "|" + "|".join(str(ownership.get(key, "")) for key in (
+            "lease_id", "owner_id", "mode"))
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
@@ -266,6 +432,13 @@ ERROR_RESPONSE_STATUS = {
     "function_not_allowed": 403,
     "replay_nonce_detected": 409,
     "gateway_internal_error": 500,
+    "command_ownership_required": 403,
+    "command_ownership_missing": 403,
+    "command_ownership_expired": 403,
+    "command_ownership_revoked": 403,
+    "command_ownership_mismatch": 403,
+    "command_ownership_invalid": 400,
+    "command_ownership_conflict": 409,
 }
 
 

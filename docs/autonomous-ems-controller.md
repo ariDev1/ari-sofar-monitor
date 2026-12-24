@@ -102,7 +102,7 @@ Invariants:
 
 | Existing component | Reuse in the controller | Boundary / caveat |
 |---|---|---|
-| `gateway/` (`server.py`, `protocol.py`, `channels.py`, `security.py`, `config.py`) | Sole serial owner, `ari-rtu-gateway/1` authenticated API, exact FC03 allowlists and exact FC16 command rules, replay protection, no retries, bounded timing | Gateway command rules already cover `0x1110/1 {0,3}` and six-word `0x1187/6`; controller must use its own credential or a separately provisioned restricted token, not a broadened endpoint. Existing coordination is partly in-process and needs a cross-process lease contract. |
+| `gateway/` (`server.py`, `protocol.py`, `channels.py`, `security.py`, `config.py`, `ownership.py`) | Sole serial owner, `ari-rtu-gateway/1` authenticated API, exact FC03 allowlists and exact FC16 command rules, replay protection, no retries, bounded timing, Phase 5B exclusive command ownership leases validated under the channel lock immediately before serial dispatch | Gateway command rules cover `0x1110/1 {0,3}` and six-word `0x1187/6`; controller uses its own credential and `autonomous_control` gateway lease, not a broadened endpoint. Normal FC03 monitoring/shared acquisition remains independent of command leases. |
 | `transport/modbus_rtu.py`, `transport/channel.py` | Serial timing, CRC, 20 ms gap, quarantine and write primitives through the gateway | Not used directly by the controller. |
 | `command/client.py`, `command/physical*.py`, `command/unbalanced_support.py` | Exact command encoding/decoding, signed high-word-first I32, Passive schedule/mode plans, value bounds, preflight evaluation, command verification records, no-retry behavior | Current client is bench-oriented/loopback and authorization-file oriented; extract reusable pure validation/planning helpers or wrap them without importing Viewer state. |
 | `command/recovery.py` | Ordered restoration model, immutable capture/digest discipline, unresolved-session reconciliation and no-blind-retry rules | Current tool is a Viewer/API operator recovery tool; controller needs its own service-owned recovery state and an explicit manual escalation path. |
@@ -220,11 +220,13 @@ directly.
 
 Preserve single ownership per inverter/channel:
 
-1. **Normal read-only monitoring** may coexist only as serialized FC03 reads
-   through the gateway, but any physical command requires exclusive control:
-   the controller acquires a durable lease, the monitor acquisition worker is
-   paused/drained (or gateway rejects normal reads while the lease is active),
-   and no second controller/session can acquire the same device.
+1. **Normal read-only monitoring** coexists as serialized FC03 reads through
+   the gateway, while any physical command requires exclusive command
+   ownership: the controller acquires the durable local-owner lease and the
+   independent Phase 5B gateway-side `autonomous_control` command lease. Normal
+   Viewer/shared-acquisition FC03 reads remain independent of that command-only
+   gateway lease; no second controller/session can acquire the command lease
+   for the same channel simultaneously.
 2. **Manual handover:** an operator clicks `Take manual control` / starts a
    Viewer control session. The controller first stops issuing writes, enters
    `PAUSED_MANUAL` and releases its control reservation; the Viewer's existing
@@ -236,12 +238,13 @@ Preserve single ownership per inverter/channel:
    state: it verifies actual mode/schedule, preflight, then applies the
    configured profile change-only under a new controller generation.
 4. **Lease behavior:** leases have bounded TTL and are renewed only while the
-   controller is alive and healthy; expiry/contention fails closed. Gateway
-   enforcement must reject command writes without the active lease and reject
-   read traffic that conflicts with an active command reservation. The exact
-   cross-process lease mechanism is a Phase 2 design/implementation decision
-   (reuse `SingleOwnerChannelCoordinator`/`ControlOwnershipRegistry` semantics,
-   not a second independent lock implementation).
+   controller is alive and healthy; expiry/contention fails closed. Phase 5B
+   implements gateway-side per-channel command leases
+   (`manual_control`/`autonomous_control`) and validates lease id, owner, mode,
+   identity and expiry inside the channel lock immediately before serial
+   command dispatch; missing/expired/revoked/mismatched leases are rejected
+   with zero transmission. See
+   [phase5b-gateway-command-ownership](phase5b-gateway-command-ownership.md).
 5. **Manual commands always win.** If the gateway detects another authorized
    command session, or an operator opens manual control, controller writes are
    refused with an ownership-conflict event; the controller never retries or

@@ -1392,19 +1392,50 @@ def recover(capture, *, base, authorization_path, audit_path, journal_path,
     journal_events = str(journal_path) + ".events.jsonl"
     _new_journal(journal_events, {"event": "recovery_started",
                                   "at": datetime.now(timezone.utc).isoformat()})
+    acquired_ownership = False
+    acquire_ownership = getattr(client, "acquire_ownership", None)
+    if callable(acquire_ownership):
+        owner_id = (
+            f"recovery-restoration:{capture['session_id']}:"
+            f"{uuid.uuid4().hex[:8]}")
+        ttl_s = min(
+            3600.0,
+            max(120.0, float(auth.max_session_duration_s) + 60.0))
+        try:
+            acquire_ownership(
+                owner_id=owner_id, mode="manual_control", ttl_s=ttl_s,
+                reason="explicit restoration recovery")
+            acquired_ownership = True
+        except Exception as exc:
+            _journal(journal_events, {
+                "event": "recovery_ownership_handover_failed",
+                "error": str(exc),
+                "error_category": getattr(exc, "category", type(exc).__name__),
+                "at": datetime.now(timezone.utc).isoformat()})
+            raise RecoveryRefused(
+                f"Gateway command ownership handover failed: {exc}") from exc
     try:
-        _recover_steps(
-            capture, base=base, audit_path=audit_path,
-            authorization_path=authorization_path, auth=auth,
-            client=client, steps=steps, expected_schedule=expected_schedule,
-            verified=verified, preflight_check=preflight_check,
-            journal_events=journal_events,
-            post_verify_steps=post_verify_steps)
-    except RecoveryRefused as exc:
-        _journal(journal_events, {
-            "event": "recovery_stopped_or_failed", "error": str(exc),
-            "at": datetime.now(timezone.utc).isoformat()})
-        raise
+        try:
+            _recover_steps(
+                capture, base=base, audit_path=audit_path,
+                authorization_path=authorization_path, auth=auth,
+                client=client, steps=steps, expected_schedule=expected_schedule,
+                verified=verified, preflight_check=preflight_check,
+                journal_events=journal_events,
+                post_verify_steps=post_verify_steps)
+        except RecoveryRefused as exc:
+            _journal(journal_events, {
+                "event": "recovery_stopped_or_failed", "error": str(exc),
+                "at": datetime.now(timezone.utc).isoformat()})
+            raise
+    finally:
+        if acquired_ownership:
+            release_ownership = getattr(client, "release_ownership", None)
+            if callable(release_ownership):
+                try:
+                    release_ownership(reason="restoration recovery finished")
+                except Exception:
+                    pass
     _journal(journal_events, {"event": "restoration_physically_verified",
                               "at": datetime.now(timezone.utc).isoformat()})
     retained_candidate = {

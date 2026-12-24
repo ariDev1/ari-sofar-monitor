@@ -62,10 +62,13 @@ mode and six-word schedule rules; one request is attempted per call with no
 retry and no generic write API. The current production gateway already
 enforces exact command rules, authentication and single serial transaction
 ownership; the controller adds the durable `autonomous_control` local-owner
-lease shared with manual Inverter Control and local acquisition. An
-independent gateway-side command-lease rejection check remains a commissioning
-requirement before unattended enablement, because the deployed gateway does
-not yet validate the controller's ownership lease inside the command handler.
+lease shared with manual Inverter Control and local acquisition. Phase 5B
+(offline, not deployed) adds independent gateway-side command ownership lease
+enforcement for both manual and autonomous commands, validated again inside
+the channel lock immediately before physical dispatch; see
+[phase5b-gateway-command-ownership](phase5b-gateway-command-ownership.md).
+Deployment/verification of the updated gateway remains a commissioning
+requirement before unattended enablement.
 
 ## BMS alarm bit 28 investigation
 
@@ -132,9 +135,10 @@ Controller behavior:
    versus RAM-only schedule and the recovery reapplication behavior.
 4. Decide whether independent electrical/PCC feedback is required in addition
    to readback verification before declaring the electrical operating point.
-5. Add and verify an independent gateway-side command-ownership lease/refusal
-   contract (the deployed gateway currently enforces per-transaction serial
-   exclusion and exact rules, not the controller lease itself).
+5. Deploy and verify the Phase 5B independent gateway-side command-ownership
+   lease/refusal contract with the configured gateway (offline implementation
+   and focused synthetic validation exist; the currently deployed gateway
+   does not yet run this code).
 6. Provision separate owner-only autonomous authorization/write credentials
    and verify gateway exact rules/identities before any deployment; until then
    keep execution disabled.
