@@ -303,10 +303,15 @@ def test_apply_missing_review_binding_is_refused_without_write_browser(
             page.route("**/control/apply", strip_binding)
             _apply_control(page)
             page.wait_for_function(
-                """() => /Command refused|review|Session or review/i.test(
-                    document.getElementById('control-message')?.textContent || '')""",
+                """() => {
+                    const text = document.getElementById('control-message')
+                        ?.textContent || '';
+                    return /Command refused/i.test(text) && !/reviewing/i.test(text)
+                        && /review|session/i.test(text);
+                }""",
                 timeout=10000)
             message = page.locator("#control-message").inner_text()
+            assert "Command refused" in message
             assert "review" in message.lower() or "session" in message.lower()
             assert service["fake_client"].writes == []
             with service["manager"]._lock:
