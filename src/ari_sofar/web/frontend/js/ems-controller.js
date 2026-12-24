@@ -416,8 +416,8 @@ function renderPanel() {
           : executionInfo.configured
             ? "Autonomous execution configured; not actively regulating"
             : "Monitoring only · autonomous execution not commissioned/enabled";
-  hero.append(el("div", {className: "ems-hero-sub",
-    `${executionSub} · ${execution.physical_write_capability ? "write path configured" : "no inverter write capability"}`}));
+  hero.append(el("div", {className: "ems-hero-sub"},
+    `${executionSub} · ${execution.physical_write_capability ? "write path configured" : "no inverter write capability"}`));
   host.append(hero);
 
   // Primary lifecycle actions; all fail closed when commissioning gates or
