@@ -1866,35 +1866,34 @@ def _fault_rows(queries_path: str | Path | None,
             if boundary_at is None and (start is not None or truncated):
                 boundary_at = selected[0].get("observed_at")
             if boundary_at:
-                for row in db.execute(
-                        f"""WITH ranked AS (
-                              SELECT s.snapshot_id,s.device_id,s.started_at,
-                                     b.parameter_id,b.block_id,b.raw_words_json,
-                                     COALESCE(b.response_received_at,
-                                       b.request_started_at) AS observed_at,
-                                     v.value_json,
-                                     ROW_NUMBER() OVER (
-                                       PARTITION BY s.device_id,b.parameter_id
-                                       ORDER BY COALESCE(b.response_received_at,
-                                         b.request_started_at) DESC,
-                                         b.block_id DESC) AS rn
-                              FROM auxiliary_snapshots s
-                              JOIN auxiliary_blocks b
-                                ON b.snapshot_id=s.snapshot_id
-                              JOIN auxiliary_values v ON v.block_id=b.block_id
-                              WHERE s.kind='diagnostics_fault_status'
-                                AND s.device_id IN ({placeholders})
-                                AND b.parameter_id LIKE 'fault_words%'
-                                AND b.outcome='success'
-                                AND b.raw_words_json IS NOT NULL
-                                AND v.value_json IS NOT NULL
-                                AND COALESCE(b.response_received_at,
-                                     b.request_started_at)<?)
-                            SELECT * FROM ranked WHERE rn=1""",
-                        (*ids, boundary_at)):
-                    item = dict(row)
-                    item["_boundary"] = True
-                    boundary_rows.append(item)
+                keys = sorted({
+                    (row["device_id"], row["parameter_id"])
+                    for row in selected})
+                for device_id, parameter_id in keys:
+                    row = db.execute(
+                        """SELECT s.snapshot_id,s.device_id,s.started_at,
+                                  b.parameter_id,b.block_id,b.raw_words_json,
+                                  COALESCE(b.response_received_at,
+                                    b.request_started_at) AS observed_at,
+                                  v.value_json
+                           FROM auxiliary_blocks b
+                           JOIN auxiliary_snapshots s
+                             ON s.snapshot_id=b.snapshot_id
+                           JOIN auxiliary_values v ON v.block_id=b.block_id
+                           WHERE b.parameter_id=? AND s.device_id=?
+                             AND s.kind='diagnostics_fault_status'
+                             AND b.outcome='success'
+                             AND b.raw_words_json IS NOT NULL
+                             AND v.value_json IS NOT NULL
+                             AND COALESCE(b.response_received_at,
+                                  b.request_started_at) < ?
+                           ORDER BY b.response_received_at DESC,
+                                    b.block_id DESC LIMIT 1""",
+                        (parameter_id, device_id, boundary_at)).fetchone()
+                    if row is not None:
+                        item = dict(row)
+                        item["_boundary"] = True
+                        boundary_rows.append(item)
             return boundary_rows + selected, truncated
         return selected, truncated
     except sqlite3.Error:
@@ -2111,30 +2110,29 @@ def _derive_config_events(queries_path, devices, start, end,
         if rows and (start is not None or truncated):
             boundary_at = rows[0]["observed_at"]
             if boundary_at:
-                boundary_rows = [dict(row) for row in db.execute(
-                    f"""WITH ranked AS (
-                          SELECT b.block_id,b.parameter_id,b.raw_words_json,
-                                 s.device_id,
-                                 COALESCE(b.response_received_at,
-                                   b.request_started_at) AS observed_at,
-                                 v.value_json,s.snapshot_id,
-                                 ROW_NUMBER() OVER (
-                                   PARTITION BY s.device_id,b.parameter_id
-                                   ORDER BY COALESCE(b.response_received_at,
-                                     b.request_started_at) DESC,
-                                     b.block_id DESC) AS rn
-                          FROM auxiliary_snapshots s
-                          JOIN auxiliary_blocks b
-                            ON b.snapshot_id=s.snapshot_id
-                          JOIN auxiliary_values v ON v.block_id=b.block_id
-                          WHERE s.device_id IN ({placeholders})
-                            AND b.parameter_id IN ({param_placeholders})
-                            AND b.outcome='success'
-                            AND v.value_json IS NOT NULL
-                            AND COALESCE(b.response_received_at,
-                                 b.request_started_at)<?)
-                        SELECT * FROM ranked WHERE rn=1""",
-                    (*ids, *params, boundary_at)).fetchall()]
+                keys = sorted({
+                    (row["device_id"], row["parameter_id"]) for row in rows})
+                for device_id, parameter_id in keys:
+                    row = db.execute(
+                        """SELECT b.block_id,b.parameter_id,b.raw_words_json,
+                                  s.device_id,
+                                  COALESCE(b.response_received_at,
+                                    b.request_started_at) AS observed_at,
+                                  v.value_json,s.snapshot_id
+                           FROM auxiliary_blocks b
+                           JOIN auxiliary_snapshots s
+                             ON s.snapshot_id=b.snapshot_id
+                           JOIN auxiliary_values v ON v.block_id=b.block_id
+                           WHERE b.parameter_id=? AND s.device_id=?
+                             AND b.outcome='success'
+                             AND v.value_json IS NOT NULL
+                             AND COALESCE(b.response_received_at,
+                                  b.request_started_at) < ?
+                           ORDER BY b.response_received_at DESC,
+                                    b.block_id DESC LIMIT 1""",
+                        (parameter_id, device_id, boundary_at)).fetchone()
+                    if row is not None:
+                        boundary_rows.append(dict(row))
     except sqlite3.Error:
         rows = []
         boundary_rows = []
@@ -2258,30 +2256,31 @@ def _derive_bms_events(queries_path, devices, start, end,
         if rows and (start is not None or truncated):
             boundary_at = rows[0]["observed_at"]
             if boundary_at:
-                boundary_rows = [dict(row) for row in db.execute(
-                    f"""WITH ranked AS (
-                          SELECT b.block_id,b.parameter_id,b.outcome,b.error,
-                                 b.raw_words_json,s.device_id,s.snapshot_id,
-                                 COALESCE(b.response_received_at,
-                                   b.request_started_at) AS observed_at,
-                                 v.value_json,
-                                 ROW_NUMBER() OVER (
-                                   PARTITION BY s.device_id,b.parameter_id
-                                   ORDER BY COALESCE(b.response_received_at,
-                                     b.request_started_at) DESC,
-                                     b.block_id DESC) AS rn
-                          FROM auxiliary_snapshots s
-                          JOIN auxiliary_blocks b
-                            ON b.snapshot_id=s.snapshot_id
-                          LEFT JOIN auxiliary_values v ON v.block_id=b.block_id
-                          WHERE s.device_id IN ({placeholders})
-                            AND (b.parameter_id IN ({params})
-                                 OR s.kind IN ('diagnostics_bms',
-                                     'diagnostics_battery_limits'))
-                            AND COALESCE(b.response_received_at,
-                                 b.request_started_at)<?)
-                        SELECT * FROM ranked WHERE rn=1""",
-                    (*ids, *BMS_BLOCK_PARAMETERS, boundary_at)).fetchall()]
+                keys = sorted({
+                    (row["device_id"], row["parameter_id"]) for row in rows})
+                for device_id, parameter_id in keys:
+                    row = db.execute(
+                        """SELECT b.block_id,b.parameter_id,b.outcome,b.error,
+                                  b.raw_words_json,s.device_id,s.snapshot_id,
+                                  COALESCE(b.response_received_at,
+                                    b.request_started_at) AS observed_at,
+                                  v.value_json
+                           FROM auxiliary_blocks b
+                           JOIN auxiliary_snapshots s
+                             ON s.snapshot_id=b.snapshot_id
+                           LEFT JOIN auxiliary_values v
+                             ON v.block_id=b.block_id
+                           WHERE b.parameter_id=? AND s.device_id=?
+                             AND (b.parameter_id IN (%s)
+                                  OR s.kind IN ('diagnostics_bms',
+                                      'diagnostics_battery_limits'))
+                             AND COALESCE(b.response_received_at,
+                                  b.request_started_at) < ?
+                           ORDER BY b.response_received_at DESC,
+                                    b.block_id DESC LIMIT 1""" % params,
+                        (parameter_id, device_id, boundary_at)).fetchone()
+                    if row is not None:
+                        boundary_rows.append(dict(row))
     except sqlite3.Error:
         rows = []
         boundary_rows = []
