@@ -4106,7 +4106,14 @@ class AutonomousExecutionManager:
                 self._state["last_preflight_blockers"] = [category]
                 self._persist()
                 return self.status()
-            snapshot, read_blockers, comm_failure = self._read_fresh_snapshot()
+            # Continuous supervision uses the validated local-acquisition
+            # snapshot instead of sixteen sequential blocking on-demand reads.
+            # The snapshot reader enforces block freshness/age and remains
+            # read-only; avoiding the blocking on-demand chain keeps the
+            # background status publication fresh and protection monitoring on
+            # the configured cadence.
+            snapshot, read_blockers, comm_failure = self._read_fresh_snapshot(
+                read_client=self._readiness_read_client())
             if comm_failure:
                 self._comm_failures += 1
                 self._state["last_preflight_blockers"] = read_blockers

@@ -1245,6 +1245,79 @@ def test_supervised_post_activation_stale_snapshot_does_not_fake_manual_ownershi
         owner.close()
 
 
+def test_permanent_active_monitor_uses_snapshot_reader(tmp_path):
+    owner_dir = tmp_path / "owner"
+    owner_dir.mkdir()
+    clock = FakeClock()
+    transport = FakeReadTransport()
+    transport.words[0x1110] = 0
+    for address in range(0x1187, 0x118D):
+        transport.words[address] = 0
+    transport.words[0x9016] = 4096
+    transport.words[0x9017] = 0
+    owner, _ = _owner(owner_dir, transport, clock)
+    owner.run_cycle()
+    sim = SimulatedCommandTransport(transport.words)
+    controller_dir = tmp_path / "controller"
+    controller_dir.mkdir()
+    config_path = _write_supervised_config(
+        controller_dir, source="snapshot", snapshot_port=18082)
+    config_path.write_text(config_path.read_text().replace(
+        'mode = "supervised_commissioning"', 'mode = "permanent_autonomous"'))
+    auth_path = controller_dir / "supervised-authorization.json"
+    supervised_auth = json.loads(auth_path.read_text())
+    permanent_auth = {
+        key: supervised_auth[key] for key in (
+            "device_id", "firmware", "protocol_version", "gateway_channel",
+            "slave_id", "profile", "issued_at", "expires_at", "scopes",
+            "restoration_allowed_modes", "limits")
+    }
+    permanent_auth.update({
+        "schema": "ari_sofar_ems_controller_autonomous_authorization_v1",
+        "commissioning_gate": {
+            name: True for name in (
+                "bms_alarm_bit28_resolved",
+                "bms_protection_and_limits_verified",
+                "passive_watchdog_disabled_failure_mode_accepted",
+                "inverter_restart_behavior_verified",
+                "communication_loss_behavior_verified",
+                "controller_restart_recovery_verified",
+                "independent_electrical_shutdown_ready",
+                "operator_commissioning_approved",
+            )},
+        "max_commands": 32,
+    })
+    auth_path.write_text(json.dumps(permanent_auth))
+    config = load_controller_config(config_path)
+    owner_client = _OwnerSnapshotClient(owner)
+    snapshot_adapter = SnapshotReadClient(
+        config.snapshot, client=owner_client, clock=clock.monotonic,
+        wall_clock=clock.wall)
+    ownership = FakeOwnership()
+    controller = ShadowController(
+        config, client=snapshot_adapter,
+        execution_reader=sim, execution_writer=sim,
+        execution_ownership=ownership,
+        execution_transaction_reader=sim,
+        clock=clock.monotonic, wall_clock=clock.wall)
+    try:
+        started = controller.start_ems()
+        assert started["request_status"] == "success", started
+        clock.advance(11.0)
+        owner.run_cycle()
+        sim.reads.clear()
+        fetches_before = owner_client.fetch_count
+        monitored = controller.execution.supervise()
+        assert monitored["state"] == STATE_ACTIVE
+        assert sim.reads == []
+        assert owner_client.fetch_count > fetches_before
+        assert monitored["ownership"]["held"] is True
+        assert monitored["restoration_required"] is True
+    finally:
+        controller.close()
+        owner.close()
+
+
 def test_supervised_active_monitor_uses_snapshot_reader(
         tmp_path):
     owner_dir = tmp_path / "owner"
