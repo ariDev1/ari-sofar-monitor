@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from typing import Any, Mapping
 
 from ari_sofar.control.commands import prepare_command_plan
+from ari_sofar.device_ids import PRODUCTION_DEVICE_IDS
 from ari_sofar.control.models import (CommandType, EXECUTION_CLASSIFICATIONS)
 from ari_sofar.ems.models import I32_MAX, I32_MIN
 from ari_sofar.ems.simulator import (encode_i32, encode_passive_setpoints)
@@ -21,7 +22,6 @@ COMMAND_ENDPOINT = "/v1/command"
 COMMAND_SESSION_ENDPOINT = "/v1/command/session"
 COMMAND_STATUS_ENDPOINT = "/v1/command/status"
 EXECUTION_ENVIRONMENT = "virtual_serial_bench"
-PRODUCTION_DEVICE_IDS = frozenset({"inverter_home", "inverter_lab"})
 ALLOWED_EXECUTION_CLASSIFICATIONS = frozenset(EXECUTION_CLASSIFICATIONS)
 # Gateway grants cover the evaluated authorization interval (180-minute
 # maximum session plus 15-minute restoration allowance).

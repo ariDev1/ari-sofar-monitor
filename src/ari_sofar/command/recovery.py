@@ -41,6 +41,7 @@ from ari_sofar.command.unbalanced_support import (
 )
 from ari_sofar.command.physical import verify_physical_snapshot
 from ari_sofar.control.audit import ControlAuditStore
+from ari_sofar.device_ids import ARI_DEVICE_ID, LABOR_DEVICE_ID
 from ari_sofar.control.evidence import read_persisted_control_evidence
 from ari_sofar.control.freshness import DEFAULT_FRESHNESS_POLICY
 from ari_sofar.control.mode_evidence import apply_mode_evidence
@@ -236,11 +237,11 @@ def _capture_operating_mode_allowed_values(capture) -> tuple[int, ...]:
         original_mode == 4 or current_mode == 4 or class_b)
     device_id = str(capture.get("device_id") or "")
     firmware = capture.get("firmware") or (
-        "V120005" if device_id == "inverter_home" else
-        "V112351" if device_id == "inverter_lab" else "")
+        "V120005" if device_id == ARI_DEVICE_ID else
+        "V112351" if device_id == LABOR_DEVICE_ID else "")
     protocol = capture.get("protocol_version") or (
-        "01.36" if device_id == "inverter_home" else
-        "01.08" if device_id == "inverter_lab" else "")
+        "01.36" if device_id == ARI_DEVICE_ID else
+        "01.08" if device_id == LABOR_DEVICE_ID else "")
     if mode4_involved and peak_shaving_mode4_supported(
             device_id=device_id, firmware=firmware, protocol_version=protocol,
             control_enabled=True,
@@ -973,10 +974,10 @@ def prepare_authorization(capture, *, template_path, authorization_path,
     firmware = capture.get("firmware")
     protocol_version = capture.get("protocol_version")
     if not firmware or not protocol_version:
-        if device_id == "inverter_home":
+        if device_id == ARI_DEVICE_ID:
             firmware = firmware or "V120005"
             protocol_version = protocol_version or "01.36"
-        elif device_id == "inverter_lab":
+        elif device_id == LABOR_DEVICE_ID:
             firmware = firmware or "V112351"
             protocol_version = protocol_version or "01.08"
         else:
@@ -1039,7 +1040,7 @@ def _gate(base, device_id: str, *, pause):
 
 
 def production_preflight(base, *, config_path, ems_config_path,
-                         device_id: str = "inverter_home"):
+                         device_id: str = ARI_DEVICE_ID):
     """Re-use the command's exact safety evaluation with worker-refresh evidence."""
     settings = load_settings(config_path)
     ems = load_ems_config(ems_config_path)

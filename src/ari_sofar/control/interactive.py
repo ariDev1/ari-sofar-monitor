@@ -43,8 +43,9 @@ from ari_sofar.control.parameter_specs import (
     LIVE_NORMALIZED_NAMES, PARAMETER_BY_KEY, PARAMETERS,
 )
 
+from ari_sofar.device_ids import ARI_DEVICE_ID, LABOR_DEVICE_ID
 from ari_sofar.command.physical import (
-    ARI_DEVICE_ID, ARI_FIRMWARE, ARI_PROTOCOL_VERSION,
+    ARI_FIRMWARE, ARI_PROTOCOL_VERSION,
     PhysicalCommissioningError, build_physical_restoration_plan,
     build_physical_snapshot_from_readback,
 )
@@ -169,7 +170,6 @@ REMOTE_POWER_KEYS = tuple(REMOTE_POWER_FIELDS)
 EXTENDED_SCHEDULE_KEYS = ("allowed_feed_in_w", "allowed_grid_import_w")
 FEED_IN_LIMIT_KEYS = tuple(FEED_IN_LIMIT_FIELDS)
 PEAK_SHAVING_KEYS = tuple(PEAK_SHAVING_FIELDS)
-LABOR_DEVICE_ID = "inverter_lab"
 
 
 def _operating_mode_scope(authorization):

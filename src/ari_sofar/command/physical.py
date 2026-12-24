@@ -18,6 +18,7 @@ import sqlite3
 from typing import Any, Mapping
 
 from ari_sofar.control.gateway_auth import WriteAuthorizationGrant
+from ari_sofar.device_ids import ARI_DEVICE_ID
 from ari_sofar.control.models import CommandType
 from ari_sofar.control.restoration import (
     ControlConfigurationSnapshot, build_restoration_plan,
@@ -29,7 +30,6 @@ from ari_sofar.ems.simulator import decode_i32, decode_passive_setpoints
 from .policy import (BenchCommandPolicy, REVIEWED_BENCH_GROUPS,
                      MAX_GRANT_VALIDITY_S)
 
-ARI_DEVICE_ID = "inverter_home"
 ARI_MODEL = "HYD 10KTL-3PH"
 ARI_FIRMWARE = "V120005"
 ARI_PROTOCOL_VERSION = "01.36"

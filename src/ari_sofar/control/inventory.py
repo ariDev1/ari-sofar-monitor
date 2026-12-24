@@ -11,6 +11,7 @@ from __future__ import annotations
 from typing import Any, Mapping
 
 from .firmware_semantics import control_applicability_notes
+from ari_sofar.device_ids import ARI_DEVICE_ID
 
 INVENTORY_CONTRACT = "control_function_inventory_v1"
 
@@ -27,7 +28,7 @@ CONTROL_FUNCTION_INVENTORY: tuple[dict[str, Any], ...] = (
         "category": "operating_mode",
         "manufacturer_support": "documented enum 0 self-use, 3 Passive; manual V13.2 modes",
         "software_implemented": True,
-        "commissioned_devices": ["inverter_home"],
+        "commissioned_devices": [ARI_DEVICE_ID],
         "commissioned_modes": [0, 3],
         "physical_execution": "available_via_existing_authorized_control_path",
         "blockers": ["explicit_authorization_required", "fresh_control_preflight_required"],
@@ -42,7 +43,7 @@ CONTROL_FUNCTION_INVENTORY: tuple[dict[str, Any], ...] = (
         "category": "passive_scheduling",
         "manufacturer_support": "V1.22/2021 Gdes/Blo/Bup with Passive prerequisite",
         "software_implemented": True,
-        "commissioned_devices": ["inverter_home"],
+        "commissioned_devices": [ARI_DEVICE_ID],
         "commissioned_modes": [3],
         "physical_execution": "available_via_existing_authorized_control_path",
         "blockers": [
@@ -96,7 +97,7 @@ CONTROL_FUNCTION_INVENTORY: tuple[dict[str, Any], ...] = (
         "category": "ac_power_regulation",
         "manufacturer_support": "V1.22/2021 reactive percentage target with local/remote flags",
         "software_implemented": True,
-        "commissioned_devices": ["inverter_home"],
+        "commissioned_devices": [ARI_DEVICE_ID],
         "commissioned_modes": [0],
         "physical_execution": "available_via_existing_authorized_control_path",
         "blockers": ["explicit_authorization_required", "self_use_verified_required",
@@ -112,7 +113,7 @@ CONTROL_FUNCTION_INVENTORY: tuple[dict[str, Any], ...] = (
         "category": "ac_power_regulation",
         "manufacturer_support": "V1.22/2021 signed PF target -1.00..1.00",
         "software_implemented": True,
-        "commissioned_devices": ["inverter_home"],
+        "commissioned_devices": [ARI_DEVICE_ID],
         "commissioned_modes": [0],
         "physical_execution": "available_via_existing_authorized_control_path",
         "blockers": ["explicit_authorization_required", "self_use_verified_required"],
@@ -127,7 +128,7 @@ CONTROL_FUNCTION_INVENTORY: tuple[dict[str, Any], ...] = (
         "category": "ac_power_regulation",
         "manufacturer_support": "V1.22/2021 output percentage limit",
         "software_implemented": True,
-        "commissioned_devices": ["inverter_home"],
+        "commissioned_devices": [ARI_DEVICE_ID],
         "commissioned_modes": [0],
         "physical_execution": "available_via_existing_authorized_control_path",
         "blockers": ["explicit_authorization_required", "self_use_verified_required"],
@@ -142,7 +143,7 @@ CONTROL_FUNCTION_INVENTORY: tuple[dict[str, Any], ...] = (
         "category": "ac_power_regulation",
         "manufacturer_support": "V1.22/2021 input percentage limit",
         "software_implemented": True,
-        "commissioned_devices": ["inverter_home"],
+        "commissioned_devices": [ARI_DEVICE_ID],
         "commissioned_modes": [0],
         "physical_execution": "available_via_existing_authorized_control_path",
         "blockers": ["explicit_authorization_required", "self_use_verified_required"],
@@ -175,7 +176,7 @@ CONTROL_FUNCTION_INVENTORY: tuple[dict[str, Any], ...] = (
         "category": "ac_power_regulation",
         "manufacturer_support": "manual V13.2 feed-in limit; atomic mode+power block",
         "software_implemented": True,
-        "commissioned_devices": ["inverter_home"],
+        "commissioned_devices": [ARI_DEVICE_ID],
         "commissioned_modes": [0],
         "physical_execution": "available_via_existing_authorized_control_path",
         "blockers": [
@@ -193,7 +194,7 @@ CONTROL_FUNCTION_INVENTORY: tuple[dict[str, Any], ...] = (
         "category": "ac_power_regulation",
         "manufacturer_support": "V1.22/2021 0 power off / 1 power on; 0x10A5 note is apparent typo",
         "software_implemented": True,
-        "commissioned_devices": ["inverter_home"],
+        "commissioned_devices": [ARI_DEVICE_ID],
         "commissioned_modes": [0],
         "physical_execution": "available_via_existing_authorized_control_path",
         "blockers": ["explicit_remote_on_off_opt_in_required",

@@ -13,6 +13,8 @@ from __future__ import annotations
 
 from typing import Any, Mapping
 
+from ari_sofar.device_ids import ARI_DEVICE_ID, LABOR_DEVICE_ID
+
 APPLICABLE = "applicable"
 OPERATING_MODE_BASE_VALUES = (0, 3)
 PEAK_SHAVING_MODE_VALUE = 4
@@ -24,8 +26,8 @@ OPERATING_MODE_PEAK_SHAVING_VALUES = (0, 3, 4)
 # a decision reference and commission peak_shaving_thresholds, and the deployed
 # gateway must advertise the matching rules.
 PEAK_SHAVING_MODE4_IDENTITY_PROTOCOLS = {
-    ("inverter_home", "V120005"): "01.36",
-    ("inverter_lab", "V112351"): "01.08",
+    (ARI_DEVICE_ID, "V120005"): "01.36",
+    (LABOR_DEVICE_ID, "V112351"): "01.08",
 }
 PEAK_SHAVING_MODE4_IDENTITIES = frozenset(
     (device_id, firmware, protocol)
@@ -313,7 +315,7 @@ def peak_shaving_mode4_identity_supported(
     if expected is None:
         return False
     protocol = str(protocol_version or "").strip()
-    return protocol == expected or (not protocol and device == "inverter_home")
+    return protocol == expected or (not protocol and device == ARI_DEVICE_ID)
 
 
 def peak_shaving_mode4_supported(

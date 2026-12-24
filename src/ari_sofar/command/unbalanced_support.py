@@ -32,6 +32,7 @@ from typing import Any, Mapping
 import uuid
 
 from ari_sofar.control.freshness import DEFAULT_FRESHNESS_POLICY
+from ari_sofar.device_ids import ARI_DEVICE_ID as PHYSICAL_DEVICE_ID
 from ari_sofar.control.operating_modes import (
     APPLICABLE, function_mode_applicability,
     peak_shaving_mode4_identity_supported,
@@ -90,7 +91,6 @@ def normalize_experimental_policy(value: Any, *,
     return normalized
 
 
-PHYSICAL_DEVICE_ID = "inverter_home"
 PHYSICAL_FIRMWARE = "V120005"
 PHYSICAL_PROTOCOL_VERSION = "01.36"
 PHYSICAL_CHANNEL = "inverter_1"
