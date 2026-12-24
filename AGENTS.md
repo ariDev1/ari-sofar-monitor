@@ -1,22 +1,29 @@
 # AGENTS.md
 
-Local-first read-only SOFAR HYD monitor: Python 3.12/aiohttp, SQLite schema v9, vanilla JS UI; transports `solarman_v5`, local `modbus_rtu`, `remote_rtu` via authenticated ARI gateway. Version is in `pyproject.toml`.
+Local-first SOFAR HYD monitor: Python 3.12/aiohttp, SQLite schema v9, vanilla JS UI; transports `solarman_v5`, local `modbus_rtu`, `remote_rtu` via authenticated ARI gateway. Version is in `pyproject.toml`.
+
+## System boundary: read-only acquisition vs physical control
+
+- **Read-only acquisition is the default and remains FC03-only.** Acquisition, periodic diagnostics/metadata, CHINT passive capture, the browser/API query views and the EMS research runtime never write to an inverter or logger. No broadcasts, scans, selector writes, unapproved registers or device/logger configuration changes are added to those paths. Only reviewed allowlists + capability masks authorize optional reads; a catalogue entry is not authorization.
+- **Independently authorized physical inverter control is a separate, opt-in path.** It requires explicit per-device configuration, a commissioned command-specific profile, active verified `remote_rtu` transport, owner-only short-lived physical authorization, separate gateway write rules/tokens, fresh preflight evidence, acquisition pause/drain, reviewed scope binding, immediate FC03 readback and hash-chained audit/restoration/recovery obligations. SOLARMAN v5 is never a write transport; there is no generic register write or unrestricted gateway endpoint. Physical commands never retry automatically and remain forbidden unless every gate is satisfied. Read-only state/review/preflight APIs remain safe to query without granting authority.
+- **Experimental EMS/Passive research** (`ems/`, `ems_research.py`) remains shadow/simulation/read-only with a separate database; it does not authorize or autonomously perform physical control. Historical research documents and findings under `docs/research/` remain preserved as evidence, including superseded phases.
 
 ## Invariants
 
 - Measurement first; preserve raw words, decoded signs/timestamps/timing/repeats/unusual values/missingness without adjustment or fabrication. Separate raw, decoded and calculated/estimated layers with catalogue/decoder provenance; persist raw before decode; decode/storage failure is not communication failure.
-- FC03 read-only only: no writes, broadcasts, scans, unapproved registers, selector writes or device/logger configuration changes. Only reviewed allowlists + capability masks authorize optional reads; a catalogue entry is not authorization.
 - Preserve historical causality, physical device/catalogue identities, formulas/signs/units, durability, provenance, retention, backup/restore, API contracts, themes and independent workers. Communication validity, freshness and qualification are distinct; failures never fabricate values and one device failure never stops another.
-- Schema v9; migrations must be additive/versioned with evidence-preservation tests (`storage.py`, `backup.py`, `migration_lock.py`). Service owns acquisition once per local channel; browser/WebSocket is query/display only.
+- Schema v9; migrations must be additive/versioned with evidence-preservation tests (`storage.py`, `backup.py`, `migration_lock.py`). Service owns acquisition once per local channel; browser/WebSocket is query/display only except explicit operator-authorized physical-control requests through the bound control API/command gateway.
 - Preserve RS485 20 ms gap, channel/gateway ownership, auth/allowlist, bounded timeouts, quarantine/late-response safeguards and no automatic retries. Inactive interfaces are never polled; no fallback/runtime switching.
+- Physical-control safety is non-negotiable: do not weaken authorization/session/review/apply binding, per-device locks, safe shutdown, dispatch revalidation, restoration obligations, recovery capture durability, immediate readback, no-retry or audit-chain integrity. Never change register definitions, limits, command policies, authorization requirements or device permissions without separate explicit approval.
+- Do not open real serial ports, gateways, inverters/loggers, production databases/configs, or deploy/restart services during development or testing. Use synthetic temp databases and fake/loopback fixtures only.
 - Never commit config/credentials/databases/backups/serials/private network/reports/screenshots; never expose logger/gateway/serial ports publicly; do not copy license-restricted Emonio source.
 
 ## Authoritative locations
 
-- `docs/README.md`: topic → source/test map. `docs/architecture.md`: ownership/runtime flow. Topic contracts live in `docs/`.
+- `docs/README.md`: topic → source/test map. `docs/architecture.md`: ownership/runtime flow and the read-only/physical-control boundary. Topic contracts live in `docs/`.
 - `research/`: version-controlled reusable research tools, offline models, methodology, conclusions and workstation sync procedure; detailed findings live in `docs/research/`. Private evidence, firmware binaries/listings and raw measurements remain outside Git.
-- Modules: `devices.py` config/interfaces; `runtime.py`+`transport/` reads/construction/ownership/errors; `gateway/` standalone RS485 service; `acquisition*.py`+`scheduling.py`+`identity.py` workers; `catalogue.py`/`decoder.py`/`auxiliary*.py`/`metadata_discovery.py`/`diagnostics.py` domain; `calculations.py`/`derived.py`/`counters.py`/`capability.py`/`evidence*.py` math/views; `storage.py`/`backup.py`/`retention.py` persistence; `web/` API + `web/frontend/` UI; `cli.py`/`chint/` CLI/passive meter.
-- Tests in `tests/` are named by subsystem (`test_modbus_rtu*`, `test_remote_rtu*`, `test_flexible_communication*`, `test_acquisition*`, `test_v092_*`, `test_*_browser.py`). Preserve assertions; add focused synthetic coverage.
+- Modules: `devices.py` config/interfaces; `runtime.py`+`transport/` reads/construction/ownership/errors and guarded write primitives; `gateway/` standalone read-only RS485 service and optional exact-rule command mode; `acquisition*.py`+`scheduling.py`+`identity.py` workers; `catalogue.py`/`decoder.py`/`auxiliary*.py`/`metadata_discovery.py`/`diagnostics.py` domain; `calculations.py`/`derived.py`/`counters.py`/`capability.py`/`evidence*.py` math/views; `storage.py`/`backup.py`/`retention.py`/`migration_lock.py` persistence; `control/` audit, readiness, parameter/evidence catalogues, Activity/System Log and interactive control orchestration; `command/` restricted physical command policy/planning/preflight/gateway client/recovery; `web/` API + `web/frontend/` UI; `cli.py`/`chint/` CLI/passive meter; `tools/` benchmarks and offline research utilities.
+- Tests in `tests/` are named by subsystem (`test_modbus_rtu*`, `test_remote_rtu*`, `test_flexible_communication*`, `test_acquisition*`, `test_control_*`, `test_interactive_control*`, `test_unbalanced_support_physical*`, `test_v092_*`, `test_*_browser.py`). Preserve assertions; add focused synthetic coverage.
 
 ## Commands
 

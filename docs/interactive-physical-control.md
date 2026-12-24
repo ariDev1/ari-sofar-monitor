@@ -1,13 +1,27 @@
 # Interactive physical inverter control (restricted preparation/review)
 
+> **Current status note (Phase 2E reconciliation):** Direct acquisition,
+> diagnostics, queries, CHINT capture and EMS research remain read-only
+> FC03-only. The interactive workflow below is a separate, explicitly enabled
+> and independently authorized physical-control path; a subset of reviewed
+> commands is physically commissioned per device as recorded in
+> [control commissioning baseline](control-commissioning-baseline.md). Earlier
+> sections of this document preserve their original dated introduction and
+> phase status (including "no physical write" statements that were true when
+> written); treat the current commissioning baseline, capability matrix,
+> authorization records and tests as authoritative for what is currently
+> enabled. No generic write, automatic retry or autonomous EMS write path is
+> introduced.
+
 Status: 2026-12-17 (historical introduction), updated 2026-12-21 for equal
 operator access. Branch `research/external-energy-management`. The interactive
 panel is integrated into the existing EMS workspace. ARI (`V120005`/`01.36`)
 and Labor (`V112351`/`01.08`) are both independently operator-configurable from
 the 2026-12-21 correction: each requires explicit per-device enablement,
 commissioned command list, active verified `remote_rtu` transport and
-device-specific authorization/gateway rules. No physical command was
-transmitted by the software implementation or deployment.
+device-specific authorization/gateway rules. Historical introduction text
+below records the initial implementation phase, before later supervised physical
+commissioning.
 
 ## Viewer command progress and timing (v0.9.2.2, 2026-12-20)
 

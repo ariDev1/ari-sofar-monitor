@@ -1,24 +1,31 @@
 # Architecture
 
-Local-first, read-only SOFAR HYD monitor: one aiohttp service owns independent
-per-device acquisition workers, persists original Modbus words and decoded
-measurements in SQLite schema v9, and serves a query-only browser UI. Current
-application version is in `pyproject.toml`; topic details are indexed in
-[README.md](README.md).
+Local-first SOFAR HYD monitor with **read-only acquisition** and a **separate,
+independently authorized physical-control path**: one aiohttp service owns
+independent per-device acquisition workers, persists original Modbus words and
+decoded measurements in SQLite schema v9, serves read-only query views, and can
+orchestrate explicitly enabled/commissioned physical control through the
+restricted command gateway. Direct acquisition, diagnostics, CHINT passive
+capture and EMS research remain FC03/read-only; physical control is off unless
+every device/authorization/gateway/preflight/restoration gate is satisfied.
+Current application version is in `pyproject.toml`; topic details are indexed
+in [README.md](README.md).
 
 ## Runtime boundaries and source ownership
 
 | Boundary | Authoritative source | Responsibility |
 |---|---|---|
-| Configuration | `devices.py` | TOML `Device` + `CommunicationInterface`; legacy flat rows synthesize one `legacy` interface; static validation; duplicate canonical channel rejection; explicit active interface |
+| Configuration | `devices.py`, `device_ids.py` | TOML `Device` + `CommunicationInterface`; legacy flat rows synthesize one `legacy` interface; static validation; duplicate canonical channel rejection; explicit active interface; reviewed production device identifiers |
 | Construction | `runtime.py`, `transport/factory.py` | Catalogue resolution and single transport registry (`solarman_v5`, `modbus_rtu`, `remote_rtu`) |
-| Transports | `transport/` | FC03 reads only; SOLARMAN adapter; native RTU framing/CRC/timing/ownership/quarantine; authenticated gateway client & errors |
+| Transports | `transport/` | FC03 read path (SOLARMAN adapter; native RTU framing/CRC/timing/ownership/quarantine; authenticated gateway client & errors). Guarded FC16/FC06 write primitives are used only by the restricted command gateway/policy; SOLARMAN v5 has no write path |
 | Acquisition | `acquisition.py`, `acquisition_control.py`, `scheduling.py`, `identity.py` | Worker loop, raw-before-decode batch commit, pause/resume persistence, adaptive optional requests, reviewed identity verification |
-| Gateway | `gateway/` | Independent `ari-sofar-gateway`: local serial ownership/timing/CRC via `ModbusRtuTransport`, FC03 allowlist, JSON HTTPS/loopback protocol, auth/TLS, duplicate/busy/rate limits, graceful shutdown; imports no viewer/DB/decoder/calculations |
-| Data | `storage.py`, `backup.py`, `retention.py`, `migration_lock.py` | Schema v9, additive migrations, transactions/savepoints, backup/check/restore, rolling retention |
+| Gateway | `gateway/` | Independent `ari-sofar-gateway`: local serial ownership/timing/CRC via `ModbusRtuTransport`, FC03 allowlist, JSON HTTPS/loopback protocol, auth/TLS, duplicate/busy/rate limits, graceful shutdown; optional exact-rule command mode and separate `ari-sofar-command-gateway` expose only configured device/firmware/register/value FC16/FC06 rules with owner write tokens; imports no viewer/DB/decoder/calculations |
+| Data | `storage.py`, `backup.py`, `retention.py`, `migration_lock.py` | Schema v9, additive migrations/query indexes, transactions/savepoints, backup/check/restore, rolling retention |
 | Domain | `catalogue.py`, `decoder.py`, `measurements.py`, `auxiliary*.py`, `metadata_discovery.py`, `faults.py`, `diagnostics.py`, `regulation_research.py`, `ems_research.py` | Immutable catalogues, decoding, auxiliary/diagnostic allowlists and scheduling helpers; separate read-only EMS/Passive Mode research plan (not imported by production) |
 | Calculations/evidence | `calculations.py`, `derived.py`, `counters.py`, `capability.py`, `evidence.py`, `evidence_export.py` | Pure formulas/PCC reconstruction, counter interpretation, capability qualification, stored-row views, streaming export |
-| HTTP/UI | `web/application.py`, `routes.py`, `queries.py`, `ownership.py`, `capability.py`, `frontend/` | Single-owner service, query-only API, local ownership, browser cards/history/themes |
+| Control/audit | `control/` (`activity.py`, `audit.py`, `system_log.py`, `storage_overview.py`, `parameter_specs.py`, `research_policy.py`, `interactive.py`, `api.py`, `capabilities.py`, `readiness.py`, `evidence.py`, `operating_modes.py`, etc.) | Read-only equipment evidence/readiness/capability catalogs; hash-chained control/physical audit, Activity/System Log, storage overview; interactive session/proposal/review/apply/restore orchestration with per-device locks, dispatch revalidation, safe shutdown, durable recovery capture, restoration obligations/verification, audit serialization |
+| Physical command layer | `command/unbalanced_support.py`, `command/physical.py`, `command/recovery.py`, `command/session.py`, `command/gateway.py`, `command/policy.py` | Restricted reviewed command scopes/encodings, device/firmware binding, owner-only authorization/token validation, preflight, exact gateway client, standalone restricted command gateway, out-of-process restoration/recovery and authoritative replay/plans; no generic/unrestricted write |
+| HTTP/UI | `web/application.py`, `routes.py`, `queries.py`, `ownership.py`, `capability.py`, `frontend/` | Single-owner service, query-only persisted-evidence API plus bound physical-control API/UI, local ownership, browser cards/history/themes; browser never decodes Modbus or owns a serial port |
 | CLI/CHINT | `cli.py`, `chint/` | Operator commands; independent passive CHINT receive-only evidence path |
 | Lifecycle/deployment | `lifecycle.py`, `revision.py`, root `start/stop/restart/status/update-sofar-monitor.sh` | Single lifecycle manager: systemd-user/standalone detection, graceful ownership-checked shutdown, restoration-safe restart/update, immutable per-revision runtime/frontend snapshots, previous-build recovery, running vs local/upstream revision reporting |
 | External EMS research | `ems_research.py`, `tools/ems_diagnostic.py`, `registers/sofar_hyd_g3_ems_research.toml` | Disabled-by-default read-only external-control catalogue/probe; exclusive ownership; separate evidence DB; no write path |
@@ -103,11 +110,14 @@ application version is in `pyproject.toml`; topic details are indexed in
   bounds SQLite+WAL+SHM storage without pruning immutable audit or measurement
   evidence; see [system-log.md](system-log.md).
 - `web/application.py` starts one worker per configured/valid device and
-  local `ServiceOwnership`. `routes.py` exposes query-only `/api/v1` endpoints
-  (`web-api.md`); `queries.py` opens read-only SQLite connections for bounded
-  history, samples, raw evidence, diagnostics, derived/calculated series,
-  energy, exports, auxiliary/meter views. WebSockets only notify; clients
-  refetch persisted evidence.
+  local `ServiceOwnership`. `routes.py` exposes read-only `/api/v1` query
+  endpoints (`web-api.md`); `queries.py` opens read-only SQLite connections for
+  bounded history, samples, raw evidence, diagnostics, derived/calculated
+  series, energy, exports, auxiliary/meter views. `control/api.py` adds the
+  separately bound physical-control session/proposal/review/apply/restore and
+  activity/system-log/storage-overview routes; read-only routes remain GET-only.
+  WebSockets only notify; clients refetch persisted evidence (control progress
+  is transient display metadata, never an acquisition command).
 - Browser UI is static ES modules/CSS under `web/frontend/`; no build tool or
   external assets. `app.js` orchestrates device selection/refresh; `drawers.js`
   renders device/settings/diagnostics/export drawers; `history.js` draws
@@ -116,11 +126,24 @@ application version is in `pyproject.toml`; topic details are indexed in
   [theme-system.md](theme-system.md). Browser code never decodes Modbus or
   writes configuration.
 
-## External EMS / Passive Mode boundary
+## Read-only acquisition / physical control / EMS research boundaries
 
-- The monitor service, browser, transports and existing `ari-rtu-gateway/1`
-  protocol remain FC03 read-only; no write endpoint or Passive Mode activation
-  path exists.
+- Direct acquisition, metadata/diagnostic discovery, passive CHINT capture, the
+  read-only query API and the `ari-sofar-gateway` read protocol
+  (`ari-rtu-gateway/1`) remain FC03 read-only. They add no write, broadcast,
+  scan, selector, allowlist bypass or device/logger configuration path.
+- Independently authorized physical control is a separate opt-in workflow
+  (`control/interactive.py`, `control/api.py`, `command/*`, optional command
+  gateway rules and owner-only authorization/token files). It is bound to an
+  exact configured device/firmware/protocol/channel/slave scope, requires fresh
+  electrical/fault/BMS/capability/pre-write preflight, pauses/drains the local
+  worker, records hash-chained audit evidence before/around execution, verifies
+  immediate FC03 readback, never retries automatically, and requires exact
+  restoration/recovery/reconciliation obligations. ARI and Labor commissioning
+  is per-device explicit; read-only state/review/preflight queries do not grant
+  write authority. See [interactive-physical-control.md](interactive-physical-control.md),
+  [control-commissioning-baseline.md](control-commissioning-baseline.md) and
+  [remote-rs485-gateway.md](remote-rs485-gateway.md).
 - `registers/sofar_hyd_g3_ems_research.toml` is a separate
   disabled-by-default research catalogue (`application_write_permission=false`);
   manufacturer `RW` labels never authorize application writes.
@@ -129,23 +152,29 @@ application version is in `pyproject.toml`; topic details are indexed in
   diagnostic database (operational DB refused) and optional private ledger;
   capability masks gate follow-ups and unsupported/zero/exception/communication
   outcomes remain distinct.
-- Phase 2 implements the read-only EMS core, shadow mode (disabled by default;
-  consumes persisted cycles only), simulation, historical replay, separate
-  research DB; the former hidden viewer workspace was removed and backend
-  history/API remain available; see [ems.md](ems.md).
-- Future independent active EMS control, CHINT passive monitoring and safety
-  gates remain design-only in [ems-architecture.md](ems-architecture.md);
-  evidence and live read-only comparison are in
+- The EMS research runtime implements the read-only core, shadow mode (disabled
+  by default; consumes persisted cycles only), simulation and historical replay
+  with a separate research DB; the former hidden viewer workspace was removed
+  and backend history/API remain available; see [ems.md](ems.md). It does not
+  autonomously activate Passive Mode or perform physical writes.
+- Future automatic EMS control, CHINT passive monitoring integration and
+  additional safety gates remain design-only in
+  [ems-architecture.md](ems-architecture.md); evidence and live read-only
+  comparison are in
   [research/external-energy-management.md](research/external-energy-management.md)
   and [research/passive-mode-registers.md](research/passive-mode-registers.md).
+  Existing historical research findings are preserved as evidence, including
+  reports written before later supervised physical commissioning.
 
 ## Compatibility and safety invariants
 
 - Preserve legacy flat configuration, all register catalogues (including
   historical), electrical signs/units/formulas/phase identities, catalogue and
-  decoder provenance, schema v9 migration chains, raw-before-decode durability,
-  historical causality, retention/backup/export behavior, API contracts,
-  themes, independent workers and existing safety restrictions.
+  decoder provenance, schema v9 additive migration-chains/indexes,
+  raw-before-decode durability, historical causality, retention/backup/export
+  behavior, API contracts, themes, independent workers and existing safety
+  restrictions, including all explicit physical-control authorization,
+  device/session/review binding, restoration/recovery and audit-chain rules.
 - Development/verification must use synthetic databases and simulated devices;
   production configuration, databases, credentials and services are private
   operational state.

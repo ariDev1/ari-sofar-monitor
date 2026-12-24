@@ -14,17 +14,28 @@ SOLARMAN v5, native local Modbus RTU (FC03), and authenticated `remote_rtu`
 gateway interfaces remain supported with explicit per-device active-interface
 selection; no automatic fallback or runtime switching is introduced.
 Application version is 0.9.2.5 and schema remains **v9**.
-Current features include local-first read-only SOFAR HYD acquisition, raw-before-
-decode SQLite evidence storage with schema **v9**,
+Current features include local-first **read-only** SOFAR HYD acquisition,
+raw-before-decode SQLite evidence storage with schema **v9**,
 bounded indexed history/calculated queries, compact/full API projections,
 versioned backup/check/restore tooling, catalogue-aware historical
 reconstruction, backend-authoritative counter interpretation, structured
-redacted logging, and a browser workstation with Dark, Light and Instrument
-themes, Measurement History, Focus Mode, diagnostics, drawers, sample
-inspector and paused/resumed acquisition or chart follow. No cloud service,
-external frontend assets or Node build is required. Existing schema-v8
-deployments remain on v8 until a separately operator-authorized migration;
-v0.9.2.5 introduces no schema change beyond v9.
+redacted logging, Activity/System Log evidence views, and a browser workstation
+with Dark, Light and Instrument themes, Measurement History, Focus Mode,
+diagnostics, drawers, sample inspector and paused/resumed acquisition or chart
+follow. **Read-only acquisition is distinct from physical inverter control:**
+the browser/API also exposes a separately gated, independently authorized
+physical-control workflow for explicitly configured/commissioned devices via
+the restricted command gateway, owner-only authorization, fresh preflight,
+immediate readback, restoration/recovery and hash-chained audit. No
+autonomous EMS write path, generic register writer or SOLARMAN write transport
+exists. No cloud service, external frontend assets or Node build is required.
+Existing schema-v8 deployments remain on v8 until a separately
+operator-authorized migration; v0.9.2.5 introduces no schema-change requirement
+beyond additive schema-v9 indexes.
+See [interactive physical control](docs/interactive-physical-control.md),
+[control commissioning baseline](docs/control-commissioning-baseline.md),
+[remote RS485 gateway](docs/remote-rs485-gateway.md) and
+[Phase 2D benchmarks](benchmarks/phase2d/README.md).
 See [CHANGELOG.md](CHANGELOG.md) for authoritative release history and
 [docs/README.md](docs/README.md) for the complete documentation index,
 including historical reports available from their original release tags.
@@ -106,7 +117,7 @@ locally; do not run the CLI acquisition concurrently with the service. Local
 locks cannot coordinate another computer accessing the same inverter. Assign
 one authoritative acquisition workstation at a time.
 
-For private-network access, set `ARI_SOFAR_WEB_TOKEN` to a strong local secret and pass `--host` with a private interface address. HTTP Basic authentication on plain HTTP does **not** encrypt credentials; use a trusted network or a secure tunnel. Never expose the server or logger ports to the public internet. Default loopback binding requires no token. No endpoint performs Modbus writes or scanning.
+For private-network access, set `ARI_SOFAR_WEB_TOKEN` to a strong local secret and pass `--host` with a private interface address. HTTP Basic authentication on plain HTTP does **not** encrypt credentials; use a trusted network or a secure tunnel. Never expose the server or logger ports to the public internet. Default loopback binding requires no token. No acquisition, diagnostic, browser-query or research endpoint performs Modbus writes or scanning. Restricted physical-control endpoints exist only in the independently authorized control workflow described in [interactive physical control](docs/interactive-physical-control.md) and [control commissioning baseline](docs/control-commissioning-baseline.md); they require explicit per-device enablement/commissioning, owner authorization, gateway rules and fresh preflight, and remain disabled otherwise.
 
 The interface provides the complete ARI Emonio Viewer v0.4.33 Dark, Light and Instrument theme system and ARI Electrical Visualization Standard with independently implemented SOFAR-specific measurement panels and drawers. The reference has a **source-available license restricting company use**; no reference source code is copied. See [theme system](docs/theme-system.md), [visual compatibility](docs/design-compatibility.md), [API](docs/web-api.md), and [architecture](docs/architecture.md).
 
@@ -198,10 +209,14 @@ python tools/state_transition_acceptance.py --config config.toml --confirm-exclu
 
 When the USB/RS485 adapter is attached to another host, run the independent
 lightweight gateway there (`ari-sofar-gateway --config gateway.toml`) and select
-a `remote_rtu` interface on the main workstation. The gateway executes only
-authenticated, explicitly allowlisted FC03 reads using the same native RTU
+a `remote_rtu` interface on the main workstation. The default gateway executes
+only authenticated, explicitly allowlisted FC03 reads using the same native RTU
 timing/CRC/frame/ownership implementation; it has no viewer, measurement
-database, autonomous polling, decoder or calculations. Use private-LAN HTTPS
+database, autonomous polling, decoder or calculations. An optional separately
+configured command mode (or the standalone `ari-sofar-command-gateway`) adds
+only exact owner-authorized, allowlisted, device-bound FC16/FC06 rules for the
+physical-control workflow; read-only acquisition and research never select it.
+Use private-LAN HTTPS
 with certificate verification and restricted `allowed_clients`, or bind the
 gateway to loopback and use authenticated SSH tunnelling. Credentials/certificates
 stay in local owner-only files outside Git; never expose the gateway or serial

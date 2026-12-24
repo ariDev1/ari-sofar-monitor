@@ -3,8 +3,8 @@
 **Baseline commit:** `bc5c263b3a91534f2742aed698495fd107c04d1c` (v0.9.1, schema v8)
 **Release:** v0.9.2 — Database Performance and Architectural Hardening (schema v9, application version 0.9.2)
 **Phase 2D baseline:** `728104c` (Phase 2A–2C complete; branch `research/external-energy-management`)
-**Benchmark scripts:** `tools/benchmarks/bench_db.py`, `tools/benchmarks/stability_bench.py`, `tools/benchmarks/api_probe.py`, `tools/benchmarks/bench_export.py`, `tools/benchmarks/bench_payload.py`, `tools/benchmarks/bench_refresh.py`, `tools/benchmarks/bench_coldstart.py`, `tools/benchmarks/bench_phase2d.py`
-**Machine-readable results:** `benchmarks/v0.9.2/` and `benchmarks/phase2d/` (small JSON artifacts; no generated datasets are committed)
+**Benchmark scripts:** `tools/benchmarks/bench_db.py`, `tools/benchmarks/stability_bench.py`, `tools/benchmarks/api_probe.py`, `tools/benchmarks/bench_export.py`, `tools/benchmarks/bench_payload.py`, `tools/benchmarks/bench_refresh.py`, `tools/benchmarks/bench_coldstart.py`, `tools/benchmarks/bench_phase2d.py`, `tools/benchmarks/bench_index_upgrade.py`
+**Machine-readable results:** `benchmarks/v0.9.2/`, `benchmarks/phase2d/` and `benchmarks/phase2e/` (small JSON artifacts; no generated datasets are committed)
 
 ## Isolation and resource safety
 
@@ -152,3 +152,18 @@ outside Git):
 .venv/bin/python tools/benchmarks/bench_phase2d.py --size 24h --output /tmp/opencode/after-24h.json
 .venv/bin/python tools/benchmarks/bench_phase2d.py --size extended --output /tmp/opencode/after-extended.json
 ```
+
+### Phase 2E additive-index upgrade follow-up
+
+`tools/benchmarks/bench_index_upgrade.py --cycles 60000 --output
+benchmarks/phase2e/index-upgrade.json` creates a schema-v9 synthetic existing
+database without the Phase 2D additive indexes, then measures first-open index
+creation time, storage delta (main/WAL/SHM), repeated-open no-op time, evidence
+row preservation, schema version and integrity/foreign-key checks. The
+60,000-cycle synthetic fixture recorded ≈0.21 s index creation, +14.2 MB main
+file plus transient WAL before checkpoint, <0.001 s no-op reopen, preserved
+evidence and `integrity_check=ok`; see
+[`benchmarks/phase2e/README.md`](../benchmarks/phase2e/README.md). Restart
+interruption during `CREATE INDEX` and cache invalidation after new evidence or
+retention are covered by focused synthetic tests (`test_v092_database_migration`,
+`test_activity_log`, `test_system_log`).
