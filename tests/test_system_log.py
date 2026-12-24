@@ -985,6 +985,62 @@ def test_system_log_derived_event_cache_invalidates_on_new_measurement(tmp_path)
     assert second_count == 2
 
 
+def test_system_log_derived_cache_invalidates_after_retention(tmp_path):
+    path = tmp_path / "derived-retention.sqlite"
+    store = Store(path)
+    try:
+        def insert_state(cycle_id, at, value):
+            store.db.execute(
+                """INSERT INTO cycles(cycle_id,device_id,started_at,completed_at,
+                   catalogue_id,catalogue_version,decoder_version,communication_outcome)
+                   VALUES(?,?,?,?,?,?,?,?)""",
+                (cycle_id, "inverter_home", at, at, "cat", "1", "dec", "success"))
+            block_id = store.db.execute(
+                """INSERT INTO blocks(cycle_id,device_id,name,start_address,
+                   register_count,request_started_at,response_received_at,
+                   latency_ms,outcome,raw_words_json,decode_outcome,storage_outcome,
+                   catalogue_id,catalogue_version,decoder_version)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (cycle_id, "inverter_home", "state", 0x0200, 1, at, at, 1.0,
+                 "success", json.dumps([int(value)]), "success", "success",
+                 "cat", "1", "dec")).lastrowid
+            store.db.execute(
+                """INSERT INTO measurements(cycle_id,device_id,name,raw_address,
+                   raw_words_json,value,unit,decoder_version,semantic_status,
+                   catalogue_version,block_id,catalogue_id,request_started_at,
+                   response_received_at,sign_status,validation_status)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (cycle_id, "inverter_home", "inverter_operating_state", 0x0200,
+                 json.dumps([int(value)]), value, "code", "dec", "validated",
+                 "1", block_id, "cat", at, at, "not_applicable", "validated"))
+        insert_state("old-state", "2020-01-01T00:00:00+00:00", 2.0)
+        insert_state("recent-state", "2026-12-24T00:00:00+00:00", 3.0)
+        store.db.commit()
+    finally:
+        store.close()
+    runtime = SimpleNamespace(
+        queries=SimpleNamespace(path=str(path)),
+        meter_queries=None, meters=(), ems_config=None)
+    devices = [{"id": "inverter_home", "name": "ARI"}]
+    state_types = ("inverter_operating_state_changed",
+                   "inverter_grid_disconnected", "inverter_grid_connected")
+    first, _truncated = system_log.derive_observed_events_with_status(
+        runtime, devices, None, None)
+    assert len([event for event in first
+                if event["event_type"] in state_types]) == 1
+    store = Store(path)
+    try:
+        store.cleanup_expired("2026-12-23T00:00:00+00:00",
+                              batch_cycles=10, max_batches=10,
+                              yield_seconds=0)
+    finally:
+        store.close()
+    second, _truncated = system_log.derive_observed_events_with_status(
+        runtime, devices, None, None)
+    assert len([event for event in second
+                if event["event_type"] in state_types]) == 0
+
+
 def test_system_log_worker_logging_retention_failure_and_authorization_events(tmp_path, monkeypatch):
     import logging
     app, home, lab, production = _service(tmp_path)

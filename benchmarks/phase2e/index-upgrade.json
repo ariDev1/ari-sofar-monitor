@@ -1,0 +1,52 @@
+{
+  "dataset": {
+    "cycles": 60000,
+    "devices": 2,
+    "build_seconds": 1.821,
+    "rows": {
+      "cycles": 60000,
+      "blocks": 60000,
+      "measurements": 120000,
+      "auxiliary_snapshots": 2000,
+      "auxiliary_blocks": 4000,
+      "auxiliary_values": 4000
+    },
+    "storage_before": {
+      "main": 89042944,
+      "-wal": 0,
+      "-shm": 32768,
+      "total_bytes": 89075712
+    },
+    "storage_after": {
+      "main": 103264256,
+      "-wal": 14312912,
+      "-shm": 32768,
+      "total_bytes": 117609936
+    }
+  },
+  "additive_indexes": [
+    "auxiliary_blocks_control_latest",
+    "measurements_device_time",
+    "auxiliary_snapshots_device_started",
+    "auxiliary_blocks_parameter_latest",
+    "cycles_device_started_id",
+    "measurements_operating_state_time"
+  ],
+  "missing_after_upgrade": [],
+  "index_creation_seconds": 0.211,
+  "noop_reopen_seconds": 0.0008,
+  "storage_delta_bytes": {
+    "main": 14221312,
+    "-wal": 14312912,
+    "-shm": 0,
+    "total_bytes": 28534224
+  },
+  "storage_delta_percent": 32.03,
+  "evidence_counts_preserved": true,
+  "schema_version": 9,
+  "integrity_check": "ok",
+  "foreign_key_violations": 0,
+  "synthetic_database_outside_repository": true,
+  "production_database_opened": false,
+  "physical_device_requests": 0
+}

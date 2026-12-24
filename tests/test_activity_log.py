@@ -757,6 +757,132 @@ def test_operating_state_transition_cache_invalidates_on_new_measurement(tmp_pat
     assert [item["value"] for item in second] == [3.0, 2.0]
 
 
+def test_operating_state_transition_cache_invalidates_after_retention(tmp_path):
+    from ari_sofar.control.activity import operating_state_transitions
+    path = tmp_path / "retention-cache.sqlite"
+    store = Store(path)
+    try:
+        def insert_state(cycle_id, at, value):
+            store.db.execute(
+                """INSERT INTO cycles(cycle_id,device_id,started_at,completed_at,
+                   catalogue_id,catalogue_version,decoder_version,communication_outcome)
+                   VALUES(?,?,?,?,?,?,?,?)""",
+                (cycle_id, "inverter_home", at, at, "cat", "1", "dec", "success"))
+            block_id = store.db.execute(
+                """INSERT INTO blocks(cycle_id,device_id,name,start_address,
+                   register_count,request_started_at,response_received_at,
+                   latency_ms,outcome,raw_words_json,decode_outcome,storage_outcome,
+                   catalogue_id,catalogue_version,decoder_version)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (cycle_id, "inverter_home", "state", 0x0200, 1, at, at, 1.0,
+                 "success", json.dumps([int(value)]), "success", "success",
+                 "cat", "1", "dec")).lastrowid
+            store.db.execute(
+                """INSERT INTO measurements(cycle_id,device_id,name,raw_address,
+                   raw_words_json,value,unit,decoder_version,semantic_status,
+                   catalogue_version,block_id,catalogue_id,request_started_at,
+                   response_received_at,sign_status,validation_status)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (cycle_id, "inverter_home", "inverter_operating_state", 0x0200,
+                 json.dumps([int(value)]), value, "code", "dec", "validated",
+                 "1", block_id, "cat", at, at, "not_applicable", "validated"))
+        insert_state("old-state", "2020-01-01T00:00:00+00:00", 2.0)
+        insert_state("recent-state", "2026-12-24T00:00:00+00:00", 3.0)
+        store.db.commit()
+        first, truncated = operating_state_transitions(
+            path, "inverter_home", limit=100)
+        assert truncated is False and len(first) == 1
+        store.cleanup_expired("2026-12-23T00:00:00+00:00",
+                              batch_cycles=10, max_batches=10,
+                              yield_seconds=0)
+    finally:
+        store.close()
+    second, truncated = operating_state_transitions(
+        path, "inverter_home", limit=100)
+    assert truncated is False
+    assert second == []
+
+
+def test_audit_hash_chain_concurrent_writers_and_readers(tmp_path):
+    import threading
+    from ari_sofar.control import activity as activity_module
+    path = tmp_path / "contention-audit.sqlite"
+    store = ControlAuditStore(path)
+    try:
+        session_id = store.begin_session(
+            device_id="inverter_home", firmware="V120005",
+            operator="synthetic", authorization={"experiment_id": "contention"})
+    finally:
+        store.close()
+    errors = []
+    stop_reading = threading.Event()
+
+    def writer(worker):
+        writer_store = ControlAuditStore(path)
+        try:
+            for index in range(20):
+                writer_store.record_event(session_id, "synthetic_contention", {
+                    "display_label": "Contention event",
+                    "summary": f"worker {worker} event {index}",
+                    "worker": worker, "index": index,
+                })
+                writer_store.record_physical_event(
+                    session_id, "synthetic_physical_contention", {
+                        "display_label": "Contention physical event",
+                        "summary": f"worker {worker} physical {index}",
+                        "physical_transmission": False,
+                        "execution_classification":
+                            "physical_inverter_commissioning",
+                        "worker": worker, "index": index,
+                    })
+        except Exception as exc:  # noqa: BLE001
+            errors.append(exc)
+        finally:
+            writer_store.close()
+
+    def reader():
+        try:
+            while not stop_reading.is_set():
+                read_store = ControlAuditStore(path, read_only=True)
+                try:
+                    snapshot = read_store.activity_snapshot(["inverter_home"])
+                    activity_module.build_audit_events(snapshot, {
+                        "inverter_home": {"id": "inverter_home", "name": "ARI"}})
+                    assert read_store.verify_chain(session_id) is True
+                    assert read_store.verify_physical_chain(session_id) is True
+                finally:
+                    read_store.close()
+        except Exception as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    writer_threads = [threading.Thread(target=writer, args=(worker,))
+                      for worker in range(6)]
+    reader_threads = [threading.Thread(target=reader, daemon=True)
+                      for _ in range(2)]
+    for thread in reader_threads:
+        thread.start()
+    for thread in writer_threads:
+        thread.start()
+    for thread in writer_threads:
+        thread.join(60)
+    stop_reading.set()
+    for thread in reader_threads:
+        thread.join(10)
+    assert not errors, errors
+    audit = ControlAuditStore(path, read_only=True)
+    try:
+        events = audit.events(session_id)
+        assert len(events) == 120
+        assert [event["sequence"] for event in events] == list(range(1, 121))
+        assert audit.verify_chain(session_id) is True
+        physical = audit.physical_events(session_id)
+        assert len(physical) == 120
+        assert [event["sequence"] for event in physical] == list(range(1, 121))
+        assert audit.verify_physical_chain(session_id) is True
+    finally:
+        audit.close()
+
+
 def test_audit_hash_chain_serializes_concurrent_writers(tmp_path):
     import threading
     path = tmp_path / "concurrent-audit.sqlite"
@@ -831,6 +957,15 @@ def test_activity_log_export_refuses_result_beyond_bounded_limit(tmp_path, monke
             await client.close()
 
     asyncio.run(run())
+
+
+def test_activity_payload_exposes_explicit_truncation_flag():
+    from ari_sofar.control.activity import activity_payload
+    payload = activity_payload(
+        [], [], [{"id": "inverter_home", "name": "ARI"}],
+        selected_device="inverter_home", history_truncated=True)
+    assert payload["history_truncated"] is True
+    assert payload["events"] == []
 
 
 def test_activity_log_normalizes_legacy_session_end_wording():

@@ -261,6 +261,81 @@ def test_concurrent_migration_attempts_serialize_once(tmp_path):
     assert V9_INDEXES <= _index_names(path2)
 
 
+def test_interrupted_additive_index_creation_rolls_back_and_restarts(tmp_path):
+    from ari_sofar.storage import _CONTROL_EVIDENCE_INDEXES
+    additive = [name for name, _statement in _CONTROL_EVIDENCE_INDEXES]
+    path = tmp_path / "interrupted-index.sqlite"
+    Store(path).close()
+    connection = sqlite3.connect(path)
+    try:
+        connection.execute("PRAGMA synchronous=OFF")
+        cycles, blocks, measurements = [], [], []
+        for index in range(2500):
+            at = f"2026-01-01T00:00:{index % 60:02d}+00:00"
+            cycle_id = f"c{index:06d}"
+            cycles.append((cycle_id, DEVICE.id, at, at, "cat", "1", "dec", 0,
+                           "success", "unverified"))
+            blocks.append((index + 1, cycle_id, DEVICE.id, "state", 0x0200, 1,
+                           at, at, 1.0, "success", None, "[2]", "success",
+                           "success", "cat", "1", "dec", None, None))
+            measurements.append((cycle_id, DEVICE.id, "inverter_operating_state",
+                                 0x0200, "[2]", 2.0, "code", "dec", "validated",
+                                 "1", index + 1, "cat", at, at, 1.0,
+                                 "not_applicable", "validated"))
+        connection.executemany(
+            """INSERT INTO cycles(cycle_id,device_id,started_at,completed_at,
+               catalogue_id,catalogue_version,decoder_version,overrun,
+               communication_outcome,catalogue_compatibility_status)
+               VALUES(?,?,?,?,?,?,?,?,?,?)""", cycles)
+        connection.executemany(
+            """INSERT INTO blocks(block_id,cycle_id,device_id,name,start_address,
+               register_count,request_started_at,response_received_at,latency_ms,
+               outcome,error,raw_words_json,decode_outcome,storage_outcome,
+               catalogue_id,catalogue_version,decoder_version,decode_error,
+               storage_error) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            blocks)
+        connection.executemany(
+            """INSERT INTO measurements(cycle_id,device_id,name,raw_address,
+               raw_words_json,value,unit,decoder_version,semantic_status,
+               catalogue_version,block_id,catalogue_id,request_started_at,
+               response_received_at,communication_latency_ms,sign_status,
+               validation_status) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            measurements)
+        for index in additive:
+            connection.execute(f"DROP INDEX IF EXISTS {index}")
+        connection.commit()
+    finally:
+        connection.close()
+    before_hash = _evidence_hash(path)[0]
+    script = f"""
+import os, sqlite3, sys
+connection = sqlite3.connect(sys.argv[1], isolation_level=None)
+connection.set_progress_handler(lambda: os._exit(17), 100)
+connection.execute("BEGIN IMMEDIATE")
+connection.execute(
+    "CREATE INDEX measurements_device_time "
+    "ON measurements(device_id,response_received_at)")
+"""
+    result = subprocess.run([sys.executable, "-c", script, str(path)],
+                            capture_output=True, text=True, timeout=30)
+    assert result.returncode == 17, result.stderr
+    # The interrupted CREATE INDEX was not committed, leaves no corrupt DB and
+    # did not change schema version/evidence.
+    assert "measurements_device_time" not in _index_names(path)
+    assert _evidence_hash(path) == (before_hash, 9)
+    reopened = Store(path)
+    try:
+        for name in additive:
+            assert name in _index_names(path)
+        assert reopened.db.execute(
+            "SELECT COUNT(*) FROM measurements").fetchone()[0] == 2500
+        assert reopened.db.execute(
+            "PRAGMA integrity_check").fetchone()[0] == "ok"
+    finally:
+        reopened.close()
+    assert _evidence_hash(path) == (before_hash, 9)
+
+
 def test_migration_ownership_timeout_has_clear_diagnostic(tmp_path,
                                                            monkeypatch):
     import ari_sofar.migration_lock as migration_lock
