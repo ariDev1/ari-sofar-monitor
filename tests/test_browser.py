@@ -450,11 +450,39 @@ def test_browser_battery_information_presents_extended_discovery(browser_service
             battery_pack: {state: 'identified', snapshot_id: 'snap',
               snapshot_completed_at: at, note: 'one served pack',
               served_pack: {group_number: 1, pack_number: 1, raw: 0},
-              values: {bms_pack_full_ah: value(103.8, 'Ah', 0x9073)}}});
+              values: {bms_pack_full_ah: value(103.8, 'Ah', 0x9073)}},
+            bms_status: {
+              firmware: {firmware: 'V010033', raw_version_code: 10033,
+                thresholds: {activation_threshold_c: 5.0,
+                  release_threshold_c: 10.9}},
+              low_temperature_charging: {flag_set: true,
+                operator_message: 'Battery low-temperature charging indication'},
+              operator_message: 'Battery low-temperature charging indication',
+              temperature: {battery_temperature_c: 5.0,
+                battery_temperature_observed_at: at},
+              dynamic_current_limits: {charge_limit_a: 2.66,
+                discharge_limit_a: 13.33, observed_at: at},
+              configured_limits_context: {
+                configured_charge_limit_a: {value_a: 35.0},
+                configured_discharge_limit_a: {value_a: 14.0}},
+              equivalent_power: {battery_voltage_v: 406.5,
+                charge: {current_limit_a: 2.66, raw_product_w: 1081.29,
+                  conservative_power_limit_w: 973.16},
+                discharge: {current_limit_a: 13.33,
+                  raw_product_w: 5419.0,
+                  conservative_power_limit_w: 4877.1}},
+            }});
           return target.textContent;
         }""")
         assert "Battery identificationBTS 5K" in text
         assert "Groups online1, 2 (0x0003)" in text
+        assert "BMS version codeV010033 (code 10033, inferred mapping)" in text
+        assert "Battery low-temperature charging indication" in text
+        assert "Dynamic charge current limit2.66 A" in text
+        assert "Dynamic discharge current limit13.33 A" in text
+        assert "Equivalent charge power1081.3 W" in text
+        assert "measured 406.5 V" in text
+        assert "Configured battery limits (context)35 A / 14 A" in text
         assert "Configured battery capacity200 Ah · 450 V rated · unresolved" in text
         assert "Served battery pack" in text and "Group 1 · pack 1 (0x0000)" in text
         assert "Pack full-charge capacity" in text

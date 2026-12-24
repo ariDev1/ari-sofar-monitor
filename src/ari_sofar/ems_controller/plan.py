@@ -12,6 +12,10 @@ from typing import Any, Mapping
 
 from ..decoder import decode_words
 from ..faults import decode_fault_words
+from ..control.firmware_semantics import (
+    BMS_LOW_TEMPERATURE_OPERATOR_MESSAGE,
+    interpret_bms_low_temperature_indication,
+)
 
 MODE_LABELS = {
     0: "self_consumption",
@@ -107,7 +111,9 @@ BLOCK_SPECS: dict[str, BlockSpec] = {
         "BMS realtime SOC/SOH/protection words 0x900E/8"),
     "bms_alarms": BlockSpec(
         "bms_alarms", 0x9016, 2, "bms_alarms", "bms_system_mask",
-        "BMS alarm words 0x9016/2 (bit meanings unresolved)"),
+        "BMS alarm words 0x9016/2 (bit 12 / combined U32 bit 28 = "
+        "Battery low-temperature charging indication; other bit meanings "
+        "unresolved)"),
     "battery_current_limits": BlockSpec(
         "battery_current_limits", 0x0644, 2, "battery_limits",
         "battery_totals_mask",
@@ -271,10 +277,16 @@ def decode_block(spec: BlockSpec, raw: Any) -> dict[str, Any]:
         }
     if spec.kind == "bms_alarms":
         value = decode_words(raw, "U32", 1, "high_first")
+        interpretation = interpret_bms_low_temperature_indication(raw)
         return {
             "alarms_raw": value,
             "nonzero": bool(value),
             "bit_meanings_verified": False,
+            "low_temperature_charging": interpretation,
+            "low_temperature_charging_message": (
+                BMS_LOW_TEMPERATURE_OPERATOR_MESSAGE
+                if interpretation["flag_set"] else None),
+            "other_bit_meanings_status": "unresolved",
         }
     if spec.kind == "battery_limits":
         return {

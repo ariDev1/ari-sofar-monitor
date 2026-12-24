@@ -11,7 +11,7 @@ from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
 import sqlite3
-from typing import Any
+from typing import Any, Mapping
 
 from ari_sofar.calculations import CALCULATION_VERSION, integrate_signed_energy
 from ari_sofar.capability import (annotate_ac_measurements,
@@ -23,6 +23,12 @@ from ari_sofar.derived import (DIRECT_PCC_VOLTAGE_PATTERNS, derived,
 from ari_sofar.diagnostics import (BLOCK_INTERPRETATIONS, MASK_DEFINITIONS,
                                    PLAN_BY_NAME, interpret_battery_total_power,
                                    plan_for_version, supported_block_runs)
+from ari_sofar.control.bms import derive_battery_power_limit
+from ari_sofar.control.firmware_semantics import (
+    BMS_LOW_TEMPERATURE_OPERATOR_MESSAGE,
+    bms_firmware_profile,
+    interpret_bms_low_temperature_indication,
+)
 from ari_sofar.evidence import (
     MEASUREMENT_COLUMNS, _block, _measurement,
     _operating_state_at_or_before, calculation_inputs,
@@ -388,6 +394,30 @@ class EvidenceQueries:
                             json.loads(row["value_json"]) == configured_serial)
                     continue
                 values[name] = self._metadata_value(row)
+            raw_version = None
+            if "bms_version" in values:
+                version_entry = values["bms_version"]
+                raw_version = (version_entry.get("raw_words")
+                               if version_entry.get("raw_words") is not None
+                               else version_entry.get("value"))
+                profile = bms_firmware_profile(raw_version)
+                version_entry["firmware_interpretation"] = profile
+                version_entry["firmware"] = profile.get("firmware")
+                version_entry["thresholds_default"] = profile.get("thresholds")
+            if "bms_alarms" in values:
+                alarm_entry = values["bms_alarms"]
+                raw_words = alarm_entry.get("raw_words")
+                if raw_words is None and isinstance(alarm_entry.get("value"), int):
+                    combined = alarm_entry["value"] & 0xFFFFFFFF
+                    raw_words = [(combined >> 16) & 0xFFFF, combined & 0xFFFF]
+                interpretation = interpret_bms_low_temperature_indication(
+                    raw_words, bms_version_raw=raw_version)
+                alarm_entry["low_temperature_charging"] = interpretation
+                alarm_entry["bms_firmware"] = interpretation["firmware"]
+                alarm_entry["operator_message"] = \
+                    BMS_LOW_TEMPERATURE_OPERATOR_MESSAGE
+                alarm_entry["active_operator_message"] = \
+                    interpretation["active_operator_message"]
             return {"values": values,
                     "last_attempt_at": (attempt["completed_at"] or attempt["started_at"]
                                         if attempt else None),
@@ -588,6 +618,289 @@ class EvidenceQueries:
                     "completed_at": snapshot["completed_at"],
                     "discovery_status": snapshot["discovery_status"],
                     "values": values}
+
+    BMS_STATUS_PARAMETERS = ("bms_version", "bms_alarms", "bms_realtime",
+                             "battery_current_limits",
+                             "battery_configured_limits")
+
+    def bms_status_evidence(self, device_id):
+        """Operator-facing BMS temperature-flag and dynamic-limit evidence.
+
+        Read-only composition of already persisted metadata/diagnostic/
+        measurement evidence. Raw words and values are preserved; firmware
+        thresholds are labelled as defaults only and equivalent power is a
+        derived display candidate, never a BMS permission.
+        """
+        metadata = self.latest_metadata(device_id)
+        metadata_values = metadata.get("values") or {}
+
+        def latest_aux(db, parameter_id):
+            row = db.execute(
+                """SELECT b.parameter_id,b.start_address,b.response_received_at,
+                          b.raw_words_json,v.value_json,s.snapshot_id
+                   FROM auxiliary_blocks b
+                   JOIN auxiliary_snapshots s ON s.snapshot_id=b.snapshot_id
+                   JOIN auxiliary_values v ON v.block_id=b.block_id
+                   WHERE s.device_id=? AND b.parameter_id=?
+                     AND b.outcome='success' AND b.decode_outcome='success'
+                   ORDER BY b.response_received_at DESC,b.block_id DESC
+                   LIMIT 1""", (device_id, parameter_id)).fetchone()
+            if row is None:
+                return None
+            try:
+                value = json.loads(row["value_json"])
+            except (TypeError, ValueError):
+                value = None
+            try:
+                raw_words = (json.loads(row["raw_words_json"])
+                             if row["raw_words_json"] is not None else None)
+            except (TypeError, ValueError):
+                raw_words = None
+            field = None
+            if isinstance(value, Mapping) and isinstance(value.get("fields"), Mapping):
+                fields = value["fields"]
+                field = fields.get(parameter_id)
+                if field is None and len(fields) == 1:
+                    field = next(iter(fields.values()))
+                if not isinstance(field, Mapping):
+                    field = None
+            return {
+                "parameter_id": parameter_id,
+                "address": row["start_address"],
+                "observed_at": row["response_received_at"],
+                "snapshot_id": row["snapshot_id"],
+                "raw_words": raw_words,
+                "value": value,
+                "field": field,
+            }
+
+        with self.connect() as db:
+            entries = {name: latest_aux(db, name)
+                       for name in self.BMS_STATUS_PARAMETERS}
+            battery_voltage = self._latest_measurement(
+                db, device_id, "battery1_voltage")
+            battery_temperature = self._latest_measurement(
+                db, device_id, "battery1_temperature")
+
+        # Raw BMS version (0x900B). Prefer the latest auxiliary capture, then
+        # the metadata discovery value; raw evidence is never rewritten.
+        version_entry = entries.get("bms_version")
+        raw_version = None
+        if version_entry is not None:
+            field = version_entry.get("field")
+            raw_version = (field.get("raw_words") if isinstance(field, Mapping)
+                           else None)
+            if raw_version is None:
+                raw_version = version_entry.get("raw_words")
+            if raw_version is None:
+                raw_version = (field.get("value") if isinstance(field, Mapping)
+                               else version_entry.get("value"))
+        if raw_version is None and metadata_values.get("bms_version") is not None:
+            meta_version = metadata_values["bms_version"]
+            raw_version = (meta_version.get("raw_words")
+                           if meta_version.get("raw_words") is not None
+                           else meta_version.get("value"))
+
+        # Raw BMS alarm words (0x9016/2); derive words from combined U32 only
+        # for interpretation, preserving original stored evidence.
+        alarm_entry = entries.get("bms_alarms")
+        raw_alarm_words = None
+        alarm_value = None
+        alarm_observed_at = None
+        if alarm_entry is not None:
+            field = alarm_entry.get("field")
+            alarm_observed_at = alarm_entry.get("observed_at")
+            if isinstance(field, Mapping):
+                raw_alarm_words = field.get("raw_words")
+                alarm_value = field.get("value")
+            if raw_alarm_words is None:
+                raw_alarm_words = alarm_entry.get("raw_words")
+            if alarm_value is None:
+                value = alarm_entry.get("value")
+                if isinstance(value, int) and not isinstance(value, bool):
+                    alarm_value = value
+        if alarm_entry is None and metadata_values.get("bms_alarms") is not None:
+            meta_alarm = metadata_values["bms_alarms"]
+            alarm_observed_at = meta_alarm.get("observed_at")
+            raw_alarm_words = meta_alarm.get("raw_words")
+            value = meta_alarm.get("value")
+            if isinstance(value, int) and not isinstance(value, bool):
+                alarm_value = value
+        if raw_alarm_words is None and isinstance(alarm_value, int):
+            raw_alarm_words = [(alarm_value >> 16) & 0xFFFF,
+                               alarm_value & 0xFFFF]
+        if alarm_value is None and isinstance(raw_alarm_words, (list, tuple)):
+            combined = 0
+            for word in raw_alarm_words:
+                if isinstance(word, int):
+                    combined = (combined << 16) | (word & 0xFFFF)
+            alarm_value = combined
+
+        battery_temp_c = battery_temperature.get("value") \
+            if isinstance(battery_temperature, Mapping) else None
+        battery_voltage_v = battery_voltage.get("value") \
+            if isinstance(battery_voltage, Mapping) else None
+        battery_voltage_at = battery_voltage.get("response_received_at") \
+            if isinstance(battery_voltage, Mapping) else None
+        battery_temp_at = battery_temperature.get("response_received_at") \
+            if isinstance(battery_temperature, Mapping) else None
+
+        bms_realtime_entry = entries.get("bms_realtime")
+        bms_cell_temp = None
+        if bms_realtime_entry is not None:
+            field = bms_realtime_entry.get("field")
+            if not isinstance(field, Mapping):
+                value = bms_realtime_entry.get("value")
+                fields = value.get("fields") if isinstance(value, Mapping) else {}
+                field = fields.get("bms_cell_average_temperature") \
+                    if isinstance(fields, Mapping) else None
+            if isinstance(field, Mapping):
+                bms_cell_temp = {
+                    "value": field.get("value"),
+                    "raw_words": field.get("raw_words"),
+                    "scale_status": (
+                        "unresolved_firmware_dependent_diagnostic_scale"),
+                    "observed_at": bms_realtime_entry.get("observed_at"),
+                }
+
+        limits_entry = entries.get("battery_current_limits")
+        charge_limit = None
+        discharge_limit = None
+        charge_raw_words = None
+        discharge_raw_words = None
+        limits_observed_at = None
+        if limits_entry is not None:
+            limits_observed_at = limits_entry.get("observed_at")
+            fields = {}
+            value = limits_entry.get("value")
+            if isinstance(value, Mapping) and isinstance(value.get("fields"), Mapping):
+                fields = value["fields"]
+            charge_field = fields.get("battery_charge_current_limit")
+            discharge_field = fields.get("battery_discharge_current_limit")
+            if isinstance(charge_field, Mapping):
+                charge_limit = charge_field.get("value")
+                charge_raw_words = charge_field.get("raw_words")
+            if isinstance(discharge_field, Mapping):
+                discharge_limit = discharge_field.get("value")
+                discharge_raw_words = discharge_field.get("raw_words")
+            raw_words = limits_entry.get("raw_words")
+            if isinstance(raw_words, (list, tuple)) and len(raw_words) >= 2:
+                if charge_raw_words is None:
+                    charge_raw_words = [raw_words[0]]
+                if discharge_raw_words is None:
+                    discharge_raw_words = [raw_words[1]]
+                if charge_limit is None and isinstance(raw_words[0], int):
+                    charge_limit = round(raw_words[0] * 0.01, 10)
+                if discharge_limit is None and isinstance(raw_words[1], int):
+                    discharge_limit = round(raw_words[1] * 0.01, 10)
+
+        interpretation = interpret_bms_low_temperature_indication(
+            raw_alarm_words, alarm_u32=alarm_value,
+            bms_version_raw=raw_version,
+            battery_temperature_c=battery_temp_c)
+
+        def power_candidate(limit_a):
+            if limit_a is None:
+                return None
+            return derive_battery_power_limit(
+                limit_a, battery_voltage_v,
+                current_observed_at=limits_observed_at,
+                voltage_observed_at=battery_voltage_at,
+                semantics_verified=False,
+                voltage_boundary_verified=False,
+                units_verified=False,
+                current_provenance={
+                    "source": "diagnostic_0x0644_current_limit",
+                    "raw_words": charge_raw_words if limit_a is charge_limit
+                    else discharge_raw_words,
+                    "dynamic_bms_authority": "unverified",
+                },
+                voltage_provenance={
+                    "source": "measured_inverter_battery_interface_voltage",
+                    "measurement": "battery1_voltage",
+                    "observed_at": battery_voltage_at,
+                })
+
+        configured = {}
+        for key, label in (
+                ("battery_max_charge_current", "configured_charge_limit_a"),
+                ("battery_max_discharge_current", "configured_discharge_limit_a")):
+            entry = metadata_values.get(key)
+            if isinstance(entry, Mapping):
+                configured[label] = {
+                    "value_a": entry.get("value"),
+                    "observed_at": entry.get("observed_at"),
+                    "source": "inverter_held_configuration",
+                    "note": ("Configured inverter limit; distinct from dynamic "
+                             "BMS/current-limit readback and never substituted"),
+                }
+        configured_entry = entries.get("battery_configured_limits")
+        if configured_entry is not None:
+            configured_fields = {}
+            value = configured_entry.get("value")
+            if isinstance(value, Mapping) and isinstance(value.get("fields"), Mapping):
+                configured_fields = value["fields"]
+            for field_id, label in (
+                    ("battery_max_charge_current", "configured_charge_limit_a"),
+                    ("battery_max_discharge_current", "configured_discharge_limit_a")):
+                if label in configured:
+                    continue
+                field = configured_fields.get(field_id)
+                if isinstance(field, Mapping):
+                    configured[label] = {
+                        "value_a": field.get("value"),
+                        "observed_at": configured_entry.get("observed_at"),
+                        "source": "inverter_held_configuration",
+                        "note": ("Configured inverter limit; distinct from "
+                                 "dynamic BMS/current-limit readback and never "
+                                 "substituted"),
+                    }
+        return {
+            "contract": "bms_status_evidence_v1",
+            "generated_at": datetime.now(timezone.utc).isoformat(),
+            "firmware": interpretation["firmware"],
+            "raw_version_code": interpretation["bms_version_raw"],
+            "bms_version": metadata_values.get("bms_version"),
+            "raw_alarm_words": raw_alarm_words,
+            "alarm_value": alarm_value,
+            "alarm_observed_at": alarm_observed_at,
+            "low_temperature_charging": interpretation,
+            "operator_message": BMS_LOW_TEMPERATURE_OPERATOR_MESSAGE,
+            "active_operator_message": interpretation["active_operator_message"],
+            "temperature": {
+                "battery_temperature_c": battery_temp_c,
+                "battery_temperature_observed_at": battery_temp_at,
+                "bms_cell_average_temperature": bms_cell_temp,
+            },
+            "dynamic_current_limits": {
+                "charge_limit_a": charge_limit,
+                "discharge_limit_a": discharge_limit,
+                "charge_raw_words": charge_raw_words,
+                "discharge_raw_words": discharge_raw_words,
+                "observed_at": limits_observed_at,
+                "source_register": "0x0644/0x0645",
+                "semantic_status": "documented_unverified",
+                "dynamic_bms_authority": "unverified_not_a_permission",
+                "note": ("Reported charge/discharge current limits; preserved "
+                         "separately from configured limits, measured current/"
+                         "power and BMS charging permission"),
+            },
+            "configured_limits_context": configured,
+            "equivalent_power": {
+                "battery_voltage_v": battery_voltage_v,
+                "battery_voltage_observed_at": battery_voltage_at,
+                "charge": power_candidate(charge_limit),
+                "discharge": power_candidate(discharge_limit),
+                "formula": "P_raw = U_battery * I_limit; conservative candidate = 0.9 * P_raw",
+                "note": ("Equivalent display candidate using measured battery "
+                         "voltage; not a BMS permission, manufacturer-validated "
+                         "limit, or control-usable value"),
+            },
+            "safety": interpretation["safety"],
+            "sources_available": {
+                key: entry is not None for key, entry in entries.items()
+            },
+        }
 
     DIAGNOSTIC_FAILURE_OUTCOMES = ("communication_error", "connection_error",
                                    "transport_error", "modbus_exception",
@@ -868,7 +1181,10 @@ class EvidenceQueries:
                         "catalogue_id": raw.get("catalogue_id"),
                         "catalogue_version": raw.get("catalogue_version"),
                     }
-            return {"plans": plans, "battery_total_power_candidate": battery_total_power}
+            bms_status = self.bms_status_evidence(device_id)
+            return {"plans": plans,
+                    "battery_total_power_candidate": battery_total_power,
+                    "bms_status": bms_status}
 
     def diagnostic_history(self, device_id, kind, field, start, end, limit=2000):
         """Stored diagnostic observations of one decoded field.

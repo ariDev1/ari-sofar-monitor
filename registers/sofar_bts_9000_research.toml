@@ -41,8 +41,8 @@ scale = 1
 unit = "raw"
 access = "R"
 function_code = 3
-source = "SOFAR Modbus Protocol - General (2021), page 28, BMS_Version; format undocumented"
-applicability = "unknown; requires successful 0x9000 mask and controlled validation"
+source = "SOFAR Modbus Protocol - General (2021), page 28, BMS_Version; completed firmware archive evidence for raw-code mapping"
+applicability = "raw 0x900B code; inferred mapping 10033->V010033 and 10012->V010012 from archive evidence, not an official encoding table; other codes unresolved; requires successful 0x9000 mask and raw words preserved"
 
 [[register]]
 id = "bms_cell_type_raw"

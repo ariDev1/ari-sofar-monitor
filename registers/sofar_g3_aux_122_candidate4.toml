@@ -43,8 +43,8 @@ scale = 1
 unit = "raw"
 access = "R"
 function_code = 3
-source = "SOFAR Modbus Protocol - General (2021), p. 28, BMS_Version"
-applicability = "unknown; BMS version encoding undocumented"
+source = "SOFAR Modbus Protocol - General (2021), p. 28, BMS_Version; completed firmware archive evidence for raw-code mapping"
+applicability = "raw 0x900B code; inferred mapping 10033->V010033 and 10012->V010012 from firmware archive evidence, not an official encoding table; other codes unresolved; raw words preserved"
 
 [[register]]
 id = "bms_cell_type"
@@ -82,8 +82,8 @@ scale = 1
 unit = "bitmask"
 access = "R"
 function_code = 3
-source = "SOFAR Modbus Protocol - General (2021), p. 28, BMS_Sys_Alarm0/1"
-applicability = "unknown; bit meanings unverified, unknown bits are never alarm-free"
+source = "SOFAR Modbus Protocol - General (2021), p. 28, BMS_Sys_Alarm0/1; firmware-specific bit-12 interpretation from completed firmware research"
+applicability = "word 0 bit 12 (mask 0x1000; combined U32 bit 28) = Battery low-temperature charging indication; firmware-default activation <=5.0 C, release >10.9 C (V010033) or >5.9 C (V010012); defaults are not runtime configuration; other bit meanings unresolved; unknown/zero never alarm-free and not a control permission"
 
 [[register]]
 id = "battery_block_mask"

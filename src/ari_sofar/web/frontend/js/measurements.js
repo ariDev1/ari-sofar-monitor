@@ -345,10 +345,52 @@ function capacityFreshness(inferred) {
       " · latest refresh had no capacity inputs" : "";
   return `${state}${observed ? ` · observed ${observed}` : ""}${refresh}`;
 }
+const BMS_LOW_TEMPERATURE_MESSAGE = "Battery low-temperature charging indication";
+const BMS_FIRMWARE_PROFILES = {
+  10033: {firmware: "V010033", activation: 5.0, release: 10.9},
+  10012: {firmware: "V010012", activation: 5.0, release: 5.9},
+};
+function bmsFirmwareProfile(observation) {
+  if (!observation) return null;
+  const code = Number(observation.value);
+  if (!Number.isInteger(code)) return null;
+  const profile = BMS_FIRMWARE_PROFILES[code];
+  return profile ? {...profile, code} : null;
+}
+function bmsLowTemperatureState(observation) {
+  if (!observation) return {flagSet: null, message: null};
+  const numeric = Number(observation.value);
+  const words = Array.isArray(observation.raw_words) ? observation.raw_words : [];
+  const flagSet = Boolean(
+    (Number.isFinite(numeric) && ((numeric >>> 0) & 0x10000000)) ||
+    (words.length && (Number(words[0]) & 0x1000)));
+  return {
+    flagSet,
+    message: flagSet ? BMS_LOW_TEMPERATURE_MESSAGE : null,
+  };
+}
+function bmsFirmwareDefaultText(profile) {
+  if (!profile) return "BMS firmware profile unresolved; firmware-default thresholds unavailable";
+  const thresholds = profile.thresholds || profile;
+  const firmware = profile.firmware || thresholds.firmware || "BMS";
+  const activation = profile.activation ?? thresholds.activation_threshold_c;
+  const release = profile.release ?? thresholds.release_threshold_c;
+  if (activation === undefined || release === undefined)
+    return `${firmware} firmware profile: firmware-default thresholds unavailable`;
+  return `${firmware} firmware defaults: activation ≤${activation} °C, ` +
+    `release >${release} °C (defaults only; runtime configuration not read)`;
+}
+function fmtEquivalentPower(value, unit = "W") {
+  if (value === null || value === undefined || !Number.isFinite(Number(value)))
+    return null;
+  const number = Number(value);
+  return `${Math.abs(number) >= 100 ? number.toFixed(1) : number.toFixed(2)} ${unit}`;
+}
 export function renderBatteryInfo(target, device) {
   if (!target) return;
   target.replaceChildren();
   const values = device?.discovery?.values || {};
+  const bmsStatus = device?.bms_status || null;
   const inferred = device?.battery_capacity_inferred;
   const rows = [];
   const add = (label, text, title) => rows.push([label, text, title]);
@@ -361,9 +403,17 @@ export function renderBatteryInfo(target, device) {
     values.bms_manufacturer ?
       `${provenance(values.bms_manufacturer)} · provisionally decoded module string; manufacturer semantics not established` :
       "No equipment module string acquired");
+  const bmsProfile = bmsFirmwareProfile(values.bms_version);
   add("BMS version code",
-    values.bms_version ? `Code ${values.bms_version.value}` : "Not acquired",
-    values.bms_version ? `${provenance(values.bms_version)} · version encoding unresolved` :
+    values.bms_version ?
+      (bmsProfile ?
+        `${bmsProfile.firmware} (code ${bmsProfile.code}, inferred mapping)` :
+        `Code ${values.bms_version.value}`) : "Not acquired",
+    values.bms_version ?
+      `${provenance(values.bms_version)} · ${bmsProfile ?
+        "inferred archive-version mapping, not official encoding; " +
+          bmsFirmwareDefaultText(bmsProfile) :
+        "version encoding unresolved"}` :
       "No BMS version acquired");
   add("Cell type",
     values.bms_cell_type ? "Unresolved" : "Not acquired",
@@ -376,10 +426,58 @@ export function renderBatteryInfo(target, device) {
   } else add("Pack layout", "Not acquired", "No pack layout acquired");
   if (values.bms_alarms) {
     const bits = setBitList(values.bms_alarms.value);
+    const lowTemp = bmsLowTemperatureState(values.bms_alarms);
+    const bitText = bits.length ? `bit${bits.length === 1 ? "" : "s"} ${bits.join(", ")} set` : "no set bits";
     add("BMS status words",
-      `${hexWord(values.bms_alarms.value, 8)} · ${bits.length ? `bit${bits.length === 1 ? "" : "s"} ${bits.join(", ")} set` : "no set bits"}`,
-      `${provenance(values.bms_alarms)} · bit meanings unresolved; a set bit is not a confirmed fault and zero is not alarm-free`);
+      `${hexWord(values.bms_alarms.value, 8)} · ${bitText}` +
+        (lowTemp.flagSet ? ` · ${lowTemp.message}` : ""),
+      `${provenance(values.bms_alarms)} · word-0 bit 12 / combined bit 28 = ${BMS_LOW_TEMPERATURE_MESSAGE}; ` +
+      `${bmsFirmwareDefaultText(bmsProfile)}; other bit meanings unresolved; ` +
+      "a set bit is not a confirmed fault and zero is not alarm-free; not treated as harmless or as a control permission");
   } else add("BMS status words", "Not acquired", "No BMS status words acquired");
+  if (bmsStatus) {
+    const lowTemp = bmsStatus.low_temperature_charging || {};
+    if (lowTemp.flag_set) {
+      add("Low-temperature charging flag", BMS_LOW_TEMPERATURE_MESSAGE,
+        `${bmsStatus.operator_message || BMS_LOW_TEMPERATURE_MESSAGE} · ` +
+        `${bmsFirmwareDefaultText(bmsStatus.firmware)} · ` +
+        "indication only; not a BMS charging permission and not classified harmless");
+    }
+    const limits = bmsStatus.dynamic_current_limits || {};
+    if (limits.charge_limit_a !== null && limits.charge_limit_a !== undefined)
+      add("Dynamic charge current limit", `${limits.charge_limit_a} A`,
+        "Reported 0x0644 charge current limit; documented candidate, dynamic BMS authority unverified and not a charging permission");
+    if (limits.discharge_limit_a !== null && limits.discharge_limit_a !== undefined)
+      add("Dynamic discharge current limit", `${limits.discharge_limit_a} A`,
+        "Reported 0x0645 discharge current limit; documented candidate, dynamic BMS authority unverified and not a permission");
+    const power = bmsStatus.equivalent_power || {};
+    for (const [key, label] of [["charge", "Equivalent charge power"],
+                                ["discharge", "Equivalent discharge power"]]) {
+      const candidate = power[key];
+      if (!candidate) continue;
+      const raw = fmtEquivalentPower(candidate.raw_product_w);
+      const conservative = fmtEquivalentPower(candidate.conservative_power_limit_w);
+      if (raw && conservative) {
+        add(label,
+          `${raw} = measured ${power.battery_voltage_v} V × ${candidate.current_limit_a} A · conservative 0.9 candidate ${conservative}`,
+          "Derived display candidate using measured inverter battery voltage; not a BMS permission, manufacturer-validated limit or control-usable value");
+      }
+    }
+    const configured = bmsStatus.configured_limits_context || {};
+    const configuredCharge = configured.configured_charge_limit_a?.value_a;
+    const configuredDischarge = configured.configured_discharge_limit_a?.value_a;
+    if (configuredCharge !== undefined || configuredDischarge !== undefined) {
+      add("Configured battery limits (context)",
+        `${configuredCharge ?? "—"} A / ${configuredDischarge ?? "—"} A`,
+        "Inverter-held configured limits, distinct from dynamic current-limit readback and never substituted for BMS permission");
+    }
+    const temperature = bmsStatus.temperature || {};
+    if (temperature.battery_temperature_c !== null && temperature.battery_temperature_c !== undefined) {
+      add("Battery temperature for flag context",
+        `${temperature.battery_temperature_c} °C`,
+        "Measured inverter battery temperature; firmware-default hysteresis thresholds are not the actual runtime configuration");
+    }
+  }
   if (values.bms_online_groups) {
     const groups = onlineGroups(values.bms_online_groups.value);
     add("Groups online", groups ? (groups.length ?

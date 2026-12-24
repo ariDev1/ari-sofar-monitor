@@ -17,7 +17,11 @@ from ..web.queries import EvidenceQueries
 from .analysis import build_frame, validate_frame
 from .models import MeasurementFrame, iso_now, parse_timestamp
 from .normalize import compute_pv_total
-from ..control.firmware_semantics import attach_firmware_semantics
+from ..control.firmware_semantics import (
+    BMS_LOW_TEMPERATURE_OPERATOR_MESSAGE,
+    attach_firmware_semantics,
+    interpret_bms_low_temperature_indication,
+)
 
 
 class MeasurementSourceAdapter:
@@ -429,8 +433,10 @@ class ProductionMeasurementAdapter(MeasurementSourceAdapter):
                 "quality": "valid",
                 "source": "production_diagnostic_evidence",
             }
-        # Raw BMS protection/alarm words from persisted diagnostic evidence; bit
-        # meanings remain unresolved and are never mapped to alarm-free.
+        # Raw BMS protection/alarm words from persisted diagnostic evidence.
+        # Bit 12 / combined U32 bit 28 has a firmware-specific low-temperature
+        # charging indication meaning; other bit meanings remain unresolved and
+        # no zero/nonzero value is mapped to alarm-free or a control permission.
         bms_diagnostic = self._latest_diagnostic(
             device.id, "diagnostics_bms", ("bms_realtime", "bms_alarms"))
         bms_record = bms_diagnostic.get("bms_realtime")
@@ -440,11 +446,20 @@ class ProductionMeasurementAdapter(MeasurementSourceAdapter):
                 device.id, ("bms_alarms",)).get("bms_alarms")
         if (bms_record is not None or alarm_record is not None) and \
                 "bms_alarm_raw" not in channels:
+            version_record = self._latest_auxiliary(
+                device.id, ("bms_version",)).get("bms_version")
+            raw_version = None
+            if version_record is not None:
+                raw_version = version_record.get("raw_words")
+                if raw_version is None:
+                    raw_version = version_record.get("value")
+            battery_temp = (channels.get("battery1_temperature") or {}).get("value")
             protection_words = {}
             alarm_words = {}
             protection_bits = []
             alarm_bits = []
             source_times = []
+            alarm_u32_words = None
             if bms_record is not None:
                 payload = bms_record.get("value") or {}
                 fields = payload.get("fields") if isinstance(payload, dict) else {}
@@ -483,6 +498,7 @@ class ProductionMeasurementAdapter(MeasurementSourceAdapter):
                 if isinstance(raw, (list, tuple)) and raw:
                     raw_list = list(raw)
                     alarm_words["bms_alarms"] = raw_list
+                    alarm_u32_words = raw_list
                     words_int = 0
                     for word in raw_list:
                         if not isinstance(word, int):
@@ -497,6 +513,22 @@ class ProductionMeasurementAdapter(MeasurementSourceAdapter):
                                 "u32_bit": global_bit,
                                 "meaning_status": "unresolved"})
                 source_times.append(alarm_record["observed_at"])
+            interpretation = interpret_bms_low_temperature_indication(
+                alarm_u32_words, bms_version_raw=raw_version,
+                battery_temperature_c=battery_temp)
+            if interpretation["flag_set"]:
+                for entry in alarm_bits:
+                    if entry.get("u32_bit") == 28:
+                        entry.update({
+                            "interpretation_status": (
+                                "firmware_specific_low_temperature_charging_"
+                                "indication"),
+                            "meaning": BMS_LOW_TEMPERATURE_OPERATOR_MESSAGE,
+                            "operator_message": BMS_LOW_TEMPERATURE_OPERATOR_MESSAGE,
+                            "firmware": interpretation["firmware"].get("firmware"),
+                            "thresholds": interpretation.get("thresholds"),
+                            "safety": interpretation["safety"],
+                        })
             if protection_words or alarm_words:
                 channels["bms_alarm_raw"] = {
                     "value": {
@@ -505,6 +537,12 @@ class ProductionMeasurementAdapter(MeasurementSourceAdapter):
                         "protection_bits": protection_bits,
                         "alarm_bits": alarm_bits,
                         "bit_meanings_status": "unresolved",
+                        "low_temperature_charging": interpretation,
+                        "bms_firmware": interpretation["firmware"],
+                        "bms_version_raw": interpretation["bms_version_raw"],
+                        "operator_message": BMS_LOW_TEMPERATURE_OPERATOR_MESSAGE,
+                        "active_operator_message": (
+                            interpretation["active_operator_message"]),
                         "sources_complete": bool(protection_words and alarm_words),
                         "source_observations": {
                             "protection": (bms_record["observed_at"]

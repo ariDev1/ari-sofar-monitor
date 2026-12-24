@@ -2312,9 +2312,13 @@ def evaluate_unbalanced_support_preflight(
         alarm_bits = bms_value.get("alarm_bits") or []
         if alarm_bits:
             warn("bms_alarm_bits_unresolved",
-                 "BMS alarm raw bits are set; meanings remain unresolved and are "
-                 "preserved. Bit 28 is not an established unconditional charging "
-                 "prohibition; this command does not alter battery charge permission.",
+                 "BMS alarm raw bits are set and preserved. Word-0 bit 12 / "
+                 "combined bit 28 is firmware-identified as 'Battery "
+                 "low-temperature charging indication' (firmware defaults only; "
+                 "runtime configuration unverified), not an established "
+                 "unconditional charging prohibition and not treated as harmless; "
+                 "other bit meanings remain unresolved. This command does not "
+                 "alter battery charge permission.",
                  alarm_bits=list(alarm_bits)[:20])
     return {
         "status": "READY_FOR_EXPLICIT_PHYSICAL_COMMAND" if not blockers else "BLOCKED",
@@ -2808,9 +2812,13 @@ def evaluate_operating_mode_preflight(
         alarm_bits = bms_value.get("alarm_bits") or []
         if alarm_bits:
             warn("bms_alarm_bits_unresolved",
-                 "BMS alarm raw bits are set; meanings remain unresolved and are "
-                 "preserved. Bit 28 is not an established unconditional charging "
-                 "prohibition; this command does not alter battery charge permission.",
+                 "BMS alarm raw bits are set and preserved. Word-0 bit 12 / "
+                 "combined bit 28 is firmware-identified as 'Battery "
+                 "low-temperature charging indication' (firmware defaults only; "
+                 "runtime configuration unverified), not an established "
+                 "unconditional charging prohibition and not treated as harmless; "
+                 "other bit meanings remain unresolved. This command does not "
+                 "alter battery charge permission.",
                  alarm_bits=list(alarm_bits)[:20])
     return {
         "status": "READY_FOR_EXPLICIT_PHYSICAL_COMMAND" if not blockers else "BLOCKED",
@@ -3308,9 +3316,13 @@ def evaluate_passive_schedule_preflight(
         alarm_bits = bms_value.get("alarm_bits") or []
         if alarm_bits:
             warn("bms_alarm_bits_unresolved",
-                 "BMS alarm raw bits are set; meanings remain unresolved and are "
-                 "preserved. Bit 28 is not an established unconditional charging "
-                 "prohibition; this command does not alter battery charge permission.",
+                 "BMS alarm raw bits are set and preserved. Word-0 bit 12 / "
+                 "combined bit 28 is firmware-identified as 'Battery "
+                 "low-temperature charging indication' (firmware defaults only; "
+                 "runtime configuration unverified), not an established "
+                 "unconditional charging prohibition and not treated as harmless; "
+                 "other bit meanings remain unresolved. This command does not "
+                 "alter battery charge permission.",
                  alarm_bits=list(alarm_bits)[:20])
 
     return {
@@ -4029,9 +4041,13 @@ def evaluate_feed_in_limit_preflight(
         alarm_bits = bms_value.get("alarm_bits") or []
         if alarm_bits:
             warn("bms_alarm_bits_unresolved",
-                 "BMS alarm raw bits are set; meanings remain unresolved and are "
-                 "preserved. Bit 28 is not an established unconditional charging "
-                 "prohibition; this command does not alter battery charge permission.",
+                 "BMS alarm raw bits are set and preserved. Word-0 bit 12 / "
+                 "combined bit 28 is firmware-identified as 'Battery "
+                 "low-temperature charging indication' (firmware defaults only; "
+                 "runtime configuration unverified), not an established "
+                 "unconditional charging prohibition and not treated as harmless; "
+                 "other bit meanings remain unresolved. This command does not "
+                 "alter battery charge permission.",
                  alarm_bits=list(alarm_bits)[:20])
     return {
         "status": "READY_FOR_EXPLICIT_PHYSICAL_COMMAND" if not blockers else "BLOCKED",
@@ -4512,9 +4528,13 @@ def evaluate_peak_shaving_thresholds_preflight(
         alarm_bits = bms_value.get("alarm_bits") or []
         if alarm_bits:
             warn("bms_alarm_bits_unresolved",
-                 "BMS alarm raw bits are set; meanings remain unresolved and are "
-                 "preserved. Bit 28 is not an established unconditional charging "
-                 "prohibition; this command does not alter battery charge permission.",
+                 "BMS alarm raw bits are set and preserved. Word-0 bit 12 / "
+                 "combined bit 28 is firmware-identified as 'Battery "
+                 "low-temperature charging indication' (firmware defaults only; "
+                 "runtime configuration unverified), not an established "
+                 "unconditional charging prohibition and not treated as harmless; "
+                 "other bit meanings remain unresolved. This command does not "
+                 "alter battery charge permission.",
                  alarm_bits=list(alarm_bits)[:20])
     original_valid = peak_shaving_values_in_manufacturer_range(original_value)
     restoration_classification = (
@@ -5056,9 +5076,13 @@ def evaluate_remote_on_off_preflight(
         alarm_bits = bms_value.get("alarm_bits") or []
         if alarm_bits:
             warn("bms_alarm_bits_unresolved",
-                 "BMS alarm raw bits are set; meanings remain unresolved and are "
-                 "preserved. Bit 28 is not an established unconditional charging "
-                 "prohibition; this command does not alter battery charge permission.",
+                 "BMS alarm raw bits are set and preserved. Word-0 bit 12 / "
+                 "combined bit 28 is firmware-identified as 'Battery "
+                 "low-temperature charging indication' (firmware defaults only; "
+                 "runtime configuration unverified), not an established "
+                 "unconditional charging prohibition and not treated as harmless; "
+                 "other bit meanings remain unresolved. This command does not "
+                 "alter battery charge permission.",
                  alarm_bits=list(alarm_bits)[:20])
     return {
         "status": "READY_FOR_EXPLICIT_PHYSICAL_COMMAND" if not blockers else "BLOCKED",
@@ -5449,8 +5473,11 @@ def evaluate_remote_power_block_preflight(
         alarm_bits = bms_value.get("alarm_bits") or []
         if alarm_bits:
             warn("bms_alarm_bits_unresolved",
-                 "BMS alarm raw bits are set; meanings remain unresolved and are "
-                 "preserved; this command does not alter battery charge permission.",
+                 "BMS alarm raw bits are set and preserved; word-0 bit 12 / "
+                 "combined bit 28 is firmware-identified as 'Battery "
+                 "low-temperature charging indication' (firmware defaults only, "
+                 "runtime configuration unverified; other bits unresolved). This "
+                 "command does not alter battery charge permission.",
                  alarm_bits=list(alarm_bits)[:20])
     return {
         "status": "READY_FOR_EXPLICIT_PHYSICAL_COMMAND" if not blockers else "BLOCKED",

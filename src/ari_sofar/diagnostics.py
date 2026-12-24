@@ -24,6 +24,10 @@ from .acquisition import _serialized_channel
 from .auxiliary import (load_auxiliary, mask_self_bits_set,
                         mask_supports)
 from .control.freshness import DEFAULT_FRESHNESS_POLICY
+from .control.firmware_semantics import (
+    BMS_LOW_TEMPERATURE_OPERATOR_MESSAGE,
+    interpret_bms_low_temperature_indication,
+)
 from .auxiliary_probe import auxiliary_read, read_failure_outcome
 from .decoder import decode_words
 from .faults import (FAULT_MAP_FIRMWARE_APPLICABILITY, FAULT_MAP_SOURCE,
@@ -183,7 +187,7 @@ CONTROL_PLANS = (
                           "bms_protection_1"), 0x9000, "bms"),
          DiagnosticBlock("bms_alarms", 0x9016, 2, ("bms_alarms",),
                          0x9000, "bms")),
-        "Independent BMS real-time, protection and alarm words; bit meanings unresolved"),
+        "Independent BMS real-time, protection and alarm words; bit 12 / combined U32 bit 28 = Battery low-temperature charging indication with firmware-default hysteresis; other bit meanings unresolved"),
     DiagnosticPlan(
         "battery_limits", 5.0,
         (DiagnosticBlock("battery_current_limits", 0x0644, 2,
@@ -460,6 +464,9 @@ def interpret_system_time_of_day(raw_words):
 # words and the catalogue field remain authoritative evidence.
 BLOCK_INTERPRETATIONS = {
     "runtime": (("generation_time_today", interpret_system_time_of_day),),
+    "bms_alarms": (
+        ("bms_low_temperature_charging",
+         interpret_bms_low_temperature_indication),),
 }
 
 
@@ -866,6 +873,15 @@ def decode_diagnostic_block(block, definitions, words):
         if offset < 0 or offset + definition.count > len(words):
             continue
         fields[definition_id] = _field_payload(definition, block.address, words)
+    field_interpretations = {}
+    if block.name == "bms_alarms":
+        interpretation = interpret_bms_low_temperature_indication(words)
+        field_interpretations["bms_low_temperature_charging"] = interpretation
+        if "bms_alarms" in fields:
+            fields["bms_alarms"]["low_temperature_charging"] = interpretation
+            fields["bms_alarms"]["low_temperature_charging_message"] = (
+                BMS_LOW_TEMPERATURE_OPERATOR_MESSAGE
+                if interpretation["flag_set"] else None)
     if block.kind == "fault":
         raw_by_address = {}
         for definition_id in block.definition_ids:
@@ -885,6 +901,7 @@ def decode_diagnostic_block(block, definitions, words):
         "count": block.count,
         "kind": block.kind,
         "fields": fields,
+        "field_interpretations": field_interpretations or None,
         "faults": fault_payload,
         "candidate_decoding": candidate_decoding,
         "decoder_version": DIAGNOSTIC_DECODER_VERSION,

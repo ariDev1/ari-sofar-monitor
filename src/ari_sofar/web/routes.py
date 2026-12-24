@@ -457,7 +457,7 @@ def _communication_payload(device, acquisition=None, diagnostics_payload=None, *
 
 def _metadata(device, discovery=None, capacity_evidence=None, pack_evidence=None,
               pcc_evidence=None, acquisition=None, diagnostics_payload=None,
-              worker_running=None):
+              worker_running=None, bms_status=None):
     # Do not expose logger or inverter serials in the browser or exported fixtures.
     discovery = discovery or {"values": {}, "last_attempt_at": None,
                               "attempt": None,
@@ -494,6 +494,7 @@ def _metadata(device, discovery=None, capacity_evidence=None, pack_evidence=None
                                         else None),
             "battery_capacity_inferred": _battery_capacity(device, capacity_evidence),
             "battery_pack": _battery_pack(device, pack_evidence),
+            "bms_status": bms_status,
             "pcc_source": _pcc_source(pcc_evidence),
             "installation_description": (device.installation_description or
                                          device.experimental_configuration),
@@ -535,19 +536,21 @@ async def devices(request):
         pack = await _query(request, "battery_pack_evidence", device.id)
         pcc = await _query(request, "pcc_source_evidence", device.id)
         diagnostic_payload = await _query(request, "diagnostics", device.id)
-        return discovery, evidence, pack, pcc, diagnostic_payload
+        bms_status = await _query(request, "bms_status_evidence", device.id)
+        return discovery, evidence, pack, pcc, diagnostic_payload, bms_status
 
     collected = await asyncio.gather(*(collect(d) for d in devices))
     payload = []
-    for device, (discovery, evidence, pack, pcc, diagnostic_payload) in zip(
-            devices, collected):
+    for device, (discovery, evidence, pack, pcc, diagnostic_payload,
+                 bms_status) in zip(devices, collected):
         acquisition = runtime.acquisition_status(device.id)
         worker = runtime.workers.get(device.id)
         worker_running = worker is not None and not worker.done()
         item = _metadata(device, discovery, evidence, pack, pcc,
                          acquisition=acquisition,
                          diagnostics_payload=diagnostic_payload,
-                         worker_running=worker_running)
+                         worker_running=worker_running,
+                         bms_status=bms_status)
         item["acquisition"] = acquisition
         payload.append(item)
     return web.json_response({"devices": payload,

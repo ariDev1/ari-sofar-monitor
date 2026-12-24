@@ -31,6 +31,11 @@ from .plan import (
     mask_words_valid, supported_runs,
 )
 from .state import STATE_SCHEMA, StateStore
+from ..control.bms import derive_battery_power_limit
+from ..control.firmware_semantics import (
+    BMS_LOW_TEMPERATURE_OPERATOR_MESSAGE,
+    interpret_bms_low_temperature_indication,
+)
 
 
 def _iso(wall_clock: Callable[[], datetime]) -> str:
@@ -714,6 +719,43 @@ class ShadowController:
             }
         protection = None
         if any(item is not None for item in (bms, alarms, limits)):
+            alarm_words = (alarms_state.get("raw")
+                           if alarms_state.get("usable") else None)
+            battery_temp = battery.get("temperature_c") if battery else None
+            low_temperature = interpret_bms_low_temperature_indication(
+                alarm_words,
+                alarm_u32=(alarms.get("alarms_raw") if alarms else None),
+                battery_temperature_c=battery_temp)
+            battery_voltage = battery.get("voltage_v") if battery else None
+            limits_observed = (limits_state.get("observed_at")
+                               if limits_state.get("usable") else None)
+            battery_observed = (battery_state.get("observed_at")
+                                if battery_state.get("usable") else None)
+
+            def derived_power(limit_a):
+                if limits is None or battery is None:
+                    return None
+                return derive_battery_power_limit(
+                    limit_a, battery_voltage,
+                    current_observed_at=limits_observed,
+                    voltage_observed_at=battery_observed,
+                    reference_time=now_dt,
+                    semantics_verified=False,
+                    voltage_boundary_verified=False,
+                    units_verified=False,
+                    current_provenance={
+                        "source": "diagnostic_0x0644_current_limit",
+                        "dynamic_bms_authority": "unverified",
+                    },
+                    voltage_provenance={
+                        "source": "measured_inverter_battery_interface_voltage",
+                        "measurement": "battery_voltage_v",
+                        "observed_at": battery_observed,
+                    })
+
+            charge_a = limits.get("charge_current_limit_a") if limits else None
+            discharge_a = (limits.get("discharge_current_limit_a")
+                           if limits else None)
             protection = {
                 "bms_protection_0_raw": bms.get("protection_0_raw") if bms else None,
                 "bms_protection_1_raw": bms.get("protection_1_raw") if bms else None,
@@ -722,10 +764,20 @@ class ShadowController:
                 "bms_alarms_raw": alarms.get("alarms_raw") if alarms else None,
                 "bms_alarms_nonzero": alarms.get("nonzero") if alarms else None,
                 "bms_alarm_bit_meanings_verified": False,
-                "battery_charge_current_limit_a": (
-                    limits.get("charge_current_limit_a") if limits else None),
-                "battery_discharge_current_limit_a": (
-                    limits.get("discharge_current_limit_a") if limits else None),
+                "bms_low_temperature_charging": low_temperature,
+                "bms_low_temperature_charging_message": (
+                    BMS_LOW_TEMPERATURE_OPERATOR_MESSAGE
+                    if low_temperature["flag_set"] else None),
+                "bms_firmware": low_temperature["firmware"],
+                "battery_temperature_c": battery_temp,
+                "battery_voltage_v": battery_voltage,
+                "battery_charge_current_limit_a": charge_a,
+                "battery_discharge_current_limit_a": discharge_a,
+                "battery_charge_equivalent_power": derived_power(charge_a),
+                "battery_discharge_equivalent_power": derived_power(discharge_a),
+                "battery_equivalent_power_formula": (
+                    "P_raw = U_battery * I_limit; conservative candidate = "
+                    "0.9 * P_raw; display candidate only, not a BMS permission"),
                 "semantics_verified": False,
             }
         stale_blocks = [name for name, state in block_states.items()

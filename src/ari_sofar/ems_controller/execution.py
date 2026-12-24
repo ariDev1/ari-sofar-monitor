@@ -42,6 +42,10 @@ from .plan import (
     BLOCK_SPECS, decode_block, full_block_supported, mask_self_bits_set,
     mask_words_valid,
 )
+from ..control.firmware_semantics import (
+    BMS_LOW_TEMPERATURE_OPERATOR_MESSAGE,
+    interpret_bms_low_temperature_indication,
+)
 
 EXECUTION_SCHEMA = "ari_sofar_ems_controller_execution_v1"
 ORIGINAL_SNAPSHOT_SCHEMA = "ari_sofar_ems_controller_original_v1"
@@ -87,11 +91,20 @@ REQUIRED_COMMISSIONING_GATES = (
     "operator_commissioning_approved",
 )
 COMMISSIONING_REQUIREMENTS_REMAINING = (
-    "Resolve BMS alarm word 0x9016 bit 28 semantics using manufacturer/"
-    "firmware evidence; raw bit 28 is persistent on ARI and is not treated "
-    "as harmless or as a proven unconditional charge prohibition.",
+    "BMS 0x9016 word-0 bit 12 (mask 0x1000; combined U32 bit 28) is "
+    "firmware-identified as 'Battery low-temperature charging indication' "
+    "(firmware defaults: V010033 activate <=5.0 C / release >10.9 C; "
+    "V010012 activate <=5.0 C / release >5.9 C). Verify the actual runtime "
+    "BMS temperature thresholds/configuration, temperature-dependent "
+    "current-limit/permission behavior at and above/below the indication, "
+    "and whether the flag can remain set during permitted charging; raw "
+    "bit 28 alone is not treated as harmless or as a proven unconditional "
+    "charge prohibition, so autonomous execution stays blocked until "
+    "verified.",
     "Validate BMS protection, dynamic permission and operating-limit "
-    "override behaviour with 0x1187/6 Blo/Bup targets.",
+    "override behaviour with 0x1187/6 Blo/Bup targets, including the "
+    "relationship between the low-temperature charging indication, 0x0644/"
+    "0x0645 dynamic current limits and measured battery power.",
     "Define and verify communication-loss/controller-crash behavior while "
     "Passive timeout/action remains 0/0 disabled (no firmware fallback).",
     "Perform a supervised inverter power-cycle test to verify persisted mode "
@@ -227,12 +240,15 @@ def decode_schedule(words: list[int]) -> dict[str, int]:
 def bms_safety_blockers(protection: Mapping[str, Any] | None) -> list[str]:
     """Fail-closed BMS protection/alarm interpretation.
 
-    BMS alarm bit 28 (0x9016 word 0 bit 28 = 0x10000000) is persistently set
-    on ARI in existing register evidence.  Manufacturer/firmware bit meanings
-    are unresolved; existing telemetry shows charging while the bit is set,
-    so it is not proven to be an unconditional charge prohibition, and it is
-    not proven harmless.  Autonomous execution therefore refuses any nonzero
-    unresolved alarm word, with an explicit bit-28 blocker.
+    BMS alarm word 0x9016 word 0 bit 12 (mask 0x1000; combined U32 bit 28 =
+    0x10000000) is persistently set on ARI in existing register evidence.
+    Firmware research identifies it as the Battery low-temperature charging
+    indication with firmware-default hysteresis, but the actual runtime
+    configuration and charging-permission interaction remain unverified;
+    existing telemetry shows charging while the bit is set, so it is neither
+    proven harmless nor proven an unconditional charge prohibition.
+    Autonomous execution therefore continues to refuse any nonzero unresolved
+    alarm word, preserving the explicit bit-28 blocker.
     """
     if not isinstance(protection, Mapping):
         return ["bms_status_missing"]
@@ -1173,12 +1189,22 @@ class AutonomousExecutionManager:
             fault_count += int(fault.get("unknown_active_count", 0))
         protection = None
         if bms_dec or alarms_dec or limits_dec:
+            low_temperature = interpret_bms_low_temperature_indication(
+                alarms_dec.get("alarms_raw"),
+                battery_temperature_c=battery_dec.get("temperature_c"))
             protection = {
                 "bms_protection_0_raw": bms_dec.get("protection_0_raw"),
                 "bms_protection_1_raw": bms_dec.get("protection_1_raw"),
                 "bms_protection_nonzero": bms_dec.get("protection_nonzero"),
                 "bms_alarms_raw": alarms_dec.get("alarms_raw"),
                 "bms_alarms_nonzero": alarms_dec.get("nonzero"),
+                "bms_low_temperature_charging": low_temperature,
+                "bms_low_temperature_charging_message": (
+                    BMS_LOW_TEMPERATURE_OPERATOR_MESSAGE
+                    if low_temperature["flag_set"] else None),
+                "bms_firmware": low_temperature["firmware"],
+                "battery_temperature_c": battery_dec.get("temperature_c"),
+                "battery_voltage_v": battery_dec.get("voltage_v"),
                 "battery_charge_current_limit_a": limits_dec.get(
                     "charge_current_limit_a"),
                 "battery_discharge_current_limit_a": limits_dec.get(
@@ -3020,6 +3046,11 @@ class AutonomousExecutionManager:
             "restart_recovery_writes": self._restart_write_count,
             "bms_alarm_bit28_policy": (
                 "block_unattended_execution_until_resolved"),
+            "bms_low_temperature_flag_interpretation": (
+                BMS_LOW_TEMPERATURE_OPERATOR_MESSAGE),
+            "bms_low_temperature_flag_safety": (
+                "not_harmless_not_unconditional_prohibition_"
+                "runtime_permission_unverified_fail_closed"),
             "passive_watchdog_behavior": (
                 "stored timeout/action 0/0 disabled; no automatic firmware "
                 "fallback assumed on communication/controller loss"),

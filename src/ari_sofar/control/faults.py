@@ -181,12 +181,32 @@ def classify_bms_alarm_status(frame,
                 return result
             result.update(status="unknown", reasons=["bms_protection_unresolved"])
             return result
-        # Raw BMS alarm words exist but vendor bit meanings are not published;
-        # zero words are not claimed alarm-free and nonzero words are unresolved.
+        # Raw BMS alarm words exist; bit 12 / combined bit 28 has a
+        # firmware-specific low-temperature charging indication meaning while
+        # other bit meanings remain unresolved.  Zero is not alarm-free and the
+        # flag is not treated as harmless or as a control permission.
         result["raw_words"] = value
         result["bit_meanings_status"] = "unresolved"
+        if isinstance(value, Mapping):
+            interpretation = value.get("low_temperature_charging")
+            if isinstance(interpretation, Mapping):
+                result["low_temperature_charging"] = dict(interpretation)
+            else:
+                from ari_sofar.control.firmware_semantics import (
+                    interpret_bms_low_temperature_indication,
+                )
+                raw = (value.get("alarm_words") or {}).get("bms_alarms")
+                if raw is None:
+                    raw = value.get("raw_words")
+                result["low_temperature_charging"] = \
+                    interpret_bms_low_temperature_indication(
+                        raw,
+                        bms_version_raw=value.get("bms_version_raw"))
         result.update(status="unknown",
                       reasons=["bms_alarm_bit_meanings_unresolved"])
+        if isinstance(result.get("low_temperature_charging"), Mapping) and \
+                result["low_temperature_charging"].get("flag_set"):
+            result["reasons"].append("bms_low_temperature_charging_indication")
         return result
     result["reasons"] = ["bms_alarm_evidence_missing"]
     return result

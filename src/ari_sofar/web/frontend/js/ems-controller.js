@@ -512,29 +512,50 @@ function renderPanel() {
   // Visible protection warnings are never hidden in collapsible sections.
   const protectionActive = Boolean(protection.bms_protection_nonzero);
   const alarmsActive = Boolean(protection.bms_alarms_nonzero);
+  const lowTemperature = protection.bms_low_temperature_charging || {};
+  const lowTemperatureFlag = Boolean(lowTemperature.flag_set);
+  const lowTemperatureMessage = lowTemperature.operator_message ||
+    "Battery low-temperature charging indication";
+  const firmware = protection.bms_firmware || lowTemperature.firmware || {};
+  const thresholds = firmware.thresholds || lowTemperature.thresholds || {};
+  const firmwareThresholdText = thresholds.activation_threshold_c !== undefined
+    ? `${firmware.firmware || "BMS"} firmware defaults: activation ≤${thresholds.activation_threshold_c} °C, release >${thresholds.release_threshold_c} °C (not runtime configuration)`
+    : "BMS firmware profile unresolved; firmware-default thresholds unavailable";
   const protectionLine = el("div", {
     className: `ems-protection-line ${protectionActive ? "danger" : alarmsActive ? "warning" : "good"}`,
     id: "ems-protection-warning",
   });
-  const protectionText = protectionActive
-    ? `Protection: BMS protection bits set (${protection.bms_protection_0_raw ?? "—"} / ${protection.bms_protection_1_raw ?? "—"})`
+  const protectionParts = protectionActive
+    ? [`Protection: BMS protection bits set (${protection.bms_protection_0_raw ?? "—"} / ${protection.bms_protection_1_raw ?? "—"})`]
     : alarmsActive
-      ? `Protection: raw BMS alarm bits set (${fmtValue(protection.bms_alarms_raw)}); meanings unresolved — not treated as confirmed fault or alarm-free`
-      : `Protection: BMS protection ${protection.bms_protection_0_raw ?? "—"}/${protection.bms_protection_1_raw ?? "—"} · ` +
-        `raw alarms ${fmtValue(protection.bms_alarms_raw)} (bit meanings unresolved) · ` +
-        `limits ${fmtValue(protection.battery_charge_current_limit_a, "A")} / ` +
-        `${fmtValue(protection.battery_discharge_current_limit_a, "A")}`;
-  protectionLine.textContent = protectionText;
+      ? [`Protection: BMS alarm bits set (${fmtValue(protection.bms_alarms_raw)})`,
+         lowTemperatureFlag ? lowTemperatureMessage :
+           `word-0 bit 12 / combined bit 28 = ${lowTemperatureMessage} when set`,
+         firmwareThresholdText,
+         "other bit meanings unresolved — not treated as confirmed fault, harmless or alarm-free"]
+      : [`Protection: BMS protection ${protection.bms_protection_0_raw ?? "—"}/${protection.bms_protection_1_raw ?? "—"}`,
+         `alarms ${fmtValue(protection.bms_alarms_raw)} (bit 12/28 clear; other bits unresolved)`,
+         `limits ${fmtValue(protection.battery_charge_current_limit_a, "A")} / ${fmtValue(protection.battery_discharge_current_limit_a, "A")}`];
+  protectionLine.textContent = protectionParts.join(" · ");
+  protectionLine.title = `${lowTemperatureMessage} · ${firmwareThresholdText} · other alarm bit meanings unresolved; zero is not alarm-free`;
   host.append(protectionLine);
 
-  // Single-line battery summary.
+  // Single-line battery summary with dynamic limits and measured-voltage
+  // equivalent power kept clearly distinct from BMS permission.
+  const chargeEquivalent = protection.battery_charge_equivalent_power?.raw_product_w;
+  const dischargeEquivalent = protection.battery_discharge_equivalent_power?.raw_product_w;
   const batteryLine = el("div", {className: "ems-compact-line ems-battery-line", id: "ems-battery-summary"});
   batteryLine.textContent =
     `Battery ${fmtValue(battery.power_w, "W")} · SOC ${fmtValue(battery.soc_pct, "%")} · ` +
     `${fmtValue(battery.temperature_c, "°C")} · ${fmtValue(battery.voltage_v, "V")} · ` +
     `${fmtValue(battery.current_a, "A")} · SOH ${fmtValue(battery.soh_pct, "%")} · ` +
-    `Protection limits ${fmtValue(protection.battery_charge_current_limit_a, "A")}/` +
-    `${fmtValue(protection.battery_discharge_current_limit_a, "A")}`;
+    `Limits ${fmtValue(protection.battery_charge_current_limit_a, "A")}/` +
+    `${fmtValue(protection.battery_discharge_current_limit_a, "A")}` +
+    (chargeEquivalent !== null && chargeEquivalent !== undefined
+      ? ` · ≈${fmtValue(Math.round(Number(chargeEquivalent)), "W")}/${fmtValue(Math.round(Number(dischargeEquivalent)), "W")} @${fmtValue(battery.voltage_v, "V")}`
+      : " · equivalent power unavailable without measured voltage");
+  batteryLine.title =
+    "Dynamic current limits and measured-voltage equivalent power are display candidates only; not a BMS permission or control-usable value.";
   host.append(batteryLine);
 
   // Compact acquisition health line.

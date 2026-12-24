@@ -540,13 +540,20 @@ def evaluate_control_readiness(
         block("bms_protection_active", "BLOCKED_BY_BMS", "bms_alarm",
               "BMS protection state indicates active protection")
     elif bms_alarm["status"] == "unknown":
+        low_temperature = bms_alarm.get("low_temperature_charging") or {}
         block("bms_alarm_status_unknown", "BLOCKED_BY_BMS", "bms_alarm",
               "BMS alarm/protection status is unknown or unresolved; raw alarm "
-              "bits are preserved and not suppressed. Observed battery charging "
-              "while alarm bit 28 is set shows that bit is not an established "
-              "unconditional charging prohibition, but its meaning and external-"
-              "control permission remain unverified.",
+              "bits are preserved and not suppressed. Word-0 bit 12 / combined "
+              "U32 bit 28 is firmware-identified as 'Battery low-temperature "
+              "charging indication' with firmware-default hysteresis "
+              "(V010033 activate <=5.0 C / release >10.9 C; V010012 <=5.0 C / "
+              ">5.9 C; defaults only, runtime configuration unverified). "
+              "Observed battery charging while the flag is set shows it is not "
+              "an established unconditional charging prohibition, and it is "
+              "not treated as harmless; exact charging-permission interaction "
+              "remains unverified.",
               reasons=bms_alarm["reasons"],
+              low_temperature_charging_indication=low_temperature,
               not_established_unconditional_charging_prohibition=True,
               observed_charging_while_bit28_set=True)
     elif bms_alarm["status"] == "stale":

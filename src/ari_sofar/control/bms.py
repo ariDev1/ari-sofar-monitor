@@ -15,6 +15,9 @@ from typing import Any, Mapping
 
 from ari_sofar.ems.models import age_seconds, finite_number, parse_timestamp
 from ari_sofar.control.models import FreshnessEvaluation
+from ari_sofar.control.firmware_semantics import (
+    interpret_bms_low_temperature_indication,
+)
 
 _TRUE_WORDS = {"true", "1", "enabled", "enable", "permitted", "permission",
                "allowed", "allow", "ok", "clear"}
@@ -454,6 +457,26 @@ def evaluate_bms(frame, freshness: Mapping[str, FreshnessEvaluation], *,
         battery_available["reasons"] = [
             f"{name}_not_control_fresh" for name in required_battery
             if name not in usable]
+    alarm_measurement = frame.measurements.get("bms_alarm_raw")
+    alarm_payload = (alarm_measurement.value
+                     if alarm_measurement is not None and
+                     isinstance(alarm_measurement.value, Mapping) else None)
+    low_temperature = None
+    if alarm_payload is not None:
+        existing = alarm_payload.get("low_temperature_charging")
+        if isinstance(existing, Mapping):
+            low_temperature = dict(existing)
+        else:
+            raw = (alarm_payload.get("alarm_words") or {}).get("bms_alarms")
+            if raw is None:
+                raw = alarm_payload.get("raw_words")
+            low_temperature = interpret_bms_low_temperature_indication(
+                raw,
+                bms_version_raw=alarm_payload.get("bms_version_raw"),
+                battery_temperature_c=(frame.measurements.get(
+                    "battery_temperature_c").value
+                    if frame.measurements.get("battery_temperature_c") is not None
+                    else None))
     return {
         "charge_permission": charge_permission,
         "discharge_permission": discharge_permission,
@@ -465,9 +488,11 @@ def evaluate_bms(frame, freshness: Mapping[str, FreshnessEvaluation], *,
         },
         "communication_status": comm_status,
         "protection_state": protection,
+        "low_temperature_charging": low_temperature,
         "battery_available": battery_available,
         "semantics_note": (
             "Installer/configured limits, nominal ratings, dynamic BMS limits "
             "and measured battery current/power are distinct concepts; dynamic "
-            "BMS permission is never inferred from nominal battery ratings"),
+            "BMS permission is never inferred from nominal battery ratings or "
+            "from the low-temperature charging indication"),
     }

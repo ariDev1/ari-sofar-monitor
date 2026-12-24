@@ -1479,12 +1479,14 @@ def _restriction_entries(readiness: Mapping[str, Any]) -> list[dict[str, Any]]:
         {
             "code": "bms_alarm_bit_meanings_missing",
             "category": "missing_diagnostic_documentation",
-            "detail": ("BMS alarm raw 0x9016=[4096,0] bit 28 is set and its meaning is "
-                       "unresolved. Fresh snapshots show battery charging at +90…+140 W "
+            "detail": ("BMS alarm raw 0x9016=[4096,0] word-0 bit 12 / combined bit 28 is "
+                       "set and firmware-identified as 'Battery low-temperature charging "
+                       "indication' (firmware-default hysteresis only; runtime thresholds "
+                       "unverified). Fresh snapshots show battery charging at +90…+140 W "
                        "while this bit remains set, so it is not an established "
-                       "unconditional charging prohibition. The unknown alarm is "
-                       "preserved, not suppressed; external-control permission remains "
-                       "unverified."),
+                       "unconditional charging prohibition and not treated as harmless. "
+                       "Other alarm bit meanings are unresolved; the alarm is preserved, "
+                       "not suppressed; external-control permission remains unverified."),
         },
         {
             "code": "fault_map_applicability_unverified",
@@ -1651,10 +1653,12 @@ def _restriction_entries(readiness: Mapping[str, Any]) -> list[dict[str, Any]]:
         detail = str(blocker.get("detail") or code)
         if code == "bms_alarm_status_unknown":
             detail = ("BMS alarm/protection status is unknown or unresolved. "
-                      "Raw 0x9016 bit 28 is set; observed +90…+140 W battery charging "
-                      "shows it is not an established unconditional charging "
-                      "prohibition, but the bit meaning and external-control "
-                      "permission remain unknown.")
+                      "Raw 0x9016 word-0 bit 12 / combined bit 28 is set and "
+                      "firmware-identified as 'Battery low-temperature charging "
+                      "indication' with firmware-default hysteresis only; observed "
+                      "+90…+140 W battery charging shows it is not an established "
+                      "unconditional charging prohibition, not treated as harmless, "
+                      "and runtime thresholds/permission/other bits remain unverified.")
         entries.append({
             "code": code, "category": category, "detail": detail,
             "status": blocker.get("status"),
@@ -3994,9 +3998,13 @@ class InteractiveControlManager:
                 "delta_capacitors": "permanently connected; do not disconnect",
                 "battery_charging_while_alarm_bit28_set_observed": True,
                 "battery_charging_while_alarm_bit28_set_note": (
-                    "Fresh snapshots show +90…+140 W charging with 0x9016 bit 28 "
-                    "set. This bit is not an established unconditional charging "
-                    "prohibition; it remains unresolved and is not suppressed."),
+                    "Fresh snapshots show +90…+140 W charging with 0x9016 "
+                    "word-0 bit 12 / combined bit 28 set. Firmware research "
+                    "identifies this as 'Battery low-temperature charging "
+                    "indication' with firmware-default hysteresis (not runtime "
+                    "configuration). It is not an established unconditional "
+                    "charging prohibition, not treated as harmless, and its "
+                    "runtime permission interaction remains unverified."),
                 "energy_origin_note": (
                     "Do not classify ordinary grid-powered battery charging as "
                     "successful experimental energy transfer. Do not infer energy "
@@ -4008,8 +4016,10 @@ class InteractiveControlManager:
                     [item for item in restrictions
                      if item.get("category") == "confirmed_electrical_restriction"]
                     or ["None confirmed in the latest physical snapshot; supported "
-                        "fault words read zero, while unresolved BMS alarm bit 28 "
-                        "is not treated as an unconditional charging prohibition."]),
+                        "fault words read zero, while BMS alarm word-0 bit 12 / "
+                        "combined bit 28 ('Battery low-temperature charging "
+                        "indication') is not treated as harmless or as an "
+                        "unconditional charging prohibition."]),
             },
             "live": live,
             "live_summary": live_summary,

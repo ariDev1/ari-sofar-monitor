@@ -38,6 +38,12 @@ import uuid
 
 from ari_sofar.observability import redact_text
 from ari_sofar.ems.models import parse_timestamp
+from .bms import derive_battery_power_limit
+from .firmware_semantics import (
+    BMS_LOW_TEMPERATURE_OPERATOR_MESSAGE,
+    bms_firmware_profile,
+    interpret_bms_low_temperature_indication,
+)
 
 SYSTEM_LOG_CONTRACT = "system_log_v1"
 SYSTEM_LOG_SCHEMA_VERSION = 1
@@ -2172,6 +2178,234 @@ def _extract_bms_fields(parameter_id: str, value: Any) -> dict[str, Any]:
     return {}
 
 
+def _safe_loads(value):
+    if value is None:
+        return None
+    if isinstance(value, (dict, list, int, float, bool)):
+        return value
+    try:
+        return json.loads(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _latest_bms_aux_doc(db, device_id, parameter_id, observed_at):
+    try:
+        row = db.execute(
+            """SELECT b.raw_words_json,v.value_json,
+                      COALESCE(b.response_received_at,
+                               b.request_started_at) AS observed_at
+               FROM auxiliary_snapshots s
+               JOIN auxiliary_blocks b ON b.snapshot_id=s.snapshot_id
+               JOIN auxiliary_values v ON v.block_id=b.block_id
+               WHERE s.device_id=? AND b.parameter_id=?
+                 AND b.outcome='success' AND b.decode_outcome='success'
+                 AND (? IS NULL OR COALESCE(b.response_received_at,
+                      b.request_started_at)<=?)
+               ORDER BY COALESCE(b.response_received_at,
+                                 b.request_started_at) DESC,b.block_id DESC
+               LIMIT 1""", (device_id, parameter_id, observed_at,
+                            observed_at)).fetchone()
+    except sqlite3.Error:
+        return None
+    if row is None:
+        return None
+    return {
+        "raw_words": _safe_loads(row["raw_words_json"]),
+        "value": _safe_loads(row["value_json"]),
+        "observed_at": row["observed_at"],
+    }
+
+
+def _latest_battery_measurement(db, device_id, name, observed_at):
+    try:
+        row = db.execute(
+            """SELECT value,raw_words_json,response_received_at
+               FROM measurements
+               WHERE device_id=? AND name=? AND value IS NOT NULL
+                 AND (? IS NULL OR response_received_at<=?)
+               ORDER BY response_received_at DESC,measurement_id DESC
+               LIMIT 1""", (device_id, name, observed_at,
+                            observed_at)).fetchone()
+    except sqlite3.Error:
+        return None
+    if row is None:
+        return None
+    return {
+        "value": row["value"],
+        "raw_words": _safe_loads(row["raw_words_json"]),
+        "observed_at": row["response_received_at"],
+    }
+
+
+def _doc_field_value(doc, parameter_id, field_id):
+    if not isinstance(doc, Mapping):
+        return None, None
+    value = doc.get("value")
+    if isinstance(value, Mapping):
+        fields = value.get("fields")
+        if isinstance(fields, Mapping):
+            field = fields.get(field_id) or fields.get(parameter_id)
+            if field is None and len(fields) == 1:
+                field = next(iter(fields.values()))
+            if isinstance(field, Mapping):
+                return field.get("value"), field.get("raw_words")
+    return value if not isinstance(value, Mapping) else None, doc.get("raw_words")
+
+
+def _power_brief(candidate):
+    if not isinstance(candidate, Mapping):
+        return None
+    return {
+        "current_limit_a": candidate.get("current_limit_a"),
+        "battery_voltage_v": candidate.get("battery_voltage_v"),
+        "raw_product_w": candidate.get("raw_product_w"),
+        "unmodified_power_limit_w": candidate.get("unmodified_power_limit_w"),
+        "conservative_power_limit_w": candidate.get("conservative_power_limit_w"),
+        "validation_status": candidate.get("validation_status"),
+        "usable_for_control": bool(candidate.get("usable_for_control")),
+        "reasons": list(candidate.get("reasons") or ()),
+    }
+
+
+def _bms_environment_context(db, device_id, observed_at):
+    """Correlate persisted temperature/voltage/dynamic-limit evidence safely."""
+    version_doc = _latest_bms_aux_doc(db, device_id, "bms_version",
+                                      observed_at)
+    raw_version = None
+    if version_doc is not None:
+        raw_version = version_doc.get("raw_words")
+        if raw_version is None:
+            raw_version = version_doc.get("value")
+        if isinstance(raw_version, Mapping):
+            raw_version = raw_version.get("value")
+    profile = bms_firmware_profile(raw_version)
+
+    realtime_doc = _latest_bms_aux_doc(db, device_id, "bms_realtime",
+                                       observed_at)
+    bms_cell_temp = None
+    bms_cell_temp_raw = None
+    if realtime_doc is not None:
+        bms_cell_temp, bms_cell_temp_raw = _doc_field_value(
+            realtime_doc, "bms_realtime", "bms_cell_average_temperature")
+
+    temp_measurement = _latest_battery_measurement(
+        db, device_id, "battery1_temperature", observed_at)
+    voltage_measurement = _latest_battery_measurement(
+        db, device_id, "battery1_voltage", observed_at)
+    battery_temp = (temp_measurement.get("value")
+                    if temp_measurement else None)
+    battery_voltage = (voltage_measurement.get("value")
+                       if voltage_measurement else None)
+
+    limits_doc = _latest_bms_aux_doc(
+        db, device_id, "battery_current_limits", observed_at)
+    charge_limit = None
+    discharge_limit = None
+    charge_limit_raw = None
+    discharge_limit_raw = None
+    limits_observed_at = None
+    if limits_doc is not None:
+        limits_observed_at = limits_doc.get("observed_at")
+        charge_limit, charge_limit_raw = _doc_field_value(
+            limits_doc, "battery_current_limits",
+            "battery_charge_current_limit")
+        discharge_limit, discharge_limit_raw = _doc_field_value(
+            limits_doc, "battery_current_limits",
+            "battery_discharge_current_limit")
+        raw_words = limits_doc.get("raw_words")
+        if isinstance(raw_words, (list, tuple)) and len(raw_words) >= 2:
+            if charge_limit_raw is None:
+                charge_limit_raw = [raw_words[0]]
+            if discharge_limit_raw is None:
+                discharge_limit_raw = [raw_words[1]]
+            if charge_limit is None and isinstance(raw_words[0], int):
+                charge_limit = round(raw_words[0] * 0.01, 10)
+            if discharge_limit is None and isinstance(raw_words[1], int):
+                discharge_limit = round(raw_words[1] * 0.01, 10)
+
+    def candidate(limit_a, raw_words):
+        if limit_a is None:
+            return None
+        voltage_at = (voltage_measurement.get("observed_at")
+                      if voltage_measurement else None)
+        return derive_battery_power_limit(
+            limit_a, battery_voltage,
+            current_observed_at=limits_observed_at,
+            voltage_observed_at=voltage_at,
+            reference_time=observed_at or limits_observed_at or voltage_at,
+            semantics_verified=False,
+            voltage_boundary_verified=False,
+            units_verified=False,
+            current_provenance={
+                "source": "diagnostic_0x0644_current_limit",
+                "raw_words": raw_words,
+                "dynamic_bms_authority": "unverified",
+            },
+            voltage_provenance={
+                "source": "measured_inverter_battery_interface_voltage",
+                "measurement": "battery1_voltage",
+                "observed_at": voltage_at,
+            })
+
+    charge_power = candidate(charge_limit, charge_limit_raw)
+    discharge_power = candidate(discharge_limit, discharge_limit_raw)
+    return {
+        "bms_firmware": profile,
+        "raw_version_code": profile.get("raw_version_code"),
+        "battery_temperature_c": battery_temp,
+        "battery_temperature_observed_at": (
+            temp_measurement.get("observed_at") if temp_measurement else None),
+        "battery_temperature_source": (
+            "measured_inverter_battery_interface_temperature"),
+        "bms_cell_average_temperature": (
+            {"value": bms_cell_temp, "raw_words": bms_cell_temp_raw,
+             "scale_status": "unresolved_firmware_dependent_diagnostic_scale",
+             "observed_at": (realtime_doc.get("observed_at")
+                             if realtime_doc else None)}
+            if bms_cell_temp is not None or bms_cell_temp_raw is not None
+            else None),
+        "battery_voltage_v": battery_voltage,
+        "battery_voltage_observed_at": (
+            voltage_measurement.get("observed_at")
+            if voltage_measurement else None),
+        "dynamic_current_limits": {
+            "charge_limit_a": charge_limit,
+            "discharge_limit_a": discharge_limit,
+            "charge_raw_words": charge_limit_raw,
+            "discharge_raw_words": discharge_limit_raw,
+            "observed_at": limits_observed_at,
+            "authority": "documented_unverified_not_bms_permission",
+        },
+        "equivalent_power": {
+            "charge": _power_brief(charge_power),
+            "discharge": _power_brief(discharge_power),
+            "formula": (
+                "P_raw = U_battery * I_limit; conservative candidate = "
+                "0.9 * P_raw; display candidate only"),
+        },
+    }
+
+
+def _bms_transition_metadata(db, device_id, observed_at, raw_words,
+                             alarms_value):
+    context = _bms_environment_context(db, device_id, observed_at)
+    interpretation = interpret_bms_low_temperature_indication(
+        raw_words, alarm_u32=alarms_value,
+        bms_version_raw=context.get("raw_version_code"),
+        battery_temperature_c=context.get("battery_temperature_c"))
+    context.update({
+        "bms_low_temperature_charging": interpretation,
+        "bms_low_temperature_charging_message": (
+            BMS_LOW_TEMPERATURE_OPERATOR_MESSAGE
+            if interpretation["flag_set"] else None),
+        "operator_message": BMS_LOW_TEMPERATURE_OPERATOR_MESSAGE,
+        "flag_set": interpretation["flag_set"],
+        "raw_evidence_preserved": True,
+    })
+    return context
+
+
 def _derive_bms_events(queries_path, devices, start, end,
                        *, with_status: bool = False):
     if not queries_path or not Path(queries_path).is_file() or not devices:
@@ -2231,21 +2465,16 @@ def _derive_bms_events(queries_path, devices, start, end,
                            LEFT JOIN auxiliary_values v
                              ON v.block_id=b.block_id
                            WHERE b.parameter_id=? AND s.device_id=?
-                             AND (b.parameter_id IN (%s)
-                                  OR s.kind IN ('diagnostics_bms',
-                                      'diagnostics_battery_limits'))
                              AND COALESCE(b.response_received_at,
                                   b.request_started_at) < ?
                            ORDER BY b.response_received_at DESC,
-                                    b.block_id DESC LIMIT 1""" % params,
+                                    b.block_id DESC LIMIT 1""",
                         (parameter_id, device_id, boundary_at)).fetchone()
                     if row is not None:
                         boundary_rows.append(dict(row))
     except sqlite3.Error:
         rows = []
         boundary_rows = []
-    finally:
-        db.close()
     for item in boundary_rows:
         item["_boundary"] = True
     events: list[dict[str, Any]] = []
@@ -2344,7 +2573,10 @@ def _derive_bms_events(queries_path, devices, start, end,
                             "raw_words": _load_json(row["raw_words_json"], []) or [],
                             "register_address": 0x900E,
                             "protection_words": dict(protection),
-                            "semantics": "bit meanings unresolved; raw words preserved",
+                            "semantics": (
+                                "raw words preserved; bit 12/28 low-temperature "
+                                "indication meaning is in 0x9016, other "
+                                "protection-bit meanings unresolved"),
                         }))
             last_values[state_key] = protection
         elif parameter_id == "bms_alarms" and value is not None:
@@ -2360,13 +2592,36 @@ def _derive_bms_events(queries_path, devices, start, end,
                     previous_alarm.get("raw_words") != raw_words):
                 if in_window:
                     severity = "WARNING" if alarms_value else "SUCCESS"
+                    context = _bms_transition_metadata(
+                        db, device_id, observed_at, raw_words, alarms_value)
+                    interpretation = context["bms_low_temperature_charging"]
+                    previous_interp = interpret_bms_low_temperature_indication(
+                        previous_alarm.get("raw_words"),
+                        alarm_u32=previous_alarm.get("value"))
+                    previous_flag = bool(previous_interp.get("flag_set"))
+                    current_flag = bool(interpretation.get("flag_set"))
+                    transition_kind = (
+                        "low_temperature_charging_indication_asserted"
+                        if current_flag and not previous_flag else
+                        "low_temperature_charging_indication_cleared"
+                        if previous_flag and not current_flag else
+                        "bms_alarm_register_changed")
+                    message = (
+                        f"BMS alarm register changed "
+                        f"{previous_alarm.get('value')} → {alarms_value} "
+                        f"(raw {raw_words}; ")
+                    if current_flag:
+                        message += (f"{BMS_LOW_TEMPERATURE_OPERATOR_MESSAGE}; "
+                                    "other bit meanings unresolved)")
+                    else:
+                        message += ("word-0 bit 12 / combined bit 28 = "
+                                    f"{BMS_LOW_TEMPERATURE_OPERATOR_MESSAGE}; "
+                                    "other bit meanings unresolved)")
                     events.append(make_event(
                         event_id=f"bms_alarm:{device_id}:{row['block_id']}",
                         event_type=("bms_warning_changed" if alarms_value else
                                     "bms_warning_cleared"),
-                        message=("BMS alarm register changed "
-                                 f"{previous_alarm.get('value')} → {alarms_value} "
-                                 f"(raw {raw_words}; bit meanings unresolved)"),
+                        message=message,
                         category="battery_bms", severity=severity,
                         source="BMS", provenance="bms_reported",
                         timestamp_utc=observed_at, observation_timestamp=observed_at,
@@ -2381,7 +2636,13 @@ def _derive_bms_events(queries_path, devices, start, end,
                             "register_address": 0x9016,
                             "register_hex": "0x9016",
                             "raw_words": raw_words,
-                            "bit_meanings": "unverified; no specific bit interpretation inferred",
+                            "bit_meanings": (
+                                "word-0 bit 12 / combined U32 bit 28 = "
+                                "Battery low-temperature charging indication; "
+                                "other bits unresolved; zero not alarm-free"),
+                            "transition_kind": transition_kind,
+                            "previous_flag_set": previous_flag,
+                            **context,
                         }))
             last_values[state_key] = {"value": alarms_value, "raw_words": raw_words}
         elif parameter_id == "battery_current_limits" and fields:
@@ -2410,8 +2671,11 @@ def _derive_bms_events(queries_path, devices, start, end,
                             "note": ("Reported inverter/pack limit readback change; "
                                      "not a confirmed BMS permission or command"),
                             "raw_words": _load_json(row["raw_words_json"], []) or [],
+                            **_bms_environment_context(
+                                db, device_id, observed_at),
                         }))
             last_limits[device_id] = limits
+    db.close()
     return (events, truncated) if with_status else events
 
 
@@ -3335,7 +3599,13 @@ class SystemLogService:
                                     verification_status="observed_readback",
                                     evidence_reference=f"auxiliary_block:{row['block_id']}",
                                     metadata={"parameter_id": parameter_id,
-                                              "semantics": "bit meanings unresolved; raw words preserved"}))
+                                              "semantics": (
+                                                  "raw words preserved; bit "
+                                                  "12/28 low-temperature "
+                                                  "indication meaning is in "
+                                                  "0x9016, other "
+                                                  "protection-bit meanings "
+                                                  "unresolved")}))
                             self._last_bms_values[key] = protection
                         elif parameter_id == "bms_alarms" and value is not None:
                             alarms_value = (fields.get("bms_alarms") or {}).get(
@@ -3345,13 +3615,43 @@ class SystemLogService:
                             if previous_alarm is not None and (
                                     previous_alarm.get("value") != alarms_value or
                                     previous_alarm.get("raw_words") != raw_words):
+                                context = _bms_transition_metadata(
+                                    db, device_id, observed_at, raw_words,
+                                    alarms_value)
+                                interpretation = context[
+                                    "bms_low_temperature_charging"]
+                                previous_interp = \
+                                    interpret_bms_low_temperature_indication(
+                                        previous_alarm.get("raw_words"),
+                                        alarm_u32=previous_alarm.get("value"))
+                                previous_flag = bool(
+                                    previous_interp.get("flag_set"))
+                                current_flag = bool(
+                                    interpretation.get("flag_set"))
+                                transition_kind = (
+                                    "low_temperature_charging_indication_asserted"
+                                    if current_flag and not previous_flag else
+                                    "low_temperature_charging_indication_cleared"
+                                    if previous_flag and not current_flag else
+                                    "bms_alarm_register_changed")
+                                message = (
+                                    f"BMS alarm register changed "
+                                    f"{previous_alarm.get('value')} → {alarms_value} "
+                                    f"(raw {raw_words}; ")
+                                if current_flag:
+                                    message += (
+                                        f"{BMS_LOW_TEMPERATURE_OPERATOR_MESSAGE}; "
+                                        "other bit meanings unresolved)")
+                                else:
+                                    message += (
+                                        "word-0 bit 12 / combined bit 28 = "
+                                        f"{BMS_LOW_TEMPERATURE_OPERATOR_MESSAGE}; "
+                                        "other bit meanings unresolved)")
                                 new_events.append(make_event(
                                     event_id=f"bms_alarm:{device_id}:{row['block_id']}",
                                     event_type=("bms_warning_changed" if alarms_value
                                                 else "bms_warning_cleared"),
-                                    message=(f"BMS alarm register changed "
-                                             f"{previous_alarm.get('value')} → {alarms_value} "
-                                             f"(raw {raw_words}; bit meanings unresolved)"),
+                                    message=message,
                                     category="battery_bms",
                                     severity="WARNING" if alarms_value else "SUCCESS",
                                     source="BMS", provenance="bms_reported",
@@ -3363,9 +3663,20 @@ class SystemLogService:
                                     unit="bitmask",
                                     verification_status="observed_readback",
                                     evidence_reference=f"auxiliary_block:{row['block_id']}",
-                                    metadata={"parameter_id": parameter_id,
-                                              "register_address": 0x9016,
-                                              "raw_words": raw_words}))
+                                    metadata={
+                                        "parameter_id": parameter_id,
+                                        "register_address": 0x9016,
+                                        "register_hex": "0x9016",
+                                        "raw_words": raw_words,
+                                        "bit_meanings": (
+                                            "word-0 bit 12 / combined U32 bit "
+                                            "28 = Battery low-temperature "
+                                            "charging indication; other bits "
+                                            "unresolved; zero not alarm-free"),
+                                        "transition_kind": transition_kind,
+                                        "previous_flag_set": previous_flag,
+                                        **context,
+                                    }))
                             self._last_bms_values[key] = {"value": alarms_value,
                                                           "raw_words": raw_words}
                         elif parameter_id == "battery_current_limits" and fields:
@@ -3388,7 +3699,17 @@ class SystemLogService:
                                     unit="A", register_address=0x0644,
                                     verification_status="observed_readback",
                                     evidence_reference=f"auxiliary_block:{row['block_id']}",
-                                    metadata={"parameter_id": parameter_id}))
+                                    metadata={
+                                        "parameter_id": parameter_id,
+                                        "note": ("Reported inverter/pack limit "
+                                                 "readback change; not a "
+                                                 "confirmed BMS permission or "
+                                                 "command"),
+                                        "raw_words": (_load_json(
+                                            row["raw_words_json"], []) or []),
+                                        **_bms_environment_context(
+                                            db, device_id, observed_at),
+                                    }))
                             self._last_limits[device_id] = limits
             except sqlite3.Error:
                 pass

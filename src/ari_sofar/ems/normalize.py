@@ -179,7 +179,7 @@ EXTRA_FIELDS: dict[str, tuple[str, str]] = {
     "battery_configured_charge_limit_a": ("A", "inverter-held configured charge current limit"),
     "battery_configured_discharge_limit_a": ("A", "inverter-held configured discharge current limit"),
     "bms_restrictions": ("flags", "available BMS restriction indicators"),
-    "bms_alarm_raw": ("flags", "raw BMS protection/alarm words; bit meanings unresolved"),
+    "bms_alarm_raw": ("flags", "raw BMS protection/alarm words; bit 12 / combined bit 28 = Battery low-temperature charging indication, other bit meanings unresolved"),
     "bms_charge_enable": ("boolean", "explicit BMS charge-enable evidence when available"),
     "bms_discharge_enable": ("boolean", "explicit BMS discharge-enable evidence when available"),
     "bms_charge_permission": ("permission", "explicit BMS charging permission when available"),

@@ -18,7 +18,7 @@ word exists; it does not establish physical semantics or causality.
 | `0x2005` safety profile version | `[1008]` | `[608]` | **Actual profile/package version difference**, not shown to be a register decoding error; exact Labor 608 package absent locally |
 | Battery BMS raw `0x900B` | `[10033]` (components `[86,1,0,33]`) | `[10012]` (`[86,1,0,12]`) | **Actual installed BMS firmware difference**; archive binaries corroborate `V010033` vs `V010012` |
 | BDU / PCU versions | LCD 2026-12-11: BDU `V010011`, PCU `V010033` (serial withheld) | historical app/LCD: BDU `V010008`/archive `V010009`, PCU archive `V010014`; current installed PCU/BDU not Modbus-read | Actual difference corroborated by LCD/archive evidence, not protocol-register reads |
-| BMS alarm `0x9016/2` | `[4096,0]` bit 28 set | `[0,0]` | Actual raw difference; bit meaning unresolved; not established unconditional charge prohibition |
+| BMS alarm `0x9016/2` | `[4096,0]` word-0 bit 12 / combined bit 28 set | `[0,0]` | Actual raw difference; bit 12/28 is firmware-identified as `Battery low-temperature charging indication` (V010033 defaults ≤5 °C / >10.9 °C; V010012 ≤5 °C / >5.9 °C; defaults only, runtime permission/config unverified); other bits unresolved |
 | BMS real-time `0x900E/8` | e.g. `[69,537,38,70,69,100,0,0]` | e.g. `[922,525,10,23,93,100,0,0]` | **Firmware-dependent scaling / incorrect cross-version decoding**, not a directly comparable physical temperature/capacity difference |
 | Capability masks | AC/basic/battery masks differ (0x0480 bits, 0x1012, 0x060B–0x0611) | — | Partly **model/hardware difference** (10 vs 8 kW, 2 vs 1 battery input on family manual) and partly firmware reporting; not a protocol-version rule |
 | Binary feature strings | V120005 contains `Feed-in Priority`, `30 days SOC Calibration`, `E-Saving`, `Sleep`, `PCC Meter Control` | V112351 lacks those strings; contains `EPS Time`/`PCC Limit Scheme Config` etc. | Firmware-dependent feature/UI set difference; not proof of specific register-semantics change |
@@ -112,9 +112,15 @@ observed raw relations disagree by firmware:
   (~400 V), so these are different scopes, not convertible numbers.
 
 This is **incorrect cross-version decoding / unverified scaling**, not proof
-that Labor's battery is at 2.3 °C or has 10× capacity. Alarm bit 28 on ARI is
-a verified raw difference but has no published meaning; observed charging
-while set means it is not a confirmed unconditional charge prohibition.
+that Labor's battery is at 2.3 °C or has 10× capacity. Alarm word-0 bit 12 /
+combined U32 bit 28 on ARI is a verified raw difference and is identified by
+the completed firmware research as the `Battery low-temperature charging
+indication`: firmware-default hysteresis is activation `≤ 5.0 °C` and release
+`> 10.9 °C` on V010033 versus `> 5.9 °C` on V010012 (defaults only, not the
+actual runtime configuration). Observed charging while set means it is not a
+confirmed unconditional charge prohibition, is not proven harmless, and its
+runtime charging-permission interaction remains unverified; other alarm bits
+remain unresolved.
 
 **Relationship to regulation.** BMS firmware/limits/state genuinely differ
 (configured 35/35 A vs 14/14 A; diagnostic pack limit 2.66 A charge on ARI vs

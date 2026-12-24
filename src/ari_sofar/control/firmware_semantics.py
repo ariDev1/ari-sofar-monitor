@@ -9,12 +9,51 @@ evidence is incomplete the result stays explicitly ``unproven`` or
 """
 from __future__ import annotations
 
+import math
 from typing import Any, Mapping
 
 CONTRACT = "firmware_semantics_v1"
 
 V120005_0136 = ("V120005", "01.36")
 V112351_0108 = ("V112351", "01.08")
+
+# Framework-independent BMS reinterpretation facts shared by decoding,
+# presentation, acquisition/System Log and safety gates.  These are metadata
+# and operator presentation only: they never rewrite raw words, never grant
+# autonomous charging/discharging permission and never clear an alarm blocker.
+BMS_LOW_TEMPERATURE_OPERATOR_MESSAGE = (
+    "Battery low-temperature charging indication")
+BMS_ALARM_REGISTER = 0x9016
+BMS_LOW_TEMPERATURE_FLAG_MASK = 0x1000
+BMS_LOW_TEMPERATURE_FLAG_WORD_INDEX = 0
+BMS_LOW_TEMPERATURE_FLAG_BIT = 12
+BMS_LOW_TEMPERATURE_FLAG_U32_BIT = 28
+BMS_VERSION_REGISTER = 0x900B
+
+# The raw BMS version code 0x900B and archive-version naming mapping are an
+# inferred naming mapping, strongly corroborated by the completed firmware
+# research, not an official protocol encoding table.  Thresholds are firmware
+# defaults only; the actual runtime configuration has not been read.
+_BMS_FIRMWARE_PROFILES = {
+    "V010033": {
+        "raw_version_code": 10033,
+        "activation_threshold_c": 5.0,
+        "release_threshold_c": 10.9,
+        "activation_rule": "battery temperature <= 5.0 C",
+        "release_rule": "battery temperature > 10.9 C",
+    },
+    "V010012": {
+        "raw_version_code": 10012,
+        "activation_threshold_c": 5.0,
+        "release_threshold_c": 5.9,
+        "activation_rule": "battery temperature <= 5.0 C",
+        "release_rule": "battery temperature > 5.9 C",
+    },
+}
+_BMS_FIRMWARE_BY_RAW_CODE = {
+    item["raw_version_code"]: name
+    for name, item in _BMS_FIRMWARE_PROFILES.items()
+}
 
 _PROFILE_BY_KEY = {
     V120005_0136: "hyd_g3_v120005_0136",
@@ -226,6 +265,36 @@ _REGISTER_FACTS: dict[int, dict[str, dict[str, Any]]] = {
             "physical_validity": "unsupported_by_mask",
         }
     },
+    0x900B: {
+        "both": {
+            "parameter_ids": ("bms_version",),
+            "status": "raw_bms_version_code_with_inferred_profile_mapping",
+            "evidence_class": "firmware_archive_corroborated_mapping",
+            "interpretation": (
+                "Raw 0x900B code 10033 maps to BMS V010033 and 10012 maps "
+                "to V010012 per completed firmware archive evidence; the "
+                "naming mapping is inferred, not an official encoding table. "
+                "Other codes remain unresolved and raw words are preserved."),
+            "physical_validity": "inferred_mapping_raw_preserved",
+        }
+    },
+    0x9016: {
+        "both": {
+            "parameter_ids": ("bms_alarms",),
+            "status": "firmware_specific_low_temperature_charging_indication",
+            "evidence_class": "firmware_defaults_runtime_configuration_unverified",
+            "interpretation": (
+                "Word 0 bit 12 (mask 0x1000; combined U32 bit 28) is the "
+                "Battery low-temperature charging indication. Firmware-default "
+                "hysteresis: V010033 activation <= 5.0 C / release > 10.9 C; "
+                "V010012 activation <= 5.0 C / release > 5.9 C. Defaults are "
+                "not the actual runtime configuration; other alarm bits remain "
+                "unresolved and the flag is not treated as harmless or as a "
+                "control permission."),
+            "physical_validity": (
+                "firmware_interpreted_indication_not_control_permission"),
+        }
+    },
 }
 
 _MEASUREMENT_NOTES = {
@@ -370,6 +439,260 @@ def firmware_profile_id(firmware: Any, protocol_version: Any) -> str:
                                "generic_unverified")
 
 
+def _coerce_raw_version_code(value: Any) -> int | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float) and value.is_integer():
+        return int(value)
+    if isinstance(value, str):
+        text = value.strip()
+        if text.isdigit():
+            return int(text)
+        return None
+    if isinstance(value, Mapping):
+        for key in ("raw_version_code", "value", "raw_u16", "code"):
+            if key in value:
+                candidate = _coerce_raw_version_code(value.get(key))
+                if candidate is not None:
+                    return candidate
+        return None
+    if isinstance(value, (list, tuple)) and len(value) == 1:
+        return _coerce_raw_version_code(value[0])
+    return None
+
+
+def bms_firmware_profile(bms_version_raw: Any = None) -> dict[str, Any]:
+    """Return the inferred BMS firmware profile for raw 0x900B evidence.
+
+    Only the reviewed raw codes 10033 -> V010033 and 10012 -> V010012 are
+    mapped.  Every other value, and missing evidence, remains explicitly
+    unresolved.  The returned thresholds are firmware defaults, never a claim
+    about the actual runtime BMS configuration.
+    """
+    raw_code = _coerce_raw_version_code(bms_version_raw)
+    firmware = None
+    if raw_code is not None:
+        firmware = _BMS_FIRMWARE_BY_RAW_CODE.get(raw_code)
+    if firmware is None and isinstance(bms_version_raw, str):
+        candidate = bms_version_raw.strip().upper()
+        if candidate in _BMS_FIRMWARE_PROFILES:
+            firmware = candidate
+            raw_code = _BMS_FIRMWARE_PROFILES[candidate]["raw_version_code"]
+    profile = _BMS_FIRMWARE_PROFILES.get(firmware)
+    thresholds = None
+    if profile is not None:
+        thresholds = {
+            "basis": "firmware_derived_default_not_runtime_configuration",
+            "runtime_configuration_verified": False,
+            "activation_threshold_c": profile["activation_threshold_c"],
+            "release_threshold_c": profile["release_threshold_c"],
+            "activation_rule": profile["activation_rule"],
+            "release_rule": profile["release_rule"],
+            "note": (
+                "Firmware-default low-temperature charging indication "
+                "hysteresis; actual runtime BMS configuration/thresholds "
+                "have not been read and are not claimed."),
+        }
+    return {
+        "contract": CONTRACT,
+        "source_register": f"0x{BMS_VERSION_REGISTER:04X}",
+        "register_address": BMS_VERSION_REGISTER,
+        "raw_version_code": raw_code,
+        "firmware": firmware,
+        "mapping_status": (
+            "inferred_from_raw_code_and_firmware_archive"
+            if firmware else "unresolved_no_reviewed_bms_profile"),
+        "mapping_note": (
+            "Raw 0x900B code to archive-version naming is an inferred mapping "
+            "corroborated by firmware archive evidence, not an official "
+            "protocol encoding table; raw code remains preserved."),
+        "known_profile": bool(firmware),
+        "thresholds": thresholds,
+        "flag": {
+            "register_address": BMS_ALARM_REGISTER,
+            "register_hex": f"0x{BMS_ALARM_REGISTER:04X}",
+            "word_index": BMS_LOW_TEMPERATURE_FLAG_WORD_INDEX,
+            "word_mask": BMS_LOW_TEMPERATURE_FLAG_MASK,
+            "mask": BMS_LOW_TEMPERATURE_FLAG_MASK,
+            "physical_bit": BMS_LOW_TEMPERATURE_FLAG_BIT,
+            "bit": BMS_LOW_TEMPERATURE_FLAG_BIT,
+            "u32_bit": BMS_LOW_TEMPERATURE_FLAG_U32_BIT,
+            "meaning": BMS_LOW_TEMPERATURE_OPERATOR_MESSAGE,
+            "operator_message": BMS_LOW_TEMPERATURE_OPERATOR_MESSAGE,
+        },
+    }
+
+
+def _alarm_words_and_u32(alarm_words: Any, alarm_u32: Any,
+                         raw_words: Any) -> tuple[list[int] | None, int | None]:
+    words = raw_words if raw_words is not None else alarm_words
+    if isinstance(words, Mapping):
+        for key in ("raw_words", "alarm_words", "words"):
+            if key in words:
+                words = words.get(key)
+                break
+        else:
+            if "raw_u32" in words or "alarms_raw" in words or "value" in words:
+                candidate = words.get("raw_u32", words.get(
+                    "alarms_raw", words.get("value")))
+                if alarm_u32 is None:
+                    alarm_u32 = candidate
+                words = None
+    normalized: list[int] | None = None
+    combined = None
+    if isinstance(words, (list, tuple)) and words:
+        values: list[int] = []
+        for word in words:
+            if isinstance(word, bool) or not isinstance(word, int) or \
+                    not 0 <= word <= 0xFFFF:
+                values = []
+                break
+            values.append(word)
+        if values:
+            normalized = values
+            combined = 0
+            for word in values:
+                combined = (combined << 16) | word
+    elif isinstance(words, int) and not isinstance(words, bool):
+        combined = words & 0xFFFFFFFF
+    elif isinstance(words, str):
+        text = words.strip().lower()
+        try:
+            combined = int(text, 0) & 0xFFFFFFFF
+        except ValueError:
+            combined = None
+    if alarm_u32 is not None and not isinstance(alarm_u32, bool):
+        if isinstance(alarm_u32, int):
+            combined = alarm_u32 & 0xFFFFFFFF
+        elif isinstance(alarm_u32, str):
+            try:
+                combined = int(alarm_u32.strip(), 0) & 0xFFFFFFFF
+            except ValueError:
+                pass
+    return normalized, combined
+
+
+def interpret_bms_low_temperature_indication(
+    alarm_words: Any = None,
+    *,
+    alarm_u32: Any = None,
+    raw_words: Any = None,
+    bms_version_raw: Any = None,
+    battery_temperature_c: Any = None,
+) -> dict[str, Any]:
+    """Interpret 0x9016 bit 12 / combined U32 bit 28 as the BMS low-temp flag.
+
+    Accepted input is raw 16-bit words ``[word0, word1]`` (high word first),
+    a combined U32 value, or a mapping carrying one of those representations.
+    Raw words/values are preserved exactly.  The bit's operator meaning is
+    firmware-specific; hysteresis thresholds are firmware defaults and are
+    explicitly separated from unverified runtime configuration.  This helper
+    never classifies the flag as harmless and never grants control permission.
+    """
+    words, combined = _alarm_words_and_u32(alarm_words, alarm_u32, raw_words)
+    if words is not None and len(words) > 0:
+        flag_set: bool | None = bool(
+            words[BMS_LOW_TEMPERATURE_FLAG_WORD_INDEX] &
+            BMS_LOW_TEMPERATURE_FLAG_MASK)
+    elif combined is not None:
+        flag_set = bool(combined & (1 << BMS_LOW_TEMPERATURE_FLAG_U32_BIT))
+    else:
+        flag_set = None
+    firmware = bms_firmware_profile(bms_version_raw)
+    thresholds = firmware.get("thresholds")
+    temperature = None
+    if isinstance(battery_temperature_c, (int, float)) and not isinstance(
+            battery_temperature_c, bool):
+        if math.isfinite(float(battery_temperature_c)):
+            temperature = float(battery_temperature_c)
+    temperature_assessment = None
+    if temperature is not None and thresholds is not None:
+        if temperature <= thresholds["activation_threshold_c"]:
+            region = "default_activation_region"
+        elif temperature > thresholds["release_threshold_c"]:
+            region = "default_release_region"
+        else:
+            region = "default_hysteresis_band_state_dependent"
+        temperature_assessment = {
+            "battery_temperature_c": temperature,
+            "region": region,
+            "firmware_default_only": True,
+            "runtime_configuration_verified": False,
+            "note": (
+                "Comparison against firmware-default thresholds is "
+                "informational only; it does not assert the actual runtime "
+                "threshold configuration or charging permission."),
+        }
+    status = ("asserted" if flag_set is True else
+              "clear" if flag_set is False else "unavailable")
+    active_message = (
+        BMS_LOW_TEMPERATURE_OPERATOR_MESSAGE if flag_set is True else None)
+    return {
+        "contract": CONTRACT,
+        "kind": "bms_low_temperature_charging_indication",
+        "register_address": BMS_ALARM_REGISTER,
+        "register_hex": f"0x{BMS_ALARM_REGISTER:04X}",
+        "raw_words": list(words) if words is not None else None,
+        "raw_u32": combined,
+        "mask": BMS_LOW_TEMPERATURE_FLAG_MASK,
+        "word_mask": BMS_LOW_TEMPERATURE_FLAG_MASK,
+        "word_index": BMS_LOW_TEMPERATURE_FLAG_WORD_INDEX,
+        "bit": BMS_LOW_TEMPERATURE_FLAG_BIT,
+        "physical_bit": BMS_LOW_TEMPERATURE_FLAG_BIT,
+        "u32_bit": BMS_LOW_TEMPERATURE_FLAG_U32_BIT,
+        "flag_set": flag_set,
+        "status": status,
+        "meaning": BMS_LOW_TEMPERATURE_OPERATOR_MESSAGE,
+        "operator_message": BMS_LOW_TEMPERATURE_OPERATOR_MESSAGE,
+        "active_operator_message": active_message,
+        "display_message": active_message,
+        "bms_version_raw": firmware.get("raw_version_code"),
+        "firmware": firmware,
+        "thresholds": thresholds,
+        "threshold_basis": (
+            "firmware_derived_default_not_runtime_configuration"
+            if thresholds else "unresolved_no_bms_firmware_profile"),
+        "runtime_configuration_verified": False,
+        "battery_temperature_c": temperature,
+        "temperature_assessment": temperature_assessment,
+        "raw_evidence_preserved": True,
+        "safety": {
+            "harmless": False,
+            "confirmed_fault": False,
+            "unconditional_charge_prohibition_proven": False,
+            "autonomous_charge_permission": (
+                "unverified_fail_closed"),
+            "autonomous_execution_blocker_preserved": True,
+            "control_permission_granted": False,
+            "note": (
+                "Indication only: not proven harmless, not a confirmed fault, "
+                "not an unconditional charge prohibition and not a control "
+                "permission; existing fail-closed safety blockers remain."),
+        },
+    }
+
+
+# Descriptive aliases for callers that prefer explicit names.
+def bms_version_interpretation(bms_version_raw: Any = None) -> dict[str, Any]:
+    return bms_firmware_profile(bms_version_raw)
+
+
+def interpret_bms_temperature_flag(
+    alarm_words: Any = None,
+    *,
+    bms_version_raw: Any = None,
+    battery_temperature_c: Any = None,
+    alarm_u32: Any = None,
+    raw_words: Any = None,
+) -> dict[str, Any]:
+    return interpret_bms_low_temperature_indication(
+        alarm_words, alarm_u32=alarm_u32, raw_words=raw_words,
+        bms_version_raw=bms_version_raw,
+        battery_temperature_c=battery_temperature_c)
+
+
 def _profile_applicable(firmware: str, key: str) -> bool:
     return key == "both" or key == firmware
 
@@ -454,6 +777,12 @@ def interpret_register(firmware: Any, protocol_version: Any,
             result["raw_value_note"] = (
                 "Documented enum values >1 are coerced to boolean 1 by the "
                 "write handler; readback is only 0/1.")
+    if int(register_address) == BMS_VERSION_REGISTER:
+        result["bms_firmware_profile"] = bms_firmware_profile(
+            words[0] if isinstance(words, (list, tuple)) and words else words)
+    if int(register_address) == BMS_ALARM_REGISTER:
+        result["low_temperature_charging"] = \
+            interpret_bms_low_temperature_indication(words)
     return result
 
 
@@ -617,5 +946,10 @@ __all__ = [
     "CONTRACT", "firmware_key", "firmware_profile_id", "interpret_register",
     "measurement_validity_notes", "control_applicability_notes",
     "firmware_semantics_summary", "attach_firmware_semantics",
-    "feed_in_mode_interpretation",
+    "feed_in_mode_interpretation", "BMS_ALARM_REGISTER",
+    "BMS_LOW_TEMPERATURE_OPERATOR_MESSAGE", "BMS_LOW_TEMPERATURE_FLAG_MASK",
+    "BMS_LOW_TEMPERATURE_FLAG_BIT", "BMS_LOW_TEMPERATURE_FLAG_U32_BIT",
+    "bms_firmware_profile", "bms_version_interpretation",
+    "interpret_bms_low_temperature_indication",
+    "interpret_bms_temperature_flag",
 ]

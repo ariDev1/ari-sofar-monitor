@@ -12,10 +12,10 @@ block tied to the `0x9020` selector remains out of scope.
 |---|---|---|---|---|
 | BMS capability mask | `0x9000` ×4 | `0x000000010FFFFFFF` | `0x000000010FFFFFFF` | read-verified; identical |
 | Module/manufacturer string | `0x9007` ×4 (ASCII) | `BTS 5K` | `BTS 5K` | read-verified; trailing NUL padding stripped, encoding unverified |
-| BMS version | `0x900B` | raw `10033` | raw `10012` | read-verified; encoding unresolved |
+| BMS version | `0x900B` | raw `10033` | raw `10012` | read-verified; inferred mapping `10033→V010033`, `10012→V010012` (archive-corroborated, not official encoding) |
 | Cell type | `0x900C` | raw `0` | raw `0` | read-verified; code table unresolved |
 | Pack layout | `0x900D` | `0x0201` (2 groups × 1 pack) | `0x0201` | read-verified; byte meaning documented |
-| BMS alarm words | `0x9016` ×2 | `0x10000000` (bit 28) | `0x00000000` | read-verified; bit meanings unverified |
+| BMS alarm words | `0x9016` ×2 | `0x10000000` (bit 28 / word-0 bit 12) | `0x00000000` | read-verified; bit 12/28 = firmware-specific low-temperature charging indication; other bits unresolved |
 | Battery block mask | `0x0600` ×4 | `0x000000000003FFFF` | `0x00000000000007FF` | read-verified; differs between devices |
 | Charge cycle count | `0x060A` | raw `0` | raw `64` | read-verified; interpretation provisional |
 | Battery totals mask | `0x0640` ×4 | `0x0000038000000FFF` | `0x0000038000000FFF` | read-verified; identical |
@@ -29,19 +29,35 @@ claim is never made for an unread or unsupported register.
 
 ### Alarms and status
 
-device_1 returned one nonzero alarm word (`0x10000000`, bit 28) while device_2
-returned zero. The vendor bit meanings are not published in the inspected
-sources, so bit 28 is **not** interpreted as a fault and zero is **not**
-interpreted as alarm-free.
+device_1 returned one nonzero alarm word (`0x10000000`, word-0 bit 12 / mask
+`0x1000`; combined U32 bit 28) while device_2 returned zero. Completed
+firmware research identifies this bit as the **Battery low-temperature charging
+indication** (operator wording exactly: `Battery low-temperature charging
+indication`). The remaining alarm bit meanings are not published in the
+inspected sources, so the flag is **not** a confirmed fault, zero is **not**
+alarm-free, and the indication is **not** classified as harmless or as an
+autonomous charging permission.
+
+Firmware-derived default hysteresis for this indication is:
+
+* BMS `V010033` (raw `0x900B = 10033`): activation `≤ 5.0 °C`, release `> 10.9 °C`.
+* BMS `V010012` (raw `0x900B = 10012`): activation `≤ 5.0 °C`, release `> 5.9 °C`.
+
+These thresholds are **firmware defaults only**; the actual runtime BMS
+configuration has not been read and is not asserted. Raw `0x900B` and `0x9016`
+words remain preserved, and the mapping `10033→V010033` / `10012→V010012` is an
+inferred archive-version naming mapping, not an official protocol encoding
+table. The flag records a low-temperature charging indication; observed
+charging while set means it is not established as an unconditional charge
+prohibition, and its exact interaction with dynamic current limits and
+charging permission remains unverified.
 
 Across nine completed discovery snapshots spanning about 1.5 hours, device_1
 kept bit 28 continuously set and device_2 kept both words at zero. device_1 was
 at 20 % SOC and 5 °C in every snapshot; device_2 was at 87–88 % SOC and 23 °C.
 The bit therefore did not change with the small SOC drift on device_2 (it was
-never set there) and no ARI SOC variation was observed. The co-occurrence with
-lower SOC and lower temperature is a **correlation candidate only**: the two
-devices differ in both variables at once, so neither is established as the
-cause. The second word `0x9017` was zero on both devices throughout.
+never set there) and no ARI SOC variation was observed. The second word
+`0x9017` was zero on both devices throughout.
 
 ### Pack layout and module count
 
@@ -162,11 +178,11 @@ is documented and observationally consistent, not independently meter-validated.
 | Nominal battery capacity | Calculated documented candidate | 2 × 5.12 kWh; see above |
 | Usable capacity | Unavailable | No validated register; nominal energy is not usable energy |
 | Nominal voltage | Unavailable as a rated value | Measured `0x0604` is instantaneous, not nominal |
-| BMS firmware / hardware version | Read-verified raw; unresolved encoding | `0x900B` values differ; no version format established |
+| BMS firmware / hardware version | Read-verified raw with inferred profile mapping | `0x900B` `10033→V010033` / `10012→V010012` is archive-corroborated, not official encoding; other codes unresolved |
 | Chemistry | Documented candidate | Datasheet says LiFePO4 for BTS 5K; device cell-type code `0` unresolved |
-| Charge/discharge current limits | Inverter-held configuration read; BMS dynamic limit unavailable | `0x104B`/`0x104C` are configured values, not BMS limits |
-| Charge/discharge permission | Unavailable | No validated register identified |
-| Battery alarms / operating status | Read-verified raw; unresolved bits | `0x9016`/`0x9017`; never mapped to alarm-free |
+| Charge/discharge current limits | Dynamic readback + inverter-held configuration kept separate | Dynamic `0x0644/0x0645` (A) and equivalent `V_battery × I_limit` presentation are candidates; dynamic BMS authority remains unverified. `0x104B`/`0x104C` are configured values |
+| Charge/discharge permission | Unavailable / fail-closed | No validated register identified; firmware low-temperature flag is an indication only, not a permission |
+| Battery alarms / operating status | Read-verified raw with firmware-specific bit 12 mapping | `0x9016`/`0x9017`; word-0 bit 12 / combined bit 28 = Battery low-temperature charging indication; other bits unresolved; never mapped to alarm-free |
 | Cell voltage / temperature | Unavailable | Requires the `0x9020` selector write, excluded by policy |
 | Cycle count | Read-verified; provisional semantics | `0x060A` and `0x9074` agree (0 / 64); 0 may mean new or unsupported |
 | Remaining / full-charge Ah | Read for the served pack | ARI consistent; Labor remaining > full → values unresolved |
