@@ -917,6 +917,7 @@ function renderSampleInspector(entries) {
 async function selectSample(entry, chartItem, point) {
   const sample = point.sample;
   if (!sample) return;
+  const deviceId = responseState.deviceId;
   const generation = ++responseState.selectionGeneration;
   const key = `${chartItem.key}|${point.pointKey ?? `${point.time}:${point.value}`}`;
   responseState.selected = {
@@ -932,14 +933,15 @@ async function selectSample(entry, chartItem, point) {
   queueRender();
   try {
     const exact = sample.measurement_id != null ?
-      await querySample(responseState.deviceId, sample.measurement_id) :
+      await querySample(deviceId, sample.measurement_id) :
       null;
     let calculated = null;
     if ((sample.calculated || sample.series_calculated) && sample.block_id != null) {
-      calculated = await queryCalculatedSample(responseState.deviceId,
+      calculated = await queryCalculatedSample(deviceId,
         sample.block_id, entry.channel).catch(() => null);
     }
     if (generation !== responseState.selectionGeneration ||
+        deviceId !== responseState.deviceId ||
         responseState.selectedKey !== key) return;
     responseState.selectedDetails = {exact, calculated};
     if (calculated && responseState.selected?.sample) {
@@ -947,7 +949,8 @@ async function selectSample(entry, chartItem, point) {
     }
     queueRender();
   } catch (error) {
-    if (generation !== responseState.selectionGeneration) return;
+    if (generation !== responseState.selectionGeneration ||
+        deviceId !== responseState.deviceId) return;
     responseState.selectedDetails = {error: error?.message || String(error)};
     queueRender();
   }
@@ -1062,7 +1065,7 @@ function queueRender() {
   responseState.renderFrame = requestAnimationFrame(() => renderResponse());
 }
 
-async function loadChannel(entry, startISO, endISO, incremental, signal) {
+async function loadChannel(entry, startISO, endISO, incremental, signal, deviceId) {
   const channel = entry.channel;
   const previous = responseState.pages.get(channel) || [];
   const calculated = isCalculatedHistoryChannel(channel);
@@ -1072,7 +1075,7 @@ async function loadChannel(entry, startISO, endISO, incremental, signal) {
       const cursor = Math.max(...previous.map(sample =>
         (sample.calculated || sample.series_calculated) ?
           sample.block_id : sample.measurement_id));
-      const next = await querySeries(responseState.deviceId, channel,
+      const next = await querySeries(deviceId, channel,
         startISO, endISO, 5000, {after: cursor, ...cursorOptions}, signal);
       const merged = new Map([...previous, ...next.samples]
         .map(sample => [sampleIdentity(channel, sample), sample]));
@@ -1087,12 +1090,12 @@ async function loadChannel(entry, startISO, endISO, incremental, signal) {
             (a.measurement_id || 0) - (b.measurement_id || 0)),
       };
     }
-    let page = await querySeries(responseState.deviceId, channel,
+    let page = await querySeries(deviceId, channel,
       startISO, endISO, 1200, cursorOptions, signal);
     const all = [...page.samples];
     let pages = 1;
     while (page.has_more && page.oldest_id && pages < 4) {
-      page = await querySeries(responseState.deviceId, channel,
+      page = await querySeries(deviceId, channel,
         startISO, endISO, 1200, {before: page.oldest_id, ...cursorOptions}, signal);
       all.push(...page.samples);
       pages += 1;
@@ -1147,7 +1150,8 @@ async function refreshResponse(force = false, {fetchEvents = false} = {}) {
       queryControlEvents(deviceId, startISO, endISO, controller.signal)
         .catch(() => null) : Promise.resolve(null);
     const result = await Promise.all(entries.map(entry =>
-      loadChannel(entry, startISO, endISO, incremental, controller.signal)));
+      loadChannel(entry, startISO, endISO, incremental, controller.signal,
+        deviceId)));
     const eventsPayload = await eventsPromise;
     if (generation !== responseState.fetchGeneration ||
         deviceId !== responseState.deviceId) return;
@@ -1290,7 +1294,7 @@ function installGlobalListeners() {
       responseState.controller?.abort();
       responseState.controller = null;
     } else if (!responseState.paused && responseState.elements?.card?.open) {
-      scheduleRefresh(false);
+      scheduleRefresh(true);
     }
   });
   window.addEventListener("resize", queueRender);

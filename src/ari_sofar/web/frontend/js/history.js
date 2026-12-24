@@ -224,6 +224,7 @@ export function showInternalHistory(field = "BUS") {
 
 export async function focusHistoryAt(timestampValue, windowSeconds = 300) {
   if (!state.deviceId) return false;
+  const deviceId = state.deviceId, generation = state.generation;
   const target = Date.parse(timestampValue);
   if (!Number.isFinite(target)) return false;
   const windowNode = element("history-window");
@@ -249,6 +250,8 @@ export async function focusHistoryAt(timestampValue, windowSeconds = 300) {
   state.diagnosticError = null;
   clearCopyFeedback();
   await refreshHistory(true);
+  if (deviceId !== state.deviceId || generation !== state.generation)
+    return false;
   const candidates = state.samples.filter(item =>
     state.visible.has(item.phase) || isDiagnosticGroup(state.group) ||
     isCounterGroup(state.group));
@@ -267,6 +270,8 @@ export async function focusHistoryAt(timestampValue, windowSeconds = 300) {
     try { await select(nearest, true); }
     catch (error) { console.error("history focus selection", error); }
   }
+  if (deviceId !== state.deviceId || generation !== state.generation)
+    return false;
   mode();
   renderPlot();
   return true;
@@ -448,11 +453,11 @@ function changeContext(change) {
   renderPlot();
   refreshHistory(true).catch(console.error);
 }
-function diagnosticSample(series, point) {
+function diagnosticSample(series, point, deviceId = state.deviceId) {
   const spec = series.spec;
   return {
     ...point,
-    device_id: state.deviceId,
+    device_id: deviceId,
     response_received_at: point.observed_at,
     phase: "total",
     series_id: series.channel,
@@ -466,31 +471,32 @@ function diagnosticSample(series, point) {
     display_unit: spec.unit === "unresolved" ? "raw" : (point.unit || spec.unit),
   };
 }
-async function loadChannel(series, start, end, incremental, signal) {
+async function loadChannel(series, start, end, incremental, signal,
+                         deviceId, generation) {
   if (isDiagnosticGroup(state.group)) {
     try {
-      const payload = await queryDiagnosticHistory(state.deviceId, series.kind,
+      const payload = await queryDiagnosticHistory(deviceId, series.kind,
         series.spec.field, start, end, signal);
-      state.diagnosticIntervals.set(payload.kind, payload.interval_s);
-      state.diagnosticError = null;
       return {
-        samples: payload.points.map(point => diagnosticSample(series, point)),
+        samples: payload.points.map(point => diagnosticSample(series, point, deviceId)),
         partial: payload.has_more, failures: null,
         counterInterpretation: payload.counter_interpretation || null,
+        diagnosticInterval: {kind: payload.kind, interval_s: payload.interval_s},
+        diagnosticError: null,
       };
     } catch (error) {
-      if (error.name === "AbortError") throw error;
+      if (error.name === 'AbortError') throw error;
       // An older running backend may not expose the diagnostic-history route.
       // Degrade to an explicit message instead of breaking the history view.
-      state.diagnosticError = error.message;
-      return {samples: [], partial: false, failures: null};
+      return {samples: [], partial: false, failures: null,
+              diagnosticError: error.message};
     }
   }
   const previous = state.pages.get(series.channel) || [];
   if (incremental && previous.length) {
     const cursor = Math.max(...previous.map(s =>
       (s.calculated || s.series_calculated) ? s.block_id : s.measurement_id));
-    const next = await querySeries(state.deviceId, series.channel, start, end, 5000,
+    const next = await querySeries(deviceId, series.channel, start, end, 5000,
       {after: cursor, ...(isCalculatedHistoryChannel(series.channel) ? {compact: 1} : {})}, signal);
     if (next.has_more) return {samples: previous, partial: true, failures: next.failures};
     const unique = new Map([...previous, ...next.samples].map(s => [identity(s), s]));
@@ -498,12 +504,13 @@ async function loadChannel(series, start, end, incremental, signal) {
       s.response_received_at >= start && s.response_received_at <= end).sort(ordered),
       partial: false, failures: next.failures};
   }
-  let page = await querySeries(state.deviceId, series.channel, start, end, 1200,
+  let page = await querySeries(deviceId, series.channel, start, end, 1200,
     isCalculatedHistoryChannel(series.channel) ? {compact: 1} : {}, signal);
   const all = [...page.samples];
   let pages = 1;
   while (page.has_more && page.oldest_id && pages < 12) {
-    page = await querySeries(state.deviceId, series.channel, start, end, 1200,
+    if (deviceId !== state.deviceId || generation !== state.generation) return null;
+    page = await querySeries(deviceId, series.channel, start, end, 1200,
       {before: page.oldest_id,
        ...(isCalculatedHistoryChannel(series.channel) ? {compact: 1} : {})}, signal);
     all.push(...page.samples);
@@ -511,6 +518,7 @@ async function loadChannel(series, start, end, incremental, signal) {
   }
   return {samples: all.sort(ordered), partial: page.has_more, failures: page.failures};
 }
+
 export async function refreshHistory(force = false) {
   if (!state.deviceId || (state.paused && !force) || !state.series.length) return;
   if (!force && (state.controller || isPanelContentHidden("history") ||
@@ -528,11 +536,14 @@ export async function refreshHistory(force = false) {
   try {
     const eventsPromise = queryControlEvents(deviceId, startISO, endISO,
       controller.signal).catch(() => null);
-    const result = await Promise.all(state.series.map(async series => ({
-      channel: series.channel, ...(await loadChannel(series, startISO, endISO,
-        incremental, controller.signal))})));
+    const result = await Promise.all(state.series.map(async series => {
+      const loaded = await loadChannel(series, startISO, endISO,
+        incremental, controller.signal, deviceId, generation);
+      return loaded ? {channel: series.channel, ...loaded} : null;
+    }));
     const eventsPayload = await eventsPromise;
     if (generation !== state.generation || deviceId !== state.deviceId) return;
+    if (result.some(item => item === null)) return;
     if (eventsPayload && eventsPayload.device_id === deviceId &&
         Array.isArray(eventsPayload.events)) {
       state.controlEvents = eventsPayload.events;
@@ -542,6 +553,11 @@ export async function refreshHistory(force = false) {
     for (const item of result) {
       if (item.counterInterpretation !== undefined)
         state.counterInterpretations.set(item.channel, item.counterInterpretation);
+      if (item.diagnosticInterval)
+        state.diagnosticIntervals.set(item.diagnosticInterval.kind,
+          item.diagnosticInterval.interval_s);
+      if (item.diagnosticError !== undefined)
+        state.diagnosticError = item.diagnosticError;
     }
     state.samples = state.series.flatMap(s => (state.pages.get(s.channel) || [])
       .map(item => ({...item, phase: s.phase, series_id: s.channel}))).sort(ordered);
@@ -669,6 +685,7 @@ async function refreshEnergy(force = false) {
     return;
   }
   const generation = state.generation;
+  const deviceId = state.deviceId;
   const end = state.end, start = new Date(Date.parse(end) -
     Number(element("history-window").value) * 1000).toISOString();
   const requested = state.series.filter(s => state.visible.has(s.phase) &&
@@ -683,10 +700,10 @@ async function refreshEnergy(force = false) {
     return;
   }
   const results = await Promise.all(requested.map(async s => {
-    try { return {phase: s.phase, energy: await queryEnergy(state.deviceId, s.channel, start, end)}; }
+    try { return {phase: s.phase, energy: await queryEnergy(deviceId, s.channel, start, end)}; }
     catch (error) { return {phase: s.phase, error: error.message}; }
   }));
-  if (generation !== state.generation) return;
+  if (generation !== state.generation || deviceId !== state.deviceId) return;
   state.energyAt = Date.now();
   setEnergyHeading("instantaneous");
   renderEnergy(results);

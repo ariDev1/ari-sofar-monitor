@@ -1044,11 +1044,11 @@ async function loadDrawer(name, deviceId, cycleId) {
   // Only a newer drawer render or a device change supersedes this render.
   const token = ++drawerRender;
   if (name === "meter") {
-    await loadMeterDrawer(deviceId);
+    await loadMeterDrawer(deviceId, () => !superseded(token, deviceId));
     return;
   }
   if (name === "activity") {
-    await loadActivityDrawer(deviceId);
+    await loadActivityDrawer(deviceId, () => !superseded(token, deviceId));
     return;
   }
   if (name === "device") {

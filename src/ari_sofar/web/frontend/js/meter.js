@@ -6,7 +6,7 @@ import {electricalPresentation} from "./color-semantics.js";
 
 const body = () => document.getElementById("meter-body");
 const summary = () => document.getElementById("meter-summary");
-let summaryCache = {deviceId: null, at: 0};
+const summaryCache = new Map();
 const num = value => value == null ? "—" : String(Number(Number(value).toPrecision(10)));
 const utc = value => value ? value.replace("T", " ").replace("+00:00", "Z") : "—";
 const label = value => value == null ? "—" : String(value).replaceAll("_", " ");
@@ -64,31 +64,52 @@ function meterValueCell(text, registerId, rawValue, unit) {
   };
 }
 
+function meterDeviceSelected(deviceId) {
+  const select = document.getElementById("device-select");
+  return !select || !select.value || select.value === deviceId;
+}
+
 export async function refreshMeterSummary(deviceId) {
   const element = summary();
   if (!element) return;
   const now = Date.now();
-  if (summaryCache.deviceId === deviceId && now - summaryCache.at < 30000) return;
-  summaryCache = {deviceId, at: now};
+  const cached = summaryCache.get(deviceId);
+  if (cached && now - cached.at < 30000) {
+    if (meterDeviceSelected(deviceId)) {
+      element.textContent = cached.text;
+      element.title = cached.title;
+    }
+    return;
+  }
+  const previousText = element.textContent;
+  const previousTitle = element.title;
+  summaryCache.set(deviceId, {at: now, text: previousText, title: previousTitle});
   try {
     const listing = await meters();
+    if (!meterDeviceSelected(deviceId)) return;
     const meter = listing.meters.find(item => item.installation_id === deviceId);
+    let textValue, titleValue;
     if (!listing.configured) {
-      element.textContent = "Not configured";
-      element.title = "No passive CHINT meter source is configured in this installation.";
-      return;
+      textValue = "Not configured";
+      titleValue = "No passive CHINT meter source is configured in this installation.";
+    } else if (!meter) {
+      textValue = "No meter for device";
+      titleValue = "";
+    } else {
+      const data = meter.data || {};
+      textValue = data.synthetic ? "Synthetic fixture" :
+        data.observations ? `${data.observations} observations` : "No capture";
+      titleValue = `${meter.name} · ${data.sessions || 0} session(s) · ` +
+        `${data.frames || 0} raw frame(s) · passive receive-only`;
     }
-    if (!meter) {
-      element.textContent = "No meter for device";
-      return;
-    }
-    const data = meter.data || {};
-    element.textContent = data.synthetic ? "Synthetic fixture" :
-      data.observations ? `${data.observations} observations` : "No capture";
-    element.title = `${meter.name} · ${data.sessions || 0} session(s) · ` +
-      `${data.frames || 0} raw frame(s) · passive receive-only`;
+    element.textContent = textValue;
+    element.title = titleValue;
+    summaryCache.set(deviceId, {at: Date.now(), text: textValue, title: titleValue});
   } catch {
-    element.textContent = "Unavailable";
+    if (!meterDeviceSelected(deviceId)) return;
+    const textValue = "Unavailable";
+    element.textContent = textValue;
+    summaryCache.set(deviceId, {at: Date.now(), text: textValue, title: ""});
   }
 }
 
@@ -510,10 +531,12 @@ function comparisonSection(meter, latest) {
   return container;
 }
 
-export async function loadMeterDrawer(deviceId) {
+export async function loadMeterDrawer(deviceId, isCurrent = null) {
+  const current = () => !isCurrent || isCurrent();
   const target = body();
   target.replaceChildren(card("Loading stored CHINT evidence", {status: "Reading local SQLite only"}));
   const [listing, latest] = await Promise.all([meters(), meterLatestForDevice(deviceId)]);
+  if (!current()) return;
   const meter = listing.meters.find(item => item.installation_id === deviceId);
   if (!meter) {
     target.replaceChildren(card("CHINT meter · awaiting physical capture", {
@@ -546,7 +569,9 @@ export async function loadMeterDrawer(deviceId) {
   for (const section of statusSection(meter, latest)) target.append(section);
   target.append(latestMeasurements(latest));
   target.append(historySection(meter, latest));
-  target.append(await rawSection(meter, latest));
+  const raw = await rawSection(meter, latest);
+  if (!current()) return;
+  target.append(raw);
   target.append(comparisonSection(meter, latest));
 }
 

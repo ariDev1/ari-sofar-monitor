@@ -10,6 +10,7 @@ import {
 
 const state = {
   deviceId: null,
+  generation: 0,
   host: null,
   mounted: false,
   elements: {},
@@ -68,6 +69,10 @@ function errorText(error) {
   } catch {
     return raw;
   }
+}
+
+function currentContext(deviceId, generation) {
+  return state.deviceId === deviceId && state.generation === generation;
 }
 
 function jsonPre(value, className = "control-extension-pre") {
@@ -334,13 +339,16 @@ function populateProfileSelectors(selectedName = state.selectedProfile) {
   summary.textContent = `Configuration profiles · ${state.profiles.length} saved · inspection/comparison/reproduction preparation only`;
 }
 
-async function inspectProfile(name) {
+async function inspectProfile(name, deviceId = state.deviceId,
+                              generation = state.generation) {
   const e = state.elements;
   state.selectedProfile = name;
   populateProfileSelectors(name);
   setStatus(document.getElementById("profile-detail-body"), `Loading profile ${name}…`);
   try {
     const data = await controlProfile(name);
+    if (!currentContext(deviceId, generation) ||
+        state.selectedProfile !== name) return;
     const profile = data.profile || {};
     state.loadedProfile = profile;
     const body = document.getElementById("profile-detail-body");
@@ -376,34 +384,39 @@ async function inspectProfile(name) {
     wrap.append(el("div", {className: "control-extension-table-wrap"}, table));
     body.replaceChildren(wrap);
   } catch (error) {
-    setStatus(document.getElementById("profile-detail-body"), `Profile load failed: ${errorText(error)}`, "error");
+    if (currentContext(deviceId, generation))
+      setStatus(document.getElementById("profile-detail-body"), `Profile load failed: ${errorText(error)}`, "error");
   }
 }
 
-async function loadProfiles() {
+async function loadProfiles(deviceId = state.deviceId,
+                            generation = state.generation) {
   const e = state.elements;
   if (!e.profileList) return;
   try {
     const payload = await controlProfiles();
+    if (!currentContext(deviceId, generation)) return;
     state.profiles = payload.profiles || [];
     populateProfileSelectors(state.selectedProfile);
     const detailBody = document.getElementById("profile-detail-body");
     if (state.selectedProfile && state.profiles.some(item => item.name === state.selectedProfile)) {
       if (!document.getElementById("profile-detail-content") ||
           document.getElementById("profile-detail-content")?.dataset.profileName !== state.selectedProfile) {
-        await inspectProfile(state.selectedProfile);
+        await inspectProfile(state.selectedProfile, deviceId, generation);
       }
     } else if (!state.profiles.length && detailBody) {
       setStatus(detailBody, "No saved profiles; save the current observed/verified settings above.");
     }
   } catch (error) {
-    setStatus(e.profileStatus, `Profile list unavailable: ${errorText(error)}`, "error");
+    if (currentContext(deviceId, generation))
+      setStatus(e.profileStatus, `Profile list unavailable: ${errorText(error)}`, "error");
   }
 }
 
 async function saveProfile() {
   const e = state.elements;
   if (!state.deviceId) return;
+  const deviceId = state.deviceId, generation = state.generation;
   const name = e.nameInput.value.trim();
   if (!name) {
     setStatus(e.profileStatus, "Profile name is required (letters, digits, . _ -).", "error");
@@ -414,18 +427,23 @@ async function saveProfile() {
   setStatus(e.profileStatus, `Saving profile ${name} from current observed/verified state…`);
   try {
     const result = await controlProfileSave({
-      name, device_id: state.deviceId,
+      name, device_id: deviceId,
       label: e.labelInput.value.trim() || name,
       notes: e.notesInput.value.trim() || null,
       tags, use_active_session_verified: e.verifiedCheck.checked,
       overwrite: false,
     });
+    if (!currentContext(deviceId, generation)) return;
     state.selectedProfile = result.profile?.name || name;
-    await loadProfiles();
-    if (state.selectedProfile) await inspectProfile(state.selectedProfile);
-    setStatus(e.profileStatus, `Saved ${result.profile?.name}: ${result.saved?.integrity_sha256?.slice(0, 16) || "integrity recorded"}… · no physical transmission (${result.physical_transmission === false})`, "ok");
+    await loadProfiles(deviceId, generation);
+    if (!currentContext(deviceId, generation)) return;
+    if (state.selectedProfile)
+      await inspectProfile(state.selectedProfile, deviceId, generation);
+    if (currentContext(deviceId, generation))
+      setStatus(e.profileStatus, `Saved ${result.profile?.name}: ${result.saved?.integrity_sha256?.slice(0, 16) || "integrity recorded"}… · no physical transmission (${result.physical_transmission === false})`, "ok");
   } catch (error) {
-    setStatus(e.profileStatus, `Save refused: ${errorText(error)}`, "error");
+    if (currentContext(deviceId, generation))
+      setStatus(e.profileStatus, `Save refused: ${errorText(error)}`, "error");
   } finally {
     e.saveButton.disabled = false;
   }
@@ -434,6 +452,7 @@ async function saveProfile() {
 async function compareSelectedProfiles() {
   const e = state.elements;
   if (!state.deviceId || !e.leftSelect.value) return;
+  const deviceId = state.deviceId, generation = state.generation;
   const left = e.leftSelect.value;
   const right = e.rightSelect.value;
   if (!right) return;
@@ -441,9 +460,10 @@ async function compareSelectedProfiles() {
   setStatus(e.compareStatus, `Comparing ${left} with ${right === "__current__" ? "current device state" : right}…`);
   try {
     const body = right === "__current__"
-      ? {left, device_id: state.deviceId}
-      : {left, right, device_id: state.deviceId};
+      ? {left, device_id: deviceId}
+      : {left, right, device_id: deviceId};
     const result = await controlProfileCompare(body);
+    if (!currentContext(deviceId, generation)) return;
     const comparison = result.comparison || {};
     state.comparison = comparison;
     const wrap = el("div", {id: "profile-comparison-content"});
@@ -485,8 +505,10 @@ async function compareSelectedProfiles() {
     e.compareResult.replaceChildren(wrap);
     setStatus(e.compareStatus, `Compared ${comparison.left} with ${comparison.right}: ${comparison.difference_count} difference(s), identity match ${comparison.identity_match}. Read-only.`, "ok");
   } catch (error) {
-    setStatus(e.compareStatus, `Comparison failed: ${errorText(error)}`, "error");
-    e.compareResult.replaceChildren();
+    if (currentContext(deviceId, generation)) {
+      setStatus(e.compareStatus, `Comparison failed: ${errorText(error)}`, "error");
+      e.compareResult.replaceChildren();
+    }
   } finally {
     e.compareButton.disabled = false;
   }
@@ -495,11 +517,13 @@ async function compareSelectedProfiles() {
 async function reproduceSelectedProfile() {
   const e = state.elements;
   if (!state.deviceId || !e.targetSelect.value) return;
+  const deviceId = state.deviceId, generation = state.generation;
   const target = e.targetSelect.value;
   e.reproduceButton.disabled = true;
   setStatus(e.reproduceStatus, `Preparing advisory reproduction plan for ${target}…`);
   try {
-    const result = await controlProfileReproduce(target, {device_id: state.deviceId});
+    const result = await controlProfileReproduce(target, {device_id: deviceId});
+    if (!currentContext(deviceId, generation)) return;
     const plan = result.plan || {};
     state.plan = plan;
     const wrap = el("div", {id: "profile-reproduction-content"});
@@ -585,22 +609,26 @@ async function reproduceSelectedProfile() {
         : "Transfer unavailable — no eligible changes";
     } else {
       transferButton.addEventListener("click", async () => {
+        if (!currentContext(deviceId, generation)) return;
         const targetName = plan.target_profile || target;
         transferButton.disabled = true;
         setStatus(transferStatus, "Transferring eligible profile values into existing guarded control proposal (no transmission)…");
         try {
-          const result = await controlProfileReproduceTransfer(targetName, state.deviceId);
+          const result = await controlProfileReproduceTransfer(targetName, deviceId);
+          if (!currentContext(deviceId, generation)) return;
           setStatus(transferStatus,
             `Transferred ${result.target_profile || targetName} into the existing guarded session proposal (${result.request_status}; physical_transmission=${result.physical_transmission}). Explicit review/apply/restore remain manual.`,
             "ok");
           transferButton.textContent = "Transferred to guarded session proposal";
           window.dispatchEvent(new CustomEvent("ari:control-proposal-transferred", {
-            detail: {deviceId: state.deviceId, source: "configuration_profile",
+            detail: {deviceId, source: "configuration_profile",
                      profile: targetName},
           }));
         } catch (error) {
-          setStatus(transferStatus, `Transfer refused: ${errorText(error)}`, "error");
-          transferButton.disabled = false;
+          if (currentContext(deviceId, generation)) {
+            setStatus(transferStatus, `Transfer refused: ${errorText(error)}`, "error");
+            transferButton.disabled = false;
+          }
         }
       });
     }
@@ -610,8 +638,10 @@ async function reproduceSelectedProfile() {
     e.reproduceResult.replaceChildren(wrap);
     setStatus(e.reproduceStatus, `Prepared advisory plan ${plan.current_profile} → ${plan.target_profile}: ${(plan.steps || []).length} step(s), ${(plan.blocked_changes || []).length} blocked; nothing transmitted.`, "ok");
   } catch (error) {
-    setStatus(e.reproduceStatus, `Reproduction plan failed: ${errorText(error)}`, "error");
-    e.reproduceResult.replaceChildren();
+    if (currentContext(deviceId, generation)) {
+      setStatus(e.reproduceStatus, `Reproduction plan failed: ${errorText(error)}`, "error");
+      e.reproduceResult.replaceChildren();
+    }
   } finally {
     e.reproduceButton.disabled = false;
   }
@@ -621,6 +651,7 @@ function renderAdvisory() {
   const e = state.elements;
   const payload = state.advisory;
   if (!payload) return;
+  if (payload.device_id && payload.device_id !== state.deviceId) return;
   const last = payload.last_evaluation || {};
   const status = last.status || "unknown";
   const blockers = last.blockers || [];
@@ -715,20 +746,24 @@ function renderAdvisory() {
   } else {
     transferButton.addEventListener("click", async () => {
       if (!state.deviceId) return;
+      const deviceId = state.deviceId, generation = state.generation;
       transferButton.disabled = true;
       setStatus(transferStatus, "Transferring eligible advisory values into the existing guarded control proposal (no transmission)…");
       try {
-        const result = await emsSupervisedRegulationTransfer(state.deviceId);
+        const result = await emsSupervisedRegulationTransfer(deviceId);
+        if (!currentContext(deviceId, generation)) return;
         setStatus(transferStatus,
           `Transferred advisory proposal into the existing guarded control session proposed values (${result.request_status}; physical_transmission=${result.physical_transmission}). Explicit review/apply/restore remain manual.`,
           "ok");
         transferButton.textContent = "Transferred to guarded session proposal";
         window.dispatchEvent(new CustomEvent("ari:control-proposal-transferred", {
-          detail: {deviceId: state.deviceId, source: "ems_advisory"},
+          detail: {deviceId, source: "ems_advisory"},
         }));
       } catch (error) {
-        setStatus(transferStatus, `Transfer refused: ${errorText(error)}`, "error");
-        transferButton.disabled = false;
+        if (currentContext(deviceId, generation)) {
+          setStatus(transferStatus, `Transfer refused: ${errorText(error)}`, "error");
+          transferButton.disabled = false;
+        }
       }
     });
   }
@@ -740,13 +775,18 @@ function renderAdvisory() {
   e.advisoryContent.replaceChildren(wrap);
 }
 
-async function loadAdvisory(force = false) {
+async function loadAdvisory(force = false, deviceId = state.deviceId,
+                            generation = state.generation) {
   const e = state.elements;
-  if (!state.deviceId || !e.advisoryStatus) return;
+  if (!deviceId || !e.advisoryStatus) return;
   try {
-    state.advisory = await emsSupervisedRegulation(state.deviceId);
+    const payload = await emsSupervisedRegulation(deviceId);
+    if (!currentContext(deviceId, generation)) return;
+    if (payload?.device_id && payload.device_id !== deviceId) return;
+    state.advisory = payload;
     renderAdvisory();
   } catch (error) {
+    if (!currentContext(deviceId, generation)) return;
     setStatus(e.advisoryStatus, `EMS advisory inspection unavailable: ${errorText(error)}`, "error");
     e.advisoryContent.replaceChildren();
   }
@@ -756,27 +796,31 @@ async function loadDevice(deviceId, {force = false} = {}) {
   if (!deviceId) return;
   const e = ensureMounted();
   if (!e) return;
-  const changed = state.deviceId !== deviceId;
-  state.deviceId = deviceId;
   const now = Date.now();
+  const changed = state.deviceId !== deviceId;
   if (!force && !changed && now - state.lastLoadAt < 8000) {
-    loadAdvisory();
+    loadAdvisory(false);
     return;
   }
+  state.deviceId = deviceId;
+  const generation = ++state.generation;
   state.lastLoadAt = now;
   state.inventory = null;
   renderInventory();
   try {
     const payload = await controlInventory(deviceId);
-    if (state.deviceId !== deviceId) return;
+    if (!currentContext(deviceId, generation)) return;
     state.inventory = payload;
     renderInventory();
   } catch (error) {
+    if (!currentContext(deviceId, generation)) return;
     const summary = state.elements.maturitySummary;
     if (summary) summary.textContent = `Control capability maturity · unavailable: ${errorText(error)}`;
   }
-  await loadProfiles();
-  await loadAdvisory(true);
+  if (!currentContext(deviceId, generation)) return;
+  await loadProfiles(deviceId, generation);
+  if (!currentContext(deviceId, generation)) return;
+  await loadAdvisory(true, deviceId, generation);
 }
 
 function drawerVisible() {
@@ -807,14 +851,14 @@ export function setupControlExtensions() {
   window.addEventListener("ari:selected-device", event => {
     const deviceId = event?.detail?.deviceId;
     if (!deviceId) return;
+    if (state.deviceId !== deviceId) state.generation++;
     state.deviceId = deviceId;
     state.lastLoadAt = 0;
     if (drawerVisible()) loadDevice(deviceId, {force: true}).catch(() => {});
   });
   window.addEventListener("ari:control-state", event => {
     const deviceId = event?.detail?.deviceId;
-    if (!deviceId) return;
-    state.deviceId = deviceId;
+    if (!deviceId || deviceId !== state.deviceId) return;
     if (drawerVisible()) loadDevice(deviceId).catch(() => {});
   });
   document.addEventListener("click", event => {

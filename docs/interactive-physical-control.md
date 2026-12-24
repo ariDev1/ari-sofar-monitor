@@ -2118,3 +2118,35 @@ Service shutdown is coordinated across `MonitorRuntime.begin_shutdown()`,
   reconciliation and explicit restoration. Phase 2A authorization, command
   budgets, restoration ordering, uncertain-write reconciliation and class-B
   retention semantics are unchanged.
+
+## 45. Viewer reliability and command-binding consistency (Phase 2C)
+
+The Viewer measurement WebSocket now tracks freshness independently per
+device. A measurement-cycle message from Labor no longer refreshes ARI's
+fallback watchdog (or vice versa); each device needs its own cycle message,
+and the selected device's stale/missing stream triggers the existing read-only
+HTTP fallback refresh. WebSocket reconnect timers are deduplicated, the
+foreground visibility/online path refreshes the selected device without
+creating a second acquisition worker, and no additional physical polling is
+introduced.
+
+Viewer device switching aborts stale read-only requests and tags async
+control, measurement, history, diagnostics, meter, response-chart and
+extension loads with device/generation context. Delayed or out-of-order
+responses from a previous selection or superseded request are discarded
+instead of overwriting the currently selected device. Delayed control-state
+responses cannot be stamped onto another device, and switching away during a
+physical command neither assumes the request was cancelled nor lets the old
+result overwrite the new selection; returning to the device refreshes its
+authoritative state.
+
+Every physical Apply now carries `expected_device_id`,
+`expected_review_id` and `expected_session_id`. The backend requires the
+current session and exact latest review identifier on every apply request,
+validates the device binding when supplied, and returns
+`REFUSED_REVIEW_SESSION_BINDING_INVALID` (`error_category=review_changed`,
+no physical transmission) for missing, stale, replaced or cross-device
+review/session identifiers. The simple mode/schedule apply path now includes
+the same binding as the Peak Shaving multi-step path, and the frontend API
+helper refuses to submit Apply without both identifiers. Existing review,
+authorization, restoration and Phase 2A/2B safeguards are unchanged.

@@ -733,9 +733,10 @@ function setupActivity() {
   startAutoRefresh();
 }
 
-export async function loadActivityDrawer(deviceId) {
+export async function loadActivityDrawer(deviceId, isCurrent = null) {
   setupActivity();
   await ensureDeviceOptions();
+  if (isCurrent && !isCurrent()) return;
   const select = el("activity-device");
   if (select) {
     const preferred = deviceId && [...select.options].some(option => option.value === deviceId)
