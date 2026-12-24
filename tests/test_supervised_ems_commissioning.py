@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+import copy
 import json
 from pathlib import Path
 import subprocess
@@ -1126,6 +1127,119 @@ def test_supervised_end_to_end_acquisition_snapshots_and_simulated_transport(
         assert final_exec["restoration_required"] is False
         assert final_exec["restoration_verified"] is True
         assert final_exec["supervised_attempt"]["state"] == "restored"
+    finally:
+        controller.close()
+        owner.close()
+
+
+def test_supervised_post_activation_stale_snapshot_does_not_fake_manual_ownership(
+        tmp_path):
+    """A pre-write local snapshot must not trigger manual ownership after activation.
+
+    Activation verifies the new schedule through fresh direct readback.  The
+    local-acquisition snapshot may still contain the pre-write schedule until
+    its next cycle publishes or until the snapshot cache expires.  Supervision
+    must not classify that older evidence as an external operator change.
+    Genuine post-write external changes must still yield to manual ownership.
+    """
+    owner_dir = tmp_path / "owner"
+    owner_dir.mkdir()
+    clock = FakeClock()
+    transport = FakeReadTransport()
+    transport.words[0x1110] = 0
+    for address in range(0x1187, 0x118D):
+        transport.words[address] = 0
+    transport.words[0x0404] = 2
+    transport.words[0x9014] = 0
+    transport.words[0x9015] = 0
+    transport.words[0x9016] = 4096
+    transport.words[0x9017] = 0
+    transport.words[0x900B] = 10033
+    transport.words[0x0607] = 7
+    owner, _ = _owner(owner_dir, transport, clock, poll_interval_s=1.0,
+                      mode_interval_s=5.0, battery_limits_interval_s=5.0,
+                      passive_fault_bms_interval_s=10.0)
+    owner.run_cycle()
+
+    class ClockedOwnerSnapshotClient(_OwnerSnapshotClient):
+        def fetch_snapshot(self):
+            snapshot = copy.deepcopy(self.owner.snapshot())
+            stamp = snapshot.get("cycle_completed_at")
+            for block in (snapshot.get("blocks") or {}).values():
+                if isinstance(block, dict) and block.get("response_received_at"):
+                    block["response_received_at"] = stamp
+            return snapshot
+
+    clock.advance(1.0)
+    sim = SimulatedCommandTransport(transport.words)
+    controller_dir = tmp_path / "controller"
+    controller_dir.mkdir()
+    config = load_controller_config(_write_supervised_config(
+        controller_dir, source="snapshot", snapshot_port=18082))
+    snapshot_adapter = SnapshotReadClient(
+        config.snapshot, client=ClockedOwnerSnapshotClient(owner),
+        clock=clock.monotonic, wall_clock=clock.wall)
+    ownership = FakeOwnership()
+    controller = ShadowController(
+        config, client=snapshot_adapter,
+        execution_reader=sim, execution_writer=sim,
+        execution_ownership=ownership, clock=clock.monotonic,
+        wall_clock=clock.wall)
+    try:
+        started = controller.start_ems()
+        assert started["request_status"] == "success", started
+        activation_writes = list(sim.write_attempts)
+        assert activation_writes
+        assert controller.execution_status()["state"] == STATE_ACTIVE
+
+        # The local acquisition owner has not published another snapshot yet,
+        # so its snapshot still carries the pre-activation schedule.
+        report = controller.run_cycle()
+        status = controller.execution_status()
+        assert status["state"] == STATE_ACTIVE, status
+        assert status["ownership"]["held"] is True
+        assert ownership.holder is not None
+        assert status["restoration_required"] is True
+        assert status["unresolved_write"] is None
+        assert len(sim.write_attempts) == len(activation_writes)
+        assert report["configuration"]["status"] == "differs"
+        events = [event["event"] for event in
+                  controller.events(limit=200)["events"]]
+        assert "external_operator_change_detected" not in events
+        assert "supervised_prewrite_snapshot_ignored" in events
+
+        # Once local acquisition publishes post-write evidence, supervision
+        # verifies the exact profile with zero additional writes.
+        clock.advance(11.0)
+        owner.run_cycle()
+        matched = controller.run_cycle()
+        status = controller.execution_status()
+        assert status["state"] == STATE_ACTIVE
+        assert status["reason"] == "supervised_fixed_passive_verified_unchanged"
+        assert status["ownership"]["held"] is True
+        assert status["restoration_required"] is True
+        assert status["last_verified_actual"]["schedule_raw"] == [0, 0, 0, 100, 0, 400]
+        assert matched["configuration"]["status"] == "matches"
+        assert len(sim.write_attempts) == len(activation_writes)
+
+        # A genuine external change observed after activation still yields to
+        # manual ownership without overwriting it; restoration stays required.
+        external = encode_schedule({"gdes_w": -10, "blo_w": 90, "bup_w": 350})
+        for offset, word in enumerate(external):
+            transport.words[0x1187 + offset] = word
+        clock.advance(11.0)
+        owner.run_cycle()
+        controller.run_cycle()
+        status = controller.execution_status()
+        assert status["state"] == STATE_MANUAL_OWNERSHIP
+        assert status["reason"] == "external_operator_change_detected"
+        assert status["ownership"]["held"] is False
+        assert ownership.holder is None
+        assert status["restoration_required"] is True
+        assert len(sim.write_attempts) == len(activation_writes)
+        events = [event["event"] for event in
+                  controller.events(limit=200)["events"]]
+        assert "external_operator_change_detected" in events
     finally:
         controller.close()
         owner.close()

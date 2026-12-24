@@ -1321,6 +1321,7 @@ class AutonomousExecutionManager:
         self._last_verified_actual: dict[str, Any] | None = \
             self._state.get("last_verified_actual")
         self._last_verified_at: str | None = self._state.get("last_verified_at")
+        self._last_profile_write_verified_at: str | None = None
         self._last_verified_operating_state: int | None = (
             (self._state.get("last_verified_actual") or {}).get(
                 "operating_state"))
@@ -1738,6 +1739,7 @@ class AutonomousExecutionManager:
         comm_failure = False
         raw_blocks: dict[str, Any] = {}
         decoded_blocks: dict[str, Any] = {}
+        block_response_received_at: dict[str, str] = {}
         masks: dict[str, list[int]] = {}
         fault_supported_read_words = 0
         # Masks first: fault blocks may require mask-supported sub-ranges.
@@ -1903,6 +1905,8 @@ class AutonomousExecutionManager:
                 fault_supported_read_words += count
             raw_blocks[name] = list(words) if isinstance(words, list) else words
             decoded_blocks[name] = decoded
+            if isinstance(outcome.response_received_at, str):
+                block_response_received_at[name] = outcome.response_received_at
 
         fault_mask_evidence = self._fault_mask_evidence(
             masks.get("realtime_sysinfo_mask"))
@@ -2003,6 +2007,7 @@ class AutonomousExecutionManager:
             "masks_valid": len(masks) == len(REQUIRED_MASKS),
             "raw_blocks": raw_blocks,
             "decoded_blocks": decoded_blocks,
+            "block_response_received_at": block_response_received_at,
         }
         if self.execution_config.mode == EXECUTION_MODE_SUPERVISED:
             eligibility = supervised_charging_eligibility(
@@ -2731,6 +2736,45 @@ class AutonomousExecutionManager:
                                 "timeout_s", "timeout_action")
                 if snapshot.get(key) != desired.get(key)]
 
+    def _profile_evidence_precedes_verified_write(
+            self, snapshot: Mapping[str, Any],
+            desired: Mapping[str, Any]) -> bool:
+        """True only when differing profile evidence predates our own write.
+
+        A local-acquisition snapshot published before a protected activation
+        write can still be served for a short period after the direct readback
+        has verified the new profile.  That is not an external operator change.
+        Missing or post-write evidence is never ignored, so genuine external
+        changes remain fail-closed/yield-to-manual and safety preflight is
+        always evaluated first.
+        """
+        verified_at = _parse_iso(self._last_profile_write_verified_at)
+        if verified_at is None:
+            return False
+        differences = self._profile_differences(snapshot, desired)
+        if not differences:
+            return False
+        timestamps = snapshot.get("block_response_received_at")
+        if not isinstance(timestamps, Mapping):
+            return False
+        field_blocks = {
+            "mode": "energy_storage_mode",
+            "gdes_w": "passive_schedule",
+            "blo_w": "passive_schedule",
+            "bup_w": "passive_schedule",
+            "timeout_s": "passive_timeout_action",
+            "timeout_action": "passive_timeout_action",
+        }
+        blocks = {field_blocks[key] for key in differences}
+        evidence_times = []
+        for name in blocks:
+            parsed = _parse_iso(timestamps.get(name))
+            if parsed is None:
+                return False
+            evidence_times.append(parsed)
+        return all(evidence_at <= verified_at
+                   for evidence_at in evidence_times)
+
     def _non_authorization_preflight_blockers(
             self, snapshot: Mapping[str, Any],
             desired: Mapping[str, Any]) -> list[str]:
@@ -2864,6 +2908,7 @@ class AutonomousExecutionManager:
                 "physical_transmission": transmitted,
                 "message": "Fresh readback does not match the desired profile",
             }
+        self._last_profile_write_verified_at = _utc_iso(self.wall_clock)
         return True, current, {
             "request_status": "success",
             "physical_transmission": transmitted,
@@ -3942,6 +3987,31 @@ class AutonomousExecutionManager:
             })
             return self.status()
         if not self._profile_matches(snapshot, desired):
+            if self._profile_evidence_precedes_verified_write(
+                    snapshot, desired):
+                previous_reason = self._state.get("reason")
+                self._state["state"] = STATE_ACTIVE
+                self._state["reason"] = (
+                    "supervised_waiting_for_post_write_snapshot")
+                self._persist()
+                if previous_reason != self._state["reason"]:
+                    self._emit("supervised_prewrite_snapshot_ignored", "info", {
+                        "differences": self._profile_differences(
+                            snapshot, desired),
+                        "observed": self._public_actual(snapshot),
+                        "desired": dict(desired),
+                        "profile_write_verified_at":
+                            self._last_profile_write_verified_at,
+                        "block_response_received_at": dict(
+                            snapshot.get("block_response_received_at") or {}),
+                        "ownership_released": False,
+                        "restoration_obligation_preserved": bool(
+                            self._state.get("restoration_required")),
+                        "writes_sent": 0,
+                        "no_automatic_retry": True,
+                        "physical_transmission": False,
+                    })
+                return self.status()
             self._state["state"] = STATE_MANUAL_OWNERSHIP
             self._state["reason"] = "external_operator_change_detected"
             self._state["last_preflight_blockers"] = [
