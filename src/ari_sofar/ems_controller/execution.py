@@ -118,9 +118,12 @@ SUPERVISED_COMMISSIONING_REQUIREMENTS_REMAINING = (
     "untouched and battery/BMS preflight protections remain enforced.",
 )
 PERMANENT_UNATTENDED_REQUIREMENTS_REMAINING = (
-    "Resolve BMS alarm word 0x9016 word-0 bit 12 / combined U32 bit 28 "
-    "runtime charging-permission and temperature-threshold behavior; raw "
-    "nonzero alarm words remain fail-closed.",
+    "Validate BMS charging eligibility using documented 0x9016 word-0 bit 12 "
+    "/ combined U32 bit 28 low-temperature indication semantics together with "
+    "actual protection words, unknown-alarm clearance, identified BMS "
+    "firmware, temperature above the low-temperature charging boundary and "
+    "fresh dynamic/configured current limits; genuine protection conditions "
+    "remain fail-closed.",
     "Validate BMS protection, dynamic permission and operating-limit "
     "override behaviour with 0x1187/6 Blo/Bup targets, including 0x0644/"
     "0x0645 dynamic current limits and measured battery power.",
@@ -292,12 +295,14 @@ def decode_schedule(words: list[int]) -> dict[str, int]:
 
 
 def bms_safety_blockers(protection: Mapping[str, Any] | None) -> list[str]:
-    """Strict fail-closed BMS blockers for permanent unattended execution.
+    """Fail-closed BMS status blockers using documented alarm semantics.
 
-    Permanent unattended mode keeps the full unresolved-alarm restriction
-    (including 0x9016 bit 12/28) as a separate commissioning gate.  Supervised
-    commissioning uses the shared manual-control charging-eligibility policy
-    via :func:`supervised_charging_eligibility` instead.
+    The firmware-identified 0x9016 word-0 bit 12 / combined U32 bit 28 is the
+    low-temperature charging indication, not a blocker by itself.  Full
+    charging eligibility still requires fresh identified BMS firmware, clear
+    protection words, no unknown alarm bits, minimum temperature above the
+    low-temperature charging boundary and adequate dynamic/configured current
+    limits through :func:`evaluate_charging_eligibility` in preflight.
     """
     if not isinstance(protection, Mapping):
         return ["bms_status_missing"]
@@ -311,12 +316,12 @@ def bms_safety_blockers(protection: Mapping[str, Any] | None) -> list[str]:
     alarms = protection.get("bms_alarms_raw")
     if alarms is None:
         blockers.append("bms_alarm_status_unknown")
-    elif isinstance(alarms, int) and not isinstance(alarms, bool) and alarms:
-        blockers.append("bms_alarm_bits_unresolved")
-        if alarms & (1 << 28):
-            blockers.append("bms_alarm_bit28_unresolved")
     elif isinstance(alarms, bool) or not isinstance(alarms, int):
         blockers.append("bms_alarm_status_invalid")
+    elif alarms:
+        known_low_temperature_mask = 1 << 28
+        if alarms < 0 or (alarms & ~known_low_temperature_mask):
+            blockers.append("bms_alarm_bits_unresolved")
     return blockers
 
 
@@ -324,14 +329,14 @@ def supervised_charging_eligibility(
     snapshot: Mapping[str, Any],
     desired: Mapping[str, Any] | None,
 ) -> dict[str, Any]:
-    """Evaluate supervised charging eligibility from one fresh snapshot.
+    """Evaluate charging eligibility from one fresh snapshot.
 
-    Reuses the established manual-control charging criteria: clear BMS
-    protection words, alarm-bit classification that treats the known
+    Shared by supervised and permanent Fixed Passive execution: clear BMS
+    protection words, alarm-bit classification that treats the documented
     low-temperature bit as an indication while preserving unknown alarm
     blockers, identified BMS firmware, available temperature above the
-    low-temperature charging protection boundary, and fresh dynamic current
-    limits containing the proposed fixed-passive charge current.
+    low-temperature charging protection boundary, and fresh dynamic/configured
+    current limits containing the proposed fixed-passive charge current.
     """
     protection = (snapshot.get("protection")
                   if isinstance(snapshot.get("protection"), Mapping) else {})
@@ -2009,14 +2014,11 @@ class AutonomousExecutionManager:
             "decoded_blocks": decoded_blocks,
             "block_response_received_at": block_response_received_at,
         }
-        if self.execution_config.mode == EXECUTION_MODE_SUPERVISED:
-            eligibility = supervised_charging_eligibility(
-                snapshot, self._current_desired())
-            if isinstance(protection, dict):
-                protection["charging_eligibility"] = eligibility
-            blockers.extend(eligibility["blockers"])
-        else:
-            blockers.extend(bms_safety_blockers(protection))
+        eligibility = supervised_charging_eligibility(
+            snapshot, self._current_desired())
+        if isinstance(protection, dict):
+            protection["charging_eligibility"] = eligibility
+        blockers.extend(eligibility["blockers"])
         if fault_count:
             blockers.append("inverter_fault_present")
         if snapshot["mode"] is None or snapshot["gdes_w"] is None or \
@@ -2779,14 +2781,11 @@ class AutonomousExecutionManager:
             self, snapshot: Mapping[str, Any],
             desired: Mapping[str, Any]) -> list[str]:
         blockers: list[str] = []
-        if self.execution_config.mode == EXECUTION_MODE_SUPERVISED:
-            eligibility = supervised_charging_eligibility(snapshot, desired)
-            protection = snapshot.get("protection")
-            if isinstance(protection, dict):
-                protection["charging_eligibility"] = eligibility
-            blockers.extend(eligibility["blockers"])
-        else:
-            blockers.extend(bms_safety_blockers(snapshot.get("protection")))
+        eligibility = supervised_charging_eligibility(snapshot, desired)
+        protection = snapshot.get("protection")
+        if isinstance(protection, dict):
+            protection["charging_eligibility"] = eligibility
+        blockers.extend(eligibility["blockers"])
         if snapshot.get("fault_count"):
             blockers.append("inverter_fault_present")
         if snapshot.get("timeout_s") != 0 or \

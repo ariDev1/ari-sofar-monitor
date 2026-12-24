@@ -136,8 +136,11 @@ protection words clear, no unknown alarm bits, identified BMS firmware
 charging protection boundary, and fresh positive dynamic current limits
 covering the proposed Fixed Passive charge current. The firmware-default
 5.0 °C indication activation and 10.9 °C hysteresis release values are never
-used as a charging-permission gate. Permanent unattended execution retains
-the strict unresolved-alarm blocker.
+used as a charging-permission gate. Both supervised and permanent Fixed
+Passive execution use this shared documented eligibility policy; permanent
+mode still requires the separate commissioning gates and never bypasses
+genuine protection, unknown-alarm, firmware, temperature or current-limit
+conditions.
 
 ## BMS alarm bit 28 investigation
 
@@ -159,11 +162,16 @@ and [passive-mode registers](research/passive-mode-registers.md) shows:
   reproducible +100 W Passive plateau) while raw bit 28 stayed set, so bit 28
   is not established as an unconditional charging prohibition. Zero alarm
   words are also not proof of an alarm-free BMS.
-* Phase 5A therefore treats any nonzero unresolved BMS alarm word (including
-  bit 28) as a blocking protection uncertainty for autonomous execution, with
-  an explicit `bms_alarm_bit28_unresolved` blocker, and requires the
-  `bms_alarm_bit28_resolved` / `bms_protection_and_limits_verified`
-  commissioning gates before Start/Transfer & Activate can write.
+* Phase 5A initially treated every nonzero unresolved BMS alarm word
+  (including bit 28) as a blocking protection uncertainty for autonomous
+  execution. Permanent mode now uses the documented firmware semantics:
+  `0x9016` word-0 bit 12 / combined U32 bit 28 is the low-temperature
+  charging *indication*, and eligibility still requires fresh identified BMS
+  firmware, clear protection words, no unknown alarm bits, minimum
+  temperature above the 0 °C low-temperature charging boundary and fresh
+  positive dynamic/configured current limits covering the proposed current.
+  Any genuine protection condition, unknown alarm bit, missing firmware,
+  cold temperature or inadequate dynamic limit remains fail-closed.
 
 ## Disabled Passive watchdog, crash and communication-loss behavior
 
@@ -194,9 +202,12 @@ Controller behavior:
 
 ## Remaining commissioning requirements before unattended enablement
 
-1. Resolve BMS alarm `0x9016` bit 28 with manufacturer/firmware evidence or an
-   explicitly reviewed, documented risk decision; validate BMS dynamic
-   protection/permission/current-limit interactions with `0x1187/6`.
+1. Validate BMS charging eligibility using the documented `0x9016` word-0
+   bit 12 / combined U32 bit 28 low-temperature charging indication semantics
+   together with actual protection words, unknown-alarm clearance, identified
+   BMS firmware, temperature above the 0 °C charging boundary and fresh
+   dynamic/configured current limits; genuine protection conditions remain
+   fail-closed.
 2. Define and physically validate communication-loss/controller-crash behavior
    with Passive watchdog disabled `0/0`, including long-duration loss and
    independent electrical shutdown backstop.
@@ -204,10 +215,10 @@ Controller behavior:
    versus RAM-only schedule and the recovery reapplication behavior.
 4. Decide whether independent electrical/PCC feedback is required in addition
    to readback verification before declaring the electrical operating point.
-5. Deploy and verify the Phase 5B independent gateway-side command-ownership
-   lease/refusal contract with the configured gateway (offline implementation
-   and focused synthetic validation exist; the currently deployed gateway
-   does not yet run this code).
+5. Verify the deployed independent gateway-side command-ownership lease and
+   refusal contract with the configured gateway; it is active in the deployed
+   gateway (ownership acquire/renew/release audit verified) and retains exact
+   command rules and separate operator/autonomous tokens.
 6. Provision separate owner-only autonomous authorization/write credentials
    and verify gateway exact rules/identities before any deployment; until then
    keep execution disabled.

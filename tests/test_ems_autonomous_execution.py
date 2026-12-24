@@ -628,24 +628,66 @@ def test_autonomous_supervision_restart_comm_loss_bms_and_external_change(tmp_pa
     finally:
         controller.close()
 
-    # BMS alarm bit 28 raw set (ARI evidence) blocks autonomous start and is
-    # never assumed harmless.
-    assert "bms_alarm_bit28_unresolved" in bms_safety_blockers({
+    # BMS 0x9016 bit 12 / combined U32 bit 28 is the documented low-temperature
+    # charging indication.  It is eligible only with clear protection words,
+    # no unknown alarm bits, identified firmware, temperature above the 0 C
+    # charging boundary and fresh positive dynamic/configured current limits.
+    low_temperature_protection = {
         "bms_protection_0_raw": 0, "bms_protection_1_raw": 0,
-        "bms_alarms_raw": 0x10000000})
+        "bms_alarms_raw": 0x10000000}
+    assert "bms_alarm_bit28_unresolved" not in bms_safety_blockers(
+        low_temperature_protection)
+    assert "bms_alarm_bits_unresolved" in bms_safety_blockers({
+        **low_temperature_protection, "bms_alarms_raw": 0x30000000})
+    assert "bms_protection_active" in bms_safety_blockers({
+        **low_temperature_protection, "bms_protection_0_raw": 1})
     gateway_bms = FakeAutonomousGateway()
     gateway_bms.blocks[0x9016] = [4096, 0]
+    gateway_bms.blocks[0x900E] = [70, 4000, 0, 70, 70, 99, 0, 0]
     controller_bms, gateway_bms, ownership_bms, _ = _controller(
         tmp_path / "bms", gateway=gateway_bms)
     try:
-        blocked = controller_bms.start_ems()
-        assert blocked["request_status"] == "failure"
-        assert blocked["error_category"] == "preflight_blocked"
-        assert "bms_alarm_bit28_unresolved" in blocked["blockers"]
-        assert gateway_bms.write_attempts == []
-        assert ownership_bms.holder is None
+        started = controller_bms.start_ems()
+        assert started["request_status"] == "success", started
+        assert gateway_bms.mode() == 3
+        assert gateway_bms.schedule() == {"gdes_w": 0, "blo_w": 100, "bup_w": 400}
+        assert ownership_bms.holder is not None
     finally:
         controller_bms.close()
+
+    blocker_cases = [
+        ("protection", {0x900E: [70, 4000, 0, 70, 70, 99, 1, 0]},
+         "bms_protection_active"),
+        ("unknown-alarm", {0x9016: [4096 | 8192, 0]},
+         "bms_alarm_bits_unresolved"),
+        ("unknown-firmware", {0x900B: [0]},
+         "bms_firmware_identification_missing"),
+        ("cold", {0x0604: [4000, 0, 0, 0, 70, 99],
+                  0x900E: [70, 4000, 0, 0, 70, 99, 0, 0]},
+         "bms_cell_temperature_below_charging_minimum"),
+        ("zero-limit", {0x0644: [0, 1333]},
+         "battery_current_limit_missing_or_stale"),
+        ("low-limit", {0x0644: [50, 1333]},
+         "proposed_battery_current_exceeds_limit"),
+    ]
+    for name, overrides, expected in blocker_cases:
+        gateway_blocked = FakeAutonomousGateway()
+        gateway_blocked.blocks[0x9016] = [4096, 0]
+        gateway_blocked.blocks[0x900E] = [70, 4000, 0, 70, 70, 99, 0, 0]
+        gateway_blocked.blocks.update(overrides)
+        controller_blocked, gateway_blocked, ownership_blocked, _ = _controller(
+            tmp_path / f"bms-{name}", gateway=gateway_blocked)
+        try:
+            blocked = controller_blocked.start_ems()
+            assert blocked["request_status"] == "failure", (name, blocked)
+            assert blocked["error_category"] == "preflight_blocked", (
+                name, blocked)
+            assert expected in blocked["blockers"], (
+                name, blocked["blockers"])
+            assert gateway_blocked.write_attempts == [], name
+            assert ownership_blocked.holder is None, name
+        finally:
+            controller_blocked.close()
 
     # Uncertain write outcome: persist unresolved state, no automatic retry.
     gateway_uncertain = FakeAutonomousGateway(write_mode="outcome_unknown")

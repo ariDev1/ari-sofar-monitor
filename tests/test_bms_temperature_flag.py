@@ -237,10 +237,14 @@ def test_controller_exposes_interpretation_power_and_keeps_bms_blocker(tmp_path)
             "raw_product_w"] > 0
         assert protection["battery_equivalent_power_formula"].endswith(
             "not a BMS permission")
-        assert "bms_alarm_bits_unresolved" in \
+        assert "bms_alarm_bits_unresolved" not in \
             bms_safety_blockers(protection)
-        assert "bms_alarm_bit28_unresolved" in \
+        assert "bms_alarm_bit28_unresolved" not in \
             bms_safety_blockers(protection)
+        assert "bms_protection_active" in bms_safety_blockers({
+            **protection, "bms_protection_0_raw": 1})
+        assert "bms_alarm_bits_unresolved" in bms_safety_blockers({
+            **protection, "bms_alarms_raw": 0x30000000})
         assert report["physical_write_capability"] is False
     finally:
         controller.close()
