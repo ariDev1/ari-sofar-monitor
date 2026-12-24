@@ -662,11 +662,20 @@ class SystemLogStore:
         }
         return event
 
-    def list_events(self, *, start: str | None = None, end: str | None = None,
-                    device_ids: list[str] | None = None,
-                    limit: int = MAX_SCAN_EVENTS,
-                    order: str = "desc") -> tuple[list[dict[str, Any]], bool]:
-        clauses = []
+    @staticmethod
+    def _event_filter(*, start: str | None = None, end: str | None = None,
+                      device_ids: list[str] | None = None,
+                      severities: list[str] | None = None,
+                      categories: list[str] | None = None,
+                      sources: list[str] | None = None,
+                      search: str | None = None,
+                      session_id: str | None = None,
+                      before: str | None = None,
+                      before_event_id: str | None = None,
+                      after: str | None = None,
+                      after_event_id: str | None = None
+                      ) -> tuple[str, list[Any]]:
+        clauses: list[str] = []
         params: list[Any] = []
         if start:
             clauses.append("timestamp_utc>=?")
@@ -680,15 +689,109 @@ class SystemLogStore:
             else:
                 clauses.append("device_id IN (" + ",".join("?" for _ in device_ids) + ")")
                 params.extend(device_ids)
-        where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+        if severities:
+            clauses.append("severity IN (" + ",".join("?" for _ in severities) + ")")
+            params.extend(severities)
+        if categories:
+            clauses.append("category IN (" + ",".join("?" for _ in categories) + ")")
+            params.extend(categories)
+        if sources:
+            lowered = [str(item).lower() for item in sources]
+            clauses.append("LOWER(source) IN (" + ",".join("?" for _ in lowered) + ")")
+            params.extend(lowered)
+        if session_id:
+            clauses.append("session_id=?")
+            params.append(session_id)
+        if search:
+            # Match the same fields as Python _matches(), with literal
+            # substring semantics (wildcards escaped).
+            case_sql = "CASE category " + " ".join(
+                "WHEN ? THEN ?" for _ in CATEGORY_LABELS
+            ) + " ELSE category END"
+            case_params: list[Any] = []
+            for key, label in CATEGORY_LABELS.items():
+                case_params.extend((key, label))
+            haystack = (
+                "LOWER(message || ' ' || event_type || ' ' || source || ' ' || "
+                "category || ' ' || " + case_sql + " || ' ' || "
+                "COALESCE(device_name,'') || ' ' || COALESCE(device_id,'') || "
+                "' ' || COALESCE(verification_status,'') || ' ' || "
+                "COALESCE(register_hex,''))")
+            escaped = (str(search).strip().lower()
+                       .replace("\\", "\\\\").replace("%", "\\%")
+                       .replace("_", "\\_"))
+            clauses.append(f"{haystack} LIKE ? ESCAPE '\\'")
+            params.extend(case_params)
+            params.append(f"%{escaped}%")
+        if before:
+            if before_event_id:
+                clauses.append(
+                    "(timestamp_utc<? OR (timestamp_utc=? AND event_id<?))")
+                params.extend((before, before, before_event_id))
+            else:
+                clauses.append("timestamp_utc<?")
+                params.append(before)
+        if after:
+            if after_event_id:
+                clauses.append(
+                    "(timestamp_utc>? OR (timestamp_utc=? AND event_id>?))")
+                params.extend((after, after, after_event_id))
+            else:
+                clauses.append("timestamp_utc>?")
+                params.append(after)
+        return ("WHERE " + " AND ".join(clauses)) if clauses else "", params
+
+    def list_events(self, *, start: str | None = None, end: str | None = None,
+                    device_ids: list[str] | None = None,
+                    severities: list[str] | None = None,
+                    categories: list[str] | None = None,
+                    sources: list[str] | None = None,
+                    search: str | None = None,
+                    session_id: str | None = None,
+                    before: str | None = None,
+                    before_event_id: str | None = None,
+                    after: str | None = None,
+                    after_event_id: str | None = None,
+                    limit: int = MAX_SCAN_EVENTS,
+                    order: str = "desc") -> tuple[list[dict[str, Any]], bool]:
+        where, params = self._event_filter(
+            start=start, end=end, device_ids=device_ids,
+            severities=severities, categories=categories, sources=sources,
+            search=search, session_id=session_id,
+            before=before, before_event_id=before_event_id,
+            after=after, after_event_id=after_event_id)
         direction = "ASC" if str(order).lower() == "asc" else "DESC"
         bounded = max(1, min(int(limit), MAX_SCAN_EVENTS))
         rows = self.db.execute(
             f"""SELECT * FROM system_log_events {where}
-                ORDER BY timestamp_utc {direction}, seq {direction}
+                ORDER BY timestamp_utc {direction}, event_id {direction}
                 LIMIT ?""", (*params, bounded + 1)).fetchall()
         truncated = len(rows) > bounded
         return [self._row_event(row) for row in rows[:bounded]], truncated
+
+    def count_events(self, *, start: str | None = None, end: str | None = None,
+                     device_ids: list[str] | None = None,
+                     severities: list[str] | None = None,
+                     categories: list[str] | None = None,
+                     sources: list[str] | None = None,
+                     search: str | None = None,
+                     session_id: str | None = None,
+                     before: str | None = None,
+                     before_event_id: str | None = None,
+                     after: str | None = None,
+                     after_event_id: str | None = None) -> int:
+        where, params = self._event_filter(
+            start=start, end=end, device_ids=device_ids,
+            severities=severities, categories=categories, sources=sources,
+            search=search, session_id=session_id,
+            before=before, before_event_id=before_event_id,
+            after=after, after_event_id=after_event_id)
+        try:
+            row = self.db.execute(
+                f"SELECT count(*) FROM system_log_events {where}", params).fetchone()
+            return int(row[0]) if row else 0
+        except sqlite3.Error:
+            return 0
 
     def count(self) -> int:
         try:
@@ -1673,9 +1776,10 @@ def fault_map_version(row: Mapping[str, Any]) -> Any:
 def _fault_rows(queries_path: str | Path | None,
                 devices: list[dict[str, str]],
                 start: str | None, end: str | None,
-                limit: int = 6000) -> list[dict[str, Any]]:
+                limit: int = 6000, *, boundary_before: str | None = None,
+                ) -> tuple[list[dict[str, Any]], bool]:
     if not queries_path or not Path(queries_path).is_file() or not devices:
-        return []
+        return [], False
     ids = [item["id"] for item in devices]
     placeholders = ",".join("?" for _ in ids)
     try:
@@ -1685,7 +1789,7 @@ def _fault_rows(queries_path: str | Path | None,
                              timeout=10, check_same_thread=False)
         db.row_factory = sqlite3.Row
     except (OSError, sqlite3.Error):
-        return []
+        return [], False
     try:
         rows = db.execute(
             f"""SELECT s.snapshot_id,s.device_id,s.started_at,b.parameter_id,
@@ -1694,25 +1798,70 @@ def _fault_rows(queries_path: str | Path | None,
                        v.value_json
                 FROM auxiliary_snapshots s
                 JOIN auxiliary_blocks b ON b.snapshot_id=s.snapshot_id
-                LEFT JOIN auxiliary_values v ON v.block_id=b.block_id
+                JOIN auxiliary_values v ON v.block_id=b.block_id
                 WHERE s.kind='diagnostics_fault_status'
                   AND s.device_id IN ({placeholders})
                   AND b.parameter_id LIKE 'fault_words%'
                   AND b.outcome='success'
                   AND b.raw_words_json IS NOT NULL
                   AND v.value_json IS NOT NULL
-                ORDER BY s.device_id,b.parameter_id,observed_at,b.block_id
-                LIMIT ?""", (*ids, max(1, int(limit)))).fetchall()
-        return [dict(row) for row in rows]
+                  AND (? IS NULL OR COALESCE(b.response_received_at,
+                       b.request_started_at)>=?)
+                  AND (? IS NULL OR COALESCE(b.response_received_at,
+                       b.request_started_at)<=?)
+                ORDER BY observed_at DESC,b.block_id DESC
+                LIMIT ?""",
+            (*ids, start, start, end, end, max(1, int(limit)) + 1)).fetchall()
+        truncated = len(rows) > max(1, int(limit))
+        selected = [dict(row) for row in rows[:max(1, int(limit))]]
+        if selected:
+            selected.reverse()
+            boundary_rows = []
+            boundary_at = boundary_before
+            if boundary_at is None and selected:
+                boundary_at = selected[0].get("observed_at")
+            if boundary_at:
+                for row in db.execute(
+                        f"""WITH ranked AS (
+                              SELECT s.snapshot_id,s.device_id,s.started_at,
+                                     b.parameter_id,b.block_id,b.raw_words_json,
+                                     COALESCE(b.response_received_at,
+                                       b.request_started_at) AS observed_at,
+                                     v.value_json,
+                                     ROW_NUMBER() OVER (
+                                       PARTITION BY s.device_id,b.parameter_id
+                                       ORDER BY COALESCE(b.response_received_at,
+                                         b.request_started_at) DESC,
+                                         b.block_id DESC) AS rn
+                              FROM auxiliary_snapshots s
+                              JOIN auxiliary_blocks b
+                                ON b.snapshot_id=s.snapshot_id
+                              JOIN auxiliary_values v ON v.block_id=b.block_id
+                              WHERE s.kind='diagnostics_fault_status'
+                                AND s.device_id IN ({placeholders})
+                                AND b.parameter_id LIKE 'fault_words%'
+                                AND b.outcome='success'
+                                AND b.raw_words_json IS NOT NULL
+                                AND v.value_json IS NOT NULL
+                                AND COALESCE(b.response_received_at,
+                                     b.request_started_at)<?)
+                            SELECT * FROM ranked WHERE rn=1""",
+                        (*ids, boundary_at)):
+                    item = dict(row)
+                    item["_boundary"] = True
+                    boundary_rows.append(item)
+            return boundary_rows + selected, truncated
+        return selected, truncated
     except sqlite3.Error:
-        return []
+        return [], False
     finally:
         db.close()
 
 
-def _derive_fault_events(queries_path, devices, start, end) -> list[dict[str, Any]]:
+def _derive_fault_events(queries_path, devices, start, end,
+                         *, with_status: bool = False):
     names = {item["id"]: item.get("name") for item in devices}
-    rows = _fault_rows(queries_path, devices, start, end)
+    rows, truncated = _fault_rows(queries_path, devices, start, end)
     state: dict[tuple[str, str], dict[tuple[int, int], dict[str, Any]]] = {}
     events: list[dict[str, Any]] = []
     for row in rows:
@@ -1730,6 +1879,11 @@ def _derive_fault_events(queries_path, devices, start, end) -> list[dict[str, An
         row["_faults"] = faults
         in_window = ((start is None or (observed and observed >= start)) and
                      (end is None or (observed and observed <= end)))
+        # Boundary rows are fetched to establish prior state; they never emit
+        # a duplicate event at the edge of a time window.
+        if row.get("_boundary"):
+            state[key] = current
+            continue
         if previous is None:
             if in_window:
                 for item_key, item in sorted(current.items()):
@@ -1749,18 +1903,18 @@ def _derive_fault_events(queries_path, devices, start, end) -> list[dict[str, An
                             row["device_id"], names.get(row["device_id"]),
                             row, item, "cleared"))
         state[key] = current
-    return events
+    return (events, truncated) if with_status else events
 
 
 STATE_QUERY_LIMIT = 2000
 
 
-def _derive_state_events(queries_path, devices, start, end) -> list[dict[str, Any]]:
+def _derive_state_events(queries_path, devices, start, end,
+                         *, with_status: bool = False):
     if not queries_path or not Path(queries_path).is_file() or not devices:
-        return []
+        return ([], False) if with_status else []
     names = {item["id"]: item.get("name") for item in devices}
     ids = [item["id"] for item in devices]
-    placeholders = ",".join("?" for _ in ids)
     try:
         uri = Path(queries_path).resolve().as_uri()
         separator = "&" if "?" in uri else "?"
@@ -1768,51 +1922,74 @@ def _derive_state_events(queries_path, devices, start, end) -> list[dict[str, An
                              timeout=10, check_same_thread=False)
         db.row_factory = sqlite3.Row
     except (OSError, sqlite3.Error):
-        return []
+        return ([], False) if with_status else []
     events: list[dict[str, Any]] = []
+    truncated = False
     try:
         for device_id in ids:
-            rows = db.execute(
-                """WITH state_rows AS (
-                     SELECT m.measurement_id,m.cycle_id,m.response_received_at,
-                            m.value,m.raw_words_json,m.catalogue_id,
-                            m.catalogue_version,m.semantic_status,
-                            LAG(m.value) OVER (
-                              ORDER BY m.response_received_at,m.measurement_id
-                            ) AS previous_value,
-                            LAG(m.measurement_id) OVER (
-                              ORDER BY m.response_received_at,m.measurement_id
-                            ) AS previous_measurement_id,
-                            LAG(m.cycle_id) OVER (
-                              ORDER BY m.response_received_at,m.measurement_id
-                            ) AS previous_cycle_id,
-                            LAG(m.raw_words_json) OVER (
-                              ORDER BY m.response_received_at,m.measurement_id
-                            ) AS previous_raw_words_json
-                     FROM measurements m
-                     JOIN cycles c ON c.cycle_id=m.cycle_id
-                     WHERE m.device_id=? AND m.name='inverter_operating_state'
-                       AND c.completed_at IS NOT NULL
-                   )
-                   SELECT * FROM state_rows
-                   WHERE previous_value IS NOT NULL AND value IS NOT NULL
-                     AND value != previous_value
-                     AND (? IS NULL OR response_received_at>=?)
-                     AND (? IS NULL OR response_received_at<=?)
-                   ORDER BY response_received_at,measurement_id
-                   LIMIT ?""",
-                (device_id, start, start, end, end, STATE_QUERY_LIMIT)).fetchall()
+            try:
+                rows = db.execute(
+                    """SELECT m.measurement_id,m.cycle_id,m.response_received_at,
+                              m.value,m.raw_words_json,m.catalogue_id,
+                              m.catalogue_version,m.semantic_status
+                       FROM measurements m
+                       JOIN cycles c ON c.cycle_id=m.cycle_id
+                       WHERE m.device_id=?
+                         AND m.name='inverter_operating_state'
+                         AND c.completed_at IS NOT NULL
+                         AND (? IS NULL OR m.response_received_at>=?)
+                         AND (? IS NULL OR m.response_received_at<=?)
+                       ORDER BY m.response_received_at DESC,m.measurement_id DESC
+                       LIMIT ?""",
+                    (device_id, start, start, end, end,
+                     STATE_QUERY_LIMIT + 1)).fetchall()
+            except sqlite3.Error:
+                continue
+            if len(rows) > STATE_QUERY_LIMIT:
+                truncated = True
+                rows = rows[:STATE_QUERY_LIMIT]
+            if not rows:
+                continue
+            rows = list(reversed(rows))
+            first = rows[0]
+            previous_row = db.execute(
+                """SELECT m.measurement_id,m.cycle_id,m.response_received_at,
+                          m.value,m.raw_words_json
+                   FROM measurements m
+                   JOIN cycles c ON c.cycle_id=m.cycle_id
+                   WHERE m.device_id=?
+                     AND m.name='inverter_operating_state'
+                     AND c.completed_at IS NOT NULL
+                     AND (m.response_received_at<? OR
+                          (m.response_received_at=? AND m.measurement_id<?))
+                   ORDER BY m.response_received_at DESC,m.measurement_id DESC
+                   LIMIT 1""",
+                (device_id, first["response_received_at"],
+                 first["response_received_at"],
+                 first["measurement_id"])).fetchone()
             for row in rows:
-                item = dict(row)
-                item["raw_words"] = _load_json(item.get("raw_words_json"), []) or []
-                item["previous_raw_words"] = _load_json(
-                    item.get("previous_raw_words_json"), []) or []
-                events.append(_state_event(device_id, names.get(device_id), item))
+                if previous_row is not None:
+                    previous_value = previous_row["value"]
+                    if (previous_value is not None and row["value"] is not None
+                            and row["value"] != previous_value):
+                        item = dict(row)
+                        item["raw_words"] = _load_json(
+                            item.get("raw_words_json"), []) or []
+                        item["previous_value"] = previous_value
+                        item["previous_measurement_id"] = previous_row["measurement_id"]
+                        item["previous_cycle_id"] = previous_row["cycle_id"]
+                        item["previous_response_received_at"] = \
+                            previous_row["response_received_at"]
+                        item["previous_raw_words"] = _load_json(
+                            previous_row["raw_words_json"], []) or []
+                        events.append(_state_event(
+                            device_id, names.get(device_id), item))
+                previous_row = row
     except sqlite3.Error:
         pass
     finally:
         db.close()
-    return events
+    return (events, truncated) if with_status else events
 
 
 CONFIG_PARAMETER_SPECS = {
@@ -1901,9 +2078,10 @@ def _extract_aux_value(parameter_id: str, value: Any) -> Any:
     return value
 
 
-def _derive_config_events(queries_path, devices, start, end) -> list[dict[str, Any]]:
+def _derive_config_events(queries_path, devices, start, end,
+                          *, with_status: bool = False):
     if not queries_path or not Path(queries_path).is_file() or not devices:
-        return []
+        return ([], False) if with_status else []
     names = {item["id"]: item.get("name") for item in devices}
     ids = [item["id"] for item in devices]
     placeholders = ",".join("?" for _ in ids)
@@ -1916,8 +2094,9 @@ def _derive_config_events(queries_path, devices, start, end) -> list[dict[str, A
                              timeout=10, check_same_thread=False)
         db.row_factory = sqlite3.Row
     except (OSError, sqlite3.Error):
-        return []
+        return ([], False) if with_status else []
     events: list[dict[str, Any]] = []
+    truncated = False
     try:
         rows = db.execute(
             f"""SELECT b.block_id,b.parameter_id,b.raw_words_json,s.device_id,
@@ -1930,13 +2109,56 @@ def _derive_config_events(queries_path, devices, start, end) -> list[dict[str, A
                   AND b.parameter_id IN ({param_placeholders})
                   AND b.outcome='success'
                   AND v.value_json IS NOT NULL
-                ORDER BY s.device_id,b.parameter_id,observed_at,b.block_id
-                LIMIT 6000""", (*ids, *params)).fetchall()
+                  AND (? IS NULL OR COALESCE(b.response_received_at,
+                       b.request_started_at)>=?)
+                  AND (? IS NULL OR COALESCE(b.response_received_at,
+                       b.request_started_at)<=?)
+                ORDER BY observed_at DESC,b.block_id DESC
+                LIMIT 6001""",
+            (*ids, *params, start, start, end, end)).fetchall()
+        if len(rows) > 6000:
+            truncated = True
+            rows = rows[:6000]
+        rows = [dict(row) for row in reversed(rows)]
+        boundary_rows = []
+        if rows:
+            boundary_at = start or rows[0]["observed_at"]
+            if boundary_at:
+                boundary_rows = [dict(row) for row in db.execute(
+                    f"""WITH ranked AS (
+                          SELECT b.block_id,b.parameter_id,b.raw_words_json,
+                                 s.device_id,
+                                 COALESCE(b.response_received_at,
+                                   b.request_started_at) AS observed_at,
+                                 v.value_json,s.snapshot_id,
+                                 ROW_NUMBER() OVER (
+                                   PARTITION BY s.device_id,b.parameter_id
+                                   ORDER BY COALESCE(b.response_received_at,
+                                     b.request_started_at) DESC,
+                                     b.block_id DESC) AS rn
+                          FROM auxiliary_snapshots s
+                          JOIN auxiliary_blocks b
+                            ON b.snapshot_id=s.snapshot_id
+                          JOIN auxiliary_values v ON v.block_id=b.block_id
+                          WHERE s.device_id IN ({placeholders})
+                            AND b.parameter_id IN ({param_placeholders})
+                            AND b.outcome='success'
+                            AND v.value_json IS NOT NULL
+                            AND COALESCE(b.response_received_at,
+                                 b.request_started_at)<?)
+                        SELECT * FROM ranked WHERE rn=1""",
+                    (*ids, *params, boundary_at)).fetchall()]
     except sqlite3.Error:
         rows = []
+        boundary_rows = []
     finally:
         db.close()
     previous_state: dict[tuple[str, str], Any] = {}
+    for row in boundary_rows:
+        parameter_id = row["parameter_id"]
+        key = (row["device_id"], parameter_id)
+        value = _load_json(row["value_json"], None)
+        previous_state[key] = _extract_aux_value(parameter_id, value)
     for row in rows:
         parameter_id = row["parameter_id"]
         spec = CONFIG_PARAMETER_SPECS[parameter_id]
@@ -1990,7 +2212,7 @@ def _derive_config_events(queries_path, devices, start, end) -> list[dict[str, A
                 }},
             ))
         previous_state[key] = extracted
-    return events
+    return (events, truncated) if with_status else events
 
 
 BMS_BLOCK_PARAMETERS = ("bms_realtime", "bms_alarms", "battery_current_limits")
@@ -2005,9 +2227,10 @@ def _extract_bms_fields(parameter_id: str, value: Any) -> dict[str, Any]:
     return {}
 
 
-def _derive_bms_events(queries_path, devices, start, end) -> list[dict[str, Any]]:
+def _derive_bms_events(queries_path, devices, start, end,
+                       *, with_status: bool = False):
     if not queries_path or not Path(queries_path).is_file() or not devices:
-        return []
+        return ([], False) if with_status else []
     names = {item["id"]: item.get("name") for item in devices}
     ids = [item["id"] for item in devices]
     placeholders = ",".join("?" for _ in ids)
@@ -2019,7 +2242,9 @@ def _derive_bms_events(queries_path, devices, start, end) -> list[dict[str, Any]
                              timeout=10, check_same_thread=False)
         db.row_factory = sqlite3.Row
     except (OSError, sqlite3.Error):
-        return []
+        return ([], False) if with_status else []
+    truncated = False
+    boundary_rows = []
     try:
         rows = db.execute(
             f"""SELECT b.block_id,b.parameter_id,b.outcome,b.error,b.raw_words_json,
@@ -2032,22 +2257,63 @@ def _derive_bms_events(queries_path, devices, start, end) -> list[dict[str, Any]
                 WHERE s.device_id IN ({placeholders})
                   AND (b.parameter_id IN ({params})
                        OR s.kind IN ('diagnostics_bms','diagnostics_battery_limits'))
-                ORDER BY s.device_id,b.parameter_id,b.block_id
-                LIMIT 6000""", (*ids, *BMS_BLOCK_PARAMETERS)).fetchall()
+                  AND (? IS NULL OR COALESCE(b.response_received_at,
+                       b.request_started_at)>=?)
+                  AND (? IS NULL OR COALESCE(b.response_received_at,
+                       b.request_started_at)<=?)
+                ORDER BY observed_at DESC,b.block_id DESC
+                LIMIT 6001""",
+            (*ids, *BMS_BLOCK_PARAMETERS, start, start, end, end)).fetchall()
+        if len(rows) > 6000:
+            truncated = True
+            rows = rows[:6000]
+        rows = [dict(row) for row in reversed(rows)]
+        if rows:
+            boundary_at = start or rows[0]["observed_at"]
+            if boundary_at:
+                boundary_rows = [dict(row) for row in db.execute(
+                    f"""WITH ranked AS (
+                          SELECT b.block_id,b.parameter_id,b.outcome,b.error,
+                                 b.raw_words_json,s.device_id,s.snapshot_id,
+                                 COALESCE(b.response_received_at,
+                                   b.request_started_at) AS observed_at,
+                                 v.value_json,
+                                 ROW_NUMBER() OVER (
+                                   PARTITION BY s.device_id,b.parameter_id
+                                   ORDER BY COALESCE(b.response_received_at,
+                                     b.request_started_at) DESC,
+                                     b.block_id DESC) AS rn
+                          FROM auxiliary_snapshots s
+                          JOIN auxiliary_blocks b
+                            ON b.snapshot_id=s.snapshot_id
+                          LEFT JOIN auxiliary_values v ON v.block_id=b.block_id
+                          WHERE s.device_id IN ({placeholders})
+                            AND (b.parameter_id IN ({params})
+                                 OR s.kind IN ('diagnostics_bms',
+                                     'diagnostics_battery_limits'))
+                            AND COALESCE(b.response_received_at,
+                                 b.request_started_at)<?)
+                        SELECT * FROM ranked WHERE rn=1""",
+                    (*ids, *BMS_BLOCK_PARAMETERS, boundary_at)).fetchall()]
     except sqlite3.Error:
         rows = []
+        boundary_rows = []
     finally:
         db.close()
+    for item in boundary_rows:
+        item["_boundary"] = True
     events: list[dict[str, Any]] = []
     comm_state: dict[tuple[str, str], str] = {}
     last_values: dict[tuple[str, str], dict[str, Any]] = {}
     last_limits: dict[str, dict[str, Any]] = {}
-    for row in rows:
+    for row in list(boundary_rows) + list(rows):
         device_id = row["device_id"]
         parameter_id = row["parameter_id"]
         observed_at = row["observed_at"]
-        in_window = ((start is None or (observed_at and observed_at >= start)) and
-                     (end is None or (observed_at and observed_at <= end)))
+        in_window = (
+            not row.get("_boundary") and
+            (start is None or (observed_at and observed_at >= start)) and
+            (end is None or (observed_at and observed_at <= end)))
         outcome = "success" if row["outcome"] == "success" else "failure"
         state_key = (device_id, parameter_id)
         previous_state = comm_state.get(state_key)
@@ -2200,7 +2466,7 @@ def _derive_bms_events(queries_path, devices, start, end) -> list[dict[str, Any]
                             "raw_words": _load_json(row["raw_words_json"], []) or [],
                         }))
             last_limits[device_id] = limits
-    return events
+    return (events, truncated) if with_status else events
 
 
 def _meter_session_events(runtime, devices, start, end) -> list[dict[str, Any]]:
@@ -2254,15 +2520,29 @@ def _meter_session_events(runtime, devices, start, end) -> list[dict[str, Any]]:
     return events
 
 
-def derive_observed_events(runtime, devices: list[dict[str, str]],
-                           start: str | None, end: str | None) -> list[dict[str, Any]]:
+def derive_observed_events_with_status(
+        runtime, devices: list[dict[str, str]],
+        start: str | None, end: str | None) -> tuple[list[dict[str, Any]], bool]:
     queries_path = getattr(getattr(runtime, "queries", None), "path", None)
     events: list[dict[str, Any]] = []
-    events.extend(_derive_state_events(queries_path, devices, start, end))
-    events.extend(_derive_fault_events(queries_path, devices, start, end))
-    events.extend(_derive_config_events(queries_path, devices, start, end))
-    events.extend(_derive_bms_events(queries_path, devices, start, end))
+    truncated = False
+    for derive, kwargs in (
+            (_derive_state_events, {}),
+            (_derive_fault_events, {}),
+            (_derive_config_events, {}),
+            (_derive_bms_events, {})):
+        items, was_truncated = derive(
+            queries_path, devices, start, end, with_status=True, **kwargs)
+        events.extend(items)
+        truncated = truncated or was_truncated
     events.extend(_meter_session_events(runtime, devices, start, end))
+    return events, truncated
+
+
+def derive_observed_events(runtime, devices: list[dict[str, str]],
+                           start: str | None, end: str | None) -> list[dict[str, Any]]:
+    events, _truncated = derive_observed_events_with_status(
+        runtime, devices, start, end)
     return events
 
 
@@ -2389,34 +2669,6 @@ def collect_events(runtime, *, device_ids: list[str] | None = None,
         device_scope = None
         system_only = False
 
-    events_by_id: dict[str, dict[str, Any]] = {}
-    truncated = False
-    service = getattr(runtime, "system_log", None)
-    store_path = getattr(service, "path", None)
-    if store_path and Path(store_path).is_file():
-        try:
-            store = SystemLogStore(store_path, read_only=True)
-            try:
-                persisted, persisted_truncated = store.list_events(
-                    start=start, end=end,
-                    device_ids=None if device_scope is None else device_scope,
-                    limit=MAX_SCAN_EVENTS)
-                truncated = truncated or persisted_truncated
-                for event in persisted:
-                    events_by_id[event["event_id"]] = event
-            finally:
-                store.close()
-        except (sqlite3.Error, OSError):
-            truncated = True
-    audit_events = _load_audit_events(runtime, selected_devices, start, end)
-    for event in audit_events:
-        events_by_id.setdefault(event["event_id"], event)
-    derived = derive_observed_events(runtime, selected_devices, start, end)
-    if len(derived) >= 2000:
-        truncated = True
-    for event in derived:
-        events_by_id.setdefault(event["event_id"], event)
-
     severity_filter = {normalize_severity(item) for item in _split_filter(severity)}
     if min_severity:
         minimum = normalize_severity(min_severity)
@@ -2426,36 +2678,83 @@ def collect_events(runtime, *, device_ids: list[str] | None = None,
     categories_filter = set(_split_filter(category))
     sources_filter = {item.lower() for item in _split_filter(source)}
     search_text = (search or "").strip().lower() or None
-    if session_id:
-        events_by_id = {key: value for key, value in events_by_id.items()
-                        if value.get("session_id") == session_id}
-    events = [event for event in events_by_id.values()
-              if _matches(event, device_ids=device_scope, system_only=system_only,
-                          severities=severity_filter, categories=categories_filter,
-                          sources=sources_filter, search=search_text)]
+    descending = str(order or "desc").lower() != "asc"
+
+    events_by_id: dict[str, dict[str, Any]] = {}
+    persisted_ids: set[str] = set()
+    persisted_count = 0
+    truncated = False
+    service = getattr(runtime, "system_log", None)
+    store_path = getattr(service, "path", None)
+    if store_path and Path(store_path).is_file():
+        try:
+            store = SystemLogStore(store_path, read_only=True)
+            try:
+                store_device_ids = ([] if system_only else device_scope)
+                filter_kwargs = dict(
+                    start=start, end=end, device_ids=store_device_ids,
+                    severities=sorted(severity_filter),
+                    categories=sorted(categories_filter),
+                    sources=sorted(sources_filter), search=search_text,
+                    session_id=session_id, before=before,
+                    before_event_id=before_event_id, after=after,
+                    after_event_id=after_event_id)
+                persisted, persisted_truncated = store.list_events(
+                    **filter_kwargs, limit=MAX_SCAN_EVENTS,
+                    order="asc" if not descending else "desc")
+                persisted_count = store.count_events(**filter_kwargs)
+                truncated = truncated or persisted_truncated
+                for event in persisted:
+                    persisted_ids.add(event["event_id"])
+                    events_by_id[event["event_id"]] = event
+            finally:
+                store.close()
+        except (sqlite3.Error, OSError):
+            truncated = True
+    audit_events = _load_audit_events(runtime, selected_devices, start, end)
+    for event in audit_events:
+        if event["event_id"] not in persisted_ids:
+            events_by_id.setdefault(event["event_id"], event)
+    derived, derived_truncated = derive_observed_events_with_status(
+        runtime, selected_devices, start, end)
+    truncated = truncated or derived_truncated
+    for event in derived:
+        if event["event_id"] not in persisted_ids:
+            events_by_id.setdefault(event["event_id"], event)
+
     start_ts = parse_timestamp(start) if start else None
     end_ts = parse_timestamp(end) if end else None
-    if start_ts is not None:
-        events = [e for e in events
-                  if parse_timestamp(e.get("timestamp_utc")) is not None and
-                  parse_timestamp(e.get("timestamp_utc")) >= start_ts]
-    if end_ts is not None:
-        events = [e for e in events
-                  if parse_timestamp(e.get("timestamp_utc")) is not None and
-                  parse_timestamp(e.get("timestamp_utc")) <= end_ts]
-    if before or after:
-        events.sort(key=_sort_key)
-        if before:
-            cursor = _sort_key({"timestamp_utc": before,
+    before_cursor = (_sort_key({"timestamp_utc": before,
                                 "event_id": before_event_id or ""})
-            events = [e for e in events if _sort_key(e) < cursor]
-        if after:
-            cursor = _sort_key({"timestamp_utc": after,
-                                "event_id": after_event_id or ""})
-            events = [e for e in events if _sort_key(e) > cursor]
-    descending = str(order or "desc").lower() != "asc"
+                     if before else None)
+    after_cursor = (_sort_key({"timestamp_utc": after,
+                               "event_id": after_event_id or ""})
+                    if after else None)
+
+    def in_scope(event: Mapping[str, Any]) -> bool:
+        if session_id and event.get("session_id") != session_id:
+            return False
+        if not _matches(event, device_ids=device_scope, system_only=system_only,
+                        severities=severity_filter, categories=categories_filter,
+                        sources=sources_filter, search=search_text):
+            return False
+        event_ts = parse_timestamp(event.get("timestamp_utc"))
+        if start_ts is not None and (event_ts is None or event_ts < start_ts):
+            return False
+        if end_ts is not None and (event_ts is None or event_ts > end_ts):
+            return False
+        key = _sort_key(event)
+        if before_cursor is not None and not key < before_cursor:
+            return False
+        if after_cursor is not None and not key > after_cursor:
+            return False
+        return True
+
+    events = [event for event in events_by_id.values() if in_scope(event)]
+    extra_count = sum(1 for event in events
+                      if event.get("event_id") not in persisted_ids)
+    total = persisted_count + extra_count if persisted_count or persisted_ids else len(events)
     events.sort(key=_sort_key, reverse=descending)
-    total = len(events)
     page_size_value = max(1, min(int(page_size or DEFAULT_PAGE_SIZE), MAX_PAGE_SIZE))
     page_value = max(1, int(page or 1))
     if before or after:
@@ -2467,6 +2766,10 @@ def collect_events(runtime, *, device_ids: list[str] | None = None,
             raise ValueError(
                 f"Export exceeds bounded limit of {MAX_EXPORT_EVENTS} events; "
                 "narrow the filters or time range")
+        if truncated:
+            raise ValueError(
+                "Export history is truncated by the bounded scan; narrow the "
+                "filters or time range")
         page_events = events[:MAX_EXPORT_EVENTS]
         total_pages = 1 if total else 0
     else:

@@ -890,6 +890,57 @@ def test_system_log_large_history_pagination_is_bounded(tmp_path):
     asyncio.run(run())
 
 
+def test_system_log_filtered_queries_count_beyond_scan_bound(tmp_path, monkeypatch):
+    app, home, lab, production = _service(tmp_path)
+    runtime = app[RUNTIME]
+    store = SystemLogStore(runtime.system_log.path)
+    base = datetime.now(timezone.utc) - timedelta(hours=2)
+    try:
+        for index in range(60):
+            store.append_event(make_event(
+                event_type=f"bounded_{index}",
+                message=f"Bounded event {index}",
+                category="communication" if index < 5 else "system",
+                severity="WARNING" if index < 5 else "INFO",
+                source="Application",
+                device_id=None if index % 3 else home.id,
+                timestamp_utc=(base + timedelta(seconds=index)).isoformat()))
+    finally:
+        store.close()
+    monkeypatch.setattr(system_log, "MAX_SCAN_EVENTS", 10)
+
+    async def run():
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            filtered = await (await client.get(
+                "/api/v1/system-log", params={
+                    "severity": "WARNING", "page_size": 50})).json()
+            # Oldest matching WARNING events are outside the newest scan bound
+            # but SQL filtering/counting still finds exactly them.
+            assert filtered["total"] == 5
+            assert len(filtered["events"]) == 5
+            assert filtered["history_truncated"] is False
+            assert all(item["severity"] == "WARNING" for item in filtered["events"])
+            unfiltered = await (await client.get(
+                "/api/v1/system-log", params={"page_size": 10})).json()
+            assert unfiltered["pagination"]["total"] >= 60
+            assert unfiltered["history_truncated"] is True
+            export = await client.get("/api/v1/system-log", params={
+                "format": "jsonl"})
+            assert export.status == 400
+            subset = await client.get("/api/v1/system-log", params={
+                "severity": "WARNING", "format": "jsonl"})
+            assert subset.status == 200
+            records = [json.loads(line) for line in
+                       (await subset.text()).splitlines() if line]
+            assert len(records) == 5
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
 def test_system_log_worker_logging_retention_failure_and_authorization_events(tmp_path, monkeypatch):
     import logging
     app, home, lab, production = _service(tmp_path)
