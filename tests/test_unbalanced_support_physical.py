@@ -4159,6 +4159,184 @@ def _recovery_service(tmp_path, *, max_commands=6,
     }
 
 
+def _prepare_mode_apply_for_dispatch(service):
+    manager = service["manager"]
+    home = service["home"]
+    production = service["production"]
+    _refresh_telemetry_timestamps(production, home.id)
+    started = manager.request_session(
+        home.id, {"operator": "test-op", "experiment_id": "h1-dispatch"})
+    assert started["request_status"] == "success", started
+    _refresh_telemetry_timestamps(production, home.id)
+    proposed = manager.propose(
+        home.id, {"values": {"energy_storage_mode": 3}})
+    assert proposed["request_status"] == "success", proposed
+    reviewed = manager.review(home.id, {})
+    assert reviewed["request_status"] == "success", reviewed
+    assert reviewed["review"]["executable"] is True, reviewed
+    return started
+
+
+@pytest.mark.parametrize("mutation", [
+    "expired", "revoked", "replaced", "rewritten_same_id",
+])
+def test_dispatch_revalidation_refuses_authorization_mutated_during_preflight(
+        tmp_path, mutation):
+    service = _recovery_service(
+        tmp_path, max_commands=6, max_session_duration_s=600)
+    manager = service["manager"]
+    home = service["home"]
+    auth_path = service["auth_path"]
+    fake_client = service["fake_client"]
+    _prepare_mode_apply_for_dispatch(service)
+    original_preflight = manager._physical_preflight
+    mutated = {"done": False}
+
+    def slow_preflight(*args, **kwargs):
+        result = original_preflight(*args, **kwargs)
+        if not mutated["done"]:
+            mutated["done"] = True
+            data = json.loads(auth_path.read_text())
+            now = datetime.now(timezone.utc)
+            if mutation == "expired":
+                data["issued_at"] = (now - timedelta(minutes=20)).isoformat()
+                data["expires_at"] = (now - timedelta(minutes=10)).isoformat()
+            elif mutation == "revoked":
+                data["revoked"] = True
+            elif mutation == "replaced":
+                data["authorization_id"] = "replacement-authorization"
+            else:
+                data["max_commands"] = 5
+            auth_path.write_text(json.dumps(data))
+            auth_path.chmod(0o600)
+        return result
+
+    manager._physical_preflight = slow_preflight
+    outcome = manager.apply(home.id, {"recovery_wait_s": 0})
+    assert mutated["done"] is True
+    assert outcome["request_status"] == "failure", outcome
+    assert outcome["status"] == "REFUSED_AUTHORIZATION_INVALID"
+    assert outcome["error_category"] == "physical_authorization_rejected"
+    assert outcome["executed"] is False
+    assert outcome["physical_transmission"] is False
+    assert fake_client.writes == []
+    codes = {item.get("code") for item in outcome["blockers"]}
+    if mutation in ("expired", "revoked"):
+        assert "physical_authorization_invalid" in codes
+    else:
+        assert "physical_authorization_changed" in codes
+    with manager._lock:
+        session = manager._sessions.get(home.id)
+        if session is not None:
+            execution = session.get("physical_execution") or {}
+            assert execution.get("command_count", 0) == 0
+
+
+@pytest.mark.parametrize("scenario", [
+    "fresh_command_count", "session_duration", "time_reserve",
+    "command_reserve", "session_identity",
+])
+def test_dispatch_revalidation_uses_fresh_session_state_and_reserve(
+        tmp_path, scenario):
+    max_commands = 2 if scenario == "command_reserve" else 6
+    service = _recovery_service(
+        tmp_path, max_commands=max_commands, max_session_duration_s=600)
+    manager = service["manager"]
+    home = service["home"]
+    production = service["production"]
+    fake_client = service["fake_client"]
+    _prepare_mode_apply_for_dispatch(service)
+    original_preflight = manager._physical_preflight
+    mutated = {"done": False}
+
+    def slow_preflight(*args, **kwargs):
+        result = original_preflight(*args, **kwargs)
+        if not mutated["done"]:
+            mutated["done"] = True
+            with manager._lock:
+                session = manager._sessions.get(home.id)
+                if scenario == "session_identity":
+                    manager._sessions.pop(home.id, None)
+                elif scenario == "fresh_command_count":
+                    session["physical_execution"]["command_count"] = 5
+                elif scenario == "session_duration":
+                    session["physical_execution"]["started_at"] = (
+                        datetime.now(timezone.utc) -
+                        timedelta(seconds=700)).isoformat()
+                elif scenario == "time_reserve":
+                    session["physical_execution"]["started_at"] = (
+                        datetime.now(timezone.utc) -
+                        timedelta(seconds=590)).isoformat()
+                elif scenario == "command_reserve":
+                    session["current_verified"] = {
+                        **dict(session["original"]),
+                        "energy_storage_mode": 3,
+                        "gdes_w": 100}
+        return result
+
+    manager._physical_preflight = slow_preflight
+    outcome = manager.apply(home.id, {"recovery_wait_s": 0})
+    assert mutated["done"] is True
+    assert outcome["request_status"] == "failure", outcome
+    assert outcome["executed"] is False
+    assert outcome["physical_transmission"] is False
+    assert fake_client.writes == []
+    expected_status = {
+        "fresh_command_count": "REFUSED_RESTORATION_BUDGET_RESERVED",
+        "session_duration": "REFUSED_SESSION_DURATION_EXCEEDED",
+        "time_reserve": "REFUSED_RESTORATION_TIME_RESERVED",
+        "command_reserve": "REFUSED_RESTORATION_BUDGET_RESERVED",
+        "session_identity": "REFUSED_SESSION_IDENTITY_CHANGED",
+    }[scenario]
+    assert outcome["status"] == expected_status, outcome
+    if scenario == "session_identity":
+        assert outcome["error_category"] == "session_or_control_error"
+        assert any(item.get("code") == "session_identity_changed"
+                   for item in outcome["blockers"])
+    else:
+        assert outcome["error_category"] == "physical_authorization_rejected"
+        if scenario == "fresh_command_count":
+            assert any(
+                "1 restoration write(s) reserved" in str(item.get("detail"))
+                for item in outcome["blockers"])
+
+
+def test_dispatch_revalidation_checks_fresh_command_budget_during_restore(
+        tmp_path):
+    service = _recovery_service(
+        tmp_path, max_commands=6, max_session_duration_s=600)
+    manager = service["manager"]
+    home = service["home"]
+    fake_client = service["fake_client"]
+    _prepare_mode_apply_for_dispatch(service)
+    applied = manager.apply(home.id, {"recovery_wait_s": 0})
+    assert applied["request_status"] == "success", applied
+    assert fake_client.writes == [(0x1110, [3])]
+    original_preflight = manager._physical_preflight
+    mutated = {"done": False}
+
+    def slow_preflight(*args, **kwargs):
+        result = original_preflight(*args, **kwargs)
+        if not mutated["done"]:
+            mutated["done"] = True
+            with manager._lock:
+                manager._sessions[home.id]["physical_execution"][
+                    "command_count"] = 6
+        return result
+
+    manager._physical_preflight = slow_preflight
+    restored = manager.restore(home.id, {"recovery_wait_s": 0})
+    assert mutated["done"] is True
+    assert restored["request_status"] == "failure", restored
+    steps = restored.get("restoration_steps") or []
+    assert steps and steps[0]["status"] == "REFUSED_COMMAND_BUDGET_EXHAUSTED"
+    assert steps[0]["physical_transmission"] is False
+    assert fake_client.writes == [(0x1110, [3])]
+    with manager._lock:
+        assert manager._sessions[home.id]["physical_execution"][
+            "command_count"] == 6
+
+
 async def _apply_recovery_changes(client, home):
     _refresh_telemetry_timestamps(
         client.server.app[RUNTIME].queries.path, home.id)

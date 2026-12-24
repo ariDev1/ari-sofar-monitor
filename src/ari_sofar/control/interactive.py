@@ -10198,6 +10198,8 @@ class InteractiveControlManager:
         timing: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         requested_at = iso_now()
+        initial_session_id = session.get("session_id")
+        initial_audit_session_id = session.get("audit_session_id")
         if register_address is not None:
             register = register_address
         elif authorization is not None:
@@ -10411,6 +10413,130 @@ class InteractiveControlManager:
             })
             return result
 
+        def authorization_mismatch(
+                candidate, *, current_verified_snapshot, original_snapshot):
+            if candidate.purpose != "restore_only":
+                session_policy = _session_experimental_policy(session)
+                auth_policy = normalize_experimental_policy(
+                    candidate.experimental_policy,
+                    default=DEFAULT_EXPERIMENTAL_POLICY)
+                if session_policy != auth_policy:
+                    return (
+                        "REFUSED_AUTHORIZATION_INVALID",
+                        "physical_authorization_rejected",
+                        "Session experimental policy does not match the active physical authorization",
+                        [{
+                            "code": "experimental_policy_mismatch",
+                            "detail": (
+                                f"session policy {session_policy!r} != authorization "
+                                f"policy {auth_policy!r}; finish and start a new "
+                                "session with matching authorization")}])
+            if candidate.purpose == "restore_only":
+                if (action != "restore" or
+                        candidate.recovery_session_id != session.get("session_id") or
+                        candidate.recovery_snapshot_sha256 !=
+                        session.get("snapshot_integrity_sha256") or
+                        candidate.recovery_original != _session_restoration_exact(
+                            session)):
+                    return (
+                        "REFUSED_AUTHORIZATION_INVALID",
+                        "physical_authorization_rejected",
+                        "Restoration-only authorization cannot execute experimental changes",
+                        [{"code": "restoration_only_scope_mismatch",
+                          "detail": "Immutable session/original mismatch"}])
+                if register == OPERATING_MODE_REGISTER_ADDRESS:
+                    expected = candidate.recovery_original[
+                        "energy_storage_mode"]
+                elif is_remote_power:
+                    expected = {
+                        field: candidate.recovery_original.get(field)
+                        for field in REMOTE_POWER_KEYS}
+                elif is_feed_in_limit:
+                    expected = {
+                        field: candidate.recovery_original.get(field)
+                        for field in FEED_IN_LIMIT_FIELDS}
+                elif is_peak_shaving:
+                    expected = {
+                        field: candidate.recovery_original.get(field)
+                        for field in PEAK_SHAVING_KEYS}
+                elif is_remote_on_off:
+                    expected = candidate.recovery_original.get(
+                        REMOTE_ON_OFF_FIELD)
+                elif register == COMMAND_REGISTER_ADDRESS and not is_block:
+                    expected = candidate.recovery_original.get(
+                        "unbalanced_support")
+                else:
+                    expected = {field: candidate.recovery_original[field]
+                                for field in block_fields}
+                temporary_passive_restore = bool(
+                    register == OPERATING_MODE_REGISTER_ADDRESS and
+                    action == "restore" and expected != 3 and
+                    proposed_value == 3 and
+                    current_verified_snapshot.get("energy_storage_mode") != 3 and
+                    any(current_verified_snapshot.get(field) !=
+                        candidate.recovery_original.get(field)
+                        for field in PASSIVE_EXTENDED_FIELDS))
+                if proposed_value != expected and not temporary_passive_restore:
+                    return (
+                        "REFUSED_AUTHORIZATION_INVALID",
+                        "physical_authorization_rejected",
+                        "Restoration-only authorization permits captured original values only",
+                        [{"code": "restoration_only_value_mismatch",
+                          "detail": "Proposed value differs from captured original"}])
+            scope = (candidate.scope_for(register, width)
+                     if is_block else None)
+            if is_schedule:
+                expected_kind = ("passive_schedule_extended"
+                                 if extended_schedule else "passive_schedule")
+                scope_ok = bool(scope is not None and
+                                scope.kind == expected_kind)
+            elif is_remote_power:
+                scope_ok = bool(
+                    scope is not None and
+                    scope.kind == "remote_power_block" and
+                    scope.validate_remote_power_values(proposed_value)[0])
+            elif is_feed_in_limit:
+                scope_ok = bool(
+                    scope is not None and
+                    scope.kind == "feed_in_limit" and
+                    scope.validate_feed_in_limit_values(proposed_value)[0])
+            elif is_peak_shaving:
+                scope_ok = bool(
+                    scope is not None and
+                    scope.kind == "peak_shaving_thresholds" and
+                    scope.validate_peak_shaving_scope_values(proposed_value)[0] and
+                    peak_shaving_values_in_manufacturer_range(proposed_value))
+            elif is_remote_on_off:
+                remote_on_off_scope = candidate.scope_for(
+                    REMOTE_ON_OFF_ADDRESS, REMOTE_ON_OFF_WIDTH)
+                scope_ok = bool(
+                    candidate.has_scope(
+                        REMOTE_ON_OFF_ADDRESS, REMOTE_ON_OFF_WIDTH,
+                        REMOTE_ON_OFF_ALLOWED_VALUES) and
+                    validate_remote_on_off_value(proposed_value)[0] and
+                    remote_on_off_scope is not None and
+                    remote_on_off_scope.kind == "remote_on_off")
+            elif is_operating_mode:
+                scope_ok, _mode_scope_reason = (
+                    _authorization_operating_mode_scope_ok(
+                        candidate, device_modes=device_mode_values,
+                        original_mode=original_snapshot.get(
+                            "energy_storage_mode"),
+                        current_mode=current_verified_snapshot.get(
+                            "energy_storage_mode"),
+                        proposed_mode=proposed_value))
+            else:
+                scope_ok = candidate.has_scope(
+                    register, width, allowed_values)
+            if not scope_ok:
+                return (
+                    "REFUSED_AUTHORIZATION_INVALID",
+                    "physical_authorization_rejected",
+                    f"Active authorization scope does not match command {register_hex}/{width}",
+                    [{"code": "physical_authorization_scope_mismatch",
+                      "detail": "Authorization register/value scope mismatch"}])
+            return None
+
         if authorization is None:
             return refused(
                 "REFUSED_PRECONDITIONS_NOT_SATISFIED",
@@ -10435,7 +10561,9 @@ class InteractiveControlManager:
                 "REFUSED_AUTHORIZATION_INVALID",
                 "physical_authorization_rejected", str(exc),
                 blockers=[{"code": "physical_authorization_invalid", "detail": str(exc)}])
-        if reloaded is None or reloaded.authorization_id != authorization.authorization_id:
+        if (reloaded is None or
+                reloaded.authorization_id != authorization.authorization_id or
+                reloaded != authorization):
             return refused(
                 "REFUSED_AUTHORIZATION_INVALID",
                 "physical_authorization_rejected",
@@ -10443,113 +10571,12 @@ class InteractiveControlManager:
                 blockers=[{"code": "physical_authorization_changed",
                            "detail": "Authorization must remain unchanged for the session"}])
         authorization = reloaded
-        if authorization.purpose != "restore_only":
-            session_policy = _session_experimental_policy(session)
-            auth_policy = normalize_experimental_policy(
-                authorization.experimental_policy,
-                default=DEFAULT_EXPERIMENTAL_POLICY)
-            if session_policy != auth_policy:
-                return refused(
-                    "REFUSED_AUTHORIZATION_INVALID",
-                    "physical_authorization_rejected",
-                    "Session experimental policy does not match the active physical authorization",
-                    blockers=[{
-                        "code": "experimental_policy_mismatch",
-                        "detail": (
-                            f"session policy {session_policy!r} != authorization "
-                            f"policy {auth_policy!r}; finish and start a new "
-                            "session with matching authorization")}])
-        if authorization.purpose == "restore_only":
-            if (action != "restore" or
-                    authorization.recovery_session_id != session.get("session_id") or
-                    authorization.recovery_snapshot_sha256 !=
-                    session.get("snapshot_integrity_sha256") or
-                    authorization.recovery_original != _session_restoration_exact(
-                        session)):
-                return refused(
-                    "REFUSED_AUTHORIZATION_INVALID", "physical_authorization_rejected",
-                    "Restoration-only authorization cannot execute experimental changes",
-                    blockers=[{"code": "restoration_only_scope_mismatch",
-                               "detail": "Immutable session/original mismatch"}])
-            if register == OPERATING_MODE_REGISTER_ADDRESS:
-                expected = authorization.recovery_original["energy_storage_mode"]
-            elif is_remote_power:
-                expected = {
-                    field: authorization.recovery_original.get(field)
-                    for field in REMOTE_POWER_KEYS}
-            elif is_feed_in_limit:
-                expected = {
-                    field: authorization.recovery_original.get(field)
-                    for field in FEED_IN_LIMIT_FIELDS}
-            elif is_peak_shaving:
-                expected = {
-                    field: authorization.recovery_original.get(field)
-                    for field in PEAK_SHAVING_KEYS}
-            elif is_remote_on_off:
-                expected = authorization.recovery_original.get(
-                    REMOTE_ON_OFF_FIELD)
-            elif register == COMMAND_REGISTER_ADDRESS and not is_block:
-                expected = authorization.recovery_original.get(
-                    "unbalanced_support")
-            else:
-                expected = {field: authorization.recovery_original[field]
-                            for field in block_fields}
-            temporary_passive_restore = bool(
-                register == OPERATING_MODE_REGISTER_ADDRESS and
-                action == "restore" and expected != 3 and proposed_value == 3 and
-                current_verified.get("energy_storage_mode") != 3 and
-                any(current_verified.get(field) != authorization.recovery_original.get(field)
-                    for field in PASSIVE_EXTENDED_FIELDS))
-            if proposed_value != expected and not temporary_passive_restore:
-                return refused(
-                    "REFUSED_AUTHORIZATION_INVALID", "physical_authorization_rejected",
-                    "Restoration-only authorization permits captured original values only",
-                    blockers=[{"code": "restoration_only_value_mismatch",
-                               "detail": "Proposed value differs from captured original"}])
-        scope = (authorization.scope_for(register, width)
-                 if is_block else None)
-        if is_schedule:
-            expected_kind = ("passive_schedule_extended" if extended_schedule
-                             else "passive_schedule")
-            scope_ok = bool(scope is not None and scope.kind == expected_kind)
-        elif is_remote_power:
-            scope_ok = bool(
-                scope is not None and scope.kind == "remote_power_block" and
-                scope.validate_remote_power_values(proposed_value)[0])
-        elif is_feed_in_limit:
-            scope_ok = bool(
-                scope is not None and scope.kind == "feed_in_limit" and
-                scope.validate_feed_in_limit_values(proposed_value)[0])
-        elif is_peak_shaving:
-            scope_ok = bool(
-                scope is not None and
-                scope.kind == "peak_shaving_thresholds" and
-                scope.validate_peak_shaving_scope_values(proposed_value)[0] and
-                peak_shaving_values_in_manufacturer_range(proposed_value))
-        elif is_remote_on_off:
-            remote_on_off_scope = authorization.scope_for(
-                REMOTE_ON_OFF_ADDRESS, REMOTE_ON_OFF_WIDTH)
-            scope_ok = bool(
-                authorization.has_scope(
-                    REMOTE_ON_OFF_ADDRESS, REMOTE_ON_OFF_WIDTH,
-                    REMOTE_ON_OFF_ALLOWED_VALUES) and
-                validate_remote_on_off_value(proposed_value)[0] and
-                remote_on_off_scope is not None and
-                remote_on_off_scope.kind == "remote_on_off")
-        elif is_operating_mode:
-            scope_ok, _mode_scope_reason = _authorization_operating_mode_scope_ok(
-                authorization, device_modes=device_mode_values,
-                original_mode=original_value, current_mode=current_value,
-                proposed_mode=proposed_value)
-        else:
-            scope_ok = authorization.has_scope(register, width, allowed_values)
-        if not scope_ok:
-            return refused(
-                "REFUSED_AUTHORIZATION_INVALID",
-                "physical_authorization_rejected",
-                f"Active authorization scope does not match command {register_hex}/{width}",
-                blockers=[{"code": "physical_authorization_scope_mismatch",
-                           "detail": "Authorization register/value scope mismatch"}])
+        mismatch = authorization_mismatch(
+            authorization, current_verified_snapshot=current_verified,
+            original_snapshot=original_snapshot)
+        if mismatch is not None:
+            status, category, message, blockers = mismatch
+            return refused(status, category, message, blockers=blockers)
         gateway_command_id = (
             "passive_schedule_extended"
             if is_schedule and extended_schedule else
@@ -11184,6 +11211,176 @@ class InteractiveControlManager:
         progress.stage("Capturing pre-write telemetry")
         live_attempt = _live_payload(self.runtime, device)
         attempt_before = self._electrical_snapshot(live_attempt)
+
+        # Dispatch boundary: revalidate the on-disk authorization, session
+        # identity and fresh execution/expiry/restoration reserve immediately
+        # before the write is admitted. The count increment is atomic with
+        # this validation so a slow preflight cannot stale-admit a write.
+        progress.stage("Revalidating authorization")
+        try:
+            dispatch_authorization = load_physical_command_authorization(
+                authorization_path_for(device.id,
+                                       self.physical_authorization_path),
+                expected_device_id=device.id,
+                expected_firmware=_device_firmware(device),
+                expected_protocol_version=_device_protocol_version(device),
+                expected_gateway_channel=(
+                    str(getattr(device, "gateway_channel", "") or "") or None))
+        except PhysicalCommandError as exc:
+            release_gate()
+            return refused(
+                "REFUSED_AUTHORIZATION_INVALID",
+                "physical_authorization_rejected", str(exc),
+                blockers=[{"code": "physical_authorization_invalid",
+                           "detail": str(exc)}],
+                preflight=preflight,
+                extra={"recovery_wait": recovery_wait_info})
+        if (dispatch_authorization is None or
+                dispatch_authorization.authorization_id !=
+                authorization.authorization_id or
+                dispatch_authorization != authorization):
+            release_gate()
+            return refused(
+                "REFUSED_AUTHORIZATION_INVALID",
+                "physical_authorization_rejected",
+                "Physical authorization file changed or disappeared before transmission",
+                blockers=[{"code": "physical_authorization_changed",
+                           "detail": "Authorization must remain unchanged for the session"}],
+                preflight=preflight,
+                extra={"recovery_wait": recovery_wait_info})
+        dispatch_refusal = None
+        with self._lock:
+            active_session = self._sessions.get(device.id)
+            if (active_session is not session or
+                    session.get("session_id") != initial_session_id or
+                    session.get("audit_session_id") != initial_audit_session_id or
+                    session.get("device_id") != device.id or
+                    session.get("status") == "ended"):
+                dispatch_refusal = (
+                    "REFUSED_SESSION_IDENTITY_CHANGED",
+                    "session_or_control_error",
+                    "Active session changed or ended before physical transmission",
+                    [{"code": "session_identity_changed",
+                      "detail": ("The active session no longer matches the "
+                                 "session that prepared this command")}])
+            else:
+                execution_key = ("restoration_execution"
+                                 if dispatch_authorization.purpose ==
+                                 "restore_only" else "physical_execution")
+                dispatch_state = session.get(execution_key)
+                if (not isinstance(dispatch_state, Mapping) or
+                        dispatch_state.get("authorization_id") !=
+                        dispatch_authorization.authorization_id):
+                    dispatch_refusal = (
+                        "REFUSED_AUTHORIZATION_INVALID",
+                        "physical_authorization_rejected",
+                        "Active session is bound to a different physical authorization",
+                        [{"code": "physical_authorization_session_mismatch",
+                          "detail": "Request a new viewer session for a new authorization"}])
+                else:
+                    current_snapshot = dict(
+                        session.get("current_verified") or session["original"])
+                    original_snapshot_now = dict(session["original"])
+                    mismatch = authorization_mismatch(
+                        dispatch_authorization,
+                        current_verified_snapshot=current_snapshot,
+                        original_snapshot=original_snapshot_now)
+                    if mismatch is not None:
+                        dispatch_refusal = mismatch
+                    else:
+                        fresh_count = dispatch_state.get("command_count", 0)
+                        if (isinstance(fresh_count, bool) or
+                                not isinstance(fresh_count, int) or
+                                fresh_count < 0):
+                            dispatch_refusal = (
+                                "REFUSED_AUTHORIZATION_INVALID",
+                                "physical_authorization_rejected",
+                                "Physical command count state is invalid",
+                                [{"code": "physical_command_count_invalid",
+                                  "detail": "Execution state command_count is invalid"}])
+                        else:
+                            started_at = parse_timestamp(
+                                dispatch_state.get("started_at"))
+                            now_dispatch = datetime.now(timezone.utc)
+                            elapsed = (
+                                (now_dispatch - started_at).total_seconds()
+                                if started_at is not None else float("inf"))
+                            limit_commands = min(
+                                int(dispatch_authorization.max_commands),
+                                MAX_SESSION_COMMANDS)
+                            limit_duration = min(
+                                int(dispatch_authorization.max_session_duration_s),
+                                MAX_SESSION_DURATION_S)
+                            if action == "apply":
+                                projected = dict(current_snapshot)
+                                if is_block:
+                                    projected.update(proposed_value)
+                                elif register == OPERATING_MODE_REGISTER_ADDRESS:
+                                    projected["energy_storage_mode"] = proposed_value
+                                reserve = len(_restoration_step_kinds(
+                                    original_snapshot_now, projected,
+                                    peak_class_b_restore=_session_peak_shaving_class_b(
+                                        session)))
+                                if fresh_count + 1 + reserve > limit_commands:
+                                    dispatch_refusal = (
+                                        "REFUSED_RESTORATION_BUDGET_RESERVED",
+                                        "physical_authorization_rejected",
+                                        "Command would consume a physical write needed for restoration",
+                                        [{"code": "restoration_command_budget_reserved",
+                                          "detail": f"{reserve} restoration write(s) reserved"}])
+                            if (dispatch_refusal is None and
+                                    fresh_count >= limit_commands):
+                                dispatch_refusal = (
+                                    "REFUSED_COMMAND_BUDGET_EXHAUSTED",
+                                    "physical_authorization_rejected",
+                                    f"Physical command budget exhausted ({fresh_count}/{limit_commands})",
+                                    [{"code": "physical_command_budget_exhausted",
+                                      "detail": f"{fresh_count} of {limit_commands} commands used"}])
+                            if dispatch_refusal is None:
+                                restore_grace_s = (
+                                    RESTORATION_VALIDITY_ALLOWANCE_S
+                                    if action == "restore" and
+                                    dispatch_authorization.purpose !=
+                                    "restore_only" else 0.0)
+                                if elapsed > limit_duration + restore_grace_s:
+                                    dispatch_refusal = (
+                                        "REFUSED_SESSION_DURATION_EXCEEDED",
+                                        "physical_authorization_rejected",
+                                        "Physical session duration limit exceeded",
+                                        [{"code": "physical_session_duration_exceeded",
+                                          "detail": (
+                                              f"elapsed {elapsed:.1f}s > "
+                                              f"{limit_duration + restore_grace_s}s")}])
+                            if (dispatch_refusal is None and
+                                    action == "apply"):
+                                expires_at = parse_timestamp(
+                                    dispatch_authorization.expires_at)
+                                remaining_authorization = (
+                                    (expires_at - now_dispatch).total_seconds()
+                                    if expires_at is not None else 0.0)
+                                remaining_session = limit_duration - elapsed
+                                if (min(remaining_authorization, remaining_session)
+                                        <= RESTORATION_TIME_RESERVE_S):
+                                    dispatch_refusal = (
+                                        "REFUSED_RESTORATION_TIME_RESERVED",
+                                        "physical_authorization_rejected",
+                                        "Insufficient authorization/session time remains to reserve restoration",
+                                        [{
+                                            "code": "restoration_time_reserved",
+                                            "detail": (
+                                                f"Require > {RESTORATION_TIME_RESERVE_S:g} s "
+                                                "remaining for restoration; request a fresh "
+                                                "authorization or Restore and finish")}])
+                            if dispatch_refusal is None:
+                                dispatch_state["command_count"] = fresh_count + 1
+                                authorization = dispatch_authorization
+        if dispatch_refusal is not None:
+            status, category, message, blockers = dispatch_refusal
+            release_gate()
+            return refused(
+                status, category, message, blockers=blockers,
+                preflight=preflight,
+                extra={"recovery_wait": recovery_wait_info})
         progress.stage("Recording command attempt")
         self._physical_audit_event(session, "physical_command_attempt_prepared", {
             "action": action,
@@ -11205,8 +11402,6 @@ class InteractiveControlManager:
         })
         # Dispatch boundary. Cancellation after this point finishes the
         # admitted command and its readback, never another stage.
-        with self._lock:
-            physical_state["command_count"] = count + 1
         envelope = None
         error = None
         progress.stage("Transmitting command · acknowledgement and readback")
