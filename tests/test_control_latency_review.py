@@ -90,7 +90,11 @@ def test_preflight_records_staleness_and_avoids_repeating_fresh_diagnostics(tmp_
                 "operator": "review", "experiment_id": "freshness"})).status == 200
             assert (await http.post(path + "/propose", json={
                 "values": {"energy_storage_mode": 3}})).status == 200
-            assert (await http.post(path + "/review", json={})).status == 200
+            review_response = await http.post(path + "/review", json={})
+            assert review_response.status == 200
+            reviewed = await review_response.json()
+            review_id = reviewed["review"]["review_id"]
+            session_id = reviewed["state"]["session"]["session_id"]
             stale = (datetime.now(timezone.utc) -
                      timedelta(seconds=17)).isoformat()
             with sqlite3.connect(production) as db:
@@ -109,7 +113,10 @@ def test_preflight_records_staleness_and_avoids_repeating_fresh_diagnostics(tmp_
                     (stale, home.id))
                 db.commit()
             applied = await (await http.post(path + "/apply", json={
-                "recovery_wait_s": 10})).json()
+                "recovery_wait_s": 10,
+                "expected_device_id": home.id,
+                "expected_review_id": review_id,
+                "expected_session_id": session_id})).json()
             assert applied["request_status"] == "success", applied
             waits = applied["timing"]["preflight_waits"]
             assert len(waits) == 3
@@ -178,9 +185,14 @@ def test_diagnostic_derived_freshness_keeps_full_refresh_plan(tmp_path):
                 "operator": "review", "experiment_id": "diagnostics"})
             await http.post(path + "/propose", json={
                 "values": {"energy_storage_mode": 3}})
-            await http.post(path + "/review", json={})
+            review_response = await http.post(path + "/review", json={})
+            assert review_response.status == 200
+            reviewed = await review_response.json()
             applied = await (await http.post(path + "/apply", json={
-                "recovery_wait_s": 10})).json()
+                "recovery_wait_s": 10,
+                "expected_device_id": home.id,
+                "expected_review_id": reviewed["review"]["review_id"],
+                "expected_session_id": reviewed["state"]["session"]["session_id"]})).json()
             assert applied["request_status"] == "success", applied
             preflight_plans = [
                 item["diagnostics_plans"]
