@@ -720,6 +720,62 @@ def test_activity_log_csv_jsonl_export_contract(tmp_path):
     asyncio.run(run())
 
 
+def test_audit_hash_chain_serializes_concurrent_writers(tmp_path):
+    import threading
+    path = tmp_path / "concurrent-audit.sqlite"
+    store = ControlAuditStore(path)
+    try:
+        session_id = store.begin_session(
+            device_id="inverter_home", firmware="V120005",
+            operator="synthetic", authorization={"experiment_id": "concurrent"})
+    finally:
+        store.close()
+    errors = []
+
+    def writer(worker):
+        writer_store = ControlAuditStore(path)
+        try:
+            for index in range(15):
+                writer_store.record_event(session_id, "synthetic_concurrent", {
+                    "display_label": "Concurrent event",
+                    "summary": f"worker {worker} event {index}",
+                    "worker": worker, "index": index,
+                })
+                writer_store.record_physical_event(
+                    session_id, "synthetic_physical_concurrent", {
+                        "display_label": "Concurrent physical event",
+                        "summary": f"worker {worker} physical {index}",
+                        "physical_transmission": False,
+                        "execution_classification":
+                            "physical_inverter_commissioning",
+                        "worker": worker, "index": index,
+                    })
+        except Exception as exc:  # noqa: BLE001
+            errors.append(exc)
+        finally:
+            writer_store.close()
+
+    threads = [threading.Thread(target=writer, args=(worker,))
+               for worker in range(4)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(30)
+    assert not errors, errors
+    audit = ControlAuditStore(path, read_only=True)
+    try:
+        events = audit.events(session_id)
+        assert len(events) == 60
+        assert [event["sequence"] for event in events] == list(range(1, 61))
+        assert audit.verify_chain(session_id) is True
+        physical = audit.physical_events(session_id)
+        assert len(physical) == 60
+        assert [event["sequence"] for event in physical] == list(range(1, 61))
+        assert audit.verify_physical_chain(session_id) is True
+    finally:
+        audit.close()
+
+
 def test_activity_log_normalizes_legacy_session_end_wording():
     from ari_sofar.control.activity import _control_event
     event = _control_event({

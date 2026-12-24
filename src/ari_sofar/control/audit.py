@@ -222,22 +222,30 @@ class ControlAuditStore:
         if clean["record_kind"] == "ems_shadow_decision":
             raise ValueError("Control audit records must be distinguishable from EMS shadow decisions")
         with self._lock:
-            sequence, previous_hash = self._last_hash(session_id)
-            sequence += 1
-            created_at = iso_now()
-            record = {
-                "session_id": session_id, "sequence": sequence,
-                "created_at": created_at, "event_type": event_type,
-                "payload": clean, "previous_hash": previous_hash,
-            }
-            entry_hash = _hash_entry(previous_hash, record)
-            self.db.execute(
-                """INSERT INTO control_audit_events(session_id,sequence,
-                   created_at,event_type,payload_json,previous_hash,entry_hash)
-                   VALUES(?,?,?,?,?,?,?)""",
-                (session_id, sequence, created_at, event_type,
-                 _canonical(clean), previous_hash, entry_hash))
-            self.db.commit()
+            # Serialize the read-last-hash + insert across separate store
+            # instances/processes; a plain SELECT then INSERT can race and
+            # fork the hash chain under concurrent writers.
+            self.db.execute("BEGIN IMMEDIATE")
+            try:
+                sequence, previous_hash = self._last_hash(session_id)
+                sequence += 1
+                created_at = iso_now()
+                record = {
+                    "session_id": session_id, "sequence": sequence,
+                    "created_at": created_at, "event_type": event_type,
+                    "payload": clean, "previous_hash": previous_hash,
+                }
+                entry_hash = _hash_entry(previous_hash, record)
+                self.db.execute(
+                    """INSERT INTO control_audit_events(session_id,sequence,
+                       created_at,event_type,payload_json,previous_hash,entry_hash)
+                       VALUES(?,?,?,?,?,?,?)""",
+                    (session_id, sequence, created_at, event_type,
+                     _canonical(clean), previous_hash, entry_hash))
+                self.db.commit()
+            except BaseException:
+                self.db.rollback()
+                raise
             return {**record, "entry_hash": entry_hash}
 
     def record_command(self, session_id: str, *, command: Any,
@@ -325,22 +333,27 @@ class ControlAuditStore:
         clean["physical_transmission"] = bool(
             clean.get("physical_transmission", False))
         with self._lock:
-            sequence, previous_hash = self._physical_last_hash(session_id)
-            sequence += 1
-            created_at = iso_now()
-            record = {
-                "session_id": session_id, "sequence": sequence,
-                "created_at": created_at, "event_type": event_type,
-                "payload": clean, "previous_hash": previous_hash,
-            }
-            entry_hash = _hash_entry(previous_hash, record)
-            self.db.execute(
-                """INSERT INTO physical_audit_events(session_id,sequence,
-                   created_at,event_type,payload_json,previous_hash,entry_hash)
-                   VALUES(?,?,?,?,?,?,?)""",
-                (session_id, sequence, created_at, event_type,
-                 _canonical(clean), previous_hash, entry_hash))
-            self.db.commit()
+            self.db.execute("BEGIN IMMEDIATE")
+            try:
+                sequence, previous_hash = self._physical_last_hash(session_id)
+                sequence += 1
+                created_at = iso_now()
+                record = {
+                    "session_id": session_id, "sequence": sequence,
+                    "created_at": created_at, "event_type": event_type,
+                    "payload": clean, "previous_hash": previous_hash,
+                }
+                entry_hash = _hash_entry(previous_hash, record)
+                self.db.execute(
+                    """INSERT INTO physical_audit_events(session_id,sequence,
+                       created_at,event_type,payload_json,previous_hash,entry_hash)
+                       VALUES(?,?,?,?,?,?,?)""",
+                    (session_id, sequence, created_at, event_type,
+                     _canonical(clean), previous_hash, entry_hash))
+                self.db.commit()
+            except BaseException:
+                self.db.rollback()
+                raise
             return {**record, "entry_hash": entry_hash}
 
     def physical_events(self, session_id: str) -> list[dict[str, Any]]:
