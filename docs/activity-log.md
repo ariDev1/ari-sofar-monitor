@@ -85,12 +85,19 @@ Query parameters:
   reversed bounds return HTTP 400.
 * `page` (1-based, default 1), `page_size` (default 25, maximum 200).
 * `order` — `desc` (default, newest first) or `asc`.
-* `format` — `csv` or `jsonl` for a full filtered export (no pagination);
-  download content type and filename are set by the server.
+* `format` — `csv` or `jsonl` for a full filtered export (no pagination),
+  bounded to a maximum of 5,000 events; a larger result is refused with HTTP
+  400 asking to narrow the filters or range rather than silently exporting an
+  incomplete history. Download content type and filename are set by the server.
+* Observed operating-state/fault queries are date-bounded and newest-first with
+  a per-query bound; if older derived events are omitted the response reports
+  `history_truncated: true` explicitly (and export refuses a truncated full
+  result). Normal audit/command evidence is never dropped.
 
 Response contract `interactive_activity_log_v1` includes `read_only: true`,
 `events`, `pagination` (`page`, `page_size`, `total`, `total_pages`,
-`has_more`, `has_previous`), echoed `filters`, `devices`, `physical_transmission`
+`has_more`, `has_previous`), `history_truncated`, echoed `filters`, `devices`,
+`physical_transmission`
 for the returned page, and `facets` with every persisted session (including
 completed sessions and status/experiment/command counts), category counts,
 result counts and event-class counts. Each event carries

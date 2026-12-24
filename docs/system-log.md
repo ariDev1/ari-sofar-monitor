@@ -157,11 +157,16 @@ or calling these routes performs no device request.
 * Incremental/historical cursors: `before` + `before_event_id`, `after` +
   `after_event_id`; `order=desc|asc`. Timestamps require timezone-qualified
   ISO-8601; invalid/reversed bounds return HTTP 400 and unknown devices 404.
+  Retained operational-store filters, cursors and matching counts are applied
+  in SQL before the bounded scan; derived observed events are date-bounded and
+  newest-first. If a bounded scan omits matching history,
+  `history_truncated: true` is reported rather than silently presenting an
+  incomplete total.
 * Export: `format=txt|csv|jsonl` applies the active filters to a bounded full
-  result (maximum 5,000 events; larger requests return 400 asking to narrow the
-  range). Machine exports preserve UTC timestamps; CSV prefixes formula-like
-  cells (`=`, `+`, `-`, `@`, tab/CR) with an apostrophe to prevent spreadsheet
-  injection.
+  result (maximum 5,000 events; larger or truncated requests return 400 asking
+  to narrow the range). Machine exports preserve UTC timestamps; CSV prefixes
+  formula-like cells (`=`, `+`, `-`, `@`, tab/CR) with an apostrophe to prevent
+  spreadsheet injection.
 * `GET /api/v1/system-log/health` returns inherited retention, size-budget,
   combined SQLite+WAL+SHM usage, queue/writer/stream health, stored event count
   and oldest/newest range. No POST route exists; POST returns 405.
@@ -212,7 +217,10 @@ or calling these routes performs no device request.
   (default 50 MB; positive number up to 102400 MB). Enforcement accounts for
   the combined size of `ari-sofar-system-log.sqlite`, `-wal` and `-shm`.
   When the budget is reached, the oldest operational events are deleted in
-  batches until the combined footprint fits. The store uses SQLite WAL with
+  bounded committed batches (temporal retention also deletes in bounded
+  committed batches with a capped batch count), until the combined footprint
+  fits; no immutable audit or measurement row is ever touched. The store uses
+  SQLite WAL with
   `wal_autocheckpoint` and `auto_vacuum=INCREMENTAL` on newly created files;
   `PRAGMA incremental_vacuum` and a WAL checkpoint reclaim freed pages under
   size pressure, with no automatic full `VACUUM` and no recurring blocking
