@@ -448,6 +448,53 @@ def test_local_owner_ownership_yield_manual_preempt_and_recovery(tmp_path):
     owner.close()
 
 
+def test_local_owner_transient_timeout_does_not_starve_battery_limits_retry(
+        tmp_path):
+    from ari_sofar.local_acquisition.plan import SPEC_BY_NAME
+
+    class TransientTimeoutTransport(FakeReadTransport):
+        def __init__(self):
+            super().__init__()
+            self.failed_once = False
+
+        def read_holding_registers(self, address, quantity):
+            if address == 0x0644 and not self.failed_once:
+                self.failed_once = True
+                self.calls.append((address, quantity))
+                time.sleep(0.15)
+                raise TimeoutError("synthetic transient 0x0644 timeout")
+            return super().read_holding_registers(address, quantity)
+
+    clock = FakeClock()
+    transport = TransientTimeoutTransport()
+    owner, _ = _owner(
+        tmp_path, transport, clock, poll_interval_s=0.5,
+        cycle_budget_s=0.1, max_control_blocks_per_cycle=20,
+        battery_limits_interval_s=1.0)
+    spec = SPEC_BY_NAME["battery_current_limits"]
+    try:
+        first = owner.run_cycle()
+        block = first["blocks"]["battery_current_limits"]
+        assert block["outcome"] == "communication_error"
+        assert block["error_category"] == "timeout"
+        assert block["latency_ms"] > 100.0
+        # Failed latency must not inflate the scheduling estimate past the
+        # cycle budget and starve the supported block.
+        assert owner._timing.estimate(
+            spec, clock.monotonic()) < owner.config.cycle_budget_s
+        clock.advance(1.1)
+        second = owner.run_cycle()
+        recovered = second["blocks"]["battery_current_limits"]
+        assert recovered["outcome"] == "success"
+        assert recovered["fresh"] is True
+        assert recovered["raw_words"] == [266, 1333]
+        assert transport.calls.count((0x0644, 2)) == 2
+        assert owner._timing.estimate(
+            spec, clock.monotonic()) < owner.config.cycle_budget_s
+    finally:
+        owner.close()
+
+
 def test_snapshot_api_auth_read_only_and_on_demand_read(tmp_path):
     clock = FakeClock()
     transport = FakeReadTransport()

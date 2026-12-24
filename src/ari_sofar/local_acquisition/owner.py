@@ -218,11 +218,15 @@ class LocalAcquisitionOwner:
 
     def _record_result(self, spec: LocalBlockSpec, result: BlockResult,
                        sequence: int, now_mono: float) -> None:
-        self._timing.record(spec, result.latency_ms, now_mono)
         current = self._blocks.setdefault(spec.name, {
             "latest": None, "last_success": None})
         if result.outcome == "success" and result.raw is not None and \
                 len(result.raw) == spec.count:
+            # Match the central acquisition scheduler: failed/timeout attempts
+            # must not inflate the latency estimate used to decide whether
+            # future reads fit in cycle slack, otherwise one timeout can
+            # starve that block until the latency-history window expires.
+            self._timing.record(spec, result.latency_ms, now_mono)
             entry = self._internal_success_entry(spec, result, sequence, now_mono)
             current["latest"] = entry
             current["last_success"] = entry
