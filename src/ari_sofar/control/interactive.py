@@ -115,6 +115,9 @@ from ari_sofar.control.operating_modes import (
     device_peak_shaving_mode4_supported,
 )
 from ari_sofar.control.readiness import evaluate_control_readiness
+from ari_sofar.control.storage_support import (
+    control_audit_path as _control_audit_path,
+)
 from ari_sofar.control.registers import (mask_self_bits_set,
                         mask_supports_address, parse_mask_evidence)
 from ari_sofar.ems.adapter import ProductionMeasurementAdapter
@@ -722,13 +725,6 @@ def _theme_limit_values(ems_config) -> dict[str, int]:
         "max_grid_import_w": int(limits.max_grid_import_w),
         "max_grid_export_w": int(limits.max_grid_export_w),
     }
-
-
-def _control_audit_path(runtime) -> Path:
-    config = getattr(runtime, "ems_config", None)
-    if config is not None and getattr(config, "database", None):
-        return Path(config.database).with_name("ari-sofar-control-audit.sqlite")
-    return Path(runtime.queries.path).with_name("ari-sofar-control-audit.sqlite")
 
 
 def _device_by_id(runtime, device_id: str):
