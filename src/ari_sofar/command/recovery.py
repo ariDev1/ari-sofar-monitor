@@ -73,6 +73,23 @@ def _api(base, method, path, body=None):
         return json.load(response)
 
 
+def _fsync_directory(path: Path) -> None:
+    if os.name != "posix":
+        return
+    fd = None
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
 def _atomic_new(path, payload):
     path = Path(path)
     if path.exists():
@@ -84,6 +101,7 @@ def _atomic_new(path, payload):
         stream.write("\n")
         stream.flush()
         os.fsync(stream.fileno())
+    _fsync_directory(path.parent)
 
 
 def _journal(path, entry):

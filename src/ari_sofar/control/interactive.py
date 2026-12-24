@@ -119,6 +119,11 @@ from ari_sofar.ems.simulator import (
 )
 
 INTERACTIVE_CONTRACT = "interactive_physical_control_v1"
+RECOVERY_CAPTURE_PERSISTENCE_ERROR = "recovery_capture_persistence_failed"
+
+
+class RecoveryCapturePersistenceError(RuntimeError):
+    """Durable recovery capture update/creation failed."""
 AUTHORIZATION_REQUEST_CONTRACT = "interactive_authorization_v2"
 AUTHORIZATION_REQUEST_FIELDS = (
     "operator", "experiment_id", "max_commands", "max_session_duration_s",
@@ -9182,32 +9187,74 @@ class InteractiveControlManager:
             network_timeout_s=max(4.0, float(getattr(device, "network_timeout_s", 4.0))),
         )
 
+    @staticmethod
+    def _fsync_directory(path: Path) -> None:
+        """Persist a rename/replace directory entry where supported."""
+        if os.name != "posix":
+            return
+        flags = os.O_RDONLY
+        directory_flag = getattr(os, "O_DIRECTORY", 0)
+        fd = None
+        try:
+            fd = os.open(path, flags | directory_flag)
+            os.fsync(fd)
+        except OSError:
+            # Filesystem/directory fsync may be unsupported; the data file
+            # itself was already fsynced before the atomic replace.
+            pass
+        finally:
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+
     def _mark_recovery_capture(self, session: Mapping[str, Any],
-                               field: str) -> None:
+                               field: str) -> Path:
+        """Durably update one recovery-capture flag; raise on any failure.
+
+        The capture is read, validated, rewritten to an owner-only temporary
+        file, fsynced, atomically replaced and the parent directory fsynced.
+        Callers must report failures explicitly rather than silently leaving a
+        stale mutable flag as the only recovery evidence.
+        """
         capture_path = (Path(self.runtime.queries.path).parent /
                         "control-recovery-snapshots" /
                         (str(session.get("session_id")) + ".json"))
         if not capture_path.is_file():
-            return
+            raise RecoveryCapturePersistenceError(
+                f"Recovery capture is missing: {capture_path.name}")
+        temp = capture_path.with_name(
+            capture_path.name + f".tmp-{uuid.uuid4().hex}")
         try:
             data = json.loads(capture_path.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                raise ValueError("recovery capture must be a JSON object")
             digest = data.pop("capture_sha256", None)
-            if not isinstance(data, dict) or digest is None:
-                return
+            if not isinstance(digest, str) or not digest:
+                raise ValueError("recovery capture digest is missing")
             data[field] = True
             data["capture_sha256"] = hashlib.sha256(
                 json.dumps(data, sort_keys=True, separators=(",", ":"))
                 .encode("utf-8")).hexdigest()
-            temp = capture_path.with_name(
-                capture_path.name + f".tmp-{uuid.uuid4().hex}")
             fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
                 json.dump(data, handle, sort_keys=True, indent=2)
                 handle.write("\n")
+                handle.flush()
+                os.fsync(handle.fileno())
             os.replace(temp, capture_path)
             os.chmod(capture_path, 0o600)
-        except (OSError, ValueError):
-            return
+            self._fsync_directory(capture_path.parent)
+            return capture_path
+        except (OSError, ValueError, TypeError) as exc:
+            try:
+                temp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise RecoveryCapturePersistenceError(
+                f"Recovery capture update failed for {field}: "
+                f"{type(exc).__name__}: {exc}") from exc
 
     def _mark_recovery_capture_extended(self, session: Mapping[str, Any]) -> None:
         """Record that the captured session uses the ten-word schedule path."""
@@ -11352,21 +11399,58 @@ class InteractiveControlManager:
                 if not (isinstance(item, Mapping) and
                         item.get("register_address") == register and
                         item.get("register_width") == width)]
+            capture_flags = []
             if is_schedule and extended_schedule:
                 session["extended_schedule_used"] = True
-                self._mark_recovery_capture_extended(session)
+                capture_flags.append("extended_schedule_used")
             if is_feed_in_limit:
                 session["feed_in_limit_used"] = True
-                self._mark_recovery_capture_feed_in(session)
+                capture_flags.append("feed_in_limit_used")
             if is_remote_on_off:
                 session["remote_on_off_used"] = True
-                self._mark_recovery_capture_remote_on_off(session)
+                capture_flags.append("remote_on_off_used")
             if is_peak_shaving:
                 session["peak_shaving_thresholds_used"] = True
-                self._mark_recovery_capture_peak_shaving(session)
+                capture_flags.append("peak_shaving_thresholds_used")
             session["research_window_started_at"] = iso_now()
             session["research_window_samples"] = []
             session["research_breach_tracking"] = {}
+        capture_updates = {}
+        capture_errors = []
+        for field in capture_flags:
+            try:
+                capture_path = self._mark_recovery_capture(session, field)
+            except RecoveryCapturePersistenceError as exc:
+                error_text = str(exc)
+                capture_updates[field] = {
+                    "persisted": False,
+                    "error": error_text,
+                }
+                capture_errors.append(error_text)
+            else:
+                capture_updates[field] = {
+                    "persisted": True,
+                    "capture": capture_path.name,
+                }
+        if capture_errors:
+            with self._lock:
+                session["recovery_capture_persistence_error"] = " | ".join(
+                    capture_errors)
+            self._physical_audit_event(
+                session, RECOVERY_CAPTURE_PERSISTENCE_ERROR, {
+                    "action": action,
+                    "request_id": request_id,
+                    "status": "failed",
+                    "register_hex": register_hex,
+                    "capture_updates": capture_updates,
+                    "errors": list(capture_errors),
+                    "physical_transmission": True,
+                    "write_acknowledged": True,
+                    "summary": ("Verified physical write completed but durable "
+                                "recovery capture update failed"),
+                    "display_label": "Recovery capture persistence failed",
+                    "execution_classification": COMMAND_EXECUTION_CLASSIFICATION,
+                })
         outcome = {
             "request_status": "success",
             "error_category": None,
@@ -11393,10 +11477,16 @@ class InteractiveControlManager:
             "authorization": authorization.to_public_dict(),
             "current_verified_values": dict(updated_verified),
             "persisted_readback": persisted_readback,
+            "recovery_capture_updates": capture_updates,
+            "recovery_capture_persistence_error": (
+                " | ".join(capture_errors) if capture_errors else None),
             "message": (f"FC16 write {register_hex} "
                         f"{self._format_value(current_block if is_block else current_scalar)}"
                         f" -> {self._format_value(proposed_value)} "
-                        "acknowledged and immediate readback verified."),
+                        "acknowledged and immediate readback verified."
+                        + (" WARNING: durable recovery capture update failed; "
+                           "audit-derived recovery obligations remain "
+                           "authoritative." if capture_errors else "")),
             "no_automatic_retry": True,
         }
         if is_schedule:
@@ -11478,6 +11568,9 @@ class InteractiveControlManager:
             "authorization": authorization.to_public_dict(),
             "recovery_wait": recovery_wait_info,
             "register_hex": register_hex,
+            "recovery_capture_updates": capture_updates,
+            "recovery_capture_persistence_error": (
+                " | ".join(capture_errors) if capture_errors else None),
             "parameter_changes": parameter_changes,
             "change_label": change_text,
             "summary": (f"Physical {action} {register_hex} acknowledged and verified"

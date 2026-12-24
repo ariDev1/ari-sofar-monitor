@@ -5,6 +5,7 @@ import asyncio
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import json
+import os
 from pathlib import Path
 import sqlite3
 import threading
@@ -6308,6 +6309,111 @@ def test_feed_in_limit_apply_and_exact_restore_synthetic(tmp_path):
             assert fake_client.writes[-1] == (0x1023, [0, 0])
             assert restored["current_verified_values"][
                 "feed_in_limitation_mode"] == 0
+            ended = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/session/end",
+                json={"revoke_authorization": True})).json()
+            assert ended["request_status"] == "success", ended
+        finally:
+            await client.close()
+    asyncio.run(run())
+
+
+def test_recovery_capture_update_is_durable_and_reports_failure(
+        tmp_path, monkeypatch):
+    app, home, lab, production = _make_physical_service(tmp_path)
+    _seed_zero_schedule(production, home.id)
+    auth_path = _write_authorization(
+        tmp_path, authorization_id="feed-in-capture-durability",
+        allowed_commands=[{
+            "kind": "feed_in_limit", "register_address": 0x1023,
+            "width": 2, "function_code": 16,
+            "field_bounds": {
+                "feed_in_limitation_mode": [0, 1],
+                "feed_in_power_limit_w": [0, 500]}}])
+    runtime = app[RUNTIME]
+    manager = runtime.interactive_control
+    manager.gateway_command_capability_probe = _gateway_status_rules
+    manager.physical_authorization_path = auth_path
+    fake_client = FakeFeedInLimitClient([0, 0])
+    manager.physical_client_factory = lambda auth: fake_client
+    manager.physical_post_write_wait_s = 0.0
+    runtime.ownership = DummyOwnership()
+    runtime.controls[home.id] = RecordingAcquisitionControl()
+
+    async def run():
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            session = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/session",
+                json={"operator": "test-op",
+                      "experiment_id": "capture-durability"})).json()
+            assert session["request_status"] == "success", session
+            capture_path = (production.parent / "control-recovery-snapshots" /
+                            (session["session"]["session_id"] + ".json"))
+            assert capture_path.is_file()
+            await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/propose",
+                json={"values": {"feed_in_limitation_mode": 1,
+                                 "feed_in_power_limit_w": 200}})
+            await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/review", json={})
+
+            original_replace = os.replace
+            failed_replacements = []
+
+            def fail_capture_replace(source, destination):
+                if Path(destination) == capture_path:
+                    failed_replacements.append(str(destination))
+                    raise OSError("synthetic capture replace failure")
+                return original_replace(source, destination)
+
+            imported_os = os
+            monkeypatch.setattr(imported_os, "replace", fail_capture_replace)
+            applied = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/apply", json={})).json()
+            assert applied["request_status"] == "success", applied
+            assert applied["readback"]["match"] is True
+            assert failed_replacements
+            assert applied["recovery_capture_updates"][
+                "feed_in_limit_used"]["persisted"] is False
+            assert "synthetic capture replace failure" in (
+                applied["recovery_capture_persistence_error"] or "")
+            assert "durable recovery capture update failed" in applied["message"]
+            audit = ControlAuditStore(
+                tmp_path / "ari-sofar-control-audit.sqlite")
+            try:
+                assert any(event["event_type"] ==
+                           "recovery_capture_persistence_failed"
+                           for event in audit.physical_events(
+                               session["session"]["audit_session_id"]))
+            finally:
+                audit.close()
+            # Failed replace leaves the original durable capture valid and
+            # parseable; mutable flags are not the only recovery evidence.
+            from ari_sofar.command import recovery as recovery_module
+            unchanged = recovery_module.load_capture(capture_path)
+            assert unchanged["feed_in_limit_used"] is False
+
+            monkeypatch.setattr(imported_os, "replace", original_replace)
+            fsync_calls = []
+            original_fsync = imported_os.fsync
+
+            def count_fsync(fd):
+                fsync_calls.append(fd)
+                return original_fsync(fd)
+
+            monkeypatch.setattr(imported_os, "fsync", count_fsync)
+            restored = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/restore",
+                json={"recovery_wait_s": 0})).json()
+            assert restored["request_status"] == "success", restored
+            assert restored["recovery_capture_persistence_error"] is None
+            assert restored["recovery_capture_updates"][
+                "feed_in_limit_used"]["persisted"] is True
+            assert fsync_calls
+            updated = recovery_module.load_capture(capture_path)
+            assert updated["feed_in_limit_used"] is True
             ended = await (await client.post(
                 f"/api/v1/ems/devices/{home.id}/control/session/end",
                 json={"revoke_authorization": True})).json()
