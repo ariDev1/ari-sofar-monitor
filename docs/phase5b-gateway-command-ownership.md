@@ -65,11 +65,16 @@ serializes every individual transaction.
   owner-only autonomous credential bound to `autonomous_control` ownership and
   restricted to existing `0x1110/1 {0,3}` and six-word `0x1187/6` rules; manual
   credentials retain all existing rules/families.
-* **Viewer/shared acquisition:** autonomous ownership is command-only. The
-  local acquisition owner continues normal read-only cycles and snapshot
-  updates under an `autonomous_control` lease instead of pausing; manual control
-  retains its existing local acquisition pause/drain handover. Local owner
-  ownership status distinguishes `local_acquisition_paused_for_manual`.
+* **Viewer/shared acquisition:** autonomous ownership is command-only between
+  commands. The local acquisition owner continues normal read-only cycles and
+  snapshot updates under an `autonomous_control` lease; for each protected
+  FC16 command transaction the same owner transitions atomically to the
+  existing manual pause lease, drains in-flight acquisition, revalidates
+  ownership/authorization/fresh preflight, executes the write and immediate
+  readback, then restores `autonomous_control` and resumes acquisition on
+  every exit path. Manual control retains its existing pause/drain handover.
+  Local owner ownership status distinguishes
+  `local_acquisition_paused_for_manual`.
 * Injected synthetic clients without ownership methods retain their existing
   test-double contract; all production manual/autonomous gateway clients use
   ownership endpoints.

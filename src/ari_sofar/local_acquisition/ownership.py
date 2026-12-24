@@ -152,6 +152,23 @@ class AcquisitionOwnership:
                     existing["reason"] = reason or existing.get("reason")
                     self._write_locked(existing)
                     return self._public(existing)
+                # The same autonomous owner may switch atomically to the
+                # existing manual pause lease for a protected command
+                # transaction, and back to its autonomous session lease when
+                # the transaction ends.  No other owner can share or steal the
+                # lease, and competing owners still conflict.
+                if existing.get("owner_id") == owner_id and \
+                        existing.get("mode") in CONTROL_MODES and \
+                        mode in CONTROL_MODES:
+                    existing["mode"] = mode
+                    existing["expires_at"] = (
+                        now + timedelta(seconds=float(ttl_s))).isoformat()
+                    existing["renewed_at"] = now.isoformat()
+                    existing["ttl_s"] = float(ttl_s)
+                    existing["reason"] = reason or existing.get("reason")
+                    existing["write_authority"] = False
+                    self._write_locked(existing)
+                    return self._public(existing)
                 # Manual/autonomous/diagnostic control explicitly preempts the
                 # local acquisition lease; local acquisition must yield.
                 if existing.get("mode") == LOCAL_ACQUISITION and \

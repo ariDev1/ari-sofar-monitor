@@ -57,7 +57,8 @@ class ShadowController:
                  execution_manager: Any | None = None,
                  execution_reader: Any | None = None,
                  execution_writer: Any | None = None,
-                 execution_ownership: Any | None = None):
+                 execution_ownership: Any | None = None,
+                 execution_transaction_reader: Any | None = None):
         self.clock = clock
         self.desired_store = DesiredConfigStore(
             Path(config.state_dir).expanduser() / "desired.json",
@@ -112,6 +113,7 @@ class ShadowController:
                 config, desired_provider=lambda: dict(self.config.desired),
                 emit=self._emit, read_client=manager_reader,
                 writer=execution_writer, ownership=execution_ownership,
+                transaction_read_client=execution_transaction_reader,
                 clock=self.clock, wall_clock=self.wall_clock)
 
         previous = self.state_store.load()

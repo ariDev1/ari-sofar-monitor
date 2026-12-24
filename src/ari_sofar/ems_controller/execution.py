@@ -187,6 +187,16 @@ class AutonomousAuthorizationError(ValueError):
         self.blockers = list(blockers or [])
 
 
+class CommandTransactionError(RuntimeError):
+    """Fail-closed refusal before a protected physical command dispatch."""
+
+    def __init__(self, message: str, *, category: str,
+                 blockers: list[str] | None = None):
+        super().__init__(message)
+        self.category = category
+        self.blockers = list(blockers or [category])
+
+
 def _utc_iso(wall_clock: Callable[[], datetime]) -> str:
     value = wall_clock()
     if value.tzinfo is None:
@@ -1179,6 +1189,25 @@ class LocalOwnershipAdapter:
             AUTONOMOUS_OWNERSHIP_MODE, owner_id, ttl_s=ttl_s,
             reason=reason, wait_timeout_s=3.0)
 
+    def pause_for_command(self, owner_id: str, *, ttl_s: float, reason: str,
+                          wait_timeout_s: float = 3.0) -> dict[str, Any]:
+        """Switch this autonomous owner to the existing manual pause lease.
+
+        The local owner waits for any in-flight acquisition request to drain
+        before pausing, and rejects queued on-demand reads with
+        ownership_paused.  Competing owners still conflict atomically.
+        """
+        return self._client.acquire_ownership(
+            "manual_control", owner_id, ttl_s=ttl_s, reason=reason,
+            wait_timeout_s=wait_timeout_s)
+
+    def resume_after_command(self, owner_id: str, *, ttl_s: float,
+                             reason: str) -> dict[str, Any]:
+        """Restore the autonomous session lease and resume acquisition."""
+        return self._client.acquire_ownership(
+            AUTONOMOUS_OWNERSHIP_MODE, owner_id, ttl_s=ttl_s,
+            reason=reason, wait_timeout_s=3.0)
+
     def release(self, owner_id: str) -> dict[str, Any]:
         return self._client.release_ownership(owner_id, AUTONOMOUS_OWNERSHIP_MODE)
 
@@ -1246,6 +1275,7 @@ class AutonomousExecutionManager:
                  read_client: Any | None = None,
                  writer: Any | None = None,
                  ownership: Any | None = None,
+                 transaction_read_client: Any | None = None,
                  clock: Callable[[], float] = time.monotonic,
                  wall_clock: Callable[[], datetime] | None = None):
         self.config = config
@@ -1255,6 +1285,10 @@ class AutonomousExecutionManager:
         self.clock = clock
         self.wall_clock = wall_clock or (lambda: datetime.now(timezone.utc))
         self._read_client = read_client
+        self._read_client_external = read_client is not None
+        self._transaction_read_client = transaction_read_client
+        self._command_transaction_active = False
+        self._transaction_snapshot: dict[str, Any] | None = None
         self._writer = writer
         self._ownership = ownership
         self._lock = threading.RLock()
@@ -1577,6 +1611,22 @@ class AutonomousExecutionManager:
         from .client import GatewayReadClient
         return GatewayReadClient(self.config.gateway)
 
+    def _default_transaction_read_client(self) -> Any:
+        if self._transaction_read_client is not None:
+            return self._transaction_read_client
+        if self._read_client_external:
+            return self._read_client
+        if self._read_client is None:
+            self._read_client = self._default_read_client()
+        # During a protected command transaction the local acquisition owner
+        # is paused and drained, so direct gateway FC03 reads cannot compete
+        # with acquisition.  Normal preflight/monitoring continues to use the
+        # local-acquisition read path outside the transaction.
+        from .client import GatewayReadClient
+        self._transaction_read_client = GatewayReadClient(
+            self.config.gateway)
+        return self._transaction_read_client
+
     def _ensure_clients(self, authorization: Mapping[str, Any] | None = None
                         ) -> tuple[Any, Any]:
         if self._read_client is None:
@@ -1594,8 +1644,11 @@ class AutonomousExecutionManager:
         from .client import ReadOutcome
         if self._read_client is None:
             self._read_client = self._default_read_client()
+        active_client = (self._default_transaction_read_client()
+                         if self._command_transaction_active
+                         else self._read_client)
         try:
-            outcome = self._read_client.read(address, quantity)
+            outcome = active_client.read(address, quantity)
         except Exception as exc:
             return ReadOutcome(
                 False, None, "communication_error",
@@ -2045,8 +2098,197 @@ class AutonomousExecutionManager:
                 return scope
         return None
 
+    def _revalidate_command_authorization(
+            self, authorization: Mapping[str, Any], *,
+            restoration: bool) -> dict[str, Any]:
+        passed_sha = authorization.get("authorization_sha256")
+        try:
+            fresh = self._ensure_authorization()
+        except AutonomousAuthorizationError as exc:
+            stored = self._state.get("supervised_restoration_authorization")
+            if restoration and self._is_supervised_session() and \
+                    isinstance(stored, Mapping) and \
+                    stored.get("mode") == EXECUTION_MODE_SUPERVISED and \
+                    stored.get("authorization_sha256") == passed_sha and \
+                    exc.category in ("authorization_expired",
+                                     "authorization_missing"):
+                return dict(authorization)
+            raise CommandTransactionError(
+                str(exc), category=exc.category,
+                blockers=exc.blockers or [exc.category]) from exc
+        if passed_sha and fresh.get("authorization_sha256") != passed_sha:
+            raise CommandTransactionError(
+                "Authorization changed before command dispatch",
+                category="authorization_changed",
+                blockers=["authorization_changed"])
+        return fresh
+
+    def _begin_command_transaction(
+            self, authorization: Mapping[str, Any], *,
+            register_address: int, words: list[int],
+            desired: Mapping[str, Any] | None,
+            restoration_target: Mapping[str, Any] | None
+    ) -> dict[str, Any]:
+        owner_id = self._state.get("owner_id")
+        if not self._state.get("ownership_held") or not owner_id:
+            raise CommandTransactionError(
+                "Autonomous ownership is not held",
+                category="command_ownership_required")
+        if self._writer is None or self._ownership is None:
+            self._ensure_clients(authorization)
+        pause = getattr(self._ownership, "pause_for_command", None)
+        resume = getattr(self._ownership, "resume_after_command", None)
+        paused = False
+        transaction: dict[str, Any] = {
+            "owner_id": owner_id, "paused": False,
+            "register_address": register_address,
+        }
+        if callable(pause):
+            try:
+                status = pause(
+                    owner_id,
+                    ttl_s=float(self.execution_config.ownership_ttl_s),
+                    reason=(f"Protected autonomous command "
+                            f"0x{register_address:04X}"),
+                    wait_timeout_s=3.0)
+            except Exception as exc:
+                category = str(
+                    getattr(exc, "category", None) or
+                    "command_transaction_reservation_failed")
+                raise CommandTransactionError(
+                    f"Could not reserve exclusive acquisition for command: {exc}",
+                    category="command_transaction_reservation_failed",
+                    blockers=[category]) from exc
+            paused = True
+            transaction["paused"] = True
+            ownership_status = (status.get("ownership")
+                                if isinstance(status, Mapping) else None)
+            handover = (ownership_status.get("handover")
+                        if isinstance(ownership_status, Mapping) else None)
+            lease = (ownership_status.get("lease")
+                     if isinstance(ownership_status, Mapping) else None)
+            if isinstance(handover, Mapping) and \
+                    handover.get("local_acquisition_yielded") is not True:
+                self._end_command_transaction(
+                    transaction, reason="reservation_not_yielded")
+                raise CommandTransactionError(
+                    "Local acquisition did not yield for command transaction",
+                    category="command_transaction_reservation_failed",
+                    blockers=["local_acquisition_not_yielded"])
+            if isinstance(lease, Mapping) and \
+                    lease.get("mode") != "manual_control":
+                self._end_command_transaction(
+                    transaction, reason="reservation_lease_mode_mismatch")
+                raise CommandTransactionError(
+                    "Command transaction did not acquire the pause lease",
+                    category="command_transaction_reservation_failed",
+                    blockers=["pause_lease_mode_mismatch"])
+        self._command_transaction_active = True
+        self._transaction_snapshot = transaction
+        try:
+            # Revalidate independent gateway command ownership immediately
+            # before the protected dispatch.
+            if self._gateway_ownership_supported():
+                renew = getattr(self._writer, "renew_command_ownership", None)
+                if not callable(renew):
+                    raise CommandTransactionError(
+                        "Gateway command ownership cannot be revalidated",
+                        category="command_ownership_required",
+                        blockers=["command_ownership_required"])
+                envelope = renew(
+                    owner_id,
+                    ttl_s=float(self.execution_config.ownership_ttl_s),
+                    reason=(f"Protected autonomous command "
+                            f"0x{register_address:04X}"))
+                lease = (envelope.get("ownership")
+                         if isinstance(envelope, Mapping) else None)
+                self._state["gateway_ownership"] = \
+                    self._gateway_lease_summary(lease)
+            effective_authorization = self._revalidate_command_authorization(
+                authorization, restoration=restoration_target is not None)
+            scope = self._authorization_scope(
+                effective_authorization, register_address)
+            if scope is None or not _scope_words_valid(scope, list(words)):
+                raise CommandTransactionError(
+                    "Autonomous command is outside the reviewed scope/bounds",
+                    category="command_scope_or_value_rejected",
+                    blockers=["command_scope_or_value_rejected"])
+            snapshot, read_blockers, _comm_failure = \
+                self._read_fresh_snapshot()
+            desired_effective = (dict(desired) if desired is not None
+                                 else self._current_desired())
+            blockers = self._preflight(
+                snapshot, read_blockers, effective_authorization,
+                desired_effective, restoration_target=restoration_target)
+            if blockers:
+                raise CommandTransactionError(
+                    "Fresh preflight blocked protected command dispatch",
+                    category="command_transaction_preflight_blocked",
+                    blockers=blockers)
+            transaction["authorization"] = effective_authorization
+            transaction["snapshot"] = snapshot
+            self._emit("autonomous_command_transaction_reserved", "info", {
+                "owner_id": owner_id,
+                "register_address": register_address,
+                "register_hex": f"0x{register_address:04X}",
+                "local_acquisition_paused": paused,
+                "in_flight_acquisition_drained": paused,
+                "ownership_revalidated": True,
+                "authorization_revalidated": True,
+                "fresh_preflight_ok": True,
+                "no_automatic_retry": True,
+                "physical_transmission": False,
+            })
+            return transaction
+        except Exception as exc:
+            self._end_command_transaction(
+                transaction, reason="command_transaction_blocked")
+            if isinstance(exc, CommandTransactionError):
+                raise
+            category = str(
+                getattr(exc, "category", None) or
+                "command_transaction_failed")
+            raise CommandTransactionError(
+                f"Command transaction reservation failed: {exc}",
+                category=category, blockers=[category]) from exc
+
+    def _end_command_transaction(self, transaction: Mapping[str, Any], *,
+                                 reason: str) -> bool:
+        owner_id = transaction.get("owner_id")
+        paused = bool(transaction.get("paused"))
+        resumed = True
+        error_category: str | None = None
+        resume = getattr(self._ownership, "resume_after_command", None)
+        if paused and callable(resume):
+            try:
+                resume(
+                    owner_id,
+                    ttl_s=float(self.execution_config.ownership_ttl_s),
+                    reason=f"Resume acquisition after {reason}")
+            except Exception as exc:
+                resumed = False
+                error_category = str(
+                    getattr(exc, "category", None) or
+                    f"{type(exc).__name__}: {exc}"[:300])
+                self._state["ownership_last_error"] = error_category
+        self._command_transaction_active = False
+        self._transaction_snapshot = None
+        self._emit("autonomous_command_transaction_released",
+                   "info" if resumed else "error", {
+            "owner_id": owner_id,
+            "reason": reason,
+            "local_acquisition_paused": paused,
+            "local_acquisition_resumed": resumed,
+            "error_category": error_category,
+            "no_automatic_retry": True,
+            "physical_transmission": False,
+        })
+        return resumed
+
     def _write_words(self, authorization: Mapping[str, Any], register_address: int,
                      words: list[int], *, pre_write_words: list[int] | None,
+                     desired: Mapping[str, Any] | None = None,
+                     restoration_target: Mapping[str, Any] | None = None,
                      request_id: str | None = None,
                      enforce_cooldown: bool = False) -> dict[str, Any]:
         scope = self._authorization_scope(authorization, register_address)
@@ -2095,6 +2337,42 @@ class AutonomousExecutionManager:
                 self.config, authorization)
         request_id = request_id or str(uuid.uuid4())
         nonce = str(uuid.uuid4())
+        try:
+            transaction = self._begin_command_transaction(
+                authorization, register_address=register_address,
+                words=list(words), desired=desired,
+                restoration_target=restoration_target)
+        except CommandTransactionError as exc:
+            self._emit("autonomous_command_transaction_blocked", "warning", {
+                "register_address": register_address,
+                "register_hex": f"0x{register_address:04X}",
+                "error_category": exc.category,
+                "blockers": list(exc.blockers),
+                "physical_transmission": False,
+                "no_automatic_retry": True,
+            })
+            return {
+                "request_status": "failure",
+                "error_category": exc.category,
+                "message": str(exc),
+                "blockers": list(exc.blockers),
+                "physical_transmission": False,
+                "outcome_unknown": False,
+            }
+        try:
+            return self._dispatch_command_words(
+                transaction["authorization"], register_address, words,
+                pre_write_words=pre_write_words, request_id=request_id,
+                nonce=nonce)
+        finally:
+            self._end_command_transaction(
+                transaction,
+                reason=f"command_0x{register_address:04X}_complete")
+
+    def _dispatch_command_words(
+            self, authorization: Mapping[str, Any], register_address: int,
+            words: list[int], *, pre_write_words: list[int] | None,
+            request_id: str, nonce: str) -> dict[str, Any]:
         try:
             result = self._writer.write_words(
                 register_address, list(words), request_id=request_id,
@@ -2146,7 +2424,8 @@ class AutonomousExecutionManager:
                     "physical_transmission": True,
                 }
             # Independent fresh read after the command (never trust only the
-            # write envelope's readback).
+            # write envelope's readback).  This remains inside the protected
+            # transaction while local acquisition is paused/drained.
             outcome = self._read_single(register_address, len(words))
             if not outcome.ok or outcome.raw_words != list(words):
                 self._register_unresolved_write(
@@ -2297,6 +2576,7 @@ class AutonomousExecutionManager:
             result = self._write_words(
                 authorization, 0x1110, [desired["mode"]],
                 pre_write_words=current.get("mode_raw"),
+                desired=desired,
                 enforce_cooldown=enforce_cooldown)
             if result.get("request_status") != "success":
                 return False, current, result
@@ -2324,6 +2604,7 @@ class AutonomousExecutionManager:
             result = self._write_words(
                 authorization, 0x1187, words,
                 pre_write_words=current.get("schedule_raw"),
+                desired=desired,
                 enforce_cooldown=enforce_cooldown)
             if result.get("request_status") != "success":
                 return False, current, result
@@ -3140,13 +3421,20 @@ class AutonomousExecutionManager:
                 self._state["state"] = STATE_RESTORING
                 self._state["reason"] = "ordered_restoration_in_progress"
                 self._persist()
+                restoration_desired = {
+                    "mode": 3, "gdes_w": original["gdes_w"],
+                    "blo_w": original["blo_w"], "bup_w": original["bup_w"],
+                    "timeout_s": 0, "timeout_action": 0,
+                }
                 completed_steps: list[dict[str, Any]] = []
                 for step in steps:
                     result = self._write_words(
                         authorization, step["address"], step["words"],
                         pre_write_words=(current.get("mode_raw") if
                                          step["address"] == 0x1110 else
-                                         current.get("schedule_raw")))
+                                         current.get("schedule_raw")),
+                        desired=restoration_desired,
+                        restoration_target=original)
                     if result.get("request_status") != "success":
                         category = str(
                             result.get("error_category") or "restoration_failed")
@@ -4016,4 +4304,11 @@ class AutonomousExecutionManager:
                     close()
                 except Exception:
                     pass
+            for client in (self._read_client, self._transaction_read_client):
+                close = getattr(client, "close", None)
+                if callable(close):
+                    try:
+                        close()
+                    except Exception:
+                        pass
             self._closed = True

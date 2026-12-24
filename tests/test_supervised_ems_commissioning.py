@@ -11,6 +11,8 @@ from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
 import subprocess
+import threading
+import time
 
 import pytest
 
@@ -856,6 +858,381 @@ def test_supervised_authorization_expiry_still_allows_stop_restore(tmp_path):
         controller.close()
 
 
+class _RealClock:
+    def monotonic(self):
+        return time.monotonic()
+
+    def wall(self):
+        return datetime.now(timezone.utc)
+
+
+class _ContentionChannel:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.overlaps = 0
+
+
+class _ContentionAcquisitionTransport:
+    def __init__(self, words, channel):
+        self.words = words
+        self.channel = channel
+        self.calls = []
+        self.disconnected = False
+
+    def read_holding_registers(self, address, quantity):
+        if not self.channel.lock.acquire(blocking=False):
+            self.channel.overlaps += 1
+            raise TimeoutError("synthetic acquisition serial overlap")
+        try:
+            self.calls.append((address, quantity))
+            time.sleep(0.03)
+            return [self.words.get(address + offset, 0)
+                    for offset in range(quantity)]
+        finally:
+            self.channel.lock.release()
+
+    def write_holding_register(self, *args, **kwargs):
+        raise AssertionError("local acquisition must never write")
+
+    def write_multiple_registers(self, *args, **kwargs):
+        raise AssertionError("local acquisition must never write")
+
+    def disconnect(self):
+        self.disconnected = True
+
+
+class _ContentionGateway:
+    """Non-blocking gateway/serial fixture shared with local acquisition."""
+
+    def __init__(self, words, channel):
+        self.words = words
+        self.channel = channel
+        self.reads = []
+        self.write_attempts = []
+        self.writes = []
+        self.gateway_busy = 0
+        self.renew_calls = []
+        self.fail_next_write = False
+        self._lease = None
+
+    def read(self, address, count):
+        if not self.channel.lock.acquire(blocking=False):
+            self.gateway_busy += 1
+            return ReadOutcome(
+                False, None, "gateway_busy",
+                "Serial channel has an active transaction",
+                retryable_communication_error=True)
+        try:
+            self.reads.append((address, count))
+            return ReadOutcome(
+                True, [self.words.get(address + offset, 0)
+                       for offset in range(count)])
+        finally:
+            self.channel.lock.release()
+
+    def write_words(self, register_address, words, *, request_id=None,
+                    nonce=None):
+        words = list(words)
+        self.write_attempts.append((register_address, words))
+        if self.fail_next_write:
+            self.fail_next_write = False
+            return {
+                "request_status": "failure",
+                "error_category": "synthetic_write_refused",
+                "error_message": "synthetic pre-dispatch refusal",
+                "physical_transmission": False,
+                "outcome_unknown": False,
+                "write_acknowledged": False,
+            }
+        if not self.channel.lock.acquire(blocking=False):
+            self.gateway_busy += 1
+            return {
+                "request_status": "failure",
+                "error_category": "gateway_busy",
+                "error_message": "Serial channel has an active transaction",
+                "physical_transmission": False,
+                "outcome_unknown": False,
+                "write_acknowledged": False,
+            }
+        try:
+            time.sleep(0.005)
+            for offset, word in enumerate(words):
+                self.words[register_address + offset] = word
+            readback = [self.words.get(register_address + offset, 0)
+                        for offset in range(len(words))]
+            self.writes.append((register_address, words))
+        finally:
+            self.channel.lock.release()
+        return {
+            "request_status": "success",
+            "protocol": "ari-rtu-gateway/1",
+            "request_id": request_id,
+            "operation": "write",
+            "function_code": 16,
+            "register_address": register_address,
+            "quantity": len(words),
+            "words": words,
+            "write_acknowledged": True,
+            "physical_transmission": True,
+            "readback_raw_words": readback,
+        }
+
+    def acquire_command_ownership(self, owner_id, *, ttl_s, reason=None):
+        self._lease = {
+            "lease_id": "contention-lease-1", "owner_id": owner_id,
+            "mode": "autonomous_control", "ttl_s": ttl_s,
+            "channel": "inverter_1", "slave_id": 1,
+            "device_id": "inverter_home", "firmware": "V120005",
+            "protocol_version": "01.36",
+        }
+        return {"ownership": dict(self._lease)}
+
+    def renew_command_ownership(self, owner_id, *, ttl_s, reason=None):
+        self.renew_calls.append(owner_id)
+        if self._lease is None or self._lease.get("owner_id") != owner_id:
+            raise RuntimeError("gateway command ownership conflict")
+        return self.acquire_command_ownership(
+            owner_id, ttl_s=ttl_s, reason=reason)
+
+    def release_command_ownership(self, *, reason=None):
+        self._lease = None
+        return {"ownership": {"released": True}}
+
+
+class _ContentionHarness:
+    def __init__(self, tmp_path):
+        from ari_sofar.local_acquisition.api import LocalAcquisitionApi
+
+        self.clock = _RealClock()
+        self.words = FakeReadTransport().words
+        self.words[0x1110] = 0
+        for address in range(0x1187, 0x118D):
+            self.words[address] = 0
+        self.words[0x9016] = 4096
+        self.words[0x9017] = 0
+        self.channel = _ContentionChannel()
+        self.acquisition_transport = _ContentionAcquisitionTransport(
+            self.words, self.channel)
+        owner_dir = tmp_path / "owner"
+        owner_dir.mkdir()
+        self.owner, _ = _owner(
+            owner_dir, self.acquisition_transport, self.clock,
+            poll_interval_s=0.5, cycle_budget_s=0.1,
+            max_control_blocks_per_cycle=20,
+            state_interval_s=0.5, dc_bus_interval_s=0.5,
+            mode_interval_s=0.5, battery_limits_interval_s=0.5,
+            passive_fault_bms_interval_s=0.5)
+        self.api = LocalAcquisitionApi(
+            replace(self.owner.config.api, port=0), self.owner).start()
+        self.stop_event = threading.Event()
+        self.owner_thread = threading.Thread(
+            target=self.owner.run_forever,
+            kwargs={"stop_event": self.stop_event}, daemon=True)
+        self.owner_thread.start()
+        self._wait(lambda: self.owner.snapshot()["sequence"] >= 1)
+        controller_dir = tmp_path / "controller"
+        controller_dir.mkdir()
+        config = load_controller_config(_write_supervised_config(
+            controller_dir, source="snapshot",
+            snapshot_port=self.api.port))
+        token_file = self.owner.config.api.token_file
+        config = replace(
+            config,
+            snapshot=replace(config.snapshot, port=self.api.port,
+                             token_file=token_file),
+            execution=replace(config.execution,
+                              ownership_port=self.api.port,
+                              ownership_token_file=token_file))
+        self.gateway = _ContentionGateway(self.words, self.channel)
+        self.controller = ShadowController(
+            config, client=SnapshotReadClient(config.snapshot),
+            execution_writer=self.gateway,
+            execution_transaction_reader=self.gateway,
+            clock=self.clock.monotonic, wall_clock=self.clock.wall)
+
+    @staticmethod
+    def _wait(predicate, timeout=4.0):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if predicate():
+                return True
+            time.sleep(0.02)
+        return False
+
+    def close(self):
+        try:
+            self.controller.close()
+        finally:
+            self.api.stop()
+            self.stop_event.set()
+            self.owner_thread.join(3.0)
+            self.owner.close()
+
+
+def test_same_owner_autonomous_command_pause_drains_inflight_and_resumes(
+        tmp_path):
+    from ari_sofar.local_acquisition.ownership import (
+        AUTONOMOUS_CONTROL, MANUAL_CONTROL,
+    )
+
+    clock = FakeClock()
+    entered = threading.Event()
+    release = threading.Event()
+
+    class BlockingTransport(FakeReadTransport):
+        def read_holding_registers(self, address, quantity):
+            if not entered.is_set():
+                entered.set()
+                assert release.wait(2.0)
+            return super().read_holding_registers(address, quantity)
+
+    transport = BlockingTransport()
+    (tmp_path / "owner").mkdir()
+    owner, _ = _owner(tmp_path / "owner", transport, clock)
+    owner_id = "ems-autonomous:inverter_home:1"
+    owner.ownership.acquire(
+        AUTONOMOUS_CONTROL, owner_id, ttl_s=30.0,
+        reason="autonomous session")
+    cycle_result = {}
+
+    def run_cycle():
+        cycle_result["snapshot"] = owner.run_cycle()
+
+    cycle_thread = threading.Thread(target=run_cycle)
+    cycle_thread.start()
+    assert entered.wait(2.0)
+    assert owner._gateway_busy is True
+    pause_result = {}
+
+    def pause():
+        pause_result["status"] = owner.acquire_control_ownership(
+            MANUAL_CONTROL, owner_id, ttl_s=30.0,
+            reason="protected command", wait_timeout_s=3.0)
+
+    pause_thread = threading.Thread(target=pause)
+    pause_thread.start()
+    time.sleep(0.05)
+    assert pause_thread.is_alive()  # in-flight acquisition read is draining
+    release.set()
+    cycle_thread.join(3.0)
+    pause_thread.join(3.0)
+    assert not cycle_thread.is_alive() and not pause_thread.is_alive()
+    status = pause_result["status"]
+    assert status["handover"]["local_acquisition_yielded"] is True
+    assert status["lease"]["mode"] == MANUAL_CONTROL
+    assert owner.snapshot()["paused_for_ownership"] is True
+    calls_paused = len(transport.calls)
+    clock.advance(1.0)
+    paused_cycle = owner.run_cycle()
+    assert paused_cycle["paused_for_ownership"] is True
+    assert len(transport.calls) == calls_paused
+    resumed_status = owner.acquire_control_ownership(
+        AUTONOMOUS_CONTROL, owner_id, ttl_s=30.0,
+        reason="resume after protected command")
+    assert resumed_status["handover"]["local_acquisition_continues"] is True
+    assert resumed_status["lease"]["mode"] == AUTONOMOUS_CONTROL
+    assert owner.snapshot()["paused_for_ownership"] is False
+    clock.advance(1.0)
+    resumed_cycle = owner.run_cycle()
+    assert resumed_cycle["paused_for_ownership"] is False
+    assert len(transport.calls) > calls_paused
+    events = [event["event"] for event in owner.events(limit=100)["events"]]
+    assert "ownership_resumed" in events
+    owner.close()
+
+
+def test_autonomous_command_transaction_pauses_drains_resumes_under_contention(
+        tmp_path):
+    harness = _ContentionHarness(tmp_path)
+    try:
+        started = harness.controller.start_ems()
+        assert started["request_status"] == "success", started
+        assert harness.gateway.gateway_busy == 0
+        assert harness.channel.overlaps == 0
+        assert harness.gateway.renew_calls
+        assert harness.gateway.writes == [
+            (0x1110, [3]), (0x1187, encode_schedule(FIXED_PASSIVE))]
+        assert harness.gateway.write_attempts == harness.gateway.writes
+        # Acquisition ran between commands and remains active under the
+        # long-lived autonomous session lease after each transaction resumes.
+        local = harness.owner.snapshot()
+        assert local["paused_for_ownership"] is False
+        assert local["ownership"]["lease"]["mode"] == "autonomous_control"
+        calls_after_start = len(harness.acquisition_transport.calls)
+        assert harness._wait(
+            lambda: len(harness.acquisition_transport.calls) >
+            calls_after_start, timeout=2.0)
+        events = harness.controller.events(limit=300)["events"]
+        reserved = [event for event in events
+                    if event["event"] ==
+                    "autonomous_command_transaction_reserved"]
+        released = [event for event in events
+                    if event["event"] ==
+                    "autonomous_command_transaction_released"]
+        assert len(reserved) >= 2 and len(released) >= 2
+        for event in reserved:
+            details = event["details"]
+            assert details["local_acquisition_paused"] is True
+            assert details["in_flight_acquisition_drained"] is True
+            assert details["ownership_revalidated"] is True
+            assert details["authorization_revalidated"] is True
+            assert details["fresh_preflight_ok"] is True
+        for event in released:
+            assert event["details"]["local_acquisition_resumed"] is True
+        # Restore also dispatches under protected transactions while ongoing
+        # acquisition contention is active.
+        restored = harness.controller.stop_and_restore_ems()
+        assert restored["request_status"] == "success", restored
+        assert harness.gateway.gateway_busy == 0
+        assert harness.channel.overlaps == 0
+        def restore_lease_mode():
+            ownership = harness.owner.snapshot().get("ownership") or {}
+            lease = ownership.get("lease") or {}
+            return lease.get("mode")
+
+        assert harness._wait(
+            lambda: restore_lease_mode() == "local_acquisition", timeout=2.0)
+        calls_after_restore = len(harness.acquisition_transport.calls)
+        assert harness._wait(
+            lambda: len(harness.acquisition_transport.calls) >
+            calls_after_restore, timeout=2.0)
+    finally:
+        harness.close()
+
+
+def test_autonomous_command_transaction_resumes_acquisition_on_failure(
+        tmp_path):
+    harness = _ContentionHarness(tmp_path)
+    try:
+        harness.gateway.fail_next_write = True
+        started = harness.controller.start_ems()
+        assert started["request_status"] == "failure", started
+        assert started["error_category"] == "synthetic_write_refused"
+        assert harness.gateway.writes == []
+        releases = [event for event in
+                    harness.controller.events(limit=300)["events"]
+                    if event["event"] ==
+                    "autonomous_command_transaction_released"]
+        assert releases
+        assert releases[-1]["details"]["local_acquisition_resumed"] is True
+        def lease_mode():
+            ownership = harness.owner.snapshot().get("ownership") or {}
+            lease = ownership.get("lease") or {}
+            return lease.get("mode")
+
+        assert harness._wait(
+            lambda: lease_mode() == "local_acquisition", timeout=2.0)
+        assert harness.owner.snapshot()["paused_for_ownership"] is False
+        calls = len(harness.acquisition_transport.calls)
+        assert harness._wait(
+            lambda: len(harness.acquisition_transport.calls) > calls,
+            timeout=2.0)
+        assert harness.channel.overlaps == 0
+        assert harness.gateway.gateway_busy == 0
+    finally:
+        harness.close()
+
+
 def test_supervised_execution_reads_use_local_acquisition_proxy(
         tmp_path, monkeypatch):
     from ari_sofar.ems_controller import client as client_module
@@ -921,6 +1298,7 @@ def test_supervised_execution_reads_use_local_acquisition_proxy(
     controller = ShadowController(
         config, client=snapshot_adapter,
         execution_writer=sim, execution_ownership=ownership,
+        execution_transaction_reader=sim,
         clock=clock.monotonic, wall_clock=clock.wall)
     try:
         started = controller.start_ems()
@@ -932,6 +1310,8 @@ def test_supervised_execution_reads_use_local_acquisition_proxy(
         assert (0x1187, 6) in requested
         assert (0x900B, 1) in requested
         assert (0x0400, 4) in requested
+        assert (0x1110, 1) in sim.reads
+        assert (0x1187, 6) in sim.reads
         assert controller.execution_status()["state"] == STATE_ACTIVE
         monitored = controller.execution.supervise()
         assert monitored["state"] == STATE_ACTIVE

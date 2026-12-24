@@ -45,7 +45,17 @@ monitoring, active regulation, paused, manual ownership and recovery states.
   existing polling cadence instead of issuing competing direct gateway FC03
   requests. Gateway access remains limited to command ownership and exact
   writes; direct gateway reads remain available for the explicit `source =
-  "gateway"` rollback mode. It is
+  "gateway"` rollback mode.
+* **Protected physical command transactions:** immediately before each exact
+  FC16 dispatch, the controller atomically switches its local owner lease from
+  `autonomous_control` to the existing `manual_control` pause lease, waits
+  for any in-flight acquisition request to drain, revalidates gateway/local
+  ownership, authorization and a fresh preflight snapshot (using direct
+  gateway FC03 reads only while acquisition is paused), executes the single
+  authorized write plus immediate and fresh readback, then atomically restores
+  `autonomous_control` and resumes continuous acquisition on every exit path.
+  No automatic write retry, gateway wait-timeout increase or polling-interval
+  change is introduced. It is
   change-only (unchanged settings cause zero writes), requires fresh readback
   after every command, and handles communication loss, stale/invalid evidence,
   inverter state transitions/restart recovery, external operator changes

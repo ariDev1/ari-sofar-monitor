@@ -524,12 +524,14 @@ class LocalAcquisitionOwner:
                                   ttl_s: float = 120.0,
                                   reason: str | None = None,
                                   wait_timeout_s: float = 3.0) -> dict[str, Any]:
-        from .ownership import (AUTONOMOUS_CONTROL, LOCAL_ACQUISITION,
+        from .ownership import (AUTONOMOUS_CONTROL, DIAGNOSTICS_RESERVED,
+                                LOCAL_ACQUISITION, MANUAL_CONTROL,
                                 OwnershipError, VALID_MODES)
         if mode not in VALID_MODES or mode == LOCAL_ACQUISITION:
             raise OwnershipError(
                 "Control handover requires manual_control, autonomous_control "
                 "or diagnostics_reserved mode")
+        previous = self.ownership.current()
         lease = self.ownership.acquire(mode, owner_id, ttl_s=ttl_s,
                                        reason=reason)
         if mode != AUTONOMOUS_CONTROL:
@@ -539,7 +541,17 @@ class LocalAcquisitionOwner:
                     self._condition.wait(timeout=0.05)
                 if self._gateway_busy:
                     try:
-                        self.ownership.release(owner_id, mode)
+                        if previous and previous.get("owner_id") == owner_id and \
+                                previous.get("mode") in (
+                                    MANUAL_CONTROL, AUTONOMOUS_CONTROL,
+                                    DIAGNOSTICS_RESERVED) and \
+                                previous.get("mode") != mode:
+                            self.ownership.acquire(
+                                previous["mode"], owner_id,
+                                ttl_s=float(previous.get("ttl_s", ttl_s)),
+                                reason="restore ownership after failed pause")
+                        else:
+                            self.ownership.release(owner_id, mode)
                     except Exception:
                         pass
                     raise OwnershipError(
@@ -550,6 +562,21 @@ class LocalAcquisitionOwner:
                     "ownership_paused",
                     "Local acquisition yielded to another ownership lease")
                 self._condition.notify_all()
+        else:
+            resumed_from_pause = False
+            with self._condition:
+                if self._paused_for_ownership:
+                    self._paused_for_ownership = False
+                    self._resume_requested = True
+                    resumed_from_pause = True
+                    self._condition.notify_all()
+            if resumed_from_pause:
+                self._emit("ownership_resumed", "info", {
+                    "owner_id": owner_id,
+                    "mode": AUTONOMOUS_CONTROL,
+                    "reason": reason,
+                    "resumed_from_command_transaction": True,
+                })
         # Autonomous control owns command-writing authority only; normal
         # read-only local acquisition/Viewer measurements continue serialized
         # through the gateway and are not paused by this lease.
