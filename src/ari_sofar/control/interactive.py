@@ -228,6 +228,38 @@ def _gateway_mode_values(capability: Mapping[str, Any] | None) -> set[int]:
             if isinstance(value, int) and not isinstance(value, bool)}
 
 
+def _physical_gateway_device(device):
+    """Device identity with gateway endpoint fields from the write target.
+
+    For shared_snapshot devices the active interface carries the snapshot
+    endpoint/token; gateway status probes and capability identity checks must
+    instead use the configured remote_rtu interface while preserving device
+    identity/firmware for rule matching.
+    """
+    target = _physical_gateway_target(device)
+    if target is device:
+        return device
+    try:
+        from dataclasses import replace as _dc_replace
+        return _dc_replace(
+            device, address=getattr(target, "address", ""),
+            port=getattr(target, "port", device.port),
+            gateway_channel=getattr(target, "gateway_channel", ""),
+            token_file=getattr(target, "token_file", None),
+            use_tls=getattr(target, "use_tls", device.use_tls),
+            ca_file=getattr(target, "ca_file", None),
+            network_timeout_s=getattr(
+                target, "network_timeout_s", device.network_timeout_s),
+            slave_id=getattr(target, "slave_id", device.slave_id))
+    except Exception:
+        from types import SimpleNamespace
+        data = dict(vars(device)) if hasattr(device, "__dict__") else {}
+        for key in ("address", "port", "gateway_channel", "token_file",
+                    "use_tls", "ca_file", "network_timeout_s", "slave_id"):
+            data[key] = getattr(target, key, data.get(key))
+        return SimpleNamespace(**data)
+
+
 def _device_protocol_version(device) -> str:
     explicit = str(getattr(device, "protocol_version", "") or "").strip()
     if explicit:
@@ -240,6 +272,38 @@ def _device_firmware(device) -> str:
     if configured:
         return configured
     return resolve_firmware_profile(device).firmware or ""
+
+
+def _shared_snapshot_remote_interface(device):
+    """Configured direct remote_rtu interface paired with shared_snapshot."""
+    if str(getattr(device, "transport", "") or "") != "shared_snapshot":
+        return None
+    interfaces = getattr(device, "interfaces", ()) or ()
+    candidates = []
+    for item in interfaces:
+        if getattr(item, "transport", None) != "remote_rtu" or \
+                not bool(getattr(item, "enabled", True)):
+            continue
+        port = getattr(item, "port", None)
+        if not str(getattr(item, "address", "") or "").strip() or \
+                isinstance(port, bool) or not isinstance(port, int) or \
+                not 1 <= port <= 65535 or \
+                not str(getattr(item, "gateway_channel", "") or "").strip():
+            continue
+        candidates.append(item)
+    return candidates[0] if len(candidates) == 1 else None
+
+
+def _physical_gateway_target(device):
+    """Gateway transport target for physical commands.
+
+    With shared_snapshot active, writes still use the existing authenticated
+    gateway command path via the configured remote_rtu interface; the local
+    acquisition owner yields through the ownership lease instead of changing
+    configuration or restarting services.
+    """
+    remote = _shared_snapshot_remote_interface(device)
+    return remote if remote is not None else device
 
 
 EXECUTION_CLASSIFICATION = "physical_inverter_preparation"
@@ -415,7 +479,7 @@ def gateway_status_supports_extended_schedule(
         expected_identity = {
             "device_id": getattr(device, "id", None),
             "firmware": getattr(device, "firmware", None),
-            "channel": getattr(device, "gateway_channel", None),
+            "channel": getattr(_physical_gateway_target(device), "gateway_channel", None),
         }
         for key, expected in expected_identity.items():
             observed = command.get(key)
@@ -571,9 +635,9 @@ def _physical_verification_record(outcome: Mapping[str, Any], device=None
             "protocol_version": (plan.get("protocol_version") or
                                  getattr(device, "protocol_version", None)),
             "gateway_channel": (plan.get("gateway_channel") or
-                                (getattr(device, "gateway_channel", None) or None)),
+                                (getattr(_physical_gateway_target(device), "gateway_channel", None) or None)),
             "slave_id": (plan.get("slave_id") if plan.get("slave_id") is not None
-                         else getattr(device, "slave_id", None)),
+                         else getattr(_physical_gateway_target(device), "slave_id", None)),
         },
         "verified_operating_mode_before": outcome.get(
             "verified_operating_mode_before"),
@@ -2866,6 +2930,10 @@ class InteractiveControlManager:
             if getattr(device, "active_interface", None) == "none":
                 return None
             target = device
+        if getattr(target, "transport", None) == "shared_snapshot":
+            remote = _shared_snapshot_remote_interface(device)
+            if remote is not None:
+                target = remote
         transport = getattr(target, "transport", None)
         if transport == "modbus_rtu":
             address = str(getattr(target, "address", "") or "").strip()
@@ -3328,7 +3396,7 @@ class InteractiveControlManager:
         if probe is None:
             return None
         try:
-            return probe(device)
+            return probe(_physical_gateway_device(device))
         except Exception as exc:
             return {
                 "probe_status": "probe_failed",
@@ -3340,9 +3408,10 @@ class InteractiveControlManager:
     def _gateway_command_capabilities(self, device, probe_result=None):
         if probe_result is None:
             return None
+        gateway_device = _physical_gateway_device(device)
         return {
             definition.id: gateway_status_command_capability(
-                probe_result, definition.id, device=device)
+                probe_result, definition.id, device=gateway_device)
             for definition in COMMAND_DEFINITIONS
         }
 
@@ -3383,7 +3452,8 @@ class InteractiveControlManager:
                 "gateway_rule": None,
             }
         return gateway_status_command_capability(
-            probe_result, command_id, device=device)
+            probe_result, command_id,
+            device=_physical_gateway_device(device))
 
     @staticmethod
     def _authorization_kinds(authorization):
@@ -3476,6 +3546,31 @@ class InteractiveControlManager:
             labor = read_persisted_control_evidence(self.runtime.queries.path,
                                                     LABOR_DEVICE_ID)
         return current, ari, labor
+
+    def session_transfer_state(self, device_id: str) -> dict[str, Any]:
+        """Read-only session state relevant to Viewer -> EMS transfer.
+
+        Never mutates session, obligations or physical state.  An active
+        session's restoration obligations remain untouched by a shadow profile
+        transfer; unresolved uncertain writes make transfer ineligible.
+        """
+        with self._lock:
+            session = self._sessions.get(device_id)
+            if session is None:
+                return {"active": False, "uncertain_writes": False,
+                        "status": None, "restoration_obligation": None}
+            restoration_plan = session.get("restoration_plan") or {}
+            return {
+                "active": True,
+                "status": session.get("status"),
+                "uncertain_writes": bool(self._uncertain_writes(session)),
+                "requires_reconciliation": bool(
+                    self._uncertain_writes(session)),
+                "restoration_obligation": bool(
+                    restoration_plan.get("steps") or
+                    self._restoration_differences(session)),
+                "session_id": session.get("session_id"),
+            }
 
     @progress.measured("state", "Updating control state")
     def state(self, device_id: str) -> dict[str, Any]:
@@ -3658,8 +3753,8 @@ class InteractiveControlManager:
             }[active_address]
             active_width = active_scope.register_width
             active_scope_public = active_scope.to_public_dict()
-            device_channel = str(getattr(device, "gateway_channel", "") or "")
-            device_slave = getattr(device, "slave_id", PHYSICAL_SLAVE_ID)
+            device_channel = str(getattr(_physical_gateway_target(device), "gateway_channel", "") or "")
+            device_slave = getattr(_physical_gateway_target(device), "slave_id", PHYSICAL_SLAVE_ID)
             authorized_commands = [
                 {**scope.to_public_dict(),
                  "device_id": device.id,
@@ -3696,8 +3791,8 @@ class InteractiveControlManager:
             active_category = "ac_power_regulation"
             active_width = 1
             active_scope_public = None
-            device_channel = str(getattr(device, "gateway_channel", "") or "")
-            device_slave = getattr(device, "slave_id", PHYSICAL_SLAVE_ID)
+            device_channel = str(getattr(_physical_gateway_target(device), "gateway_channel", "") or "")
+            device_slave = getattr(_physical_gateway_target(device), "slave_id", PHYSICAL_SLAVE_ID)
             authorized_commands = []
             for policy in PHYSICAL_COMMAND_POLICIES:
                 command_id = {
@@ -3760,8 +3855,8 @@ class InteractiveControlManager:
                     "device_id": device.id,
                     "firmware": device_firmware,
                     "protocol_version": device_protocol,
-                    "gateway_channel": str(getattr(device, "gateway_channel", "") or ""),
-                    "slave_id": getattr(device, "slave_id", PHYSICAL_SLAVE_ID),
+                    "gateway_channel": str(getattr(_physical_gateway_target(device), "gateway_channel", "") or ""),
+                    "slave_id": getattr(_physical_gateway_target(device), "slave_id", PHYSICAL_SLAVE_ID),
                     "register_address": active_address,
                     "register_hex": f"0x{active_address:04X}",
                     "parameter": active_parameter,
@@ -4735,10 +4830,12 @@ class InteractiveControlManager:
                 raise PhysicalCommandError(
                     "Physical authorization template must be separate from the "
                     "active authorization file")
+        template_device = (_physical_gateway_device(device)
+                           if device is not None else None)
         loaded = []
         for path in existing:
             loaded.append((path, read_authorization_template(
-                path, device=device,
+                path, device=template_device,
                 expected_device_id=(str(device_id) if device_id else None))))
         if len(loaded) > 1:
             first = loaded[0][1]
@@ -4769,7 +4866,8 @@ class InteractiveControlManager:
                                   else "verified_unsupported")
             else:
                 capability = gateway_status_command_capability(
-                    probe_result, "passive_schedule_extended", device=device)
+                    probe_result, "passive_schedule_extended",
+                    device=_physical_gateway_device(device))
                 gateway_verified = bool(capability.get("available"))
                 gateway_status = capability.get("status") or "not_verified"
                 if not gateway_verified:
@@ -5665,8 +5763,9 @@ class InteractiveControlManager:
                             f"commissioned for {device.name}."),
                         "control_capabilities": capabilities,
                         "state": self.state(device_id)}
+            target = _physical_gateway_target(device)
             device_channel = (template.get("gateway_channel") or
-                              getattr(device, "gateway_channel", "") or "")
+                              getattr(target, "gateway_channel", "") or "")
             authorization = {
                 "authorization_id": f"manual-control-{now.strftime('%Y%m%dT%H%M%SZ')}-{uuid.uuid4().hex[:6]}",
                 "operator": operator.strip(),
@@ -5676,9 +5775,9 @@ class InteractiveControlManager:
                 "protocol_version": _device_protocol_version(device),
                 "gateway_channel": device_channel,
                 "gateway_address": template.get("gateway_address",
-                                                getattr(device, "address", "127.0.0.1")),
+                                                getattr(target, "address", "127.0.0.1")),
                 "gateway_port": template.get("gateway_port",
-                                             getattr(device, "port", 18080)),
+                                             getattr(target, "port", 18080)),
                 "expected_serial_path": template["expected_serial_path"],
                 "command_token_file": str(Path(template["command_token_file"]).expanduser()),
                 "issued_at": issued_at,
@@ -5784,7 +5883,7 @@ class InteractiveControlManager:
                     expected_firmware=_device_firmware(device),
                     expected_protocol_version=_device_protocol_version(device),
                     expected_gateway_channel=device_channel or None,
-                    expected_slave_id=getattr(device, "slave_id", 1))
+                    expected_slave_id=getattr(_physical_gateway_target(device), "slave_id", 1))
                 if validated is None:
                     raise PhysicalCommandError("Authorization validation failed")
                 os.replace(temp_path, path)
@@ -7132,8 +7231,8 @@ class InteractiveControlManager:
         protocol = _device_protocol_version(device)
         identity_kwargs = {
             "protocol_version": protocol or None,
-            "gateway_channel": str(getattr(device, "gateway_channel", "") or "") or None,
-            "slave_id": getattr(device, "slave_id", None),
+            "gateway_channel": str(getattr(_physical_gateway_target(device), "gateway_channel", "") or "") or None,
+            "slave_id": getattr(_physical_gateway_target(device), "slave_id", None),
         }
         editable_keys = (tuple(PARAMETER_BY_KEY) + tuple(AC_PROPOSAL_KEYS)
                          + tuple(REMOTE_POWER_KEYS) + (REMOTE_ON_OFF_FIELD,)
@@ -8344,7 +8443,8 @@ class InteractiveControlManager:
                     f"Physical authorization scope {scope.kind} is not "
                     f"available/commissioned for {device.name}: {reason}",
                     scope_kind=scope.kind)
-        read_token_file = getattr(device, "token_file", None)
+        target = _physical_gateway_target(device)
+        read_token_file = getattr(target, "token_file", None)
         if read_token_file:
             try:
                 if Path(authorization.command_token_file).resolve() == \
@@ -8358,8 +8458,8 @@ class InteractiveControlManager:
             validate_command_token_file(authorization.command_token_file)
         except PhysicalCommandError as exc:
             return rejected(str(exc))
-        configured_address = str(getattr(device, "address", "") or "").strip()
-        configured_port = getattr(device, "port", None)
+        configured_address = str(getattr(target, "address", "") or "").strip()
+        configured_port = getattr(target, "port", None)
         if configured_address and configured_address != "SET_LOCALLY" and \
                 configured_address != authorization.gateway_address:
             return rejected(
@@ -8369,12 +8469,12 @@ class InteractiveControlManager:
             return rejected(
                 f"Physical authorization gateway_port does not match "
                 f"the configured {device.name} gateway endpoint")
-        configured_channel = str(getattr(device, "gateway_channel", "") or "")
+        configured_channel = str(getattr(target, "gateway_channel", "") or "")
         if configured_channel and configured_channel != authorization.gateway_channel:
             return rejected(
                 f"Physical authorization gateway_channel does not match "
                 f"the configured {device.name} remote_rtu channel")
-        configured_slave = getattr(device, "slave_id", 1)
+        configured_slave = getattr(target, "slave_id", 1)
         if configured_slave != 1:
             return rejected(
                 f"Configured {device.name} slave_id must match authorization slave_id")
@@ -8417,8 +8517,9 @@ class InteractiveControlManager:
     def _physical_client_for(self, device, authorization):
         if self.physical_client_factory is not None:
             return self.physical_client_factory(authorization)
-        configured_address = str(getattr(device, "address", "") or "").strip()
-        configured_port = getattr(device, "port", None)
+        target = _physical_gateway_target(device)
+        configured_address = str(getattr(target, "address", "") or "").strip()
+        configured_port = getattr(target, "port", None)
         if configured_address and configured_address != "SET_LOCALLY" and \
                 configured_address != authorization.gateway_address:
             raise PhysicalCommandError(
@@ -8428,13 +8529,13 @@ class InteractiveControlManager:
             raise PhysicalCommandError(
                 f"Configured {device.name} gateway port does not match the "
                 "physical authorization")
-        configured_channel = str(getattr(device, "gateway_channel", "") or "")
+        configured_channel = str(getattr(target, "gateway_channel", "") or "")
         if configured_channel and \
                 configured_channel != authorization.gateway_channel:
             raise PhysicalCommandError(
                 f"Configured {device.name} gateway channel does not match the "
                 "physical authorization")
-        read_token_file = getattr(device, "token_file", None)
+        read_token_file = getattr(target, "token_file", None)
         if read_token_file and Path(read_token_file).resolve() == \
                 Path(authorization.command_token_file).resolve():
             raise PhysicalCommandError(
@@ -8443,16 +8544,76 @@ class InteractiveControlManager:
             address=authorization.gateway_address,
             port=authorization.gateway_port,
             gateway_channel=authorization.gateway_channel,
-            slave_id=getattr(device, "slave_id", PHYSICAL_SLAVE_ID),
+            slave_id=getattr(target, "slave_id", PHYSICAL_SLAVE_ID),
             device_id=device.id,
             firmware=_device_firmware(device),
             protocol_version=_device_protocol_version(device),
             token_file=authorization.command_token_file,
             command_scopes=authorization.command_scopes,
-            use_tls=bool(getattr(device, "use_tls", False)),
-            ca_file=getattr(device, "ca_file", None),
-            network_timeout_s=max(4.0, float(getattr(device, "network_timeout_s", 4.0))),
+            use_tls=bool(getattr(target, "use_tls", False)),
+            ca_file=getattr(target, "ca_file", None),
+            network_timeout_s=max(4.0, float(getattr(target, "network_timeout_s", 4.0))),
         )
+
+    def _local_ownership_client(self, device):
+        if str(getattr(device, "transport", "") or "") != "shared_snapshot":
+            return None
+        from ari_sofar.local_acquisition.client import SnapshotClient
+        try:
+            return SnapshotClient(
+                getattr(device, "address", "127.0.0.1"),
+                port=int(getattr(device, "port", 18082) or 18082),
+                token_file=getattr(device, "token_file", None),
+                use_tls=bool(getattr(device, "use_tls", False)),
+                ca_file=getattr(device, "ca_file", None),
+                network_timeout_s=max(1.0, float(
+                    getattr(device, "network_timeout_s", 4.0))))
+        except Exception as exc:
+            raise PhysicalCommandError(
+                f"Local acquisition ownership client unavailable: {exc}") from exc
+
+    def _acquire_local_ownership(self, device, session):
+        client = self._local_ownership_client(device)
+        if client is None:
+            return None
+        session_id = (session or {}).get("session_id") or device.id
+        owner_id = f"viewer-manual-control:{session_id}:{uuid.uuid4().hex[:8]}"
+        try:
+            result = client.acquire_ownership(
+                "manual_control", owner_id, ttl_s=120.0,
+                reason="manual Inverter Control physical command handover",
+                wait_timeout_s=3.0)
+        except Exception as exc:
+            close = getattr(client, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception:
+                    pass
+            raise PhysicalCommandError(
+                f"Local acquisition ownership handover failed: {exc}") from exc
+        return {
+            "client": client, "mode": "manual_control", "owner_id": owner_id,
+            "result": result,
+        }
+
+    def _release_local_ownership(self, handover) -> None:
+        if not isinstance(handover, Mapping):
+            return
+        client = handover.get("client")
+        owner_id = handover.get("owner_id")
+        mode = handover.get("mode")
+        try:
+            if client is not None and owner_id:
+                client.release_ownership(owner_id, mode)
+        except Exception:
+            pass
+        close = getattr(client, "close", None)
+        if callable(close):
+            try:
+                close()
+            except Exception:
+                pass
 
     @staticmethod
     def _fsync_directory(path: Path) -> None:
@@ -8787,7 +8948,7 @@ class InteractiveControlManager:
                 frame=frame, evidence=evidence, device_id=device.id,
                 firmware=_device_firmware(device),
                 protocol_version=_device_protocol_version(device) or None,
-                gateway_channel=str(getattr(device, "gateway_channel", "") or "") or None,
+                gateway_channel=str(getattr(_physical_gateway_target(device), "gateway_channel", "") or "") or None,
                 authorization=authorization, original_value=original_value,
                 proposed_value=proposed_value, changes=changes,
                 current_value=current_value,
@@ -8802,7 +8963,7 @@ class InteractiveControlManager:
                 frame=frame, evidence=evidence, device_id=device.id,
                 firmware=_device_firmware(device),
                 protocol_version=_device_protocol_version(device) or None,
-                gateway_channel=str(getattr(device, "gateway_channel", "") or "") or None,
+                gateway_channel=str(getattr(_physical_gateway_target(device), "gateway_channel", "") or "") or None,
                 authorization=authorization,
                 current_value=(current_value if current_value is not None
                                else original_value),
@@ -8815,7 +8976,7 @@ class InteractiveControlManager:
                 frame=frame, evidence=evidence, device_id=device.id,
                 firmware=_device_firmware(device),
                 protocol_version=_device_protocol_version(device) or None,
-                gateway_channel=str(getattr(device, "gateway_channel", "") or "") or None,
+                gateway_channel=str(getattr(_physical_gateway_target(device), "gateway_channel", "") or "") or None,
                 authorization=authorization, original_value=original_value,
                 proposed_value=proposed_value, changes=changes,
                 current_value=current_value,
@@ -8826,7 +8987,7 @@ class InteractiveControlManager:
                 frame=frame, evidence=evidence, device_id=device.id,
                 firmware=_device_firmware(device),
                 protocol_version=_device_protocol_version(device) or None,
-                gateway_channel=str(getattr(device, "gateway_channel", "") or "") or None,
+                gateway_channel=str(getattr(_physical_gateway_target(device), "gateway_channel", "") or "") or None,
                 authorization=authorization, original_value=original_value,
                 proposed_value=proposed_value, changes=changes,
                 current_value=current_value,
@@ -8837,7 +8998,7 @@ class InteractiveControlManager:
                 frame=frame, evidence=evidence, device_id=device.id,
                 firmware=_device_firmware(device),
                 protocol_version=_device_protocol_version(device) or None,
-                gateway_channel=str(getattr(device, "gateway_channel", "") or "") or None,
+                gateway_channel=str(getattr(_physical_gateway_target(device), "gateway_channel", "") or "") or None,
                 authorization=authorization, original_value=original_value,
                 proposed_value=proposed_value, changes=changes,
                 current_value=current_value,
@@ -8848,7 +9009,7 @@ class InteractiveControlManager:
                 frame=frame, evidence=evidence, device_id=device.id,
                 firmware=_device_firmware(device),
                 protocol_version=_device_protocol_version(device) or None,
-                gateway_channel=str(getattr(device, "gateway_channel", "") or "") or None,
+                gateway_channel=str(getattr(_physical_gateway_target(device), "gateway_channel", "") or "") or None,
                 authorization=authorization, original_value=original_value,
                 proposed_value=proposed_value, changes=changes,
                 current_value=current_value,
@@ -8866,7 +9027,7 @@ class InteractiveControlManager:
                 frame=frame, evidence=evidence, device_id=device.id,
                 firmware=_device_firmware(device),
                 protocol_version=_device_protocol_version(device) or None,
-                gateway_channel=str(getattr(device, "gateway_channel", "") or "") or None,
+                gateway_channel=str(getattr(_physical_gateway_target(device), "gateway_channel", "") or "") or None,
                 authorization=authorization, original_value=original_value,
                 proposed_value=proposed_value, changes=changes,
                 current_value=current_value, action=action)
@@ -9005,6 +9166,93 @@ class InteractiveControlManager:
             raise
         self._finish_physical_dispatch(dispatch_tracker.get("token"))
         return outcome
+
+    def _persist_verified_passive_schedule_readback(
+            self, device, readback_words: Sequence[int]) -> dict[str, Any]:
+        """Persist immediate gateway FC03 readback of 0x1187 Passive setpoints.
+
+        Raw words are stored before decoded engineering values using the
+        existing additive auxiliary-evidence tables so Viewer -> EMS transfer
+        and later preflight/session capture see the freshly verified values.
+        No write permission is implied; the caller path remains gated.
+        """
+        words = [int(word) for word in readback_words]
+        if len(words) not in (6, PASSIVE_EXTENDED_REGISTER_WIDTH):
+            return {"persisted": False,
+                    "error": "passive_schedule_readback_requires_6_or_10_words"}
+        decoded = decode_passive_setpoints(words[:6])
+        observed = datetime.now(timezone.utc)
+        snapshot_id = str(uuid.uuid4())
+        key = "passive_setpoints"
+        field_names = (
+            ("passive_manual_gdes", 0, decoded["gdes_w"], words[0:2]),
+            ("passive_battery_min", 2, decoded["blo_w"], words[2:4]),
+            ("passive_battery_max", 4, decoded["bup_w"], words[4:6]),
+        )
+        try:
+            from ari_sofar.measurements import BlockResult
+            from ari_sofar.storage import Store
+        except Exception as exc:  # pragma: no cover - import safety
+            return {"persisted": False, "error": f"{type(exc).__name__}: {exc}"}
+        store = Store(self.runtime.queries.path)
+        try:
+            store.begin_auxiliary(
+                snapshot_id, device.id, "physical_command_verified_readback",
+                observed.isoformat(), "sofar_g3_aux_122_research",
+                "physical-command-readback-v1",
+                "ari-sofar-physical-command-readback/1.0.0",
+                compatibility_status="documented_unverified", status="in_progress")
+            fields_payload = {}
+            for field_id, offset, value, pair in field_names:
+                fields_payload[field_id] = {
+                    "parameter_id": field_id,
+                    "address": PASSIVE_SCHEDULE_REGISTER_ADDRESS + offset,
+                    "word_offset": offset, "word_count": 2,
+                    "raw_words": list(pair),
+                    "decoded_candidate": value, "value": value,
+                    "unit": "W", "scale": 1, "data_type": "I32",
+                    "word_order": "high_first",
+                    "access": "R",
+                    "definition_source": (
+                        "Immediate gateway FC03 readback after verified "
+                        "0x1187 Passive schedule command"),
+                    "firmware_applicability": (
+                        f"{_device_firmware(device)}/"
+                        f"{_device_protocol_version(device)}"),
+                    "semantic_status": "documented_unverified",
+                    "sign_status": "documented_sign_convention",
+                }
+            block = BlockResult(
+                name=key, address=PASSIVE_SCHEDULE_REGISTER_ADDRESS,
+                count=len(words),
+                request_started_at=observed, response_received_at=observed,
+                latency_ms=None, raw=tuple(words), outcome="success")
+            block_id = store.add_auxiliary_block(snapshot_id, key, block)
+            payload = {
+                "block": key, "device_id": device.id,
+                "address": PASSIVE_SCHEDULE_REGISTER_ADDRESS,
+                "count": len(words), "function_code": 3,
+                "raw_words": words,
+                "fields": fields_payload,
+            }
+            store.add_auxiliary_value(
+                block_id, payload, "mixed", "physical_command_readback",
+                "documented_unverified",
+                "gateway immediate FC03 readback after FC16 verified write",
+                "ari-sofar-physical-command-readback/1.0.0")
+            store.finish_auxiliary(snapshot_id, observed.isoformat(), status="completed")
+            return {"persisted": True, "snapshot_id": snapshot_id,
+                    "observed_at": observed.isoformat(), "raw_words": words,
+                    "decoded": decoded}
+        except Exception as exc:
+            try:
+                store.finish_auxiliary(snapshot_id, iso_now(), status="failed")
+            except Exception:
+                pass
+            return {"persisted": False,
+                    "error": f"{type(exc).__name__}: {exc}"}
+        finally:
+            store.close()
 
     def _persist_verified_remote_power_readback(
             self, device, readback_words: Sequence[int]) -> dict[str, Any]:
@@ -9553,8 +9801,8 @@ class InteractiveControlManager:
                     current_value if is_block else original_value),
                 register_address=register, register_width=width,
                 protocol_version=_device_protocol_version(device) or None,
-                gateway_channel=str(getattr(device, "gateway_channel", "") or "") or None,
-                slave_id=getattr(device, "slave_id", None),
+                gateway_channel=str(getattr(_physical_gateway_target(device), "gateway_channel", "") or "") or None,
+                slave_id=getattr(_physical_gateway_target(device), "slave_id", None),
                 allowed_mode_values=device_mode_values)
         except PhysicalCommandError as exc:
             fallback_words = []
@@ -9815,7 +10063,7 @@ class InteractiveControlManager:
                 expected_firmware=_device_firmware(device),
                 expected_protocol_version=_device_protocol_version(device),
                 expected_gateway_channel=(
-                    str(getattr(device, "gateway_channel", "") or "") or None))
+                    str(getattr(_physical_gateway_target(device), "gateway_channel", "") or "") or None))
         except PhysicalCommandError as exc:
             return refused(
                 "REFUSED_AUTHORIZATION_INVALID",
@@ -10252,9 +10500,16 @@ class InteractiveControlManager:
                 time.perf_counter() - gate_pause_started, 3)
         gate_released = False
         channel_lock_released = False
+        local_handover = None
 
         def release_gate():
-            nonlocal gate_released, channel_lock_released
+            nonlocal gate_released, channel_lock_released, local_handover
+            if local_handover is not None:
+                try:
+                    self._release_local_ownership(local_handover)
+                except Exception:
+                    pass
+                local_handover = None
             if not gate_released:
                 try:
                     self._release_acquisition_gate(control, should_resume)
@@ -10278,6 +10533,31 @@ class InteractiveControlManager:
                                           "while the service is shutting down")}],
                     preflight=preflight,
                     extra={"recovery_wait": recovery_wait_info})
+            # Manual/autonomous handover: local acquisition must yield the
+            # shared channel before the direct gateway readback/write.
+            handover_started = time.perf_counter()
+            try:
+                local_handover = self._acquire_local_ownership(device, session)
+            except PhysicalCommandError as exc:
+                if timing is not None:
+                    timing["local_ownership_handover_s"] = round(
+                        time.perf_counter() - handover_started, 3)
+                release_gate()
+                return refused(
+                    "REFUSED_LOCAL_ACQUISITION_HANDOVER",
+                    "local_acquisition_ownership_handover_failed", str(exc),
+                    blockers=[{"code": "local_acquisition_ownership_handover_failed",
+                               "detail": str(exc)}],
+                    preflight=preflight,
+                    extra={"recovery_wait": recovery_wait_info})
+            if timing is not None:
+                timing["local_ownership_handover_s"] = round(
+                    time.perf_counter() - handover_started, 3)
+                timing["local_ownership_handover"] = (
+                    None if local_handover is None else
+                    {"mode": local_handover.get("mode"),
+                     "owner_id": local_handover.get("owner_id"),
+                     "local_acquisition_yielded": True})
             # Fresh live readback immediately before transmission. No write yet.
             progress.stage("Reading current register values")
             pre_readback_started = time.perf_counter()
@@ -10523,7 +10803,7 @@ class InteractiveControlManager:
                 expected_firmware=_device_firmware(device),
                 expected_protocol_version=_device_protocol_version(device),
                 expected_gateway_channel=(
-                    str(getattr(device, "gateway_channel", "") or "") or None))
+                    str(getattr(_physical_gateway_target(device), "gateway_channel", "") or "") or None))
         except PhysicalCommandError as exc:
             release_gate()
             return refused(
@@ -10973,7 +11253,10 @@ class InteractiveControlManager:
             return outcome
 
         persisted_readback = None
-        if is_remote_power:
+        if is_schedule:
+            persisted_readback = self._persist_verified_passive_schedule_readback(
+                device, readback_words)
+        elif is_remote_power:
             persisted_readback = self._persist_verified_remote_power_readback(
                 device, readback_words)
         elif is_feed_in_limit:
@@ -11715,9 +11998,16 @@ class InteractiveControlManager:
             raise
         gate_released = False
         channel_lock_released = False
+        local_handover = None
 
         def release_gate():
-            nonlocal gate_released, channel_lock_released
+            nonlocal gate_released, channel_lock_released, local_handover
+            if local_handover is not None:
+                try:
+                    self._release_local_ownership(local_handover)
+                except Exception:
+                    pass
+                local_handover = None
             if not gate_released:
                 try:
                     self._release_acquisition_gate(control, should_resume)
@@ -11731,6 +12021,15 @@ class InteractiveControlManager:
 
         entries = []
         try:
+            try:
+                local_handover = self._acquire_local_ownership(device, session)
+            except PhysicalCommandError as exc:
+                return {
+                    "attempted": True, "reconciled": False,
+                    "error_category": "local_acquisition_ownership_handover_failed",
+                    "error_message": str(exc), "entries": [],
+                    "no_automatic_retry": True,
+                }
             for item in uncertain:
                 register = int(item.get("register_address"))
                 width = int(item.get("register_width"))

@@ -1,5 +1,5 @@
-// Phase 4A compact Viewer panel for the Omarchy shadow EMS controller.
-// Communication is through the monitor backend proxy and dedicated SSH tunnel.
+// Phase 4B compact Viewer panel for the Omarchy shadow EMS controller.
+// Communication is through the monitor backend proxy and dedicated tunnel.
 // Editing persists only shadow reference values; no inverter writes exist.
 import {
   emsControllerStatus, emsControllerConfiguration,
@@ -25,6 +25,7 @@ const state = {
   message: "",
   error: "",
   timer: null,
+  sections: {},
   elements: {},
 };
 
@@ -64,8 +65,8 @@ function modeLabel(value, label) {
 }
 
 function configValues() {
-  const desired = state.status?.controller?.configuration?.desired ||
-    state.configuration?.configuration?.desired ||
+  const desired = state.configuration?.configuration?.desired ||
+    state.status?.controller?.configuration?.desired ||
     state.status?.controller?.profile?.desired || {};
   const actual = state.status?.controller?.configuration?.actual || {};
   return {desired, actual};
@@ -85,37 +86,45 @@ function renderSummary() {
       status === "differs" ? "Online · differs" :
       status === "cannot_verify" ? "Online · cannot verify" : "Online";
   } else if (state.online === false) {
-    const configured = state.status?.configured;
-    node.textContent = configured === false ? "Not configured" : "Offline";
+    node.textContent = state.status?.configured === false ? "Not configured" : "Offline";
   } else {
     node.textContent = "Checking…";
   }
 }
 
-function valueRow(label, desired, actual, unit, differs, key = null) {
-  const row = el("div", {className: `ems-value-row${differs ? " ems-diff" : ""}`,
-                         dataset: key ? {field: key} : {}});
+function valueRow(label, stored, actual, unit, differs, key = null) {
+  const row = el("div", {
+    className: `ems-value-row${differs ? " ems-diff" : ""}`,
+    dataset: key ? {field: key} : {},
+  });
   row.append(el("span", {className: "ems-value-label"}, label));
-  row.append(el("strong", {className: "ems-value-desired"}, fmtValue(desired, unit)));
+  row.append(el("strong", {className: "ems-value-stored"}, fmtValue(stored, unit)));
   row.append(el("strong", {className: "ems-value-actual"}, fmtValue(actual, unit)));
-  row.append(el("span", {className: `ems-match-badge${differs ? " differs" : " matches"}`},
-    differs ? "DIFFERS" : (actual === null || actual === undefined ? "UNAVAILABLE" : "MATCHES")));
+  row.append(el("span", {
+    className: `ems-match-badge${differs ? " differs" : " matches"}`,
+  }, differs ? "DIFFERS" :
+    (actual === null || actual === undefined ? "UNAVAILABLE" : "MATCHES")));
   return row;
 }
 
-function statusCard(title, value, stateName = "") {
-  const card = el("div", {className: `ems-status-card${stateName ? ` ${stateName}` : ""}`});
-  card.append(el("span", {className: "ems-card-label"}, title));
-  card.append(el("strong", {}, value));
-  return card;
+function collapsible(host, key, title, builder, {open = null} = {}) {
+  const details = el("details", {className: "ems-collapsible", dataset: {section: key}});
+  if (open !== null ? open : Boolean(state.sections[key])) details.open = true;
+  details.addEventListener("toggle", () => {
+    state.sections[key] = details.open;
+  });
+  details.append(el("summary", {}, title));
+  const body = el("div", {className: "ems-collapsible-body"});
+  builder(body);
+  details.append(body);
+  host.append(details);
+  return details;
 }
 
 function renderEditor(container) {
   const {desired} = configValues();
   const bounds = state.configuration?.configuration?.editable_bounds || DEFAULT_BOUNDS;
   const form = el("form", {className: "ems-config-form", id: "ems-config-form"});
-  form.append(el("div", {className: "ems-section-title"},
-    "Desired Fixed Passive reference (shadow only)"));
   const grid = el("div", {className: "ems-config-grid"});
   const fieldDefs = [
     ["gdes_w", "Gdes", "W", false],
@@ -123,7 +132,7 @@ function renderEditor(container) {
     ["bup_w", "Bup", "W", false],
     ["mode", "Mode", "", true],
     ["timeout_s", "Timeout", "s", true],
-    ["timeout_action", "Timeout action", "", true],
+    ["timeout_action", "Action", "", true],
   ];
   const inputs = {};
   for (const [key, label, unit, fixed] of fieldDefs) {
@@ -140,6 +149,7 @@ function renderEditor(container) {
       input.title = `${label} reviewed bounds ${bounds[key].min}..${bounds[key].max} ${unit}`;
       input.addEventListener("input", () => {
         state.dirty = true;
+        state.editing = true;
         state.message = "";
       });
     }
@@ -150,17 +160,20 @@ function renderEditor(container) {
   form.append(grid);
   form.append(el("p", {className: "ems-hint"},
     "Mode 3, timeout 0 and action 0 are fixed by the Fixed Passive profile. " +
-    "Changes are validated (Blo <= Bup), persisted on Omarchy and affect the " +
-    "shadow comparison reference only. No inverter write or correction occurs."));
+    "Validated edits persist on Omarchy and change only the shadow stored reference."));
   const actions = el("div", {className: "ems-config-actions"});
   const save = el("button", {type: "submit", className: "ems-primary",
-    title: "Persist desired shadow reference values on Omarchy"},
+    title: "Persist stored shadow reference values on Omarchy"},
     state.busy ? "Saving…" : "Save desired reference");
   save.disabled = state.busy;
   const reset = el("button", {type: "button", className: "ems-secondary",
     title: "Discard unsaved local edits"}, "Reset");
   reset.addEventListener("click", () => {
-    state.dirty = false; state.message = ""; state.error = ""; render();
+    state.dirty = false;
+    state.editing = false;
+    state.message = "";
+    state.error = "";
+    render();
   });
   actions.append(save, reset);
   form.append(actions);
@@ -175,8 +188,7 @@ async function saveConfiguration(inputs) {
   if (state.busy) return;
   const payload = {};
   for (const key of ["mode", "gdes_w", "blo_w", "bup_w", "timeout_s", "timeout_action"]) {
-    const raw = inputs[key].value;
-    const value = Number(raw);
+    const value = Number(inputs[key].value);
     if (!Number.isInteger(value)) {
       state.error = `${inputs[key].name}: integer value required`;
       state.message = "";
@@ -202,7 +214,8 @@ async function saveConfiguration(inputs) {
     }
     state.configuration = {configuration: result.configuration};
     state.dirty = false;
-    state.message = `Desired reference saved and verified · ${fmtTime(result.readback.read_back_at)} · ` +
+    state.editing = false;
+    state.message = `Stored reference saved and verified · ${fmtTime(result.readback.read_back_at)} · ` +
       `${result.configuration.comparison_status || "updated"}`;
     await refreshStatus();
   } catch (error) {
@@ -214,6 +227,36 @@ async function saveConfiguration(inputs) {
   }
 }
 
+function eventSummary(event) {
+  const details = event?.details || {};
+  const readable = details.message || details.summary || details.display_label;
+  if (readable) return String(readable);
+  return String(event?.event || "event").replaceAll("_", " ");
+}
+
+function renderEvents(host) {
+  collapsible(host, "events",
+    `Recent controller events (${state.events.length})`, body => {
+      if (!state.events.length) {
+        body.append(el("p", {className: "ems-hint"}, "No controller events available."));
+        return;
+      }
+      const list = el("div", {className: "ems-events-list", role: "list"});
+      for (const event of [...state.events].reverse().slice(0, 20)) {
+        const row = el("div", {
+          className: `ems-event-row severity-${String(event.severity || "info").toLowerCase()}`,
+          role: "listitem",
+        });
+        row.append(el("span", {className: "ems-event-time"}, fmtTime(event.timestamp)));
+        row.append(el("span", {className: "ems-event-code"},
+          String(event.event || "event").replaceAll("_", " ")));
+        row.append(el("span", {className: "ems-event-detail"}, eventSummary(event)));
+        list.append(row);
+      }
+      body.append(list);
+    });
+}
+
 function renderPanel() {
   const host = state.elements.body;
   if (!host) return;
@@ -222,204 +265,201 @@ function renderPanel() {
   const controller = status.controller || null;
   const online = state.online === true && controller;
   if (state.online === false && status.configured === false) {
-    const banner = el("div", {className: "ems-banner warning"},
-      "EMS Controller proxy is not configured for this Viewer. " +
-      "Deployment requires the dedicated SSH tunnel and [ems_controller] token configuration.");
-    host.append(banner);
+    host.append(el("div", {className: "ems-banner warning"},
+      "EMS Controller proxy is not configured for this Viewer."));
     return;
   }
   if (!online) {
     const backend = el("div", {className: "ems-banner danger"});
     backend.append(el("strong", {}, "EMS Controller offline"));
-    const error = status.error?.message || status.error || "Controller unreachable";
-    backend.append(el("span", {}, ` · ${error}`));
+    backend.append(el("span", {}, ` · ${status.error?.message || status.error || "unreachable"}`));
     host.append(backend);
+    if (state.error) host.append(el("p", {className: "ems-banner danger"}, state.error));
     if (state.events.length) renderEvents(host);
     return;
   }
-  const summary = controller.configuration || {};
+
+  const configuration = state.configuration?.configuration || controller.configuration || {};
   const {desired, actual} = configValues();
   const differences = differenceFields();
   const overall = controller.overall_status || "unknown";
-  const banner = el("div", {className: `ems-banner ${overall === "matches" ? "good" : overall === "differs" ? "warning" : "danger"}`});
-  banner.append(el("strong", {}, `Shadow controller · ${overall.replaceAll("_", " ")}`));
-  banner.append(el("span", {},
-    ` · ${controller.shadow_only ? "Shadow only (no active control)" : "State unknown"} · ` +
-    `${controller.physical_write_capability ? "write capability asserted" : "no inverter write capability"}`));
-  host.append(banner);
-
-  const strip = el("div", {className: "ems-status-grid"});
-  const serviceStatus = status.service_status || (status.online ? "online" : "offline");
-  strip.append(statusCard("Controller",
-    `${serviceStatus} · ${controller.service || "controller"} ${controller.service_version || ""}`,
-    status.online ? "good" : "danger"));
-  strip.append(statusCard("Operating state",
-    controller.shadow_only ? "Shadow · unarmed" : "Unknown", "good"));
-  strip.append(statusCard("Last successful verification",
-    fmtTime(controller.controller?.last_success_at ?? controller.communication?.last_success_at),
-    controller.communication?.state === "ok" ? "good" :
-      controller.communication?.state === "recovered" ? "good" : "warning"));
-  strip.append(statusCard("Reference comparison", overall,
-    overall === "matches" ? "good" : overall === "differs" ? "warning" : "danger"));
-  host.append(strip);
-
-  // Local acquisition health.
+  const evidence = controller.evidence || {};
+  const battery = evidence.battery || {};
+  const protection = evidence.protection || {};
   const snapshot = controller.acquisition?.snapshot || {};
-  const blocks = controller.evidence?.blocks || {};
-  const blockValues = Object.values(blocks);
+  const blockValues = Object.values(controller.evidence?.blocks || {});
   const freshCount = blockValues.filter(item => item?.usable).length;
   const stale = (controller.freshness?.stale_or_unusable_blocks) || [];
-  const localCard = el("section", {className: "ems-section"});
-  localCard.append(el("div", {className: "ems-section-title"}, "Local acquisition · Omarchy"));
-  const localGrid = el("div", {className: "ems-mini-grid"});
-  localGrid.append(statusCard("Sequence", fmtValue(snapshot.sequence ?? controller.acquisition?.source),
-    snapshot.communication_outcome === "success" ? "good" : "warning"));
-  localGrid.append(statusCard("Outcome", snapshot.communication_outcome || "—",
-    snapshot.communication_outcome === "success" ? "good" : "danger"));
-  localGrid.append(statusCard("Fresh blocks", `${freshCount}/${blockValues.length}`,
-    blockValues.length && freshCount === blockValues.length ? "good" : "warning"));
-  localGrid.append(statusCard("Last cycle (UTC)",
-    fmtTime(snapshot.cycle_completed_at)));
-  localGrid.append(statusCard("Acquisition source",
-    controller.acquisition?.source === "snapshot" ? "shared snapshot" : "direct gateway"));
-  localGrid.append(statusCard("Ownership",
-    snapshot.paused_for_ownership ? "yielded/paused" :
-      snapshot.ownership?.lease?.mode || "—",
-    snapshot.paused_for_ownership ? "warning" : "good"));
-  localCard.append(localGrid);
+
+  // Primary controller identity, connection and state.
+  const hero = el("section", {className: `ems-hero ${overall === "matches" ? "good" : overall === "differs" ? "warning" : "danger"}`});
+  const heroTop = el("div", {className: "ems-hero-top"});
+  heroTop.append(el("strong", {className: "ems-controller-name"},
+    `${controller.service || "EMS controller"} ${controller.service_version || ""}`.trim()));
+  heroTop.append(el("span", {className: "ems-connection-badge"},
+    `${status.service_status || "online"} · ${status.endpoint?.address || "loopback"}:${status.endpoint?.port || "—"}`));
+  heroTop.append(el("span", {className: `ems-state-badge ${overall === "matches" ? "good" : overall === "differs" ? "warning" : "danger"}`},
+    overall.replaceAll("_", " ")));
+  hero.append(heroTop);
+  hero.append(el("div", {className: "ems-hero-sub"},
+    `${controller.shadow_only ? "Shadow only (unarmed)" : "State unknown"} · no inverter write capability`));
+  host.append(hero);
+
+  // Primary actions: Manual Control / Transfer to EMS, plus disabled future slots.
+  const actions = el("div", {className: "ems-actions", id: "ems-controller-actions"});
+  const manual = el("button", {type: "button", className: "ems-primary",
+    id: "ems-manual-control-open",
+    title: "Open manual Inverter Control (shared acquisition handover remains coordinated)"},
+    "Manual Control");
+  manual.addEventListener("click", () => {
+    const panel = document.getElementById("inverter-control-panel");
+    if (panel?.hidden) document.getElementById("control-open")?.click();
+  });
+  const transfer = el("button", {type: "button", className: "ems-secondary",
+    id: "ems-transfer-to-ems",
+    title: "Open verified manual settings transfer to EMS shadow reference"},
+    "Transfer to EMS");
+  transfer.addEventListener("click", () => {
+    const panel = document.getElementById("inverter-control-panel");
+    if (panel?.hidden) document.getElementById("control-open")?.click();
+    window.dispatchEvent(new CustomEvent("ari:ems-transfer-open"));
+  });
+  const futures = [
+    ["Start", "Future phase slot — regulation is not enabled and no writes are permitted"],
+    ["Pause", "Future phase slot — regulation is not enabled and no writes are permitted"],
+    ["Stop & Restore", "Future phase slot — automated restoration is not enabled"],
+  ].map(([label, title]) => el("button", {
+    type: "button", className: "ems-secondary ems-future", disabled: "disabled",
+    title, "aria-disabled": "true",
+  }, label));
+  actions.append(manual, transfer, ...futures);
+  host.append(actions);
+
+  // Visible protection warnings are never hidden in collapsible sections.
+  const protectionActive = Boolean(protection.bms_protection_nonzero);
+  const alarmsActive = Boolean(protection.bms_alarms_nonzero);
+  const protectionLine = el("div", {
+    className: `ems-protection-line ${protectionActive ? "danger" : alarmsActive ? "warning" : "good"}`,
+    id: "ems-protection-warning",
+  });
+  const protectionText = protectionActive
+    ? `Protection: BMS protection bits set (${protection.bms_protection_0_raw ?? "—"} / ${protection.bms_protection_1_raw ?? "—"})`
+    : alarmsActive
+      ? `Protection: raw BMS alarm bits set (${fmtValue(protection.bms_alarms_raw)}); meanings unresolved — not treated as confirmed fault or alarm-free`
+      : `Protection: BMS protection ${protection.bms_protection_0_raw ?? "—"}/${protection.bms_protection_1_raw ?? "—"} · ` +
+        `raw alarms ${fmtValue(protection.bms_alarms_raw)} (bit meanings unresolved) · ` +
+        `limits ${fmtValue(protection.battery_charge_current_limit_a, "A")} / ` +
+        `${fmtValue(protection.battery_discharge_current_limit_a, "A")}`;
+  protectionLine.textContent = protectionText;
+  host.append(protectionLine);
+
+  // Single-line battery summary.
+  const batteryLine = el("div", {className: "ems-compact-line ems-battery-line", id: "ems-battery-summary"});
+  batteryLine.textContent =
+    `Battery ${fmtValue(battery.power_w, "W")} · SOC ${fmtValue(battery.soc_pct, "%")} · ` +
+    `${fmtValue(battery.temperature_c, "°C")} · ${fmtValue(battery.voltage_v, "V")} · ` +
+    `${fmtValue(battery.current_a, "A")} · SOH ${fmtValue(battery.soh_pct, "%")} · ` +
+    `Protection limits ${fmtValue(protection.battery_charge_current_limit_a, "A")}/` +
+    `${fmtValue(protection.battery_discharge_current_limit_a, "A")}`;
+  host.append(batteryLine);
+
+  // Compact acquisition health line.
+  const acquisitionLine = el("div", {className: "ems-compact-line", id: "ems-acquisition-health"});
+  const ownershipMode = snapshot.paused_for_ownership ? "yielded/paused" :
+    snapshot.ownership?.lease?.mode || "—";
+  acquisitionLine.textContent =
+    `Acquisition: ${controller.acquisition?.source === "snapshot" ? "shared snapshot" : "direct gateway"} · ` +
+    `${snapshot.communication_outcome || "—"} · blocks ${freshCount}/${blockValues.length} · ` +
+    `seq ${fmtValue(snapshot.sequence ?? controller.acquisition?.source)} · ownership ${ownershipMode}`;
+  host.append(acquisitionLine);
   if (stale.length) {
-    localCard.append(el("p", {className: "ems-inline-warning"},
+    host.append(el("p", {className: "ems-inline-warning"},
       `Stale/unusable blocks: ${stale.join(", ")}`));
   }
-  host.append(localCard);
+  if ((controller.blockers || []).length) {
+    host.append(el("p", {className: "ems-inline-warning"},
+      `Evidence warnings: ${controller.blockers.join(", ")}`));
+  }
+  if (controller.communication?.last_error_message) {
+    host.append(el("p", {className: "ems-inline-warning"},
+      `Communication: ${controller.communication.last_error_message}`));
+  }
 
-  // Actual vs desired settings.
-  const settings = el("section", {className: "ems-section"});
-  settings.append(el("div", {className: "ems-section-title"}, "Actual vs desired Passive settings"));
+  // Compact stored vs actual settings.
+  const settings = el("section", {className: "ems-section ems-settings"});
+  settings.append(el("div", {className: "ems-section-title"}, "Stored vs actual"));
   const header = el("div", {className: "ems-value-row ems-value-head"});
-  header.append(el("span", {}, "Parameter"), el("strong", {}, "Desired"),
+  header.append(el("span", {}, "Setting"), el("strong", {}, "Stored"),
     el("strong", {}, "Actual"), el("span", {}, "Status"));
   settings.append(header);
-  settings.append(valueRow("Operating mode",
-    modeLabel(desired.mode), modeLabel(actual.mode, actual.mode_label), "",
-    differences.has("mode"), "mode"));
+  settings.append(valueRow("Mode", modeLabel(desired.mode),
+    modeLabel(actual.mode, actual.mode_label), "", differences.has("mode"), "mode"));
   settings.append(valueRow("Gdes", desired.gdes_w, actual.gdes_w, "W",
     differences.has("gdes_w"), "gdes_w"));
   settings.append(valueRow("Blo", desired.blo_w, actual.blo_w, "W",
     differences.has("blo_w"), "blo_w"));
   settings.append(valueRow("Bup", desired.bup_w, actual.bup_w, "W",
     differences.has("bup_w"), "bup_w"));
-  settings.append(valueRow("Timeout", desired.timeout_s, actual.timeout_s, "s",
-    differences.has("timeout_s"), "timeout_s"));
-  settings.append(valueRow("Timeout action", desired.timeout_action, actual.timeout_action, "",
-    differences.has("timeout_action"), "timeout_action"));
+  settings.append(valueRow("Timeout / action",
+    `${desired.timeout_s ?? "—"} s / ${desired.timeout_action ?? "—"}`,
+    `${actual.timeout_s ?? "—"} s / ${actual.timeout_action ?? "—"}`, "",
+    differences.has("timeout_s") || differences.has("timeout_action"), "timeout_s"));
   if ((controller.configuration?.differences || []).length) {
     settings.append(el("p", {className: "ems-inline-warning"},
-      "Configuration differs: " +
+      "Stored reference differs: " +
       controller.configuration.differences.map(
         d => `${d.field} ${d.actual} → ${d.desired}`).join(", ")));
   }
-  if ((controller.blockers || []).length) {
-    settings.append(el("p", {className: "ems-inline-warning"},
-      `Evidence blockers: ${controller.blockers.join(", ")}`));
-  }
   host.append(settings);
-
-  // Battery, protection, communication.
-  const evidence = controller.evidence || {};
-  const battery = evidence.battery || {};
-  const protection = evidence.protection || {};
-  const comm = controller.communication || {};
-  const grid = el("div", {className: "ems-evidence-grid"});
-  const batteryCard = el("section", {className: "ems-section"});
-  batteryCard.append(el("div", {className: "ems-section-title"}, "Battery"));
-  const batteryGrid = el("div", {className: "ems-mini-grid"});
-  batteryGrid.append(statusCard("Power", fmtValue(battery.power_w, "W")));
-  batteryGrid.append(statusCard("SOC", fmtValue(battery.soc_pct, "%")));
-  batteryGrid.append(statusCard("Temperature", fmtValue(battery.temperature_c, "°C")));
-  batteryGrid.append(statusCard("Voltage", fmtValue(battery.voltage_v, "V")));
-  batteryGrid.append(statusCard("Current", fmtValue(battery.current_a, "A")));
-  batteryGrid.append(statusCard("SOH", fmtValue(battery.soh_pct, "%")));
-  batteryCard.append(batteryGrid);
-  grid.append(batteryCard);
-
-  const protectionCard = el("section", {className: "ems-section"});
-  protectionCard.append(el("div", {className: "ems-section-title"}, "Protection, alarms & communication"));
-  const protectionGrid = el("div", {className: "ems-mini-grid"});
-  const protectionActive = Boolean(protection.bms_protection_nonzero);
-  const alarmsActive = Boolean(protection.bms_alarms_nonzero);
-  protectionGrid.append(statusCard("BMS protection",
-    `${protection.bms_protection_0_raw ?? "—"} / ${protection.bms_protection_1_raw ?? "—"}`,
-    protectionActive ? "danger" : protection.bms_protection_nonzero === false ? "good" : "warning"));
-  protectionGrid.append(statusCard("BMS alarms raw",
-    fmtValue(protection.bms_alarms_raw),
-    alarmsActive ? "warning" : protection.bms_alarms_nonzero === false ? "good" : "warning"));
-  protectionGrid.append(statusCard("Alarm bit meanings",
-    protection.bms_alarm_bit_meanings_verified ? "verified" : "unresolved (never assumed clear)"));
-  protectionGrid.append(statusCard("Charge limit",
-    fmtValue(protection.battery_charge_current_limit_a, "A")));
-  protectionGrid.append(statusCard("Discharge limit",
-    fmtValue(protection.battery_discharge_current_limit_a, "A")));
-  const commState = comm.state || "unknown";
-  protectionGrid.append(statusCard("Communication",
-    `${commState} · failures ${comm.consecutive_failures ?? 0} · backoff ${comm.backoff_s ?? "—"} s`,
-    commState === "ok" || commState === "recovered" ? "good" : "warning"));
-  protectionCard.append(protectionGrid);
-  if (comm.last_error_message) {
-    protectionCard.append(el("p", {className: "ems-inline-warning"},
-      `Last communication error: ${comm.last_error_message}`));
-  }
-  if (alarmsActive) {
-    protectionCard.append(el("p", {className: "ems-inline-warning"},
-      "Raw BMS alarm bits are set; bit meanings are unresolved and are not treated as a confirmed fault or alarm-free state."));
-  }
-  grid.append(protectionCard);
-  host.append(grid);
-
-  // Configuration editor.
-  const configSection = el("section", {className: "ems-section"});
-  renderEditor(configSection);
-  const storage = state.configuration?.configuration?.storage ||
-    controller.configuration?.storage || {};
-  configSection.append(el("p", {className: "ems-hint"},
-    `Reference source: ${storage.source || "config default"}` +
-    (storage.updated_at ? ` · persisted ${fmtTime(storage.updated_at)}` : "")));
-  host.append(configSection);
 
   if (state.error) host.append(el("p", {className: "ems-banner danger"}, state.error));
   if (state.message) host.append(el("p", {className: "ems-banner good"}, state.message));
-  host.append(el("p", {className: "ems-hint"},
-    "Manual Inverter Control remains a separate panel. While shared acquisition is active, " +
-    "manual control write transport is not available without direct-acquisition rollback/handover."));
+
+  // Collapsible details keep the default 960px view compact.
+  collapsible(host, "acquisition", "Local acquisition details", body => {
+    const grid = el("div", {className: "ems-mini-grid"});
+    const item = (label, value) => {
+      const card = el("div", {className: "ems-status-card"});
+      card.append(el("span", {className: "ems-card-label"}, label));
+      card.append(el("strong", {}, value));
+      grid.append(card);
+    };
+    item("Sequence", fmtValue(snapshot.sequence ?? controller.acquisition?.source));
+    item("Outcome", snapshot.communication_outcome || "—");
+    item("Fresh blocks", `${freshCount}/${blockValues.length}`);
+    item("Last cycle", fmtTime(snapshot.cycle_completed_at));
+    item("Source", controller.acquisition?.source === "snapshot" ? "shared snapshot" : "direct gateway");
+    item("Ownership", ownershipMode);
+    body.append(grid);
+    if (stale.length) {
+      body.append(el("p", {className: "ems-inline-warning"},
+        `Stale/unusable blocks: ${stale.join(", ")}`));
+    }
+  });
+
+  collapsible(host, "technical", "Technical, communication & rollback", body => {
+    const comm = controller.communication || {};
+    const lines = [
+      `Last successful verification: ${fmtTime(controller.controller?.last_success_at ?? comm.last_success_at)}`,
+      `Communication: ${comm.state || "unknown"} · failures ${comm.consecutive_failures ?? 0} · backoff ${comm.backoff_s ?? "—"} s`,
+      `Controller poll interval: ${controller.controller?.poll_interval_s ?? "—"} s · restarts ${controller.controller?.restart_count ?? 0}`,
+      `Stored reference source: ${configuration.storage?.source || "config default"}` +
+        (configuration.storage?.updated_at ? ` · persisted ${fmtTime(configuration.storage.updated_at)}` : ""),
+      `Rollback profile: ${configuration.rollback_available && configuration.previous_profile?.desired
+        ? `available (mode ${configuration.previous_profile.desired.mode}, ` +
+          `Gdes ${configuration.previous_profile.desired.gdes_w} W, ` +
+          `Blo ${configuration.previous_profile.desired.blo_w} W, ` +
+          `Bup ${configuration.previous_profile.desired.bup_w} W)`
+        : "none recorded"}`,
+    ];
+    for (const line of lines) body.append(el("p", {className: "ems-hint"}, line));
+  });
+
+  collapsible(host, "editor", "Edit stored reference (shadow only)", body => {
+    renderEditor(body);
+  });
 
   renderEvents(host);
-}
-
-function renderEvents(host) {
-  const section = el("section", {className: "ems-section ems-events"});
-  section.append(el("div", {className: "ems-section-title"},
-    `Recent controller events (${state.events.length})`));
-  if (!state.events.length) {
-    section.append(el("p", {className: "ems-hint"}, "No controller events available."));
-    host.append(section);
-    return;
-  }
-  const table = el("div", {className: "ems-events-list", role: "list"});
-  for (const event of [...state.events].reverse().slice(0, 20)) {
-    const row = el("div", {className: `ems-event-row severity-${String(event.severity || "info").toLowerCase()}`, role: "listitem"});
-    row.append(el("span", {className: "ems-event-time"}, fmtTime(event.timestamp)));
-    row.append(el("span", {className: "ems-event-code"}, event.event || "event"));
-    row.append(el("span", {className: "ems-event-detail"},
-      event.details ? JSON.stringify(event.details).slice(0, 180) : ""));
-    table.append(row);
-  }
-  section.append(table);
-  host.append(section);
-}
-
-function render() {
-  renderSummary();
-  if (state.open) renderPanel();
 }
 
 async function refreshStatus() {
@@ -450,11 +490,17 @@ async function refreshStatus() {
   render();
 }
 
+function render() {
+  renderSummary();
+  if (state.open) renderPanel();
+}
+
 function refreshLoop() {
   if (state.timer !== null) return;
   state.timer = window.setInterval(() => {
     if (document.visibilityState === "hidden") return;
-    if (state.open) refreshStatus();
+    if (!state.open || state.busy || state.dirty) return;
+    refreshStatus();
   }, REFRESH_MS);
 }
 
@@ -479,6 +525,9 @@ export function setupEmsController() {
     state.open = false;
     panel.hidden = true;
     openButton.setAttribute("aria-expanded", "false");
+  });
+  window.addEventListener("ari:ems-controller-updated", () => {
+    if (state.open) refreshStatus();
   });
   render();
   // One bounded status fetch populates the header summary without changing

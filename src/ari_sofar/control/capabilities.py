@@ -458,9 +458,55 @@ def _mask_support(evidence: Mapping[str, Any] | None, definition: CommandDefinit
     return bits == ((1 << definition.width) - 1)
 
 
+def _physical_remote_interface(device):
+    if str(getattr(device, "transport", "") or "") != "shared_snapshot":
+        return None
+    interfaces = getattr(device, "interfaces", ()) or ()
+    candidates = []
+    for item in interfaces:
+        if getattr(item, "transport", None) != "remote_rtu" or \
+                not bool(getattr(item, "enabled", True)):
+            continue
+        port = getattr(item, "port", None)
+        if not str(getattr(item, "address", "") or "").strip() or \
+                isinstance(port, bool) or not isinstance(port, int) or \
+                not 1 <= port <= 65535 or \
+                not str(getattr(item, "gateway_channel", "") or "").strip():
+            continue
+        candidates.append(item)
+    if len(candidates) == 1:
+        return candidates[0]
+    return None
+
+
 def _transport_capability(device, profile: FirmwareProfile | None = None) -> dict[str, Any]:
     transport = str(getattr(device, "transport", "") or "")
     gateway_channel = str(getattr(device, "gateway_channel", "") or "")
+    if transport == "shared_snapshot":
+        remote = _physical_remote_interface(device)
+        if remote is None or not str(getattr(remote, "gateway_channel", "") or "").strip():
+            return {
+                "available": False,
+                "transport": "shared_snapshot",
+                "status": "unavailable",
+                "reason": "no_active_control_transport",
+                "detail": "shared_snapshot_remote_rtu_control_target_missing",
+                "requirements": [
+                    "configured enabled remote_rtu interface on the same device "
+                    "for coordinated manual write handover",
+                    "local acquisition ownership lease handover API",
+                ],
+            }
+        return {
+            "available": True,
+            "transport": "shared_snapshot",
+            "physical_transport": "remote_rtu",
+            "gateway_channel": str(getattr(remote, "gateway_channel", "") or ""),
+            "status": "verified_transport_path_via_shared_acquisition",
+            "reason": None,
+            "requirements": [],
+            "handover": "coordinated local acquisition ownership lease",
+        }
     if transport == "remote_rtu":
         if not gateway_channel:
             return {
@@ -512,7 +558,11 @@ def _transport_capability(device, profile: FirmwareProfile | None = None) -> dic
         "transport": transport or "none",
         "status": "unavailable",
         "reason": "no_active_control_transport",
-        "requirements": ["configure an active verified remote_rtu control transport"],
+        "requirements": [
+            "configure an active verified remote_rtu control transport",
+            "or an active shared_snapshot interface with a configured remote_rtu "
+            "handover target and coordination API",
+        ],
     }
 
 

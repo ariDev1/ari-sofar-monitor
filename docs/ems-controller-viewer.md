@@ -1,8 +1,10 @@
-# Phase 4A — EMS Controller Viewer integration
+# Phase 4A/4B — EMS Controller Viewer integration and commissioning transfer
 
-Status: implementation and focused synthetic validation only, 2026-12-24,
-branch `feature/autonomous-ems-controller`. No production deployment, gateway
-change, inverter command or automatic correction is included.
+Status: Phase 4A Viewer integration plus Phase 4B operator commissioning and
+EMS configuration transfer implementation with focused synthetic validation,
+2026-12-24, branch `feature/autonomous-ems-controller`. No production
+deployment, gateway change, inverter command, automatic correction or
+regulation activation is included.
 
 ## Viewer panel
 
@@ -12,23 +14,25 @@ panel (`web/frontend/js/ems-controller.js`, `css/ems-controller.css`,
 Instrument themes remain consistent. It communicates only with the monitor
 backend proxy; the browser never talks directly to Omarchy or the controller.
 
-The panel displays:
+The Phase 4B panel is deliberately compact (no default scrolling target at
+960 px) and displays:
 
-* controller online/offline and service status;
-* shadow/active operating state (shadow-only, no write capability);
-* local acquisition source, sequence/outcome/freshness/ownership and stale or
-  unusable blocks;
-* current versus desired mode, Gdes, Blo, Bup, timeout and action with explicit
-  DIFFERS highlighting;
-* battery power, SOC, temperature, voltage/current/SOH;
-* BMS protection words, raw alarm words with unresolved-meaning warning,
-  battery limits and controller communication status;
-* last successful verification timestamp;
-* recent controller events;
-* desired Fixed Passive reference editor with validation and saved readback.
+* primary controller/service name, connection badge and overall shadow state;
+* visible protection warnings (BMS protection/alarm words and unresolved
+  meanings) and a single-line battery summary (power, SOC, temperature,
+  voltage, current, SOH, limits);
+* compact stored-versus-actual mode, Gdes, Blo, Bup and combined timeout/action
+  rows with explicit DIFFERS highlighting;
+* one-line shared-acquisition health (source, outcome, fresh blocks, sequence,
+  ownership) plus stale/evidence/communication warnings;
+* `Manual Control` and `Transfer to EMS` actions, plus disabled future
+  `Start`, `Pause` and `Stop & Restore` slots (prepared UI only; no writes);
+* collapsible `Local acquisition details`, technical/communication/rollback
+  details, stored-reference editor and human-readable recent events.
 
-There is no inverter command, apply/restore or generic register write control
-in this panel.
+Raw JSON is not shown in the panel or event list. There is no inverter
+command, regulation start, apply/restore or generic register write control in
+this panel.
 
 ## Authenticated Viewer communication
 
@@ -61,7 +65,14 @@ Viewer backend routes (same-origin, existing local security middleware):
 * `GET /api/v1/ems-controller/configuration`;
 * `PUT /api/v1/ems-controller/configuration` — bounded JSON, validated against
   the Fixed Passive reviewed bounds, forwarded to the controller with the
-  separate configuration token and returning persisted readback.
+  separate configuration token and returning persisted readback;
+* `GET /api/v1/ems/devices/{device_id}/control/ems-transfer` — read-only
+  preview of fresh verified manual settings versus the existing EMS stored
+  profile;
+* `POST /api/v1/ems/devices/{device_id}/control/ems-transfer` — explicit
+  `confirm=true` plus preview digest; re-captures fresh verified settings,
+  rejects stale/changed/unverified/unsupported data and forwards only the
+  verified Fixed Passive profile to the controller.
 
 ## Persistent desired reference values
 
@@ -77,18 +88,48 @@ restart reloads the persisted reference. **No inverter write, correction or
 command capability exists.** Invalid fields/bounds/order are rejected without
 changing persisted values.
 
-## Manual Inverter Control compatibility limitation
+## Verified manual settings transfer to EMS
 
-The existing manual Inverter Control workspace is preserved separately and
-unchanged. Because ARI's active monitor interface is now `shared_snapshot`,
-the manual physical-control transport capability reports unavailable
-(`no_active_control_transport`; requires an active verified `remote_rtu` write
-transport). Operators must not run manual physical control while the local
-acquisition owner holds the gateway channel: restore/select the direct
-`remote_rs485` rollback configuration, stop local acquisition first, and use
-the existing authorization/preflight/readback/audit workflow. Manual/autonomous
-handover through the ownership lease and gateway reservation remains a future
-phase; Phase 4A adds no physical command path.
+Inverter Control includes `Transfer to EMS`. Preview captures fresh persisted
+raw-word-verified FC03 readback for mode, Gdes, Blo, Bup and timeout/action
+compatibility from the monitor database (manual session readbacks persist
+immediate FC03 schedule/mode evidence; diagnostics persist timeout/action).
+Proposal/preview records, stale observations, raw/value mismatches,
+non-Passive modes, non-0/0 timeout/action, out-of-bounds values and unresolved
+uncertain writes are rejected. The confirmation dialog compares the existing
+EMS stored profile with the proposed verified manual profile; confirming
+re-captures and checks the preview digest, then:
+
+* persists the profile atomically owner-only on Omarchy with the previous
+  stored profile preserved for rollback;
+* re-reads `desired.json` from disk and returns verified readback/digest;
+* records a human-readable `ems_profile_transferred` event;
+* leaves manual session state, restoration obligations and captured original
+  settings untouched and transmits no inverter command.
+
+Controller endpoint `PUT /v1/configuration/transfer` uses the separate
+configuration token and re-validates device/profile/source, evidence raw
+words and Fixed Passive bounds. It remains shadow-reference-only.
+
+## Manual Inverter Control with shared acquisition handover
+
+Manual Inverter Control remains a separate workspace, now available while ARI
+uses `shared_snapshot` if the device has exactly one configured enabled
+`remote_rtu` interface. Capability resolution reports the physical gateway
+channel from that interface while shared acquisition stays active; missing or
+ambiguous remote interfaces still fail closed with
+`no_active_control_transport`.
+
+Before the fresh pre-write gateway readback/write (and before reconciliation
+reads), the existing acquisition gate pauses/drains the monitor worker and
+the monitor calls the local owner API `POST /v1/ownership/acquire` with
+`mode=manual_control`. The owner finishes any in-flight read, yields without
+new gateway reads, fails queued on-demand reads with `ownership_paused` and
+blocks competing control leases. Release happens after write/readback in the
+existing gate cleanup, letting local acquisition resume. All existing
+explicit authorization, preflight, immediate readback, restoration,
+reconciliation, audit and no-retry safeguards are unchanged; there is no
+config edit, service restart or competing acquisition owner.
 
 ## Focused tests
 
@@ -96,5 +137,10 @@ phase; Phase 4A adds no physical command path.
 authentication, validation/readback, atomic persistent storage and restart
 reload, no gateway access/writes on configuration changes, Viewer proxy
 online/offline/disabled behavior, HTTP proxy routes, frontend static contract
-and theme-token CSS, and the manual-control transport limitation with
-`shared_snapshot`.
+and theme-token CSS, transfer candidate stale/unverified/unsupported rejection,
+transfer persistence/previous-profile/event, Viewer transfer preview/confirm
+with restoration preservation, and shared-snapshot capability plus local
+ownership handover/conflict/yield. `tests/test_ems_controller_panel_browser.py`
+covers the compact 960 px panel, collapsible sections, disabled future slots
+and verified transfer dialog when Playwright Chromium is available (otherwise
+explicitly skipped).

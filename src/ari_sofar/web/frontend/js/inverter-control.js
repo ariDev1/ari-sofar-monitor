@@ -7,6 +7,7 @@ import {
   interactiveControlRestore, interactiveControlEnd,
   interactiveControlResearchEnvelope,
   interactiveControlRestorationAuthorization, interactiveControlReconcile,
+  interactiveControlEmsTransferPreview, interactiveControlEmsTransfer,
 } from "./api.js";
 import {baselineForField, getBaselineState} from "./baseline.js";
 import {ELECTRICAL_CLASSES, electricalPresentation, applyElectricalValue}
@@ -188,6 +189,10 @@ const state = {
   timers: {refresh: null, measurement: null},
   inFlight: false,
   controller: null,
+  emsTransfer: {
+    open: false, loading: false, busy: false, preview: null,
+    result: null, error: "",
+  },
   elements: {},
   liveNodes: new Map(),
   parameterRows: new Map(),
@@ -1165,6 +1170,10 @@ function mountSkeleton() {
   const statusActions = el("div", {className: "control-operator-actions"});
   const authOpen = el("button", {type: "button", className: "control-auth-open",
     id: "control-authorize-open", "aria-expanded": "false"}, "Session & authorization");
+  const emsTransferOpen = el("button", {type: "button", className: "control-auth-open",
+    id: "control-ems-transfer-open",
+    title: "Transfer fresh verified manual Passive settings to the EMS shadow reference (no inverter command or restoration change)"},
+    "Transfer to EMS");
   const restoreFinish = el("button", {type: "button", className: "control-restore-button control-restore-compact",
     id: "control-restore-finish"}, "Restore & finish");
   restoreFinish.hidden = true;
@@ -1181,7 +1190,7 @@ function mountSkeleton() {
     "Capabilities, profiles & EMS advisory");
   operatorPopover.append(operatorTechnical, extensionsOpen);
   operatorDetails.append(operatorDetailsSummary, operatorPopover);
-  statusActions.append(authOpen, restoreFinish, operatorDetails);
+  statusActions.append(authOpen, emsTransferOpen, restoreFinish, operatorDetails);
   const closeButton = document.getElementById("control-close");
   if (closeButton) statusActions.append(closeButton);
   statusTop.append(toolbarTitle, statusText, verifiedMode, statusActions);
@@ -1380,6 +1389,24 @@ function mountSkeleton() {
   authCard.append(authForm, authStatusDetail);
   authModal.append(authCard);
   authModal.hidden = true;
+
+  // Compact verified manual -> EMS shadow reference transfer dialog.
+  const emsTransferModal = el("div", {className: "control-auth-modal",
+    id: "control-ems-transfer-modal"});
+  emsTransferModal.hidden = true;
+  const emsTransferCard = el("section", {
+    className: "control-card control-auth-dialog control-ems-transfer-dialog",
+    id: "control-ems-transfer-card", role: "dialog", "aria-modal": "true",
+    "aria-labelledby": "control-ems-transfer-title"});
+  const emsTransferHead = el("div", {className: "control-auth-dialog-head"});
+  const emsTransferClose = el("button", {type: "button",
+    id: "control-ems-transfer-close", "aria-label": "Close transfer to EMS dialog"}, "Close");
+  emsTransferHead.append(el("h3", {id: "control-ems-transfer-title"}, "Transfer to EMS"),
+    emsTransferClose);
+  const emsTransferBody = el("div", {className: "control-ems-transfer-body",
+    id: "control-ems-transfer-body", "aria-live": "polite"});
+  emsTransferCard.append(emsTransferHead, emsTransferBody);
+  emsTransferModal.append(emsTransferCard);
 
   const settingsGrid = el("div", {className: "control-inline-grid"});
   const settingsStatus = el("p", {className: "control-note control-inline-status",
@@ -1927,7 +1954,8 @@ function mountSkeleton() {
   observationColumn.append(liveStrip, responseCard, researchDetails);
   const mainGrid = el("div", {className: "control-main-grid"});
   mainGrid.append(controlsColumn, observationColumn);
-  shell.append(statusBand, changeBar, settingsStatus, mainGrid, authModal);
+  shell.append(statusBand, changeBar, settingsStatus, mainGrid, authModal,
+    emsTransferModal);
   host.append(shell);
 
   state.elements = {
@@ -1938,6 +1966,7 @@ function mountSkeleton() {
     operatorState, operatorStateDetail, operatorDetails, operatorPopover,
     operatorTechnical,
     authOpen, authModal, authClose, authCard,
+    emsTransferOpen, emsTransferModal, emsTransferClose, emsTransferBody,
     authSummary, authForm, authStandardControls, authStandardTitle,
     authStandardList, authGuidance, authSetupNote, authScopeSummary,
     authCompatibilityNote, authOptional,
@@ -2150,6 +2179,13 @@ function mountSkeleton() {
   startSession.addEventListener("click", () => startAuthorizedSession());
   cancelAuth.addEventListener("click", () => cancelAuthorization());
   restoreFinish.addEventListener("click", () => restoreAndFinish());
+  emsTransferOpen.addEventListener("click", () => {
+    openEmsTransfer().catch(console.error);
+  });
+  emsTransferClose.addEventListener("click", closeEmsTransfer);
+  emsTransferModal.addEventListener("click", event => {
+    if (event.target === emsTransferModal) closeEmsTransfer();
+  });
   for (const input of [operatorInput, experimentInput, maxCommandsInput,
                        durationInput, authorizeAck]) {
     input.addEventListener("input", () => updateAuthorizationButtons());
@@ -2187,6 +2223,11 @@ function resetWorkspaceForDevice(deviceId) {
   state.authFormInitialized = false;
   state.authDialogOpen = false;
   state.authDialogDismissed = false;
+  state.emsTransfer = {
+    open: false, loading: false, busy: false, preview: null,
+    result: null, error: "",
+  };
+  if (state.elements?.emsTransferModal) state.elements.emsTransferModal.hidden = true;
   if (state.elements?.authorizeAck) state.elements.authorizeAck.checked = false;
   if (state.elements?.peakShavingScopeInput) {
     state.elements.peakShavingScopeInput.checked = false;
@@ -7056,6 +7097,198 @@ function onMeasurementCycle(event) {
   }, 25);
 }
 
+function closeEmsTransfer() {
+  state.emsTransfer.open = false;
+  state.emsTransfer.loading = false;
+  state.emsTransfer.busy = false;
+  state.emsTransfer.error = "";
+  if (state.elements?.emsTransferModal) state.elements.emsTransferModal.hidden = true;
+  render();
+}
+
+async function openEmsTransfer() {
+  if (!state.deviceId) {
+    state.deviceId = state.selectedDevice ||
+      document.getElementById("device-select")?.value || null;
+  }
+  if (!state.deviceId) return;
+  if (!state.active) await loadControlWorkspace(state.deviceId);
+  state.emsTransfer = {
+    open: true, loading: true, busy: false, preview: null,
+    result: null, error: "",
+  };
+  if (state.elements?.emsTransferModal) state.elements.emsTransferModal.hidden = false;
+  renderEmsTransferModal();
+  try {
+    const preview = await interactiveControlEmsTransferPreview(state.deviceId);
+    state.emsTransfer.preview = preview;
+  } catch (error) {
+    state.emsTransfer.error = error?.message || String(error);
+  } finally {
+    state.emsTransfer.loading = false;
+    renderEmsTransferModal();
+  }
+}
+
+async function refreshEmsTransferPreview() {
+  if (!state.deviceId || state.emsTransfer.busy) return;
+  state.emsTransfer.loading = true;
+  state.emsTransfer.result = null;
+  state.emsTransfer.error = "";
+  renderEmsTransferModal();
+  try {
+    state.emsTransfer.preview = await interactiveControlEmsTransferPreview(state.deviceId);
+  } catch (error) {
+    state.emsTransfer.error = error?.message || String(error);
+  } finally {
+    state.emsTransfer.loading = false;
+    renderEmsTransferModal();
+  }
+}
+
+async function confirmEmsTransfer() {
+  const preview = state.emsTransfer.preview;
+  if (!preview?.ready || !preview?.candidate?.digest || state.emsTransfer.busy) return;
+  state.emsTransfer.busy = true;
+  state.emsTransfer.error = "";
+  state.emsTransfer.result = null;
+  renderEmsTransferModal();
+  try {
+    const result = await interactiveControlEmsTransfer(state.deviceId, {
+      confirm: true, digest: preview.candidate.digest,
+    });
+    if (!result?.transferred || !result?.readback?.verified) {
+      throw new Error(result?.error?.message || "EMS transfer readback verification failed");
+    }
+    state.emsTransfer.result = result;
+    state.message = "Verified manual settings transferred to EMS shadow reference · " +
+      "previous profile preserved for rollback · shadow-only, no inverter command transmitted.";
+    window.dispatchEvent(new CustomEvent("ari:ems-controller-updated"));
+    refresh().catch(console.error);
+  } catch (error) {
+    state.emsTransfer.error = error?.message || String(error);
+  } finally {
+    state.emsTransfer.busy = false;
+    renderEmsTransferModal();
+  }
+}
+
+function emsProfileValue(key, value) {
+  if (key === "mode") return value === null || value === undefined ? "—" : String(value);
+  if (key === "timeout_s") return value === null || value === undefined ? "—" : `${value} s`;
+  if (key === "timeout_action") return value === null || value === undefined ? "—" : String(value);
+  return value === null || value === undefined ? "—" : `${value} W`;
+}
+
+function renderEmsTransferModal() {
+  const host = state.elements?.emsTransferBody;
+  if (!host || !state.elements?.emsTransferModal) return;
+  state.elements.emsTransferModal.hidden = !state.emsTransfer.open;
+  if (!state.emsTransfer.open) return;
+  host.replaceChildren();
+  const transfer = state.emsTransfer;
+  const preview = transfer.preview;
+  const result = transfer.result;
+
+  if (transfer.loading) {
+    host.append(el("p", {className: "control-note"}, "Capturing fresh verified manual settings…"));
+    return;
+  }
+  if (result?.transferred) {
+    host.append(el("p", {className: "control-note control-transfer-success"},
+      `Transferred to EMS shadow reference · readback verified ${result.readback?.read_back_at ? formatTimestamp(result.readback.read_back_at) : ""} · previous profile ` +
+      `${result.rollback_available ? "preserved for rollback" : "unchanged"} · no inverter command transmitted · restoration obligations unchanged.`));
+    host.append(el("p", {className: "control-note"},
+      "The EMS controller remains shadow-only; transfer did not activate regulation, write an inverter register or alter manual restoration obligations."));
+    const actions = el("div", {className: "control-button-row"});
+    const close = el("button", {type: "button", className: "control-primary",
+      id: "control-ems-transfer-done"}, "Done");
+    close.addEventListener("click", closeEmsTransfer);
+    actions.append(close);
+    host.append(actions);
+    return;
+  }
+  if (transfer.error) {
+    host.append(el("p", {className: "control-transfer-error", role: "alert"},
+      `Transfer blocked: ${transfer.error}`));
+  }
+  if (!preview) {
+    const actions = el("div", {className: "control-button-row"});
+    const recapture = el("button", {type: "button", className: "control-primary",
+      id: "control-ems-transfer-recapture"}, "Capture verified settings");
+    recapture.addEventListener("click", () => refreshEmsTransferPreview().catch(console.error));
+    actions.append(recapture);
+    host.append(actions);
+    return;
+  }
+  const candidate = preview.candidate || {};
+  const blockers = preview.blockers || [];
+  const evidence = candidate.evidence || {};
+  const existing = preview.existing_profile || {};
+  const proposed = preview.proposed_profile || candidate.values || candidate.partial_values || {};
+  const fields = [
+    ["mode", "Mode"], ["gdes_w", "Gdes"], ["blo_w", "Blo"], ["bup_w", "Bup"],
+    ["timeout_s", "Timeout"], ["timeout_action", "Timeout action"],
+  ];
+  if (blockers.length) {
+    host.append(el("p", {className: "control-transfer-error", role: "alert"},
+      `Transfer unavailable: ${blockers.map(item => String(item).replaceAll("_", " ")).join(", ")}`));
+  }
+  const summary = el("p", {className: "control-note"},
+    `Source: ${candidate.source || "persisted verified FC03 readback"} · ` +
+    `freshness max ${candidate.max_age_s ?? "—"} s · timeout/action compatibility ` +
+    `${candidate.blockers?.includes("timeout_action_incompatible") ? "incompatible" : "0/0 compatible"} · ` +
+    `EMS target ${preview.ems?.online ? "online" : "offline"} · shadow reference only, no inverter write.`);
+  host.append(summary);
+  if (candidate.active_manual_session) {
+    host.append(el("p", {className: "control-note"},
+      "A manual session is active; transferring to EMS does not change its restoration obligations or captured original settings."));
+  }
+  const table = el("div", {className: "control-transfer-table", role: "table",
+    "aria-label": "Existing EMS profile versus proposed verified manual settings"});
+  const head = el("div", {className: "control-transfer-row control-transfer-head", role: "row"});
+  for (const label of ["Setting", "Existing EMS stored", "Proposed verified manual", "Evidence age"]) {
+    head.append(el("span", {role: "columnheader"}, label));
+  }
+  table.append(head);
+  for (const [key, label] of fields) {
+    const row = el("div", {className: "control-transfer-row", role: "row"});
+    const changed = (existing?.[key] ?? null) !== (proposed?.[key] ?? null);
+    row.append(
+      el("span", {className: "control-transfer-label"}, label),
+      el("strong", {className: changed ? "control-transfer-changed" : ""}, emsProfileValue(key, existing?.[key])),
+      el("strong", {className: changed ? "control-transfer-changed" : ""}, emsProfileValue(key, proposed?.[key])),
+      el("span", {className: "control-transfer-age"},
+        evidence[key]?.age_s !== undefined ? `${evidence[key].age_s} s` : "—"));
+    table.append(row);
+  }
+  host.append(table);
+  if (preview.rollback_available) {
+    host.append(el("p", {className: "control-note"},
+      "Previous EMS stored profile is preserved for rollback on confirmation."));
+  }
+  host.append(el("p", {className: "control-note"},
+    "Confirmation persists the proposed values atomically on Omarchy, verifies readback and records a human-readable event. " +
+    "It never activates regulation, transmits inverter commands or changes restoration obligations."));
+  const actions = el("div", {className: "control-button-row"});
+  const confirm = el("button", {type: "button", className: "control-primary",
+    id: "control-ems-transfer-confirm",
+    title: preview.ready ? "Confirm transfer to EMS shadow reference" :
+      "Blocked until fresh verified compatible settings and an online EMS controller are available"},
+    transfer.busy ? "Transferring…" : "Confirm transfer to EMS");
+  confirm.disabled = Boolean(!preview.ready || transfer.busy || !candidate.digest);
+  confirm.addEventListener("click", () => confirmEmsTransfer().catch(console.error));
+  const recapture = el("button", {type: "button",
+    id: "control-ems-transfer-recapture"}, "Recapture");
+  recapture.disabled = transfer.busy;
+  recapture.addEventListener("click", () => refreshEmsTransferPreview().catch(console.error));
+  const cancel = el("button", {type: "button", id: "control-ems-transfer-cancel"}, "Cancel");
+  cancel.disabled = transfer.busy;
+  cancel.addEventListener("click", closeEmsTransfer);
+  actions.append(confirm, recapture, cancel);
+  host.append(actions);
+}
+
 if (typeof window !== "undefined") {
   window.addEventListener("ari:control-progress", receiveProgress);
   window.addEventListener("ari:progress-reset", () => {
@@ -7071,6 +7304,11 @@ if (typeof window !== "undefined") {
     if (!state.active || !detail.deviceId || detail.deviceId !== state.deviceId) return;
     state.message = "Advisory values transferred into session proposed values — review and apply remain explicit manual actions (no transmission occurred).";
     refresh();
+  });
+  window.addEventListener("ari:ems-transfer-open", () => {
+    const panel = document.getElementById("inverter-control-panel");
+    if (panel?.hidden) document.getElementById("control-open")?.click();
+    window.setTimeout(() => openEmsTransfer().catch(console.error), 160);
   });
 }
 

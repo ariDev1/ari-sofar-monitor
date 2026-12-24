@@ -392,6 +392,63 @@ class EmsControllerProxy:
             raise
 
 
+    def transfer_verified_profile(self, payload: Mapping[str, Any]
+                                  ) -> dict[str, Any]:
+        try:
+            self._require_enabled()
+            if not isinstance(payload, Mapping):
+                raise DesiredConfigError("transfer payload must be an object")
+            desired = validate_desired_payload(payload.get("desired"))
+            evidence = payload.get("evidence")
+            if not isinstance(evidence, Mapping):
+                raise DesiredConfigError("verified evidence is required")
+            source = payload.get("source")
+            if source != "persisted_verified_fc03_readback":
+                raise DesiredConfigError(
+                    "transfer requires verified persisted FC03 readback")
+            digest = payload.get("digest")
+            if not isinstance(digest, str) or len(digest) < 32:
+                raise DesiredConfigError("verified candidate digest is required")
+            if payload.get("uncertain_physical_writes"):
+                raise DesiredConfigError("uncertain physical writes block transfer")
+            body = {
+                "contract": str(payload.get("contract") or "ems_transfer_candidate_v1"),
+                "device_id": payload.get("device_id"),
+                "profile": str(payload.get("profile") or "fixed_passive"),
+                "desired": desired,
+                "evidence": dict(evidence),
+                "digest": digest,
+                "source": source,
+                "active_manual_session": bool(
+                    payload.get("active_manual_session")),
+                "uncertain_physical_writes": False,
+                "restoration_obligations_unchanged": True,
+            }
+            result = self.client.request(
+                "PUT", "/v1/configuration/transfer",
+                token_file=self.config.config_token_file, payload=body)
+            return {
+                "contract": "ems_controller_viewer_v1",
+                "configured": True,
+                "online": True,
+                "transferred": bool(result.get("transfer", {}).get("completed")),
+                "configuration": result,
+                "readback": result.get("readback"),
+                "previous_profile": result.get("previous_profile"),
+                "rollback_available": bool(result.get("rollback_available")),
+                "transfer": result.get("transfer"),
+                "shadow_reference_only": True,
+                "physical_write_capability": False,
+                "physical_transmission": False,
+                "restoration_obligations_unchanged": True,
+            }
+        except DesiredConfigError as exc:
+            raise EmsControllerProxyError(
+                str(exc), category="configuration_rejected", status=400) from exc
+        except EmsControllerProxyError:
+            raise
+
+
 def register_ems_controller_routes(app: web.Application) -> None:
     def proxy(request) -> EmsControllerProxy:
         runtime = request.app[RUNTIME]

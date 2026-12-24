@@ -91,6 +91,13 @@ class _LocalHandler(BaseHTTPRequestHandler):
                 return
             self._json(200, result)
             return
+        if parsed.path == "/v1/ownership":
+            self._json(200, {
+                "contract": SNAPSHOT_CONTRACT,
+                "read_only": True,
+                "ownership": owner.ownership.status(),
+            })
+            return
         self._json(404, {"contract": SNAPSHOT_CONTRACT, "error": "not_found"})
 
     def do_POST(self):  # noqa: N802
@@ -100,10 +107,11 @@ class _LocalHandler(BaseHTTPRequestHandler):
                        authenticate=True)
             return
         parsed = urlparse(self.path)
-        if parsed.path != "/v1/read":
+        if parsed.path not in ("/v1/read", "/v1/ownership/acquire",
+                               "/v1/ownership/release"):
             self._json(404, {"contract": SNAPSHOT_CONTRACT,
                              "error": "not_found",
-                             "message": "Only read-only snapshot and /v1/read exist"})
+                             "message": "Only snapshot/read/ownership endpoints exist"})
             return
         try:
             length = int(self.headers.get("Content-Length", "0"))
@@ -122,25 +130,100 @@ class _LocalHandler(BaseHTTPRequestHandler):
                              "error_category": "invalid_request",
                              "error": "invalid JSON"})
             return
-        allowed = {"request_id", "address", "quantity", "timeout_s"}
-        if not isinstance(payload, dict) or set(payload) - allowed:
-            self._json(400, {"request_status": "failure",
-                             "error_category": "invalid_request",
-                             "error": "Only read-only address/quantity/timeout_s fields are allowed"})
-            return
-        address = payload.get("address")
-        quantity = payload.get("quantity")
-        timeout_s = payload.get("timeout_s")
-        request_id = payload.get("request_id")
-        if request_id is not None and not isinstance(request_id, str):
-            self._json(400, {"request_status": "failure",
-                             "error_category": "invalid_request",
-                             "error": "request_id must be a string"})
-            return
         owner = self.server.owner  # type: ignore[attr-defined]
-        result = owner.request_read(address, quantity, timeout_s=timeout_s,
-                                    request_id=request_id)
-        self._json(200, result)
+        if parsed.path in ("/v1/ownership/acquire", "/v1/ownership/release"):
+            from .ownership import (CONTROL_MODES, OwnershipConflictError,
+                                    OwnershipError)
+            if not isinstance(payload, dict):
+                self._json(400, {"request_status": "failure",
+                                 "error_category": "invalid_request",
+                                 "error": "JSON object required"})
+                return
+            if parsed.path == "/v1/ownership/acquire":
+                allowed = {"mode", "owner_id", "ttl_s", "reason",
+                           "wait_timeout_s"}
+                if set(payload) - allowed:
+                    self._json(400, {"request_status": "failure",
+                                     "error_category": "invalid_request",
+                                     "error": "unsupported ownership field"})
+                    return
+                mode = payload.get("mode")
+                owner_id = payload.get("owner_id")
+                if mode not in CONTROL_MODES or not isinstance(owner_id, str) \
+                        or not owner_id.strip():
+                    self._json(400, {"request_status": "failure",
+                                     "error_category": "invalid_request",
+                                     "error": "control mode and owner_id required"})
+                    return
+                try:
+                    status = owner.acquire_control_ownership(
+                        mode, owner_id.strip(),
+                        ttl_s=payload.get("ttl_s", 120.0),
+                        reason=payload.get("reason"),
+                        wait_timeout_s=payload.get("wait_timeout_s", 3.0))
+                except OwnershipConflictError as exc:
+                    self._json(409, {"request_status": "failure",
+                                     "error_category": "ownership_conflict",
+                                     "error": str(exc)})
+                    return
+                except (OwnershipError, ValueError) as exc:
+                    self._json(409, {"request_status": "failure",
+                                     "error_category": "ownership_handover_failed",
+                                     "error": str(exc)})
+                    return
+                self._json(200, {"request_status": "success",
+                                 "contract": SNAPSHOT_CONTRACT,
+                                 "ownership": status})
+                return
+            allowed = {"owner_id", "mode"}
+            if set(payload) - allowed:
+                self._json(400, {"request_status": "failure",
+                                 "error_category": "invalid_request",
+                                 "error": "unsupported ownership release field"})
+                return
+            owner_id = payload.get("owner_id")
+            mode = payload.get("mode")
+            if not isinstance(owner_id, str) or not owner_id.strip():
+                self._json(400, {"request_status": "failure",
+                                 "error_category": "invalid_request",
+                                 "error": "owner_id required"})
+                return
+            try:
+                status = owner.release_control_ownership(owner_id.strip(), mode)
+            except OwnershipConflictError as exc:
+                self._json(409, {"request_status": "failure",
+                                 "error_category": "ownership_conflict",
+                                 "error": str(exc)})
+                return
+            except OwnershipError as exc:
+                self._json(409, {"request_status": "failure",
+                                 "error_category": "ownership_release_failed",
+                                 "error": str(exc)})
+                return
+            self._json(200, {"request_status": "success",
+                             "contract": SNAPSHOT_CONTRACT,
+                             "ownership": status})
+            return
+        if parsed.path == "/v1/read":
+            allowed = {"request_id", "address", "quantity", "timeout_s"}
+            if not isinstance(payload, dict) or set(payload) - allowed:
+                self._json(400, {"request_status": "failure",
+                                 "error_category": "invalid_request",
+                                 "error": "Only read-only address/quantity/timeout_s fields are allowed"})
+                return
+            address = payload.get("address")
+            quantity = payload.get("quantity")
+            timeout_s = payload.get("timeout_s")
+            request_id = payload.get("request_id")
+            if request_id is not None and not isinstance(request_id, str):
+                self._json(400, {"request_status": "failure",
+                                 "error_category": "invalid_request",
+                                 "error": "request_id must be a string"})
+                return
+            result = owner.request_read(address, quantity, timeout_s=timeout_s,
+                                        request_id=request_id)
+            self._json(200, result)
+            return
 
     def do_PUT(self):  # noqa: N802
         self._method_not_allowed()

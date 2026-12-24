@@ -15,7 +15,9 @@ This implements the accepted
 | `src/ari_sofar/ems_controller/snapshot_client.py`, `config.ems-controller.snapshot.example.toml` | Shadow controller snapshot source (`source = "snapshot"`); original timestamps/provenance preserved; direct gateway source remains selectable rollback |
 | `src/ari_sofar/transport/shared_snapshot.py` | Optional monitor transport `shared_snapshot`: shared blocks from latest snapshot, non-shared diagnostics via owner on-demand proxy; never calls the gateway directly |
 | `src/ari_sofar/local_acquisition/ownership.py` | Owner-only durable acquisition/control lease; manual/autonomous/diagnostic reservations preempt local acquisition, which yields and resumes; write authority remains false |
-| `tests/test_shared_acquisition.py` | Focused synthetic tests for duplicate prevention, stale snapshots, reconnect/workstation absence, rollback config, history/timestamps and ownership |
+| `src/ari_sofar/local_acquisition/api.py`, `client.py` | Authenticated ownership endpoints `GET /v1/ownership`, `POST /v1/ownership/acquire`, `POST /v1/ownership/release` plus client methods for coordinated manual control handover |
+| `src/ari_sofar/control/interactive.py`, `control/capabilities.py` | Manual Inverter Control resolves a configured enabled `remote_rtu` interface as physical gateway target while `shared_snapshot` remains active, acquires a manual local ownership lease around pre-write readback/write/reconciliation and releases it afterwards |
+| `tests/test_shared_acquisition.py`, `tests/test_ems_controller_viewer.py` | Focused synthetic tests for duplicate prevention, stale snapshots, reconnect/workstation absence, rollback config, history/timestamps, ownership conflicts/yield and handover |
 
 ## Scheduling based on Phase 3A measurements
 
@@ -45,6 +47,13 @@ default `127.0.0.1:18082`; optional TLS/tunnel):
   read-only/no-command-capability markers and ownership state. Failed/stale
   blocks expose no current raw words; previous success is separate/stale.
 * `GET /v1/status`, `GET /v1/events`, `GET /v1/health`.
+* `GET /v1/ownership` — current durable lease state; authenticated
+  `POST /v1/ownership/acquire` and `POST /v1/ownership/release` coordinate
+  manual/autonomous/diagnostic ownership handover. Acquisition waits for any
+  in-flight gateway read to finish before returning; owner reads check the
+  lease before every block, queued on-demand reads fail `ownership_paused`,
+  competing control leases conflict, and release lets local acquisition resume.
+  These endpoints grant no register-write authority (`write_authority=false`).
 * `POST /v1/read` — bounded **read-only** address/quantity/timeout request for
   workstation-specific diagnostic blocks not in the shared snapshot. The
   owner executes it only in available timing slack (never against an active
@@ -68,8 +77,12 @@ transport provenance hooks.
   path is untouched.
 * Existing viewer/API/storage schema v9 contracts are unchanged; provenance
   timestamps are stored in existing block/measurement timestamp fields.
-* Physical write authority is absent everywhere; the ownership lease records
-  `write_authority=false` for future control coordination only.
+* Physical write authority is absent from the local owner, shadow controller
+  and ownership lease (`write_authority=false`). Manual Inverter Control keeps
+  its existing explicit per-device authorization/preflight/readback/
+  restoration safeguards and now uses the ownership lease handover while
+  shared acquisition remains installed; no configuration switch or service
+  restart is required.
 
 ## Focused validation
 

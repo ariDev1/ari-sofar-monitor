@@ -165,6 +165,12 @@ class SnapshotClient:
                 raise SnapshotClientError(
                     str(parsed.get("error") or "snapshot authentication failed"),
                     category="snapshot_auth_error")
+            if status == 409:
+                raise SnapshotClientError(
+                    str(parsed.get("error") or parsed.get("error_category")
+                        or "ownership conflict"),
+                    category=str(parsed.get("error_category") or
+                                 "ownership_conflict"))
             if status != 200:
                 raise SnapshotClientError(
                     str(parsed.get("error") or f"snapshot HTTP {status}"),
@@ -186,6 +192,40 @@ class SnapshotClient:
             raise SnapshotClientError(
                 "snapshot does not declare read-only/no-write capability",
                 category="snapshot_invalid_response")
+        return parsed
+
+    def ownership(self) -> dict[str, Any]:
+        return self._request("GET", "/v1/ownership")
+
+    def acquire_ownership(self, mode: str, owner_id: str, *,
+                          ttl_s: float = 120.0,
+                          reason: str | None = None,
+                          wait_timeout_s: float = 3.0) -> dict[str, Any]:
+        payload = {
+            "mode": mode, "owner_id": owner_id, "ttl_s": float(ttl_s),
+            "wait_timeout_s": float(wait_timeout_s),
+        }
+        if reason is not None:
+            payload["reason"] = str(reason)
+        parsed = self._request("POST", "/v1/ownership/acquire", payload)
+        if parsed.get("request_status") != "success":
+            raise SnapshotClientError(
+                str(parsed.get("error") or "ownership acquire failed"),
+                category=str(parsed.get("error_category") or
+                             "ownership_handover_failed"))
+        return parsed
+
+    def release_ownership(self, owner_id: str, mode: str | None = None
+                          ) -> dict[str, Any]:
+        payload = {"owner_id": owner_id}
+        if mode is not None:
+            payload["mode"] = mode
+        parsed = self._request("POST", "/v1/ownership/release", payload)
+        if parsed.get("request_status") != "success":
+            raise SnapshotClientError(
+                str(parsed.get("error") or "ownership release failed"),
+                category=str(parsed.get("error_category") or
+                             "ownership_release_failed"))
         return parsed
 
     def request_read(self, address: int, quantity: int, *,

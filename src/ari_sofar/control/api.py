@@ -180,6 +180,213 @@ def _record_authorization_outcome(runtime, device, result, *, kind):
         pass
 
 
+def _ems_controller_proxy(runtime):
+    proxy = getattr(runtime, "ems_controller_proxy", None)
+    if proxy is not None:
+        return proxy
+    try:
+        from ari_sofar.web.ems_controller import (
+            EmsControllerProxy, EmsControllerViewConfig)
+        proxy = EmsControllerProxy(EmsControllerViewConfig())
+    except Exception:
+        proxy = None
+    return proxy
+
+
+def _ems_transfer_preview(runtime, device) -> dict:
+    from ari_sofar.control.ems_transfer import capture_candidate_from_runtime
+    candidate = capture_candidate_from_runtime(runtime, device)
+    ems = {
+        "configured": False,
+        "online": False,
+        "status": "unavailable",
+        "existing_profile": None,
+        "previous_profile": None,
+        "rollback_available": False,
+        "error": None,
+    }
+    proxy = _ems_controller_proxy(runtime)
+    if proxy is None:
+        ems["error"] = {
+            "category": "controller_proxy_unavailable",
+            "message": "EMS controller proxy is not available",
+        }
+    else:
+        try:
+            config_payload = proxy.configuration_payload()
+            ems["configured"] = bool(config_payload.get("configured"))
+            ems["online"] = bool(config_payload.get("online"))
+            ems["status"] = ("online" if ems["online"] else
+                             config_payload.get("service_status") or "offline")
+            ems["error"] = config_payload.get("error")
+            configuration = config_payload.get("configuration") or {}
+            ems["existing_profile"] = configuration.get("desired")
+            ems["previous_profile"] = configuration.get("previous_profile")
+            ems["rollback_available"] = bool(
+                configuration.get("rollback_available"))
+            ems["profile"] = configuration.get("profile")
+            ems["storage"] = configuration.get("storage")
+        except Exception as exc:
+            ems["error"] = {"category": "controller_proxy_error",
+                            "message": str(exc)}
+    blockers = list(candidate.get("blockers") or [])
+    if not ems["configured"]:
+        blockers.append("ems_controller_not_configured")
+    elif not ems["online"]:
+        blockers.append("ems_controller_offline")
+    ready = bool(candidate.get("ready") and ems["configured"] and
+                 ems["online"] and not blockers)
+    return {
+        "contract": "ems_transfer_preview_v1",
+        "device_id": device.id,
+        "profile": "fixed_passive",
+        "candidate": candidate,
+        "ems": ems,
+        "existing_profile": ems["existing_profile"],
+        "proposed_profile": candidate.get("values"),
+        "rollback_available": ems["rollback_available"],
+        "previous_profile": ems["previous_profile"],
+        "ready": ready,
+        "blockers": list(dict.fromkeys(blockers)),
+        "source": "persisted_verified_fc03_readback",
+        "shadow_reference_only": True,
+        "physical_write_capability": False,
+        "physical_transmission": False,
+        "restoration_obligations_unchanged": True,
+        "note": ("Preview only: no inverter command or EMS change is made "
+                 "until explicit confirmation of the verified digest."),
+    }
+
+
+async def control_ems_transfer_preview(request):
+    runtime = _runtime(request)
+    device = _device(request)
+    payload = await asyncio.to_thread(_ems_transfer_preview, runtime, device)
+    return web.json_response(payload)
+
+
+async def control_ems_transfer_confirm(request):
+    runtime = _runtime(request)
+    device = _device(request)
+    body = await _json_object(request)
+    if body.get("confirm") is not True:
+        raise web.HTTPBadRequest(text="confirm=true is required")
+    supplied_digest = body.get("digest")
+    if not isinstance(supplied_digest, str) or len(supplied_digest) < 32:
+        raise web.HTTPBadRequest(text="verified candidate digest is required")
+    preview = await asyncio.to_thread(_ems_transfer_preview, runtime, device)
+    candidate = preview["candidate"]
+    if not candidate.get("ready"):
+        return web.json_response({
+            "contract": "ems_transfer_result_v1",
+            "transferred": False,
+            "confirmation_required": False,
+            "error": {
+                "category": "stale_unverified_or_unsupported_settings",
+                "message": ("Transfer rejected: settings are stale, "
+                            "unverified or unsupported"),
+            },
+            "blockers": preview["blockers"],
+            "candidate": candidate,
+            "physical_transmission": False,
+            "shadow_reference_only": True,
+        }, status=409)
+    if candidate.get("digest") != supplied_digest:
+        return web.json_response({
+            "contract": "ems_transfer_result_v1",
+            "transferred": False,
+            "confirmation_required": True,
+            "error": {
+                "category": "candidate_changed_or_stale",
+                "message": ("Verified settings changed since preview; "
+                            "review a fresh capture before confirming"),
+            },
+            "current_digest": candidate.get("digest"),
+            "blockers": ["candidate_changed_or_stale"],
+            "physical_transmission": False,
+            "shadow_reference_only": True,
+        }, status=409)
+    if not preview["ready"]:
+        return web.json_response({
+            "contract": "ems_transfer_result_v1",
+            "transferred": False,
+            "error": {
+                "category": "ems_controller_unavailable",
+                "message": "EMS controller is not configured or offline",
+            },
+            "blockers": preview["blockers"],
+            "physical_transmission": False,
+            "shadow_reference_only": True,
+        }, status=503)
+    manager = getattr(runtime, "interactive_control", None)
+    before = (manager.session_transfer_state(device.id)
+              if manager is not None and
+              hasattr(manager, "session_transfer_state") else None)
+    proxy = _ems_controller_proxy(runtime)
+    try:
+        if proxy is None:
+            raise RuntimeError("EMS controller proxy is not available")
+        result = await asyncio.to_thread(
+            proxy.transfer_verified_profile, {
+                "contract": candidate.get("contract"),
+                "device_id": candidate.get("device_id"),
+                "profile": "fixed_passive",
+                "desired": candidate.get("values"),
+                "evidence": candidate.get("evidence"),
+                "digest": candidate.get("digest"),
+                "source": candidate.get("source"),
+                "active_manual_session": candidate.get(
+                    "active_manual_session"),
+                "uncertain_physical_writes": candidate.get(
+                    "uncertain_physical_writes"),
+            })
+    except Exception as exc:
+        category = getattr(exc, "category", "transfer_failed")
+        status = (400 if category == "configuration_rejected" or
+                  getattr(exc, "status", None) == 400 else 503)
+        return web.json_response({
+            "contract": "ems_transfer_result_v1",
+            "transferred": False,
+            "error": {"category": category, "message": str(exc)},
+            "physical_transmission": False,
+            "shadow_reference_only": True,
+        }, status=status)
+    after = (manager.session_transfer_state(device.id)
+             if manager is not None and
+             hasattr(manager, "session_transfer_state") else None)
+    if not result.get("readback", {}).get("verified"):
+        return web.json_response({
+            "contract": "ems_transfer_result_v1",
+            "transferred": False,
+            "error": {
+                "category": "readback_verification_failed",
+                "message": "EMS controller readback verification failed",
+            },
+            "configuration": result.get("configuration"),
+            "physical_transmission": False,
+            "shadow_reference_only": True,
+        }, status=503)
+    return web.json_response({
+        "contract": "ems_transfer_result_v1",
+        "transferred": True,
+        "candidate": candidate,
+        "existing_profile_before": preview["existing_profile"],
+        "proposed_profile": candidate.get("values"),
+        "configuration": result.get("configuration"),
+        "readback": result.get("readback"),
+        "previous_profile": result.get("previous_profile"),
+        "rollback_available": bool(result.get("rollback_available")),
+        "transfer": result.get("transfer"),
+        "manual_session_before": before,
+        "manual_session_after": after,
+        "restoration_obligations_unchanged": before == after,
+        "shadow_reference_only": True,
+        "physical_write_capability": False,
+        "physical_transmission": False,
+        "no_inverter_command_transmitted": True,
+    })
+
+
 async def control_readiness(request):
     return web.json_response(await asyncio.to_thread(
         _readiness_payload, _runtime(request), _device(request)))
@@ -856,6 +1063,12 @@ def register_control_routes(app):
     app.router.add_post(
         "/api/v1/control/profiles/{profile_name}/reproduce/transfer",
         control_profile_reproduce_transfer)
+    app.router.add_get(
+        "/api/v1/ems/devices/{device_id}/control/ems-transfer",
+        control_ems_transfer_preview)
+    app.router.add_post(
+        "/api/v1/ems/devices/{device_id}/control/ems-transfer",
+        control_ems_transfer_confirm)
     app.router.add_post("/api/v1/ems/devices/{device_id}/control/session",
                         control_session_start)
     app.router.add_post("/api/v1/ems/devices/{device_id}/control/propose",

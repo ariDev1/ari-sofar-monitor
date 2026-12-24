@@ -1,0 +1,151 @@
+"""Focused browser acceptance for Phase 4B compact EMS panel and transfer UI.
+
+Runs against isolated temporary databases and loopback controller/owner
+fixtures only; no production tunnel, gateway, inverter or serial port is used.
+"""
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from pathlib import Path
+
+import pytest
+
+from ari_sofar.web.ems_controller import EmsControllerProxy
+from test_ems_controller_viewer import (
+    _controller_with_snapshot, _write_api_tokens, _write_transfer_evidence,
+)
+from test_interactive_control_browser import _start_control_service
+
+
+def test_compact_ems_panel_960px_and_verified_transfer_ui(tmp_path):
+    playwright = pytest.importorskip("playwright.sync_api")
+    import os
+    browsers_dir = Path(os.environ.get(
+        "PLAYWRIGHT_BROWSERS_PATH",
+        str(Path.home() / ".cache/ms-playwright")))
+    if not browsers_dir.is_dir() or not any(browsers_dir.glob("chromium*")):
+        pytest.skip("Playwright Chromium browser is not installed")
+    service = _start_control_service(tmp_path, with_template=False)
+    controller_dir = tmp_path / "controller"
+    controller_dir.mkdir()
+    controller, owner, clock, owner_transport, status_token, config_token = \
+        _controller_with_snapshot(controller_dir)
+    controller.run_cycle()
+    controller_calls = len(owner_transport.calls)
+    from ari_sofar.ems_controller.api import StatusApi
+    api = StatusApi(controller.config.api, controller).start()
+    config_path = tmp_path / "monitor.toml"
+    config_path.write_text(f'''[ems_controller]
+enabled = true
+address = "127.0.0.1"
+port = {api.port}
+status_token_file = "{status_token}"
+config_token_file = "{config_token}"
+use_tls = false
+network_timeout_s = 4.0
+''')
+    proxy = EmsControllerProxy.from_config_path(config_path)
+    service["runtime"].ems_controller_proxy = proxy
+    observed = datetime.now(timezone.utc)
+    manual_values = _write_transfer_evidence(
+        service["production"], observed=observed)
+    try:
+        with playwright.sync_playwright() as tool:
+            try:
+                browser = tool.chromium.launch()
+            except Exception as exc:
+                if "Executable doesn't exist" in str(exc) or \
+                        "playwright install" in str(exc):
+                    pytest.skip("Playwright Chromium browser is not installed")
+                raise
+            page = browser.new_page(viewport={"width": 960, "height": 960})
+            errors = []
+            page.on("pageerror", lambda error: errors.append(str(error)))
+            page.on("console", lambda message: errors.append(message.text)
+                    if message.type == "error" else None)
+            page.goto(service["url"])
+            page.locator("#device-select option").nth(1).wait_for(
+                state="attached", timeout=20000)
+            page.wait_for_function(
+                "() => !['Checking…', ''].includes(document.getElementById('ems-controller-summary')?.textContent?.trim())",
+                timeout=15000)
+            page.locator("#ems-controller-open").click()
+            panel = page.locator("#ems-controller-panel")
+            panel.wait_for(state="visible", timeout=10000)
+            page.locator(".ems-hero").wait_for(state="visible", timeout=10000)
+            # Primary compact summary is visible without opening collapsibles.
+            assert "Battery" in page.locator("#ems-battery-summary").inner_text()
+            assert "Protection" in page.locator("#ems-protection-warning").inner_text()
+            assert "Acquisition" in page.locator("#ems-acquisition-health").inner_text()
+            assert page.locator("#ems-manual-control-open").is_visible()
+            assert page.locator("#ems-transfer-to-ems").is_visible()
+            future = page.locator(".ems-future")
+            assert future.count() == 3
+            for index in range(3):
+                assert future.nth(index).is_disabled()
+            for section in ("acquisition", "technical", "editor", "events"):
+                details = page.locator(f"details[data-section='{section}']")
+                assert details.count() == 1
+                assert not details.evaluate("node => node.open")
+            # Stored vs actual is compact and matches the fixture values.
+            settings_text = page.locator(".ems-settings").inner_text()
+            assert "Stored vs actual" in settings_text
+            assert "Timeout / action" in settings_text
+            # No raw JSON dump in the primary panel or events.
+            assert '{"' not in panel.inner_text()
+            # At 960 px viewport width the panel stays within the page width and
+            # the default compact panel fits comfortably without internal scroll.
+            geometry = page.evaluate("""() => {
+              const panel = document.getElementById('ems-controller-panel');
+              const rect = panel.getBoundingClientRect();
+              return {
+                width: rect.width, height: rect.height,
+                viewportWidth: window.innerWidth,
+                scrollWidth: panel.scrollWidth,
+                clientWidth: panel.clientWidth,
+              };
+            }""")
+            assert geometry["width"] <= geometry["viewportWidth"]
+            assert geometry["scrollWidth"] <= geometry["clientWidth"] + 1
+            assert geometry["height"] < 520
+            # Collapsible acquisition details remain available on demand.
+            acquisition = page.locator("details[data-section='acquisition']")
+            acquisition.locator("summary").click()
+            assert acquisition.evaluate("node => node.open")
+            assert "Ownership" in acquisition.inner_text()
+            acquisition.locator("summary").click()
+
+            # Transfer to EMS opens the compact verified confirmation dialog.
+            page.locator("#ems-transfer-to-ems").click()
+            modal = page.locator("#control-ems-transfer-modal")
+            modal.wait_for(state="visible", timeout=10000)
+            page.locator("#control-ems-transfer-confirm").wait_for(
+                state="visible", timeout=10000)
+            body_text = page.locator("#control-ems-transfer-body").inner_text()
+            assert "Existing EMS stored" in body_text
+            assert "Proposed verified manual" in body_text
+            assert "0/0 compatible" in body_text
+            assert "never activates regulation" in body_text.lower()
+            confirm = page.locator("#control-ems-transfer-confirm")
+            assert confirm.is_enabled()
+            confirm.click()
+            page.wait_for_function(
+                "() => /Transferred to EMS shadow reference/.test(document.getElementById('control-ems-transfer-body')?.textContent || '')",
+                timeout=15000)
+            success = page.locator("#control-ems-transfer-body").inner_text()
+            assert "readback verified" in success
+            assert "previous profile preserved for rollback" in success
+            assert "no inverter command transmitted" in success
+            assert "restoration obligations unchanged" in success
+            page.locator("#control-ems-transfer-done").click()
+            assert controller.configuration_payload()["desired"] == manual_values
+            assert controller.configuration_payload()["previous_profile"]["desired"]["blo_w"] == 100
+            assert len(owner_transport.calls) == controller_calls
+            assert not errors, errors
+            page.close()
+            browser.close()
+    finally:
+        api.stop()
+        controller.close()
+        owner.close()
+        service["stop"]()

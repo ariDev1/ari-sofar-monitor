@@ -61,6 +61,9 @@ class ShadowController:
                 "persisted": True,
                 "updated_at": persisted_desired.get("updated_at"),
                 "path_name": persisted_desired.get("path_name"),
+                "digest": persisted_desired.get("digest"),
+                "previous": persisted_desired.get("previous"),
+                "rollback_available": bool(persisted_desired.get("previous")),
             }
         self.config = config
         self._desired_metadata = desired_metadata
@@ -794,6 +797,10 @@ class ShadowController:
                 "constraints": ["blo_w <= bup_w", "integers only",
                                 "reviewed Fixed Passive bounds"],
                 "storage": dict(self._desired_metadata),
+                "previous_profile": dict(
+                    self._desired_metadata.get("previous") or {}) or None,
+                "rollback_available": bool(
+                    self._desired_metadata.get("rollback_available")),
                 "shadow_reference_only": True,
                 "physical_write_capability": False,
                 "physical_transmission": False,
@@ -816,15 +823,25 @@ class ShadowController:
                 "updated_at": stored.get("updated_at"),
                 "path_name": stored.get("path_name"),
                 "digest": stored.get("digest"),
+                "previous": stored.get("previous"),
+                "rollback_available": bool(stored.get("rollback_available")),
             }
             self._emit("desired_configuration_updated", "info", {
                 "previous": previous,
                 "desired": dict(validated),
+                "previous_profile": stored.get("previous"),
+                "rollback_available": bool(stored.get("rollback_available")),
                 "persisted": True,
                 "updated_at": stored.get("updated_at"),
                 "digest": stored.get("digest"),
                 "shadow_reference_only": True,
                 "physical_write_capability": False,
+                "message": (
+                    "Shadow desired reference updated: "
+                    f"Gdes {validated['gdes_w']} W, Blo {validated['blo_w']} W, "
+                    f"Bup {validated['bup_w']} W (previous "
+                    f"Gdes {previous.get('gdes_w')} W, Blo {previous.get('blo_w')} W, "
+                    f"Bup {previous.get('bup_w')} W); shadow-only, no inverter writes"),
             })
             report = self._build_report(self.clock(), _iso(self.wall_clock))
             self._persist(report, changed=True)
@@ -838,6 +855,167 @@ class ShadowController:
             }
             configuration["comparison_status"] = report["configuration"]["status"]
             configuration["differences"] = report["configuration"]["differences"]
+            return configuration
+
+    def transfer_verified_profile(self, payload: Mapping[str, Any]
+                                  ) -> dict[str, Any]:
+        """Persist a Viewer-verified manual profile as shadow reference only.
+
+        The Viewer has already validated freshness/raw-word provenance against
+        persisted FC03 readback.  The controller re-validates the Fixed Passive
+        bounds, persists atomically with the previous stored profile preserved
+        for rollback, reloads/verifies the owner-only file, and emits a
+        human-readable transfer event.  No physical write path exists here.
+        """
+        if not isinstance(payload, Mapping):
+            raise DesiredConfigError("transfer payload must be a JSON object")
+        allowed = {"contract", "device_id", "profile", "desired", "evidence",
+                   "digest", "source", "active_manual_session",
+                   "uncertain_physical_writes", "restoration_obligations_unchanged"}
+        unknown = sorted(set(payload) - allowed)
+        if unknown:
+            raise DesiredConfigError(
+                "unsupported transfer field(s): " + ", ".join(unknown))
+        if payload.get("device_id") != self.config.device_id:
+            raise DesiredConfigError("transfer device_id does not match controller")
+        if payload.get("profile") != self.config.profile:
+            raise DesiredConfigError("transfer profile must be fixed_passive")
+        source = payload.get("source")
+        if source != "persisted_verified_fc03_readback":
+            raise DesiredConfigError(
+                "transfer requires verified persisted FC03 readback source")
+        digest = payload.get("digest")
+        if not isinstance(digest, str) or len(digest) < 32:
+            raise DesiredConfigError("transfer candidate digest is required")
+        if payload.get("uncertain_physical_writes"):
+            raise DesiredConfigError(
+                "uncertain physical writes block transfer until reconciled")
+        evidence = payload.get("evidence")
+        if not isinstance(evidence, Mapping):
+            raise DesiredConfigError("transfer evidence is required")
+        required_keys = ("mode", "gdes_w", "blo_w", "bup_w",
+                         "timeout_s", "timeout_action")
+        for key in required_keys:
+            record = evidence.get(key)
+            if not isinstance(record, Mapping):
+                raise DesiredConfigError(
+                    f"transfer evidence missing verified field {key}")
+            if not isinstance(record.get("observed_at"), str) or \
+                    not record.get("observed_at"):
+                raise DesiredConfigError(
+                    f"transfer evidence missing timestamp for {key}")
+            raw = record.get("raw_words")
+            width = 2 if key in ("gdes_w", "blo_w", "bup_w") else 1
+            if not isinstance(raw, (list, tuple)) or len(raw) != width or any(
+                    isinstance(word, bool) or not isinstance(word, int) or
+                    not 0 <= word <= 0xFFFF for word in raw):
+                raise DesiredConfigError(
+                    f"transfer evidence missing raw words for {key}")
+        desired_payload = payload.get("desired")
+        validated = validate_desired_payload(desired_payload)
+        # Reject evidence whose raw words do not decode to the proposed value
+        # (defense in depth against stale/mixed/manual payloads).
+        for key in required_keys:
+            raw = [int(word) for word in evidence[key]["raw_words"]]
+            if len(raw) == 2:
+                decoded = (raw[0] << 16) | raw[1]
+                if decoded >= 0x80000000:
+                    decoded -= 0x100000000
+            else:
+                decoded = raw[0]
+            if decoded != validated[key]:
+                raise DesiredConfigError(
+                    f"transfer evidence raw words do not match desired {key}")
+            kind = str(evidence[key].get("kind") or "").lower()
+            if any(token in kind for token in (
+                    "proposal", "preview", "review", "simulated", "plan")):
+                raise DesiredConfigError(
+                    f"transfer evidence {key} is not verified readback")
+        if payload.get("restoration_obligations_unchanged") is False:
+            raise DesiredConfigError(
+                "transfer must not alter restoration obligations")
+        with self._lock:
+            if self._closed:
+                raise DesiredConfigError("controller is closed")
+            previous = dict(self.config.desired)
+            stored = self.desired_store.save(
+                validated,
+                previous_profile=(previous if previous != validated else None))
+            self.config = replace(self.config, desired=dict(validated))
+            self._desired_metadata = {
+                "source": stored["source"],
+                "persisted": True,
+                "updated_at": stored.get("updated_at"),
+                "path_name": stored.get("path_name"),
+                "digest": stored.get("digest"),
+                "previous": stored.get("previous"),
+                "rollback_available": bool(stored.get("rollback_available")),
+                "transfer_source": source,
+            }
+            # Verify persisted readback from disk before reporting success.
+            readback = self.desired_store.load()
+            verified = bool(
+                isinstance(readback, Mapping) and
+                dict(readback.get("desired") or {}) == dict(validated) and
+                readback.get("digest") == stored.get("digest") and
+                readback.get("persisted") is True)
+            if not verified:
+                raise DesiredConfigError(
+                    "persisted configuration readback verification failed")
+            previous_profile = stored.get("previous")
+            self._emit("ems_profile_transferred", "info", {
+                "source": "manual_inverter_control",
+                "transfer_method": "verified_manual_settings_transfer",
+                "previous": previous,
+                "desired": dict(validated),
+                "previous_profile": previous_profile,
+                "rollback_available": bool(previous_profile),
+                "active_manual_session": bool(
+                    payload.get("active_manual_session")),
+                "restoration_obligations_unchanged": True,
+                "evidence_digest": digest,
+                "evidence_observed_at": {
+                    key: evidence[key].get("observed_at")
+                    for key in required_keys
+                },
+                "persisted": True,
+                "updated_at": stored.get("updated_at"),
+                "digest": stored.get("digest"),
+                "shadow_reference_only": True,
+                "physical_write_capability": False,
+                "physical_transmission": False,
+                "message": (
+                    "Transferred verified manual Inverter Control settings to "
+                    "EMS shadow reference: "
+                    f"mode {validated['mode']}, Gdes {validated['gdes_w']} W, "
+                    f"Blo {validated['blo_w']} W, Bup {validated['bup_w']} W, "
+                    f"timeout {validated['timeout_s']} / action "
+                    f"{validated['timeout_action']}; previous stored profile "
+                    "preserved for rollback; shadow-only, no inverter writes "
+                    "or restoration changes"),
+            })
+            report = self._build_report(self.clock(), _iso(self.wall_clock))
+            self._persist(report, changed=True)
+            configuration = self.configuration_payload()
+            configuration["readback"] = {
+                "verified": verified,
+                "persisted": True,
+                "read_back_from_disk": True,
+                "updated_at": stored.get("updated_at"),
+                "digest": stored.get("digest"),
+                "read_back_at": _iso(self.wall_clock),
+            }
+            configuration["comparison_status"] = report["configuration"]["status"]
+            configuration["differences"] = report["configuration"]["differences"]
+            configuration["transfer"] = {
+                "completed": True,
+                "source": "manual_inverter_control",
+                "evidence_digest": digest,
+                "previous_profile": previous_profile,
+                "rollback_available": bool(previous_profile),
+                "restoration_obligations_unchanged": True,
+                "physical_transmission": False,
+            }
             return configuration
 
     def _state_document(self, report: Mapping[str, Any]) -> dict[str, Any]:

@@ -139,7 +139,11 @@ export const interactiveControlAuthorizationRevoke = id =>
 export const interactiveControlRestorationAuthorization = (id, body) =>
   postJson(`${controlPath(id)}/authorization/restore`, body);
 export const interactiveControlReconcile = (id, trace) =>
-  postJson(`${controlPath(id)}/reconcile`, {}, trace);
+  postJson(`${controlPath(id)}/reconcile`, {}, trace);export const interactiveControlEmsTransferPreview = id =>
+  get(`${controlPath(id)}/ems-transfer`);
+export const interactiveControlEmsTransfer = (id, body) =>
+  postJson(`${controlPath(id)}/ems-transfer`, body);
+
 export const interactiveControlPropose = (id, values, trace) =>
   postJson(`${controlPath(id)}/propose`, {values}, trace);
 export const interactiveControlReview = (id, trace) =>

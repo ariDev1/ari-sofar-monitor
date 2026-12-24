@@ -65,6 +65,8 @@ def _controller_with_snapshot(tmp_path: Path):
         f'configuration_token_file = "{config_token}"')
     controller_config_path.write_text(text)
     config = load_controller_config(controller_config_path)
+    from dataclasses import replace as _dc_replace
+    config = _dc_replace(config, api=_dc_replace(config.api, port=0))
     snapshot_adapter = SnapshotReadClient(
         config.snapshot, client=_OwnerSnapshotClient(owner),
         clock=owner_clock.monotonic, wall_clock=owner_clock.wall)
@@ -386,3 +388,453 @@ def test_manual_control_separate_and_shared_snapshot_transport_limitation():
     assert caps["transport"].get("reason") == "no_active_control_transport"
     assert any("remote_rtu" in item for item in
                caps["transport"].get("requirements") or [])
+
+
+def _write_transfer_evidence(db_path: Path, *, observed,
+                              values: dict | None = None,
+                              kind="diagnostics_passive_configuration") -> dict:
+    from datetime import datetime
+    from ari_sofar.ems.simulator import encode_i32, encode_passive_setpoints
+    from ari_sofar.measurements import BlockResult
+    from ari_sofar.storage import Store
+
+    values = values or {"mode": 3, "gdes_w": -50, "blo_w": 80,
+                        "bup_w": 350, "timeout_s": 0, "timeout_action": 0}
+    if isinstance(observed, str):
+        observed = datetime.fromisoformat(observed.replace("Z", "+00:00"))
+    store = Store(db_path)
+    snapshot_id = "transfer-evidence-1"
+    store.begin_auxiliary(
+        snapshot_id, "inverter_home", kind, observed.isoformat(),
+        "sofar_hyd_g3", "v1", "test-decoder",
+        compatibility_status="documented_unverified", status="in_progress")
+    mode_block = BlockResult(
+        "energy_storage_mode", 0x1110, 1, observed, observed, 5.0,
+        (values["mode"],), "success")
+    block_id = store.add_auxiliary_block(snapshot_id, "energy_storage_mode",
+                                         mode_block)
+    store.add_auxiliary_value(
+        block_id, {"block": "energy_storage_mode",
+                   "fields": {"energy_storage_mode": {
+                       "value": values["mode"],
+                       "raw_words": [values["mode"]]}}},
+        "mode", "diagnostics_read", "documented_unverified", "test", "v1")
+    timeout_block = BlockResult(
+        "passive_timeout_group", 0x1184, 2, observed, observed, 5.0,
+        (values["timeout_s"], values["timeout_action"]), "success")
+    block_id = store.add_auxiliary_block(snapshot_id, "passive_timeout_group",
+                                         timeout_block)
+    store.add_auxiliary_value(
+        block_id, {"block": "passive_timeout_group",
+                   "fields": {
+                       "passive_timeout": {
+                           "value": values["timeout_s"],
+                           "raw_words": [values["timeout_s"]]},
+                       "passive_timeout_action": {
+                           "value": values["timeout_action"],
+                           "raw_words": [values["timeout_action"]]}}},
+        "mixed", "diagnostics_read", "documented_unverified", "test", "v1")
+    words = encode_passive_setpoints(
+        values["gdes_w"], values["blo_w"], values["bup_w"])
+    setpoints_block = BlockResult(
+        "passive_setpoints", 0x1187, 6, observed, observed, 5.0,
+        tuple(words), "success")
+    block_id = store.add_auxiliary_block(snapshot_id, "passive_setpoints",
+                                         setpoints_block)
+    store.add_auxiliary_value(
+        block_id, {"block": "passive_setpoints",
+                   "fields": {
+                       "passive_manual_gdes": {
+                           "value": values["gdes_w"], "raw_words": words[0:2]},
+                       "passive_battery_min": {
+                           "value": values["blo_w"], "raw_words": words[2:4]},
+                       "passive_battery_max": {
+                           "value": values["bup_w"], "raw_words": words[4:6]}}},
+        "mixed", "diagnostics_read", "documented_unverified", "test", "v1")
+    store.finish_auxiliary(snapshot_id, observed.isoformat(), status="completed")
+    store.close()
+    return values
+
+
+def test_transfer_candidate_rejects_stale_unverified_unsupported_and_out_of_bounds():
+    from datetime import datetime, timedelta, timezone
+    from ari_sofar.control.ems_transfer import build_transfer_candidate
+    from ari_sofar.ems.simulator import encode_i32, encode_passive_setpoints
+
+    now = datetime(2026, 12, 24, 12, 0, tzinfo=timezone.utc)
+    observed = now - timedelta(seconds=5)
+    words = encode_passive_setpoints(-50, 80, 350)
+    evidence = {"configuration_readback": {
+        "energy_management_mode": {"value": 3, "raw_words": [3],
+                                   "observed_at": observed.isoformat(),
+                                   "kind": "diagnostics_energy_storage_mode"},
+        "passive_manual_gdes": {"value": -50, "raw_words": words[0:2],
+                                "observed_at": observed.isoformat(),
+                                "kind": "diagnostics_passive_configuration"},
+        "passive_battery_min": {"value": 80, "raw_words": words[2:4],
+                                "observed_at": observed.isoformat(),
+                                "kind": "diagnostics_passive_configuration"},
+        "passive_battery_max": {"value": 350, "raw_words": words[4:6],
+                                "observed_at": observed.isoformat(),
+                                "kind": "diagnostics_passive_configuration"},
+        "passive_timeout": {"value": 0, "raw_words": [0],
+                            "observed_at": observed.isoformat(),
+                            "kind": "diagnostics_passive_configuration"},
+        "passive_timeout_action": {"value": 0, "raw_words": [0],
+                                   "observed_at": observed.isoformat(),
+                                   "kind": "diagnostics_passive_configuration"},
+    }}
+    candidate = build_transfer_candidate(evidence, device_id="inverter_home",
+                                         now=now)
+    assert candidate["ready"] is True
+    assert candidate["values"] == {"mode": 3, "gdes_w": -50, "blo_w": 80,
+                                   "bup_w": 350, "timeout_s": 0,
+                                   "timeout_action": 0}
+    assert candidate["digest"]
+    # Stale evidence is rejected.
+    stale = build_transfer_candidate(evidence, device_id="inverter_home",
+                                     now=now + timedelta(seconds=120))
+    assert stale["ready"] is False
+    assert any(item.startswith("stale_evidence_") for item in stale["blockers"])
+    # Proposal/preview evidence kinds are never treated as verified readback.
+    import copy
+    unverified = copy.deepcopy(evidence)
+    unverified["configuration_readback"]["passive_manual_gdes"]["kind"] = "proposal_preview"
+    result = build_transfer_candidate(unverified, device_id="inverter_home",
+                                      now=now)
+    assert result["ready"] is False
+    assert "unverified_evidence_kind_gdes_w" in result["blockers"]
+    # Raw words must match decoded values.
+    mismatch = copy.deepcopy(evidence)
+    mismatch["configuration_readback"]["passive_manual_gdes"]["raw_words"] = [0, 0]
+    result = build_transfer_candidate(mismatch, device_id="inverter_home",
+                                      now=now)
+    assert "raw_word_value_mismatch_gdes_w" in result["blockers"]
+    # Unsupported mode/timeout settings are rejected.
+    unsupported = copy.deepcopy(evidence)
+    unsupported["configuration_readback"]["energy_management_mode"]["value"] = 4
+    unsupported["configuration_readback"]["energy_management_mode"]["raw_words"] = [4]
+    result = build_transfer_candidate(unsupported, device_id="inverter_home",
+                                      now=now)
+    assert "mode_not_fixed_passive" in result["blockers"]
+    timeout_bad = copy.deepcopy(evidence)
+    timeout_bad["configuration_readback"]["passive_timeout"]["value"] = 30
+    timeout_bad["configuration_readback"]["passive_timeout"]["raw_words"] = [30]
+    result = build_transfer_candidate(timeout_bad, device_id="inverter_home",
+                                      now=now)
+    assert "timeout_action_incompatible" in result["blockers"]
+    # Out-of-bounds values are rejected by Fixed Passive validation.
+    bounds = copy.deepcopy(evidence)
+    bounds["configuration_readback"]["passive_battery_max"]["value"] = 900
+    hi, lo = encode_i32(900)
+    bounds["configuration_readback"]["passive_battery_max"]["raw_words"] = [hi, lo]
+    result = build_transfer_candidate(bounds, device_id="inverter_home", now=now)
+    assert any(item.startswith("configuration_rejected")
+               for item in result["blockers"])
+    # Non-ARI device is never eligible.
+    assert build_transfer_candidate(evidence, device_id="inverter_lab",
+                                    now=now)["ready"] is False
+
+
+def test_controller_transfer_endpoint_persists_previous_profile_and_event(tmp_path):
+    from datetime import datetime, timezone
+    from ari_sofar.ems.simulator import encode_passive_setpoints
+
+    controller, owner, clock, transport, status_token, config_token = \
+        _controller_with_snapshot(tmp_path)
+    controller.run_cycle()
+    initial_calls = len(transport.calls)
+    api = StatusApi(controller.config.api, controller).start()
+    base = f"http://127.0.0.1:{api.port}"
+    observed = datetime.now(timezone.utc)
+    words = encode_passive_setpoints(-50, 80, 350)
+    desired = {"mode": 3, "gdes_w": -50, "blo_w": 80, "bup_w": 350,
+               "timeout_s": 0, "timeout_action": 0}
+    evidence = {
+        "mode": {"observed_at": observed.isoformat(), "raw_words": [3],
+                 "kind": "diagnostics_energy_storage_mode"},
+        "gdes_w": {"observed_at": observed.isoformat(), "raw_words": words[0:2]},
+        "blo_w": {"observed_at": observed.isoformat(), "raw_words": words[2:4]},
+        "bup_w": {"observed_at": observed.isoformat(), "raw_words": words[4:6]},
+        "timeout_s": {"observed_at": observed.isoformat(), "raw_words": [0]},
+        "timeout_action": {"observed_at": observed.isoformat(), "raw_words": [0]},
+    }
+    payload = {
+        "contract": "ems_transfer_candidate_v1", "device_id": "inverter_home",
+        "profile": "fixed_passive", "desired": desired, "evidence": evidence,
+        "digest": "a" * 64, "source": "persisted_verified_fc03_readback",
+        "active_manual_session": True,
+        "uncertain_physical_writes": False,
+        "restoration_obligations_unchanged": True,
+    }
+    try:
+        # Status token cannot perform a transfer (separate config auth).
+        status, _ = _http_json(
+            base + "/v1/configuration/transfer", method="PUT",
+            token=status_token.read_text(), payload=payload)
+        assert status == 401
+        # Uncertain writes and unverified source are rejected.
+        bad = {**payload, "uncertain_physical_writes": True}
+        status, response = _http_json(
+            base + "/v1/configuration/transfer", method="PUT",
+            token=config_token.read_text(), payload=bad)
+        assert status == 400
+        assert response["error"] == "configuration_rejected"
+        bad = {**payload, "source": "proposal"}
+        status, _ = _http_json(
+            base + "/v1/configuration/transfer", method="PUT",
+            token=config_token.read_text(), payload=bad)
+        assert status == 400
+        # Valid transfer persists atomically, verifies readback, preserves the
+        # previous stored profile for rollback and emits a human-readable event.
+        status, response = _http_json(
+            base + "/v1/configuration/transfer", method="PUT",
+            token=config_token.read_text(), payload=payload)
+        assert status == 200
+        assert response["desired"] == desired
+        assert response["readback"]["verified"] is True
+        assert response["readback"]["read_back_from_disk"] is True
+        assert response["rollback_available"] is True
+        assert response["previous_profile"]["desired"]["blo_w"] == 100
+        assert response["previous_profile"]["desired"]["bup_w"] == 400
+        assert response["transfer"]["completed"] is True
+        assert response["transfer"]["restoration_obligations_unchanged"] is True
+        assert response["transfer"]["physical_transmission"] is False
+        desired_file = Path(controller.config.state_dir) / "desired.json"
+        assert stat.S_IMODE(desired_file.stat().st_mode) == 0o600
+        stored = json.loads(desired_file.read_text())
+        assert stored["desired"] == desired
+        assert stored["previous"]["desired"]["blo_w"] == 100
+        assert stored["previous"]["desired"]["bup_w"] == 400
+        events = controller.events(limit=50)["events"]
+        transfer_events = [event for event in events
+                           if event["event"] == "ems_profile_transferred"]
+        assert transfer_events
+        message = transfer_events[-1]["details"]["message"]
+        assert "Transferred verified manual Inverter Control settings" in message
+        assert "shadow-only, no inverter writes" in message
+        assert "restoration changes" in message
+        assert len(transport.calls) == initial_calls  # never touches gateway
+        # Invalid bounds leave the stored profile and previous profile intact.
+        invalid = {**payload, "desired": {**desired, "blo_w": 500}}
+        status, _ = _http_json(
+            base + "/v1/configuration/transfer", method="PUT",
+            token=config_token.read_text(), payload=invalid)
+        assert status == 400
+        assert json.loads(desired_file.read_text())["desired"] == desired
+    finally:
+        api.stop()
+        controller.close()
+        owner.close()
+
+
+def test_viewer_transfer_preview_confirm_restoration_preserved(tmp_path):
+    import asyncio
+    from datetime import datetime, timezone
+    from aiohttp import web
+    from ari_sofar.control.api import register_control_routes
+    from ari_sofar.devices import Device
+
+    controller, owner, clock, owner_transport, status_token, config_token = \
+        _controller_with_snapshot(tmp_path)
+    controller.run_cycle()
+    controller_calls = len(owner_transport.calls)
+    api = StatusApi(controller.config.api, controller).start()
+    config_path = tmp_path / "monitor.toml"
+    config_path.write_text(f'''[ems_controller]
+enabled = true
+address = "127.0.0.1"
+port = {api.port}
+status_token_file = "{status_token}"
+config_token_file = "{config_token}"
+use_tls = false
+network_timeout_s = 4.0
+''')
+    proxy = EmsControllerProxy.from_config_path(config_path)
+    db_path = tmp_path / "viewer-history.sqlite"
+    observed = datetime.now(timezone.utc)
+    manual_values = _write_transfer_evidence(db_path, observed=observed)
+    device = Device(id="inverter_home", name="ARI synthetic",
+                    transport="shared_snapshot", address="127.0.0.1",
+                    port=18082, token_file=str(tmp_path / "snapshot.token"),
+                    use_tls=False, enabled=True, model="HYD 10KTL-3PH",
+                    firmware="V120005", protocol_version="01.36",
+                    control_enabled=True)
+    manager = InteractiveControlManager(type(
+        "Runtime", (), {
+            "queries": type("Queries", (), {"path": str(db_path)})(),
+        })())
+    # Simulate an active manual session with a restoration obligation.  A
+    # shadow transfer must leave the session object and obligations untouched.
+    session_before = {
+        "session_id": "manual-session-1",
+        "status": "active_preparation_only",
+        "original": {"energy_storage_mode": 3, "gdes_w": 0, "blo_w": 100,
+                     "bup_w": 400},
+        "current_verified": {"energy_storage_mode": 3, "gdes_w": -50,
+                             "blo_w": 80, "bup_w": 350},
+        "restoration_plan": {"steps": [{"kind": "passive_schedule"}]},
+        "uncertain_physical_writes": [],
+    }
+    import copy
+    manager._sessions["inverter_home"] = copy.deepcopy(session_before)
+    runtime = type("Runtime", (), {
+        "settings": type("Settings", (), {"devices": (device,)})(),
+        "queries": type("Queries", (), {"path": str(db_path)})(),
+        "interactive_control": manager,
+        "ems_controller_proxy": proxy,
+    })()
+    app = web.Application()
+    app[RUNTIME] = runtime
+    register_control_routes(app)
+
+    async def scenario():
+        async with TestClient(TestServer(app)) as client:
+            preview_response = await client.get(
+                "/api/v1/ems/devices/inverter_home/control/ems-transfer")
+            assert preview_response.status == 200
+            preview = await preview_response.json()
+            assert preview["ready"] is True
+            assert preview["candidate"]["values"] == manual_values
+            assert preview["existing_profile"]["gdes_w"] == 0
+            assert preview["existing_profile"]["blo_w"] == 100
+            assert preview["existing_profile"]["bup_w"] == 400
+            assert preview["proposed_profile"] == manual_values
+            assert preview["ems"]["online"] is True
+            assert preview["physical_transmission"] is False
+            assert preview["restoration_obligations_unchanged"] is True
+            # Mismatched/stale confirmation digest is rejected without changes.
+            stale_response = await client.post(
+                "/api/v1/ems/devices/inverter_home/control/ems-transfer",
+                json={"confirm": True, "digest": "b" * 64})
+            assert stale_response.status == 409
+            stale = await stale_response.json()
+            assert stale["transferred"] is False
+            assert stale["error"]["category"] == "candidate_changed_or_stale"
+            # Confirmation with the fresh verified digest persists on Omarchy.
+            response = await client.post(
+                "/api/v1/ems/devices/inverter_home/control/ems-transfer",
+                json={"confirm": True,
+                      "digest": preview["candidate"]["digest"]})
+            assert response.status == 200
+            data = await response.json()
+            assert data["transferred"] is True
+            assert data["readback"]["verified"] is True
+            assert data["previous_profile"]["desired"]["blo_w"] == 100
+            assert data["rollback_available"] is True
+            assert data["restoration_obligations_unchanged"] is True
+            assert data["manual_session_before"] == data["manual_session_after"]
+            assert data["physical_transmission"] is False
+            assert data["no_inverter_command_transmitted"] is True
+            assert controller.configuration_payload()["desired"] == manual_values
+            events = [e["event"] for e in controller.events(limit=50)["events"]]
+            assert "ems_profile_transferred" in events
+            # Stale evidence is rejected on preview and cannot be confirmed.
+            future = datetime.now(timezone.utc).replace(year=2099)
+            from ari_sofar.control.ems_transfer import build_transfer_candidate
+            stale_candidate = build_transfer_candidate(
+                {"configuration_readback": {}},
+                device_id="inverter_home", now=future)
+            assert stale_candidate["ready"] is False
+            assert "missing_evidence_mode" in stale_candidate["blockers"]
+
+    try:
+        asyncio.run(scenario())
+        assert manager._sessions["inverter_home"] == session_before
+        assert len(owner_transport.calls) == controller_calls
+    finally:
+        api.stop()
+        controller.close()
+        owner.close()
+
+
+def test_shared_snapshot_control_handover_capability_and_local_lease(tmp_path):
+    from dataclasses import replace
+    from ari_sofar.devices import CommunicationInterface, Device
+    from ari_sofar.local_acquisition.api import LocalAcquisitionApi
+    from ari_sofar.local_acquisition.client import SnapshotClient
+    from ari_sofar.control.interactive import InteractiveControlManager
+    from test_shared_acquisition import _owner, FakeReadTransport, FakeClock
+
+    clock = FakeClock()
+    transport = FakeReadTransport()
+    owner, _ = _owner(tmp_path, transport, clock)
+    owner.run_cycle()
+    api_token = tmp_path / "api.token"
+    api = LocalAcquisitionApi(
+        replace(owner.config.api, port=0), owner).start()
+    remote = CommunicationInterface(
+        id="remote_rs485", name="Remote RS485 via gateway",
+        transport="remote_rtu", enabled=True, address="127.0.0.1",
+        port=18080, gateway_channel="inverter_1", slave_id=1,
+        token_file=str(tmp_path / "command.token"), use_tls=False)
+    snapshot = CommunicationInterface(
+        id="local_snapshot", name="Omarchy local acquisition snapshot",
+        transport="shared_snapshot", enabled=True, address="127.0.0.1",
+        port=api.port, token_file=str(api_token), use_tls=False)
+    device = Device(
+        id="inverter_home", name="ARI synthetic", transport="shared_snapshot",
+        address="127.0.0.1", port=api.port, token_file=str(api_token),
+        use_tls=False, enabled=True, model="HYD 10KTL-3PH",
+        firmware="V120005", protocol_version="01.36", control_enabled=True,
+        interfaces=(remote, snapshot), active_interface="local_snapshot")
+    caps = resolve_control_capabilities(device, None)
+    assert caps["transport"]["available"] is True
+    assert caps["transport"]["physical_transport"] == "remote_rtu"
+    assert caps["transport"]["gateway_channel"] == "inverter_1"
+    assert InteractiveControlManager._physical_channel_key(device) == (
+        "remote_rtu", "127.0.0.1", 18080, "inverter_1")
+    manager = InteractiveControlManager(type(
+        "Runtime", (), {
+            "queries": type("Queries", (), {
+                "path": str(tmp_path / "history.sqlite")})(),
+        })())
+    calls_before = len(transport.calls)
+    handover = manager._acquire_local_ownership(
+        device, {"session_id": "manual-test"})
+    try:
+        snapshot_state = owner.snapshot()
+        assert snapshot_state["paused_for_ownership"] is True
+        assert snapshot_state["ownership"]["lease"]["mode"] == "manual_control"
+        # Local acquisition must yield without gateway reads while manual lease
+        # is active, and on-demand reads fail with ownership_paused.
+        refused = owner.request_read(0x06C4, 8, timeout_s=0.1)
+        assert refused["request_status"] == "failure"
+        assert refused["error_category"] == "ownership_paused"
+        owner.run_cycle()
+        assert len(transport.calls) == calls_before
+        # Competing control ownership conflicts with the active manual lease.
+        with pytest.raises(Exception) as exc_info:
+            owner.ownership.acquire("autonomous_control", "ems", ttl_s=10.0)
+        assert "Active acquisition ownership lease held" in str(exc_info.value)
+    finally:
+        manager._release_local_ownership(handover)
+    clock.advance(1.0)
+    resumed = owner.run_cycle()
+    assert resumed["paused_for_ownership"] is False
+    assert resumed["ownership"]["lease"]["mode"] == "local_acquisition"
+    assert len(transport.calls) > calls_before
+    try:
+        # Ownership API endpoints themselves enforce auth and conflicts.
+        base = f"http://127.0.0.1:{api.port}"
+        status, payload = _http_json(
+            base + "/v1/ownership/acquire", method="POST",
+            token=api_token.read_text(),
+            payload={"mode": "manual_control", "owner_id": "operator-a",
+                     "ttl_s": 30.0})
+        assert status == 200
+        assert payload["ownership"]["lease"]["mode"] == "manual_control"
+        status, _ = _http_json(
+            base + "/v1/ownership/acquire", method="POST",
+            token=api_token.read_text(),
+            payload={"mode": "autonomous_control", "owner_id": "controller-b",
+                     "ttl_s": 30.0})
+        assert status == 409
+        status, _ = _http_json(
+            base + "/v1/ownership/release", method="POST",
+            token=api_token.read_text(),
+            payload={"owner_id": "operator-a", "mode": "manual_control"})
+        assert status == 200
+    finally:
+        api.stop()
+        owner.close()

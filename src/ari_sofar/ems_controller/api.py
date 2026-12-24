@@ -116,7 +116,7 @@ class _StatusHandler(BaseHTTPRequestHandler):
 
     def do_PUT(self):  # noqa: N802
         parsed = urlparse(self.path)
-        if parsed.path == "/v1/configuration":
+        if parsed.path in ("/v1/configuration", "/v1/configuration/transfer"):
             if not self._authenticated_configuration():
                 self._json(401, {
                     "contract": "ems_controller_configuration_v1",
@@ -128,7 +128,7 @@ class _StatusHandler(BaseHTTPRequestHandler):
                 length = int(self.headers.get("Content-Length", "0"))
             except ValueError:
                 length = -1
-            if length < 0 or length > 4096:
+            if length < 0 or length > 8192:
                 self._json(400, {
                     "contract": "ems_controller_configuration_v1",
                     "error": "bounded_configuration_json_required",
@@ -144,7 +144,10 @@ class _StatusHandler(BaseHTTPRequestHandler):
                 return
             controller = self.server.controller  # type: ignore[attr-defined]
             try:
-                result = controller.update_desired(payload)
+                if parsed.path == "/v1/configuration/transfer":
+                    result = controller.transfer_verified_profile(payload)
+                else:
+                    result = controller.update_desired(payload)
             except ValueError as exc:
                 self._json(400, {
                     "contract": "ems_controller_configuration_v1",

@@ -121,6 +121,8 @@ class LocalAcquisitionOwner:
         self._last_control_blocks = 0
         self._pending: deque[_PendingRead] = deque()
         self._paused_for_ownership = False
+        self._gateway_busy = False
+        self._resume_requested = False
         self._last_persist_mono: float | None = None
         self._closed = False
         self.started_at = _iso(_utc(self.wall_clock))
@@ -399,6 +401,7 @@ class LocalAcquisitionOwner:
         sequence = self.sequence
         self._cycle_started_at = _iso(wall)
         self._cycle_started_mono = now_mono
+        self._resume_requested = False
         lease, allowed = self.ownership.ensure_local(
             self.config.owner_id, ttl_s=self.config.ownership_ttl_s)
         if not allowed:
@@ -422,46 +425,65 @@ class LocalAcquisitionOwner:
         control_reads = 0
         estimated_total = 0.0
         connection_lost = False
+        yielded = False
+        with self._condition:
+            self._gateway_busy = True
+        try:
+            # Essential one-second sequence (existing reviewed plan).
+            for spec in ESSENTIAL_SPECS:
+                if connection_lost:
+                    break
+                if not self.ownership.allows_local_acquisition(self.config.owner_id):
+                    yielded = True
+                    break
+                estimated_total += self._timing.estimate(spec, self.clock())
+                result = self._read_spec(spec, sequence, self.clock())
+                reads += 1
+                if result.outcome != "success":
+                    errors += 1
+                if result.error_category == "connection_lost":
+                    connection_lost = True
+                if not self.ownership.allows_local_acquisition(
+                        self.config.owner_id):
+                    yielded = True
+                    break
 
-        # Essential one-second sequence (existing reviewed plan).
-        for spec in ESSENTIAL_SPECS:
-            if connection_lost:
-                break
-            estimated_total += self._timing.estimate(spec, self.clock())
-            result = self._read_spec(spec, sequence, self.clock())
-            reads += 1
-            if result.outcome != "success":
-                errors += 1
-            if result.error_category == "connection_lost":
-                connection_lost = True
-
-        # Optional state/DC bus and control blocks in measured budget slack.
-        now = self.clock()
-        candidates: list[tuple[float, LocalBlockSpec]] = []
-        for spec in (STATE_SPEC, DC_BUS_SPEC) + MASK_SPECS_ORDER + CONTROL_SPECS_ORDER:
-            last = self._last_attempt_mono.get(spec.name)
-            interval = self._interval_for(spec)
-            due_at = (last + interval) if last is not None else 0.0
-            if now >= due_at:
-                candidates.append((due_at, spec))
-        candidates.sort(key=lambda item: (item[0], ALL_SPECS.index(item[1])))
-        max_control = self.config.max_control_blocks_per_cycle
-        for _due_at, spec in candidates:
-            if connection_lost or control_reads >= max_control:
-                break
-            estimate = self._timing.estimate(spec, self.clock())
-            elapsed = self.clock() - now_mono
-            if elapsed + estimate + self.config.on_demand_margin_s > \
-                    self.config.cycle_budget_s:
-                continue
-            estimated_total += estimate
-            result = self._read_spec(spec, sequence, self.clock())
-            reads += 1
-            control_reads += 1
-            if result.outcome != "success":
-                errors += 1
-            if result.error_category == "connection_lost":
-                connection_lost = True
+            # Optional state/DC bus and control blocks in measured budget slack.
+            now = self.clock()
+            candidates: list[tuple[float, LocalBlockSpec]] = []
+            if not yielded:
+                for spec in (STATE_SPEC, DC_BUS_SPEC) + MASK_SPECS_ORDER + CONTROL_SPECS_ORDER:
+                    last = self._last_attempt_mono.get(spec.name)
+                    interval = self._interval_for(spec)
+                    due_at = (last + interval) if last is not None else 0.0
+                    if now >= due_at:
+                        candidates.append((due_at, spec))
+                candidates.sort(key=lambda item: (item[0], ALL_SPECS.index(item[1])))
+            max_control = self.config.max_control_blocks_per_cycle
+            for _due_at, spec in candidates:
+                if connection_lost or control_reads >= max_control or yielded:
+                    break
+                if not self.ownership.allows_local_acquisition(
+                        self.config.owner_id):
+                    yielded = True
+                    break
+                estimate = self._timing.estimate(spec, self.clock())
+                elapsed = self.clock() - now_mono
+                if elapsed + estimate + self.config.on_demand_margin_s > \
+                        self.config.cycle_budget_s:
+                    continue
+                estimated_total += estimate
+                result = self._read_spec(spec, sequence, self.clock())
+                reads += 1
+                control_reads += 1
+                if result.outcome != "success":
+                    errors += 1
+                if result.error_category == "connection_lost":
+                    connection_lost = True
+        finally:
+            with self._condition:
+                self._gateway_busy = False
+                self._condition.notify_all()
 
         completed = self.clock()
         elapsed = completed - now_mono
@@ -470,6 +492,17 @@ class LocalAcquisitionOwner:
         self._last_cycle_duration_s = round(elapsed, 3)
         self._last_cycle_est_s = round(estimated_total, 3)
         self._last_control_blocks = control_reads
+        if yielded:
+            if not self._paused_for_ownership:
+                self._emit("ownership_yielded", "warning", {
+                    "owner_id": self.config.owner_id,
+                    "reason": "control lease preempted local acquisition"})
+            self._paused_for_ownership = True
+            self._fail_pending("ownership_paused",
+                               "Local acquisition yielded to another ownership lease")
+            self._communication_outcome = "paused_for_ownership"
+            self._maybe_persist()
+            return self.snapshot()
         self._communication_outcome = (
             "success" if reads > 0 and errors == 0
             else "partial_failure" if reads > 0 else "no_reads")
@@ -485,6 +518,61 @@ class LocalAcquisitionOwner:
             if self._closed:
                 raise RuntimeError("local acquisition owner is closed")
             return self._run_scheduled_cycle()
+
+    # -- manual/autonomous control ownership handover ---------------------------
+    def acquire_control_ownership(self, mode: str, owner_id: str, *,
+                                  ttl_s: float = 120.0,
+                                  reason: str | None = None,
+                                  wait_timeout_s: float = 3.0) -> dict[str, Any]:
+        from .ownership import LOCAL_ACQUISITION, OwnershipError, VALID_MODES
+        if mode not in VALID_MODES or mode == LOCAL_ACQUISITION:
+            raise OwnershipError(
+                "Control handover requires manual_control, autonomous_control "
+                "or diagnostics_reserved mode")
+        lease = self.ownership.acquire(mode, owner_id, ttl_s=ttl_s,
+                                       reason=reason)
+        deadline = time.monotonic() + max(0.1, float(wait_timeout_s))
+        with self._condition:
+            while self._gateway_busy and time.monotonic() < deadline:
+                self._condition.wait(timeout=0.05)
+            if self._gateway_busy:
+                try:
+                    self.ownership.release(owner_id, mode)
+                except Exception:
+                    pass
+                raise OwnershipError(
+                    "Local acquisition did not yield gateway ownership within "
+                    "the bounded wait")
+            self._paused_for_ownership = True
+            self._fail_pending(
+                "ownership_paused",
+                "Local acquisition yielded to another ownership lease")
+            self._condition.notify_all()
+        self._emit("ownership_acquired_for_control", "info", {
+            "mode": mode, "owner_id": owner_id, "ttl_s": float(ttl_s),
+            "reason": reason, "write_authority": False,
+        })
+        status = self.ownership.status()
+        status["handover"] = {
+            "mode": mode, "owner_id": owner_id,
+            "local_acquisition_yielded": True,
+            "lease": lease,
+        }
+        return status
+
+    def release_control_ownership(self, owner_id: str,
+                                  mode: str | None = None) -> dict[str, Any]:
+        released = self.ownership.release(owner_id, mode)
+        with self._condition:
+            self._paused_for_ownership = False
+            self._resume_requested = True
+            self._condition.notify_all()
+        self._emit("ownership_released_for_control", "info", {
+            "owner_id": owner_id, "mode": mode, "released": bool(released),
+        })
+        status = self.ownership.status()
+        status["released"] = bool(released)
+        return status
 
     # -- on-demand read-only diagnostic reads ----------------------------------
     def request_read(self, address: int, quantity: int, *,
@@ -574,6 +662,9 @@ class LocalAcquisitionOwner:
                     deadline_mono - now < estimate + self.config.on_demand_margin_s:
                 return False
             self._pending.popleft()
+            # Atomically claim gateway execution while verified under the same
+            # condition; control ownership acquisition waits for this flag.
+            self._gateway_busy = True
         spec = spec_for_range(pending.address, pending.quantity)
         name = spec.name if spec is not None else "on_demand_read"
         started = _utc(self.wall_clock)
@@ -590,6 +681,10 @@ class LocalAcquisitionOwner:
                 error_category=("coordination_error"
                                 if isinstance(exc, ChannelLockError)
                                 else "communication_error"))
+        finally:
+            with self._condition:
+                self._gateway_busy = False
+                self._condition.notify_all()
         with self._lock:
             self.on_demand_count += 1
             if result.outcome == "success" and result.raw is not None and \
@@ -642,6 +737,8 @@ class LocalAcquisitionOwner:
             if not self.config.enabled:
                 return
             now = self.clock()
+            if self._resume_requested:
+                next_deadline = min(next_deadline, now)
             if now >= next_deadline:
                 started = now
                 self.run_cycle()
