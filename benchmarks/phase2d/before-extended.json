@@ -1,0 +1,499 @@
+{
+  "phase": "2D",
+  "shape": {
+    "size": "extended",
+    "start": "2026-12-17T10:02:30+00:00",
+    "end": "2026-12-24T10:02:30+00:00",
+    "cycles_per_device": 120960,
+    "step_seconds": 5,
+    "measurements_per_cycle": 6,
+    "log_events": 30000,
+    "audit_sessions": 160,
+    "database_path_is_synthetic": true,
+    "build_seconds": 20.46,
+    "database_bytes": 1062756352
+  },
+  "queries": {
+    "latest": {
+      "calls": 5,
+      "median_ms": 1.296,
+      "p95_ms": 1.386,
+      "max_ms": 1.386,
+      "json_bytes": 52819,
+      "error": null
+    },
+    "latest_internal": {
+      "calls": 5,
+      "median_ms": 0.51,
+      "p95_ms": 0.526,
+      "max_ms": 0.526,
+      "json_bytes": 811,
+      "error": null
+    },
+    "diagnostics": {
+      "calls": 5,
+      "median_ms": 84.644,
+      "p95_ms": 100.267,
+      "max_ms": 100.267,
+      "json_bytes": 1236,
+      "error": null
+    },
+    "extended_diagnostics": {
+      "calls": 5,
+      "median_ms": 469.356,
+      "p95_ms": 496.77,
+      "max_ms": 496.77,
+      "json_bytes": 35127,
+      "error": null
+    },
+    "latest_metadata": {
+      "calls": 5,
+      "median_ms": 135.283,
+      "p95_ms": 148.111,
+      "max_ms": 148.111,
+      "json_bytes": 16519,
+      "error": null
+    },
+    "auxiliary_snapshots": {
+      "calls": 5,
+      "median_ms": 4.374,
+      "p95_ms": 5.099,
+      "max_ms": 5.099,
+      "json_bytes": 13272,
+      "error": null
+    },
+    "battery_capacity_evidence": {
+      "calls": 5,
+      "median_ms": 62.068,
+      "p95_ms": 63.827,
+      "max_ms": 63.827,
+      "json_bytes": 5178,
+      "error": null
+    },
+    "battery_pack_evidence": {
+      "calls": 5,
+      "median_ms": 0.34,
+      "p95_ms": 0.485,
+      "max_ms": 0.485,
+      "json_bytes": 4,
+      "error": null
+    },
+    "pcc_source_evidence": {
+      "calls": 5,
+      "median_ms": 3.871,
+      "p95_ms": 4.851,
+      "max_ms": 4.851,
+      "json_bytes": 784,
+      "error": null
+    },
+    "diagnostic_history_bms_1h": {
+      "calls": 5,
+      "median_ms": 1.126,
+      "p95_ms": 1.274,
+      "max_ms": 1.274,
+      "json_bytes": 3793,
+      "error": null
+    },
+    "series_300s": {
+      "calls": 5,
+      "median_ms": 1.82,
+      "p95_ms": 2.038,
+      "max_ms": 2.038,
+      "json_bytes": 47162,
+      "error": null
+    },
+    "series_1800s": {
+      "calls": 5,
+      "median_ms": 10.445,
+      "p95_ms": 18.288,
+      "max_ms": 18.288,
+      "json_bytes": 282179,
+      "error": null
+    },
+    "series_after_cursor": {
+      "calls": 5,
+      "median_ms": 10.28,
+      "p95_ms": 15.144,
+      "max_ms": 15.144,
+      "json_bytes": 281396,
+      "error": null
+    },
+    "series_before_page": {
+      "calls": 5,
+      "median_ms": 0.497,
+      "p95_ms": 1.064,
+      "max_ms": 1.064,
+      "json_bytes": 156,
+      "error": null
+    },
+    "plans": {
+      "series": [
+        "SEARCH m USING COVERING INDEX measurements_history (device_id=? AND name=? AND response_received_at>? AND response_received_at<?)",
+        "USE TEMP B-TREE FOR ORDER BY"
+      ],
+      "measurements_latest": [
+        "SEARCH m USING COVERING INDEX measurements_latest (device_id=? AND name=?)"
+      ],
+      "auxiliary_snapshots": [
+        "SEARCH auxiliary_snapshots USING COVERING INDEX auxiliary_device_history (device_id=?)",
+        "USE TEMP B-TREE FOR ORDER BY"
+      ],
+      "auxiliary_blocks_snapshot": [
+        "SEARCH s USING COVERING INDEX auxiliary_device_history (device_id=? AND kind=?)",
+        "SEARCH b USING INDEX auxiliary_blocks_snapshot (snapshot_id=?)",
+        "SEARCH v USING COVERING INDEX sqlite_autoindex_auxiliary_values_1 (block_id=?)",
+        "USE TEMP B-TREE FOR ORDER BY"
+      ]
+    }
+  },
+  "api": [
+    {
+      "path": "/api/v1/devices",
+      "statuses": [
+        200
+      ],
+      "median_ms": 857.76,
+      "p95_ms": 1148.215,
+      "max_ms": 1148.215,
+      "bytes": 43095
+    },
+    {
+      "path": "/api/v1/devices/ari_synthetic/latest?compact=1",
+      "statuses": [
+        200
+      ],
+      "median_ms": 3.547,
+      "p95_ms": 3.799,
+      "max_ms": 3.799,
+      "bytes": 53127
+    },
+    {
+      "path": "/api/v1/devices/ari_synthetic/diagnostics",
+      "statuses": [
+        200
+      ],
+      "median_ms": 72.683,
+      "p95_ms": 74.622,
+      "max_ms": 74.622,
+      "bytes": 4455
+    },
+    {
+      "path": "/api/v1/devices/ari_synthetic/extended-diagnostics",
+      "statuses": [
+        200
+      ],
+      "median_ms": 492.667,
+      "p95_ms": 503.615,
+      "max_ms": 503.615,
+      "bytes": 35191
+    },
+    {
+      "path": "/api/v1/devices/ari_synthetic/history/series?channel=inverter_active_power_l1",
+      "statuses": [
+        200
+      ],
+      "median_ms": 12.345,
+      "p95_ms": 13.262,
+      "max_ms": 13.262,
+      "bytes": 309588
+    },
+    {
+      "path": "/api/v1/devices/ari_synthetic/diagnostic-history?kind=diagnostics_bms",
+      "statuses": [
+        200
+      ],
+      "median_ms": 2.685,
+      "p95_ms": 2.824,
+      "max_ms": 2.824,
+      "bytes": 3793
+    },
+    {
+      "path": "/api/v1/activity?device=ari_synthetic",
+      "statuses": [
+        200
+      ],
+      "median_ms": 857.288,
+      "p95_ms": 868.06,
+      "max_ms": 868.06,
+      "bytes": 115123
+    },
+    {
+      "path": "/api/v1/activity?device=ari_synthetic",
+      "statuses": [
+        200
+      ],
+      "median_ms": 836.187,
+      "p95_ms": 863.101,
+      "max_ms": 863.101,
+      "bytes": 114244
+    },
+    {
+      "path": "/api/v1/activity?device=ari_synthetic",
+      "statuses": [
+        200
+      ],
+      "median_ms": 803.978,
+      "p95_ms": 831.822,
+      "max_ms": 831.822,
+      "bytes": 2678
+    },
+    {
+      "path": "/api/v1/system-log?page_size=200",
+      "statuses": [
+        200
+      ],
+      "median_ms": 1922.71,
+      "p95_ms": 1958.91,
+      "max_ms": 1958.91,
+      "bytes": 569557
+    },
+    {
+      "path": "/api/v1/system-log?severity=WARNING",
+      "statuses": [
+        200
+      ],
+      "median_ms": 1900.019,
+      "p95_ms": 1954.781,
+      "max_ms": 1954.781,
+      "bytes": 110103
+    },
+    {
+      "path": "/api/v1/system-log?device=ari_synthetic",
+      "statuses": [
+        200
+      ],
+      "median_ms": 822.26,
+      "p95_ms": 840.019,
+      "max_ms": 840.019,
+      "bytes": 47304
+    },
+    {
+      "path": "/api/v1/storage/overview",
+      "statuses": [
+        200
+      ],
+      "median_ms": 11.114,
+      "p95_ms": 12.804,
+      "max_ms": 12.804,
+      "bytes": 11410
+    }
+  ],
+  "browser": {
+    "initial_load_ms": 1502.4,
+    "live": {
+      "window_seconds": 12.0,
+      "requests": 28,
+      "requests_per_minute": 140.0,
+      "bytes": 1249177,
+      "bytes_per_minute": 6245008.5,
+      "by_path": {
+        "/api/v1/devices/{device}/control-events": {
+          "requests": 3,
+          "requests_per_minute": 15.0,
+          "bytes": 604731
+        },
+        "/api/v1/devices/{device}/diagnostics": {
+          "requests": 1,
+          "requests_per_minute": 5.0,
+          "bytes": 4455
+        },
+        "/api/v1/devices/{device}/history/series": {
+          "requests": 12,
+          "requests_per_minute": 60.0,
+          "bytes": 2469
+        },
+        "/api/v1/devices/{device}/latest": {
+          "requests": 12,
+          "requests_per_minute": 60.0,
+          "bytes": 637522
+        }
+      },
+      "cpu_task_seconds": 0.2986,
+      "cpu_fraction": 0.0249,
+      "js_heap_used_bytes": 5756760,
+      "js_heap_delta_bytes": 605408,
+      "dom_nodes": 18634
+    },
+    "history_render": {
+      "force_ms": 40.89999999944121,
+      "points": 40,
+      "svgNodes": 1073
+    },
+    "history_incremental": {
+      "call_ms": 37.299999999813735,
+      "lastRefreshAgeMs": 37,
+      "points": 40
+    },
+    "activity_open_ms": 3308.8,
+    "activity_auto_refresh": {
+      "window_seconds": 6.0,
+      "requests": 18,
+      "requests_per_minute": 180.0,
+      "bytes": 843140,
+      "bytes_per_minute": 8429436.9,
+      "by_path": {
+        "/api/v1/activity": {
+          "requests": 1,
+          "requests_per_minute": 10.0,
+          "bytes": 115123
+        },
+        "/api/v1/devices/{device}/control-events": {
+          "requests": 2,
+          "requests_per_minute": 20.0,
+          "bytes": 403154
+        },
+        "/api/v1/devices/{device}/diagnostics": {
+          "requests": 1,
+          "requests_per_minute": 10.0,
+          "bytes": 4455
+        },
+        "/api/v1/devices/{device}/history/series": {
+          "requests": 8,
+          "requests_per_minute": 80.0,
+          "bytes": 1646
+        },
+        "/api/v1/devices/{device}/latest": {
+          "requests": 6,
+          "requests_per_minute": 60.0,
+          "bytes": 318762
+        }
+      },
+      "cpu_task_seconds": 0.2108,
+      "cpu_fraction": 0.0351,
+      "js_heap_used_bytes": 6606648,
+      "js_heap_delta_bytes": 1534800,
+      "dom_nodes": 23434
+    },
+    "system_log_live": {
+      "window_seconds": 5.0,
+      "requests": 15,
+      "requests_per_minute": 179.9,
+      "bytes": 1227157,
+      "bytes_per_minute": 14719931.5,
+      "by_path": {
+        "/api/v1/devices": {
+          "requests": 1,
+          "requests_per_minute": 12.0,
+          "bytes": 43095
+        },
+        "/api/v1/devices/{device}/control-events": {
+          "requests": 1,
+          "requests_per_minute": 12.0,
+          "bytes": 201577
+        },
+        "/api/v1/devices/{device}/diagnostics": {
+          "requests": 1,
+          "requests_per_minute": 12.0,
+          "bytes": 4463
+        },
+        "/api/v1/devices/{device}/history/series": {
+          "requests": 4,
+          "requests_per_minute": 48.0,
+          "bytes": 823
+        },
+        "/api/v1/devices/{device}/latest": {
+          "requests": 5,
+          "requests_per_minute": 60.0,
+          "bytes": 265635
+        },
+        "/api/v1/meters": {
+          "requests": 1,
+          "requests_per_minute": 12.0,
+          "bytes": 193
+        },
+        "/api/v1/system-log": {
+          "requests": 1,
+          "requests_per_minute": 12.0,
+          "bytes": 709860
+        },
+        "/api/v1/system-log/health": {
+          "requests": 1,
+          "requests_per_minute": 12.0,
+          "bytes": 1511
+        }
+      },
+      "cpu_task_seconds": 0.1912,
+      "cpu_fraction": 0.0382,
+      "js_heap_used_bytes": 6866596,
+      "js_heap_delta_bytes": 161336,
+      "dom_nodes": 20352
+    },
+    "system_log_closed": {
+      "window_seconds": 5.0,
+      "requests": 11,
+      "requests_per_minute": 132.0,
+      "bytes": 472489,
+      "bytes_per_minute": 5668800.4,
+      "by_path": {
+        "/api/v1/devices/{device}/control-events": {
+          "requests": 1,
+          "requests_per_minute": 12.0,
+          "bytes": 201577
+        },
+        "/api/v1/devices/{device}/diagnostics": {
+          "requests": 1,
+          "requests_per_minute": 12.0,
+          "bytes": 4455
+        },
+        "/api/v1/devices/{device}/history/series": {
+          "requests": 4,
+          "requests_per_minute": 48.0,
+          "bytes": 823
+        },
+        "/api/v1/devices/{device}/latest": {
+          "requests": 5,
+          "requests_per_minute": 60.0,
+          "bytes": 265634
+        }
+      },
+      "cpu_task_seconds": 0.1125,
+      "cpu_fraction": 0.0225,
+      "js_heap_used_bytes": 5852508,
+      "js_heap_delta_bytes": -1411516,
+      "dom_nodes": 13575
+    },
+    "hidden_tab": {
+      "window_seconds": 7.0,
+      "requests": 10,
+      "requests_per_minute": 85.7,
+      "bytes": 1139333,
+      "bytes_per_minute": 9763827.7,
+      "by_path": {
+        "/api/v1/devices/{device}/diagnostics": {
+          "requests": 1,
+          "requests_per_minute": 8.6,
+          "bytes": 4456
+        },
+        "/api/v1/devices/{device}/latest": {
+          "requests": 8,
+          "requests_per_minute": 68.6,
+          "bytes": 425017
+        },
+        "/api/v1/system-log": {
+          "requests": 1,
+          "requests_per_minute": 8.6,
+          "bytes": 709860
+        }
+      },
+      "cpu_task_seconds": 0.1854,
+      "cpu_fraction": 0.0265,
+      "js_heap_used_bytes": 6112380,
+      "js_heap_delta_bytes": -198232,
+      "dom_nodes": 16004
+    },
+    "after_visible_recovery": {
+      "requests": 139,
+      "history_points": 16
+    },
+    "console_errors": [],
+    "simulated_cycle_ticks": 48,
+    "all_request_count": 139,
+    "all_request_bytes": 7546869
+  },
+  "isolation": {
+    "synthetic_database_outside_repository": true,
+    "production_database_opened": false,
+    "physical_device_requests": 0,
+    "service_started_or_restarted": false
+  }
+}

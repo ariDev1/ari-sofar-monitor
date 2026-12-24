@@ -2,8 +2,9 @@
 
 **Baseline commit:** `bc5c263b3a91534f2742aed698495fd107c04d1c` (v0.9.1, schema v8)
 **Release:** v0.9.2 — Database Performance and Architectural Hardening (schema v9, application version 0.9.2)
-**Benchmark scripts:** `tools/benchmarks/bench_db.py`, `tools/benchmarks/stability_bench.py`, `tools/benchmarks/api_probe.py`, `tools/benchmarks/bench_export.py`, `tools/benchmarks/bench_payload.py`, `tools/benchmarks/bench_refresh.py`, `tools/benchmarks/bench_coldstart.py`
-**Machine-readable results:** `benchmarks/v0.9.2/` (small JSON artifacts; no generated datasets are committed)
+**Phase 2D baseline:** `728104c` (Phase 2A–2C complete; branch `research/external-energy-management`)
+**Benchmark scripts:** `tools/benchmarks/bench_db.py`, `tools/benchmarks/stability_bench.py`, `tools/benchmarks/api_probe.py`, `tools/benchmarks/bench_export.py`, `tools/benchmarks/bench_payload.py`, `tools/benchmarks/bench_refresh.py`, `tools/benchmarks/bench_coldstart.py`, `tools/benchmarks/bench_phase2d.py`
+**Machine-readable results:** `benchmarks/v0.9.2/` and `benchmarks/phase2d/` (small JSON artifacts; no generated datasets are committed)
 
 ## Isolation and resource safety
 
@@ -14,7 +15,7 @@ physical inverter, Modbus, RS485 or network device request is performed.
 
 - **RAM-backed storage:** an isolated tmpfs directory (machine-local temporary path).
 - **Physical SSD storage:** an isolated directory on the local NVMe root filesystem.
-- **Results:** isolated temporary result files copied to `benchmarks/v0.9.2/`.
+- **Results:** isolated temporary result files copied to `benchmarks/v0.9.2/` and `benchmarks/phase2d/`.
 - Before generation, free disk and RAM were checked and bounded dataset sizes
   were selected; the million-cycle fixture uses reduced measurement density.
 - No production service was started, stopped or restarted.
@@ -83,3 +84,71 @@ the first run is retained as a cold/reopen observation in the iteration list.
 - `bench_coldstart.py` records fresh-process/new-connection first queries versus warm repeats on 100k SSD v8 baseline copy vs identical v9 file (OS page cache warm; not an OS cold-cache claim).
 - `bench_refresh.py` runs isolated synthetic server/browser clients with simulated 1 Hz notifications, counts HTTP requests by endpoint, checks 4 s throttling/incremental `after` query modes/pause-resume and records server query latency/concurrency (0 physical device requests).
 - Migration WAL/temporary-storage polling and measurement-integrity before/after fixtures are recorded in `benchmarks/v0.9.2/migration-wal-100k.json`, `migration-wal-1m.json`, `measurement-integrity-evidence.json` and consolidated in `review-summary.json`.
+
+## Phase 2D ARI+Labor benchmark
+
+`tools/benchmarks/bench_phase2d.py` builds isolated deterministic two-device
+ARI + Labor synthetic databases outside the repository and measures the Phase
+2D optimization targets. It opens no production database/config, starts no
+acquisition worker, and sends no physical or network device request (simulated
+measurement-cycle WebSocket notifications are published in-process only).
+
+| Shape | Window | Cycle spacing | Approximate cycles/device | Auxiliary/metadata shape | Persisted System Log events | Audit sessions |
+|---|---|---:|---:|---|---:|---:|
+| `6h` | 6 hours | 1 s | 21,600 | periodic metadata + diagnostics every 2–5 min | 3,000 | 12 |
+| `24h` | 24 hours | 1 s | 86,400 | same shape | 12,000 | 48 |
+| `extended` | 7 days | 5 s | 120,960 | same kinds across extended history | 30,000 | 160 |
+
+Each shape contains the six core ARI/Labor measurement channels (four AC
+active-power series, operating state and AC voltage), mixed catalogue
+identities, device metadata snapshots, diagnostic plans, fault snapshots,
+hash-chained control audit sessions and a retained System Log store. Both
+devices are measured through one isolated `create_app(...,
+start_workers=False)` service.
+
+Measurements recorded in `benchmarks/phase2d/before-*.json` (commit `728104c`)
+and `benchmarks/phase2d/after-*.json` (Phase 2D working tree):
+
+- direct `EvidenceQueries` median/p95 timings and representative SQLite query
+  plans for history, metadata and diagnostic lookups;
+- GET API median/p95 latency, response bytes and status for `/devices`,
+  latest/diagnostics/extended-diagnostics, history series, diagnostic history,
+  Activity Log (page/filter/export), System Log (page/filter/export) and storage
+  overview;
+- browser HTTP requests/bytes per minute by endpoint, renderer task CPU
+  fraction, JS heap and DOM nodes for live dashboard, Activity Log auto-refresh,
+  System Log live/closed panel, and a simulated hidden background tab;
+- browser Activity/System Log open latency and history forced/incremental
+  refresh measurements.
+
+### Limitations of the Phase 2D measurements
+
+- The before/after artifacts use the same deterministic generator code and
+  timing windows, but databases are rebuilt per run because the candidate adds
+  measured additive SQLite indexes (no schema version bump). This increases the
+  synthetic database footprint by roughly 12–15%; the human-readable summaries
+  in `benchmarks/phase2d/README.md` report that tradeoff.
+- Browser measurement windows are short (5–12 s). Because history refreshes on
+  a 4 s cadence and diagnostics/registry refresh on 10–30 s cadences, a request
+  count in any single window can include one extra or one fewer refresh; bytes
+  and hidden-tab suppression are stable, while a trailing in-flight request can
+  still appear at a visibility transition.
+- Repeated Activity/System Log API probes benefit from in-process read-only
+  derived-transition caches invalidated by the SQLite file signature and
+  measurement append; the cold first call is represented in p95/max, not the
+  median. Cache invalidation is covered by tests.
+- History forced-render timings include a different number of plotted points
+  between runs because browser time advances relative to the rebuilt end
+  timestamp; compare them with the recorded point counts rather than as a
+  like-for-like fixed-point render microbenchmark.
+- Results are local engineering measurements, not controlled hardware
+  statistics, and no OS page-cache cold-start claim is made.
+
+Reproduction (run from the repository root; datasets are temporary and
+outside Git):
+
+```bash
+.venv/bin/python tools/benchmarks/bench_phase2d.py --size 6h --output /tmp/opencode/after-6h.json
+.venv/bin/python tools/benchmarks/bench_phase2d.py --size 24h --output /tmp/opencode/after-24h.json
+.venv/bin/python tools/benchmarks/bench_phase2d.py --size extended --output /tmp/opencode/after-extended.json
+```
