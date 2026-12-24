@@ -813,6 +813,26 @@ def test_audit_hash_chain_serializes_concurrent_writers(tmp_path):
         audit.close()
 
 
+def test_activity_log_export_refuses_result_beyond_bounded_limit(tmp_path, monkeypatch):
+    from ari_sofar.control import activity as activity_module
+    app, home, lab, production = _service(tmp_path)
+    _create_audit(tmp_path / "ari-sofar-control-audit.sqlite")
+    monkeypatch.setattr(activity_module, "MAX_ACTIVITY_EXPORT_EVENTS", 1)
+
+    async def run():
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            response = await client.get("/api/v1/activity", params={
+                "session_id": LATEST_SESSION, "format": "jsonl"})
+            assert response.status == 400
+            assert "bounded limit" in await response.text()
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
 def test_activity_log_normalizes_legacy_session_end_wording():
     from ari_sofar.control.activity import _control_event
     event = _control_event({
