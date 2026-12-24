@@ -463,6 +463,28 @@ def test_loopback_authenticated_status_api_read_only(tmp_path):
         load_controller_config(tmp_path / "missing.toml")
 
 
+def test_publication_max_age_never_exceeds_freshness_window(tmp_path):
+    clock = FakeClock()
+    path = _write_config(tmp_path)
+    path.write_text(path.read_text(encoding="utf-8").replace(
+        "poll_interval_s = 5.0", "poll_interval_s = 10.0"),
+        encoding="utf-8")
+    config = load_controller_config(path)
+    controller = ShadowController(
+        config, transport=ReadOnlyFakeTransport(),
+        clock=clock.monotonic, wall_clock=clock.wall)
+    try:
+        report = controller.run_cycle()
+        publication = report["status_publication"]
+        assert publication["max_age_s"] == 15.0
+        assert publication["fresh"] is True
+        clock.advance(15.1)
+        stale = controller.status()
+        assert stale["status_publication"]["fresh"] is False
+    finally:
+        controller.close()
+
+
 def test_published_status_is_decoupled_from_lock_io_and_exposes_freshness(
         tmp_path):
     class BlockingTransport(ReadOnlyFakeTransport):

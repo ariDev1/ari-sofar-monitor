@@ -79,7 +79,8 @@ cycle, startup, configuration updates and completed actions. Every report
 contains `status_publication` (`contract = ems_controller_status_publication_v1`)
 with `authoritative`, `source`, `sequence`, `evaluated_at`, `published_at`,
 `age_s`, `max_age_s`, `fresh`, `stale` and `stale_reason`. The publication
-max age is `max(5 s, 2 * poll_interval_s)`. `GET /v1/status` and
+max age is `min(freshness_max_age_s, max(5 s, 2 * poll_interval_s))`.
+`GET /v1/status` and
 `GET /v1/execution` build their response only from this cached publication
 using the current clock; they perform no network I/O, readiness evaluation,
 ownership queries or controller-cycle lock waits. Cached evidence still ages

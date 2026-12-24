@@ -674,7 +674,10 @@ class ShadowController:
     @staticmethod
     def _status_publication_max_age_for(config_context: Mapping[str, Any]
                                         ) -> float:
-        return max(5.0, float(config_context.get("poll_interval_s", 5.0)) * 2.0)
+        freshness = float(config_context.get("freshness_max_age_s", 15.0))
+        poll_age = max(5.0, float(
+            config_context.get("poll_interval_s", 5.0)) * 2.0)
+        return max(1.0, min(freshness, poll_age))
 
     def _publication_metadata(self, context: Mapping[str, Any],
                               now_mono: float) -> dict[str, Any]:

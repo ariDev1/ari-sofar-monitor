@@ -2774,19 +2774,31 @@ class AutonomousExecutionManager:
                                ) -> tuple[bool, dict[str, Any], dict[str, Any]]:
         """Change-only ordered activation (mode 3 then six-word schedule)."""
         current = dict(snapshot)
+        transmitted = False
+
+        def combine(result: Mapping[str, Any]) -> dict[str, Any]:
+            nonlocal transmitted
+            if result.get("physical_transmission") is True:
+                transmitted = True
+            payload = dict(result)
+            if transmitted:
+                payload["physical_transmission"] = True
+            return payload
+
         timeout_ok = current.get("timeout_s") == 0 and \
             current.get("timeout_action") == 0
         if not timeout_ok:
             return False, current, {
                 "error_category": "timeout_action_precondition",
+                "physical_transmission": False,
                 "message": "Stored Passive timeout/action is not 0/0; no write sent",
             }
         if current.get("mode") != desired["mode"]:
-            result = self._write_words(
+            result = combine(self._write_words(
                 authorization, 0x1110, [desired["mode"]],
                 pre_write_words=current.get("mode_raw"),
                 desired=desired,
-                enforce_cooldown=enforce_cooldown)
+                enforce_cooldown=enforce_cooldown))
             if result.get("request_status") != "success":
                 return False, current, result
             read = self._read_single(0x1110, 1)
@@ -2798,6 +2810,7 @@ class AutonomousExecutionManager:
                     "Fresh mode readback failed after command")
                 return False, current, {
                     "error_category": "fresh_readback_failed",
+                    "physical_transmission": transmitted,
                     "message": "Fresh mode readback failed after command; no retry",
                 }
             current["mode"] = desired["mode"]
@@ -2805,16 +2818,17 @@ class AutonomousExecutionManager:
         if current.get("mode") != 3:
             return False, current, {
                 "error_category": "mode_3_not_verified",
+                "physical_transmission": transmitted,
                 "message": "Passive schedule write refused because mode 3 is not verified",
             }
         if any(current.get(key) != desired[key]
                for key in ("gdes_w", "blo_w", "bup_w")):
             words = encode_schedule(desired)
-            result = self._write_words(
+            result = combine(self._write_words(
                 authorization, 0x1187, words,
                 pre_write_words=current.get("schedule_raw"),
                 desired=desired,
-                enforce_cooldown=enforce_cooldown)
+                enforce_cooldown=enforce_cooldown))
             if result.get("request_status") != "success":
                 return False, current, result
             read = self._read_single(0x1187, 6)
@@ -2826,6 +2840,7 @@ class AutonomousExecutionManager:
                     "Fresh schedule readback failed after command")
                 return False, current, {
                     "error_category": "fresh_readback_failed",
+                    "physical_transmission": transmitted,
                     "message": "Fresh schedule readback failed after command; no retry",
                 }
             current.update(decode_schedule(words))
@@ -2833,9 +2848,13 @@ class AutonomousExecutionManager:
         if not self._profile_matches(current, desired):
             return False, current, {
                 "error_category": "profile_verification_failed",
+                "physical_transmission": transmitted,
                 "message": "Fresh readback does not match the desired profile",
             }
-        return True, current, {"request_status": "success"}
+        return True, current, {
+            "request_status": "success",
+            "physical_transmission": transmitted,
+        }
 
     def _result(self, request_status: str, *, error_category: str | None = None,
                 message: str, **extra: Any) -> dict[str, Any]:

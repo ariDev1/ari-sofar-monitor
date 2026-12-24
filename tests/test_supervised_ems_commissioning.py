@@ -362,6 +362,9 @@ def test_supervised_single_attempt_continuous_monitoring_and_restore(tmp_path):
         started = controller.start_ems()
         assert started["request_status"] == "success", started
         assert started["execution_mode"] == EXECUTION_MODE_SUPERVISED
+        # The activation summary/audit must report actual physical transmission
+        # consistently with the verified gateway writes (not default false).
+        assert started["physical_transmission"] is True
         assert gateway.mode() == 3
         assert gateway.schedule() == {"gdes_w": 0, "blo_w": 100, "bup_w": 400}
         assert [(addr, words) for addr, words in gateway.writes] == [
@@ -373,6 +376,16 @@ def test_supervised_single_attempt_continuous_monitoring_and_restore(tmp_path):
         assert status["supervised_attempt"]["state"] == "succeeded"
         assert status["supervised_attempt"]["authorization_id"] == "sup-1"
         assert status["supervised_attempt"]["operator_id"] == "operator-a"
+        assert status["supervised_attempt"]["physical_transmission"] is True
+        assert status["write_count_boot"] == 2
+        activation_events = [
+            event for event in controller.events(limit=100)["events"]
+            if event["event"] in (
+                "supervised_ems_activated", "autonomous_ems_activated",
+                "autonomous_command_verified")]
+        assert activation_events
+        assert all(event["details"]["physical_transmission"] is True
+                   for event in activation_events)
         assert status["single_activation_attempt_consumed"] is True
         assert status["supervised_monitor"]["checks"] == 1
         assert status["supervised_monitor"]["battery_temperature_c"] == 7
