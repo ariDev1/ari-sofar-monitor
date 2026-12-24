@@ -856,6 +856,92 @@ def test_supervised_authorization_expiry_still_allows_stop_restore(tmp_path):
         controller.close()
 
 
+def test_supervised_execution_reads_use_local_acquisition_proxy(
+        tmp_path, monkeypatch):
+    from ari_sofar.ems_controller import client as client_module
+    from ari_sofar.ems_controller import snapshot_client as snapshot_module
+
+    clock = FakeClock()
+    transport = FakeReadTransport()
+    transport.words[0x1110] = 0
+    for address in range(0x1187, 0x118D):
+        transport.words[address] = 0
+    transport.words[0x9016] = 4096
+    transport.words[0x9017] = 0
+    sim = SimulatedCommandTransport(transport.words)
+    proxy_requests: list[tuple[int, int]] = []
+
+    class OnDemandProxy:
+        def request_read(self, address, quantity, *, timeout_s=4.0,
+                         request_id=None):
+            proxy_requests.append((address, quantity))
+            now = clock.wall().isoformat()
+            return {
+                "request_status": "success",
+                "request_id": request_id,
+                "address": address,
+                "quantity": quantity,
+                "raw_words": [transport.words.get(address + offset, 0)
+                              for offset in range(quantity)],
+                "outcome": "success",
+                "error": None,
+                "error_category": None,
+                "request_started_at": now,
+                "response_received_at": now,
+                "latency_ms": 1.0,
+                "source": "local_acquisition",
+                "snapshot_sequence": 1,
+                "provenance": {"source": "local_acquisition"},
+            }
+
+        def close(self):
+            pass
+
+    proxy = OnDemandProxy()
+    monkeypatch.setattr(
+        snapshot_module, "SnapshotClient", lambda *args, **kwargs: proxy)
+
+    def fail_direct_gateway(*args, **kwargs):
+        raise AssertionError(
+            "supervised execution must not perform direct gateway reads")
+
+    monkeypatch.setattr(
+        client_module.GatewayReadClient, "__init__", fail_direct_gateway)
+    monkeypatch.setattr(
+        client_module.GatewayReadClient, "read", fail_direct_gateway)
+
+    controller_dir = tmp_path / "controller"
+    controller_dir.mkdir()
+    config = load_controller_config(_write_supervised_config(
+        controller_dir, source="snapshot", snapshot_port=18082))
+    snapshot_adapter = SnapshotReadClient(
+        config.snapshot, client=object(), clock=clock.monotonic,
+        wall_clock=clock.wall)
+    ownership = FakeOwnership()
+    controller = ShadowController(
+        config, client=snapshot_adapter,
+        execution_writer=sim, execution_ownership=ownership,
+        clock=clock.monotonic, wall_clock=clock.wall)
+    try:
+        started = controller.start_ems()
+        assert started["request_status"] == "success", started
+        assert [(address, words) for address, words in sim.writes] == [
+            (0x1110, [3]), (0x1187, encode_schedule(FIXED_PASSIVE))]
+        requested = set(proxy_requests)
+        assert (0x1110, 1) in requested
+        assert (0x1187, 6) in requested
+        assert (0x900B, 1) in requested
+        assert (0x0400, 4) in requested
+        assert controller.execution_status()["state"] == STATE_ACTIVE
+        monitored = controller.execution.supervise()
+        assert monitored["state"] == STATE_ACTIVE
+        assert monitored["supervised_monitor"]["checks"] == 2
+        assert len(set(proxy_requests)) >= 16
+        assert sim._lease is not None
+    finally:
+        controller.close()
+
+
 def test_supervised_frontend_javascript_module_loading_and_mode_contract():
     js_dir = ROOT / "src/ari_sofar/web/frontend/js"
     for path in sorted(js_dir.glob("*.js")):

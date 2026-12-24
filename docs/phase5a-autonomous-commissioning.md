@@ -38,8 +38,14 @@ monitoring, active regulation, paused, manual ownership and recovery states.
   after every command and final state, then releases ownership and stops.
   Any refusal, mismatch or uncertain outcome enters explicit recovery and is
   never automatically retried.
-* **Autonomous supervision** runs independently of the workstation using
-  direct gateway access while the controller owns the channel. It is
+* **Autonomous supervision** runs independently of the workstation. When the
+  controller source is `snapshot`, preflight/readback/continuous monitoring
+  evidence is read through the local acquisition owner's authenticated
+  read-only on-demand proxy (`POST /v1/read`), serialized inside the owner's
+  existing polling cadence instead of issuing competing direct gateway FC03
+  requests. Gateway access remains limited to command ownership and exact
+  writes; direct gateway reads remain available for the explicit `source =
+  "gateway"` rollback mode. It is
   change-only (unchanged settings cause zero writes), requires fresh readback
   after every command, and handles communication loss, stale/invalid evidence,
   inverter state transitions/restart recovery, external operator changes

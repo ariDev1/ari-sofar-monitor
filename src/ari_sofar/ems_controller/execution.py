@@ -1567,11 +1567,20 @@ class AutonomousExecutionManager:
             })
         return summary
 
+    def _default_read_client(self) -> Any:
+        if self.config.source == "snapshot" and \
+                self.config.snapshot is not None:
+            from .snapshot_client import LocalAcquisitionReadClient
+            return LocalAcquisitionReadClient(
+                self.config.snapshot, clock=self.clock,
+                wall_clock=self.wall_clock)
+        from .client import GatewayReadClient
+        return GatewayReadClient(self.config.gateway)
+
     def _ensure_clients(self, authorization: Mapping[str, Any] | None = None
                         ) -> tuple[Any, Any]:
         if self._read_client is None:
-            from .client import GatewayReadClient
-            self._read_client = GatewayReadClient(self.config.gateway)
+            self._read_client = self._default_read_client()
         if self._writer is None:
             if authorization is None:
                 authorization = self._ensure_authorization()
@@ -1584,8 +1593,7 @@ class AutonomousExecutionManager:
     def _read_single(self, address: int, quantity: int):
         from .client import ReadOutcome
         if self._read_client is None:
-            from .client import GatewayReadClient
-            self._read_client = GatewayReadClient(self.config.gateway)
+            self._read_client = self._default_read_client()
         try:
             outcome = self._read_client.read(address, quantity)
         except Exception as exc:

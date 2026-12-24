@@ -67,8 +67,13 @@ default `127.0.0.1:18082`; optional TLS/tunnel):
   manual/control lease) and returns raw words with original timestamps and
   provenance. Write-like fields/methods are rejected.
 
-The shadow controller with `source = "snapshot"` reads snapshots only (never
-the gateway and never on-demand reads). The monitor transport
+The shadow controller with `source = "snapshot"` reads monitoring snapshots
+only (never the gateway and never on-demand reads). For active execution
+preflight, readback and continuous monitoring, the execution manager routes
+its read-only FC03 evidence through the local owner's authenticated on-demand
+proxy instead of issuing direct gateway reads that would collide with the
+continuously running local acquisition service; gateway access is used only
+for exact command ownership/writes. The monitor transport
 `shared_snapshot` serves shared blocks from snapshots and routes missing
 diagnostic blocks through `POST /v1/read`, preserving existing decoding,
 SQLite raw-before-decode history, diagnostic capabilities and timestamps via

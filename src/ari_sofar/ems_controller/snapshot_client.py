@@ -172,3 +172,119 @@ class SnapshotReadClient:
                 close()
             except Exception:
                 pass
+
+
+class LocalAcquisitionReadClient:
+    """Read-only FC03 client routed through local acquisition on-demand API.
+
+    Execution preflight/readback/continuous monitoring must not issue direct
+    gateway FC03 requests while the continuously running local acquisition
+    owner is polling the same serial channel.  The owner serializes these
+    read-only requests in its own timing slack and returns original raw words,
+    timestamps and provenance.  No register-write methods exist here.
+    """
+
+    RETRYABLE_CATEGORIES = frozenset({
+        "communication_error", "timeout", "connection_lost",
+        "connection_error", "gateway_unavailable", "gateway_timeout",
+        "network_timeout", "gateway_busy", "on_demand_timeout",
+        "on_demand_failed", "snapshot_unavailable", "snapshot_stale",
+    })
+
+    def __init__(self, config: SnapshotSourceConfig, *,
+                 client: Any | None = None,
+                 clock: Callable[[], float] = time.monotonic,
+                 wall_clock: Callable[[], datetime] | None = None):
+        self.config = config
+        self.clock = clock
+        self.wall_clock = wall_clock or (lambda: datetime.now(timezone.utc))
+        self.client = client if client is not None else SnapshotClient(
+            config.address, port=config.port, token_file=config.token_file,
+            use_tls=config.use_tls, ca_file=config.ca_file,
+            network_timeout_s=config.network_timeout_s)
+        self._closed = False
+
+    def _age_s(self, value: str | None) -> float | None:
+        parsed = _parse_ts(value)
+        if parsed is None:
+            return None
+        now = self.wall_clock()
+        if now.tzinfo is None:
+            now = now.replace(tzinfo=timezone.utc)
+        return max(0.0, (now.astimezone(timezone.utc) - parsed).total_seconds())
+
+    @staticmethod
+    def _metadata(result: dict[str, Any], *, age_s: float | None = None
+                  ) -> dict[str, Any]:
+        return {
+            "source": "local_acquisition_on_demand",
+            "request_started_at": result.get("request_started_at"),
+            "response_received_at": result.get("response_received_at"),
+            "latency_ms": result.get("latency_ms"),
+            "snapshot_sequence": result.get("snapshot_sequence"),
+            "age_s": age_s,
+            "provenance": (dict(result["provenance"])
+                           if isinstance(result.get("provenance"), dict)
+                           else None),
+        }
+
+    def read(self, address: int, count: int) -> ReadOutcome:
+        if self._closed:
+            return ReadOutcome(
+                False, None, "connection_lost",
+                "local acquisition read client is closed",
+                retryable_communication_error=True,
+                source="local_acquisition_on_demand")
+        try:
+            result = self.client.request_read(
+                address, count, timeout_s=self.config.network_timeout_s)
+        except SnapshotClientError as exc:
+            return ReadOutcome(
+                False, None, exc.category, str(exc)[:500],
+                retryable_communication_error=(
+                    exc.category in self.RETRYABLE_CATEGORIES),
+                source="local_acquisition_on_demand")
+        except Exception as exc:  # noqa: BLE001 - classify untrusted proxy failure
+            return ReadOutcome(
+                False, None, "on_demand_failed",
+                f"{type(exc).__name__}: {exc}"[:500],
+                retryable_communication_error=True,
+                source="local_acquisition_on_demand")
+        if not isinstance(result, dict):
+            return ReadOutcome(
+                False, None, "invalid_response",
+                "on-demand read response is not an object",
+                retryable_communication_error=True,
+                source="local_acquisition_on_demand")
+        if result.get("request_status") != "success":
+            category = str(result.get("error_category") or "on_demand_failed")
+            message = str(result.get("error") or "on-demand read failed")[:500]
+            return ReadOutcome(
+                False, None, category, message,
+                retryable_communication_error=(
+                    category in self.RETRYABLE_CATEGORIES),
+                **self._metadata(result))
+        raw = result.get("raw_words")
+        if not isinstance(raw, list) or len(raw) != count or any(
+                isinstance(word, bool) or not isinstance(word, int) or
+                not 0 <= word <= 0xFFFF for word in raw):
+            return ReadOutcome(
+                False, None, "invalid_response",
+                "on-demand read returned invalid raw words",
+                retryable_communication_error=True,
+                **self._metadata(result))
+        age_s = self._age_s(result.get("response_received_at"))
+        return ReadOutcome(
+            True, list(raw),
+            **self._metadata(result, age_s=age_s))
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        close = getattr(self.client, "close", None)
+        if callable(close):
+            try:
+                close()
+            except Exception:
+                pass
