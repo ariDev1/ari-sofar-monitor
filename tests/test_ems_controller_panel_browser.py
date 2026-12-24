@@ -92,8 +92,8 @@ network_timeout_s = 4.0
                 assert not details.evaluate("node => node.open")
             # Stored vs actual is compact and matches the fixture values.
             settings_text = page.locator(".ems-settings").inner_text()
-            assert "Stored vs actual" in settings_text
-            assert "Timeout / action" in settings_text
+            assert "stored vs actual" in settings_text.lower()
+            assert "timeout / action" in settings_text.lower()
             # No raw JSON dump in the primary panel or events.
             assert '{"' not in panel.inner_text()
             # At 960 px viewport width the panel stays within the page width and
@@ -115,7 +115,7 @@ network_timeout_s = 4.0
             acquisition = page.locator("details[data-section='acquisition']")
             acquisition.locator("summary").click()
             assert acquisition.evaluate("node => node.open")
-            assert "Ownership" in acquisition.inner_text()
+            assert "ownership" in acquisition.inner_text().lower()
             acquisition.locator("summary").click()
 
             # Transfer to EMS opens the compact verified confirmation dialog.
@@ -125,8 +125,8 @@ network_timeout_s = 4.0
             page.locator("#control-ems-transfer-confirm").wait_for(
                 state="visible", timeout=10000)
             body_text = page.locator("#control-ems-transfer-body").inner_text()
-            assert "Existing EMS stored" in body_text
-            assert "Proposed manual" in body_text
+            assert "existing ems stored" in body_text.lower()
+            assert "proposed manual" in body_text.lower()
             assert "no inverter command" in body_text.lower()
             assert "{" not in body_text
             evidence_details = page.locator("#control-ems-transfer-evidence")

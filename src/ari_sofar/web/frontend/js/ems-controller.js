@@ -494,13 +494,13 @@ function renderPanel() {
           ? "Start one bounded supervised Fixed Passive commissioning attempt with fresh preflight, readback verification and continuous battery/protection monitoring"
           : "Load stored Fixed Passive profile, capture original obligation and start",
         confirmText: supervised
-          ? "Start supervised EMS commissioning? This consumes the single bounded activation attempt for the current authorization, writes only the stored Fixed Passive 0/100/400 differences after fresh preflight, verifies readback immediately, continuously monitors battery/protection, and requires explicit manual Stop & Restore. No automatic retry or unattended reactivation occurs."
-          : "Start autonomous Fixed Passive EMS? The controller will acquire exclusive ownership and write only settings that differ.",
+          ? "Start supervised EMS commissioning? Consumes the single bounded attempt, writes only Fixed Passive 0/100/400 differences after fresh preflight/readback, monitors battery/protection continuously, and requires manual Stop & Restore. No retry or unattended reactivation."
+          : "Start autonomous Fixed Passive EMS? Exclusive ownership is acquired and only differing settings are written.",
       }),
     actionButton("transfer-activate", "Transfer & Activate", "ems-transfer-activate", {
       primary: true,
       title: "Transfer verified manual settings/ownership without intermediate restoration",
-      confirmText: "Transfer verified manual settings and ownership to autonomous EMS now?",
+      confirmText: "Transfer verified manual settings and ownership to EMS now?",
     }),
     actionButton("pause", "Pause EMS", "ems-pause-ems", {
       title: "Suspend automatic regulation without changing inverter settings",
@@ -509,11 +509,11 @@ function renderPanel() {
     actionButton("stop-restore", "Stop & Restore", "ems-stop-restore", {
       danger: true,
       title: "Restore captured original settings in order and stop EMS",
-      confirmText: "Stop autonomous EMS and restore the captured original inverter configuration?",
+      confirmText: "Stop EMS and restore the captured original configuration?",
     }),
     actionButton("reconcile", "Reconcile", "ems-reconcile", {
       title: "Read-only reconciliation of an unresolved physical write",
-      confirmText: "Reconcile the unresolved write using a fresh read-only read? No write will be sent.",
+      confirmText: "Reconcile the unresolved write with a fresh read-only read? No write is sent.",
       payload: {confirm: true},
     }),
     transfer,

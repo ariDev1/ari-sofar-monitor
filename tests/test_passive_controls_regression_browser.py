@@ -27,7 +27,7 @@ from ari_sofar.web.keys import RUNTIME
 
 from test_interactive_control import _add_aux
 from test_interactive_control_browser import (
-    _authorize_ui, _open_control_workspace, _select_mode,
+    _authorize_ui, _open_auth_permissions, _open_control_workspace, _select_mode,
 )
 from test_peak_shaving_control import _seed_peak_thresholds
 from test_unbalanced_support_physical import (
@@ -343,9 +343,10 @@ def _select_device(page, service, device_id):
 def _authorize_with_peak_scope(page):
     page.locator("#control-authorize-open").click()
     page.locator("#control-auth-modal").wait_for(state="visible", timeout=5000)
+    _open_auth_permissions(page)
     # Mode 4 selection/restoration is independent from persistent threshold
     # modification; authorize only the mode scope for this transition.
-    page.locator("#control-auth-peak-shaving-mode").check()
+    page.locator("#control-auth-peak-shaving-mode").click()
     page.locator("#control-authorize-ack").check()
     page.locator("#control-auth-max-commands").fill("8")
     page.locator("#control-auth-duration").fill("20")

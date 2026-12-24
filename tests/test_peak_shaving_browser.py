@@ -6,8 +6,9 @@ import json
 import pytest
 
 from test_interactive_control_browser import (
-    _apply_control, _authorize_ui, _open_advanced, _open_control_workspace,
-    _select_mode, _start_control_service,
+    _apply_control, _auth_scope_selected, _authorize_ui, _open_advanced,
+    _open_auth_permissions, _open_control_workspace, _select_mode,
+    _start_control_service,
 )
 from test_peak_shaving_control import (
     FakePeakModeClient, _enable_peak_class_b, _gateway_probe_with_peak,
@@ -274,21 +275,34 @@ def test_peak_shaving_class_b_persistent_opt_in_and_retained_message_browser(
             page.locator("#control-authorize-open").click()
             page.locator("#control-auth-modal").wait_for(
                 state="visible", timeout=5000)
+            assert page.locator(
+                "#control-authorization-card input[type=checkbox]").count() == 1
+            assert page.locator(
+                "#control-auth-advanced-permissions").evaluate(
+                    "e => e.open") is False
+            _open_auth_permissions(page)
             peak_wrap = page.locator("#control-auth-peak-shaving-wrap")
             assert peak_wrap.is_visible()
-            peak_check = page.locator("#control-auth-peak-shaving")
-            assert peak_check.is_checked() is False
+            peak_option = page.locator("#control-auth-peak-shaving")
+            assert not _auth_scope_selected(page, "#control-auth-peak-shaving")
+            assert "Persistent thresholds" in peak_wrap.inner_text()
             mode_wrap = page.locator("#control-auth-peak-shaving-mode-wrap")
             assert mode_wrap.is_visible()
-            mode_check = page.locator("#control-auth-peak-shaving-mode")
-            assert mode_check.is_checked() is False
+            mode_option = page.locator("#control-auth-peak-shaving-mode")
+            assert not _auth_scope_selected(
+                page, "#control-auth-peak-shaving-mode")
+            assert "Peak Shaving mode 4" in mode_wrap.inner_text()
             scope_text = page.locator("#control-auth-scope-summary").text_content()
             assert "Peak Shaving thresholds (persistent)" in scope_text
             assert "classification B accepted" in scope_text
             assert "Persistent NVM configuration" in scope_text
             page.locator("#control-authorize-ack").check()
-            peak_check.check()
-            mode_check.check()
+            peak_option.click()
+            mode_option.click()
+            assert _auth_scope_selected(page, "#control-auth-peak-shaving")
+            assert _auth_scope_selected(page, "#control-auth-peak-shaving-mode")
+            assert "2 selected" in page.locator(
+                "#control-auth-scope-count").inner_text()
             page.wait_for_function("""() => (document.getElementById(
                 'control-authorize-ack-text')?.textContent || '').includes(
                 'persistent NVM')""", timeout=5000)
@@ -516,9 +530,12 @@ def test_peak_shaving_independent_threshold_edits_and_active_mode_message_browse
             page.locator("#control-authorize-open").click()
             page.locator("#control-auth-modal").wait_for(
                 state="visible", timeout=5000)
+            _open_auth_permissions(page)
             page.locator("#control-authorize-ack").check()
-            page.locator("#control-auth-peak-shaving").check()
-            page.locator("#control-auth-peak-shaving-mode").check()
+            page.locator("#control-auth-peak-shaving").click()
+            page.locator("#control-auth-peak-shaving-mode").click()
+            assert _auth_scope_selected(page, "#control-auth-peak-shaving")
+            assert _auth_scope_selected(page, "#control-auth-peak-shaving-mode")
             page.locator("#control-auth-max-commands").fill("12")
             page.locator("#control-auth-duration").fill("20")
             page.locator("#control-authorize-start").click()

@@ -23,6 +23,18 @@ const PASSIVE_REQUIRED_MESSAGE = "Requires verified Passive mode.";
 const POLICY_STRICT = "battery_charging_no_additional_grid_import";
 const POLICY_CHARACTERIZATION = "inverter_characterization";
 const BACKEND_AUTHORIZATION_CONTRACT = "interactive_authorization_v2";
+
+function scopeOptionSelected(element) {
+  return Boolean(element && element.getAttribute("aria-pressed") === "true");
+}
+
+function setScopeOptionSelected(element, selected) {
+  if (!element) return;
+  const value = selected === true;
+  element.setAttribute("aria-pressed", String(value));
+  element.dataset.selected = String(value);
+}
+
 const DEFAULT_POLICY = POLICY_CHARACTERIZATION;
 const DEFAULT_SESSION_WARNING_S = 600;
 const FALLBACK_POLICIES = {
@@ -1294,8 +1306,6 @@ function mountSkeleton() {
   const authStandardList = el("ul", {className: "control-auth-standard-list",
     id: "control-auth-standard-list"});
   authStandardControls.append(authStandardTitle, authStandardList);
-  const authGuidance = el("p", {className: "control-note", id: "control-auth-guidance"},
-    "Optional permissions are off unless explicitly checked.");
   const authSetupNote = el("p", {className: "control-note", id: "control-auth-setup-note"}, "—");
   const authScopeSummary = el("div", {className: "control-auth-scope-summary",
     id: "control-auth-scope-summary"});
@@ -1309,8 +1319,8 @@ function mountSkeleton() {
   const durationInput = el("input", {type: "number", id: "control-auth-duration", min: "1", max: "180", step: "1"});
   for (const [label, input] of [
     ["Experiment name", experimentInput],
-    ["Session duration (minutes)", durationInput],
-    ["Maximum physical commands", maxCommandsInput],
+    ["Duration (min)", durationInput],
+    ["Command budget", maxCommandsInput],
   ]) {
     const wrap = el("label", {className: "control-field", for: input.id});
     wrap.append(el("span", {}, label), input);
@@ -1318,43 +1328,54 @@ function mountSkeleton() {
   }
   const authOptional = el("div", {className: "control-auth-optional",
     id: "control-auth-optional-permissions"});
-  const authOptionalTitle = el("p", {className: "control-auth-section-title"},
-    "Optional permissions");
-  const extendedScopeInput = el("input", {type: "checkbox", id: "control-auth-extended"});
-  const extendedScopeWrap = el("label", {className: "control-check control-auth-permission",
-    id: "control-auth-extended-wrap", for: extendedScopeInput.id});
-  extendedScopeWrap.append(extendedScopeInput, el("span", {}, "Extended Passive schedule"));
-  const feedInScopeInput = el("input", {type: "checkbox", id: "control-auth-feed-in"});
-  const feedInScopeWrap = el("label", {className: "control-check control-auth-permission",
-    id: "control-auth-feed-in-wrap", for: feedInScopeInput.id});
-  feedInScopeWrap.append(feedInScopeInput, el("span", {}, "Feed-in limitation"));
-  const remoteOnOffScopeInput = el("input", {type: "checkbox", id: "control-auth-remote-on-off"});
-  const remoteOnOffScopeWrap = el("label", {className: "control-check control-auth-permission",
-    id: "control-auth-remote-on-off-wrap", for: remoteOnOffScopeInput.id});
-  remoteOnOffScopeWrap.append(remoteOnOffScopeInput, el("span", {}, "Remote start/stop"));
-  const peakShavingScopeInput = el("input", {type: "checkbox",
-    id: "control-auth-peak-shaving"});
-  const peakShavingScopeWrap = el("label", {
-    className: "control-check control-auth-permission",
-    id: "control-auth-peak-shaving-wrap", for: peakShavingScopeInput.id,
-    title: "Persistent Peak Shaving 0x1130/4 thresholds modification " +
+  const authAdvanced = el("details", {className: "control-auth-advanced",
+    id: "control-auth-advanced-permissions"});
+  const authAdvancedSummary = el("summary", {
+    id: "control-auth-advanced-summary"}, "Advanced permissions");
+  const authScopeCount = el("span", {className: "control-scope-count",
+    id: "control-auth-scope-count", "aria-live": "polite"}, "0 selected");
+  authAdvancedSummary.append(authScopeCount);
+  const authScopeSelector = el("div", {className: "control-scope-selector",
+    id: "control-auth-scope-selector", role: "group",
+    "aria-label": "Optional command permissions"});
+  const scopeOption = (id, wrapId, label, title = "") => {
+    const wrap = el("div", {className: "control-scope-option-wrap",
+      id: wrapId});
+    const button = el("button", {type: "button", className: "control-scope-option",
+      id, "aria-pressed": "false", dataset: {selected: "false"},
+      title: title || label}, label);
+    wrap.append(button);
+    authScopeSelector.append(wrap);
+    return {button, wrap};
+  };
+  const extendedScope = scopeOption("control-auth-extended",
+    "control-auth-extended-wrap", "Extended Passive schedule");
+  const extendedScopeInput = extendedScope.button;
+  const extendedScopeWrap = extendedScope.wrap;
+  const feedInScope = scopeOption("control-auth-feed-in",
+    "control-auth-feed-in-wrap", "Feed-in limitation");
+  const feedInScopeInput = feedInScope.button;
+  const feedInScopeWrap = feedInScope.wrap;
+  const remoteOnOffScope = scopeOption("control-auth-remote-on-off",
+    "control-auth-remote-on-off-wrap", "Remote start/stop");
+  const remoteOnOffScopeInput = remoteOnOffScope.button;
+  const remoteOnOffScopeWrap = remoteOnOffScope.wrap;
+  const peakShavingModeScope = scopeOption("control-auth-peak-shaving-mode",
+    "control-auth-peak-shaving-mode-wrap", "Peak Shaving mode 4",
+    "Supervised Peak Shaving mode 4 (0x1110=4) selection and exact " +
+      "restoration. Does not authorize persistent 0x1130/4 threshold modification.");
+  const peakShavingModeScopeInput = peakShavingModeScope.button;
+  const peakShavingModeScopeWrap = peakShavingModeScope.wrap;
+  const peakShavingScope = scopeOption("control-auth-peak-shaving",
+    "control-auth-peak-shaving-wrap", "Persistent thresholds",
+    "Persistent Peak Shaving 0x1130/4 thresholds modification " +
       "(NVM-persistent; accepted classification B retains configured " +
       "thresholds when returning to the original mode). Does not authorize " +
-      "Peak Shaving mode selection/restoration."});
-  peakShavingScopeWrap.append(peakShavingScopeInput,
-    el("span", {}, "Peak Shaving thresholds (persistent)"));
-  const peakShavingModeScopeInput = el("input", {type: "checkbox",
-    id: "control-auth-peak-shaving-mode"});
-  const peakShavingModeScopeWrap = el("label", {
-    className: "control-check control-auth-permission",
-    id: "control-auth-peak-shaving-mode-wrap", for: peakShavingModeScopeInput.id,
-    title: "Supervised Peak Shaving mode 4 (0x1110=4) selection and exact " +
-      "restoration. Does not authorize persistent 0x1130/4 threshold " +
-      "modification."});
-  peakShavingModeScopeWrap.append(peakShavingModeScopeInput,
-    el("span", {}, "Peak Shaving mode 4 (0x1110=4)"));
-  authOptional.append(authOptionalTitle, extendedScopeWrap, feedInScopeWrap,
-    remoteOnOffScopeWrap, peakShavingModeScopeWrap, peakShavingScopeWrap);
+      "Peak Shaving mode selection/restoration.");
+  const peakShavingScopeInput = peakShavingScope.button;
+  const peakShavingScopeWrap = peakShavingScope.wrap;
+  authAdvanced.append(authAdvancedSummary, authScopeSelector);
+  authOptional.append(authAdvanced);
   const authorizeAck = el("input", {type: "checkbox", id: "control-authorize-ack"});
   const authorizeAckText = el("span", {id: "control-authorize-ack-text"}, "");
   const authorizeAckLabel = el("label", {className: "control-check", for: "control-authorize-ack"});
@@ -1380,11 +1401,12 @@ function mountSkeleton() {
   const authPolicyLimits = el("p", {className: "control-note control-policy-limits",
     id: "control-policy-limits"}, "");
   const authValidityDetail = el("p", {className: "control-note", id: "control-auth-validity-detail"}, "");
-  authTechnicalBody.append(authTechnicalGrid, authSetupNote, authScopeSummary,
-    authCompatibilityNote, authPolicyDescription, authPolicyLimits, authValidityDetail);
+  authTechnicalBody.append(authTechnicalGrid, authStandardControls, authSetupNote,
+    authScopeSummary, authCompatibilityNote, authPolicyDescription,
+    authPolicyLimits, authValidityDetail);
   authTechnical.append(authTechnicalBody);
-  authForm.append(authStandardControls, authFields, authOptional, authGuidance,
-    authorizeAckLabel, authButtons, authTechnical);
+  authForm.append(authFields, authOptional, authorizeAckLabel, authButtons,
+    authTechnical);
   const authStatusDetail = el("p", {className: "control-note", id: "control-auth-status-detail"}, "");
   authCard.append(authForm, authStatusDetail);
   authModal.append(authCard);
@@ -1968,8 +1990,9 @@ function mountSkeleton() {
     authOpen, authModal, authClose, authCard,
     emsTransferOpen, emsTransferModal, emsTransferClose, emsTransferBody,
     authSummary, authForm, authStandardControls, authStandardTitle,
-    authStandardList, authGuidance, authSetupNote, authScopeSummary,
-    authCompatibilityNote, authOptional,
+    authStandardList, authSetupNote, authScopeSummary,
+    authCompatibilityNote, authOptional, authAdvancedPermissions: authAdvanced,
+    authAdvancedSummary, authScopeCount, authScopeSelector,
     extendedScopeWrap, operatorInput, experimentInput,
     maxCommandsInput, durationInput, authorizeAck, authorizeAckText,
     peakShavingScopeInput, peakShavingScopeWrap,
@@ -2191,10 +2214,12 @@ function mountSkeleton() {
     input.addEventListener("input", () => updateAuthorizationButtons());
     input.addEventListener("change", () => updateAuthorizationButtons());
   }
-  for (const input of [extendedScopeInput, feedInScopeInput,
-                       remoteOnOffScopeInput, peakShavingScopeInput,
-                       peakShavingModeScopeInput]) {
-    input.addEventListener("change", () => {
+  for (const option of [extendedScopeInput, feedInScopeInput,
+                        remoteOnOffScopeInput, peakShavingScopeInput,
+                        peakShavingModeScopeInput]) {
+    option.addEventListener("click", () => {
+      if (option.disabled) return;
+      setScopeOptionSelected(option, !scopeOptionSelected(option));
       updateAuthorizationButtons();
       queueRender();
     });
@@ -2229,11 +2254,13 @@ function resetWorkspaceForDevice(deviceId) {
   };
   if (state.elements?.emsTransferModal) state.elements.emsTransferModal.hidden = true;
   if (state.elements?.authorizeAck) state.elements.authorizeAck.checked = false;
-  if (state.elements?.peakShavingScopeInput) {
-    state.elements.peakShavingScopeInput.checked = false;
-  }
-  if (state.elements?.peakShavingModeScopeInput) {
-    state.elements.peakShavingModeScopeInput.checked = false;
+  for (const option of [
+    state.elements?.extendedScopeInput, state.elements?.feedInScopeInput,
+    state.elements?.remoteOnOffScopeInput, state.elements?.peakShavingScopeInput,
+    state.elements?.peakShavingModeScopeInput,
+  ]) setScopeOptionSelected(option, false);
+  if (state.elements?.authAdvancedPermissions) {
+    state.elements.authAdvancedPermissions.open = false;
   }
   state.samples = [];
   state.lastSampleKey = null;
@@ -2336,6 +2363,17 @@ function updateAuthorizationValidityDetail(validation = null) {
     `(${formatRemaining(minutes * 60)} session + ${formatRemaining(allowance)} bounded restoration allowance).`);
 }
 
+function updateAuthorizationScopeCount() {
+  const e = state.elements;
+  if (!e?.authScopeCount) return;
+  const options = [e.extendedScopeInput, e.feedInScopeInput,
+    e.remoteOnOffScopeInput, e.peakShavingScopeInput,
+    e.peakShavingModeScopeInput].filter(option =>
+      option && !option.closest("[hidden]"));
+  const count = options.filter(scopeOptionSelected).length;
+  sameText(e.authScopeCount, `${count} selected`);
+}
+
 function updateAuthorizationButtons() {
   const e = state.elements;
   if (!e.authorizeStart) return;
@@ -2366,6 +2404,7 @@ function updateAuthorizationButtons() {
   e.startSession.hidden = Boolean(!auth.granted || session);
   e.cancelAuth.hidden = Boolean(!auth.granted || session);
   updateAuthorizationValidityDetail(formValidation);
+  updateAuthorizationScopeCount();
 }
 
 function renderAuthorization(payload, manual, session) {
@@ -2382,11 +2421,11 @@ function renderAuthorization(payload, manual, session) {
     const defaultMinutes = setup.defaults.session_duration_minutes ??
       Math.round(Number(setup.defaults.max_session_duration_s ?? 3600) / 60);
     e.durationInput.value = String(defaultMinutes);
-    if (e.extendedScopeInput) e.extendedScopeInput.checked = false;
-    if (e.feedInScopeInput) e.feedInScopeInput.checked = false;
-    if (e.remoteOnOffScopeInput) e.remoteOnOffScopeInput.checked = false;
-    if (e.peakShavingScopeInput) e.peakShavingScopeInput.checked = false;
-    if (e.peakShavingModeScopeInput) e.peakShavingModeScopeInput.checked = false;
+    setScopeOptionSelected(e.extendedScopeInput, false);
+    setScopeOptionSelected(e.feedInScopeInput, false);
+    setScopeOptionSelected(e.remoteOnOffScopeInput, false);
+    setScopeOptionSelected(e.peakShavingScopeInput, false);
+    setScopeOptionSelected(e.peakShavingModeScopeInput, false);
     state.authFormInitialized = true;
   }
   const limits = setup.limits || {};
@@ -2410,16 +2449,14 @@ function renderAuthorization(payload, manual, session) {
   if (e.extendedScopeWrap) {
     e.extendedScopeWrap.hidden = !extendedOffered;
   }
-  if (!extendedOffered && e.extendedScopeInput) {
-    e.extendedScopeInput.checked = false;
-  }
+  if (!extendedOffered) setScopeOptionSelected(e.extendedScopeInput, false);
   const feedInCap = setup.feed_in_limit || {};
   const feedInAvailable = Boolean(feedInCap.available === true && !compatibility.incompatible);
   const feedInOffered = Boolean(feedInAvailable && !restoreOnly);
   if (e.feedInScopeWrap) e.feedInScopeWrap.hidden = !feedInOffered;
-  if (!feedInOffered && e.feedInScopeInput) e.feedInScopeInput.checked = false;
+  if (!feedInOffered) setScopeOptionSelected(e.feedInScopeInput, false);
   const feedInSelected = Boolean(feedInOffered &&
-    e.feedInScopeInput?.checked === true);
+    scopeOptionSelected(e.feedInScopeInput));
   const remoteOnOffCap = setup.remote_on_off || {};
   const remoteOnOffCommissioned = Boolean(
     capabilityFunction(payload, "remote_on_off")?.physical_commissioning_completed ??
@@ -2430,11 +2467,11 @@ function renderAuthorization(payload, manual, session) {
   if (e.remoteOnOffScopeWrap) {
     e.remoteOnOffScopeWrap.hidden = !remoteOnOffOffered;
   }
-  if (!remoteOnOffOffered && e.remoteOnOffScopeInput) {
-    e.remoteOnOffScopeInput.checked = false;
+  if (!remoteOnOffOffered) {
+    setScopeOptionSelected(e.remoteOnOffScopeInput, false);
   }
   const remoteOnOffSelected = Boolean(remoteOnOffOffered &&
-    e.remoteOnOffScopeInput?.checked === true);
+    scopeOptionSelected(e.remoteOnOffScopeInput));
   const peakShavingCap = setup.peak_shaving_thresholds || {};
   const peakShavingModeCap = setup.peak_shaving_mode || {};
   const peakShavingModeAvailable = Boolean(
@@ -2449,29 +2486,26 @@ function renderAuthorization(payload, manual, session) {
   if (e.peakShavingScopeWrap) {
     e.peakShavingScopeWrap.hidden = !peakShavingOffered;
   }
-  if (!peakShavingOffered && e.peakShavingScopeInput) {
-    e.peakShavingScopeInput.checked = false;
+  if (!peakShavingOffered) {
+    setScopeOptionSelected(e.peakShavingScopeInput, false);
   }
   const peakShavingSelected = Boolean(peakShavingOffered &&
-    e.peakShavingScopeInput?.checked === true);
+    scopeOptionSelected(e.peakShavingScopeInput));
   const peakShavingModeOffered = Boolean(
     peakShavingModeAvailable && !restoreOnly);
   if (e.peakShavingModeScopeWrap) {
     e.peakShavingModeScopeWrap.hidden = !peakShavingModeOffered;
   }
-  if (!peakShavingModeOffered && e.peakShavingModeScopeInput) {
-    e.peakShavingModeScopeInput.checked = false;
+  if (!peakShavingModeOffered) {
+    setScopeOptionSelected(e.peakShavingModeScopeInput, false);
   }
   const peakShavingModeSelected = Boolean(peakShavingModeOffered &&
-    e.peakShavingModeScopeInput?.checked === true);
+    scopeOptionSelected(e.peakShavingModeScopeInput));
   const anyOptionalOffered = Boolean(
     extendedOffered || feedInOffered || remoteOnOffOffered ||
     peakShavingModeOffered || peakShavingOffered);
   if (e.authOptional) {
     e.authOptional.hidden = !anyOptionalOffered;
-  }
-  if (e.authGuidance) {
-    e.authGuidance.hidden = !anyOptionalOffered;
   }
   if (e.authStandardControls) {
     e.authStandardControls.replaceChildren();
@@ -2544,7 +2578,7 @@ function renderAuthorization(payload, manual, session) {
     if (!manual.restoration_renewal_available && compatibility.extendedAvailable) {
       const row = el("div", {className: "control-auth-scope-row"});
       row.append(el("strong", {}, "Extended Passive schedule"),
-        el("span", {}, e.extendedScopeInput?.checked === true
+        el("span", {}, scopeOptionSelected(e.extendedScopeInput)
           ? "Scope 0x1187/10 included by opt-in · Passive only · not commissioned"
           : "Optional 0x1187/10 opt-in · Passive only · not commissioned"));
       e.authScopeSummary.append(row);
@@ -2562,11 +2596,11 @@ function renderAuthorization(payload, manual, session) {
     : !capabilityNote && setup.configured
       ? `Authorized scope (not an operating mode): mode selection 0x1110, Passive schedule ` +
         `(${scheduleBoundsText(setupBounds)}` +
-        (compatibility.extendedAvailable && e.extendedScopeInput?.checked === true
+        (compatibility.extendedAvailable && scopeOptionSelected(e.extendedScopeInput)
           ? "; optional ten-word 0x1187/10 extended scope included" : "") +
         `), Inverter AC 0x1105/5,` +
         (feedInAvailable
-          ? (e.feedInScopeInput?.checked === true
+          ? (scopeOptionSelected(e.feedInScopeInput)
             ? " and 0x1023/2 feed-in limitation (explicit opt-in included)."
             : " feed-in limitation available by opt-in.")
           : " no feed-in scope available.") +
@@ -2611,9 +2645,9 @@ function renderAuthorization(payload, manual, session) {
       `${policyLabel} · remaining ${formatRemaining(auth.remaining_s)} · ` +
       `expires ${formatTimestamp(auth.expires_at)}`
     : manual.restoration_renewal_available
-      ? "Restoration authorization required — original settings are not yet restored; experimental writes remain locked."
+      ? "Restoration authorization required."
       : (auth.error ? `Authorization file invalid: ${auth.error}` :
-         "No active physical authorization. Confirm the on-site acknowledgment to authorize a bounded session."));
+         "No active authorization."));
   e.authModal.hidden = !state.authDialogOpen;
   sameText(e.authOpen, session ? "Session & authorization"
     : auth.granted ? "Authorization active" : "Session & authorization");
@@ -2683,8 +2717,8 @@ function renderAuthorization(payload, manual, session) {
       `operator ${payload.session.operator} · experiment ${payload.session.experiment_id} · ` +
       `fixed study behavior ${policyLabel}`
     : (auth.granted
-      ? "Authorization is prepared. Start the session to unlock controls and continuous acquisition."
-      : "Apply controls stay locked until authorization and an active session are established.")));
+      ? "Authorization prepared. Start session."
+      : "")));
 }
 function criteriaBreachText(evaluation) {
   const breaches = evaluation?.breaches || [];
@@ -6072,21 +6106,21 @@ async function authorizeAndStart() {
   };
   if (compatibility.supportsExtendedField) {
     body.extended_passive_schedule = Boolean(compatibility.extendedAvailable &&
-      e.extendedScopeInput?.checked === true);
+      scopeOptionSelected(e.extendedScopeInput));
   }
   const setup = currentPayload()?.manual_research?.authorization_setup || {};
   if (setup.feed_in_limit?.available) {
-    body.feed_in_limit = e.feedInScopeInput?.checked === true;
+    body.feed_in_limit = scopeOptionSelected(e.feedInScopeInput);
   }
   if (setup.remote_on_off?.available) {
-    body.remote_on_off = e.remoteOnOffScopeInput?.checked === true;
+    body.remote_on_off = scopeOptionSelected(e.remoteOnOffScopeInput);
   }
   if (setup.peak_shaving_thresholds?.available) {
-    body.peak_shaving_thresholds = e.peakShavingScopeInput?.checked === true;
+    body.peak_shaving_thresholds = scopeOptionSelected(e.peakShavingScopeInput);
   }
   if (setup.peak_shaving_mode?.available) {
     body.peak_shaving_mode = Boolean(
-      e.peakShavingModeScopeInput?.checked === true);
+      scopeOptionSelected(e.peakShavingModeScopeInput));
   }
   state.busy = true;
   state.message = "Creating short-lived owner-only authorization and starting session…";
@@ -7256,12 +7290,8 @@ function renderEmsTransferModal() {
       ? formatTimestamp(result.readback.read_back_at) : "";
     host.append(el("p", {className: "control-note control-transfer-success"},
       noChange
-        ? "Already matches the stored EMS profile — verified; no change was needed."
-        : "Stored EMS profile updated and verified."));
-    host.append(el("p", {className: "control-note"},
-      noChange
-        ? `Verification complete${readTime ? ` · ${readTime}` : ""} · no inverter command sent · restoration unchanged.`
-        : `Previous profile preserved for rollback${readTime ? ` · verified ${readTime}` : ""} · no inverter command sent · restoration unchanged.`));
+        ? `Already matches the stored EMS profile — verified; no change needed${readTime ? ` · ${readTime}` : ""} · no inverter command sent · restoration unchanged.`
+        : `Stored EMS profile updated and verified · Previous profile preserved for rollback${readTime ? ` · ${readTime}` : ""} · no inverter command sent · restoration unchanged.`));
     const actions = el("div", {className: "control-button-row"});
     const close = el("button", {type: "button", className: "control-primary",
       id: "control-ems-transfer-done"}, "Done");
@@ -7300,10 +7330,10 @@ function renderEmsTransferModal() {
   }
   host.append(el("p", {className: "control-note"},
     !preview.ems?.online
-      ? "EMS Controller is offline. No profile change can be made."
+      ? "EMS Controller offline."
       : identical
-        ? "Already matches the stored EMS profile. Confirming will verify and make no change."
-        : "Confirm to update the stored EMS shadow reference."));
+        ? "Matches stored EMS profile; confirm to verify."
+        : "Confirm to update EMS shadow reference."));
   const table = el("div", {className: "control-transfer-table", role: "table",
     "aria-label": "Existing EMS profile versus proposed verified manual settings"});
   const head = el("div", {className: "control-transfer-row control-transfer-head", role: "row"});
@@ -7323,11 +7353,10 @@ function renderEmsTransferModal() {
     table.append(row);
   }
   host.append(table);
-  const protection = "Shadow reference only · no inverter command or restoration change.";
   host.append(el("p", {className: "control-note"},
     candidate.active_manual_session
-      ? `Manual session active · restoration obligations unchanged · ${protection}`
-      : protection));
+      ? "Manual session active · restoration unchanged · shadow reference only · no inverter command"
+      : "Shadow reference only · no inverter command · restoration unchanged"));
   const evidenceDetails = el("details", {className: "control-transfer-evidence",
     id: "control-ems-transfer-evidence"});
   evidenceDetails.append(el("summary", {}, "Evidence details"));
@@ -7346,12 +7375,12 @@ function renderEmsTransferModal() {
       `${label}: observed ${age} ago · raw words ${raw}`));
   }
   evidenceBody.append(evidenceList);
+  if (preview.rollback_available) {
+    evidenceBody.append(el("p", {className: "control-note"},
+      "Previous stored profile remains available for rollback."));
+  }
   evidenceDetails.append(evidenceBody);
   host.append(evidenceDetails);
-  if (preview.rollback_available) {
-    host.append(el("p", {className: "control-note"},
-      "Previous stored profile will remain available for rollback."));
-  }
   const actions = el("div", {className: "control-button-row"});
   const confirm = el("button", {type: "button", className: "control-primary",
     id: "control-ems-transfer-confirm",

@@ -2164,3 +2164,30 @@ review/session identifiers. The simple mode/schedule apply path now includes
 the same binding as the Peak Shaving multi-step path, and the frontend API
 helper refuses to submit Apply without both identifiers. Existing review,
 authorization, restoration and Phase 2A/2B safeguards are unchanged.
+
+## 46. Compact authorization dialog and EMS dialogs (2026-12-24)
+
+The Inverter Control **Session authorization** dialog keeps a compact main
+view: experiment name, duration, command budget and exactly **one**
+confirmation checkbox (unchecked by default). Supported optional command
+permissions are grouped in a collapsed **Advanced permissions** `<details>`
+section using a compact scope-toggle selector (not checkboxes): **Extended
+Passive schedule**, **Feed-in limitation**, **Remote start/stop**, **Peak
+Shaving mode 4 (0x1110=4)** and **Peak Shaving thresholds (persistent,
+0x1130/4)**. Every option starts unselected; unsupported or
+unavailable options remain hidden and disabled; selecting one never selects or
+grants another. Existing default authorization scopes, capability gates,
+payload fields (`extended_passive_schedule`, `feed_in_limit`,
+`remote_on_off`, `peak_shaving_mode`, `peak_shaving_thresholds`), session
+duration, command budget, backend confirmations, restoration scopes and safety
+checks are unchanged. The standard-control list, scopes, bounds,
+protocol/contract details, operator identity, policy/validity details and
+unresolved blockers remain available under the collapsed **Technical
+authorization details** section.
+
+The verified manual → EMS transfer dialog follows the same compact principle:
+concise status/context text, the existing stored-vs-proposed table, evidence
+and rollback details inside the collapsed disclosure, and compact action
+buttons. EMS action confirmations retain only the essential bounded-attempt,
+restore, no-retry and no-inverter-command statements. No backend authorization
+or safety behavior changed.

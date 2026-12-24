@@ -707,7 +707,7 @@
 }
 .control-auth-modal[hidden] { display: none; }
 .control-auth-dialog {
-  width: min(640px, calc(100vw - 28px)); max-height: calc(100vh - 28px);
+  width: min(580px, calc(100vw - 28px)); max-height: calc(100vh - 28px);
   overflow: auto; padding: 11px 13px 12px;
   border: 1px solid var(--border-strong); border-radius: var(--radius-panel);
   background: var(--surface); box-shadow: var(--overlay-shadow);
@@ -740,9 +740,10 @@
 .control-auth-dialog #control-auth-extended-wrap[hidden],
 .control-auth-dialog #control-auth-feed-in-wrap[hidden],
 .control-auth-dialog #control-auth-remote-on-off-wrap[hidden],
+.control-auth-dialog #control-auth-peak-shaving-wrap[hidden],
+.control-auth-dialog #control-auth-peak-shaving-mode-wrap[hidden],
 .control-auth-dialog #control-auth-optional-permissions[hidden] { display: none; }
-.control-auth-standard-controls,
-.control-auth-optional {
+.control-auth-standard-controls {
   display: grid; gap: 3px; padding: 5px 7px;
   border: 1px solid var(--border); background: var(--inset);
 }
@@ -755,14 +756,37 @@
   margin: 0; padding: 0 0 0 14px;
   color: var(--text); font: 400 0.68rem/1.4 var(--sans);
 }
-.control-auth-optional {
-  grid-template-columns: 1fr 1fr; align-items: start;
+.control-auth-optional { display: block; }
+.control-auth-advanced {
+  border: 1px solid var(--border); border-radius: var(--radius-control);
+  background: var(--inset);
 }
-.control-auth-optional .control-auth-section-title { grid-column: 1 / -1; }
-.control-auth-permission {
-  padding: 3px 5px; font: 500 0.68rem/1.35 var(--sans);
+.control-auth-advanced > summary {
+  display: flex; align-items: center; justify-content: space-between;
+  gap: 8px; cursor: pointer; padding: 5px 7px;
+  color: var(--accent); font: 700 0.66rem/1.3 var(--sans);
+  list-style-position: inside;
 }
-.control-auth-permission[hidden] { display: none; }
+.control-scope-count {
+  color: var(--muted); font: 600 0.58rem/1.3 var(--mono);
+  white-space: nowrap;
+}
+.control-scope-selector {
+  display: flex; flex-wrap: wrap; gap: 4px;
+  padding: 5px 7px 6px; border-top: 1px solid var(--row-divider);
+}
+.control-scope-option-wrap { display: block; }
+.control-scope-option {
+  min-height: 25px; padding: 2px 7px;
+  border: 1px solid var(--border-strong); border-radius: var(--radius-control);
+  background: var(--surface); color: var(--text);
+  font: 600 0.62rem/1.25 var(--mono); cursor: pointer;
+}
+.control-scope-option:hover:not(:disabled) { border-color: var(--accent); }
+.control-scope-option[aria-pressed="true"] {
+  border-color: var(--accent); background: var(--accent-soft); color: var(--accent);
+}
+.control-scope-option:disabled { opacity: 0.55; cursor: not-allowed; }
 .control-auth-dialog .control-field { color: var(--muted); font: 600 0.68rem var(--sans); }
 .control-auth-dialog .control-field input,
 .control-auth-dialog .control-field select {
@@ -1828,7 +1852,7 @@
 }
 
 /* Verified manual settings -> EMS shadow reference transfer dialog. */
-.control-ems-transfer-dialog { max-width: 720px; }
+.control-ems-transfer-dialog { max-width: 640px; }
 .control-ems-transfer-body { display: grid; gap: 6px; }
 .control-transfer-table {
   display: grid; gap: 1px; border: 1px solid var(--border);
