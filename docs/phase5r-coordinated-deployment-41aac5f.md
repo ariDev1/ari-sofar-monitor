@@ -114,15 +114,20 @@ exactly one physical write:
 
 ## 3. Operator-controlled transition (only after explicit authorization)
 
-**Prerequisite: the current active supervised session must still be running
-until the operator explicitly executes Stop & Restore and verifies complete
-restoration.** Do not deploy before that verification and explicit deployment
-authorization.
+**Prerequisite: the current supervised session must be stopped and restored
+before deployment.** At preparation end the controller is fail-closed in
+`communication_lost` after the 22:39:39 UTC gateway timeout, with
+`restoration_required=true` and no ownership; the operator must still execute
+Stop & Restore. Do not deploy before verified successful restoration and
+explicit deployment authorization.
 
-1. **Stop & Restore the current active session (operator, current controller):**
-   use the existing supervised-session `Stop & Restore` control with independent
-   electrical shutdown readiness. Do not start another session or consume a new
-   authorization.
+1. **Stop & Restore the current supervised session (operator, current controller):**
+   use the existing supervised-session `Stop & Restore` control (also the
+   documented emergency restoration path) with independent electrical shutdown
+   readiness. Do not start another session or consume a new authorization.
+   Because the controller is in `communication_lost` with restoration still
+   required, Stop & Restore is mandatory and must be verified before any
+   deployment.
 2. **Verify restoration (read-only, Workstation/Omarchy):**
    * controller `/v1/execution`: `state` idle/monitoring, `restoration_required=false`,
      `restoration_verified=true`, `unresolved_write=null`, `ownership.held=false`;
