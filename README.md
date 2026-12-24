@@ -1,41 +1,44 @@
 # ARI SOFAR Monitor
 
-**Version 0.9.2.5 — Compact operator toolbar** is the published corrective
-release. It replaces the oversized v0.9.2.4 header with a compact three-row
-operator toolbar at approximately 80–105 px height on 960 px and desktop
-views, omits command-budget fields when no session is active, moves exact
-technical details into a formatted floating popover, and fixes the Operating
-mode note overlap while preserving all authoritative backend command-budget,
-permission, authorization and restoration-state functionality. The ARI Electrical Visualization
-Standard from v0.9.2.3 remains in force across Dark, Light and Instrument
-themes, including boundary-specific active-power direction presentation and
-independent Electrical Response samples/step-trace/trend layers. Existing
-SOLARMAN v5, native local Modbus RTU (FC03), and authenticated `remote_rtu`
-gateway interfaces remain supported with explicit per-device active-interface
-selection; no automatic fallback or runtime switching is introduced.
-Application version is 0.9.2.5 and schema remains **v9**.
+**Version 0.10.0 — Research consolidation and release hardening** is the
+current release. It consolidates all work on
+`research/external-energy-management` since v0.9.2.1, including the external
+EMS research foundation, the read-only control-readiness phases, the
+independently authorized physical-control workflow (restricted command gateway,
+owner-only authorization, fresh preflight, immediate readback,
+restoration/recovery and hash-chained audit), ARI/Labor commissioning and
+operating-mode support, the ARI Electrical Visualization Standard, permanent
+Activity/System Log tooling and compact Viewer navigation, and the Phase 2A–2E
+safety, query-performance and source-organization hardening. The intermediate
+v0.9.2.2–v0.9.2.5 release records remain documented below in
+[CHANGELOG.md](CHANGELOG.md). Existing SOLARMAN v5, native local Modbus RTU
+(FC03), and authenticated `remote_rtu` gateway interfaces remain supported with
+explicit per-device active-interface selection; no automatic fallback or
+runtime switching is introduced. Application version is 0.10.0 and schema
+remains **v9**.
 Current features include local-first **read-only** SOFAR HYD acquisition,
 raw-before-decode SQLite evidence storage with schema **v9**,
 bounded indexed history/calculated queries, compact/full API projections,
 versioned backup/check/restore tooling, catalogue-aware historical
 reconstruction, backend-authoritative counter interpretation, structured
-redacted logging, Activity/System Log evidence views, and a browser workstation
-with Dark, Light and Instrument themes, Measurement History, Focus Mode,
-diagnostics, drawers, sample inspector and paused/resumed acquisition or chart
-follow. **Read-only acquisition is distinct from physical inverter control:**
-the browser/API also exposes a separately gated, independently authorized
-physical-control workflow for explicitly configured/commissioned devices via
-the restricted command gateway, owner-only authorization, fresh preflight,
-immediate readback, restoration/recovery and hash-chained audit. No
+redacted logging, bounded Activity/System Log evidence views, and a browser
+workstation with Dark, Light and Instrument themes, Measurement History, Focus
+Mode, diagnostics, drawers, sample inspector and paused/resumed acquisition or
+chart follow. **Read-only acquisition is distinct from physical inverter
+control:** the browser/API also exposes a separately gated, independently
+authorized physical-control workflow for explicitly configured/commissioned
+devices via the restricted command gateway, owner-only authorization, fresh
+preflight, immediate readback, restoration/recovery and hash-chained audit. No
 autonomous EMS write path, generic register writer or SOLARMAN write transport
 exists. No cloud service, external frontend assets or Node build is required.
 Existing schema-v8 deployments remain on v8 until a separately
-operator-authorized migration; v0.9.2.5 introduces no schema-change requirement
+operator-authorized migration; v0.10.0 introduces no schema-change requirement
 beyond additive schema-v9 indexes.
 See [interactive physical control](docs/interactive-physical-control.md),
 [control commissioning baseline](docs/control-commissioning-baseline.md),
-[remote RS485 gateway](docs/remote-rs485-gateway.md) and
-[Phase 2D benchmarks](benchmarks/phase2d/README.md).
+[remote RS485 gateway](docs/remote-rs485-gateway.md),
+[Phase 2D benchmarks](benchmarks/phase2d/README.md) and
+[Phase 2E index-upgrade benchmark](benchmarks/phase2e/README.md).
 See [CHANGELOG.md](CHANGELOG.md) for authoritative release history and
 [docs/README.md](docs/README.md) for the complete documentation index,
 including historical reports available from their original release tags.

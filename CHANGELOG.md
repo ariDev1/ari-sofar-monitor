@@ -1,5 +1,102 @@
 # Changelog
 
+## 0.10.0 — Research consolidation, independent physical control and release hardening
+- Consolidates the complete `main..research/external-energy-management`
+  difference since v0.9.2.1 (207 commits), including the external EMS and
+  Passive Mode research foundation, the intermediate v0.9.2.2–v0.9.2.5 releases
+  recorded below, and the Phase 2A–2E reliability, performance and source
+  organization work. Application version is 0.10.0; database schema remains
+  **v9** with additive indexes only and no automatic migration.
+- Add the disabled-by-default, transport-free external EMS research foundation:
+  separate reviewed read-only EMS/Passive catalogue and diagnostic tool,
+  normalized measurement/validation layer, deterministic shadow, replay and
+  simulation engine, separate schema-v1 research database with retention and
+  cross-process session protection, offline adaptive/Peak-Shaving models and
+  version-controlled research tools, models, methodology and evidence notes.
+  It cannot activate Passive Mode, write Modbus registers or change inverter,
+  battery, grid or gateway configuration.
+- Implement the independently authorized physical-control workflow: Phase 4
+  readiness and restricted simulation infrastructure, guarded FC16/FC06 bench
+  primitives, an isolated restricted command gateway with exact reviewed rules
+  and owner-only write tokens, software commissioning baseline and
+  device-specific firmware profiles for ARI `V120005`/`01.36` and Labor
+  `V112351`/`01.08`. Physical commands require explicit per-device enablement,
+  commissioning scope, workstation authorization templates, fresh preflight,
+  acquisition pause/drain, immediate FC03 readback, no automatic retry,
+  restoration obligations, recovery/reconciliation and hash-chained audit.
+- Add restricted reviewed control families: Remote on/off `0x1104/1`,
+  Self-use/Passive mode `0x1110/1`, Passive scheduling `0x1187/6` and withheld
+  extended scope, AC power regulation `0x1105/5` (Q, PF, output/input limits),
+  feed-in limitation `0x1023/2`, and gated Peak Shaving mode 4 / `0x1130/4`
+  threshold support with evidence-safe restoration. Unbalanced Support
+  `0x1038/1` remains retained but not commissioned; Passive watchdog, PCC bias
+  and unresolved per-phase/future mechanisms remain read-only or unavailable.
+  Add read-only TOU/timed Peak Shaving diagnostics, signed AC LOAD/EPS
+  monitoring, live reactive/LOAD observations and higher-priority remote power
+  register exposure.
+- Replace the experimental control fragments with a dedicated, device-independent
+  Inverter Control workspace integrated into the unified electrical instrument:
+  per-device ARI/Labor operator access, explicit mode/Passive schedule, AC
+  regulation, feed-in, remote on/off, Peak Shaving, snapshots, restoration,
+  owner-only authorization dialog, command progress/timing, live status,
+  command-budget/permission/restoration states, compact operator toolbar and
+  authoritative refusal/blocker details. Experimental charging presets
+  introduced during research were removed after field evaluation to retain a
+  lean manual workflow.
+- Add the ARI Electrical Visualization Standard across Dark, Light and
+  Instrument themes with shared electrical/channel tokens, boundary-specific
+  active-power direction presentation, qualification indicators, independent
+  Electrical Response samples/step-trace/trend layers, history reset-zoom,
+  permanent compact navigation, Activity Log, persistent bounded System Log,
+  storage overview, Viewer exports with local-time correctness and atomic CSV
+  failure handling, plus graceful monitor shutdown with active WebSocket
+  clients and a version-consistent application lifecycle/deployment manager.
+- Add hardened CHINT passive evidence handling: history pagination/comparison
+  pairing fixes, separate meter database boundaries and synchronized
+  comparison diagnostics; add graceful concurrent shutdown, cross-process EMS
+  storage/session accounting and read-only EMS history/inspection APIs while
+  removing the temporary Viewer recording workspace and live Emonio
+  integration to preserve standalone SOFAR operation.
+- Phase 2A–2C safety and reliability: make recovery capture persistence durable
+  and explicit, derive and freshly verify all restoration obligations,
+  revalidate authorization and reserve at the dispatch boundary, isolate
+  per-device locks and control API workers, coordinate safe shutdown with
+  in-flight dispatches, require device/session/review binding for apply, track
+  WebSocket freshness per device, reject stale device-switch responses across
+  panels and verify index restart, cache invalidation, export bounds and audit
+  contention.
+- Phase 2D performance and query bounds: bound observed-event reads, filters,
+  counts, pagination and exports in Activity/System Log; apply the Internal
+  comparison filter by category; delete retained System Log events in bounded
+  batches; index and prune metadata/diagnostic lookups; use chronological
+  history cursors with bounded incremental catch-up; reduce duplicate requests
+  and suspend hidden-tab work; cache bounded derived evidence; serialize
+  hash-chain audit writes across store connections. Record reproducible
+  before/after benchmark artifacts in `benchmarks/phase2d/`.
+- Phase 2E source organization and maintainability: extract parameter evidence
+  catalogues (`control/parameter_specs.py`), read-only storage overview helpers
+  (`control/storage_overview.py`, `control/storage_support.py`) and pure
+  research policy/metric calculations (`control/research_policy.py`);
+  centralize reviewed production identifiers in `device_ids.py`; remove the
+  duplicate raw-hex/audit path and unused imports; correct obsolete interactive
+  documentation; reconcile the read-only acquisition versus authorized
+  physical-control boundary in current documentation while qualifying
+  historical phase records; add the additive schema-v9 index-upgrade benchmark,
+  artifacts and regression coverage in `benchmarks/phase2e/`.
+- Packaging and installation: include tracked register catalogues, example
+  configurations and gateway service example in built wheels under the
+  `share/ari-sofar-monitor` data root, keep frontend assets in the package, and
+  resolve relative `registers/` assets from the installed share directory only
+  as a fallback when absent beside the configuration file. The repository and
+  editable-install workflow is unchanged.
+- Preserve existing read-only acquisition defaults (FC03-only), legacy
+  configuration compatibility, evidence/causality/provenance rules, schema-v9
+  migration/backup/restore contracts, all historical release records and
+  research evidence. SOLARMAN v5 remains read-only; there is no generic
+  register writer, unrestricted gateway endpoint or automatic physical-command
+  retry. Physical control remains disabled unless every authorization,
+  commissioning, gateway, preflight, binding and restoration gate is satisfied.
+
 ## 0.9.2.5 — Compact operator toolbar corrective revision
 - Replace the oversized v0.9.2.4 Inverter Control header with a compact
   three-row operator toolbar (~80–105 px at 960 px and desktop widths under
