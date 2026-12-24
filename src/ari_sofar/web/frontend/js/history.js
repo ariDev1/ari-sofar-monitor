@@ -494,15 +494,29 @@ async function loadChannel(series, start, end, incremental, signal,
   }
   const previous = state.pages.get(series.channel) || [];
   if (incremental && previous.length) {
-    const cursor = Math.max(...previous.map(s =>
-      (s.calculated || s.series_calculated) ? s.block_id : s.measurement_id));
-    const next = await querySeries(deviceId, series.channel, start, end, 5000,
-      {after: cursor, ...(isCalculatedHistoryChannel(series.channel) ? {compact: 1} : {})}, signal);
-    if (next.has_more) return {samples: previous, partial: true, failures: next.failures};
-    const unique = new Map([...previous, ...next.samples].map(s => [identity(s), s]));
+    const sampleId = sample =>
+      (sample.calculated || sample.series_calculated) ? sample.block_id : sample.measurement_id;
+    const unique = new Map(previous.map(s => [identity(s), s]));
+    // Previous samples arrive chronologically; use the newest chronologically
+    // identified sample as cursor (measurement/block IDs are opaque).
+    let cursor = sampleId(previous.at(-1));
+    let hasMore = false;
+    let failures = null;
+    for (let page = 0; page < 10; page += 1) {
+      const next = await querySeries(deviceId, series.channel, start, end, 5000,
+        {after: cursor, ...(isCalculatedHistoryChannel(series.channel) ? {compact: 1} : {})}, signal);
+      failures = next.failures;
+      for (const sample of next.samples || []) unique.set(identity(sample), sample);
+      hasMore = Boolean(next.has_more);
+      const newest = (next.samples || []).at(-1);
+      if (!hasMore || !newest) break;
+      const nextCursor = sampleId(newest);
+      if (nextCursor === cursor) break;
+      cursor = nextCursor;
+    }
     return {samples: [...unique.values()].filter(s =>
       s.response_received_at >= start && s.response_received_at <= end).sort(ordered),
-      partial: false, failures: next.failures};
+      partial: hasMore, failures};
   }
   let page = await querySeries(deviceId, series.channel, start, end, 1200,
     isCalculatedHistoryChannel(series.channel) ? {compact: 1} : {}, signal);

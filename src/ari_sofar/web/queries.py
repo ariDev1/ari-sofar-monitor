@@ -1117,14 +1117,28 @@ class EvidenceQueries:
 
     def history(self, device_id, name, start, end, limit, cursor=0):
         with self.connect() as db:
+            clause = ""
+            args: list[Any] = [device_id, name, start, end]
+            if cursor:
+                cursor_row = db.execute(
+                    """SELECT response_received_at,measurement_id FROM measurements
+                       WHERE measurement_id=? AND device_id=? AND name=?""",
+                    (cursor, device_id, name)).fetchone()
+                if cursor_row is not None:
+                    clause = ("AND (m.response_received_at>? OR "
+                              "(m.response_received_at=? AND m.measurement_id>?))")
+                    args.extend((cursor_row[0], cursor_row[0], cursor_row[1]))
+                else:
+                    clause = "AND m.measurement_id>?"
+                    args.append(cursor)
             rows = db.execute(f"""SELECT {MEASUREMENT_COLUMNS}
               FROM measurements m INDEXED BY measurements_history
               JOIN cycles c ON c.cycle_id=m.cycle_id
               LEFT JOIN blocks b ON b.block_id=m.block_id
               WHERE m.device_id=? AND m.name=? AND m.response_received_at>=?
-                AND m.response_received_at<=? AND m.measurement_id>?
-              ORDER BY m.measurement_id LIMIT ?""",
-              (device_id, name, start, end, cursor, limit + 1)).fetchall()
+                AND m.response_received_at<=? {clause}
+              ORDER BY m.response_received_at,m.measurement_id LIMIT ?""",
+              (*args, limit + 1)).fetchall()
             page = [_measurement(r) for r in rows[:limit]]
             annotate_ac_measurements(db, page)
             annotate_load_measurements(db, page)
@@ -1133,20 +1147,40 @@ class EvidenceQueries:
                     "limit": limit}
 
     def series(self, device_id, name, start, end, limit, before=None, after=None):
-        """Newest page or incremental tail for one exact stored channel."""
+        """Chronological page/tail for one exact stored channel.
+
+        Cursors remain opaque row IDs on the API, but ordering and cursor
+        position use (response_received_at, measurement_id). ``after`` returns
+        the earliest bounded tail page so incremental catch-up cannot skip
+        samples; ``before``/initial return the newest bounded historical page.
+        """
         with self.connect() as db:
-            clause = "AND m.measurement_id<?" if before is not None else (
-                "AND m.measurement_id>?" if after is not None else "")
-            args = [device_id, name, start, end]
-            if before is not None or after is not None:
-                args.append(before if before is not None else after)
+            clause = ""
+            args: list[Any] = [device_id, name, start, end]
+            cursor_id = before if before is not None else after
+            if cursor_id is not None:
+                cursor_row = db.execute(
+                    """SELECT response_received_at,measurement_id FROM measurements
+                       WHERE measurement_id=? AND device_id=? AND name=?""",
+                    (cursor_id, device_id, name)).fetchone()
+                operator = "<" if before is not None else ">"
+                if cursor_row is not None:
+                    clause = (f"AND (m.response_received_at{operator}? OR "
+                              f"(m.response_received_at=? AND "
+                              f"m.measurement_id{operator}?))")
+                    args.extend((cursor_row[0], cursor_row[0], cursor_row[1]))
+                else:
+                    clause = f"AND m.measurement_id{operator}?"
+                    args.append(cursor_id)
+            direction = "ASC" if after is not None else "DESC"
             rows = db.execute(f"""SELECT {MEASUREMENT_COLUMNS}
                 FROM measurements m INDEXED BY measurements_history
                 JOIN cycles c ON c.cycle_id=m.cycle_id
                 LEFT JOIN blocks b ON b.block_id=m.block_id
                 WHERE m.device_id=? AND m.name=? AND m.response_received_at>=?
                   AND m.response_received_at<=? {clause}
-                ORDER BY m.measurement_id DESC LIMIT ?""",
+                ORDER BY m.response_received_at {direction},
+                         m.measurement_id {direction} LIMIT ?""",
                 (*args, limit + 1)).fetchall()
             items = [_measurement(r) for r in rows[:limit]]
             annotate_ac_measurements(db, items)
@@ -1154,8 +1188,8 @@ class EvidenceQueries:
             items.sort(key=lambda m: (m["response_received_at"], m["measurement_id"]))
             return {"device_id": device_id, "channel": name, "samples": items,
                     "has_more": len(rows) > limit, "limit": limit,
-                    "oldest_id": min((m["measurement_id"] for m in items), default=None),
-                    "newest_id": max((m["measurement_id"] for m in items), default=None)}
+                    "oldest_id": items[0]["measurement_id"] if items else None,
+                    "newest_id": items[-1]["measurement_id"] if items else None}
 
     def series_failures(self, device_id, name, start, end):
         """Bounded explicit missing-evidence markers, never synthetic measurements."""
@@ -1194,11 +1228,24 @@ class EvidenceQueries:
         """
         block_name, _, _ = _calculated_selection(name)
         with self.connect() as db:
-            clause = "AND b.block_id<?" if before is not None else (
-                "AND b.block_id>?" if after is not None else "")
-            args = [device_id, block_name, start, end]
-            if before is not None or after is not None:
-                args.append(before if before is not None else after)
+            clause = ""
+            args: list[Any] = [device_id, block_name, start, end]
+            cursor_id = before if before is not None else after
+            if cursor_id is not None:
+                cursor_row = db.execute(
+                    """SELECT response_received_at,block_id FROM blocks
+                       WHERE block_id=? AND device_id=? AND name=?""",
+                    (cursor_id, device_id, block_name)).fetchone()
+                operator = "<" if before is not None else ">"
+                if cursor_row is not None:
+                    clause = (f"AND (b.response_received_at{operator}? OR "
+                              f"(b.response_received_at=? AND "
+                              f"b.block_id{operator}?))")
+                    args.extend((cursor_row[0], cursor_row[0], cursor_row[1]))
+                else:
+                    clause = f"AND b.block_id{operator}?"
+                    args.append(cursor_id)
+            direction = "ASC" if after is not None else "DESC"
             rows = db.execute(f"""SELECT b.block_id,b.response_received_at,
                   b.cycle_id,c.completed_at,c.started_at,b.catalogue_id,
                   b.catalogue_version FROM blocks b
@@ -1207,7 +1254,9 @@ class EvidenceQueries:
                   AND b.response_received_at<=? AND b.outcome='success'
                   AND b.catalogue_id IS NOT NULL AND b.catalogue_version IS NOT NULL
                   {clause}
-                ORDER BY b.block_id DESC LIMIT ?""", (*args, limit + 1)).fetchall()
+                ORDER BY b.response_received_at {direction},
+                         b.block_id {direction} LIMIT ?""",
+                (*args, limit + 1)).fetchall()
             selected_rows = rows[:limit]
             selected = [dict(row) for row in selected_rows]
             if not selected:
@@ -1222,7 +1271,9 @@ class EvidenceQueries:
                                           if compact else
                                           "calculated_series_full_v1"),
                 }
-            identifiers = [row["block_id"] for row in selected]
+            ordered = sorted(
+                selected, key=lambda row: (row["response_received_at"], row["block_id"]))
+            identifiers = [row["block_id"] for row in ordered]
             samples, meta = _reconstruct_calculated_blocks(
                 db, device_id, name, selected)
             if compact:
@@ -1231,7 +1282,7 @@ class EvidenceQueries:
             return {
                 "device_id": device_id, "channel": name, "samples": samples,
                 "has_more": len(rows) > limit,
-                "oldest_id": min(identifiers), "newest_id": max(identifiers),
+                "oldest_id": identifiers[0], "newest_id": identifiers[-1],
                 "reconstruction_policy": "catalogue_aware_stored_identities_v1",
                 "requested_catalogue_filter_applied": False,
                 "response_contract": ("calculated_series_compact_v1"

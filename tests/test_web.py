@@ -400,6 +400,66 @@ def test_missing_phase_is_not_filled_and_reported_total_remains_independent(tmp_
     asyncio.run(check())
 
 
+def test_series_cursor_orders_chronologically_not_by_row_id(tmp_path):
+    settings, database = fixture(tmp_path)
+    with sqlite3.connect(database) as db:
+        rows = db.execute(
+            """SELECT measurement_id,cycle_id,device_id,name,raw_address,
+                      raw_words_json,value,unit,decoder_version,semantic_status,
+                      catalogue_version,block_id,catalogue_id,request_started_at,
+                      response_received_at,communication_latency_ms,sign_status,
+                      validation_status
+               FROM measurements WHERE device_id=? AND name=?
+               ORDER BY measurement_id""",
+            (DEVICE.id, "inverter_active_power_total")).fetchall()
+        assert len(rows) == 2
+        older = rows[0]
+        newer = rows[1]
+        t1 = (datetime.now(timezone.utc) - timedelta(seconds=10)).isoformat()
+        t2 = (datetime.now(timezone.utc) - timedelta(seconds=5)).isoformat()
+        t0 = (datetime.now(timezone.utc) - timedelta(seconds=20)).isoformat()
+        db.execute("UPDATE measurements SET response_received_at=? WHERE measurement_id=?",
+                   (t1, older[0]))
+        db.execute("UPDATE measurements SET response_received_at=? WHERE measurement_id=?",
+                   (t2, newer[0]))
+        # Insert an older observation with a newer row ID (out-of-order insert).
+        db.execute(
+            """INSERT INTO cycles(cycle_id,device_id,started_at,completed_at,
+               catalogue_id,catalogue_version,decoder_version,communication_outcome)
+               VALUES(?,?,?,?,?,?,?,?)""",
+            ("out-of-order-cycle", DEVICE.id, t0, t0,
+             older[12], older[10], older[8], "success"))
+        db.execute(
+            """INSERT INTO measurements(cycle_id,device_id,name,raw_address,
+               raw_words_json,value,unit,decoder_version,semantic_status,
+               catalogue_version,block_id,catalogue_id,request_started_at,
+               response_received_at,communication_latency_ms,sign_status,
+               validation_status)
+               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            ("out-of-order-cycle", DEVICE.id, older[3], older[4], older[5],
+             -99.0, older[7], older[8], older[9], older[10], None, older[12],
+             t0, t0, None, older[16], older[17]))
+        inserted_id = db.execute("SELECT last_insert_rowid()").fetchone()[0]
+        assert inserted_id > max(older[0], newer[0])
+    start = (datetime.now(timezone.utc) - timedelta(seconds=60)).isoformat()
+    end = (datetime.now(timezone.utc) + timedelta(seconds=60)).isoformat()
+    queries = EvidenceQueries(database)
+    first = queries.series(DEVICE.id, "inverter_active_power_total",
+                           start, end, 2)
+    assert [item["measurement_id"] for item in first["samples"]] == [older[0], newer[0]]
+    assert first["has_more"] is True
+    assert first["oldest_id"] == older[0] and first["newest_id"] == newer[0]
+    before = queries.series(DEVICE.id, "inverter_active_power_total",
+                            start, end, 2, before=first["oldest_id"])
+    assert [item["measurement_id"] for item in before["samples"]] == [inserted_id]
+    tail = queries.series(DEVICE.id, "inverter_active_power_total",
+                          start, end, 2, after=first["oldest_id"])
+    assert [item["measurement_id"] for item in tail["samples"]] == [newer[0]]
+    empty = queries.series(DEVICE.id, "inverter_active_power_total",
+                           start, end, 2, after=first["newest_id"])
+    assert empty["samples"] == []
+
+
 def test_oversized_history_window_pages_without_silent_sample_loss(tmp_path):
     settings, database = fixture(tmp_path)
     store = Store(database)

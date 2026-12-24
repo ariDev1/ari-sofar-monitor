@@ -1072,16 +1072,30 @@ async function loadChannel(entry, startISO, endISO, incremental, signal, deviceI
   const cursorOptions = calculated ? {compact: 1} : {};
   try {
     if (incremental && previous.length) {
-      const cursor = Math.max(...previous.map(sample =>
+      const sampleId = sample =>
         (sample.calculated || sample.series_calculated) ?
-          sample.block_id : sample.measurement_id));
-      const next = await querySeries(deviceId, channel,
-        startISO, endISO, 5000, {after: cursor, ...cursorOptions}, signal);
-      const merged = new Map([...previous, ...next.samples]
-        .map(sample => [sampleIdentity(channel, sample), sample]));
+          sample.block_id : sample.measurement_id;
+      const merged = new Map(previous.map(
+        sample => [sampleIdentity(channel, sample), sample]));
+      let cursor = sampleId(previous.at(-1));
+      let hasMore = false;
+      let failures = null;
+      for (let page = 0; page < 10; page += 1) {
+        const next = await querySeries(deviceId, channel,
+          startISO, endISO, 5000, {after: cursor, ...cursorOptions}, signal);
+        failures = next.failures || null;
+        for (const sample of next.samples || [])
+          merged.set(sampleIdentity(channel, sample), sample);
+        hasMore = next.has_more === true;
+        const newest = (next.samples || []).at(-1);
+        if (!hasMore || !newest) break;
+        const nextCursor = sampleId(newest);
+        if (nextCursor === cursor) break;
+        cursor = nextCursor;
+      }
       return {
-        channel, failures: next.failures || null,
-        partial: next.has_more === true,
+        channel, failures,
+        partial: hasMore,
         samples: [...merged.values()]
           .filter(sample => sample.response_received_at >= startISO &&
             sample.response_received_at <= endISO)
