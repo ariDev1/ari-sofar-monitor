@@ -23,6 +23,7 @@ Rules enforced here:
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
+from pathlib import Path
 import time
 import uuid
 
@@ -166,6 +167,10 @@ EXPLICIT_MASK_EXCEPTION_ADDRESSES = frozenset({0x1060, 0x1069, 0x106A, 0x106B})
 
 
 def load_research_catalogue(path=RESEARCH_CATALOGUE):
+    path = Path(path)
+    if not path.is_file():
+        from .resources import bundled_asset_path
+        path = bundled_asset_path(RESEARCH_CATALOGUE) or path
     catalogue = load_auxiliary(path)
     if (catalogue.id != "sofar_g3_aux_122_research" or
             catalogue.version != RESEARCH_CATALOGUE_VERSION):

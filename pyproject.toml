@@ -31,5 +31,14 @@ where = ["src"]
 [tool.setuptools.package-data]
 "ari_sofar.web" = ["frontend/index.html", "frontend/css/*.css", "frontend/js/*.js"]
 
+[tool.setuptools.data-files]
+"share/ari-sofar-monitor/registers" = ["registers/*.toml"]
+"share/ari-sofar-monitor" = [
+    "config.example.toml",
+    "config.gateway.example.toml",
+    "config.ems.example.toml",
+]
+"share/ari-sofar-monitor/docs" = ["docs/ari-sofar-gateway.service.example"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]

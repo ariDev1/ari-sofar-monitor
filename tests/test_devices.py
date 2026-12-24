@@ -64,3 +64,24 @@ def test_duplicate_configured_endpoint_is_rejected(tmp_path):
     settings = load_settings(config)
     assert settings.devices == ()
     assert len(settings.invalid_devices) == 2
+
+
+def test_installed_bundle_register_fallback_is_only_used_when_local_asset_missing(
+        tmp_path, monkeypatch):
+    from ari_sofar import resources
+    from ari_sofar.devices import resolve_config_path
+
+    share = tmp_path / "share"
+    bundled = share / "registers" / "example.toml"
+    bundled.parent.mkdir(parents=True)
+    bundled.write_text("catalogue_id = 'example'\n")
+    monkeypatch.setattr(resources, "shared_asset_root", lambda: share)
+
+    config = tmp_path / "config.toml"
+    assert resources.bundled_asset_path("registers/example.toml") == bundled
+    assert resolve_config_path(config, "registers/example.toml") == bundled
+
+    local = tmp_path / "registers" / "example.toml"
+    local.parent.mkdir()
+    local.write_text("catalogue_id = 'local'\n")
+    assert resolve_config_path(config, "registers/example.toml") == local

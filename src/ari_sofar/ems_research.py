@@ -162,6 +162,9 @@ _LEGACY_2021_DEFINITION_IDS = frozenset({
 def load_ems_catalogue(path: str | Path = EMS_CATALOGUE):
     """Load and validate the separate disabled-by-default research catalogue."""
     path = Path(path)
+    if not path.is_file():
+        from .resources import bundled_asset_path
+        path = bundled_asset_path(EMS_CATALOGUE) or path
     with path.open("rb") as stream:
         raw = tomllib.load(stream)
     if (raw.get("catalogue_id") != EMS_CATALOGUE_ID or

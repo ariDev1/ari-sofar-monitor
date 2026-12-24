@@ -60,7 +60,13 @@ def resolve_config_path(config_path: str | Path, value: str | Path) -> Path:
         candidate = Path(deployment_root).expanduser().resolve() / path
         if candidate.exists():
             return candidate
-    return Path(config_path).expanduser().resolve().parent / path
+    resolved = Path(config_path).expanduser().resolve().parent / path
+    if not resolved.exists() and path.parts and path.parts[0] == "registers":
+        from .resources import bundled_asset_path
+        bundled = bundled_asset_path(path)
+        if bundled is not None:
+            return bundled
+    return resolved
 
 
 def _same_file(left: Path, right: Path) -> bool:

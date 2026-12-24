@@ -70,6 +70,13 @@ cp config.example.toml config.toml
 # persistent serial device path for modbus_rtu. Keep private paths out of Git.
 ```
 
+An installed wheel also includes the register catalogues and example
+configurations under its share directory
+(`python -c "import sysconfig; print(sysconfig.get_path('data') + '/share/ari-sofar-monitor')"`),
+and runtime catalogue resolution falls back there when a relative `registers/`
+asset is not present beside `config.toml`. The editable/repository workflow
+above remains unchanged.
+
 Legacy single-transport configuration remains valid unchanged. New configurations
 may define multiple `[[devices.interfaces]]` per physical inverter with an
 explicit `active_interface` (or `"none"`). Only the selected interface connects,

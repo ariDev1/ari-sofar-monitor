@@ -925,6 +925,9 @@ async def auxiliary_comparison(request):
             await _query(request, "auxiliary_snapshot", device_id, rows[0]["snapshot_id"])
             if rows else None)
     path = Path(__file__).parents[3] / AUXILIARY_COMPARISON_CATALOGUE
+    if not path.is_file():
+        from ari_sofar.resources import bundled_asset_path
+        path = bundled_asset_path(AUXILIARY_COMPARISON_CATALOGUE) or path
     if path.is_file():
         definitions = {d.id: d for d in load_auxiliary(path).definitions}
     else:
