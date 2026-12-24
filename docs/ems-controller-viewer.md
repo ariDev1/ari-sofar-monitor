@@ -35,9 +35,22 @@ The Phase 4B panel is deliberately compact (no default scrolling target at
 * collapsible `Local acquisition details`, technical/communication/rollback
   details, stored-reference editor and human-readable recent events.
 
-Raw JSON is not shown in the panel or event list. There is no inverter
-command, regulation start, apply/restore or generic register write control in
-this panel.
+Raw JSON is not shown in the panel or event list. There is no generic register
+write control in this panel.
+
+Status is displayed from the controller's authoritative published evaluation
+with explicit `evaluated_at`, `age_s`/`max_age_s` and `fresh` state. When the
+Viewer status request times out (`transient_timeout`/`persistent_timeout`) or
+the controller publication is stale, last-known state is shown read-only:
+Start/Transfer & Activate/Pause/Manual Control/Reconcile, configuration save and
+transfer controls are disabled, and a stale-status banner identifies the
+evaluation age. The single preserved emergency path is **Stop & Restore**:
+when the last authoritative state says it is available, it remains available
+with an explicit emergency confirmation, and the controller still performs
+live authorization, ownership, restoration-snapshot and readback validation —
+the Viewer's stale display never grants authority or triggers automatic
+restoration. If the Viewer/controller link is unavailable, direct authenticated
+operator Stop & Restore remains the documented emergency restoration path.
 
 ## Authenticated Viewer communication
 

@@ -30,8 +30,13 @@ state **50.6 ms**, DC bus **60.7 ms**. The local owner therefore:
 * defaults estimates to those measured block values and updates with recent
   maxima (bounded window from `scheduling.py`);
 * uses remaining slack under `cycle_budget_s = 0.90 s` for state/DC-bus and
-  control blocks (`mode`/limits 5 s, Passive/fault/BMS 10 s, masks 300 s), with
-  at most `max_control_blocks_per_cycle = 2` so cycles do not burst;
+  control blocks (`mode`/Passive config/limits 5 s, safety-critical BMS
+  protection/alarms + inverter fault words 5 s, masks 300 s), with at most
+  `max_control_blocks_per_cycle = 3`; the existing cycle-budget check still
+  bounds every cycle's RS-485 work and no read bursts occur;
+* bounds BMS/protection snapshot freshness to 10..15 s (`max(10, min(15,
+  interval * 2.5))`), so older configurations cannot expose protection
+  evidence longer than 15 s;
 * reports overrun, observed cycle duration and estimated duration in the
   snapshot/status.
 

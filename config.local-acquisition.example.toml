@@ -19,9 +19,12 @@ state_interval_s = 3.0
 dc_bus_interval_s = 3.0
 mode_interval_s = 5.0
 battery_limits_interval_s = 5.0
-passive_fault_bms_interval_s = 10.0
+# BMS protection/alarms + fault words: read every 5 s, max snapshot age is
+# bounded to 10..15 s by the owner; cycle_budget_s and the per-cycle control
+# cap still bound RS-485 load.
+passive_fault_bms_interval_s = 5.0
 mask_refresh_s = 300.0
-max_control_blocks_per_cycle = 2
+max_control_blocks_per_cycle = 3
 snapshot_max_age_s = 3.0
 ownership_ttl_s = 30.0
 state_dir = "/var/lib/ari-sofar-local-acquisition"

@@ -70,8 +70,28 @@ restart. The event journal is owner-only JSONL segments with sequence numbers,
 (defaults 8 MiB × 8 files). No credentials or private endpoints are logged.
 
 When enabled, the loopback-only authenticated API (owner-only bearer token)
-serves `GET /v1/health`, `GET /v1/status` and `GET /v1/events?limit=N`. It
-exposes no POST/PUT/PATCH/DELETE or write/command endpoint.
+serves `GET /v1/health`, `GET /v1/status` and `GET /v1/events?limit=N` (plus
+the execution/configuration/action routes described in the Viewer/Phase 5A
+contracts). It exposes no generic write endpoint.
+
+Status is **published as an immutable evaluated snapshot** by the background
+cycle, startup, configuration updates and completed actions. Every report
+contains `status_publication` (`contract = ems_controller_status_publication_v1`)
+with `authoritative`, `source`, `sequence`, `evaluated_at`, `published_at`,
+`age_s`, `max_age_s`, `fresh`, `stale` and `stale_reason`. The publication
+max age is `max(5 s, 2 * poll_interval_s)`. `GET /v1/status` and
+`GET /v1/execution` build their response only from this cached publication
+using the current clock; they perform no network I/O, readiness evaluation,
+ownership queries or controller-cycle lock waits. Cached evidence still ages
+honestly: blocks past `freshness_max_age_s` become `stale`, and the overall
+publication becomes `fresh=false` past its own max age rather than pretending
+to be current. Consumers must gate controls on `status_publication.fresh` and
+on live action validation; `Stop & Restore` remains the explicit emergency
+restoration path even when the displayed status is stale because the
+controller revalidates authorization, ownership and the captured restoration
+snapshot live. The status API uses loopback-only threaded HTTP handling so a
+slow unrelated request does not queue status reads; controller/execution locks
+and live command validation remain authoritative.
 
 ## Runtime and first deployment proposal (not installed)
 

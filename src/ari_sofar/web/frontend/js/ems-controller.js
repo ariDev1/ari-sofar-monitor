@@ -109,6 +109,23 @@ function executionStateInfo(controller) {
   };
 }
 
+function publicationFor(controller) {
+  return controller?.status_publication || null;
+}
+
+function publicationIsFresh(controller) {
+  const publication = publicationFor(controller);
+  return Boolean(publication && publication.fresh === true);
+}
+
+function controlsAreStale() {
+  const status = state.status || {};
+  const controller = status.controller || null;
+  if (!controller || state.online !== true) return true;
+  if (status.transient_timeout || status.persistent_timeout) return true;
+  return !publicationIsFresh(controller);
+}
+
 function actionAvailability(execution, action) {
   const entry = execution?.actions?.[action] || {};
   if (entry.available) return {available: true, reason: ""};
@@ -158,6 +175,13 @@ async function runExecutionAction(action, label, {
   confirmText = "", openManual = false, payload = {},
 } = {}) {
   if (state.actionBusy) return;
+  const stale = controlsAreStale();
+  if (stale && action !== "stop-restore") {
+    state.error = "Authoritative status is stale; wait for a fresh status before using this control.";
+    state.message = "";
+    render();
+    return;
+  }
   if (confirmText && !window.confirm(confirmText)) return;
   state.actionBusy = true;
   state.message = "";
@@ -259,10 +283,18 @@ function renderSummary() {
   const executionInfo = executionStateInfo(controller);
   const profile = profileSummary(controller);
   const overall = controller?.overall_status || "unknown";
+  const publication = publicationFor(controller);
+  const stalePublication = Boolean(controller && !publicationIsFresh(controller));
   let summary = "Checking…";
   let heading = "EMS Controller";
   let sub = "Loading controller state…";
-  if (state.online === true && controller) {
+  if (state.online === true && controller && stalePublication) {
+    summary = `Status stale · last ${executionInfo.label}`;
+    heading = `EMS Controller · stale evaluated state · last ${executionInfo.label}`;
+    sub = `Last authoritative evaluation ${fmtTime(publication?.evaluated_at)} ` +
+      `(age ${fmtValue(publication?.age_s, "s")} / max ${fmtValue(publication?.max_age_s, "s")}) · ` +
+      "mutating controls disabled · emergency Stop & Restore remains available with live controller validation";
+  } else if (state.online === true && controller) {
     if (executionInfo.state === "active_regulation") {
       summary = `Active regulation${profile ? ` · ${profile}` : ""} · ${overall === "matches" ? "matches" : overall}`;
       heading = `EMS Controller · ${executionInfo.label}${executionInfo.supervised ? " · supervised" : ""}`;
@@ -283,11 +315,11 @@ function renderSummary() {
   } else if (status.transient_timeout && controller) {
     summary = `Status timeout · last ${executionInfo.label}`;
     heading = `EMS Controller · transient status timeout · last known ${executionInfo.label}`;
-    sub = `Status request timed out; showing last known state from ${fmtTime(status.last_success_at)} · inverter/shared acquisition independent`;
+    sub = `Status request timed out; showing last known state from ${fmtTime(status.last_success_at)} · mutating controls disabled · emergency Stop & Restore remains available with live controller validation`;
   } else if (status.persistent_timeout && controller) {
     summary = `Controller unreachable · last ${executionInfo.label}`;
     heading = `EMS Controller · status unreachable · last known ${executionInfo.label}`;
-    sub = `Persistent Viewer status timeout since ${fmtTime(status.last_success_at)} · last known state shown separately`;
+    sub = `Persistent Viewer status timeout since ${fmtTime(status.last_success_at)} · last known state shown separately · emergency Stop & Restore remains available with live controller validation`;
   } else if (state.online === false) {
     summary = status.configured === false ? "Not configured" : "Offline";
     heading = "EMS Controller";
@@ -329,7 +361,7 @@ function collapsible(host, key, title, builder, {open = null} = {}) {
   return details;
 }
 
-function renderEditor(container) {
+function renderEditor(container, {staleControls = false} = {}) {
   const {desired} = configValues();
   const bounds = state.configuration?.configuration?.editable_bounds || DEFAULT_BOUNDS;
   const form = el("form", {className: "ems-config-form", id: "ems-config-form"});
@@ -349,12 +381,14 @@ function renderEditor(container) {
     const input = el("input", {
       type: "number", step: "1", name: key,
       value: desired[key] ?? "",
-      ...(fixed ? {disabled: "disabled"} : {}),
+      ...((fixed || staleControls) ? {disabled: "disabled"} : {}),
     });
     if (bounds[key]) {
       input.min = bounds[key].min;
       input.max = bounds[key].max;
-      input.title = `${label} reviewed bounds ${bounds[key].min}..${bounds[key].max} ${unit}`;
+      input.title = staleControls
+        ? "Disabled while authoritative status is stale/timeout"
+        : `${label} reviewed bounds ${bounds[key].min}..${bounds[key].max} ${unit}`;
       input.addEventListener("input", () => {
         state.dirty = true;
         state.editing = true;
@@ -368,12 +402,16 @@ function renderEditor(container) {
   form.append(grid);
   form.append(el("p", {className: "ems-hint"},
     "Mode 3, timeout 0 and action 0 are fixed by the Fixed Passive profile. " +
-    "Validated edits persist the controller's stored reference; editing does not itself write inverter registers."));
+    (staleControls
+      ? "Stored-reference editing/save is disabled until a fresh authoritative status is published."
+      : "Validated edits persist the controller's stored reference; editing does not itself write inverter registers.")));
   const actions = el("div", {className: "ems-config-actions"});
   const save = el("button", {type: "submit", className: "ems-primary",
-    title: "Persist stored reference values on Omarchy"},
+    title: staleControls
+      ? "Disabled while authoritative status is stale/timeout; await fresh status"
+      : "Persist stored reference values on Omarchy"},
     state.busy ? "Saving…" : "Save desired reference");
-  save.disabled = state.busy;
+  save.disabled = state.busy || staleControls;
   const reset = el("button", {type: "button", className: "ems-secondary",
     title: "Discard unsaved local edits"}, "Reset");
   reset.addEventListener("click", () => {
@@ -394,6 +432,12 @@ function renderEditor(container) {
 
 async function saveConfiguration(inputs) {
   if (state.busy) return;
+  if (controlsAreStale()) {
+    state.error = "Authoritative status is stale; wait for a fresh status before saving the stored reference.";
+    state.message = "";
+    render();
+    return;
+  }
   const payload = {};
   for (const key of ["mode", "gdes_w", "blo_w", "bup_w", "timeout_s", "timeout_action"]) {
     const value = Number(inputs[key].value);
@@ -474,6 +518,9 @@ function renderPanel() {
   const online = state.online === true && controller;
   const linkTimeout = Boolean(
     !online && controller && (status.transient_timeout || status.persistent_timeout));
+  const publication = publicationFor(controller);
+  const publicationStale = Boolean(online && controller && !publicationIsFresh(controller));
+  const staleControls = Boolean(linkTimeout || publicationStale);
   if (state.online === false && status.configured === false) {
     host.append(el("div", {className: "ems-banner warning"},
       "EMS Controller proxy is not configured for this Viewer."));
@@ -568,24 +615,44 @@ function renderPanel() {
         ? "Controller status unreachable (persistent timeout)"
         : "Transient Viewer status timeout"));
     banner.append(el("span", {},
-      ` · showing last known controller state from ${fmtTime(status.last_success_at)} · ${status.error?.message || "request timed out"} · status-link timeout only; inverter and shared acquisition continue independently.`));
+      ` · showing last known controller state from ${fmtTime(status.last_success_at)} · ${status.error?.message || "request timed out"} · status-link timeout only; mutating controls disabled · inverter and shared acquisition continue independently · emergency Stop & Restore remains available with live controller validation.`));
+    host.append(banner);
+  } else if (publicationStale) {
+    const banner = el("div", {
+      className: "ems-banner warning",
+      id: "ems-controller-stale-publication",
+    });
+    banner.append(el("strong", {}, "Authoritative status publication stale"));
+    banner.append(el("span", {},
+      ` · last evaluated ${fmtTime(publication?.evaluated_at)} · age ${fmtValue(publication?.age_s, "s")} / max ${fmtValue(publication?.max_age_s, "s")} · mutating controls disabled · emergency Stop & Restore remains available with live controller validation.`));
     host.append(banner);
   }
 
   // Primary lifecycle actions; all fail closed when commissioning gates or
   // authorization are unresolved.  Manual Control still opens the existing
-  // Inverter Control workspace after coordinated ownership handover.
+  // Inverter Control workspace after coordinated ownership handover.  Stale
+  // status disables all mutating controls except the emergency Stop & Restore
+  // path, which is revalidated live by the controller.
   const actions = el("div", {className: "ems-actions", id: "ems-controller-actions"});
   const actionButton = (action, label, id, {primary = false, danger = false,
-    title = "", confirmText = "", openManual = false, payload = {}} = {}) => {
+    title = "", confirmText = "", openManual = false, payload = {},
+    emergency = false} = {}) => {
     const availability = actionAvailability(execution, action);
+    const staleBlocked = staleControls && !emergency;
+    const availableForClick = availability.available && !staleBlocked;
+    let resolvedTitle = availability.available ? (title || label) : availability.reason;
+    if (staleBlocked) {
+      resolvedTitle = `Disabled while authoritative status is stale/timeout; wait for fresh status before using ${label}`;
+    } else if (emergency && staleControls && availability.available) {
+      resolvedTitle = `${title || label} · emergency path: live controller revalidates authorization and restoration snapshot; displayed status is stale`;
+    }
     const button = el("button", {
       type: "button",
       className: `${primary ? "ems-primary" : "ems-secondary"}${danger ? " ems-danger" : ""}`,
       id,
-      title: availability.available ? (title || label) : availability.reason,
-      disabled: !availability.available || state.actionBusy ? "disabled" : undefined,
-      "aria-disabled": String(!availability.available || state.actionBusy),
+      title: resolvedTitle,
+      disabled: !availableForClick || state.actionBusy ? "disabled" : undefined,
+      "aria-disabled": String(!availableForClick || state.actionBusy),
     }, state.actionBusy ? `${label}…` : label);
     button.addEventListener("click", () => {
       runExecutionAction(action, label, {
@@ -595,14 +662,20 @@ function renderPanel() {
     return button;
   };
   const manualAvailability = actionAvailability(execution, "manual-control");
+  const manualDisabled = staleControls || state.actionBusy;
   const manual = el("button", {
     type: "button", className: "ems-primary", id: "ems-manual-control-open",
-    title: manualAvailability.available
-      ? "Stop autonomous writes, release ownership and open manual Inverter Control"
-      : (execution.configured ? manualAvailability.reason :
-        "Open manual Inverter Control (shared acquisition handover coordinated)"),
+    title: staleControls
+      ? "Disabled while authoritative status is stale/timeout; emergency Stop & Restore remains available"
+      : (manualAvailability.available
+        ? "Stop autonomous writes, release ownership and open manual Inverter Control"
+        : (execution.configured ? manualAvailability.reason :
+          "Open manual Inverter Control (shared acquisition handover coordinated)")),
+    disabled: manualDisabled ? "disabled" : undefined,
+    "aria-disabled": String(manualDisabled),
   }, "Manual Control");
   manual.addEventListener("click", () => {
+    if (staleControls || state.actionBusy) return;
     if (execution.configured && manualAvailability.available) {
       runExecutionAction("manual-control", "Manual Control", {
         openManual: true,
@@ -613,9 +686,14 @@ function renderPanel() {
   });
   const transfer = el("button", {type: "button", className: "ems-secondary",
     id: "ems-transfer-to-ems",
-    title: "Open verified manual settings transfer to EMS stored reference"},
-    "Transfer to EMS");
+    title: staleControls
+      ? "Disabled while authoritative status is stale/timeout"
+      : "Open verified manual settings transfer to EMS stored reference",
+    disabled: staleControls || state.actionBusy ? "disabled" : undefined,
+    "aria-disabled": String(staleControls || state.actionBusy)});
+  transfer.textContent = "Transfer to EMS";
   transfer.addEventListener("click", () => {
+    if (staleControls || state.actionBusy) return;
     const panel = document.getElementById("inverter-control-panel");
     if (panel?.hidden) document.getElementById("control-open")?.click();
     window.dispatchEvent(new CustomEvent("ari:ems-transfer-open"));
@@ -645,8 +723,11 @@ function renderPanel() {
     manual,
     actionButton("stop-restore", "Stop & Restore", "ems-stop-restore", {
       danger: true,
+      emergency: true,
       title: "Restore captured original settings in order and stop EMS",
-      confirmText: "Stop EMS and restore the captured original configuration?",
+      confirmText: staleControls
+        ? "EMERGENCY Stop & Restore: displayed status is stale, and the controller will revalidate authorization, ownership and the captured restoration snapshot live. Restore original settings and stop EMS now?"
+        : "Stop EMS and restore the captured original configuration?",
     }),
     actionButton("reconcile", "Reconcile", "ems-reconcile", {
       title: "Read-only reconciliation of an unresolved physical write",
@@ -908,6 +989,7 @@ function renderPanel() {
       `Autonomous control ownership: ${execution.ownership?.held
         ? `held · mode ${execution.ownership?.mode || "—"} · owner ${execution.ownership?.owner_id || "—"} · gateway lease ${execution.ownership?.gateway_lease?.lease_id || "—"}`
         : "released/not held"} · manual control ${ownershipInfo.mode === "manual" ? "active" : "inactive"}`,
+      `Status publication: ${publication?.source || "—"} · evaluated ${fmtTime(publication?.evaluated_at)} · age ${fmtValue(publication?.age_s, "s")} / max ${fmtValue(publication?.max_age_s, "s")} · ${publication?.fresh === true ? "fresh" : "stale"}${publication?.stale_reason ? ` (${publication.stale_reason})` : ""}`,
       `Local acquisition lease: ${snapshot.ownership?.lease?.mode || "—"} · owner ${snapshot.ownership?.lease?.owner_id || "—"} · read-only acquisition ${snapshot.ownership?.local_acquisition_allowed === false ? "paused" : "continues"} · manual pause ${snapshot.ownership?.local_acquisition_paused_for_manual ? "yes" : "no"}`,
       ...(activeRegulation
         ? [`Start restrictions during active regulation (expected): ${
@@ -947,7 +1029,7 @@ function renderPanel() {
   });
 
   collapsible(host, "editor", "Edit stored reference", body => {
-    renderEditor(body);
+    renderEditor(body, {staleControls});
   });
 
   renderEvents(host);

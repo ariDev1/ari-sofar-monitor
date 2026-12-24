@@ -290,6 +290,8 @@ def test_local_config_example_and_validation():
     assert config.device_id == "inverter_home"
     assert config.poll_interval_s == 1.0
     assert config.cycle_budget_s == 0.90
+    assert config.passive_fault_bms_interval_s == 5.0
+    assert config.max_control_blocks_per_cycle == 3
     assert config.public_dict()["read_only"] is True
     assert config.public_dict()["physical_write_capability"] is False
     assert config.public_dict()["command_credentials_configured"] is False
@@ -297,6 +299,7 @@ def test_local_config_example_and_validation():
         ROOT / "config.ems-controller.snapshot.example.toml")
     assert snapshot_example.source == "snapshot"
     assert snapshot_example.snapshot is not None
+    assert snapshot_example.freshness_max_age_s == 15.0
     with pytest.raises(ValueError):
         load_controller_config(ROOT / "config.local-acquisition.example.toml")
 
@@ -406,6 +409,72 @@ def test_local_owner_uses_phase3a_measured_timings_and_spreads_control(tmp_path)
             ("load_l1", 0x050C, 1), ("load_l2", 0x0514, 1),
             ("load_l3", 0x051C, 1)):
         assert address in addresses
+    owner.close()
+
+
+def test_protection_cadence_freshness_and_cycle_budget(tmp_path):
+    from ari_sofar.local_acquisition.plan import spec_for_range
+
+    clock = FakeClock()
+    transport = FakeReadTransport()
+    owner, _ = _owner(
+        tmp_path, transport, clock,
+        passive_fault_bms_interval_s=5.0,
+        max_control_blocks_per_cycle=3)
+    read_times = {name: [] for name in (
+        "bms_realtime", "bms_alarms", "fault_words_1_18", "fault_words_19_30")}
+    addresses = {
+        "bms_realtime": (0x900E, 8),
+        "bms_alarms": (0x9016, 2),
+        "fault_words_1_18": (0x0405, 18),
+        "fault_words_19_30": (0x0432, 12),
+    }
+    by_address = {value: name for name, value in addresses.items()}
+
+    def on_read(address, quantity):
+        name = by_address.get((address, quantity))
+        if name is not None:
+            read_times[name].append(clock.now)
+        spec = spec_for_range(address, quantity)
+        clock.advance(PHASE3A_MEASURED_LATENCY_S.get(
+            spec.name if spec else "", 0.05))
+
+    transport.on_read = on_read
+    budget = owner.config.cycle_budget_s
+    snapshot = None
+    for _cycle in range(25):
+        started = clock.now
+        snapshot = owner.run_cycle()
+        elapsed = clock.now - started
+        assert elapsed <= budget + 1e-6
+        for name in addresses:
+            block = snapshot["blocks"][name]
+            if block["outcome"] not in ("not_acquired", "missing"):
+                assert block["outcome"] == "success", (name, block)
+                assert block["fresh"] is True
+                assert block["max_age_s"] <= 15.0
+        remaining = owner.config.poll_interval_s - elapsed
+        if remaining > 0:
+            clock.advance(remaining)
+    assert snapshot["communication_outcome"] == "success"
+    for name, times in read_times.items():
+        assert len(times) >= 4, (name, times)
+        gaps = [later - earlier
+                for earlier, later in zip(times, times[1:])]
+        assert max(gaps) <= 6.5, (name, gaps)
+    for spec_name in addresses:
+        spec = ALL_SPECS[[spec.name for spec in ALL_SPECS].index(spec_name)]
+        assert spec.interval_group == "bms_protection"
+        assert owner._block_max_age_s(spec) == 12.5
+    # An older/slower configured protection cadence is still capped at 15 s.
+    clock_slow = FakeClock()
+    (tmp_path / "slow").mkdir()
+    slow_owner, _ = _owner(
+        tmp_path / "slow", transport=FakeReadTransport(), clock=clock_slow,
+        passive_fault_bms_interval_s=10.0)
+    slow_spec = ALL_SPECS[[spec.name for spec in ALL_SPECS].index("bms_alarms")]
+    assert slow_owner._block_max_age_s(slow_spec) == 15.0
+    slow_owner.close()
     owner.close()
 
 

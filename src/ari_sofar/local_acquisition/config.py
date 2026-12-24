@@ -134,11 +134,11 @@ class LocalAcquisitionConfig:
     dc_bus_interval_s: float = 3.0
     mode_interval_s: float = 5.0
     battery_limits_interval_s: float = 5.0
-    passive_fault_bms_interval_s: float = 10.0
+    passive_fault_bms_interval_s: float = 5.0
     mask_refresh_s: float = 300.0
     cycle_budget_s: float = 0.90
     on_demand_margin_s: float = 0.05
-    max_control_blocks_per_cycle: int = 2
+    max_control_blocks_per_cycle: int = 3
     snapshot_max_age_s: float = 3.0
     ownership_ttl_s: float = 30.0
     event_log: LocalEventLogConfig = field(default_factory=LocalEventLogConfig)
@@ -310,7 +310,7 @@ def load_local_acquisition_config(path: str | Path) -> LocalAcquisitionConfig:
                               "battery_limits_interval_s", minimum=poll,
                               maximum=3600.0)
     passive_interval = _finite(
-        data.get("passive_fault_bms_interval_s", 10.0),
+        data.get("passive_fault_bms_interval_s", 5.0),
         "passive_fault_bms_interval_s", minimum=poll, maximum=3600.0)
     mask_refresh = _finite(data.get("mask_refresh_s", 300.0),
                            "mask_refresh_s", minimum=10.0, maximum=86400.0)
@@ -318,7 +318,7 @@ def load_local_acquisition_config(path: str | Path) -> LocalAcquisitionConfig:
                      minimum=0.1, maximum=poll)
     margin = _finite(data.get("on_demand_margin_s", 0.05),
                      "on_demand_margin_s", minimum=0.0, maximum=1.0)
-    max_control = _integer(data.get("max_control_blocks_per_cycle", 2),
+    max_control = _integer(data.get("max_control_blocks_per_cycle", 3),
                            "max_control_blocks_per_cycle", minimum=0,
                            maximum=20)
     snapshot_age = _finite(data.get("snapshot_max_age_s", 3.0),

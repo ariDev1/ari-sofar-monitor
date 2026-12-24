@@ -391,7 +391,12 @@ Fault policy is fail-closed and explicit:
 
 No automatic restoration on generic fault is proposed: a restoration write
 itself requires fresh preflight and may be unsafe/ambiguous during a fault.
-`Stop & Restore` is operator-initiated; the operator may also use the existing
+`Stop & Restore` is operator-initiated and remains the explicit emergency
+restoration path even when Viewer status is stale or timed out: the controller
+revalidates live authorization, ownership, captured restoration snapshot and
+readback on every step, the Viewer never sends an automatic restoration, and
+no other stale-state-dependent mutating control remains enabled. The operator
+may also use the existing
 manual/recovery workflow and independent electrical shutdown. All fault and
 restoration outcomes are journaled with raw words, request IDs, timestamps,
 verification result and exact categories (refusal, communication failure,

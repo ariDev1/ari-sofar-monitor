@@ -440,6 +440,18 @@ def test_viewer_config_validation_and_frontend_panel_static_contract(tmp_path):
     assert 'id="ems-controller-panel"' in html
     assert 'ems-controller.css' in html
     assert 'setupEmsController' in js
+    # Stale-state publication and timeout disables mutating controls while
+    # preserving the documented emergency Stop & Restore path (server live
+    # revalidates authorization/ownership/restoration).
+    for token_text in (
+            "function controlsAreStale", "function publicationIsFresh",
+            "ems-controller-stale-publication", "staleControls && !emergency",
+            "emergency: true", "Authoritative status publication stale",
+            "emergency Stop & Restore remains available with live controller validation",
+            "Disabled while authoritative status is stale/timeout"):
+        assert token_text in js, token_text
+    assert "controlsAreStale()" in js
+    assert "staleControls" in js
     for token_text in ("Battery", "Protection", "Recent controller events",
                        "Save desired reference", "Local acquisition"):
         assert token_text in js

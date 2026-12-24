@@ -1,7 +1,7 @@
 """Loopback-only authenticated read-only status API for future Viewer use."""
 from __future__ import annotations
 
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import hmac
 import json
 from pathlib import Path
@@ -107,7 +107,7 @@ class _StatusHandler(BaseHTTPRequestHandler):
             self._json(200, controller.configuration_payload())
             return
         if path == "/v1/execution":
-            self._json(200, controller.execution_status())
+            self._json(200, controller.published_execution_status())
             return
         self._json(404, {
             "contract": CONTROLLER_CONTRACT,
@@ -256,14 +256,14 @@ class StatusApi:
                 not isinstance(self._config_token, str) or
                 not self._config_token.strip()):
             raise StatusApiError("configuration token must be non-empty")
-        self._server: HTTPServer | None = None
+        self._server: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
 
     def start(self) -> "StatusApi":
         if self._server is not None:
             return self
-        server = HTTPServer((self.config.bind_address, self.config.port),
-                            _StatusHandler)
+        server = ThreadingHTTPServer(
+            (self.config.bind_address, self.config.port), _StatusHandler)
         server.controller = self.controller  # type: ignore[attr-defined]
         server.api_token = self._token  # type: ignore[attr-defined]
         server.config_token = self._config_token  # type: ignore[attr-defined]

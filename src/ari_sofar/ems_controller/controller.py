@@ -7,6 +7,7 @@ loads a command credential and never corrects inverter settings.
 """
 from __future__ import annotations
 
+import copy
 from dataclasses import replace
 from datetime import datetime, timezone
 import hashlib
@@ -147,6 +148,9 @@ class ShadowController:
         self._state_write_failed = False
         self._closed = False
         self._cycle_number = 0
+        self._publication_lock = threading.RLock()
+        self._published_context: dict[str, Any] | None = None
+        self._publication_sequence = 0
         self.started_at = _iso(self.wall_clock)
         self._emit("controller_started", "info", {
             "service": SERVICE_NAME, "version": VERSION,
@@ -158,8 +162,11 @@ class ShadowController:
             "device_id": config.device_id,
             "profile": config.profile,
         })
-        self._persist(self._build_report(self.clock(), _iso(self.wall_clock)),
-                      changed=True)
+        # Publish an authoritative startup evaluation; tests/restart semantics
+        # still require no stale evidence reuse because no blocks are fresh.
+        startup_report = self._evaluate_and_publish(
+            self.clock(), _iso(self.wall_clock), source="startup")
+        self._persist(startup_report, changed=True)
 
     def _emit(self, event: str, severity: str,
               details: Mapping[str, Any] | None = None) -> None:
@@ -466,7 +473,15 @@ class ShadowController:
                 self.successful_cycles += 1
             self.last_cycle_at = now_dt
 
-            report = self._build_report(now_mono, now_dt)
+            if self.config.execution.enabled:
+                try:
+                    self.execution.supervise()
+                except Exception:
+                    pass
+            # Evaluate and atomically publish authoritative status only after
+            # this cycle's acquisition/supervision mutations are complete.
+            report = self._evaluate_and_publish(
+                now_mono, now_dt, source="background_cycle")
             overall = report["overall_status"]
             config_status = report["configuration"]["status"]
             if (overall != self._last_persisted_status or
@@ -485,15 +500,10 @@ class ShadowController:
                 self._last_persisted_mono is None or
                 now_mono - self._last_persisted_mono >=
                 self.config.state_persist_interval_s)
-            if self.config.execution.enabled:
-                try:
-                    self.execution.supervise()
-                except Exception:
-                    pass
             if changed:
                 self._persist(report, changed=True)
             self._last_persisted_comm_state = self.communication_state
-            return self._build_report(now_mono, now_dt)
+            return copy.deepcopy(report)
 
     def next_poll_interval(self) -> float:
         with self._lock:
@@ -503,8 +513,14 @@ class ShadowController:
             index = min(self.consecutive_comm_failures - 1, len(backoff) - 1)
             return backoff[index]
 
-    def _block_state(self, spec: BlockSpec, now_mono: float) -> dict[str, Any]:
-        rec = self._blocks.get(spec.name) or {}
+    def _block_state(self, spec: BlockSpec, now_mono: float, *,
+                     blocks: Mapping[str, Any] | None = None,
+                     freshness_max_age_s: float | None = None
+                     ) -> dict[str, Any]:
+        records = self._blocks if blocks is None else blocks
+        max_age = (self.config.freshness_max_age_s
+                   if freshness_max_age_s is None else freshness_max_age_s)
+        rec = records.get(spec.name) or {}
         attempt = rec.get("last_attempt") or {}
         success = rec.get("last_success")
         age = None
@@ -520,7 +536,7 @@ class ShadowController:
             "usable": False,
             "observed_at": success.get("observed_at") if success else None,
             "age_s": age,
-            "max_age_s": self.config.freshness_max_age_s,
+            "max_age_s": max_age,
             "error_category": attempt.get("category"),
             "error_message": attempt.get("message"),
             "attempted_at": attempt.get("observed_at"),
@@ -553,7 +569,7 @@ class ShadowController:
         if success is None:
             entry["outcome"] = "missing"
             return entry
-        if age is not None and age > self.config.freshness_max_age_s:
+        if age is not None and age > max_age:
             entry["outcome"] = "stale"
             entry["last_known"] = {
                 "observed_at": success.get("observed_at"),
@@ -567,9 +583,14 @@ class ShadowController:
         entry["decoded"] = success.get("decoded")
         return entry
 
-    def _mask_state(self, name: str, now_mono: float) -> dict[str, Any]:
+    def _mask_state(self, name: str, now_mono: float, *,
+                    mask_records: Mapping[str, Any] | None = None,
+                    mask_max_age_s: float | None = None) -> dict[str, Any]:
         spec = MASK_SPECS[name]
-        rec = self._masks.get(name) or {}
+        records = self._masks if mask_records is None else mask_records
+        max_age = (self.config.mask_max_age_s
+                   if mask_max_age_s is None else mask_max_age_s)
+        rec = records.get(name) or {}
         attempt = rec.get("last_attempt") or {}
         success = rec.get("last_success")
         age = None
@@ -580,8 +601,8 @@ class ShadowController:
             "address": f"0x{spec.address:04X}", "count": spec.count,
             "description": spec.description, "outcome": outcome,
             "observed_at": success.get("observed_at") if success else None,
-            "age_s": age, "max_age_s": self.config.mask_max_age_s,
-            "fresh": bool(age is not None and age <= self.config.mask_max_age_s),
+            "age_s": age, "max_age_s": max_age,
+            "fresh": bool(age is not None and age <= max_age),
             "error_category": attempt.get("category"),
             "error_message": attempt.get("message"),
             "source": success.get("source") if success else attempt.get("source"),
@@ -601,14 +622,149 @@ class ShadowController:
             entry["self_bits_valid"] = True
         return entry
 
+    def _report_config_context(self) -> dict[str, Any]:
+        return {
+            "enabled": bool(self.config.enabled),
+            "profile": self.config.profile,
+            "desired": copy.deepcopy(dict(self.config.desired)),
+            "device_id": self.config.device_id,
+            "source": self.config.source,
+            "freshness_max_age_s": self.config.freshness_max_age_s,
+            "mask_max_age_s": self.config.mask_max_age_s,
+            "poll_interval_s": self.config.poll_interval_s,
+            "comm_backoff_s": list(self.config.comm_backoff_s),
+            "config_digest": self.config.config_digest,
+            "execution_enabled": bool(self.config.execution.enabled),
+            "execution_write_token_configured": bool(
+                self.config.execution.write_token_file),
+        }
+
+    def _report_runtime_context(self) -> dict[str, Any]:
+        return {
+            "started_at": self.started_at,
+            "restart_count": self.restart_count,
+            "restart_recovered": self.restart_recovered,
+            "poll_count": self.poll_count,
+            "successful_cycles": self.successful_cycles,
+            "incomplete_cycles": self.incomplete_cycles,
+            "last_cycle_at": self.last_cycle_at,
+            "last_success_at": self.last_success_at,
+            "communication_state": self.communication_state,
+            "consecutive_comm_failures": self.consecutive_comm_failures,
+            "last_comm_failure_at": self.last_comm_failure_at,
+            "last_comm_recovery_at": self.last_comm_recovery_at,
+            "last_error_category": self.last_error_category,
+            "last_error_message": self.last_error_message,
+        }
+
+    def _live_report_context(self, *, execution_status: Any | None = None
+                             ) -> dict[str, Any]:
+        if execution_status is None:
+            execution_status = self.execution.status()
+        return {
+            "config": self._report_config_context(),
+            "blocks": copy.deepcopy(self._blocks),
+            "masks": copy.deepcopy(self._masks),
+            "runtime": self._report_runtime_context(),
+            "snapshot_metadata": copy.deepcopy(
+                getattr(self.client, "last_snapshot_metadata", None)),
+            "execution_status": copy.deepcopy(execution_status),
+        }
+
+    @staticmethod
+    def _status_publication_max_age_for(config_context: Mapping[str, Any]
+                                        ) -> float:
+        return max(5.0, float(config_context.get("poll_interval_s", 5.0)) * 2.0)
+
+    def _publication_metadata(self, context: Mapping[str, Any],
+                              now_mono: float) -> dict[str, Any]:
+        published_mono = context.get("published_mono")
+        age_s = (None if published_mono is None else
+                 round(max(0.0, now_mono - float(published_mono)), 3))
+        max_age = float(context.get("status_publication_max_age_s") or
+                        self._status_publication_max_age_for(
+                            context.get("config") or {}))
+        fresh = bool(age_s is not None and age_s <= max_age)
+        return {
+            "contract": "ems_controller_status_publication_v1",
+            "authoritative": True,
+            "evaluated": True,
+            "source": context.get("publication_source") or "unknown",
+            "sequence": context.get("publication_sequence"),
+            "evaluated_at": context.get("evaluated_at"),
+            "published_at": context.get("published_at"),
+            "age_s": age_s,
+            "max_age_s": max_age,
+            "fresh": fresh,
+            "stale": not fresh,
+            "stale_reason": (None if fresh else
+                             "status_publication_age_exceeded"),
+            "execution_status_evaluated_at": context.get("evaluated_at"),
+        }
+
+    def _evaluate_and_publish(self, now_mono: float, now_dt: str, *,
+                              source: str,
+                              execution_status: Any | None = None
+                              ) -> dict[str, Any]:
+        """Evaluate full status once and atomically publish the immutable view.
+
+        This is called by the background cycle/startup/actions.  GET status
+        handlers only read the published context and never perform network I/O
+        or readiness evaluation.
+        """
+        with self._lock:
+            context = self._live_report_context(
+                execution_status=execution_status)
+            context["publication_source"] = source
+            context["evaluated_at"] = now_dt
+            context["published_at"] = now_dt
+            context["published_mono"] = now_mono
+            context["status_publication_max_age_s"] = \
+                self._status_publication_max_age_for(context["config"])
+            self._publication_sequence += 1
+            context["publication_sequence"] = self._publication_sequence
+            report = self._build_report(now_mono, now_dt, context=context)
+            published = copy.deepcopy(context)
+            with self._publication_lock:
+                self._published_context = published
+            return report
+
+    def _published_snapshot(self) -> dict[str, Any] | None:
+        with self._publication_lock:
+            if self._published_context is None:
+                return None
+            return copy.deepcopy(self._published_context)
+
+    @staticmethod
+    def _poll_interval_for_failures(config_context: Mapping[str, Any],
+                                    failures: int) -> float:
+        poll = float(config_context.get("poll_interval_s", 5.0))
+        if failures <= 0:
+            return poll
+        backoff = list(config_context.get("comm_backoff_s") or [poll])
+        index = min(failures - 1, len(backoff) - 1)
+        return float(backoff[index])
+
     def _build_report(self, now_mono: float,
-                      now_dt: str) -> dict[str, Any]:
+                      now_dt: str, *,
+                      context: Mapping[str, Any] | None = None
+                      ) -> dict[str, Any]:
+        context = context if context is not None else self._live_report_context()
+        cfg = context["config"]
+        runtime = context["runtime"]
+        desired = dict(cfg["desired"])
         block_states = {
-            name: self._block_state(BLOCK_SPECS[name], now_mono)
+            name: self._block_state(
+                BLOCK_SPECS[name], now_mono,
+                blocks=context["blocks"],
+                freshness_max_age_s=cfg["freshness_max_age_s"])
             for name in BLOCK_ORDER
         }
         mask_states = {
-            name: self._mask_state(name, now_mono) for name in MASK_ORDER
+            name: self._mask_state(
+                name, now_mono, mask_records=context["masks"],
+                mask_max_age_s=cfg["mask_max_age_s"])
+            for name in MASK_ORDER
         }
         blockers: list[str] = []
         limitations: list[str] = []
@@ -666,7 +822,7 @@ class ShadowController:
         else:
             for field in ("mode", "gdes_w", "blo_w", "bup_w",
                           "timeout_s", "timeout_action"):
-                expected = self.config.desired[field]
+                expected = desired[field]
                 observed = actual[field]
                 if observed != expected:
                     differences.append({
@@ -800,8 +956,8 @@ class ShadowController:
                     "0.9 * P_raw; display candidate only, not a BMS permission"),
                 "semantics_verified": False,
             }
-            proposed_values = [self.config.desired.get("blo_w"),
-                               self.config.desired.get("bup_w")]
+            proposed_values = [desired.get("blo_w"),
+                               desired.get("bup_w")]
             proposed_charge_power = max(
                 [0.0, *[float(value) for value in proposed_values
                         if isinstance(value, (int, float)) and
@@ -821,16 +977,17 @@ class ShadowController:
                         if not state["usable"] and
                         state["outcome"] not in ("unsupported_by_mask",)]
         comm = {
-            "state": self.communication_state,
-            "consecutive_failures": self.consecutive_comm_failures,
-            "backoff_s": self.next_poll_interval(),
-            "last_success_at": self.last_success_at,
-            "last_failure_at": self.last_comm_failure_at,
-            "last_recovery_at": self.last_comm_recovery_at,
-            "last_error_category": self.last_error_category,
-            "last_error_message": self.last_error_message,
+            "state": runtime["communication_state"],
+            "consecutive_failures": runtime["consecutive_comm_failures"],
+            "backoff_s": self._poll_interval_for_failures(
+                cfg, runtime["consecutive_comm_failures"]),
+            "last_success_at": runtime["last_success_at"],
+            "last_failure_at": runtime["last_comm_failure_at"],
+            "last_recovery_at": runtime["last_comm_recovery_at"],
+            "last_error_category": runtime["last_error_category"],
+            "last_error_message": runtime["last_error_message"],
         }
-        execution_status = self.execution.status()
+        execution_status = context["execution_status"]
         execution_write_capable = bool(
             execution_status.get("enabled") and
             execution_status.get("configured"))
@@ -839,28 +996,29 @@ class ShadowController:
             "service": SERVICE_NAME,
             "service_version": VERSION,
             "generated_at": now_dt,
+            "status_publication": self._publication_metadata(context, now_mono),
             "shadow_only": not execution_write_capable,
             "physical_write_capability": execution_write_capable,
             "physical_transmission": False,
             "command_credentials_configured": bool(
-                self.config.execution.enabled and
-                self.config.execution.write_token_file),
-            "execution": execution_status,
+                cfg["execution_enabled"] and
+                cfg["execution_write_token_configured"]),
+            "execution": copy.deepcopy(execution_status),
             "acquisition": {
-                "source": self.config.source,
-                "snapshot": getattr(self.client, "last_snapshot_metadata", None),
+                "source": cfg["source"],
+                "snapshot": copy.deepcopy(context["snapshot_metadata"]),
             },
             "profile": {
-                "name": self.config.profile,
-                "desired": dict(self.config.desired),
-                "device_id": self.config.device_id,
+                "name": cfg["profile"],
+                "desired": desired,
+                "device_id": cfg["device_id"],
                 "restoration_or_correction_performed": False,
             },
             "overall_status": overall_status,
             "configuration": {
                 "status": config_status,
                 "actual": actual,
-                "desired": dict(self.config.desired),
+                "desired": desired,
                 "differences": differences,
                 "blockers": config_blockers,
             },
@@ -878,59 +1036,110 @@ class ShadowController:
                 "masks": mask_states,
             },
             "freshness": {
-                "max_age_s": self.config.freshness_max_age_s,
-                "mask_max_age_s": self.config.mask_max_age_s,
+                "max_age_s": cfg["freshness_max_age_s"],
+                "mask_max_age_s": cfg["mask_max_age_s"],
                 "stale_or_unusable_blocks": stale_blocks,
             },
             "communication": comm,
             "controller": {
-                "enabled": self.config.enabled,
-                "started_at": self.started_at,
-                "restart_count": self.restart_count,
-                "restart_recovered": self.restart_recovered,
-                "poll_count": self.poll_count,
-                "successful_cycles": self.successful_cycles,
-                "incomplete_cycles": self.incomplete_cycles,
-                "last_cycle_at": self.last_cycle_at,
-                "last_success_at": self.last_success_at,
-                "poll_interval_s": self.config.poll_interval_s,
-                "config_digest": self.config.config_digest,
+                "enabled": cfg["enabled"],
+                "started_at": runtime["started_at"],
+                "restart_count": runtime["restart_count"],
+                "restart_recovered": runtime["restart_recovered"],
+                "poll_count": runtime["poll_count"],
+                "successful_cycles": runtime["successful_cycles"],
+                "incomplete_cycles": runtime["incomplete_cycles"],
+                "last_cycle_at": runtime["last_cycle_at"],
+                "last_success_at": runtime["last_success_at"],
+                "poll_interval_s": cfg["poll_interval_s"],
+                "config_digest": cfg["config_digest"],
                 "persistent_state_schema": STATE_SCHEMA,
             },
         }
 
     def status(self) -> dict[str, Any]:
-        with self._lock:
-            report = self._build_report(self.clock(), _iso(self.wall_clock))
-            return report
+        """Return the last authoritatively evaluated publication without I/O.
+
+        The view may age past its explicit publication freshness threshold; it
+        never blocks on controller locks, network calls or full readiness
+        evaluation.
+        """
+        context = self._published_snapshot()
+        if context is None:
+            # Defensive fallback only before startup publication; no network
+            # or readiness I/O is performed.
+            context = {
+                "config": self._report_config_context(),
+                "blocks": {},
+                "masks": {},
+                "runtime": self._report_runtime_context(),
+                "snapshot_metadata": None,
+                "execution_status": {
+                    "contract": "ems_controller_execution_v1",
+                    "enabled": False, "configured": False,
+                    "state": "unavailable",
+                    "current_status": {
+                        "state": "unavailable",
+                        "state_label": "Status unavailable",
+                        "tone": "danger",
+                    },
+                    "actions": {},
+                    "status_publication": None,
+                },
+                "publication_source": "unavailable",
+                "evaluated_at": None,
+                "published_at": None,
+                "published_mono": None,
+                "publication_sequence": None,
+            }
+        return self._build_report(
+            self.clock(), _iso(self.wall_clock), context=context)
+
+    def published_execution_status(self) -> dict[str, Any]:
+        """Return cached evaluated execution status with publication freshness."""
+        context = self._published_snapshot()
+        if context is None:
+            return self.status().get("execution") or {}
+        now_mono = self.clock()
+        execution = copy.deepcopy(context.get("execution_status") or {})
+        execution["status_publication"] = self._publication_metadata(
+            context, now_mono)
+        return execution
 
     def execution_status(self) -> dict[str, Any]:
+        # Direct/internal evaluation helper used by tests and callers that need
+        # fresh readiness.  HTTP GET /v1/execution uses published_execution_status.
         return self.execution.status()
 
     def execution_action(self, action: str,
                          payload: Mapping[str, Any] | None = None) -> dict[str, Any]:
-        return self.execution.execute_action(action, payload)
+        result = self.execution.execute_action(action, payload)
+        now_mono = self.clock()
+        self._evaluate_and_publish(
+            now_mono, _iso(self.wall_clock), source="action",
+            execution_status=result.get("execution"))
+        return result
 
     def start_ems(self, payload: Mapping[str, Any] | None = None) -> dict[str, Any]:
-        return self.execution.execute_action("start", payload)
+        return self.execution_action("start", payload)
 
     def transfer_and_activate_ems(self, payload: Mapping[str, Any] | None = None
                                   ) -> dict[str, Any]:
-        return self.execution.execute_action("transfer-activate", payload)
+        return self.execution_action("transfer-activate", payload)
 
     def pause_ems(self) -> dict[str, Any]:
-        return self.execution.execute_action("pause")
+        return self.execution_action("pause")
 
     def manual_control_ems(self) -> dict[str, Any]:
-        return self.execution.execute_action("manual-control")
+        return self.execution_action("manual-control")
 
     def stop_and_restore_ems(self, payload: Mapping[str, Any] | None = None
                              ) -> dict[str, Any]:
-        return self.execution.execute_action("stop-restore", payload)
+        return self.execution_action("stop-restore", payload)
 
     def reconcile_ems(self, payload: Mapping[str, Any] | None = None
                       ) -> dict[str, Any]:
-        return self.execution.execute_action("reconcile", payload)
+        return self.execution_action("reconcile", payload)
 
     def configuration_payload(self) -> dict[str, Any]:
         with self._lock:
@@ -994,7 +1203,8 @@ class ShadowController:
                     f"Gdes {previous.get('gdes_w')} W, Blo {previous.get('blo_w')} W, "
                     f"Bup {previous.get('bup_w')} W); shadow-only, no inverter writes"),
             })
-            report = self._build_report(self.clock(), _iso(self.wall_clock))
+            report = self._evaluate_and_publish(
+                self.clock(), _iso(self.wall_clock), source="configuration")
             self._persist(report, changed=True)
             configuration = self.configuration_payload()
             configuration["readback"] = {
@@ -1149,7 +1359,9 @@ class ShadowController:
                         "needed; shadow-only, no inverter writes or "
                         "restoration changes"),
                 })
-                report = self._build_report(self.clock(), _iso(self.wall_clock))
+                report = self._evaluate_and_publish(
+                    self.clock(), _iso(self.wall_clock),
+                    source="configuration")
                 self._persist(report, changed=False)
                 configuration = self.configuration_payload()
                 configuration["readback"] = {
@@ -1235,7 +1447,8 @@ class ShadowController:
                     "preserved for rollback; shadow-only, no inverter writes "
                     "or restoration changes"),
             })
-            report = self._build_report(self.clock(), _iso(self.wall_clock))
+            report = self._evaluate_and_publish(
+                self.clock(), _iso(self.wall_clock), source="configuration")
             self._persist(report, changed=True)
             configuration = self.configuration_payload()
             configuration["readback"] = {
@@ -1330,7 +1543,8 @@ class ShadowController:
         with self._lock:
             if self._closed:
                 return
-            report = self._build_report(self.clock(), _iso(self.wall_clock))
+            report = self._evaluate_and_publish(
+                self.clock(), _iso(self.wall_clock), source="close")
             self._persist(report, changed=True)
             self._emit("controller_stopped", "info", {
                 "poll_count": self.poll_count,

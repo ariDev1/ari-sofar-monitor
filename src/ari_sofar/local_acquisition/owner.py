@@ -181,7 +181,13 @@ class LocalAcquisitionOwner:
             return max(15.0, self.config.mode_interval_s * 2.5)
         if spec.interval_group == "battery_limits":
             return max(15.0, self.config.battery_limits_interval_s * 2.5)
-        return max(20.0, self.config.passive_fault_bms_interval_s * 2.5)
+        if spec.interval_group == "bms_protection":
+            # Bound protection evidence freshness to 10..15 s even if an
+            # older configuration still selects a slower protection cadence.
+            return max(10.0, min(
+                15.0, self.config.passive_fault_bms_interval_s * 2.5))
+        return max(10.0, min(
+            15.0, self.config.passive_fault_bms_interval_s * 2.5))
 
     def _interval_for(self, spec: LocalBlockSpec) -> float:
         if spec.interval_group == "state":
@@ -194,7 +200,7 @@ class LocalAcquisitionOwner:
             return self.config.mode_interval_s
         if spec.interval_group == "battery_limits":
             return self.config.battery_limits_interval_s
-        if spec.interval_group == "passive_fault_bms":
+        if spec.interval_group == "bms_protection":
             return self.config.passive_fault_bms_interval_s
         return self.config.poll_interval_s
 

@@ -81,11 +81,14 @@ CONTROL_NAMES = (
 )
 
 def _control_group(name: str) -> str:
-    if name == "energy_storage_mode":
+    if name in ("energy_storage_mode", "passive_timeout_action",
+                "passive_schedule"):
         return "mode"
     if name in ("battery_current_limits", "bms_version"):
         return "battery_limits"
-    return "passive_fault_bms"
+    # Safety-critical BMS protection/alarms and inverter fault words have a
+    # dedicated cadence controlled by passive_fault_bms_interval_s.
+    return "bms_protection"
 
 
 MASK_SPECS_ORDER = tuple(

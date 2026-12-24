@@ -1730,6 +1730,10 @@ def test_supervised_frontend_javascript_module_loading_and_mode_contract():
     assert "ems-controller-persistent-timeout" in ems_js
     assert "Transient Viewer status timeout" in ems_js
     assert "Start restrictions during active regulation" in ems_js
+    assert "ems-controller-stale-publication" in ems_js
+    assert "staleControls && !emergency" in ems_js
+    assert "emergency: true" in ems_js
+    assert "emergency Stop & Restore remains available with live controller validation" in ems_js
     index_html = (js_dir.parent / "index.html").read_text(encoding="utf-8")
     assert "ems-controller-title" in index_html
     assert "ems-controller-subtitle" in index_html

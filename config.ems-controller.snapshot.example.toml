@@ -6,7 +6,9 @@ device_id = "inverter_home"
 profile = "fixed_passive"
 source = "snapshot"
 poll_interval_s = 10.0
-freshness_max_age_s = 30.0
+# Keep evidence freshness tight; protection snapshots are additionally capped
+# at 10..15 s by the local acquisition owner.
+freshness_max_age_s = 15.0
 mask_refresh_s = 300.0
 mask_max_age_s = 360.0
 comm_backoff_s = [1.0, 2.0, 5.0, 10.0, 30.0]

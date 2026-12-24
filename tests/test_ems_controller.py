@@ -15,9 +15,11 @@ import os
 from pathlib import Path
 import socket
 import stat
+import threading
 import time
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
@@ -323,6 +325,12 @@ def test_freshness_tracks_age_and_status_turns_cannot_verify(tmp_path):
     assert report["configuration"]["actual"]["mode"] is None
     assert "passive_schedule_stale" in report["blockers"]
     assert "passive_schedule" in report["freshness"]["stale_or_unusable_blocks"]
+    # Publication age is explicit and does not pretend the cached evaluation
+    # is still fresh after the configured freshness window.
+    assert report["status_publication"]["fresh"] is False
+    assert report["status_publication"]["stale"] is True
+    assert report["status_publication"]["stale_reason"] == \
+        "status_publication_age_exceeded"
     controller.close()
 
 
@@ -347,6 +355,9 @@ def test_communication_loss_backoff_recovery_and_no_write_retry(tmp_path):
     assert report["communication"]["state"] == "recovered"
     assert report["communication"]["consecutive_failures"] == 0
     assert controller.next_poll_interval() == 5.0
+    assert report["status_publication"]["fresh"] is True
+    assert report["status_publication"]["source"] == "background_cycle"
+    assert report["status_publication"]["evaluated_at"]
     events = [row["event"] for row in controller.events(limit=100)["events"]]
     assert events.count("communication_lost") == 1
     assert events.count("communication_recovered") == 1
@@ -450,6 +461,112 @@ def test_loopback_authenticated_status_api_read_only(tmp_path):
         controller.close()
     with pytest.raises(ControllerConfigError):
         load_controller_config(tmp_path / "missing.toml")
+
+
+def test_published_status_is_decoupled_from_lock_io_and_exposes_freshness(
+        tmp_path):
+    class BlockingTransport(ReadOnlyFakeTransport):
+        def __init__(self):
+            super().__init__()
+            self.block = threading.Event()
+            self.release = threading.Event()
+            self.entered = threading.Event()
+
+        def read_holding_registers(self, address, count):
+            if self.block.is_set():
+                self.entered.set()
+                assert self.release.wait(3.0)
+            return super().read_holding_registers(address, count)
+
+    clock = FakeClock()
+    transport = BlockingTransport()
+    controller, _ = _controller(tmp_path, transport, clock)
+    initial = controller.run_cycle()
+    publication = initial["status_publication"]
+    assert publication["contract"] == "ems_controller_status_publication_v1"
+    assert publication["authoritative"] is True
+    assert publication["source"] == "background_cycle"
+    assert publication["evaluated_at"] and publication["published_at"]
+    assert publication["age_s"] == 0.0
+    assert publication["fresh"] is True
+    assert publication["stale"] is False
+
+    token_file = tmp_path / "api.token"
+    token_file.write_text("viewer-status-token")
+    token_file.chmod(0o600)
+    api_config = ApiConfig(enabled=True, bind_address="127.0.0.1", port=0,
+                           token_file=str(token_file))
+    api = StatusApi(api_config, controller).start()
+    base = f"http://127.0.0.1:{api.port}"
+    calls_before = len(transport.calls)
+
+    def fetch(path):
+        request = urllib.request.Request(base + path)
+        request.add_header("Authorization", "Bearer viewer-status-token")
+        started = time.monotonic()
+        with urllib.request.urlopen(request, timeout=2) as response:
+            payload = json.loads(response.read())
+        return response.status, payload, time.monotonic() - started
+
+    cycle_result = {}
+    cycle_thread = threading.Thread(
+        target=lambda: cycle_result.setdefault("report", controller.run_cycle()),
+        daemon=True)
+    try:
+        transport.block.set()
+        cycle_thread.start()
+        assert transport.entered.wait(2.0)
+        # A configuration request legitimately waits on controller._lock while
+        # a read cycle is blocked.  Threaded status serving must still answer
+        # concurrent /v1/status and /v1/execution immediately from publication.
+        config_result = {}
+        config_thread = threading.Thread(
+            target=lambda: config_result.setdefault(
+                "response", fetch("/v1/configuration")),
+            daemon=True)
+        config_thread.start()
+        time.sleep(0.1)
+        assert config_thread.is_alive()
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futures = [pool.submit(fetch, "/v1/status"),
+                       pool.submit(fetch, "/v1/execution")]
+            responses = [future.result(timeout=3.0) for future in futures]
+        status_code, status_payload, status_elapsed = responses[0]
+        exec_code, execution_payload, exec_elapsed = responses[1]
+        assert status_code == 200 and exec_code == 200
+        assert status_elapsed < 1.0 and exec_elapsed < 1.0
+        assert status_payload["overall_status"] == "matches"
+        assert status_payload["status_publication"]["fresh"] is True
+        assert status_payload["status_publication"]["source"] == \
+            "background_cycle"
+        assert execution_payload["status_publication"]["fresh"] is True
+        assert execution_payload["status_publication"]["evaluated_at"]
+        assert len(transport.calls) == calls_before
+        assert config_thread.is_alive()
+        transport.release.set()
+        cycle_thread.join(3.0)
+        config_thread.join(3.0)
+        assert not cycle_thread.is_alive() and not config_thread.is_alive()
+        assert config_result["response"][0] == 200
+        assert cycle_result["report"]["status_publication"]["fresh"] is True
+        # Advancing past the publication max age (2 * poll_interval, min 5 s)
+        # marks the cached evaluation stale while status still performs no I/O.
+        clock.advance(11.0)
+        calls_after_cycle = len(transport.calls)
+        stale = controller.status()
+        published_exec = controller.published_execution_status()
+        assert len(transport.calls) == calls_after_cycle
+        assert stale["overall_status"] == "matches"  # blocks still <15 s old
+        assert stale["status_publication"]["fresh"] is False
+        assert stale["status_publication"]["stale"] is True
+        assert stale["status_publication"]["age_s"] == 11.0
+        assert stale["status_publication"]["max_age_s"] == 10.0
+        assert published_exec["status_publication"]["fresh"] is False
+    finally:
+        transport.release.set()
+        cycle_thread.join(3.0)
+        api.stop()
+        controller.close()
 
 
 def test_cli_check_validates_credentials_without_creating_state(tmp_path, capsys):

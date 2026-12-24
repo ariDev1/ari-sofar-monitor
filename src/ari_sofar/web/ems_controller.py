@@ -8,6 +8,7 @@ No inverter command, write or correction route exists here.
 from __future__ import annotations
 
 import asyncio
+import copy
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import http.client
@@ -273,6 +274,7 @@ class EmsControllerProxy:
         self.config = config
         self.client = client or EmsControllerHttpClient(config)
         self._clock = clock
+        self._lock = threading.RLock()
         self._last_success_status: dict[str, Any] | None = None
         self._last_success_events: list[dict[str, Any]] = []
         self._last_success_mono: float | None = None
@@ -315,14 +317,18 @@ class EmsControllerProxy:
     def _cached_timeout_payload(self, exc: EmsControllerProxyError,
                                 events_limit: int) -> dict[str, Any]:
         now_mono = self._clock()
-        self._consecutive_timeouts += 1
-        age_s = max(0.0, now_mono - (self._last_success_mono or now_mono))
-        persistent = bool(
-            self._consecutive_timeouts > self.TRANSIENT_MAX_FAILURES or
-            age_s > self.TRANSIENT_MAX_AGE_S)
-        service_status = ("stale_timeout" if persistent else
-                          "transient_timeout")
-        events = list(self._last_success_events)[-max(0, int(events_limit)):]
+        with self._lock:
+            self._consecutive_timeouts += 1
+            age_s = max(0.0, now_mono - (self._last_success_mono or now_mono))
+            persistent = bool(
+                self._consecutive_timeouts > self.TRANSIENT_MAX_FAILURES or
+                age_s > self.TRANSIENT_MAX_AGE_S)
+            service_status = ("stale_timeout" if persistent else
+                              "transient_timeout")
+            events = list(self._last_success_events)[-max(0, int(events_limit)):]
+            cached_status = copy.deepcopy(self._last_success_status)
+            consecutive = self._consecutive_timeouts
+            last_success_at = self._last_success_at
         return {
             "contract": "ems_controller_viewer_v1",
             "configured": True,
@@ -332,12 +338,12 @@ class EmsControllerProxy:
             "transient_timeout": not persistent,
             "persistent_timeout": persistent,
             "stale": True,
-            "last_success_at": self._last_success_at,
+            "last_success_at": last_success_at,
             "stale_age_s": round(age_s, 3),
-            "consecutive_timeouts": self._consecutive_timeouts,
+            "consecutive_timeouts": consecutive,
             "error": {"category": exc.category, "message": str(exc)},
             "endpoint": self.config.public_dict(),
-            "controller": self._last_success_status,
+            "controller": cached_status,
             "events": events,
             "events_meta": {"count": len(events), "storage_bytes": None},
             "physical_write_capability": False,
@@ -355,11 +361,13 @@ class EmsControllerProxy:
             events = self.client.request(
                 "GET", f"/v1/events?limit={int(events_limit)}",
                 token_file=self.config.status_token_file)
-            self._last_success_status = status
-            self._last_success_events = list(events.get("events") or [])
-            self._last_success_mono = self._clock()
-            self._last_success_at = datetime.now(timezone.utc).isoformat()
-            self._consecutive_timeouts = 0
+            with self._lock:
+                self._last_success_status = copy.deepcopy(status)
+                self._last_success_events = list(events.get("events") or [])
+                self._last_success_mono = self._clock()
+                self._last_success_at = datetime.now(timezone.utc).isoformat()
+                self._consecutive_timeouts = 0
+                last_success_at = self._last_success_at
             return {
                 "contract": "ems_controller_viewer_v1",
                 "configured": True,
@@ -369,7 +377,7 @@ class EmsControllerProxy:
                 "transient_timeout": False,
                 "persistent_timeout": False,
                 "stale": False,
-                "last_success_at": self._last_success_at,
+                "last_success_at": last_success_at,
                 "consecutive_timeouts": 0,
                 "error": None,
                 "endpoint": self.config.public_dict(),
