@@ -64,6 +64,8 @@ const state = {
   filterTimer: null,
   healthTimer: null,
   storageTimer: null,
+  rowsDirty: false,
+  reconnectPending: false,
   searchTimer: null,
   statusMessage: "",
   statusTone: "",
@@ -510,6 +512,7 @@ function renderAll(preserve = "top") {
   const rows = rowsHost();
   const empty = el("system-log-empty");
   if (!rows) return;
+  state.rowsDirty = false;
   const wasAtBottom = isNearBottom();
   const previousTop = host ? host.scrollTop : 0;
   const previousHeight = host ? host.scrollHeight : 0;
@@ -562,7 +565,16 @@ function renderAll(preserve = "top") {
   updateCopyButtons();
 }
 
+function renderAllowed() {
+  return state.open && !state.collapsed &&
+    document.visibilityState !== "hidden";
+}
+
 function scheduleRender(mode = "top") {
+  if (!renderAllowed()) {
+    state.rowsDirty = true;
+    return;
+  }
   state.renderMode = mode === "bottom" ? "bottom" : state.renderMode === "prepend" ? "prepend" : "top";
   if (state.renderFrame !== null) return;
   state.renderFrame = requestAnimationFrame(() => {
@@ -754,7 +766,7 @@ async function loadOlder() {
 }
 
 async function catchUp() {
-  if (!state.open) return;
+  if (!state.open || document.visibilityState === "hidden") return;
   if (!state.newest) {
     await reload({silent: true});
     return;
@@ -804,7 +816,8 @@ function connectStream() {
     state.connected = true;
     const health = state.health ? healthWarning(state.health) : "";
     setStatus(`Live follow · backend recording active${health}`, "ok");
-    if (state.open && state.newest) catchUp();
+    if (state.open && state.newest && document.visibilityState !== "hidden")
+      catchUp();
   };
   socket.onmessage = event => {
     let message;
@@ -837,14 +850,21 @@ function connectStream() {
       const changed = rememberEvent(incoming);
       if (!existed && matchesCurrentFilters(incoming)) {
         if (state.paused || !state.follow || !isNearBottom()) state.pending += 1;
-        if (!state.paused) scheduleRender(
+        if (!state.paused && renderAllowed()) scheduleRender(
           state.follow && isNearBottom() ? "bottom" : "top");
-        else updateSummary();
+        else {
+          if (!renderAllowed()) state.rowsDirty = true;
+          updateSummary();
+        }
       } else if (changed) {
-        if (state.selectedId === incoming.event_id) renderDetails();
-        if (!state.paused && matchesCurrentFilters(incoming))
+        if (state.selectedId === incoming.event_id && renderAllowed())
+          renderDetails();
+        if (!state.paused && matchesCurrentFilters(incoming) && renderAllowed())
           scheduleRender("top");
-        else updateSummary();
+        else {
+          if (!renderAllowed()) state.rowsDirty = true;
+          updateSummary();
+        }
       }
       updateSummary();
     }
@@ -853,6 +873,10 @@ function connectStream() {
     state.connected = false;
     if (state.socket === socket) state.socket = null;
     setStatus("Live stream reconnecting…", "warning");
+    if (document.visibilityState === "hidden") {
+      state.reconnectPending = true;
+      return;
+    }
     if (!state.reconnectTimer) {
       state.reconnectTimer = setTimeout(() => {
         state.reconnectTimer = null;
@@ -867,7 +891,8 @@ function connectStream() {
 }
 
 async function pollHealth() {
-  if (!state.open || document.visibilityState === "hidden") return;
+  if (!state.open || state.collapsed ||
+      document.visibilityState === "hidden") return;
   try {
     const payload = await systemLogHealth();
     state.health = payload.health || state.health;
@@ -973,7 +998,8 @@ function renderStorageOverview(payload) {
   }
 }
 async function loadStorageOverview() {
-  if (!state.open || document.visibilityState === "hidden") return;
+  if (!state.open || state.collapsed ||
+      document.visibilityState === "hidden") return;
   const body = el("system-log-storage-body");
   if (body && !body.childElementCount) body.textContent = "Loading read-only storage overview…";
   try {
@@ -1184,6 +1210,7 @@ function toggleCollapse() {
   if (!state.collapsed) {
     renderAll("top");
     if (state.follow && !state.paused) scrollToBottom();
+    if (el("system-log-storage")?.open) loadStorageOverview();
   }
 }
 function toggleFull() {
@@ -1377,8 +1404,26 @@ function setupSystemLog() {
   setupCompactNavigation();
   state.healthTimer = setInterval(pollHealth, 30000);
   state.storageTimer = setInterval(() => {
-    if (state.open && el("system-log-storage")?.open) loadStorageOverview();
+    if (state.open && !state.collapsed &&
+        document.visibilityState !== "hidden" &&
+        el("system-log-storage")?.open) loadStorageOverview();
   }, 60000);
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "hidden") {
+      if (state.controller) {
+        state.controller.abort();
+        state.controller = null;
+      }
+      return;
+    }
+    if (state.reconnectPending && !state.socket) {
+      state.reconnectPending = false;
+      connectStream();
+    }
+    if (!state.open) return;
+    if (state.rowsDirty && !state.collapsed) renderAll("top");
+    if (state.connected && state.newest) catchUp();
+  });
 }
 
 export function openSystemLogPanel() {

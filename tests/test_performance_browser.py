@@ -73,3 +73,36 @@ def test_collapsed_history_does_not_fetch_series(browser_service):
         page.locator("#history-plot circle").first.wait_for(timeout=10000)
         page.close()
         browser.close()
+
+
+def test_background_tab_suppresses_dashboard_requests(browser_service):
+    playwright = pytest.importorskip("playwright.sync_api")
+    with playwright.sync_playwright() as tool:
+        browser = tool.chromium.launch()
+        page = browser.new_page(viewport={"width": 1665, "height": 895})
+        page.goto(browser_service)
+        page.locator("#history-count").get_by_text("8", exact=True).wait_for()
+        page.wait_for_timeout(400)
+        requests = []
+        page.on("request", lambda request: requests.append(request.url))
+        page.evaluate("""() => {
+          window.__benchVisibility = 'hidden';
+          Object.defineProperty(document, 'visibilityState', {
+            configurable: true,
+            get: () => window.__benchVisibility || 'visible',
+          });
+          document.dispatchEvent(new Event('visibilitychange'));
+        }""")
+        assert page.evaluate("document.visibilityState") == "hidden"
+        page.wait_for_timeout(6000)
+        api_requests = [url for url in requests if "/api/" in url]
+        assert api_requests == [], api_requests
+        page.evaluate("""() => {
+          window.__benchVisibility = 'visible';
+          document.dispatchEvent(new Event('visibilitychange'));
+        }""")
+        page.wait_for_timeout(1500)
+        assert any("/latest" in url for url in requests), requests
+        assert page.locator("#history-plot circle").count() >= 8
+        page.close()
+        browser.close()

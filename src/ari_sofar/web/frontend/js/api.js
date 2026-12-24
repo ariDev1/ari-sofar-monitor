@@ -28,7 +28,14 @@ export async function updateRetention(hours, confirm = false) {
   if (!response.ok) throw new Error(`${response.status} ${await response.text()}`);
   return response.json();
 }
-export const registry = signal => get("/api/v1/devices", signal);
+let registryCache = null;
+export async function registry(signal, {fresh = false} = {}) {
+  if (!fresh && registryCache && Date.now() - registryCache.at < 30000)
+    return registryCache.value;
+  const value = await get("/api/v1/devices", signal);
+  registryCache = {at: Date.now(), value};
+  return value;
+}
 export const latest = (id, signal, {compact = false} = {}) => get(
   `${path(id)}/latest`, signal,
   compact ? {"X-ARI-SOFAR-View": "compact"} : undefined);

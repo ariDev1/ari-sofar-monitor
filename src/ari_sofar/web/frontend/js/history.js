@@ -122,7 +122,8 @@ export const state = {
   trendWindow: 15, trendMethod: "mean", counterMode: "cumulative",
   diagnosticFields: null, diagnosticIntervals: new Map(),
   counterInterpretations: new Map(), diagnosticError: null,
-  controlEvents: [], availabilityController: null,
+  controlEvents: [], controlEventsAt: 0, controlEventsDevice: null,
+  availabilityController: null,
 };
 function layersText() {
   const counter = isCounterGroup(state.group);
@@ -294,6 +295,8 @@ export function resetHistory(deviceId, definitions = [], loadAvailability = true
   state.end = null; state.follow = true; state.paused = false;
   state.energyAt = 0; state.partial = false;
   state.lastRefreshAt = 0;
+  state.controlEvents = []; state.controlEventsAt = 0;
+  state.controlEventsDevice = null;
   state.diagnosticFields = null;
   state.diagnosticIntervals = new Map();
   state.counterInterpretations = new Map();
@@ -441,6 +444,8 @@ function changeContext(change) {
     state.field = FIELDS[state.group].find(usable) || FIELDS[state.group][0];
   state.pages = new Map(); state.samples = [];
   state.failures = new Map(); state.counterInterpretations = new Map();
+  state.controlEvents = []; state.controlEventsAt = 0;
+  state.controlEventsDevice = null;
   state.selectionGeneration++;
   state.selected = state.selectedEvidence = null; state.pinned = false;
   state.energyAt = 0; state.partial = false;
@@ -548,8 +553,19 @@ export async function refreshHistory(force = false) {
   const incremental = !force && state.follow && state.pages.size > 0 &&
     !isDiagnosticGroup(state.group);
   try {
-    const eventsPromise = queryControlEvents(deviceId, startISO, endISO,
-      controller.signal).catch(() => null);
+    // Control markers change rarely; cache them briefly during live polling.
+    // Forced refreshes (focus/historical/window changes) always re-read.
+    const eventsDue = force || !state.controlEventsAt ||
+      state.controlEventsDevice !== deviceId ||
+      Date.now() - state.controlEventsAt >= 15000;
+    if (eventsDue) {
+      state.controlEventsAt = Date.now();
+      state.controlEventsDevice = deviceId;
+    }
+    const eventsPromise = eventsDue ?
+      queryControlEvents(deviceId, startISO, endISO,
+        controller.signal).catch(() => null) :
+      Promise.resolve(null);
     const result = await Promise.all(state.series.map(async series => {
       const loaded = await loadChannel(series, startISO, endISO,
         incremental, controller.signal, deviceId, generation);

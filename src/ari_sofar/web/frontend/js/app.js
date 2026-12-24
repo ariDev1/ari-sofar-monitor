@@ -32,7 +32,7 @@ let acquisitionPollTimer = null;
 let acquisitionPollUntil = 0;
 let acquisitionPending = false;
 async function refreshRegistry() {
-  const result = await registry();
+  const result = await registry(undefined, {fresh: true});
   for (const device of result.devices) devices.set(device.id, device);
   setDeviceNames(result.devices);
   lastRegistryRefresh = Date.now();
@@ -436,6 +436,9 @@ function connect() {
     }
     if (payload.device_id && payload.type !== "worker_error")
       socketDeviceMessageAt.set(payload.device_id, Date.now());
+    // Background tabs keep socket freshness timestamps current but perform
+    // no measurement/status HTTP work or DOM rendering until visible again.
+    if (document.visibilityState === "hidden") return;
     window.dispatchEvent(new CustomEvent("ari:measurement-cycle", {detail: payload}));
     if (payload.device_id === selected) {
       refresh(selected, generation).catch(showError);
@@ -594,10 +597,17 @@ async function init() {
     chip.title = reason;
     chips.append(chip);
   }
-  await Promise.all(result.devices.map(async device => {
-    try { setChip(device.id, await diagnostic(device.id)); } catch (error) { showError(error); }
-  }));
-  if (result.devices.length) await select(result.devices.find(d => d.enabled)?.id || result.devices[0].id);
+  const initialDevice = result.devices.find(d => d.enabled)?.id ||
+    result.devices[0]?.id;
+  // The selected device's diagnostic is fetched by select()/refresh(); fetch
+  // only the other chips here so startup does not duplicate /diagnostics.
+  await Promise.all(result.devices
+    .filter(device => device.id !== initialDevice)
+    .map(async device => {
+      try { setChip(device.id, await diagnostic(device.id)); }
+      catch (error) { showError(error); }
+    }));
+  if (initialDevice) await select(initialDevice);
   connect();
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState !== "visible") return;
@@ -609,6 +619,8 @@ async function init() {
       }
       connect();
     }
+    if (Date.now() - lastRegistryRefresh >= 30000)
+      refreshRegistry().catch(() => {});
     if (selected) {
       abortActiveRefresh();
       refresh(selected, generation, {force: true, forceStatus: true})
@@ -626,6 +638,7 @@ async function init() {
     }
   });
   refreshTimer = setInterval(() => {
+    if (document.visibilityState === "hidden") return;
     (async () => {
       if (Date.now() - lastRegistryRefresh >= 30000) await refreshRegistry();
       // WebSocket cycle events drive live refresh. The fallback watchdog is
