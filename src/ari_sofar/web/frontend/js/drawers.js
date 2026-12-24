@@ -943,7 +943,8 @@ async function loadAuxiliary(name, deviceId, token) {
         filter === "regulation" && ["phase_regulation", "grid_export",
           "reactive_power", "energy_management"].includes(p.category) ||
         filter === "battery" && p.category.includes("battery") ||
-        filter === "firmware" && p.category.includes("firmware"))) continue;
+        filter === "firmware" && p.category.includes("firmware") ||
+        filter === "internal" && String(p.category || "").includes("internal"))) continue;
       const tr = document.createElement("tr");
       for (const value of [p.parameter_id, auxText(p[comparisonData.devices[0]]),
         auxText(p[comparisonData.devices[1]]),

@@ -299,6 +299,9 @@ def test_browser_auxiliary_drawers_remain_read_only_without_snapshots(browser_se
         page.locator("#settings-compare").click()
         page.locator("[data-drawer=settings] .comparison-table").wait_for()
         page.locator("#settings-filter").select_option("different")
+        page.locator("#settings-filter").select_option("internal")
+        page.locator("[data-drawer=settings] .comparison-table").get_by_text(
+            "dc_bus_voltage", exact=False).first.wait_for(timeout=10000)
         page.locator("#settings-refresh").click()
         assert "SYNTHETICONLY1" not in page.locator("#settings-body").inner_text()
         assert page.locator("#acquisition-state").inner_text() == "Not running"
