@@ -528,9 +528,7 @@ def test_supervision_transfer_rejection_restoration_and_interrupted_session(
             assert review["request_status"] == "success", review
             assert any(item.get("command_category") == "passive_scheduling"
                        for item in review["review"]["commands"])
-            rejected = await (await client.post(
-                f"/api/v1/ems/devices/{home.id}/control/apply",
-                json={})).json()
+            rejected = await (await _phase2c_bound_apply_post(client, home.id, {})).json()
             assert rejected["request_status"] == "failure"
             assert rejected["executed"] is False
             assert rejected["physical_transmission"] is False
@@ -573,3 +571,25 @@ def test_supervision_transfer_rejection_restoration_and_interrupted_session(
             await client.close()
 
     asyncio.run(run())
+
+async def _phase2c_bound_apply_post(client, device_id, payload=None):
+    """Test-only legacy request adapter; the server still requires real binding."""
+    state = await (await client.get(
+        f"/api/v1/ems/devices/{device_id}/control")).json()
+    session = state.get("session") or {}
+    review = session.get("last_review") or {}
+    if not review.get("review_id"):
+        reviewed = await client.post(
+            f"/api/v1/ems/devices/{device_id}/control/review", json={})
+        if reviewed.status == 200:
+            data = await reviewed.json()
+            if isinstance(data.get("state"), dict):
+                state = data["state"]
+            review = data.get("review") or review
+            session = state.get("session") or session
+    body = dict(payload or {})
+    body.setdefault("expected_device_id", device_id)
+    body.setdefault("expected_review_id", review.get("review_id"))
+    body.setdefault("expected_session_id", session.get("session_id"))
+    return await client.post(
+        f"/api/v1/ems/devices/{device_id}/control/apply", json=body)

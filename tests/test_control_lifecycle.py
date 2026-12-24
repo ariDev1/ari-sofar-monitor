@@ -213,7 +213,7 @@ def test_slow_ari_preflight_does_not_block_labor_control_or_state(
     home_result = {}
 
     def run_home():
-        home_result.update(manager.apply(home.id, {"recovery_wait_s": 0}))
+        home_result.update(_phase2c_bound_manager_apply(manager, home.id, {"recovery_wait_s": 0}))
 
     home_thread = threading.Thread(target=run_home)
     home_thread.start()
@@ -227,7 +227,7 @@ def test_slow_ari_preflight_does_not_block_labor_control_or_state(
         proposal = manager.propose(
             lab.id, {"values": {"energy_storage_mode": 3}})
         review = manager.review(lab.id, {})
-        applied = manager.apply(lab.id, {"recovery_wait_s": 0})
+        applied = _phase2c_bound_manager_apply(manager, lab.id, {"recovery_wait_s": 0})
         elapsed = time.monotonic() - started
         assert state["device_id"] == lab.id
         assert proposal["request_status"] == "success", proposal
@@ -266,7 +266,7 @@ def test_slow_ari_gateway_write_does_not_block_labor_apply(
     home_result = {}
 
     def run_home():
-        home_result.update(manager.apply(home.id, {"recovery_wait_s": 0}))
+        home_result.update(_phase2c_bound_manager_apply(manager, home.id, {"recovery_wait_s": 0}))
 
     home_thread = threading.Thread(target=run_home)
     home_thread.start()
@@ -274,7 +274,7 @@ def test_slow_ari_gateway_write_does_not_block_labor_apply(
         assert entered.wait(3.0)
         _refresh_telemetry_timestamps(service["production"], lab.id)
         started = time.monotonic()
-        lab_result = manager.apply(lab.id, {"recovery_wait_s": 0})
+        lab_result = _phase2c_bound_manager_apply(manager, lab.id, {"recovery_wait_s": 0})
         elapsed = time.monotonic() - started
         assert lab_result["request_status"] == "success", lab_result
         assert elapsed < 3.0
@@ -309,7 +309,7 @@ def test_same_device_simultaneous_requests_serialize_without_interleaving(
     apply_result, propose_result = {}, {}
 
     def run_apply():
-        apply_result.update(manager.apply(home.id, {"recovery_wait_s": 0}))
+        apply_result.update(_phase2c_bound_manager_apply(manager, home.id, {"recovery_wait_s": 0}))
 
     def run_propose():
         propose_result.update(manager.propose(
@@ -366,8 +366,7 @@ def test_api_responsive_while_slow_control_and_same_device_queue_blocked(
 
     async def run():
         async with TestClient(TestServer(app)) as client:
-            apply_task = asyncio.create_task(client.post(
-                f"/api/v1/ems/devices/{home.id}/control/apply", json={}))
+            apply_task = asyncio.create_task(_phase2c_bound_apply_post(client, home.id, {}))
             try:
                 assert await asyncio.to_thread(entered.wait, 3.0)
                 # Queue simultaneous requests for the blocked device; they wait
@@ -423,7 +422,7 @@ def test_shutdown_before_physical_dispatch_refuses_new_commands(tmp_path):
     runtime.begin_shutdown()
     assert manager.is_shutting_down() is True
     for call in (
-        lambda: manager.apply(home.id, {"recovery_wait_s": 0}),
+        lambda: _phase2c_bound_manager_apply(manager, home.id, {"recovery_wait_s": 0}),
         lambda: manager.propose(
             home.id, {"values": {"energy_storage_mode": 3}}),
         lambda: manager.review(home.id, {}),
@@ -472,7 +471,7 @@ def test_shutdown_during_slow_preflight_refuses_before_any_write(
     result = {}
 
     def run_apply():
-        result.update(manager.apply(home.id, {"recovery_wait_s": 0}))
+        result.update(_phase2c_bound_manager_apply(manager, home.id, {"recovery_wait_s": 0}))
 
     thread = threading.Thread(target=run_apply)
     thread.start()
@@ -529,7 +528,7 @@ def test_shutdown_during_physical_dispatch_finishes_and_records_outcome(
     result = {}
 
     def run_apply():
-        result.update(manager.apply(home.id, {"recovery_wait_s": 0}))
+        result.update(_phase2c_bound_manager_apply(manager, home.id, {"recovery_wait_s": 0}))
 
     thread = threading.Thread(target=run_apply)
     thread.start()
@@ -585,7 +584,7 @@ def test_shutdown_after_dispatch_preserves_unresolved_restoration_for_restart(
     manager = service["manager"]
     home = service["home"]
     started = _start_mode_apply(service, home)
-    applied = manager.apply(home.id, {"recovery_wait_s": 0})
+    applied = _phase2c_bound_manager_apply(manager, home.id, {"recovery_wait_s": 0})
     assert applied["request_status"] == "success", applied
     assert service["home_client"].writes == [(0x1110, [3])]
     runtime.begin_shutdown()
@@ -642,7 +641,7 @@ def test_shutdown_interrupted_readback_preserves_uncertain_restoration(
     result = {}
 
     def run_apply():
-        result.update(manager.apply(home.id, {"recovery_wait_s": 0}))
+        result.update(_phase2c_bound_manager_apply(manager, home.id, {"recovery_wait_s": 0}))
 
     thread = threading.Thread(target=run_apply)
     thread.start()
@@ -698,7 +697,7 @@ def test_shutdown_drain_timeout_marks_in_flight_dispatch_uncertain(
     result = {}
 
     def run_apply():
-        result.update(manager.apply(home.id, {"recovery_wait_s": 0}))
+        result.update(_phase2c_bound_manager_apply(manager, home.id, {"recovery_wait_s": 0}))
 
     thread = threading.Thread(target=run_apply)
     thread.start()
@@ -738,3 +737,91 @@ def test_shutdown_drain_timeout_marks_in_flight_dispatch_uncertain(
     with manager._lock:
         uncertain = manager._uncertain_writes(manager._sessions[home.id])
     assert any(item.get("register_address") == 0x1110 for item in uncertain)
+
+def test_apply_requires_exact_device_session_and_review_binding(tmp_path):
+    service = _two_device_service(tmp_path)
+    app = service["app"]
+    manager = service["manager"]
+    home, lab = service["home"], service["lab"]
+    started = _start_mode_apply(service, home)
+    session_id = started["session"]["session_id"]
+    with manager._lock:
+        session = manager._sessions[home.id]
+        review_id = session["last_review"]["review_id"]
+        assert session["last_review"]["session_id"] == session_id
+        assert session["last_review"]["device_id"] == home.id
+    apply_path = f"/api/v1/ems/devices/{home.id}/control/apply"
+    missing_cases = [
+        ({}, "expected_review_id"),
+        ({"expected_session_id": session_id}, "expected_review_id"),
+        ({"expected_review_id": review_id}, "expected_session_id"),
+        ({"expected_review_id": "wrong-review",
+          "expected_session_id": session_id}, "Session or review changed"),
+        ({"expected_review_id": review_id,
+          "expected_session_id": "wrong-session"}, "Session or review changed"),
+        ({"expected_review_id": review_id,
+          "expected_session_id": session_id,
+          "expected_device_id": lab.id}, "selected device"),
+    ]
+
+    async def run():
+        async with TestClient(TestServer(app)) as client:
+            for body, detail in missing_cases:
+                refused = await (await client.post(apply_path, json=body)).json()
+                assert refused["request_status"] == "failure", refused
+                assert refused["status"] == "REFUSED_REVIEW_SESSION_BINDING_INVALID"
+                assert refused["error_category"] == "review_changed"
+                assert refused["physical_transmission"] is False
+                assert refused["executed"] is False
+                assert any(detail in str(item.get("detail") or "")
+                           for item in refused.get("blockers") or []), refused
+                assert service["home_client"].writes == []
+            applied = await (await client.post(apply_path, json={
+                "expected_review_id": review_id,
+                "expected_session_id": session_id,
+                "expected_device_id": home.id,
+            })).json()
+            assert applied["request_status"] == "success", applied
+            assert applied["physical_transmission"] is True
+            assert service["home_client"].writes == [(0x1110, [3])]
+
+    asyncio.run(run())
+
+
+async def _phase2c_bound_apply_post(client, device_id, payload=None):
+    """Test-only legacy request adapter; the server still requires real binding."""
+    state = await (await client.get(
+        f"/api/v1/ems/devices/{device_id}/control")).json()
+    session = state.get("session") or {}
+    review = session.get("last_review") or {}
+    if not review.get("review_id"):
+        reviewed = await client.post(
+            f"/api/v1/ems/devices/{device_id}/control/review", json={})
+        if reviewed.status == 200:
+            data = await reviewed.json()
+            if isinstance(data.get("state"), dict):
+                state = data["state"]
+            review = data.get("review") or review
+            session = state.get("session") or session
+    body = dict(payload or {})
+    body.setdefault("expected_device_id", device_id)
+    body.setdefault("expected_review_id", review.get("review_id"))
+    body.setdefault("expected_session_id", session.get("session_id"))
+    return await client.post(
+        f"/api/v1/ems/devices/{device_id}/control/apply", json=body)
+
+def _phase2c_bound_manager_apply(manager, device_id, payload=None):
+    """Test-only legacy direct adapter; the server still requires real binding."""
+    with manager._lock:
+        session = manager._sessions.get(device_id)
+        session_id = session.get("session_id") if session else None
+        review = ((session.get("last_review") or {}).get("review_id")
+                  if session else None)
+    if session_id and not review:
+        reviewed = manager.review(device_id, {})
+        review = (reviewed.get("review") or {}).get("review_id")
+    body = dict(payload or {})
+    body.setdefault("expected_device_id", device_id)
+    body.setdefault("expected_review_id", review)
+    body.setdefault("expected_session_id", session_id)
+    return manager.apply(device_id, body)

@@ -86,7 +86,7 @@ def test_backend_operator_budget_permission_and_states_are_authoritative(tmp_pat
         assert manager.propose(home.id, {
             "values": {"energy_storage_mode": 3}})["request_status"] == "success"
         assert manager.review(home.id, {})["request_status"] == "success"
-        mode_applied = manager.apply(home.id, {})
+        mode_applied = _phase2c_bound_manager_apply(manager, home.id, {})
         assert mode_applied["request_status"] == "success", mode_applied
         after_mode = manager.state(home.id)
         manual = _manual(after_mode)
@@ -103,7 +103,7 @@ def test_backend_operator_budget_permission_and_states_are_authoritative(tmp_pat
             "values": {"gdes_w": 0, "blo_w": 0, "bup_w": 120}},
         )["request_status"] == "success"
         assert manager.review(home.id, {})["request_status"] == "success"
-        schedule_applied = manager.apply(home.id, {})
+        schedule_applied = _phase2c_bound_manager_apply(manager, home.id, {})
         assert schedule_applied["request_status"] == "success", schedule_applied
         restoration_only = manager.state(home.id)
         manual = _manual(restoration_only)
@@ -127,7 +127,7 @@ def test_backend_operator_budget_permission_and_states_are_authoritative(tmp_pat
         assert manager.propose(home.id, {
             "values": {"energy_storage_mode": 0}})["request_status"] == "success"
         assert manager.review(home.id, {})["request_status"] == "success"
-        refused = manager.apply(home.id, {})
+        refused = _phase2c_bound_manager_apply(manager, home.id, {})
         assert refused["request_status"] == "failure"
         assert refused["status"] == "REFUSED_RESTORATION_BUDGET_RESERVED"
         assert refused["physical_transmission"] is False
@@ -671,3 +671,19 @@ def test_browser_operator_bar_compact_themes_widths_and_response(tmp_path):
                 browser.close()
     finally:
         service["stop"]()
+
+def _phase2c_bound_manager_apply(manager, device_id, payload=None):
+    """Test-only legacy direct adapter; the server still requires real binding."""
+    with manager._lock:
+        session = manager._sessions.get(device_id)
+        session_id = session.get("session_id") if session else None
+        review = ((session.get("last_review") or {}).get("review_id")
+                  if session else None)
+    if session_id and not review:
+        reviewed = manager.review(device_id, {})
+        review = (reviewed.get("review") or {}).get("review_id")
+    body = dict(payload or {})
+    body.setdefault("expected_device_id", device_id)
+    body.setdefault("expected_review_id", review)
+    body.setdefault("expected_session_id", session_id)
+    return manager.apply(device_id, body)

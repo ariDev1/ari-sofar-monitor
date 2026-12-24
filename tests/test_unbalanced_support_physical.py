@@ -1002,8 +1002,7 @@ def test_viewer_apply_and_restore_execute_only_exact_authorized_0x1038(tmp_path)
             assert proposed["request_status"] == "success"
             await client.post(f"/api/v1/ems/devices/{home.id}/control/review",
                               json={})
-            refused = await (await client.post(
-                f"/api/v1/ems/devices/{home.id}/control/apply", json={})).json()
+            refused = await (await _phase2c_bound_apply_post(client, home.id, {})).json()
             assert refused["request_status"] == "failure"
             assert refused["executed"] is False
             assert refused["physical_transmission"] is False
@@ -1019,8 +1018,7 @@ def test_viewer_apply_and_restore_execute_only_exact_authorized_0x1038(tmp_path)
             review = await (await client.post(
                 f"/api/v1/ems/devices/{home.id}/control/review", json={})).json()
             assert review["request_status"] == "success"
-            apply = await (await client.post(
-                f"/api/v1/ems/devices/{home.id}/control/apply", json={})).json()
+            apply = await (await _phase2c_bound_apply_post(client, home.id, {})).json()
             assert apply["request_status"] == "success", apply
             assert apply["status"] == "PHYSICAL_WRITE_ACKNOWLEDGED_AND_READBACK_VERIFIED"
             assert apply["executed"] is True and apply["physical_transmission"] is True
@@ -1078,8 +1076,7 @@ def test_viewer_without_authorization_remains_refused(tmp_path):
             assert session["request_status"] == "success"
             await client.post(f"/api/v1/ems/devices/{home.id}/control/propose",
                               json={"values": {"unbalanced_support": 0}})
-            apply = await (await client.post(
-                f"/api/v1/ems/devices/{home.id}/control/apply", json={})).json()
+            apply = await (await _phase2c_bound_apply_post(client, home.id, {})).json()
             assert apply["request_status"] == "failure"
             assert apply["physical_transmission"] is False
             assert apply["executed"] is False
@@ -1126,8 +1123,7 @@ def test_viewer_apply_and_restore_execute_only_exact_authorized_0x1110(tmp_path)
             review = await (await client.post(
                 f"/api/v1/ems/devices/{home.id}/control/review", json={})).json()
             assert review["review"]["physical_execution_available"] is False
-            refused = await (await client.post(
-                f"/api/v1/ems/devices/{home.id}/control/apply", json={})).json()
+            refused = await (await _phase2c_bound_apply_post(client, home.id, {})).json()
             assert refused["request_status"] == "failure"
             assert refused["executed"] is False
             assert refused["physical_transmission"] is False
@@ -1152,8 +1148,7 @@ def test_viewer_apply_and_restore_execute_only_exact_authorized_0x1110(tmp_path)
             assert command["command_type"] == "prepare_operating_mode_transition"
             assert command["register_address"] == 0x1110
             assert command["raw_encoded_words"] == [3]
-            apply_result = await (await client.post(
-                f"/api/v1/ems/devices/{home.id}/control/apply", json={})).json()
+            apply_result = await (await _phase2c_bound_apply_post(client, home.id, {})).json()
             assert apply_result["request_status"] == "success", apply_result
             assert apply_result["status"] == (
                 "PHYSICAL_WRITE_ACKNOWLEDGED_AND_READBACK_VERIFIED")
@@ -1315,8 +1310,7 @@ def test_restore_within_original_session_uses_last_verified_mode_not_original(tm
                               json={"values": {"energy_storage_mode": 3}})
             await client.post(f"/api/v1/ems/devices/{home.id}/control/review",
                               json={})
-            applied = await (await client.post(
-                f"/api/v1/ems/devices/{home.id}/control/apply", json={})).json()
+            applied = await (await _phase2c_bound_apply_post(client, home.id, {})).json()
             assert applied["request_status"] == "success", applied
             assert applied["readback"]["value"] == 3
             # Simulate the post-write acquisition persisting physical readback 3
@@ -1363,8 +1357,7 @@ def test_restore_blocks_unexpected_physical_mode_difference(tmp_path):
                               json={"values": {"energy_storage_mode": 3}})
             await client.post(f"/api/v1/ems/devices/{home.id}/control/review",
                               json={})
-            applied = await (await client.post(
-                f"/api/v1/ems/devices/{home.id}/control/apply", json={})).json()
+            applied = await (await _phase2c_bound_apply_post(client, home.id, {})).json()
             assert applied["request_status"] == "success", applied
             # Unexpected persisted physical difference: mode 1 is neither last
             # verified applied (3) nor restoration target (0).
@@ -1978,8 +1971,7 @@ def test_viewer_six_word_schedule_apply_observe_restore_preserves_original(tmp_p
                 json={"values": {"gdes_w": 0, "blo_w": 0, "bup_w": 100}})).json()
             assert proposed["request_status"] == "success"
             await client.post(f"/api/v1/ems/devices/{home.id}/control/review", json={})
-            refused_self_use = await (await client.post(
-                f"/api/v1/ems/devices/{home.id}/control/apply", json={})).json()
+            refused_self_use = await (await _phase2c_bound_apply_post(client, home.id, {})).json()
             assert refused_self_use["request_status"] == "failure"
             assert refused_self_use["physical_transmission"] is False
             assert "passive_mode_required_for_schedule_write" in {
@@ -2008,8 +2000,7 @@ def test_viewer_six_word_schedule_apply_observe_restore_preserves_original(tmp_p
             assert [item["command_type"] for item in
                     review_mode["review"]["commands"]] == [
                 "prepare_operating_mode_transition"]
-            apply_mode = await (await client.post(
-                f"/api/v1/ems/devices/{home.id}/control/apply", json={})).json()
+            apply_mode = await (await _phase2c_bound_apply_post(client, home.id, {})).json()
             assert apply_mode["request_status"] == "success", apply_mode
             assert apply_mode["readback"]["value"] == 3
             assert apply_mode["telemetry_refresh"]["requested"] is True
@@ -2088,8 +2079,7 @@ def test_viewer_six_word_schedule_apply_observe_restore_preserves_original(tmp_p
             assert six["raw_encoded_words"] == [0, 0, 0, 0, 0, 100]
             assert "reviewed six-word" in six["firmware_write_applicability"]
             assert ten["executable"] is False
-            apply_sched = await (await client.post(
-                f"/api/v1/ems/devices/{home.id}/control/apply", json={})).json()
+            apply_sched = await (await _phase2c_bound_apply_post(client, home.id, {})).json()
             assert apply_sched["request_status"] == "success", apply_sched
             assert apply_sched["status"] == (
                 "PHYSICAL_WRITE_ACKNOWLEDGED_AND_READBACK_VERIFIED")
@@ -2258,8 +2248,7 @@ def test_schedule_write_failure_in_passive_restores_self_use_and_keeps_schedule(
             await client.post(f"/api/v1/ems/devices/{home.id}/control/propose",
                               json={"values": {"energy_storage_mode": 3}})
             await client.post(f"/api/v1/ems/devices/{home.id}/control/review", json={})
-            apply_mode = await (await client.post(
-                f"/api/v1/ems/devices/{home.id}/control/apply", json={})).json()
+            apply_mode = await (await _phase2c_bound_apply_post(client, home.id, {})).json()
             assert apply_mode["request_status"] == "success"
             # Schedule write fails with exception; no retry; schedule unchanged.
             fake_client.fail_schedule = True
@@ -2267,8 +2256,7 @@ def test_schedule_write_failure_in_passive_restores_self_use_and_keeps_schedule(
                               json={"values": {"gdes_w": 0, "blo_w": 0,
                                                "bup_w": 100}})
             await client.post(f"/api/v1/ems/devices/{home.id}/control/review", json={})
-            failed = await (await client.post(
-                f"/api/v1/ems/devices/{home.id}/control/apply", json={})).json()
+            failed = await (await _phase2c_bound_apply_post(client, home.id, {})).json()
             assert failed["request_status"] == "failure"
             assert failed["error_category"] == "modbus_exception"
             assert failed["status"] == "PHYSICAL_WRITE_FAILED"
@@ -2349,8 +2337,7 @@ def test_restore_recovery_waits_only_for_fresh_telemetry_and_never_bypasses(tmp_
             await client.post(f"/api/v1/ems/devices/{home.id}/control/propose",
                               json={"values": {"energy_storage_mode": 3}})
             await client.post(f"/api/v1/ems/devices/{home.id}/control/review", json={})
-            apply_result = await (await client.post(
-                f"/api/v1/ems/devices/{home.id}/control/apply", json={})).json()
+            apply_result = await (await _phase2c_bound_apply_post(client, home.id, {})).json()
             assert apply_result["request_status"] == "success"
             assert fake_client.writes == [3]
             restore = await (await client.post(
@@ -2382,9 +2369,7 @@ def test_restore_recovery_waits_only_for_fresh_telemetry_and_never_bypasses(tmp_
                               json={"operator": "test-op"})
             await client.post(f"/api/v1/ems/devices/{home.id}/control/propose",
                               json={"values": {"energy_storage_mode": 0}})
-            refused = await (await client.post(
-                f"/api/v1/ems/devices/{home.id}/control/apply",
-                json={"recovery_wait_s": 1})).json()
+            refused = await (await _phase2c_bound_apply_post(client, home.id, {"recovery_wait_s": 1})).json()
             assert refused["request_status"] == "failure"
             assert refused["physical_transmission"] is False
             assert fake_client.writes == [3, 0]
@@ -2569,7 +2554,7 @@ def test_control_state_is_not_blocked_by_command_refresh_wait(tmp_path):
     result = {}
 
     def run_apply():
-        result["outcome"] = manager.apply(home.id, {})
+        result["outcome"] = _phase2c_bound_manager_apply(manager, home.id, {})
 
     worker = threading.Thread(target=run_apply, daemon=True)
     worker.start()
@@ -2775,16 +2760,14 @@ def test_manual_research_control_state_envelope_energy_and_change_markers(tmp_pa
                 json={"values": {"energy_storage_mode": 3}})).json()
             assert proposed["request_status"] == "success"
             await client.post(f"/api/v1/ems/devices/{home.id}/control/review", json={})
-            mode_apply = await (await client.post(
-                f"/api/v1/ems/devices/{home.id}/control/apply", json={})).json()
+            mode_apply = await (await _phase2c_bound_apply_post(client, home.id, {})).json()
             assert mode_apply["request_status"] == "success", mode_apply
             proposed = await (await client.post(
                 f"/api/v1/ems/devices/{home.id}/control/propose",
                 json={"values": {"gdes_w": 0, "blo_w": 0, "bup_w": 120}})).json()
             assert proposed["request_status"] == "success"
             await client.post(f"/api/v1/ems/devices/{home.id}/control/review", json={})
-            sched_apply = await (await client.post(
-                f"/api/v1/ems/devices/{home.id}/control/apply", json={})).json()
+            sched_apply = await (await _phase2c_bound_apply_post(client, home.id, {})).json()
             assert sched_apply["request_status"] == "success", sched_apply
             state = await (await client.get(
                 f"/api/v1/ems/devices/{home.id}/control")).json()
@@ -2939,8 +2922,7 @@ def test_expanded_gdes_blo_bup_scope_apply_restore_simulated(tmp_path):
                 json={"values": {"energy_storage_mode": 3}})).json()
             assert proposed["request_status"] == "success"
             await client.post(f"/api/v1/ems/devices/{home.id}/control/review", json={})
-            applied_mode = await (await client.post(
-                f"/api/v1/ems/devices/{home.id}/control/apply", json={})).json()
+            applied_mode = await (await _phase2c_bound_apply_post(client, home.id, {})).json()
             assert applied_mode["request_status"] == "success", applied_mode
             # Signed bounds: negative Gdes/Blo proposals are accepted in bounds;
             # out-of-range values and Blo > Bup are rejected.
@@ -2994,8 +2976,7 @@ def test_expanded_gdes_blo_bup_scope_apply_restore_simulated(tmp_path):
             assert schedule_command["raw_encoded_words"][:2] == [0xFFFF, 0xFE0C]
             _refresh_telemetry_timestamps(production, home.id)
             apply_started = time.perf_counter()
-            applied = await (await client.post(
-                f"/api/v1/ems/devices/{home.id}/control/apply", json={})).json()
+            applied = await (await _phase2c_bound_apply_post(client, home.id, {})).json()
             apply_elapsed = time.perf_counter() - apply_started
             assert apply_elapsed < 2.0, apply_elapsed
             assert applied["request_status"] == "success", applied
@@ -3200,9 +3181,7 @@ def test_operator_authorization_workflow_and_restored_finish_simulated(tmp_path)
                 await client.post(
                     f"/api/v1/ems/devices/{home.id}/control/review", json={})
                 _refresh_telemetry_timestamps(production, home.id)
-                applied = await (await client.post(
-                    f"/api/v1/ems/devices/{home.id}/control/apply",
-                    json={})).json()
+                applied = await (await _phase2c_bound_apply_post(client, home.id, {})).json()
                 assert applied["request_status"] == "success", applied
             assert fake_client.writes == [(0x1110, [3]), (0x1187, [0, 0, 0, 0, 0, 120])]
 
@@ -3672,9 +3651,7 @@ def test_apply_timing_breakdown_records_preflight_waits_review_write_readback_re
             assert review_timing["review_s"] >= 0
             assert review_timing["review_s"] <= review_elapsed + 0.05
             apply_started = time.perf_counter()
-            applied = await (await client.post(
-                f"/api/v1/ems/devices/{home.id}/control/apply",
-                json={})).json()
+            applied = await (await _phase2c_bound_apply_post(client, home.id, {})).json()
             apply_elapsed = time.perf_counter() - apply_started
             assert applied["request_status"] == "success", applied
             # Post-write refresh is asynchronous and does not block the response.
@@ -3777,9 +3754,7 @@ def test_unsupported_capability_blocker_fails_fast_without_refresh_retry(tmp_pat
             await client.post(
                 f"/api/v1/ems/devices/{home.id}/control/review", json={})
             started = time.perf_counter()
-            applied = await (await client.post(
-                f"/api/v1/ems/devices/{home.id}/control/apply",
-                json={"recovery_wait_s": 20})).json()
+            applied = await (await _phase2c_bound_apply_post(client, home.id, {"recovery_wait_s": 20})).json()
             elapsed = time.perf_counter() - started
             assert applied["request_status"] == "failure"
             assert applied["physical_transmission"] is False
@@ -3846,9 +3821,7 @@ def test_simulated_active_session_blo_100_bup_200_restore_preserves_protections(
                 json={})).json()
             assert review_mode["review"]["executable"] is True
             _refresh_telemetry_timestamps(production, home.id)
-            applied_mode = await (await client.post(
-                f"/api/v1/ems/devices/{home.id}/control/apply",
-                json={})).json()
+            applied_mode = await (await _phase2c_bound_apply_post(client, home.id, {})).json()
             assert applied_mode["request_status"] == "success", applied_mode
             assert fake_client.writes == [(0x1110, [3])]
             # Schedule Blo=100, Bup=200, Gdes=0 in Passive Mode.
@@ -3861,9 +3834,7 @@ def test_simulated_active_session_blo_100_bup_200_restore_preserves_protections(
                 json={})).json()
             assert review["review"]["executable"] is True
             _refresh_telemetry_timestamps(production, home.id)
-            applied = await (await client.post(
-                f"/api/v1/ems/devices/{home.id}/control/apply",
-                json={})).json()
+            applied = await (await _phase2c_bound_apply_post(client, home.id, {})).json()
             assert applied["request_status"] == "success", applied
             assert applied["readback"]["match"] is True
             assert applied["readback"]["decoded"] == {
@@ -3898,9 +3869,7 @@ def test_simulated_active_session_blo_100_bup_200_restore_preserves_protections(
                 json={"values": {"energy_storage_mode": 0}})
             await client.post(
                 f"/api/v1/ems/devices/{home.id}/control/review", json={})
-            refused = await (await client.post(
-                f"/api/v1/ems/devices/{home.id}/control/apply",
-                json={"recovery_wait_s": 1})).json()
+            refused = await (await _phase2c_bound_apply_post(client, home.id, {"recovery_wait_s": 1})).json()
             manager._physical_preflight = original_preflight
             assert refused["request_status"] == "failure"
             assert refused["physical_transmission"] is False
@@ -3917,8 +3886,7 @@ def test_simulated_active_session_blo_100_bup_200_restore_preserves_protections(
                                      timedelta(minutes=10)).isoformat()
             auth_path.write_text(json.dumps(expired))
             auth_path.chmod(0o600)
-            denied_apply = await (await client.post(
-                f"/api/v1/ems/devices/{home.id}/control/apply", json={})).json()
+            denied_apply = await (await _phase2c_bound_apply_post(client, home.id, {})).json()
             assert denied_apply["physical_transmission"] is False
             denied_restore = await (await client.post(
                 f"/api/v1/ems/devices/{home.id}/control/restore",
@@ -3959,8 +3927,7 @@ def test_simulated_active_session_blo_100_bup_200_restore_preserves_protections(
             assert current_auth["recovery_original"] == {
                 "energy_storage_mode": 0, "gdes_w": 0,
                 "blo_w": 0, "bup_w": 0}
-            blocked_experiment = await (await client.post(
-                f"/api/v1/ems/devices/{home.id}/control/apply", json={})).json()
+            blocked_experiment = await (await _phase2c_bound_apply_post(client, home.id, {})).json()
             assert blocked_experiment["error_category"] == "restoration_only_authorization"
             assert blocked_experiment["physical_transmission"] is False
             with manager._lock:
@@ -4212,7 +4179,7 @@ def test_dispatch_revalidation_refuses_authorization_mutated_during_preflight(
         return result
 
     manager._physical_preflight = slow_preflight
-    outcome = manager.apply(home.id, {"recovery_wait_s": 0})
+    outcome = _phase2c_bound_manager_apply(manager, home.id, {"recovery_wait_s": 0})
     assert mutated["done"] is True
     assert outcome["request_status"] == "failure", outcome
     assert outcome["status"] == "REFUSED_AUTHORIZATION_INVALID"
@@ -4275,7 +4242,7 @@ def test_dispatch_revalidation_uses_fresh_session_state_and_reserve(
         return result
 
     manager._physical_preflight = slow_preflight
-    outcome = manager.apply(home.id, {"recovery_wait_s": 0})
+    outcome = _phase2c_bound_manager_apply(manager, home.id, {"recovery_wait_s": 0})
     assert mutated["done"] is True
     assert outcome["request_status"] == "failure", outcome
     assert outcome["executed"] is False
@@ -4309,7 +4276,7 @@ def test_dispatch_revalidation_checks_fresh_command_budget_during_restore(
     home = service["home"]
     fake_client = service["fake_client"]
     _prepare_mode_apply_for_dispatch(service)
-    applied = manager.apply(home.id, {"recovery_wait_s": 0})
+    applied = _phase2c_bound_manager_apply(manager, home.id, {"recovery_wait_s": 0})
     assert applied["request_status"] == "success", applied
     assert fake_client.writes == [(0x1110, [3])]
     original_preflight = manager._physical_preflight
@@ -4357,8 +4324,7 @@ async def _apply_recovery_changes(client, home):
         assert reviewed["review"]["executable"] is True, reviewed
         _refresh_telemetry_timestamps(
             client.server.app[RUNTIME].queries.path, home.id)
-        applied = await (await client.post(
-            f"/api/v1/ems/devices/{home.id}/control/apply", json={})).json()
+        applied = await (await _phase2c_bound_apply_post(client, home.id, {})).json()
         assert applied["request_status"] == "success", applied
     return started
 
@@ -4405,8 +4371,7 @@ def test_expired_session_duration_stops_apply_but_restores_within_allowance(tmp_
                 f"/api/v1/ems/devices/{home.id}/control/review",
                 json={})).json()
             assert reviewed["review"]["executable"] is True, reviewed
-            refused_apply = await (await client.post(
-                f"/api/v1/ems/devices/{home.id}/control/apply", json={})).json()
+            refused_apply = await (await _phase2c_bound_apply_post(client, home.id, {})).json()
             assert refused_apply["status"] == "REFUSED_SESSION_DURATION_EXCEEDED"
             assert fake_client.writes == [
                 (0x1110, [3]), (0x1187, encode_passive_setpoints(0, 100, 200))]
@@ -4465,8 +4430,7 @@ def test_expired_authorization_requires_explicit_restoration_only_recovery(tmp_p
             current = json.loads(auth_path.read_text())
             assert current["max_commands"] == 2
             assert current["max_session_duration_s"] == 600
-            blocked = await (await client.post(
-                f"/api/v1/ems/devices/{home.id}/control/apply", json={})).json()
+            blocked = await (await _phase2c_bound_apply_post(client, home.id, {})).json()
             assert blocked["error_category"] == "restoration_only_authorization"
             _seed_zero_schedule(production, home.id, gdes=0, blo=100, bup=200)
             restored = await (await client.post(
@@ -4512,8 +4476,7 @@ def test_exhausted_experimental_budget_allows_fresh_restoration_only_grant(tmp_p
                 f"/api/v1/ems/devices/{home.id}/control/review",
                 json={})).json()
             assert reviewed["review"]["executable"] is True, reviewed
-            refused_apply = await (await client.post(
-                f"/api/v1/ems/devices/{home.id}/control/apply", json={})).json()
+            refused_apply = await (await _phase2c_bound_apply_post(client, home.id, {})).json()
             assert refused_apply["physical_transmission"] is False
             assert refused_apply["status"] in (
                 "REFUSED_COMMAND_BUDGET_EXHAUSTED",
@@ -4753,8 +4716,7 @@ def test_remote_power_block_apply_q_pf_import_restore_synthetic(tmp_path):
                 assert command["register_address"] == 0x1105
                 assert command["register_width"] == 5
                 assert command["raw_encoded_words"] == words
-                applied = await (await client.post(
-                    f"/api/v1/ems/devices/{home.id}/control/apply", json={})).json()
+                applied = await (await _phase2c_bound_apply_post(client, home.id, {})).json()
                 assert applied["request_status"] == "success", (label, applied)
                 assert applied["readback"]["match"] is True
                 assert applied["readback"]["decoded"] == values
@@ -4858,8 +4820,7 @@ async def _remote_apply(client, home, raw_q):
     reviewed = await (await client.post(
         f"/api/v1/ems/devices/{home.id}/control/review", json={})).json()
     assert reviewed["review"]["executable"] is True, reviewed
-    applied = await (await client.post(
-        f"/api/v1/ems/devices/{home.id}/control/apply", json={})).json()
+    applied = await (await _phase2c_bound_apply_post(client, home.id, {})).json()
     return applied
 
 
@@ -5046,9 +5007,7 @@ def test_remote_power_block_rejects_invalid_flags_inactive_changes_and_mode(tmp_
             assert inactive["request_status"] == "success", inactive
             await client.post(
                 f"/api/v1/ems/devices/{home.id}/control/review", json={})
-            refused_apply = await (await client.post(
-                f"/api/v1/ems/devices/{home.id}/control/apply",
-                json={"recovery_wait_s": 0})).json()
+            refused_apply = await (await _phase2c_bound_apply_post(client, home.id, {"recovery_wait_s": 0})).json()
             assert refused_apply["request_status"] == "failure"
             codes = {item["code"] for item in refused_apply["blockers"]}
             assert "inactive_active_limit_changed" in codes
@@ -5067,9 +5026,7 @@ def test_remote_power_block_rejects_invalid_flags_inactive_changes_and_mode(tmp_
                 json={"values": {"energy_storage_mode": 3}})
             await client.post(
                 f"/api/v1/ems/devices/{home.id}/control/review", json={})
-            mode_applied = await (await client.post(
-                f"/api/v1/ems/devices/{home.id}/control/apply",
-                json={"recovery_wait_s": 0})).json()
+            mode_applied = await (await _phase2c_bound_apply_post(client, home.id, {"recovery_wait_s": 0})).json()
             assert mode_applied["request_status"] == "success", mode_applied
             _seed_energy_storage_mode(production, home.id, 3)
             await client.post(
@@ -5077,9 +5034,7 @@ def test_remote_power_block_rejects_invalid_flags_inactive_changes_and_mode(tmp_
                 json={"values": {**base}})
             await client.post(
                 f"/api/v1/ems/devices/{home.id}/control/review", json={})
-            passive_refused = await (await client.post(
-                f"/api/v1/ems/devices/{home.id}/control/apply",
-                json={"recovery_wait_s": 0})).json()
+            passive_refused = await (await _phase2c_bound_apply_post(client, home.id, {"recovery_wait_s": 0})).json()
             assert passive_refused["request_status"] == "failure"
             assert "operating_mode_outside_command_scope" in {
                 item["code"] for item in passive_refused["blockers"]}
@@ -5158,8 +5113,7 @@ def test_remote_power_block_restore_only_renewal_preserves_remote_scope(tmp_path
                 json={"values": values})
             await client.post(
                 f"/api/v1/ems/devices/{home.id}/control/review", json={})
-            applied = await (await client.post(
-                f"/api/v1/ems/devices/{home.id}/control/apply", json={})).json()
+            applied = await (await _phase2c_bound_apply_post(client, home.id, {})).json()
             assert applied["request_status"] == "success", applied
             expired = json.loads(auth_path.read_text())
             expired["issued_at"] = (datetime.now(timezone.utc) -
@@ -5196,9 +5150,7 @@ def test_remote_power_block_restore_only_renewal_preserves_remote_scope(tmp_path
                 "active_import_limit_raw": [1000, 1000],
                 "reactive_power_setpoint_raw": [0, 0],
                 "power_factor_setpoint_raw": [100, 100]}
-            blocked = await (await client.post(
-                f"/api/v1/ems/devices/{home.id}/control/apply",
-                json={})).json()
+            blocked = await (await _phase2c_bound_apply_post(client, home.id, {})).json()
             assert blocked["error_category"] == "restoration_only_authorization"
             restored = await (await client.post(
                 f"/api/v1/ems/devices/{home.id}/control/restore",
@@ -5257,9 +5209,7 @@ def test_stale_numeric_battery_limits_trigger_refresh_and_block_schedule_write(t
                                 (stale, stale))
                     finally:
                         store.close()
-                applied = await (await client.post(
-                    f"/api/v1/ems/devices/{home.id}/control/apply",
-                    json={"recovery_wait_s": 0})).json()
+                applied = await (await _phase2c_bound_apply_post(client, home.id, {"recovery_wait_s": 0})).json()
                 if "energy_storage_mode" in values:
                     assert applied["request_status"] == "success", applied
                 else:
@@ -5762,8 +5712,7 @@ def test_simplified_authorization_long_session_derived_validity_and_expiry_bound
                 json={"values": {"energy_storage_mode": 3}})
             await client.post(
                 f"/api/v1/ems/devices/{home.id}/control/review", json={})
-            applied = await (await client.post(
-                f"/api/v1/ems/devices/{home.id}/control/apply", json={})).json()
+            applied = await (await _phase2c_bound_apply_post(client, home.id, {})).json()
             assert applied["request_status"] == "success", applied
             assert fake_client.writes == [(0x1110, [3])]
 
@@ -5778,8 +5727,7 @@ def test_simplified_authorization_long_session_derived_validity_and_expiry_bound
             reviewed = await (await client.post(
                 f"/api/v1/ems/devices/{home.id}/control/review", json={})).json()
             assert reviewed["review"]["executable"] is True, reviewed
-            reserved = await (await client.post(
-                f"/api/v1/ems/devices/{home.id}/control/apply", json={})).json()
+            reserved = await (await _phase2c_bound_apply_post(client, home.id, {})).json()
             assert reserved["status"] == "REFUSED_RESTORATION_TIME_RESERVED"
             assert reserved["physical_transmission"] is False
             assert fake_client.writes == [(0x1110, [3])]
@@ -5789,8 +5737,7 @@ def test_simplified_authorization_long_session_derived_validity_and_expiry_bound
             with manager._lock:
                 manager._sessions[home.id]["physical_execution"]["started_at"] = (
                     datetime.now(timezone.utc) - timedelta(seconds=10820)).isoformat()
-            expired_apply = await (await client.post(
-                f"/api/v1/ems/devices/{home.id}/control/apply", json={})).json()
+            expired_apply = await (await _phase2c_bound_apply_post(client, home.id, {})).json()
             assert expired_apply["status"] == "REFUSED_SESSION_DURATION_EXCEEDED"
             expired_state = await (await client.get(
                 f"/api/v1/ems/devices/{home.id}/control")).json()
@@ -5883,8 +5830,7 @@ def test_extended_ten_word_passive_schedule_apply_restore_synthetic(tmp_path):
             review_mode = await (await client.post(
                 f"/api/v1/ems/devices/{home.id}/control/review", json={})).json()
             assert review_mode["review"]["executable"] is True, review_mode
-            applied_mode = await (await client.post(
-                f"/api/v1/ems/devices/{home.id}/control/apply", json={})).json()
+            applied_mode = await (await _phase2c_bound_apply_post(client, home.id, {})).json()
             assert applied_mode["request_status"] == "success", applied_mode
             values = {
                 "gdes_w": 0, "blo_w": 100, "bup_w": 100,
@@ -5903,8 +5849,7 @@ def test_extended_ten_word_passive_schedule_apply_restore_synthetic(tmp_path):
             assert command["register_width"] == 10
             assert command["raw_encoded_words"] == encode_passive_scheduling(
                 0, 100, 100, -100, 200)
-            applied = await (await client.post(
-                f"/api/v1/ems/devices/{home.id}/control/apply", json={})).json()
+            applied = await (await _phase2c_bound_apply_post(client, home.id, {})).json()
             assert applied["request_status"] == "success", applied
             assert applied["readback"]["register_width"] == 10
             assert applied["readback"]["decoded"] == values
@@ -6236,8 +6181,7 @@ def test_authorization_contract_capabilities_legacy_false_true_and_restoration_o
             reviewed = await (await client.post(
                 f"/api/v1/ems/devices/{home.id}/control/review", json={})).json()
             assert reviewed["review"]["executable"] is True, reviewed
-            applied = await (await client.post(
-                f"/api/v1/ems/devices/{home.id}/control/apply", json={})).json()
+            applied = await (await _phase2c_bound_apply_post(client, home.id, {})).json()
             assert applied["request_status"] == "success", applied
             expired = json.loads(auth_path.read_text())
             expired["issued_at"] = (
@@ -6742,8 +6686,7 @@ def test_feed_in_limit_apply_and_exact_restore_synthetic(tmp_path):
             assert command["register_address"] == 0x1023
             assert command["register_width"] == 2
             assert command["raw_encoded_words"] == [1, 2]
-            applied = await (await client.post(
-                f"/api/v1/ems/devices/{home.id}/control/apply", json={})).json()
+            applied = await (await _phase2c_bound_apply_post(client, home.id, {})).json()
             assert applied["request_status"] == "success", applied
             assert applied["readback"]["match"] is True
             assert applied["readback"]["decoded"] == {
@@ -6825,8 +6768,7 @@ def test_recovery_capture_update_is_durable_and_reports_failure(
 
             imported_os = os
             monkeypatch.setattr(imported_os, "replace", fail_capture_replace)
-            applied = await (await client.post(
-                f"/api/v1/ems/devices/{home.id}/control/apply", json={})).json()
+            applied = await (await _phase2c_bound_apply_post(client, home.id, {})).json()
             assert applied["request_status"] == "success", applied
             assert applied["readback"]["match"] is True
             assert failed_replacements
@@ -6926,8 +6868,7 @@ def test_feed_in_limit_rejects_non_feed_changes_and_bad_power(tmp_path):
                                  "feed_in_power_limit_w": 200}})
             await client.post(
                 f"/api/v1/ems/devices/{home.id}/control/review", json={})
-            refused = await (await client.post(
-                f"/api/v1/ems/devices/{home.id}/control/apply", json={})).json()
+            refused = await (await _phase2c_bound_apply_post(client, home.id, {})).json()
             assert refused["request_status"] == "failure"
             assert refused["physical_transmission"] is False
             assert fake_client.writes == []
@@ -6997,9 +6938,7 @@ def test_feed_in_limit_authorization_opt_in_and_restore_only_renewal(tmp_path):
                 f"/api/v1/ems/devices/{home.id}/control/review",
                 json={})).json()
             assert reviewed["review"]["executable"] is True, reviewed
-            applied = await (await client.post(
-                f"/api/v1/ems/devices/{home.id}/control/apply",
-                json={})).json()
+            applied = await (await _phase2c_bound_apply_post(client, home.id, {})).json()
             assert applied["request_status"] == "success", applied
             assert fake_client.writes == [(0x1023, [1, 1])]
             expired = json.loads(auth_path.read_text())
@@ -7193,9 +7132,7 @@ def test_remote_on_off_apply_exact_restore_and_audit_synthetic(tmp_path):
             assert command["register_address"] == 0x1104
             assert command["register_width"] == 1
             assert command["raw_encoded_words"] == [0]
-            applied = await (await client.post(
-                f"/api/v1/ems/devices/{home.id}/control/apply",
-                json={"recovery_wait_s": 0})).json()
+            applied = await (await _phase2c_bound_apply_post(client, home.id, {"recovery_wait_s": 0})).json()
             assert applied["request_status"] == "success", applied
             assert applied["result_classification"] == "verified_readback"
             assert applied["readback"]["value"] == 0
@@ -7342,9 +7279,7 @@ def test_remote_on_off_authorization_opt_in_restore_only_and_gateway_gate(
                 f"/api/v1/ems/devices/{home.id}/control/review",
                 json={})).json()
             assert reviewed["review"]["executable"] is True, reviewed
-            applied = await (await client.post(
-                f"/api/v1/ems/devices/{home.id}/control/apply",
-                json={"recovery_wait_s": 0})).json()
+            applied = await (await _phase2c_bound_apply_post(client, home.id, {"recovery_wait_s": 0})).json()
             assert applied["request_status"] == "success", applied
             assert fake_client.writes == [(0x1104, [0])]
             expired = json.loads(auth_path.read_text())
@@ -7417,9 +7352,7 @@ def test_remote_on_off_refused_in_unverified_mode_and_non_command_change(
             assert proposed["request_status"] == "success", proposed
             await client.post(
                 f"/api/v1/ems/devices/{home.id}/control/review", json={})
-            refused = await (await client.post(
-                f"/api/v1/ems/devices/{home.id}/control/apply",
-                json={"recovery_wait_s": 0})).json()
+            refused = await (await _phase2c_bound_apply_post(client, home.id, {"recovery_wait_s": 0})).json()
             assert refused["request_status"] == "failure"
             codes = {item["code"] for item in refused["blockers"]}
             assert "operating_mode_applicability_not_verified" in codes
@@ -7583,9 +7516,7 @@ def test_remote_on_off_viewer_restore_from_operational_stop_non_state2(
             assert proposed["request_status"] == "success", proposed
             await client.post(
                 f"/api/v1/ems/devices/{home.id}/control/review", json={})
-            applied = await (await client.post(
-                f"/api/v1/ems/devices/{home.id}/control/apply",
-                json={"recovery_wait_s": 0})).json()
+            applied = await (await _phase2c_bound_apply_post(client, home.id, {"recovery_wait_s": 0})).json()
             assert applied["request_status"] == "success", applied
             assert fake_client.writes == [(0x1104, [0])]
 
@@ -7758,9 +7689,7 @@ def test_gateway_probe_timeout_does_not_bypass_physical_restoration(tmp_path):
             assert proposed["request_status"] == "success", proposed
             await client.post(
                 f"/api/v1/ems/devices/{home.id}/control/review", json={})
-            applied = await (await client.post(
-                f"/api/v1/ems/devices/{home.id}/control/apply",
-                json={"recovery_wait_s": 0})).json()
+            applied = await (await _phase2c_bound_apply_post(client, home.id, {"recovery_wait_s": 0})).json()
             assert applied["request_status"] == "success", applied
             assert fake_client.writes == [(0x1104, [0])]
 
@@ -7958,3 +7887,41 @@ def test_remote_on_off_gateway_command_path_simulated_hardware(tmp_path):
         thread.join(5)
         loop.run_until_complete(ready["runner"].close())
         loop.close()
+
+async def _phase2c_bound_apply_post(client, device_id, payload=None):
+    """Test-only legacy request adapter; the server still requires real binding."""
+    state = await (await client.get(
+        f"/api/v1/ems/devices/{device_id}/control")).json()
+    session = state.get("session") or {}
+    review = session.get("last_review") or {}
+    if not review.get("review_id"):
+        reviewed = await client.post(
+            f"/api/v1/ems/devices/{device_id}/control/review", json={})
+        if reviewed.status == 200:
+            data = await reviewed.json()
+            if isinstance(data.get("state"), dict):
+                state = data["state"]
+            review = data.get("review") or review
+            session = state.get("session") or session
+    body = dict(payload or {})
+    body.setdefault("expected_device_id", device_id)
+    body.setdefault("expected_review_id", review.get("review_id"))
+    body.setdefault("expected_session_id", session.get("session_id"))
+    return await client.post(
+        f"/api/v1/ems/devices/{device_id}/control/apply", json=body)
+
+def _phase2c_bound_manager_apply(manager, device_id, payload=None):
+    """Test-only legacy direct adapter; the server still requires real binding."""
+    with manager._lock:
+        session = manager._sessions.get(device_id)
+        session_id = session.get("session_id") if session else None
+        review = ((session.get("last_review") or {}).get("review_id")
+                  if session else None)
+    if session_id and not review:
+        reviewed = manager.review(device_id, {})
+        review = (reviewed.get("review") or {}).get("review_id")
+    body = dict(payload or {})
+    body.setdefault("expected_device_id", device_id)
+    body.setdefault("expected_review_id", review)
+    body.setdefault("expected_session_id", session_id)
+    return manager.apply(device_id, body)

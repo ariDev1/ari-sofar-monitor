@@ -197,9 +197,7 @@ def test_mode4_full_sequence_actual_virtual_serial_modbus_gateway_bench(tmp_path
                         json={})).json()
                     assert threshold_review["review"]["executable"] is True, (
                         threshold_review["review"]["non_executable_reasons"])
-                    threshold_applied = await (await client.post(
-                        f"/api/v1/ems/devices/{home.id}/control/apply",
-                        json={"recovery_wait_s": 0})).json()
+                    threshold_applied = await (await _phase2c_bound_apply_post(client, home.id, {"recovery_wait_s": 0})).json()
                     assert threshold_applied["request_status"] == "success", (
                         threshold_applied)
                     assert threshold_applied["readback"]["raw_words"] == [
@@ -223,9 +221,7 @@ def test_mode4_full_sequence_actual_virtual_serial_modbus_gateway_bench(tmp_path
                     assert mode_command["command_type"] == (
                         "prepare_operating_mode_transition")
                     assert mode_command["raw_encoded_words"] == [4]
-                    mode_applied = await (await client.post(
-                        f"/api/v1/ems/devices/{home.id}/control/apply",
-                        json={"recovery_wait_s": 0})).json()
+                    mode_applied = await (await _phase2c_bound_apply_post(client, home.id, {"recovery_wait_s": 0})).json()
                     assert mode_applied["request_status"] == "success", (
                         mode_applied)
                     assert mode_applied["readback"]["raw_words"] == [4]
@@ -408,9 +404,7 @@ def test_mode4_valid_original_class_b_incident_restore_retains_thresholds(
                             json={})).json()
                         assert reviewed["review"]["executable"] is True, (
                             label, reviewed["review"]["non_executable_reasons"])
-                        applied = await (await client.post(
-                            f"/api/v1/ems/devices/{home.id}/control/apply",
-                            json={"recovery_wait_s": 0})).json()
+                        applied = await (await _phase2c_bound_apply_post(client, home.id, {"recovery_wait_s": 0})).json()
                         assert applied["request_status"] == "success", (
                             label, applied)
                     assert bank.get_peak_shaving_thresholds() == (100, 300)
@@ -588,9 +582,7 @@ def test_peak_shaving_independent_threshold_edits_virtual_serial_gateway_bench(
                     assert command["command_type"] == PEAK_SHAVING_COMMAND_TYPE
                     assert command["register_width"] == 4
                     assert command["raw_encoded_words"] == [0, 100, 0, 200]
-                    applied = await (await client.post(
-                        f"/api/v1/ems/devices/{home.id}/control/apply",
-                        json={"recovery_wait_s": 0})).json()
+                    applied = await (await _phase2c_bound_apply_post(client, home.id, {"recovery_wait_s": 0})).json()
                     assert applied["request_status"] == "success", applied
                     assert applied["readback"]["raw_words"] == [0, 100, 0, 200]
                     assert applied["readback"]["match"] is True
@@ -614,9 +606,7 @@ def test_peak_shaving_independent_threshold_edits_virtual_serial_gateway_bench(
                         review["non_executable_reasons"])
                     command = review["commands"][0]
                     assert command["raw_encoded_words"] == [0, 100, 0, 300]
-                    applied = await (await client.post(
-                        f"/api/v1/ems/devices/{home.id}/control/apply",
-                        json={"recovery_wait_s": 0})).json()
+                    applied = await (await _phase2c_bound_apply_post(client, home.id, {"recovery_wait_s": 0})).json()
                     assert applied["request_status"] == "success", applied
                     assert applied["readback"]["raw_words"] == [0, 100, 0, 300]
                     assert applied["readback"]["decoded"] == {
@@ -636,9 +626,7 @@ def test_peak_shaving_independent_threshold_edits_virtual_serial_gateway_bench(
                         review["non_executable_reasons"])
                     assert review["commands"][0]["raw_encoded_words"] == [
                         0, 150, 0, 350]
-                    applied = await (await client.post(
-                        f"/api/v1/ems/devices/{home.id}/control/apply",
-                        json={"recovery_wait_s": 0})).json()
+                    applied = await (await _phase2c_bound_apply_post(client, home.id, {"recovery_wait_s": 0})).json()
                     assert applied["request_status"] == "success", applied
                     assert bank.get_peak_shaving_thresholds() == (150, 350)
                     threshold_writes = [
@@ -662,9 +650,7 @@ def test_peak_shaving_independent_threshold_edits_virtual_serial_gateway_bench(
                     assert reviewed["review"]["status"] == "no_changes"
                     assert reviewed["review"]["executable"] is False
                     assert reviewed["review"]["commands"] == []
-                    unchanged = await (await client.post(
-                        f"/api/v1/ems/devices/{home.id}/control/apply",
-                        json={"recovery_wait_s": 0})).json()
+                    unchanged = await (await _phase2c_bound_apply_post(client, home.id, {"recovery_wait_s": 0})).json()
                     assert unchanged["request_status"] == "failure"
                     assert unchanged["executed"] is False
                     assert unchanged["physical_transmission"] is False
@@ -680,9 +666,7 @@ def test_peak_shaving_independent_threshold_edits_virtual_serial_gateway_bench(
                     assert mixed_review["non_executable_reasons"] == [
                         "Proposal must contain exactly one reviewed command: "
                         "Passive schedule, operating mode, or Unbalanced Support."]
-                    mixed_apply = await (await client.post(
-                        f"/api/v1/ems/devices/{home.id}/control/apply",
-                        json={"recovery_wait_s": 0})).json()
+                    mixed_apply = await (await _phase2c_bound_apply_post(client, home.id, {"recovery_wait_s": 0})).json()
                     assert mixed_apply["request_status"] == "failure"
                     assert mixed_apply["physical_transmission"] is False
                     assert bank.get_peak_shaving_thresholds() == (150, 350)
@@ -704,9 +688,7 @@ def test_peak_shaving_independent_threshold_edits_virtual_serial_gateway_bench(
                         reviewed["review"]["non_executable_reasons"])
                     assert reviewed["review"]["commands"][0][
                         "raw_encoded_words"] == [4]
-                    mode_applied = await (await client.post(
-                        f"/api/v1/ems/devices/{home.id}/control/apply",
-                        json={"recovery_wait_s": 0})).json()
+                    mode_applied = await (await _phase2c_bound_apply_post(client, home.id, {"recovery_wait_s": 0})).json()
                     assert mode_applied["request_status"] == "success", (
                         mode_applied)
                     assert mode_applied["readback"]["raw_words"] == [4]
@@ -717,9 +699,7 @@ def test_peak_shaving_independent_threshold_edits_virtual_serial_gateway_bench(
                     # refused by preflight; no threshold write is transmitted.
                     proposed, reviewed = await propose_review_apply(
                         {"peak_shaving_threshold_1_w": 120}, "mode4-refuse")
-                    refused = await (await client.post(
-                        f"/api/v1/ems/devices/{home.id}/control/apply",
-                        json={"recovery_wait_s": 0})).json()
+                    refused = await (await _phase2c_bound_apply_post(client, home.id, {"recovery_wait_s": 0})).json()
                     assert refused["request_status"] == "failure"
                     assert refused["physical_transmission"] is False
                     assert "peak_shaving_thresholds_require_self_use_mode_order" in {
@@ -849,9 +829,7 @@ def test_standard_passive_virtual_serial_gateway_bench_without_peak_authorizatio
                         json={})).json()
                     assert reviewed["review"]["executable"] is True, (
                         reviewed["review"]["non_executable_reasons"])
-                    applied = await (await client.post(
-                        f"/api/v1/ems/devices/{home.id}/control/apply",
-                        json={"recovery_wait_s": 0})).json()
+                    applied = await (await _phase2c_bound_apply_post(client, home.id, {"recovery_wait_s": 0})).json()
                     assert applied["request_status"] == "success", applied
                     assert bank.get_u16(0x1110) == 3
                     assert bank.get_peak_shaving_thresholds() == (200, 200)
@@ -866,9 +844,7 @@ def test_standard_passive_virtual_serial_gateway_bench_without_peak_authorizatio
                         json={})).json()
                     assert reviewed["review"]["executable"] is True, (
                         reviewed["review"]["non_executable_reasons"])
-                    applied = await (await client.post(
-                        f"/api/v1/ems/devices/{home.id}/control/apply",
-                        json={"recovery_wait_s": 0})).json()
+                    applied = await (await _phase2c_bound_apply_post(client, home.id, {"recovery_wait_s": 0})).json()
                     assert applied["request_status"] == "success", applied
                     assert bank.read_words(0x1187, 6) == [
                         0xFFFF, 0xFF9C, 0, 100, 0, 400]
@@ -889,9 +865,7 @@ def test_standard_passive_virtual_serial_gateway_bench_without_peak_authorizatio
                     assert peak_review["non_executable_reasons"] == [
                         "Active authorization lacks the exact 0x1130/4 Peak "
                         "Shaving thresholds block scope."]
-                    refused = await (await client.post(
-                        f"/api/v1/ems/devices/{home.id}/control/apply",
-                        json={"recovery_wait_s": 0})).json()
+                    refused = await (await _phase2c_bound_apply_post(client, home.id, {"recovery_wait_s": 0})).json()
                     assert refused["request_status"] == "failure"
                     assert refused["physical_transmission"] is False
                     assert bank.get_peak_shaving_thresholds() == (200, 200)
@@ -1193,9 +1167,7 @@ def test_labor_mode4_mode_only_transitions_restore_preserves_thresholds_bench(
                             assert reviewed["review"]["executable"] is True, (
                                 label,
                                 reviewed["review"]["non_executable_reasons"])
-                            applied = await (await client.post(
-                                f"/api/v1/ems/devices/{lab.id}/control/apply",
-                                json={"recovery_wait_s": 0})).json()
+                            applied = await (await _phase2c_bound_apply_post(client, lab.id, {"recovery_wait_s": 0})).json()
                             assert applied["request_status"] == "success", (
                                 label, applied)
                             assert applied["readback"]["register_address"] == (
@@ -1265,3 +1237,25 @@ def test_labor_mode4_mode_only_transitions_restore_preserves_thresholds_bench(
             asyncio.run(run())
         finally:
             stop_gateway()
+
+async def _phase2c_bound_apply_post(client, device_id, payload=None):
+    """Test-only legacy request adapter; the server still requires real binding."""
+    state = await (await client.get(
+        f"/api/v1/ems/devices/{device_id}/control")).json()
+    session = state.get("session") or {}
+    review = session.get("last_review") or {}
+    if not review.get("review_id"):
+        reviewed = await client.post(
+            f"/api/v1/ems/devices/{device_id}/control/review", json={})
+        if reviewed.status == 200:
+            data = await reviewed.json()
+            if isinstance(data.get("state"), dict):
+                state = data["state"]
+            review = data.get("review") or review
+            session = state.get("session") or session
+    body = dict(payload or {})
+    body.setdefault("expected_device_id", device_id)
+    body.setdefault("expected_review_id", review.get("review_id"))
+    body.setdefault("expected_session_id", session.get("session_id"))
+    return await client.post(
+        f"/api/v1/ems/devices/{device_id}/control/apply", json=body)

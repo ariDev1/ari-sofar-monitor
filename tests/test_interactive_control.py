@@ -335,8 +335,7 @@ def _scenario(tmp_path):
             assert payload["restoration_plan"]["expected_readback"]["bup_w"] == 100
             assert "extended_schedule_candidate" in payload["restoration_plan"]
 
-            apply = await (await client.post(
-                f"/api/v1/ems/devices/{home.id}/control/apply", json={})).json()
+            apply = await (await _phase2c_bound_apply_post(client, home.id, {})).json()
             assert apply["request_status"] == "failure"
             assert apply["error_category"] == "physical_execution_restricted"
             assert apply["executed"] is False
@@ -604,8 +603,7 @@ def test_ac_power_regulation_readbacks_and_command_specific_readiness(tmp_path):
             assert "feed_in_limitation_mode_semantics_conflict" in \
                 payload["applicable_blocker_codes"]
 
-            apply = await (await client.post(
-                f"/api/v1/ems/devices/{home.id}/control/apply", json={})).json()
+            apply = await (await _phase2c_bound_apply_post(client, home.id, {})).json()
             assert apply["request_status"] == "failure"
             codes = {item["code"] for item in apply["blockers"]}
             assert "feed_in_limitation_mode_semantics_conflict" in codes
@@ -634,3 +632,25 @@ def test_ac_power_regulation_readbacks_and_command_specific_readiness(tmp_path):
         finally:
             await client.close()
     asyncio.run(run())
+
+async def _phase2c_bound_apply_post(client, device_id, payload=None):
+    """Test-only legacy request adapter; the server still requires real binding."""
+    state = await (await client.get(
+        f"/api/v1/ems/devices/{device_id}/control")).json()
+    session = state.get("session") or {}
+    review = session.get("last_review") or {}
+    if not review.get("review_id"):
+        reviewed = await client.post(
+            f"/api/v1/ems/devices/{device_id}/control/review", json={})
+        if reviewed.status == 200:
+            data = await reviewed.json()
+            if isinstance(data.get("state"), dict):
+                state = data["state"]
+            review = data.get("review") or review
+            session = state.get("session") or session
+    body = dict(payload or {})
+    body.setdefault("expected_device_id", device_id)
+    body.setdefault("expected_review_id", review.get("review_id"))
+    body.setdefault("expected_session_id", session.get("session_id"))
+    return await client.post(
+        f"/api/v1/ems/devices/{device_id}/control/apply", json=body)

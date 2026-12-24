@@ -189,9 +189,7 @@ def test_feed_in_limit_apply_is_refused_in_unverified_passive_mode(tmp_path):
             assert proposed["request_status"] == "success", proposed
             await client.post(
                 f"/api/v1/ems/devices/{home.id}/control/review", json={})
-            refused = await (await client.post(
-                f"/api/v1/ems/devices/{home.id}/control/apply",
-                json={"recovery_wait_s": 0})).json()
+            refused = await (await _phase2c_bound_apply_post(client, home.id, {"recovery_wait_s": 0})).json()
             assert refused["request_status"] == "failure"
             codes = {item["code"] for item in refused["blockers"]}
             assert "operating_mode_applicability_not_verified" in codes
@@ -268,3 +266,25 @@ def test_mode4_selection_and_persistent_threshold_authorization_are_independent(
         item for item in caps_threshold_only["functions"]
         if item["id"] == "peak_shaving_thresholds")
     assert threshold_only_fn["available"] is True
+
+async def _phase2c_bound_apply_post(client, device_id, payload=None):
+    """Test-only legacy request adapter; the server still requires real binding."""
+    state = await (await client.get(
+        f"/api/v1/ems/devices/{device_id}/control")).json()
+    session = state.get("session") or {}
+    review = session.get("last_review") or {}
+    if not review.get("review_id"):
+        reviewed = await client.post(
+            f"/api/v1/ems/devices/{device_id}/control/review", json={})
+        if reviewed.status == 200:
+            data = await reviewed.json()
+            if isinstance(data.get("state"), dict):
+                state = data["state"]
+            review = data.get("review") or review
+            session = state.get("session") or session
+    body = dict(payload or {})
+    body.setdefault("expected_device_id", device_id)
+    body.setdefault("expected_review_id", review.get("review_id"))
+    body.setdefault("expected_session_id", session.get("session_id"))
+    return await client.post(
+        f"/api/v1/ems/devices/{device_id}/control/apply", json=body)

@@ -115,8 +115,19 @@ export const interactiveControlPropose = (id, values, trace) =>
   postJson(`${controlPath(id)}/propose`, {values}, trace);
 export const interactiveControlReview = (id, trace) =>
   postJson(`${controlPath(id)}/review`, {}, trace);
-export const interactiveControlApply = (id, trace, guard = {}) =>
-  postJson(`${controlPath(id)}/apply`, guard, trace);
+export const interactiveControlApply = (id, trace, guard = {}) => {
+  if (!guard || typeof guard.expected_review_id !== "string" ||
+      !guard.expected_review_id.trim() ||
+      typeof guard.expected_session_id !== "string" ||
+      !guard.expected_session_id.trim()) {
+    throw new Error("Review and session binding are required before applying a physical command");
+  }
+  return postJson(`${controlPath(id)}/apply`, {
+    expected_device_id: id,
+    expected_review_id: guard.expected_review_id,
+    expected_session_id: guard.expected_session_id,
+  }, trace);
+};
 export const interactiveControlRestore = (id, trace) =>
   postJson(`${controlPath(id)}/restore`, {}, trace);
 export const interactiveControlEnd = (id, body = {}, trace) =>

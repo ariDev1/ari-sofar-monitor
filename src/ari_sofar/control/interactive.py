@@ -9282,6 +9282,8 @@ class InteractiveControlManager:
         review = {
             "review_id": str(uuid.uuid4()),
             "reviewed_at": iso_now(),
+            "session_id": session.get("session_id"),
+            "device_id": getattr(device, "id", None),
             "status": status,
             "feed_in_limit_gateway_capability": feed_in_gateway_capability,
             "remote_on_off_gateway_capability": remote_on_off_gateway_capability,
@@ -12386,23 +12388,54 @@ class InteractiveControlManager:
             if error is not None:
                 return {"request_status": "failure", "error_category": "session_or_control_error",
                         "error_message": str(error), "state": self.state(device_id)}
-            # A supervised multi-step client must never apply a different
-            # tab's replacement review. Compare under the same command lock
-            # as execution, before the ordinary fallback review path.
-            if isinstance(body, Mapping) and "expected_review_id" in body:
-                expected = body["expected_review_id"]
-                if (not expected or expected != (session.get("last_review") or {}).get("review_id")
-                        or body.get("expected_session_id") != session["session_id"]):
-                    return {"request_status": "failure", "physical_transmission": False,
-                            "error_category": "review_changed",
-                            "error_message": "Session or review changed. Review again.",
-                            "state": self.state(device_id)}
             if session.get("recovery_requires_reconciliation"):
                 return {"request_status": "failure",
                         "error_category": "recovered_session_restoration_only",
                         "physical_transmission": False,
                         "error_message": "Recovered session requires physical reconciliation; experimental Apply forbidden",
                         "state": self.state(device_id)}
+            # Every physical apply must carry the exact current session and
+            # reviewed-command identifiers. Never fall back to an unbound
+            # apply or a stale/missing review from another tab/device.
+            request_body = body if isinstance(body, Mapping) else {}
+            expected_review_id = request_body.get("expected_review_id")
+            expected_session_id = request_body.get("expected_session_id")
+            expected_device_id = request_body.get("expected_device_id")
+            current_review = session.get("last_review")
+            current_review = current_review if isinstance(current_review, Mapping) else {}
+            binding_error = None
+            if not isinstance(expected_review_id, str) or not expected_review_id.strip():
+                binding_error = "expected_review_id is required; review the current proposal before apply."
+            elif not isinstance(expected_session_id, str) or not expected_session_id.strip():
+                binding_error = "expected_session_id is required; review and apply within the active session."
+            elif expected_review_id != current_review.get("review_id"):
+                binding_error = "Session or review changed. Review again."
+            elif expected_session_id != session.get("session_id"):
+                binding_error = "Session or review changed. Review again."
+            elif (expected_device_id is not None and
+                  expected_device_id != device.id):
+                binding_error = "Reviewed command does not belong to the selected device."
+            elif (current_review.get("session_id") is not None and
+                  current_review.get("session_id") != session.get("session_id")) or (
+                    current_review.get("device_id") is not None and
+                    current_review.get("device_id") != device.id):
+                binding_error = "Session or review binding does not match the selected device."
+            if binding_error is not None:
+                return {
+                    "request_status": "failure",
+                    "status": "REFUSED_REVIEW_SESSION_BINDING_INVALID",
+                    "physical_transmission": False,
+                    "executed": False,
+                    "applied": False,
+                    "physical_write_authorized": False,
+                    "error_category": "review_changed",
+                    "error_message": binding_error,
+                    "blockers": [{
+                        "code": "review_session_binding_invalid",
+                        "detail": binding_error,
+                    }],
+                    "state": self.state(device_id),
+                }
             # Fresh command-specific telemetry is acquired inside the physical
             # command preflight loop. Do not issue a redundant full-plan
             # refresh here before evaluating readiness/review state.

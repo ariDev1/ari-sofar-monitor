@@ -640,9 +640,7 @@ def test_peak_shaving_viewer_gate_and_restoration_class_for_observed_zero(tmp_pa
             assert any("pending a separate documented operator decision" in reason
                        for reason in review["non_executable_reasons"])
             assert review["peak_shaving_gateway_capability"]["available"] is True
-            refused = await (await client.post(
-                f"/api/v1/ems/devices/{home.id}/control/apply",
-                json={"recovery_wait_s": 0})).json()
+            refused = await (await _phase2c_bound_apply_post(client, home.id, {"recovery_wait_s": 0})).json()
             assert refused["request_status"] == "failure"
             assert refused["physical_transmission"] is False
             assert fake.writes == []
@@ -686,9 +684,7 @@ def test_peak_shaving_enabled_synthetic_apply_readback_restore_audit(tmp_path):
             command = reviewed["review"]["commands"][0]
             assert command["command_type"] == PEAK_SHAVING_COMMAND_TYPE
             assert command["raw_encoded_words"] == [0, 510, 0, 610]
-            applied = await (await client.post(
-                f"/api/v1/ems/devices/{home.id}/control/apply",
-                json={"recovery_wait_s": 0})).json()
+            applied = await (await _phase2c_bound_apply_post(client, home.id, {"recovery_wait_s": 0})).json()
             assert applied["request_status"] == "success", applied
             assert applied["readback"]["match"] is True
             assert applied["readback"]["raw_words"] == [0, 510, 0, 610]
@@ -789,9 +785,7 @@ def test_peak_shaving_class_b_accepted_device_persistent_apply_mode_restore_audi
                 "restoration_classification", "").startswith("B_")
             assert "peak_shaving_class_b_restore_original_mode_retain_persistent_thresholds" in command.get(
                 "restrictions", [])
-            applied = await (await client.post(
-                f"/api/v1/ems/devices/{home.id}/control/apply",
-                json={"recovery_wait_s": 0})).json()
+            applied = await (await _phase2c_bound_apply_post(client, home.id, {"recovery_wait_s": 0})).json()
             assert applied["request_status"] == "success", applied
             assert applied["readback"]["raw_words"] == [0, 300, 0, 400]
             assert fake.writes == [(0x1130, [0, 300, 0, 400])]
@@ -808,9 +802,7 @@ def test_peak_shaving_class_b_accepted_device_persistent_apply_mode_restore_audi
             mode_command = mode_review["review"]["commands"][0]
             assert mode_command["command_type"] == "prepare_operating_mode_transition"
             assert mode_command["raw_encoded_words"] == [4]
-            mode_applied = await (await client.post(
-                f"/api/v1/ems/devices/{home.id}/control/apply",
-                json={"recovery_wait_s": 0})).json()
+            mode_applied = await (await _phase2c_bound_apply_post(client, home.id, {"recovery_wait_s": 0})).json()
             assert mode_applied["request_status"] == "success", mode_applied
             assert mode_applied["readback"]["raw_words"] == [4]
             assert mode_applied["readback"]["value"] == 4
@@ -989,9 +981,7 @@ def test_peak_shaving_mode4_failure_readback_mismatch_restore_retains_thresholds
                 f"/api/v1/ems/devices/{home.id}/control/propose",
                 json={"values": {"peak_shaving_threshold_1_w": 300,
                                  "peak_shaving_threshold_2_w": 400}})
-            applied = await (await client.post(
-                f"/api/v1/ems/devices/{home.id}/control/apply",
-                json={"recovery_wait_s": 0})).json()
+            applied = await (await _phase2c_bound_apply_post(client, home.id, {"recovery_wait_s": 0})).json()
             assert applied["request_status"] == "success", applied
             await client.post(
                 f"/api/v1/ems/devices/{home.id}/control/propose",
@@ -1000,9 +990,7 @@ def test_peak_shaving_mode4_failure_readback_mismatch_restore_retains_thresholds
                 f"/api/v1/ems/devices/{home.id}/control/review",
                 json={})).json()
             assert reviewed["review"]["executable"] is True, reviewed
-            failed = await (await client.post(
-                f"/api/v1/ems/devices/{home.id}/control/apply",
-                json={"recovery_wait_s": 0})).json()
+            failed = await (await _phase2c_bound_apply_post(client, home.id, {"recovery_wait_s": 0})).json()
             assert failed["request_status"] == "failure", failed
             assert failed["status"] == "PHYSICAL_READBACK_MISMATCH"
             assert failed["error_category"] == "readback_mismatch"
@@ -1292,16 +1280,12 @@ def test_peak_shaving_mode4_expired_authorization_and_restore_renewal_retains(
                 f"/api/v1/ems/devices/{home.id}/control/propose",
                 json={"values": {"peak_shaving_threshold_1_w": 300,
                                  "peak_shaving_threshold_2_w": 400}})
-            applied = await (await client.post(
-                f"/api/v1/ems/devices/{home.id}/control/apply",
-                json={"recovery_wait_s": 0})).json()
+            applied = await (await _phase2c_bound_apply_post(client, home.id, {"recovery_wait_s": 0})).json()
             assert applied["request_status"] == "success", applied
             await client.post(
                 f"/api/v1/ems/devices/{home.id}/control/propose",
                 json={"values": {"energy_storage_mode": 4}})
-            mode_applied = await (await client.post(
-                f"/api/v1/ems/devices/{home.id}/control/apply",
-                json={"recovery_wait_s": 0})).json()
+            mode_applied = await (await _phase2c_bound_apply_post(client, home.id, {"recovery_wait_s": 0})).json()
             assert mode_applied["request_status"] == "success", mode_applied
             assert mode_applied["readback"]["raw_words"] == [4]
             assert [item for item in fake.writes if item[0] == 0x1110] == [
@@ -1387,9 +1371,7 @@ def test_peak_shaving_zero_original_mode_order_and_uncertain_write_recovery(tmp_
             assert reviewed["review"]["executable"] is False
             assert any("outside manufacturer-safe" in reason.lower()
                        for reason in reviewed["review"]["non_executable_reasons"])
-            refused = await (await client.post(
-                f"/api/v1/ems/devices/{home.id}/control/apply",
-                json={"recovery_wait_s": 0})).json()
+            refused = await (await _phase2c_bound_apply_post(client, home.id, {"recovery_wait_s": 0})).json()
             assert refused["request_status"] == "failure"
             codes = {item["code"] for item in refused.get("blockers", [])}
             assert "peak_shaving_threshold_restoration_not_established" in codes
@@ -1422,9 +1404,7 @@ def test_peak_shaving_zero_original_mode_order_and_uncertain_write_recovery(tmp_
                                  "peak_shaving_threshold_2_w": 610}})
             await client.post(
                 f"/api/v1/ems/devices/{home2.id}/control/review", json={})
-            refused = await (await client.post(
-                f"/api/v1/ems/devices/{home2.id}/control/apply",
-                json={"recovery_wait_s": 0})).json()
+            refused = await (await _phase2c_bound_apply_post(client, home2.id, {"recovery_wait_s": 0})).json()
             assert refused["request_status"] == "failure"
             codes = {item["code"] for item in refused.get("blockers", [])}
             assert "peak_shaving_thresholds_require_self_use_mode_order" in codes
@@ -1459,9 +1439,7 @@ def test_peak_shaving_zero_original_mode_order_and_uncertain_write_recovery(tmp_
                                  "peak_shaving_threshold_2_w": 610}})
             await client.post(
                 f"/api/v1/ems/devices/{home3.id}/control/review", json={})
-            applied = await (await client.post(
-                f"/api/v1/ems/devices/{home3.id}/control/apply",
-                json={"recovery_wait_s": 0})).json()
+            applied = await (await _phase2c_bound_apply_post(client, home3.id, {"recovery_wait_s": 0})).json()
             assert applied["request_status"] == "failure"
             assert applied["error_category"] == "readback_mismatch"
             assert applied["no_automatic_retry"] is True
@@ -1516,9 +1494,7 @@ def test_peak_shaving_zero_original_mode_order_and_uncertain_write_recovery(tmp_
                                  "peak_shaving_threshold_2_w": 610}})
             await client.post(
                 f"/api/v1/ems/devices/{home4.id}/control/review", json={})
-            applied = await (await client.post(
-                f"/api/v1/ems/devices/{home4.id}/control/apply",
-                json={"recovery_wait_s": 0})).json()
+            applied = await (await _phase2c_bound_apply_post(client, home4.id, {"recovery_wait_s": 0})).json()
             assert applied["request_status"] == "failure"
             assert applied["outcome_unknown"] is True
             assert applied["no_automatic_retry"] is True
@@ -1656,9 +1632,7 @@ def test_peak_shaving_preflight_protections_mode_order_and_budget(tmp_path):
                                  "peak_shaving_threshold_2_w": 610}})
             await client.post(
                 f"/api/v1/ems/devices/{home_b.id}/control/review", json={})
-            refused = await (await client.post(
-                f"/api/v1/ems/devices/{home_b.id}/control/apply",
-                json={"recovery_wait_s": 0})).json()
+            refused = await (await _phase2c_bound_apply_post(client, home_b.id, {"recovery_wait_s": 0})).json()
             assert refused["request_status"] == "failure"
             assert refused["status"] == "REFUSED_RESTORATION_BUDGET_RESERVED"
             assert fake_b.writes == []
@@ -1714,9 +1688,7 @@ def test_peak_shaving_class_b_valid_original_thresholds_retained_across_sessions
             assert threshold_command["restoration_classification"].startswith("B_")
             assert threshold_command["restoration_action"][
                 "restoration_classification"].startswith("B_")
-            result = await (await client.post(
-                f"/api/v1/ems/devices/{home.id}/control/apply",
-                json={"recovery_wait_s": 0})).json()
+            result = await (await _phase2c_bound_apply_post(client, home.id, {"recovery_wait_s": 0})).json()
             assert result["request_status"] == "success", result
             assert fake.writes == [(0x1130, [0, 100, 0, 300])]
 
@@ -1725,9 +1697,7 @@ def test_peak_shaving_class_b_valid_original_thresholds_retained_across_sessions
                     f"/api/v1/ems/devices/{home.id}/control/propose",
                     json={"values": {"energy_storage_mode": mode}})).json()
                 assert proposed["request_status"] == "success", proposed
-                applied_mode = await (await client.post(
-                    f"/api/v1/ems/devices/{home.id}/control/apply",
-                    json={"recovery_wait_s": 0})).json()
+                applied_mode = await (await _phase2c_bound_apply_post(client, home.id, {"recovery_wait_s": 0})).json()
                 assert applied_mode["request_status"] == "success", applied_mode
 
             restored = await (await client.post(
@@ -1787,9 +1757,7 @@ def test_peak_shaving_class_b_valid_original_thresholds_retained_across_sessions
             await client.post(
                 f"/api/v1/ems/devices/{home.id}/control/propose",
                 json={"values": {"energy_storage_mode": 4}})
-            await client.post(
-                f"/api/v1/ems/devices/{home.id}/control/apply",
-                json={"recovery_wait_s": 0})
+            await _phase2c_bound_apply_post(client, home.id, {"recovery_wait_s": 0})
             second_restored = await (await client.post(
                 f"/api/v1/ems/devices/{home.id}/control/restore",
                 json={"recovery_wait_s": 0})).json()
@@ -1898,16 +1866,12 @@ def test_peak_shaving_explicit_a_without_persistent_selection_and_stale_mode_res
                 f"/api/v1/ems/devices/{home2.id}/control/propose",
                 json={"values": {"peak_shaving_threshold_1_w": 100,
                                  "peak_shaving_threshold_2_w": 300}})
-            applied = await (await client.post(
-                f"/api/v1/ems/devices/{home2.id}/control/apply",
-                json={"recovery_wait_s": 0})).json()
+            applied = await (await _phase2c_bound_apply_post(client, home2.id, {"recovery_wait_s": 0})).json()
             assert applied["request_status"] == "success", applied
             await client.post(
                 f"/api/v1/ems/devices/{home2.id}/control/propose",
                 json={"values": {"energy_storage_mode": 3}})
-            mode_applied = await (await client.post(
-                f"/api/v1/ems/devices/{home2.id}/control/apply",
-                json={"recovery_wait_s": 0})).json()
+            mode_applied = await (await _phase2c_bound_apply_post(client, home2.id, {"recovery_wait_s": 0})).json()
             assert mode_applied["request_status"] == "success", mode_applied
             # Insert an older delayed auxiliary telemetry row still reporting 3.
             _seed_energy_storage_mode(
@@ -2144,9 +2108,7 @@ def test_standard_passive_authorization_with_persistent_thresholds_and_stale_pea
             assert [item["command_type"] for item in
                     mode_review["review"]["commands"]] == [
                 "prepare_operating_mode_transition"]
-            applied = await (await client.post(
-                f"/api/v1/ems/devices/{home.id}/control/apply",
-                json={"recovery_wait_s": 0})).json()
+            applied = await (await _phase2c_bound_apply_post(client, home.id, {"recovery_wait_s": 0})).json()
             assert applied["request_status"] == "success", applied
             assert fake.writes[-1] == (0x1110, [3])
 
@@ -2163,9 +2125,7 @@ def test_standard_passive_authorization_with_persistent_thresholds_and_stale_pea
                 json={})).json()
             assert schedule_review["review"]["executable"] is True, (
                 schedule_review)
-            schedule_applied = await (await client.post(
-                f"/api/v1/ems/devices/{home.id}/control/apply",
-                json={"recovery_wait_s": 0})).json()
+            schedule_applied = await (await _phase2c_bound_apply_post(client, home.id, {"recovery_wait_s": 0})).json()
             assert schedule_applied["request_status"] == "success", (
                 schedule_applied)
             assert fake.registers[0x1110] == [3]
@@ -2367,9 +2327,7 @@ def test_ari_mode4_mode_only_authorization_transitions_without_threshold_writes(
                     json={})).json()
                 assert reviewed["review"]["executable"] is True, (
                     label, reviewed["review"]["non_executable_reasons"])
-                applied = await (await client.post(
-                    f"/api/v1/ems/devices/{home.id}/control/apply",
-                    json={"recovery_wait_s": 0})).json()
+                applied = await (await _phase2c_bound_apply_post(client, home.id, {"recovery_wait_s": 0})).json()
                 assert applied["request_status"] == "success", (label, applied)
             restored = await (await client.post(
                 f"/api/v1/ems/devices/{home.id}/control/restore",
@@ -2391,3 +2349,25 @@ def test_ari_mode4_mode_only_authorization_transitions_without_threshold_writes(
         finally:
             await client.close()
     asyncio.run(run())
+
+async def _phase2c_bound_apply_post(client, device_id, payload=None):
+    """Test-only legacy request adapter; the server still requires real binding."""
+    state = await (await client.get(
+        f"/api/v1/ems/devices/{device_id}/control")).json()
+    session = state.get("session") or {}
+    review = session.get("last_review") or {}
+    if not review.get("review_id"):
+        reviewed = await client.post(
+            f"/api/v1/ems/devices/{device_id}/control/review", json={})
+        if reviewed.status == 200:
+            data = await reviewed.json()
+            if isinstance(data.get("state"), dict):
+                state = data["state"]
+            review = data.get("review") or review
+            session = state.get("session") or session
+    body = dict(payload or {})
+    body.setdefault("expected_device_id", device_id)
+    body.setdefault("expected_review_id", review.get("review_id"))
+    body.setdefault("expected_session_id", session.get("session_id"))
+    return await client.post(
+        f"/api/v1/ems/devices/{device_id}/control/apply", json=body)
