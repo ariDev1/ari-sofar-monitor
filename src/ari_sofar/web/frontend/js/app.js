@@ -17,12 +17,14 @@ import {setupSystemLog} from "./system-log.js";
 import {setupControlExtensions} from "./control-extensions.js";
 const text = (id, value) => { document.getElementById(id).textContent = value ?? "—"; };
 const devices = new Map();
+const SOCKET_STALL_MS = 5000;
 let selected = null, generation = 0, socket = null, snapshot = null;
 let lastStatus = null;
 let refreshTimer = null, reconnectTimer = null;
 let lastRegistryRefresh = 0;
-let refreshBusy = false, refreshQueued = false, lastRefreshStarted = 0;
-let lastSocketMessageAt = 0;
+let refreshQueued = false, lastRefreshStarted = 0;
+let activeRefresh = null, refreshRequestId = 0;
+const socketDeviceMessageAt = new Map();
 let statusCache = {id: null, at: 0, value: null};
 const chipStatusAt = new Map();
 let acquisition = null;
@@ -141,15 +143,17 @@ function renderAcquisition(value) {
 }
 async function syncAcquisitionAfterControl(deviceId) {
   if (!deviceId || deviceId !== selected) return;
+  const token = generation;
   statusCache = {id: null, at: 0, value: null};
   chipStatusAt.delete(deviceId);
   try {
     const state = await acquisitionState(deviceId);
-    if (deviceId !== selected) return;
+    if (!current(deviceId, token)) return;
     renderAcquisition(state);
     if (lastStatus) lastStatus = {...lastStatus, acquisition: state};
   } catch (error) {
-    text("strip-state", `Acquisition state unavailable · ${error.message}`);
+    if (current(deviceId, token))
+      text("strip-state", `Acquisition state unavailable · ${error.message}`);
   }
 }
 
@@ -185,6 +189,8 @@ function startAcquisitionPoll() {
 }
 async function toggleAcquisition() {
   if (!selected || !acquisition) return;
+  const deviceId = selected;
+  const token = generation;
   const action = acquisition.actual === "paused" ? "resume" : "pause";
   const button = document.getElementById("acquisition-toggle");
   if (button) {
@@ -196,25 +202,27 @@ async function toggleAcquisition() {
   const prior = acquisition;
   acquisitionPending = true;
   try {
-    const state = await setAcquisition(selected, action);
+    const state = await setAcquisition(deviceId, action);
+    if (!current(deviceId, token)) return;
     text("strip-state", "");
     acquisitionPending = false;
     renderAcquisition(state);
     startAcquisitionPoll();
   } catch (error) {
+    if (!current(deviceId, token)) return;
     acquisitionPending = false;
     text("strip-state", `Acquisition control failed · ${error.message}`);
     renderAcquisition(prior);
-    const current = document.getElementById("acquisition-toggle");
-    if (current) current.disabled = false;
+    const toggle = document.getElementById("acquisition-toggle");
+    if (toggle) toggle.disabled = false;
   }
 }
-async function currentStatus(id, force = false) {
+async function currentStatus(id, force = false, signal = undefined) {
   const now = Date.now();
   if (!force && statusCache.id === id && now - statusCache.at < 10000)
     return statusCache.value;
-  const value = await diagnostic(id);
-  statusCache = {id, at: Date.now(), value};
+  const value = await diagnostic(id, signal);
+  if (selected === id) statusCache = {id, at: Date.now(), value};
   return value;
 }
 function refreshChipStatus(id) {
@@ -224,19 +232,39 @@ function refreshChipStatus(id) {
   chipStatusAt.set(id, now);
   diagnostic(id).then(status => setChip(id, status)).catch(() => {});
 }
+function abortActiveRefresh() {
+  if (activeRefresh?.controller) activeRefresh.controller.abort();
+  activeRefresh = null;
+  refreshQueued = false;
+}
 async function refresh(id = selected, token = generation, options = {}) {
-  if (!id) return;
-  if (refreshBusy || (!options.force && Date.now() - lastRefreshStarted < 900)) {
+  if (!id || !current(id, token)) return;
+  const now = Date.now();
+  if (activeRefresh) {
+    if (activeRefresh.id !== id || activeRefresh.token !== token) {
+      abortActiveRefresh();
+    } else {
+      refreshQueued = true;
+      return;
+    }
+  }
+  if (!options.force && now - lastRefreshStarted < 900) {
     refreshQueued = true;
     return;
   }
-  refreshBusy = true;
-  lastRefreshStarted = Date.now();
+  const requestId = ++refreshRequestId;
+  const requestController = new AbortController();
+  const active = {requestId, id, token, controller: requestController};
+  activeRefresh = active;
+  lastRefreshStarted = now;
   try {
     const [data, status] = await Promise.all([
-      latest(id, undefined, {compact: true}),
-      currentStatus(id, Boolean(options.forceStatus))]);
-    if (!current(id, token)) return; // stale HTTP data from a previous device never renders.
+      latest(id, requestController.signal, {compact: true}),
+      currentStatus(id, Boolean(options.forceStatus), requestController.signal)]);
+    if (!current(id, token) || requestController.signal.aborted ||
+        activeRefresh?.requestId !== requestId) return;
+    if ((data?.device_id && data.device_id !== id) ||
+        (status?.device_id && status.device_id !== id)) return;
     if (snapshot?.cycle?.started_at && data.cycle?.started_at &&
         data.cycle.started_at < snapshot.cycle.started_at) return;
     snapshot = data;
@@ -324,12 +352,18 @@ async function refresh(id = selected, token = generation, options = {}) {
         (acquisition?.actual !== "paused" && acquisition?.actual !== "pausing" ||
          !historyState.samples?.length))
       await refreshHistory();
+  } catch (error) {
+    if (error?.name === "AbortError" || requestController.signal.aborted ||
+        !current(id, token) || activeRefresh?.requestId !== requestId) return;
+    showError(error);
   } finally {
-    refreshBusy = false;
-    if (refreshQueued) {
-      refreshQueued = false;
-      const wait = Math.max(0, 1000 - (Date.now() - lastRefreshStarted));
-      setTimeout(() => refresh(selected, generation).catch(showError), wait);
+    if (activeRefresh?.requestId === requestId) {
+      activeRefresh = null;
+      if (refreshQueued) {
+        refreshQueued = false;
+        const wait = Math.max(0, 900 - (Date.now() - lastRefreshStarted));
+        setTimeout(() => refresh(selected, generation).catch(showError), wait);
+      }
     }
   }
 }
@@ -338,18 +372,25 @@ async function select(id) {
   selected = id;
   generation++;
   const token = generation;
+  abortActiveRefresh();
+  acquisitionPending = false;
   window.dispatchEvent(new CustomEvent("ari:selected-device", {detail: {deviceId: id}}));
   document.getElementById("device-select").value = id;
   for (const chip of document.querySelectorAll(".device-chips button"))
     chip.classList.toggle("active", chip.dataset.id === id);
   snapshot = null;
+  lastStatus = null;
   if (!isFocusMode()) renderMeasurements(null);
   if (!isPanelContentHidden("quadrant")) renderQuadrant(null);
   updateContext(devices.get(id), null);
   resetHistory(id, [], false);
   let response;
   try { response = await catalogue(id); }
-  catch (error) { if (devices.get(id)?.enabled) throw error; response = {definitions: []}; }
+  catch (error) {
+    if (!current(id, token)) return;
+    if (devices.get(id)?.enabled) throw error;
+    response = {definitions: []};
+  }
   if (!current(id, token)) return;
   resetHistory(id, response.definitions, true);
   historyState.pollInterval = devices.get(id)?.poll_interval || 1;
@@ -360,7 +401,18 @@ async function select(id) {
   renderAcquisition(null);
   await refresh(id, token, {force: true, forceStatus: true});
 }
+function scheduleReconnect(delay = 2000) {
+  if (reconnectTimer !== null) return;
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
+    connect();
+  }, delay);
+}
 function connect() {
+  if (reconnectTimer !== null) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
   if (socket) socket.close();
   socket = new WebSocket(`${location.protocol === "https:" ? "wss:" : "ws:"}//${location.host}/ws/v1/measurements`);
   const connection = socket;
@@ -369,8 +421,11 @@ function connect() {
     if (socket !== connection) return;
     window.dispatchEvent(new CustomEvent("ari:progress-reset"));
     text("stream-state", "Connected");
-    // Allow the first fallback watchdog to run if this socket stays silent.
-    lastSocketMessageAt = Date.now() - 6000;
+    // Per-device freshness starts from the socket open; each device must
+    // receive its own measurement cycle to clear its independent watchdog.
+    socketDeviceMessageAt.clear();
+    const openedAt = Date.now() - SOCKET_STALL_MS - 1000;
+    for (const id of devices.keys()) socketDeviceMessageAt.set(id, openedAt);
   };
   socket.onmessage = event => {
     if (socket !== connection) return;
@@ -379,7 +434,8 @@ function connect() {
       window.dispatchEvent(new CustomEvent("ari:control-progress", {detail: payload}));
       return;
     }
-    lastSocketMessageAt = Date.now();
+    if (payload.device_id && payload.type !== "worker_error")
+      socketDeviceMessageAt.set(payload.device_id, Date.now());
     window.dispatchEvent(new CustomEvent("ari:measurement-cycle", {detail: payload}));
     if (payload.device_id === selected) {
       refresh(selected, generation).catch(showError);
@@ -390,7 +446,7 @@ function connect() {
   socket.onclose = () => {
     if (socket !== connection) return;
     text("stream-state", "Reconnecting");
-    reconnectTimer = setTimeout(connect, 2000);
+    scheduleReconnect();
   };
   socket.onerror = () => text("stream-state", "Error");
 }
@@ -543,15 +599,52 @@ async function init() {
   }));
   if (result.devices.length) await select(result.devices.find(d => d.enabled)?.id || result.devices[0].id);
   connect();
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState !== "visible") return;
+    if (!socket || socket.readyState === WebSocket.CLOSED ||
+        socket.readyState === WebSocket.CLOSING) {
+      if (reconnectTimer !== null) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
+      connect();
+    }
+    if (selected) {
+      abortActiveRefresh();
+      refresh(selected, generation, {force: true, forceStatus: true})
+        .catch(showError);
+    }
+  });
+  window.addEventListener("online", () => {
+    if (!socket || socket.readyState === WebSocket.CLOSED ||
+        socket.readyState === WebSocket.CLOSING) {
+      if (reconnectTimer !== null) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
+      connect();
+    }
+  });
   refreshTimer = setInterval(() => {
     (async () => {
       if (Date.now() - lastRegistryRefresh >= 30000) await refreshRegistry();
-      // WebSocket cycle events drive live refresh. The watchdog only acts when
-      // the socket is absent or has been silent for a full interval, so it adds
-      // no duplicate work during normal acquisition.
-      if (selected && (!socket || socket.readyState !== WebSocket.OPEN ||
-                       Date.now() - lastSocketMessageAt > 5000))
+      // WebSocket cycle events drive live refresh. The fallback watchdog is
+      // tracked independently per device so one healthy stream never hides a
+      // stalled inverter, and no extra physical polling is introduced.
+      const now = Date.now();
+      const open = socket && socket.readyState === WebSocket.OPEN;
+      if (!open || !selected) {
+        if (selected)
+          await refresh(selected, generation, {force: true, forceStatus: true});
+        return;
+      }
+      if (now - (socketDeviceMessageAt.get(selected) || 0) > SOCKET_STALL_MS)
         await refresh(selected, generation, {force: true, forceStatus: true});
+      for (const id of devices.keys()) {
+        if (id === selected) continue;
+        if (now - (socketDeviceMessageAt.get(id) || 0) > SOCKET_STALL_MS)
+          refreshChipStatus(id);
+      }
     })().catch(showError);
   }, 5000);
 }
