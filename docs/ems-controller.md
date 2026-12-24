@@ -75,6 +75,11 @@ exposes no POST/PUT/PATCH/DELETE or write/command endpoint.
 
 ## Runtime and first deployment proposal (not installed)
 
+Permanent acquisition ownership is decided in
+[ems-controller-ownership-decision](ems-controller-ownership-decision.md):
+hybrid local-core acquisition on Omarchy with gateway-enforced manual/autonomous
+ownership; this shadow controller is the bounded read-only first step.
+
 1. Validate the locally copied config and owner-only token files with
    `ari-sofar-ems-controller --config ... --check` (no network).
 2. Keep `enabled = false` and run one isolated `--once` read-only shadow cycle
