@@ -941,6 +941,50 @@ def test_system_log_filtered_queries_count_beyond_scan_bound(tmp_path, monkeypat
     asyncio.run(run())
 
 
+def test_system_log_derived_event_cache_invalidates_on_new_measurement(tmp_path):
+    app, home, lab, production = _service(tmp_path)
+    runtime = app[RUNTIME]
+    devices = [{"id": home.id, "name": home.name},
+               {"id": lab.id, "name": lab.name}]
+    base = datetime.now(timezone.utc) - timedelta(seconds=40)
+    _seed_observed_operating_states(production, home.id, base)
+    first, _truncated = system_log.derive_observed_events_with_status(
+        runtime, devices, None, None)
+    state_types = ("inverter_operating_state_changed",
+                   "inverter_grid_disconnected",
+                   "inverter_grid_connected")
+    first_count = len([event for event in first
+                       if event["event_type"] in state_types])
+    assert first_count == 1
+    store = Store(production)
+    try:
+        at = base + timedelta(seconds=5)
+        cycle_id = "system-log-cache-invalidated"
+        store.db.execute(
+            """INSERT INTO cycles(cycle_id,device_id,started_at,completed_at,
+               catalogue_id,catalogue_version,decoder_version,communication_outcome)
+               VALUES(?,?,?,?,?,?,?,?)""",
+            (cycle_id, home.id, at.isoformat(), at.isoformat(),
+             "test", "1", "test", "success"))
+        store.db.execute(
+            """INSERT INTO measurements(cycle_id,device_id,name,raw_address,
+               raw_words_json,value,unit,decoder_version,semantic_status,
+               catalogue_version,catalogue_id,request_started_at,
+               response_received_at,sign_status,validation_status)
+               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (cycle_id, home.id, "inverter_operating_state", 0x0200,
+             json.dumps([8]), 8.0, "code", "test", "validated", "1", "test",
+             at.isoformat(), at.isoformat(), "not_applicable", "validated"))
+        store.db.commit()
+    finally:
+        store.close()
+    second, _truncated = system_log.derive_observed_events_with_status(
+        runtime, devices, None, None)
+    second_count = len([event for event in second
+                        if event["event_type"] in state_types])
+    assert second_count == 2
+
+
 def test_system_log_worker_logging_retention_failure_and_authorization_events(tmp_path, monkeypatch):
     import logging
     app, home, lab, production = _service(tmp_path)

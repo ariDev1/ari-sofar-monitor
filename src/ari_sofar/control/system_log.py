@@ -2506,10 +2506,32 @@ def _meter_session_events(runtime, devices, start, end) -> list[dict[str, Any]]:
     return events
 
 
+_DERIVED_EVENT_CACHE: OrderedDict[
+    tuple[Any, ...], tuple[list[dict[str, Any]], bool]] = OrderedDict()
+_DERIVED_EVENT_CACHE_LIMIT = 8
+
+
 def derive_observed_events_with_status(
         runtime, devices: list[dict[str, str]],
         start: str | None, end: str | None) -> tuple[list[dict[str, Any]], bool]:
     queries_path = getattr(getattr(runtime, "queries", None), "path", None)
+    cache_key = None
+    if queries_path and Path(queries_path).is_file() and \
+            getattr(runtime, "meter_queries", None) is None and \
+            not getattr(runtime, "meters", ()):
+        try:
+            from ari_sofar.control.activity import _state_path_signature
+            path = Path(queries_path)
+            cache_key = (
+                str(path.resolve()), start, end,
+                tuple((item.get("id"), item.get("name")) for item in devices),
+                _state_path_signature(path))
+            cached = _DERIVED_EVENT_CACHE.get(cache_key)
+            if cached is not None:
+                _DERIVED_EVENT_CACHE.move_to_end(cache_key)
+                return list(cached[0]), cached[1]
+        except OSError:
+            cache_key = None
     events: list[dict[str, Any]] = []
     truncated = False
     for derive, kwargs in (
@@ -2522,6 +2544,17 @@ def derive_observed_events_with_status(
         events.extend(items)
         truncated = truncated or was_truncated
     events.extend(_meter_session_events(runtime, devices, start, end))
+    if cache_key is not None:
+        try:
+            from ari_sofar.control.activity import _state_path_signature
+            after_signature = _state_path_signature(Path(queries_path))
+            if after_signature == cache_key[-1]:
+                _DERIVED_EVENT_CACHE[cache_key] = (events, truncated)
+                _DERIVED_EVENT_CACHE.move_to_end(cache_key)
+                while len(_DERIVED_EVENT_CACHE) > _DERIVED_EVENT_CACHE_LIMIT:
+                    _DERIVED_EVENT_CACHE.popitem(last=False)
+        except OSError:
+            pass
     return events, truncated
 
 
