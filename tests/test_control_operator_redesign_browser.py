@@ -103,8 +103,13 @@ def test_operator_redesign_header_modes_pending_discard_empty_and_confirm_browse
                     page.locator(f"#control-{short}-number").fill(value)
                     page.locator(f"#control-{short}-number").dispatch_event("input")
                 page.wait_for_function(
-                    """() => (document.getElementById('control-pending-summary')
-                        ?.textContent || '').includes('120 W')""",
+                    """() => {
+                        const text = document.getElementById('control-pending-summary')
+                            ?.textContent || '';
+                        return text.includes('120 W') && text.includes('40 W')
+                            && text.includes('200 W')
+                            && text.includes('Maximum battery charging power (Bup)');
+                    }""",
                     timeout=5000)
                 summary = page.locator("#control-pending-summary").inner_text()
                 assert "Active mode" in summary

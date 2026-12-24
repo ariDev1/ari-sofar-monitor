@@ -561,7 +561,13 @@ def test_integrated_control_passive_schedule_breach_and_restore_simulated(tmp_pa
                     page.locator(f"#control-{short}-number").fill(value)
                     page.locator(f"#control-{short}-number").dispatch_event("input")
                 page.wait_for_function(
-                    "() => !document.getElementById('control-apply-changes').disabled",
+                    """() => {
+                        const text = document.getElementById('control-pending-summary')
+                            ?.textContent || '';
+                        return text.includes('150 W') && text.includes('100 W')
+                            && text.includes('250 W')
+                            && !document.getElementById('control-apply-changes').disabled;
+                    }""",
                     timeout=10000)
                 _apply_control(page)
                 page.wait_for_function("""() => /Gdes 150 W, Blo 100 W, Bup 250 W applied and verified/
