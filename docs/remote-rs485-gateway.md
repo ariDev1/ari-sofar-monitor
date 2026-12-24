@@ -534,7 +534,14 @@ mode; every command readback/write must include the matching
 lock immediately before serial dispatch. Missing, expired, revoked and
 mismatched leases fail closed with zero transmission; normal FC03
 `/v1/read-holding-registers` monitoring/local acquisition does not require or
-get blocked by the command lease. Gateway `/v1/status`
+get blocked by the command lease. Optional
+`[command] autonomous_token_file` adds a separate owner-only autonomous
+command credential (distinct from read and manual command tokens) bound to
+`autonomous_control` ownership. It is restricted at the gateway to existing
+reviewed rules: `0x1110/1` values `{0,3}` only (mode 4 remains manual-only)
+and six-word `0x1187/6` Passive schedule bounds; all other command families
+and ownership modes are rejected, and status reports its narrower rules.
+Manual command credentials and rule families are unchanged. Gateway `/v1/status`
 reports the configured identity and rules; the monitor refuses mismatched
 `device_id`, `firmware`, `protocol_version`, channel or missing rules. The
 existing read-only allowlist contract is unchanged except for the five reviewed

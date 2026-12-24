@@ -308,7 +308,8 @@ class GatewayCommandConfig:
     representable: 0x1038 Unbalanced Support {0,1}, 0x1110 Energy Storage Mode
     {0,3} (plus exact reviewed device identity {0,3,4} only when explicitly configured),
     and the six-word 0x1187/6 Gdes/Blo/Bup schedule within explicit per-field
-    bounds.
+    bounds.  An optional separate owner-only autonomous token is restricted to
+    the existing 0x1110 {0,3} mode values and six-word 0x1187/6 schedule bounds.
     """
     token_file: str
     channel: str
@@ -318,6 +319,7 @@ class GatewayCommandConfig:
     protocol_version: str
     expected_serial_path: str
     rules: tuple[GatewayCommandRule, ...]
+    autonomous_token_file: str | None = None
 
     @property
     def rule(self) -> GatewayCommandRule:
@@ -329,6 +331,32 @@ class GatewayCommandConfig:
             if rule.register_address == register_address and rule.width == width:
                 return rule
         return None
+
+    def autonomous_rule_for(self, register_address: int, width: int):
+        """Return the narrower autonomous credential rule derived from existing rules."""
+        if register_address == 0x1110 and width == 1:
+            base = self.rule_for(0x1110, 1)
+            if base is None or base.function_code != 16 or \
+                    base.kind != "single_u16":
+                return None
+            if not {0, 3}.issubset(set(base.allowed_values)):
+                return None
+            return GatewayCommandRule(0x1110, 1, 16, allowed_values=(0, 3))
+        if register_address == 0x1187 and width == 6:
+            base = self.rule_for(0x1187, 6)
+            if base is None or base.function_code != 16 or \
+                    base.kind != "passive_schedule":
+                return None
+            return base
+        return None
+
+    def autonomous_rules(self) -> tuple[GatewayCommandRule, ...]:
+        rules = []
+        for address, width in ((0x1110, 1), (0x1187, 6)):
+            rule = self.autonomous_rule_for(address, width)
+            if rule is not None:
+                rules.append(rule)
+        return tuple(rules)
 
 
 @dataclass(frozen=True)
@@ -722,9 +750,10 @@ def _parse_command(raw, *, config_path: Path, server, channels) -> GatewayComman
     if not isinstance(raw, dict):
         raise GatewayConfigurationError("gateway command configuration must be a table")
     allowed = {
-        "token_file", "channel", "slave_id", "device_id", "firmware",
-        "protocol_version", "expected_serial_path", "register_address",
-        "width", "function_code", "allowed_values", "rules",
+        "token_file", "autonomous_token_file", "channel", "slave_id",
+        "device_id", "firmware", "protocol_version", "expected_serial_path",
+        "register_address", "width", "function_code", "allowed_values",
+        "rules",
     }
     unknown = sorted(set(raw) - allowed)
     if unknown:
@@ -737,6 +766,21 @@ def _parse_command(raw, *, config_path: Path, server, channels) -> GatewayComman
     if Path(token_file).resolve() == Path(server.token_file).resolve():
         raise GatewayConfigurationError(
             "command.token_file must be a separate owner-only write credential file")
+    autonomous_token_raw = raw.get("autonomous_token_file")
+    autonomous_token_file = None
+    if autonomous_token_raw is not None:
+        if not isinstance(autonomous_token_raw, str) or \
+                not autonomous_token_raw.strip():
+            raise GatewayConfigurationError(
+                "command.autonomous_token_file must be a non-empty path")
+        autonomous_token_file = _path(config_path, autonomous_token_raw)
+        if Path(autonomous_token_file).resolve() == \
+                Path(server.token_file).resolve():
+            raise GatewayConfigurationError(
+                "command.autonomous_token_file must be distinct from the read token file")
+        if Path(autonomous_token_file).resolve() == Path(token_file).resolve():
+            raise GatewayConfigurationError(
+                "command.autonomous_token_file must be distinct from command.token_file")
     channel_id = raw.get("channel")
     if not isinstance(channel_id, str) or channel_id not in channels:
         raise GatewayConfigurationError("command.channel must name an existing read channel")
@@ -795,13 +839,32 @@ def _parse_command(raw, *, config_path: Path, server, channels) -> GatewayComman
             "the explicitly configured reviewed identities "
             "inverter_home/V120005/01.36 or inverter_lab/V112351/01.08; "
             "uncommissioned/other devices preserve exact {0, 3}")
+    if autonomous_token_file is not None:
+        mode_rule = next((rule for rule in rules
+                          if rule.register_address == 0x1110 and
+                          rule.width == 1 and rule.function_code == 16 and
+                          rule.kind == "single_u16"), None)
+        schedule_rule = next((rule for rule in rules
+                              if rule.register_address == 0x1187 and
+                              rule.width == 6 and rule.function_code == 16 and
+                              rule.kind == "passive_schedule"), None)
+        if mode_rule is None or not {0, 3}.issubset(
+                set(mode_rule.allowed_values)):
+            raise GatewayConfigurationError(
+                "command.autonomous_token_file requires existing exact "
+                "0x1110/1 rule allowing modes 0 and 3")
+        if schedule_rule is None:
+            raise GatewayConfigurationError(
+                "command.autonomous_token_file requires existing reviewed "
+                "six-word 0x1187/6 passive schedule rule")
     return GatewayCommandConfig(
         token_file=token_file, channel=channel_id, slave_id=slave_id,
         device_id=raw["device_id"].strip(),
         firmware=raw["firmware"].strip(),
         protocol_version=raw["protocol_version"].strip(),
         expected_serial_path=expected_serial_path,
-        rules=tuple(sorted(rules, key=lambda rule: rule.register_address)))
+        rules=tuple(sorted(rules, key=lambda rule: rule.register_address)),
+        autonomous_token_file=autonomous_token_file)
 
 
 def load_gateway_config(path: str | Path) -> GatewayConfig:

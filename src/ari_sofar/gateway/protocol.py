@@ -439,6 +439,7 @@ ERROR_RESPONSE_STATUS = {
     "command_ownership_mismatch": 403,
     "command_ownership_invalid": 400,
     "command_ownership_conflict": 409,
+    "command_credential_scope_mismatch": 403,
 }
 
 

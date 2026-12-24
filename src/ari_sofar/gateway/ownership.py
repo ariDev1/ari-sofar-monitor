@@ -300,7 +300,8 @@ class CommandOwnershipStore:
             }
 
     def revoke(self, *, channel: str, lease_id: str,
-               reason: str | None = None) -> dict[str, Any]:
+               reason: str | None = None,
+               mode: str | None = None) -> dict[str, Any]:
         with self._lock:
             now = self.clock()
             self._prune_locked(now)
@@ -308,6 +309,10 @@ class CommandOwnershipStore:
             if active is None:
                 tomb = self._tombstones.get(lease_id)
                 if tomb is not None:
+                    if mode is not None and tomb.get("mode") != mode:
+                        raise CommandOwnershipError(
+                            "Command credential scope does not match lease mode",
+                            category="command_credential_scope_mismatch")
                     return {
                         "lease_id": lease_id, "channel": channel,
                         "mode": tomb.get("mode"), "owner_id": tomb.get("owner_id"),
@@ -317,6 +322,10 @@ class CommandOwnershipStore:
                 raise CommandOwnershipError(
                     "No active command ownership lease to revoke",
                     category="command_ownership_missing")
+            if mode is not None and active.mode != mode:
+                raise CommandOwnershipError(
+                    "Command credential scope does not match active lease mode",
+                    category="command_credential_scope_mismatch")
             if active.lease_id != lease_id:
                 raise CommandOwnershipError(
                     "Command ownership revoke does not match the active lease",

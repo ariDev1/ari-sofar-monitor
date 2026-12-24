@@ -182,6 +182,7 @@ def _status_for_envelope(envelope: dict) -> int:
 
 def create_gateway_app(config: GatewayConfig, *, token: str | None = None,
                        command_token: str | None = None,
+                       autonomous_command_token: str | None = None,
                        channel_manager: GatewayChannelManager | None = None,
                        serial_factories: dict | None = None,
                        ownership_store: CommandOwnershipStore | None = None
@@ -193,6 +194,7 @@ def create_gateway_app(config: GatewayConfig, *, token: str | None = None,
         raise GatewayConfigurationError("Gateway authentication token must be non-empty")
     command_config = getattr(config, "command", None)
     resolved_command_token = None
+    resolved_autonomous_token = None
     if command_config is not None:
         resolved_command_token = (command_token if command_token is not None
                                   else load_gateway_token(command_config.token_file))
@@ -202,6 +204,30 @@ def create_gateway_app(config: GatewayConfig, *, token: str | None = None,
         if hmac.compare_digest(resolved_command_token, auth_token):
             raise GatewayConfigurationError(
                 "Gateway command write token must be distinct from the read token")
+        autonomous_file = getattr(
+            command_config, "autonomous_token_file", None)
+        if autonomous_file is not None:
+            resolved_autonomous_token = (
+                autonomous_command_token
+                if autonomous_command_token is not None
+                else load_gateway_token(autonomous_file))
+            if not isinstance(resolved_autonomous_token, str) or \
+                    not resolved_autonomous_token:
+                raise GatewayConfigurationError(
+                    "Gateway autonomous command token must be non-empty")
+            if hmac.compare_digest(resolved_autonomous_token, auth_token):
+                raise GatewayConfigurationError(
+                    "Gateway autonomous command token must be distinct from the read token")
+            if hmac.compare_digest(resolved_autonomous_token,
+                                   resolved_command_token):
+                raise GatewayConfigurationError(
+                    "Gateway autonomous command token must be distinct from the manual command token")
+        elif autonomous_command_token is not None:
+            raise GatewayConfigurationError(
+                "autonomous_command_token requires command.autonomous_token_file configuration")
+    elif autonomous_command_token is not None:
+        raise GatewayConfigurationError(
+            "autonomous_command_token requires gateway command configuration")
     gateway_session_id = __import__("uuid").uuid4().hex
     manager = channel_manager or GatewayChannelManager(
         config, serial_factories=serial_factories)
@@ -239,7 +265,8 @@ def create_gateway_app(config: GatewayConfig, *, token: str | None = None,
     app = web.Application(client_max_size=config.server.max_request_bytes)
 
     def failure_response(*, request_id, category, message, status=None, **extra):
-        if category.startswith("command_ownership_"):
+        if category.startswith("command_ownership_") or \
+                category.startswith("command_credential_"):
             extra.setdefault("physical_transmission", False)
             extra.setdefault("serial_transmission", False)
             extra.setdefault("outcome_unknown", False)
@@ -274,10 +301,37 @@ def create_gateway_app(config: GatewayConfig, *, token: str | None = None,
         return check_client_and_token(request, auth_token,
                                       event="gateway_auth_failure")
 
-    def check_command_client_and_auth(request):
-        return check_client_and_token(
-            request, resolved_command_token or "",
-            event="gateway_command_auth_failure")
+    def authenticate_command_credential(request):
+        """Return (credential_mode, error_response) for command endpoints."""
+        if not _client_allowed(request.remote, allowed_networks):
+            return None, failure_response(
+                request_id=None, category="forbidden_client",
+                message="Client address is not permitted by gateway configuration")
+        header = request.headers.get("Authorization", "")
+        scheme, _, supplied = header.partition(" ")
+        if scheme.lower() != "bearer" or not supplied:
+            _LOGGER.warning(
+                "event=gateway_command_auth_failure remote=%s", request.remote)
+            return None, failure_response(
+                request_id=None, category="authentication_error",
+                message="Gateway authentication required or invalid")
+        matched = None
+        if resolved_command_token and hmac.compare_digest(
+                supplied, resolved_command_token):
+            matched = "manual_control"
+        if resolved_autonomous_token and hmac.compare_digest(
+                supplied, resolved_autonomous_token):
+            if matched is not None:
+                matched = None
+            else:
+                matched = "autonomous_control"
+        if matched is None:
+            _LOGGER.warning(
+                "event=gateway_command_auth_failure remote=%s", request.remote)
+            return None, failure_response(
+                request_id=None, category="authentication_error",
+                message="Gateway authentication required or invalid")
+        return matched, None
 
     def build_envelope(request_payload: dict, result: dict) -> dict:
         request_id = request_payload["request_id"]
@@ -346,7 +400,8 @@ def create_gateway_app(config: GatewayConfig, *, token: str | None = None,
                 request_id=None, category="invalid_json",
                 message="Request body must be valid UTF-8 JSON")
 
-    def command_identity_failure(request_payload, parsed, *, require_rule=True):
+    def command_identity_failure(request_payload, parsed, *, require_rule=True,
+                                 credential_mode: str = "manual_control"):
         if command_config is None:
             return ("command_not_configured",
                     "Gateway command endpoint is not configured")
@@ -365,25 +420,38 @@ def create_gateway_app(config: GatewayConfig, *, token: str | None = None,
         for key, expected, category, message in checks:
             if parsed.get(key) != expected:
                 return category, message
-        if require_rule and command_config.rule_for(
-                parsed.get("register_address"),
-                parsed.get("quantity")) is None:
+        if require_rule and command_rule_for(
+                parsed, credential_mode) is None:
             return ("register_not_allowed",
-                    "Register/width is outside the exact command allowlist")
+                    "Register/width is outside the exact command allowlist "
+                    "for this credential")
         return None
 
-    def validate_command_ownership(parsed):
+    def validate_command_ownership(parsed,
+                                   credential_mode: str = "manual_control"):
+        ownership = parsed.get("ownership")
+        if isinstance(ownership, dict) and \
+                ownership.get("mode") != credential_mode:
+            return (
+                "command_credential_scope_mismatch",
+                f"{credential_mode} credential cannot use "
+                f"{ownership.get('mode')!r} ownership")
         return command_ownership.validate(
-            ownership=parsed.get("ownership"),
+            ownership=ownership,
             channel=parsed["channel"], slave_id=parsed["slave_id"],
             device_id=parsed["device_id"], firmware=parsed["firmware"],
             protocol_version=parsed["protocol_version"])
 
-    def command_rule_for(parsed):
+    def command_rule_for(parsed, credential_mode: str = "manual_control"):
         if command_config is None:
             return None
-        return command_config.rule_for(parsed.get("register_address"),
-                                       parsed.get("quantity"))
+        if credential_mode == "autonomous_control":
+            return command_config.autonomous_rule_for(
+                parsed.get("register_address"), parsed.get("quantity"))
+        if credential_mode == "manual_control":
+            return command_config.rule_for(
+                parsed.get("register_address"), parsed.get("quantity"))
+        return None
 
     def build_command_envelope(request_payload, result, operation: str) -> dict:
         request_id = request_payload["request_id"]
@@ -457,7 +525,8 @@ def create_gateway_app(config: GatewayConfig, *, token: str | None = None,
             **extra)
 
     async def execute_command(request_payload: dict, operation: str,
-                              registry: RequestRegistry):
+                              registry: RequestRegistry,
+                              credential_mode: str = "manual_control"):
         key = request_payload["request_id"]
         try:
             loop = asyncio.get_running_loop()
@@ -470,11 +539,10 @@ def create_gateway_app(config: GatewayConfig, *, token: str | None = None,
                             register_address=request_payload["register_address"],
                             quantity=request_payload["quantity"],
                             ownership_validator=lambda: validate_command_ownership(
-                                request_payload)))
+                                request_payload, credential_mode)))
                 else:
-                    rule = command_config.rule_for(
-                        request_payload["register_address"],
-                        request_payload["quantity"])
+                    rule = command_rule_for(
+                        request_payload, credential_mode)
                     result = await loop.run_in_executor(
                         executor, lambda: manager.execute_command_write(
                             channel_id=request_payload["channel"],
@@ -485,7 +553,7 @@ def create_gateway_app(config: GatewayConfig, *, token: str | None = None,
                             readback_address=rule.register_address,
                             readback_quantity=rule.width,
                             ownership_validator=lambda: validate_command_ownership(
-                                request_payload)))
+                                request_payload, credential_mode)))
             except GatewayChannelManagerClosed:
                 envelope = failure_envelope(
                     request_id=key, gateway_session_id=gateway_session_id,
@@ -530,7 +598,7 @@ def create_gateway_app(config: GatewayConfig, *, token: str | None = None,
             return failure_response(
                 request_id=None, category="command_not_configured",
                 message="Gateway command endpoint is not configured")
-        denied = check_command_client_and_auth(request)
+        credential_mode, denied = authenticate_command_credential(request)
         if denied is not None:
             return denied
         if manager._closed:
@@ -546,12 +614,14 @@ def create_gateway_app(config: GatewayConfig, *, token: str | None = None,
             return failure_response(
                 request_id=exc.request_id, category=exc.category,
                 message=str(exc))
-        identity = command_identity_failure(payload, payload)
+        identity = command_identity_failure(
+            payload, payload, credential_mode=credential_mode)
         if identity is not None:
             return failure_response(
                 request_id=payload["request_id"], category=identity[0],
                 message=identity[1])
-        ownership_error = validate_command_ownership(payload)
+        ownership_error = validate_command_ownership(
+            payload, credential_mode)
         if ownership_error is not None:
             return failure_response(
                 request_id=payload["request_id"], category=ownership_error[0],
@@ -586,7 +656,8 @@ def create_gateway_app(config: GatewayConfig, *, token: str | None = None,
                 message="Gateway duplicate-suppression cache is full")
         state["active_requests"] += 1
         task = asyncio.create_task(
-            execute_command(payload, "readback", command_registry))
+            execute_command(payload, "readback", command_registry,
+                            credential_mode))
         active_tasks.add(task)
         task.add_done_callback(active_tasks.discard)
         try:
@@ -610,7 +681,7 @@ def create_gateway_app(config: GatewayConfig, *, token: str | None = None,
             return failure_response(
                 request_id=None, category="command_not_configured",
                 message="Gateway command endpoint is not configured")
-        denied = check_command_client_and_auth(request)
+        credential_mode, denied = authenticate_command_credential(request)
         if denied is not None:
             return denied
         if manager._closed:
@@ -626,12 +697,13 @@ def create_gateway_app(config: GatewayConfig, *, token: str | None = None,
             return failure_response(
                 request_id=exc.request_id, category=exc.category,
                 message=str(exc))
-        identity = command_identity_failure(payload, payload)
+        identity = command_identity_failure(
+            payload, payload, credential_mode=credential_mode)
         if identity is not None:
             return failure_response(
                 request_id=payload["request_id"], category=identity[0],
                 message=identity[1])
-        rule = command_rule_for(payload)
+        rule = command_rule_for(payload, credential_mode)
         if payload.get("function_code") != rule.function_code:
             return failure_response(
                 request_id=payload["request_id"], category="function_not_allowed",
@@ -659,7 +731,8 @@ def create_gateway_app(config: GatewayConfig, *, token: str | None = None,
             return failure_response(
                 request_id=payload["request_id"], category="value_not_allowed",
                 message=message)
-        ownership_error = validate_command_ownership(payload)
+        ownership_error = validate_command_ownership(
+            payload, credential_mode)
         if ownership_error is not None:
             return failure_response(
                 request_id=payload["request_id"], category=ownership_error[0],
@@ -705,7 +778,8 @@ def create_gateway_app(config: GatewayConfig, *, token: str | None = None,
             return web.json_response(envelope, status=409)
         state["active_requests"] += 1
         task = asyncio.create_task(
-            execute_command(payload, "write", command_registry))
+            execute_command(payload, "write", command_registry,
+                            credential_mode))
         active_tasks.add(task)
         task.add_done_callback(active_tasks.discard)
         try:
@@ -735,7 +809,7 @@ def create_gateway_app(config: GatewayConfig, *, token: str | None = None,
             return failure_response(
                 request_id=None, category="command_not_configured",
                 message="Gateway command endpoint is not configured")
-        denied = check_command_client_and_auth(request)
+        credential_mode, denied = authenticate_command_credential(request)
         if denied is not None:
             return denied
         if manager._closed:
@@ -756,6 +830,12 @@ def create_gateway_app(config: GatewayConfig, *, token: str | None = None,
             return failure_response(
                 request_id=payload["request_id"], category=identity[0],
                 message=identity[1])
+        if payload["mode"] != credential_mode:
+            return failure_response(
+                request_id=payload["request_id"],
+                category="command_credential_scope_mismatch",
+                message=(f"{credential_mode} command credential cannot acquire "
+                         f"{payload['mode']} ownership"))
         if not limiter.allow(request.remote or "unknown"):
             return failure_response(
                 request_id=payload["request_id"], category="rate_limited",
@@ -798,7 +878,7 @@ def create_gateway_app(config: GatewayConfig, *, token: str | None = None,
             return failure_response(
                 request_id=None, category="command_not_configured",
                 message="Gateway command endpoint is not configured")
-        denied = check_command_client_and_auth(request)
+        credential_mode, denied = authenticate_command_credential(request)
         if denied is not None:
             return denied
         if manager._closed:
@@ -819,6 +899,12 @@ def create_gateway_app(config: GatewayConfig, *, token: str | None = None,
             return failure_response(
                 request_id=payload["request_id"], category=identity[0],
                 message=identity[1])
+        if payload["mode"] != credential_mode:
+            return failure_response(
+                request_id=payload["request_id"],
+                category="command_credential_scope_mismatch",
+                message=(f"{credential_mode} command credential cannot release "
+                         f"{payload['mode']} ownership"))
         if not limiter.allow(request.remote or "unknown"):
             return failure_response(
                 request_id=payload["request_id"], category="rate_limited",
@@ -858,7 +944,7 @@ def create_gateway_app(config: GatewayConfig, *, token: str | None = None,
             return failure_response(
                 request_id=None, category="command_not_configured",
                 message="Gateway command endpoint is not configured")
-        denied = check_command_client_and_auth(request)
+        credential_mode, denied = authenticate_command_credential(request)
         if denied is not None:
             return denied
         if manager._closed:
@@ -886,7 +972,7 @@ def create_gateway_app(config: GatewayConfig, *, token: str | None = None,
         try:
             revoked = command_ownership.revoke(
                 channel=payload["channel"], lease_id=payload["lease_id"],
-                reason=payload.get("reason"))
+                reason=payload.get("reason"), mode=credential_mode)
         except CommandOwnershipError as exc:
             return failure_response(
                 request_id=payload["request_id"], category=exc.category,
@@ -915,7 +1001,7 @@ def create_gateway_app(config: GatewayConfig, *, token: str | None = None,
             return failure_response(
                 request_id=None, category="command_not_configured",
                 message="Gateway command endpoint is not configured")
-        denied = check_command_client_and_auth(request)
+        _, denied = authenticate_command_credential(request)
         if denied is not None:
             return denied
         if not limiter.allow(request.remote or "unknown"):
@@ -1119,6 +1205,14 @@ def create_gateway_app(config: GatewayConfig, *, token: str | None = None,
                 "allowed_values": list(command_config.rule.allowed_values),
                 "rules": [rule.to_public_dict()
                           for rule in command_config.rules],
+                "autonomous": {
+                    "configured": resolved_autonomous_token is not None,
+                    "mode": ("autonomous_control"
+                             if resolved_autonomous_token is not None else None),
+                    "rules": ([rule.to_public_dict()
+                               for rule in command_config.autonomous_rules()]
+                              if resolved_autonomous_token is not None else []),
+                },
                 "registry": command_registry.snapshot(),
                 "ownership": command_ownership.status(),
             } if command_config is not None else {"configured": False}),

@@ -61,6 +61,10 @@ serializes every individual transaction.
   manager acquires it alongside the durable local-owner lease, renews it during
   supervision/recovery, releases it on Pause/Manual Control/Stop & Restore/close
   and fails closed on conflict/expiry/revocation. No automatic retry is added.
+  Optional gateway `[command] autonomous_token_file` provides a dedicated
+  owner-only autonomous credential bound to `autonomous_control` ownership and
+  restricted to existing `0x1110/1 {0,3}` and six-word `0x1187/6` rules; manual
+  credentials retain all existing rules/families.
 * **Viewer/shared acquisition:** autonomous ownership is command-only. The
   local acquisition owner continues normal read-only cycles and snapshot
   updates under an `autonomous_control` lease instead of pausing; manual control

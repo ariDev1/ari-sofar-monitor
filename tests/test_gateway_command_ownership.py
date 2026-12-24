@@ -70,17 +70,30 @@ def _running_command_gateway(tmp_path, *, serial=None, rules=None,
                              store=None, serial_factory=None,
                              register_address=0x1110,
                              allowed_values=(0, 3),
-                             command_token="write-token"):
+                             command_token="write-token",
+                             autonomous_token=None):
     config_path, read_token, command_token_file, serial_path = \
         _gateway_config_files(
             tmp_path, register_address=register_address,
             allowed_values=allowed_values, rules=rules)
+    autonomous_token_file = None
+    if autonomous_token is not None:
+        autonomous_token_file = tmp_path / "autonomous.token"
+        autonomous_token_file.write_text(autonomous_token + "\n")
+        autonomous_token_file.chmod(0o600)
+        text = config_path.read_text()
+        text = text.replace(
+            "[command]\n",
+            f'[command]\nautonomous_token_file = "{autonomous_token_file}"\n',
+            1)
+        config_path.write_text(text)
     config = load_gateway_config(config_path)
     fake_serial = serial or CommandSerial(mode_value=0)
     factory = serial_factory or CommandSerialFactory(fake_serial)
     ownership_store = store or CommandOwnershipStore()
     app = create_gateway_app(
         config, token="read-token", command_token=command_token,
+        autonomous_command_token=autonomous_token,
         serial_factories={"inverter_1": factory},
         ownership_store=ownership_store)
     loop = asyncio.new_event_loop()
@@ -108,6 +121,7 @@ def _running_command_gateway(tmp_path, *, serial=None, rules=None,
         yield {
             "port": ready["port"], "store": ownership_store,
             "serial": fake_serial, "command_token": command_token_file,
+            "autonomous_token": autonomous_token_file,
             "read_token": read_token,
         }
     finally:
@@ -132,6 +146,15 @@ def _acquire(port, *, mode="manual_control", owner_id="owner-1",
         body={**_identity(), "request_id": f"own-{mode}-{owner_id}",
               "mode": mode, "owner_id": owner_id, "ttl_s": ttl_s})
     return status, envelope
+
+
+def _mode_and_schedule_rules():
+    return [
+        {"register_address": 0x1110, "allowed_values": [0, 3]},
+        {"register_address": 0x1187, "width": 6, "gdes_min_w": -500,
+         "gdes_max_w": 400, "blo_min_w": -200, "blo_max_w": 400,
+         "bup_min_w": 0, "bup_max_w": 400, "require_blo_le_bup": True},
+    ]
 
 
 def _lease_ref(envelope):
@@ -170,7 +193,9 @@ def test_gateway_command_ownership_lifecycle_rejections_and_read_independence(
     serial = CommandSerial(mode_value=0)
     serial.registers[0x0404] = 2
     with _running_command_gateway(
-            tmp_path, serial=serial, store=store) as gateway:
+            tmp_path, serial=serial, store=store,
+            rules=_mode_and_schedule_rules(),
+            autonomous_token="autonomous-token") as gateway:
         port = gateway["port"]
         # Auth remains separate: read token cannot acquire command ownership.
         status, envelope = _acquire(port, token="read-token")
@@ -198,7 +223,8 @@ def test_gateway_command_ownership_lifecycle_rejections_and_read_independence(
         assert status == 200 and renewed["renewed"] is True
         assert renewed["ownership"]["lease_id"] == manual_lease["lease_id"]
         status, conflict = _acquire(port, mode="autonomous_control",
-                                    owner_id="controller")
+                                    owner_id="controller",
+                                    token="autonomous-token")
         assert status == 409
         assert conflict["error_category"] == "command_ownership_conflict"
         status, conflict2 = _acquire(port, mode="manual_control",
@@ -206,14 +232,15 @@ def test_gateway_command_ownership_lifecycle_rejections_and_read_independence(
         assert status == 409
         assert conflict2["error_category"] == "command_ownership_conflict"
 
-        # Mismatched leases are rejected before serial action.
-        for bad in (
-                {"lease_id": "wrong", "owner_id": "m1",
-                 "mode": "manual_control"},
-                {"lease_id": manual_lease["lease_id"], "owner_id": "m2",
-                 "mode": "manual_control"},
-                {"lease_id": manual_lease["lease_id"], "owner_id": "m1",
-                 "mode": "autonomous_control"}):
+        # Mismatched leases/credential scopes are rejected before serial action.
+        for bad, expected in (
+                ({"lease_id": "wrong", "owner_id": "m1",
+                  "mode": "manual_control"}, "command_ownership_mismatch"),
+                ({"lease_id": manual_lease["lease_id"], "owner_id": "m2",
+                  "mode": "manual_control"}, "command_ownership_mismatch"),
+                ({"lease_id": manual_lease["lease_id"], "owner_id": "m1",
+                  "mode": "autonomous_control"},
+                 "command_credential_scope_mismatch")):
             status, envelope = _http(
                 port, "POST", WRITE_ENDPOINT, token="write-token",
                 body=_write_body(request_id=f"w-bad-{bad['owner_id']}-"
@@ -221,7 +248,7 @@ def test_gateway_command_ownership_lifecycle_rejections_and_read_independence(
                                  nonce=f"n-bad-{bad['owner_id']}-{bad['mode']}",
                                  ownership=bad))
             assert status == 403
-            assert envelope["error_category"] == "command_ownership_mismatch"
+            assert envelope["error_category"] == expected
             assert envelope["physical_transmission"] is False
         assert _fc16_requests(serial) == []
 
@@ -275,7 +302,8 @@ def test_gateway_command_ownership_lifecycle_rejections_and_read_independence(
         assert len(_fc16_requests(serial)) == 1
 
         status, envelope = _acquire(port, mode="autonomous_control",
-                                    owner_id="controller")
+                                    owner_id="controller",
+                                    token="autonomous-token")
         assert status == 200
         autonomous_lease = _lease_ref(envelope)
         assert autonomous_lease["mode"] == "autonomous_control"
@@ -294,7 +322,7 @@ def test_gateway_command_ownership_lifecycle_rejections_and_read_independence(
         assert status == 403
         assert envelope["error_category"] == "command_ownership_expired"
         status, envelope = _http(
-            port, "POST", WRITE_ENDPOINT, token="write-token",
+            port, "POST", WRITE_ENDPOINT, token="autonomous-token",
             body=_write_body(request_id="w-autonomous", nonce="n-autonomous",
                              words=[0], ownership=autonomous_lease))
         assert status == 200 and envelope["readback_raw_words"] == [0]
@@ -303,7 +331,7 @@ def test_gateway_command_ownership_lifecycle_rejections_and_read_independence(
         # Release revokes old ownership; wrong owner cannot release.
         status, envelope = _http(
             port, "POST", COMMAND_OWNERSHIP_RELEASE_ENDPOINT,
-            token="write-token",
+            token="autonomous-token",
             body={**_identity(), "request_id": "rel-wrong",
                   "lease_id": autonomous_lease["lease_id"],
                   "owner_id": "wrong", "mode": "autonomous_control"})
@@ -311,13 +339,13 @@ def test_gateway_command_ownership_lifecycle_rejections_and_read_independence(
         assert envelope["error_category"] == "command_ownership_mismatch"
         status, envelope = _http(
             port, "POST", COMMAND_OWNERSHIP_RELEASE_ENDPOINT,
-            token="write-token",
+            token="autonomous-token",
             body={**_identity(), "request_id": "rel-1",
                   "lease_id": autonomous_lease["lease_id"],
                   "owner_id": "controller", "mode": "autonomous_control"})
         assert status == 200 and envelope["ownership"]["released"] is True
         status, envelope = _http(
-            port, "POST", READBACK_ENDPOINT, token="write-token",
+            port, "POST", READBACK_ENDPOINT, token="autonomous-token",
             body=_readback_body(request_id="rb-released",
                                 ownership=autonomous_lease))
         assert status == 403
@@ -431,7 +459,9 @@ def test_gateway_validates_ownership_immediately_before_serial_dispatch(
 def test_manual_physical_client_acquires_releases_and_respects_competing_owner(
         tmp_path):
     serial = CommandSerial(mode_value=0)
-    with _running_command_gateway(tmp_path, serial=serial) as gateway:
+    with _running_command_gateway(
+            tmp_path, serial=serial, rules=_mode_and_schedule_rules(),
+            autonomous_token="autonomous-token") as gateway:
         port = gateway["port"]
         token_file = gateway["command_token"]
         client = PhysicalCommandClient(
@@ -464,7 +494,8 @@ def test_manual_physical_client_acquires_releases_and_respects_competing_owner(
         competing = PhysicalCommandClient(
             address="127.0.0.1", port=port, gateway_channel="inverter_1",
             slave_id=1, device_id="inverter_home", firmware="V120005",
-            protocol_version="01.36", token_file=str(token_file),
+            protocol_version="01.36",
+            token_file=str(gateway["autonomous_token"]),
             register_address=0x1110, allowed_values=(0, 3))
         with pytest.raises(PhysicalCommandTransportError) as exc_info:
             competing.acquire_ownership(
@@ -551,7 +582,9 @@ def test_autonomous_gateway_writer_uses_gateway_lease_end_to_end(tmp_path):
     try:
         with _running_command_gateway(
                 gateway_root, serial=serial,
-                command_token="autonomous-write-token") as gateway:
+                rules=_mode_and_schedule_rules(),
+                command_token="write-token",
+                autonomous_token="autonomous-write-token") as gateway:
             config = replace(
                 config,
                 gateway=replace(config.gateway, port=gateway["port"]))

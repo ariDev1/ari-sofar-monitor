@@ -92,6 +92,12 @@ quantity = 1
 #
 # [command]
 # token_file = "/etc/ari-sofar-gateway/command.token"
+# Optional separate owner-only autonomous command token. It is bound to
+# autonomous_control ownership and restricted at the gateway to the existing
+# 0x1110/1 values {0,3} and six-word 0x1187/6 schedule bounds; all other
+# command families are rejected. It must be distinct from read and manual
+# command tokens. Requires existing 0x1110/1 and 0x1187/6 command rules.
+# autonomous_token_file = "/etc/ari-sofar-gateway/autonomous_command.token"
 # channel = "inverter_1"
 # slave_id = 1
 # device_id = "inverter_home"
