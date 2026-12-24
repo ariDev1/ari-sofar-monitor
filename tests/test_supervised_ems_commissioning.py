@@ -1632,3 +1632,4 @@ def test_supervised_frontend_javascript_module_loading_and_mode_contract():
     assert "ems-previous-attempt" in ems_js
     assert "Previous failed attempt (historical)" in ems_js
     assert "Current charging eligibility" in ems_js
+    assert "not itself a confirmed charging prohibition" in ems_js

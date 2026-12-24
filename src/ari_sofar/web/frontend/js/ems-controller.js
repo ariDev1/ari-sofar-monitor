@@ -641,14 +641,16 @@ function renderPanel() {
     ];
   } else if (alarmsActive || eligibilityBlocked) {
     protectionParts = [
-      alarmsActive
-        ? `Protection: BMS alarm bits set (${fmtValue(protection.bms_alarms_raw)})`
-        : "BMS charging eligibility blocked",
+      eligibilityBlocked
+        ? "BMS charging eligibility blocked"
+        : `Protection: BMS alarm bits set (${fmtValue(protection.bms_alarms_raw)})`,
+      ...(eligibilityBlocked && alarmsActive
+        ? [`alarm bits set (${fmtValue(protection.bms_alarms_raw)})`] : []),
       unknownAlarmBits
         ? `unknown alarm bits 0x${unknownAlarmBits.toString(16)}`
         : (lowTemperatureFlag
           ? (eligibilityKnown
-            ? "low-temperature indication; charging blocked"
+            ? "low-temperature indication present (not itself a confirmed charging prohibition)"
             : "low-temperature indication; charging eligibility not evaluated")
           : "other alarm/eligibility bits present"),
       ...(eligibilityBlockers.length
