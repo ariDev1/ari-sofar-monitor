@@ -1,0 +1,66 @@
+# Sanitized example configuration for the read-only shadow ARI EMS controller.
+# Phase 2 shadow mode only: NO command credential, NO register writes and NO
+# automatic correction of inverter settings exist in this configuration.
+# Copy to an ignored owner-only local path and replace placeholder paths.
+# Keep token values and private endpoints out of Git.
+
+# Disabled by default; set true only when intentionally starting shadow polling.
+enabled = false
+
+# ARI only. Labor remains read-only and is rejected by the controller.
+device_id = "inverter_home"
+
+# Phase 2 supports only the operator-confirmed Fixed Passive reference.
+profile = "fixed_passive"
+poll_interval_s = 5.0
+freshness_max_age_s = 15.0
+mask_refresh_s = 300.0
+mask_max_age_s = 360.0
+comm_backoff_s = [1.0, 2.0, 5.0, 10.0, 30.0]
+state_persist_interval_s = 60.0
+state_dir = "/var/lib/ari-sofar-ems-controller"
+
+[desired]
+mode = 3
+gdes_w = 0
+blo_w = 100
+bup_w = 400
+# Stored Passive timeout/action must remain 0/0; the controller only compares
+# it and never writes it in Phase 2.
+timeout_s = 0
+timeout_action = 0
+
+[gateway]
+# Existing local gateway read-only endpoint. This credential is the gateway
+# READ token only; do not configure a command token.
+address = "127.0.0.1"
+port = 8080
+channel = "inverter_1"
+slave_id = 1
+token_file = "/etc/ari-sofar-gateway/token"
+use_tls = false
+# ca_file = "/etc/ari-sofar-ems-controller/gateway-ca.pem"
+network_timeout_s = 4.0
+
+[api]
+# Future Viewer integration: loopback-only, authenticated, read-only GET API.
+enabled = false
+bind_address = "127.0.0.1"
+port = 18090
+token_file = "/etc/ari-sofar-ems-controller/api.token"
+
+[event_log]
+max_bytes = 8388608
+max_files = 8
+fsync = true
+
+# The gateway allowlist must already cover these reviewed FC03 intervals
+# (no gateway change is made by the controller):
+#   0x0400/4, 0x0404/1, 0x0405/18, 0x0432/12   realtime/operating/faults
+#   0x0604/6                                    battery voltage/current/power/temp/SOC/SOH
+#   0x0640/4, 0x0644/2                          battery limits mask and current limits
+#   0x1100/4, 0x1110/1                          remote mask and energy storage mode
+#   0x1180/4, 0x1184/2, 0x1187/6                passive mask, timeout/action, Gdes/Blo/Bup
+#   0x9000/4, 0x900E/8, 0x9016/2                BMS mask, realtime/protection, alarms
+# Read authorization is enforced by the existing gateway; missing or denied
+# intervals are reported as cannot_verify, never replaced with guessed values.

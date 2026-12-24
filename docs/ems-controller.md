@@ -1,0 +1,86 @@
+# ARI EMS controller — Phase 2 read-only shadow implementation
+
+Status: 2026-12-24, branch `feature/autonomous-ems-controller`. This is the
+implemented read-only shadow service described by
+[autonomous-ems-controller](autonomous-ems-controller.md). It has **no write
+path, no command credential, no serial access and no Viewer/monitor-database
+dependency**; it does not correct inverter settings.
+
+## Components
+
+| Path | Purpose |
+|---|---|
+| `src/ari_sofar/ems_controller/` | Standalone daemon library: config, FC03 read-only gateway client, fixed plan/decoders, freshness/status comparison, persistent state, bounded hash-chained event journal, loopback status API and CLI |
+| `config.ems-controller.example.toml` | Sanitized human-readable configuration example; disabled by default and Fixed Passive only |
+| `docs/ari-sofar-ems-controller.service.example` | Hardened systemd template; no serial group and no command token |
+| `ari-sofar-ems-controller` console script | `--config`, `--check`, `--once`, `--version` |
+| `tests/test_ems_controller.py` | Focused synthetic tests: matches/differs/cannot_verify, missing/stale/unsupported evidence, communication loss/backoff/recovery, restart/persistence, bounded log rotation, authenticated loopback API, loopback gateway FC03 end-to-end and static zero-write checks |
+
+## Fixed shadow profile and read plan
+
+The only supported profile is `fixed_passive`: mode `3`, `Gdes=0 W`,
+`Blo=100 W`, `Bup=400 W`, stored timeout/action `0/0` as a verified
+precondition. Configuration rejects other targets/profiles, Labor/other
+devices, non-loopback API binds, non-loopback plaintext gateway endpoints,
+unknown fields and any command/write-credential field.
+
+The fixed existing approved read plan covers:
+
+* remote/realtime/BMS/battery masks (`0x0400/4`, `0x0640/4`, `0x9000/4`,
+  `0x1100/4`, `0x1180/4`), cached for `mask_refresh_s` (default 300 s);
+* energy storage mode `0x1110/1`, Passive timeout/action `0x1184/2`, Passive
+  `Gdes/Blo/Bup` `0x1187/6`;
+* operating state `0x0404/1`, battery voltage/current/power/temperature/SOC/SOH
+  `0x0604/6`;
+* 30 inverter fault words `0x0405/18`, `0x0432/12` (partial mask-supported runs
+  preserved and marked);
+* BMS realtime SOC/SOH/protection `0x900E/8`, BMS alarm words `0x9016/2` and
+  inverter-held battery current limits `0x0644/2`.
+
+Every block is read atomically or reported unavailable; missing, denied,
+unsupported or stale evidence is never replaced with a zero or guessed value.
+Status reports `matches`, `differs` or `cannot_verify` for configuration and an
+overall conservative status; the actual state includes per-block outcome,
+timestamps/ages, raw words where available, decoded values and blockers.
+
+## Gateway and polling
+
+The controller uses only the existing authenticated `ari-rtu-gateway/1`
+read endpoint through `RemoteRtuTransport` (read token only, loopback HTTP or
+existing TLS). It never opens RS485. The gateway allowlist must already include
+the intervals listed in the example configuration; missing intervals are
+reported as `cannot_verify`/refusal and no gateway permissions are changed.
+
+Default polling is one compact cycle every 5 s (10 dynamic reads after mask
+cache refresh). Masks refresh every 300 s. A communication failure backs off
+`1, 2, 5, 10, 30 s`, logs `communication_lost` only on the transition and
+`communication_recovered` on recovery, and performs no retry write. Idle
+traffic adds serial bus requests through the gateway; gateway serialization
+prevents concurrent serial transmission, but formal read-priority/ownership
+coordination with the central monitor remains an unresolved Phase 3 item (see
+architecture §7/§17). No exclusive control lease exists in shadow mode because
+the controller has no write authority.
+
+## Persistence and status API
+
+State is an atomic owner-only JSON file (`state.json`) with restart count,
+counters and last report; old inverter values are not treated as fresh after a
+restart. The event journal is owner-only JSONL segments with sequence numbers,
+`prev_hash`/`hash`, fsync option, size/file-count rotation and bounded reads
+(defaults 8 MiB × 8 files). No credentials or private endpoints are logged.
+
+When enabled, the loopback-only authenticated API (owner-only bearer token)
+serves `GET /v1/health`, `GET /v1/status` and `GET /v1/events?limit=N`. It
+exposes no POST/PUT/PATCH/DELETE or write/command endpoint.
+
+## Runtime and first deployment proposal (not installed)
+
+1. Validate the locally copied config and owner-only token files with
+   `ari-sofar-ems-controller --config ... --check` (no network).
+2. Keep `enabled = false` and run one isolated `--once` read-only shadow cycle
+   against a loopback/synthetic gateway or the existing local gateway only
+   after the operator has verified the reviewed read allowlist is present.
+3. Authorize/install only the read-only token access and the service template
+   on Omarchy as a separate deployment step; start the shadow controller with
+   `enabled = true`, observe status/events and monitor acquisition latency.
+4. Do not deploy or add command rules until Phase 3/4 separate authorization.

@@ -21,6 +21,7 @@ browser = ["playwright==1.66.0"]
 ari-sofar = "ari_sofar.cli:main"
 ari-sofar-gateway = "ari_sofar.gateway.cli:main"
 ari-sofar-command-gateway = "ari_sofar.command.cli:main"
+ari-sofar-ems-controller = "ari_sofar.ems_controller.cli:main"
 
 [tool.setuptools]
 package-dir = {"" = "src"}
@@ -37,8 +38,12 @@ where = ["src"]
     "config.example.toml",
     "config.gateway.example.toml",
     "config.ems.example.toml",
+    "config.ems-controller.example.toml",
 ]
-"share/ari-sofar-monitor/docs" = ["docs/ari-sofar-gateway.service.example"]
+"share/ari-sofar-monitor/docs" = [
+    "docs/ari-sofar-gateway.service.example",
+    "docs/ari-sofar-ems-controller.service.example",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

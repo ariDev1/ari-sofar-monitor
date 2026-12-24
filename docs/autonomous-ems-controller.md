@@ -1,11 +1,12 @@
 # Autonomous ARI EMS Controller — Phase 1 architecture
 
-Status: architecture and implementation preparation only, 2026-12-24, branch
-`feature/autonomous-ems-controller`, baseline `v0.10.0`
-(`c9c6953eb2dfc85fc8134dc858b852fff101c3b4`). **No controller code, physical
-command, gateway change, service installation, production database access or
-deployment is part of this phase.** ARI is the only control target; Labor is
-read-only and unchanged; Emonio remains optional.
+Status: architecture and Phase 2 read-only shadow implementation, 2026-12-24,
+branch `feature/autonomous-ems-controller`, baseline `v0.10.0`
+(`c9c6953eb2dfc85fc8134dc858b852fff101c3b4`). Phase 2 implementation details
+are in [ems-controller](ems-controller.md). **No physical command, gateway
+permission change, command credential, service installation, production
+database access or deployment is part of this work.** ARI is the only control
+target; Labor is read-only and unchanged; Emonio remains optional.
 
 This document designs a lightweight, independent, local EMS controller that can
 run continuously on the Omarchy laptop without the Viewer, browser, monitor
@@ -533,7 +534,7 @@ connection, no token exposure:
 | Phase | Content | Gate / status |
 |---|---|---|
 | 1 | Architecture, reusable inventory, firmware assumptions split, panel design, roadmap | **This document; documentation only, no writes/deployment** |
-| 2 | **Read-only shadow controller** service skeleton: config/state/freshness/event journal, gateway FC03-only client, ownership/read-only lease, no write or command credential; records what it would do/verify and exposes local status | No physical write capability compiled/authorized; run alongside monitor with fake/loopback gateway and synthetic registers; verify no write method/import path and zero unintended traffic |
+| 2 | **Read-only shadow controller** service skeleton: config/state/freshness/event journal, gateway FC03-only client, ownership/read-only shadow status, no write or command credential; records what it would do/verify and exposes local status | **Implemented on feature branch (not deployed)**; no write method/credential/import path, loopback synthetic and static zero-write checks pass; formal cross-process ownership/contention remains Phase 3 |
 | 3 | Hardened controller daemon with cross-process ownership/manual handover, authenticated Viewer API, bounded event journal, systemd unit packaging (not installed) and comprehensive synthetic tests for every FSM transition, comm loss, unknown outcome, restart, restoration and lease conflict | Loopback/simulated gateway only; no production deployment; review auth/lease/event contracts |
 | 4 | Controlled ARI bench/field supervised commissioning of Fixed Passive only: gateway separate controller credential/exact rules (separately approved), explicit Start/Pause/Stop&Restore, capture/restore verification, communication-loss observation and one controlled inverter restart test under written authorization and independent electrical shutdown readiness | Requires owner authorization and physical evidence checklist; Labor untouched; no expansion beyond Fixed Passive |
 | 5 | Production enablement of lightweight systemd service on Omarchy with Viewer proxy/panel, monitoring/backup/update procedures, shadow/active observation metrics, documented recovery drills | Only after Phase 4 passes all safety/restoration/comm-loss/restart evidence and owner approves deployment; no automatic expansion to other schedules/devices |

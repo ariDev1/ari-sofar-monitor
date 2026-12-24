@@ -1,0 +1,541 @@
+"""Focused synthetic tests for the read-only shadow EMS controller.
+
+No test opens a real serial port, production gateway, monitor database or
+Viewer.  The single loopback gateway test uses the existing fake-serial gateway
+fixture with an isolated temporary token and state directory.  All controller
+writes are forbidden by test doubles and static AST checks.
+"""
+from __future__ import annotations
+
+import ast
+from datetime import datetime, timedelta, timezone
+import hashlib
+import json
+import os
+from pathlib import Path
+import socket
+import stat
+import time
+import urllib.error
+import urllib.request
+
+import pytest
+
+from ari_sofar.ems_controller.api import StatusApi
+from ari_sofar.ems_controller.config import (
+    ApiConfig, ControllerConfigError, FIXED_PASSIVE,
+    load_controller_config,
+)
+from ari_sofar.ems_controller.controller import ShadowController
+from ari_sofar.ems_controller.events import EventLog
+
+ROOT = Path(__file__).parents[1]
+PACKAGE = ROOT / "src/ari_sofar/ems_controller"
+
+
+class FakeClock:
+    def __init__(self):
+        self.now = 0.0
+        self.base = datetime(2026, 12, 24, 12, 0, tzinfo=timezone.utc)
+
+    def monotonic(self):
+        return self.now
+
+    def wall(self):
+        return self.base + timedelta(seconds=self.now)
+
+    def advance(self, seconds):
+        self.now += seconds
+
+
+class ReadOnlyFakeTransport:
+    """Records FC03 reads; any write method call is a test failure."""
+
+    def __init__(self, words=None, *, fail_all=False, fail_addresses=None):
+        self.words = dict(DEFAULT_WORDS)
+        if words:
+            self.words.update(words)
+        self.fail_all = fail_all
+        self.fail_addresses = set(fail_addresses or ())
+        self.calls = []
+        self.disconnected = False
+
+    def read_holding_registers(self, address, count):
+        self.calls.append((address, count))
+        if self.fail_all or address in self.fail_addresses:
+            raise TimeoutError(f"synthetic timeout at {address:#06x}")
+        return [self.words.get(address + offset, 0)
+                for offset in range(count)]
+
+    def write_holding_register(self, *args, **kwargs):
+        raise AssertionError("shadow controller must never write a register")
+
+    def write_multiple_registers(self, *args, **kwargs):
+        raise AssertionError("shadow controller must never write registers")
+
+    def disconnect(self):
+        self.disconnected = True
+
+
+def _mask_words(base: int, supported: set[int] | None = None) -> list[int]:
+    addresses = set(supported) if supported is not None else {
+        base + offset for offset in range(64)}
+    addresses.update(base + offset for offset in range(4))  # self bits
+    value = 0
+    for offset in range(64):
+        if base + offset in addresses:
+            value |= 1 << offset
+    return [(value >> (16 * (3 - index))) & 0xFFFF for index in range(4)]
+
+
+def _i32(value: int) -> tuple[int, int]:
+    raw = value & 0xFFFFFFFF
+    return (raw >> 16) & 0xFFFF, raw & 0xFFFF
+
+
+def _default_words() -> dict[int, int]:
+    words: dict[int, int] = {}
+    for base in (0x0400, 0x0640, 0x1100, 0x1180, 0x9000):
+        for index, word in enumerate(_mask_words(base)):
+            words[base + index] = word
+    words[0x1110] = 3  # Passive
+    words[0x1184] = 0  # timeout disabled
+    words[0x1185] = 0  # action 0
+    g_hi, g_lo = _i32(0)
+    words[0x1187], words[0x1188] = g_hi, g_lo
+    b_hi, b_lo = _i32(100)
+    words[0x1189], words[0x118A] = b_hi, b_lo
+    u_hi, u_lo = _i32(400)
+    words[0x118B], words[0x118C] = u_hi, u_lo
+    words.update({
+        0x0404: 2,  # grid-connected operating state
+        0x0604: 4000, 0x0605: 26, 0x0606: 10,
+        0x0607: 7, 0x0608: 70, 0x0609: 99,
+        0x9012: 70, 0x9013: 99, 0x9014: 0, 0x9015: 0,
+        0x900E: 70, 0x900F: 4000, 0x9010: 26, 0x9011: 70,
+        0x9016: 0, 0x9017: 0,
+        0x0644: 266, 0x0645: 1333,
+    })
+    return words
+
+
+DEFAULT_WORDS = _default_words()
+
+
+def _write_config(tmp_path: Path, *, port: int = 8080, **overrides) -> Path:
+    token = tmp_path / "gateway.token"
+    if not token.exists():
+        token.write_text("read-only-token")
+        token.chmod(0o600)
+    state = tmp_path / "state"
+    lines = [
+        "enabled = true",
+        'device_id = "inverter_home"',
+        'profile = "fixed_passive"',
+        "poll_interval_s = 5.0",
+        "freshness_max_age_s = 15.0",
+        "mask_refresh_s = 300.0",
+        "mask_max_age_s = 360.0",
+        "comm_backoff_s = [1.0, 2.0, 5.0, 10.0, 30.0]",
+        "state_persist_interval_s = 60.0",
+        f'state_dir = "{state}"',
+        "[desired]",
+        "mode = 3", "gdes_w = 0", "blo_w = 100", "bup_w = 400",
+        "timeout_s = 0", "timeout_action = 0",
+        "[gateway]",
+        'address = "127.0.0.1"',
+        f"port = {port}",
+        'channel = "inverter_1"',
+        "slave_id = 1",
+        f'token_file = "{token}"',
+        "use_tls = false",
+        "network_timeout_s = 4.0",
+        "[api]",
+        "enabled = false",
+        'bind_address = "127.0.0.1"',
+        "port = 18090",
+        f'token_file = "{tmp_path / "api.token"}"',
+        "[event_log]",
+        "max_bytes = 1048576",
+        "max_files = 4",
+        "fsync = false",
+    ]
+    for key, value in overrides.items():
+        rendered = json.dumps(value) if isinstance(value, (str, list)) else str(value).lower() if isinstance(value, bool) else str(value)
+        lines = [line for line in lines
+                 if not line.startswith(f"{key} =")]
+        lines.append(f"{key} = {rendered}")
+    path = tmp_path / "controller.toml"
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return path
+
+
+def _controller(tmp_path: Path, transport=None, clock=None, *,
+                port: int = 8080):
+    config = load_controller_config(_write_config(tmp_path, port=port))
+    clock = clock or FakeClock()
+    return ShadowController(
+        config, transport=transport or ReadOnlyFakeTransport(),
+        clock=clock.monotonic, wall_clock=clock.wall), clock
+
+
+def test_config_example_defaults_validation_and_no_command_credentials():
+    example = load_controller_config(ROOT / "config.ems-controller.example.toml")
+    assert example.enabled is False
+    assert example.profile == "fixed_passive"
+    assert example.desired == FIXED_PASSIVE
+    assert example.gateway.address == "127.0.0.1"
+    assert example.api.bind_address == "127.0.0.1"
+    assert example.public_dict()["shadow_only"] is True
+    assert example.public_dict()["physical_write_capability"] is False
+    assert example.public_dict()["command_credentials_configured"] is False
+    assert "command_token" not in json.dumps(example.public_dict())
+
+    assert example.desired["mode"] == 3
+    assert example.desired["blo_w"] == 100
+
+
+def test_config_rejects_non_fixed_profile_bad_targets_and_write_credentials(tmp_path):
+    path = _write_config(tmp_path)
+    assert load_controller_config(path).desired == FIXED_PASSIVE
+
+    bad = tmp_path / "bad.toml"
+    bad.write_text(path.read_text().replace("profile = \"fixed_passive\"",
+                                            "profile = \"adaptive\""))
+    with pytest.raises(ControllerConfigError):
+        load_controller_config(bad)
+    bad.write_text(path.read_text().replace("blo_w = 100", "blo_w = 120"))
+    with pytest.raises(ControllerConfigError):
+        load_controller_config(bad)
+    bad.write_text(path.read_text() + 'command_token_file = "/tmp/secret"\n')
+    with pytest.raises(ControllerConfigError):
+        load_controller_config(bad)
+    bad.write_text(path.read_text().replace('device_id = "inverter_home"',
+                                            'device_id = "inverter_lab"'))
+    with pytest.raises(ControllerConfigError):
+        load_controller_config(bad)
+    bad.write_text(path.read_text().replace('bind_address = "127.0.0.1"',
+                                            'bind_address = "0.0.0.0"'))
+    with pytest.raises(ControllerConfigError):
+        load_controller_config(bad)
+    bad.write_text(path.read_text().replace('address = "127.0.0.1"',
+                                            'address = "192.0.2.10"'))
+    with pytest.raises(ControllerConfigError):
+        load_controller_config(bad)
+
+
+def test_fixed_passive_matches_continuous_compare_reads_required_evidence(tmp_path):
+    transport = ReadOnlyFakeTransport()
+    controller, _clock = _controller(tmp_path, transport)
+    report = controller.run_cycle()
+    assert report["shadow_only"] is True
+    assert report["physical_write_capability"] is False
+    assert report["command_credentials_configured"] is False
+    assert report["overall_status"] == "matches"
+    assert report["configuration"]["status"] == "matches"
+    assert report["configuration"]["actual"] == {
+        "mode": 3, "mode_label": "passive", "gdes_w": 0, "blo_w": 100,
+        "bup_w": 400, "timeout_s": 0, "timeout_action": 0,
+    }
+    assert report["configuration"]["differences"] == []
+    assert report["evidence"]["soc_pct"] == 70
+    assert report["evidence"]["bms_soc_pct"] == 70
+    assert report["evidence"]["operating_state"] == {"operating_state": 2}
+    assert report["evidence"]["battery"]["power_w"] == 100
+    assert report["evidence"]["faults"]["active_count"] == 0
+    assert report["evidence"]["faults"]["unknown_active_count"] == 0
+    assert report["evidence"]["protection"]["bms_protection_0_raw"] == 0
+    assert report["evidence"]["protection"]["bms_alarms_raw"] == 0
+    assert report["evidence"]["protection"]["battery_charge_current_limit_a"] == 2.66
+    # All requests were exact read calls; no write method was available/called.
+    assert transport.calls
+    assert all(count > 0 for _, count in transport.calls)
+    # A second cycle reuses fresh masks (no mask re-read inside mask_refresh).
+    first_count = len(transport.calls)
+    controller.run_cycle()
+    assert len(transport.calls) > first_count
+    assert (0x1180, 4) not in transport.calls[first_count:]
+    controller.close()
+
+
+def test_difference_and_missing_evidence_reporting_never_substitutes(tmp_path):
+    clock = FakeClock()
+    words = dict(DEFAULT_WORDS)
+    words[0x1110] = 0  # Self-use differs from desired Passive
+    transport = ReadOnlyFakeTransport(words)
+    controller, _ = _controller(tmp_path, transport, clock)
+    report = controller.run_cycle()
+    assert report["configuration"]["status"] == "differs"
+    assert report["overall_status"] == "differs"
+    assert report["configuration"]["differences"] == [
+        {"field": "mode", "desired": 3, "actual": 0}]
+    controller.close()
+
+    tmp2 = tmp_path / "missing"
+    tmp2.mkdir()
+    clock2 = FakeClock()
+    failing = ReadOnlyFakeTransport(fail_addresses={0x1187})
+    controller2, _ = _controller(tmp2, failing, clock2)
+    report2 = controller2.run_cycle()
+    assert report2["overall_status"] == "cannot_verify"
+    assert report2["configuration"]["status"] == "cannot_verify"
+    assert "passive_schedule_timeout" in report2["configuration"]["blockers"]
+    assert report2["configuration"]["actual"]["gdes_w"] is None
+    assert report2["configuration"]["actual"]["blo_w"] is None
+    assert report2["evidence"]["blocks"]["passive_schedule"]["usable"] is False
+    assert report2["evidence"]["blocks"]["passive_schedule"]["outcome"] == "timeout"
+    assert report2["evidence"]["soc_pct"] == 70  # unaffected block remains explicit
+    controller2.close()
+
+
+def test_unsupported_by_mask_does_not_request_or_fabricate(tmp_path):
+    clock = FakeClock()
+    supported = {0x1180, 0x1181, 0x1182, 0x1183, 0x1184, 0x1185}
+    words = dict(DEFAULT_WORDS)
+    for index, word in enumerate(_mask_words(0x1180, supported)):
+        words[0x1180 + index] = word
+    transport = ReadOnlyFakeTransport(words)
+    controller, _ = _controller(tmp_path, transport, clock)
+    report = controller.run_cycle()
+    assert report["configuration"]["status"] == "cannot_verify"
+    assert report["overall_status"] == "cannot_verify"
+    assert report["evidence"]["blocks"]["passive_schedule"]["outcome"] == "unsupported_by_mask"
+    assert "passive_schedule_unsupported_by_mask" in report["limitations"]
+    assert (0x1187, 6) not in transport.calls
+    # timeout/action was supported and decoded, schedule was not fabricated
+    assert report["configuration"]["actual"]["timeout_s"] == 0
+    assert report["configuration"]["actual"]["bup_w"] is None
+    controller.close()
+
+
+def test_freshness_tracks_age_and_status_turns_cannot_verify(tmp_path):
+    clock = FakeClock()
+    transport = ReadOnlyFakeTransport()
+    controller, _ = _controller(tmp_path, transport, clock)
+    assert controller.run_cycle()["overall_status"] == "matches"
+    calls_before = len(transport.calls)
+    clock.advance(16.0)  # > freshness_max_age_s=15
+    report = controller.status()
+    assert len(transport.calls) == calls_before  # status read performs no I/O
+    assert report["overall_status"] == "cannot_verify"
+    assert report["configuration"]["status"] == "cannot_verify"
+    assert report["evidence"]["blocks"]["passive_schedule"]["outcome"] == "stale"
+    assert report["configuration"]["actual"]["mode"] is None
+    assert "passive_schedule_stale" in report["blockers"]
+    assert "passive_schedule" in report["freshness"]["stale_or_unusable_blocks"]
+    controller.close()
+
+
+def test_communication_loss_backoff_recovery_and_no_write_retry(tmp_path):
+    clock = FakeClock()
+    transport = ReadOnlyFakeTransport()
+    controller, _ = _controller(tmp_path, transport, clock)
+    transport.fail_all = True
+    report = controller.run_cycle()
+    assert report["overall_status"] == "cannot_verify"
+    assert report["communication"]["state"] == "lost"
+    assert report["communication"]["consecutive_failures"] == 1
+    assert controller.next_poll_interval() == 1.0
+    clock.advance(1.0)
+    report = controller.run_cycle()
+    assert report["communication"]["consecutive_failures"] == 2
+    assert controller.next_poll_interval() == 2.0
+    transport.fail_all = False
+    clock.advance(2.0)
+    report = controller.run_cycle()
+    assert report["overall_status"] == "matches"
+    assert report["communication"]["state"] == "recovered"
+    assert report["communication"]["consecutive_failures"] == 0
+    assert controller.next_poll_interval() == 5.0
+    events = [row["event"] for row in controller.events(limit=100)["events"]]
+    assert events.count("communication_lost") == 1
+    assert events.count("communication_recovered") == 1
+    controller.close()
+
+
+def test_persistent_state_event_log_restart_and_bounded_rotation(tmp_path):
+    clock = FakeClock()
+    transport = ReadOnlyFakeTransport()
+    controller, _ = _controller(tmp_path, transport, clock)
+    controller.run_cycle()
+    controller.close()
+    state_path = tmp_path / "state/state.json"
+    assert state_path.is_file()
+    assert stat.S_IMODE(state_path.stat().st_mode) == 0o600
+    state = json.loads(state_path.read_text())
+    assert state["schema"] == "ari_sofar_ems_controller_state_v1"
+    assert state["restart_count"] == 1
+    assert state["poll_count"] == 1
+    assert state["last_overall_status"] == "matches"
+    assert state["shadow_only"] is True
+
+    restarted, _ = _controller(tmp_path, ReadOnlyFakeTransport(), clock)
+    assert restarted.restart_count == 2
+    assert restarted.restart_recovered is True
+    before = restarted.status()
+    assert before["overall_status"] == "cannot_verify"  # no stale evidence reused
+    assert before["controller"]["poll_count"] == 1
+    assert restarted.previous_persisted_report["overall_status"] == "matches"
+    restarted.run_cycle()
+    restarted.close()
+    rows = json.loads(state_path.read_text())
+    assert rows["restart_count"] == 2
+    assert rows["poll_count"] == 2
+    events = EventLog(tmp_path / "state/events", fsync=False).read(limit=100)
+    assert any(row["event"] == "controller_started" and
+               row["details"]["restart_recovered"] is True for row in events)
+
+    # Bounded rotation and hash-chain integrity.
+    log = EventLog(tmp_path / "bounded", max_bytes=1024, max_files=3, fsync=False)
+    for index in range(60):
+        log.append("test_event", details={"index": index, "pad": "x" * 40})
+    files = list((tmp_path / "bounded").glob("events-*.jsonl"))
+    assert len(files) <= 3
+    assert log.storage_bytes() <= 1024 * 3
+    kept = log.read(limit=5)
+    assert len(kept) == 5
+    assert [row["sequence"] for row in kept] == sorted(
+        row["sequence"] for row in kept)
+    for row in kept:
+        payload = {key: value for key, value in row.items() if key != "hash"}
+        canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"),
+                               ensure_ascii=True)
+        assert hashlib.sha256(canonical.encode()).hexdigest() == row["hash"]
+
+
+def test_loopback_authenticated_status_api_read_only(tmp_path):
+    clock = FakeClock()
+    controller, _ = _controller(tmp_path, ReadOnlyFakeTransport(), clock)
+    controller.run_cycle()
+    token_file = tmp_path / "api.token"
+    token_file.write_text("viewer-status-token")
+    token_file.chmod(0o600)
+    api_config = ApiConfig(enabled=True, bind_address="127.0.0.1", port=0,
+                           token_file=str(token_file))
+    api = StatusApi(api_config, controller).start()
+    base = f"http://127.0.0.1:{api.port}"
+
+    def request(path, *, method="GET", token=None):
+        req = urllib.request.Request(base + path, method=method)
+        if token is not None:
+            req.add_header("Authorization", f"Bearer {token}")
+        try:
+            with urllib.request.urlopen(req, timeout=3) as response:
+                return response.status, json.loads(response.read())
+        except urllib.error.HTTPError as exc:
+            return exc.code, json.loads(exc.read())
+
+    try:
+        status, _ = request("/v1/status")
+        assert status == 401
+        status, _ = request("/v1/status", token="wrong")
+        assert status == 401
+        status, payload = request("/v1/status", token="viewer-status-token")
+        assert status == 200
+        assert payload["overall_status"] == "matches"
+        assert payload["shadow_only"] is True
+        assert payload["physical_write_capability"] is False
+        status, payload = request("/v1/events?limit=5",
+                                  token="viewer-status-token")
+        assert status == 200
+        assert payload["count"] >= 1
+        status, payload = request("/v1/status", method="POST",
+                                  token="viewer-status-token")
+        assert status == 405
+        assert payload["error"] == "shadow_read_only_api"
+        status, _ = request("/v1/command/write", token="viewer-status-token")
+        assert status == 404
+    finally:
+        api.stop()
+        controller.close()
+    with pytest.raises(ControllerConfigError):
+        load_controller_config(tmp_path / "missing.toml")
+
+
+def test_cli_check_validates_credentials_without_creating_state(tmp_path, capsys):
+    from ari_sofar.ems_controller.cli import main
+    _write_config(tmp_path)
+    state_dir = tmp_path / "state"
+    assert not state_dir.exists()
+    assert main(["--config", str(tmp_path / "controller.toml"), "--check"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["configuration"] == "valid"
+    assert payload["shadow_only"] is True
+    assert payload["command_credentials_configured"] is False
+    assert not state_dir.exists()
+    (tmp_path / "gateway.token").chmod(0o644)
+    assert main(["--config", str(tmp_path / "controller.toml"), "--check"]) == 2
+    assert "permissions are too open" in capsys.readouterr().err
+
+
+def test_static_zero_write_guarantee_and_independent_imports():
+    forbidden_calls = {
+        "write_holding_register", "write_multiple_registers", "write_registers",
+        "CommandGatewayClient", "PhysicalCommandClient",
+    }
+    forbidden_text = ("command_token", "/v1/command/write", "write_holding_registers",
+                      "write_multiple_registers")
+    for path in PACKAGE.glob("*.py"):
+        source = path.read_text(encoding="utf-8")
+        tree = ast.parse(source)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Name):
+                assert node.id not in forbidden_calls, (path, node.id)
+            if isinstance(node, (ast.Import, ast.ImportFrom)):
+                names = ([alias.name for alias in node.names]
+                         if isinstance(node, ast.Import) else [node.module or ""])
+                joined = " ".join(names)
+                assert "ari_sofar.web" not in joined
+                assert "ari_sofar.storage" not in joined
+                assert "ari_sofar.ems." not in joined
+                assert "ari_sofar.acquisition" not in joined
+                assert "command" not in joined
+        # api.py uses HTTPResponse.write for socket output only; the transport
+        # read call is the only Modbus interaction in client.py.
+        if path.name == "client.py":
+            tree = ast.parse(source)
+            called = [node.func.attr for node in ast.walk(tree)
+                      if isinstance(node, ast.Call) and
+                      isinstance(node.func, ast.Attribute)]
+            assert "read_holding_registers" in called
+            assert "write_holding_registers" not in called
+        if path.name in ("config.py", "controller.py", "client.py", "plan.py"):
+            for text in forbidden_text:
+                assert text not in source, (path, text)
+
+
+def test_loopback_gateway_authenticated_fc03_e2e_zero_writes(tmp_path):
+    from test_modbus_rtu import frame
+    from test_remote_rtu import (GatewayAllowInterval, GatewaySerial,
+                                 SerialFactory, _channel, running_gateway)
+
+    class RecordingSerial(GatewaySerial):
+        pass
+
+    serial = RecordingSerial(dict(DEFAULT_WORDS))
+    factory = SerialFactory(serial)
+    allowlist = tuple(GatewayAllowInterval(1, address, count) for address, count in (
+        (0x0400, 4), (0x0404, 1), (0x0405, 18), (0x0432, 12),
+        (0x0604, 6), (0x0640, 4), (0x0644, 2), (0x1100, 4),
+        (0x1110, 1), (0x1180, 4), (0x1184, 2), (0x1187, 6),
+        (0x9000, 4), (0x900E, 8), (0x9016, 2),
+    ))
+    _write_config(tmp_path)  # creates the owner-only gateway read token file
+    channel = _channel(path=f"/dev/fake-controller-{os.getpid()}",
+                       allowlist=allowlist, serial_timeout_s=0.2)
+    with running_gateway(tmp_path, channels={"inverter_1": channel},
+                         serial_factories={"inverter_1": factory},
+                         token="read-only-token",
+                         token_path=tmp_path / "gateway.token") as gateway:
+        config = load_controller_config(_write_config(tmp_path, port=gateway["port"]))
+        controller = ShadowController(config)
+        try:
+            report = controller.run_cycle()
+            assert report["overall_status"] == "matches"
+            assert serial.writes
+            for request in serial.writes:
+                assert len(request) >= 8
+                assert request[1] == 0x03  # FC03 only, never FC16/FC06
+            assert not any(request[1] in (0x06, 0x10) for request in serial.writes)
+        finally:
+            controller.close()

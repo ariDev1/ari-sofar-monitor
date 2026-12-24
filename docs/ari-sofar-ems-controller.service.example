@@ -1,0 +1,33 @@
+# Sanitized example only. Do not install during Phase 2 development.
+# Read-only shadow ARI EMS controller: no serial access, no command token,
+# no Viewer/monitor-database dependency and no register-write capability.
+[Unit]
+Description=ARI SOFAR EMS Controller (read-only shadow)
+After=network.target ari-sofar-gateway.service
+Wants=ari-sofar-gateway.service
+
+[Service]
+Type=simple
+User=ari-ems
+Group=ari-ems
+# No SupplementaryGroups=dialout: RS485 is owned only by the gateway.
+ExecStartPre=/opt/ari-sofar/.venv/bin/ari-sofar-ems-controller --config /etc/ari-sofar-ems-controller/controller.toml --check
+ExecStart=/opt/ari-sofar/.venv/bin/ari-sofar-ems-controller --config /etc/ari-sofar-ems-controller/controller.toml
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=15
+Environment=PYTHONUNBUFFERED=1
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+ReadWritePaths=/var/lib/ari-sofar-ems-controller /var/log/ari-sofar-ems-controller
+StateDirectory=ari-sofar-ems-controller
+LogsDirectory=ari-sofar-ems-controller
+
+[Install]
+WantedBy=multi-user.target

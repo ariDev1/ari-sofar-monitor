@@ -1,0 +1,763 @@
+"""Continuous read-only comparison controller (shadow mode only).
+
+The controller reads a fixed reviewed FC03 plan, tracks freshness and
+communication state, persists a small local state file and bounded event log,
+and reports matches/differs/cannot_verify.  It never writes a register, never
+loads a command credential and never corrects inverter settings.
+"""
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import threading
+import time
+from typing import Any, Callable, Mapping
+
+from . import CONTROLLER_CONTRACT, SERVICE_NAME, VERSION
+from .client import (COMMUNICATION_ERROR_CATEGORIES, GatewayReadClient,
+                     ReadOutcome)
+from .config import EmsControllerConfig
+from .events import EventLog
+from .plan import (
+    BLOCK_ORDER, BLOCK_SPECS, CONFIG_BLOCKS, MASK_ORDER, MASK_SPECS,
+    BlockSpec, decode_block, full_block_supported, mask_self_bits_set,
+    mask_words_valid, supported_runs,
+)
+from .state import STATE_SCHEMA, StateStore
+
+
+def _iso(wall_clock: Callable[[], datetime]) -> str:
+    value = wall_clock()
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc).isoformat()
+
+
+class ShadowController:
+    def __init__(self, config: EmsControllerConfig, *,
+                 client: GatewayReadClient | None = None,
+                 transport: Any | None = None,
+                 clock: Callable[[], float] = time.monotonic,
+                 wall_clock: Callable[[], datetime] | None = None,
+                 sleeper: Callable[[float], None] = time.sleep):
+        self.config = config
+        self.clock = clock
+        self.wall_clock = wall_clock or (lambda: datetime.now(timezone.utc))
+        self._sleeper = sleeper
+        self._lock = threading.RLock()
+        self.client = client or GatewayReadClient(config.gateway, transport=transport)
+        self.state_store = StateStore(config.state_path, wall_clock=self.wall_clock)
+        self.event_log = EventLog(
+            config.events_dir, max_bytes=config.event_log.max_bytes,
+            max_files=config.event_log.max_files, fsync=config.event_log.fsync,
+            wall_clock=self.wall_clock, monotonic_clock=self.clock)
+
+        previous = self.state_store.load()
+        self.restart_count = int(previous.get("restart_count", 0)) + 1
+        self.restart_recovered = bool(previous)
+        self.poll_count = int(previous.get("poll_count", 0))
+        self.successful_cycles = int(previous.get("successful_cycles", 0))
+        self.incomplete_cycles = int(previous.get("incomplete_cycles", 0))
+        self.previous_persisted_report = previous.get("last_report")
+        self.last_comm_failure_at = previous.get("last_comm_failure_at")
+        self.last_comm_recovery_at = previous.get("last_comm_recovery_at")
+        self.last_success_at = previous.get("last_success_at")
+        self.last_cycle_at = previous.get("last_cycle_at")
+        self.consecutive_comm_failures = 0
+        self.communication_state = "unknown"
+        self.last_error_category = None
+        self.last_error_message = None
+        self._masks: dict[str, dict[str, Any]] = {}
+        self._blocks: dict[str, dict[str, Any]] = {}
+        self._last_persisted_mono: float | None = None
+        self._last_persisted_status: str | None = previous.get("last_overall_status")
+        self._last_persisted_config_status: str | None = previous.get(
+            "last_configuration_status")
+        self._last_persisted_comm_state: str | None = None
+        self._state_write_failed = False
+        self._closed = False
+        self._cycle_number = 0
+        self.started_at = _iso(self.wall_clock)
+        self._emit("controller_started", "info", {
+            "service": SERVICE_NAME, "version": VERSION,
+            "shadow_only": True, "physical_write_capability": False,
+            "restart_recovered": self.restart_recovered,
+            "restart_count": self.restart_count,
+            "previous_overall_status": previous.get("last_overall_status"),
+            "config_digest": config.config_digest,
+            "device_id": config.device_id,
+            "profile": config.profile,
+        })
+        self._persist(self._build_report(self.clock(), _iso(self.wall_clock)),
+                      changed=True)
+
+    def _emit(self, event: str, severity: str,
+              details: Mapping[str, Any] | None = None) -> None:
+        try:
+            self.event_log.append(event, severity=severity, details=details)
+        except OSError:
+            pass
+
+    def _record_mask_attempt(self, name: str, outcome: ReadOutcome,
+                             observed_at: str, observed_mono: float) -> None:
+        rec = self._masks.setdefault(name, {})
+        rec["last_attempt"] = {
+            "outcome": "success" if outcome.ok else (outcome.category or "read_failed"),
+            "category": outcome.category,
+            "message": outcome.message,
+            "observed_at": observed_at,
+            "observed_mono": observed_mono,
+        }
+        if not outcome.ok:
+            rec["last_attempt_ok"] = False
+            return
+        words = outcome.raw_words or []
+        if not mask_words_valid(words):
+            rec["last_attempt_ok"] = False
+            rec["last_attempt"]["outcome"] = "malformed_response"
+            rec["last_attempt"]["message"] = "capability mask must be four U16 words"
+            return
+        if not mask_self_bits_set(words, MASK_SPECS[name].address):
+            rec["last_attempt_ok"] = False
+            rec["last_attempt"]["outcome"] = "capability_unknown"
+            rec["last_attempt"]["message"] = "capability mask self-bits are not set"
+            return
+        rec["last_success"] = {
+            "words": list(words), "observed_at": observed_at,
+            "observed_mono": observed_mono,
+        }
+        rec["last_attempt_ok"] = True
+
+    def _usable_mask(self, name: str | None, now_mono: float
+                     ) -> tuple[dict[str, Any] | None, str | None]:
+        if name is None:
+            return None, None
+        rec = self._masks.get(name)
+        if not rec or not rec.get("last_success"):
+            attempt = (rec or {}).get("last_attempt") or {}
+            return None, attempt.get("outcome") or "mask_unavailable"
+        success = rec["last_success"]
+        age = now_mono - success["observed_mono"]
+        if age > self.config.mask_max_age_s:
+            return None, "mask_stale"
+        if not rec.get("last_attempt_ok", False):
+            attempt = rec.get("last_attempt") or {}
+            return None, attempt.get("outcome") or "mask_unavailable"
+        return success, None
+
+    def _record_block_success(self, name: str, raw: Any,
+                              decoded: dict[str, Any], observed_at: str,
+                              observed_mono: float, *,
+                              supported_words: int | None = None) -> None:
+        rec = self._blocks.setdefault(name, {})
+        rec["last_success"] = {
+            "raw": raw, "decoded": decoded, "observed_at": observed_at,
+            "observed_mono": observed_mono,
+            "supported_words": supported_words,
+        }
+        rec["last_attempt"] = {
+            "outcome": "success", "observed_at": observed_at,
+            "observed_mono": observed_mono,
+        }
+
+    def _record_block_failure(self, name: str, outcome: str, *,
+                              category: str | None = None,
+                              message: str | None = None,
+                              observed_at: str, observed_mono: float) -> None:
+        rec = self._blocks.setdefault(name, {})
+        rec["last_attempt"] = {
+            "outcome": outcome, "category": category, "message": message,
+            "observed_at": observed_at, "observed_mono": observed_mono,
+        }
+
+    def _read_block(self, spec: BlockSpec, now_mono: float,
+                    now_dt: str) -> tuple[bool, bool, list[dict[str, Any]]]:
+        """Read one block. Returns (communication_error, read_error, errors)."""
+        errors: list[dict[str, Any]] = []
+        comm_error = False
+        read_error = False
+
+        if spec.mask_name is not None:
+            mask_success, mask_problem = self._usable_mask(spec.mask_name, now_mono)
+            if mask_success is None:
+                self._record_block_failure(
+                    spec.name, mask_problem or "mask_unavailable",
+                    category=mask_problem or "mask_unavailable",
+                    message="Capability mask unavailable or invalid; block not requested",
+                    observed_at=now_dt, observed_mono=now_mono)
+                errors.append({
+                    "block": spec.name, "category": mask_problem or "mask_unavailable",
+                    "message": "capability mask unavailable; no read sent"})
+                return False, True, errors
+            mask_base = MASK_SPECS[spec.mask_name].address
+            mask_words = mask_success["words"]
+            if not full_block_supported(spec, mask_words, mask_base):
+                if not spec.allow_partial_mask:
+                    self._record_block_failure(
+                        spec.name, "unsupported_by_mask",
+                        category="unsupported_by_mask",
+                        message="Capability mask does not declare the full block supported",
+                        observed_at=now_dt, observed_mono=now_mono)
+                    return False, False, errors
+                runs = supported_runs(spec, mask_words, mask_base)
+                if not runs:
+                    self._record_block_failure(
+                        spec.name, "unsupported_by_mask",
+                        category="unsupported_by_mask",
+                        message="Capability mask declares the block unsupported",
+                        observed_at=now_dt, observed_mono=now_mono)
+                    return False, False, errors
+                raw_by_address: dict[str, int] = {}
+                for address, quantity in runs:
+                    outcome = self.client.read(address, quantity)
+                    if not outcome.ok:
+                        category = outcome.category or "read_failed"
+                        self._record_block_failure(
+                            spec.name, category, category=category,
+                            message=f"{spec.name}@{address:#06x} read failed: "
+                                    f"{outcome.message}",
+                            observed_at=now_dt, observed_mono=now_mono)
+                        comm_error = comm_error or outcome.retryable_communication_error
+                        read_error = True
+                        errors.append({"block": spec.name, "address": address,
+                                       "category": category,
+                                       "message": outcome.message})
+                        if outcome.retryable_communication_error:
+                            break
+                        continue
+                    for offset, word in enumerate(outcome.raw_words or []):
+                        raw_by_address[str(address + offset)] = word
+                if read_error:
+                    return comm_error, read_error, errors
+                try:
+                    decoded = decode_block(spec, raw_by_address)
+                except ValueError as exc:
+                    self._record_block_failure(
+                        spec.name, "decode_error", category="decode_error",
+                        message=str(exc), observed_at=now_dt,
+                        observed_mono=now_mono)
+                    errors.append({"block": spec.name, "category": "decode_error",
+                                   "message": str(exc)})
+                    return False, True, errors
+                self._record_block_success(
+                    spec.name, raw_by_address, decoded, now_dt, now_mono,
+                    supported_words=len(raw_by_address))
+                return False, False, errors
+        outcome = self.client.read(spec.address, spec.count)
+        if not outcome.ok:
+            category = outcome.category or "read_failed"
+            self._record_block_failure(
+                spec.name, category, category=category, message=outcome.message,
+                observed_at=now_dt, observed_mono=now_mono)
+            comm_error = outcome.retryable_communication_error
+            errors.append({"block": spec.name, "category": category,
+                           "message": outcome.message})
+            return comm_error, True, errors
+        try:
+            decoded = decode_block(spec, outcome.raw_words or [])
+        except ValueError as exc:
+            self._record_block_failure(
+                spec.name, "decode_error", category="decode_error",
+                message=str(exc), observed_at=now_dt, observed_mono=now_mono)
+            errors.append({"block": spec.name, "category": "decode_error",
+                           "message": str(exc)})
+            return False, True, errors
+        self._record_block_success(
+            spec.name, list(outcome.raw_words or []), decoded,
+            now_dt, now_mono, supported_words=spec.count)
+        return False, False, errors
+
+    def run_cycle(self) -> dict[str, Any]:
+        """Perform one complete read-only shadow cycle."""
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("controller is closed")
+            now_mono = self.clock()
+            now_dt = _iso(self.wall_clock)
+            self.poll_count += 1
+            self._cycle_number += 1
+            errors: list[dict[str, Any]] = []
+            comm_error = False
+            read_error = False
+
+            # Refresh capability masks only when due or not usable.
+            for name in MASK_ORDER:
+                spec = MASK_SPECS[name]
+                rec = self._masks.get(name)
+                due = (
+                    rec is None or not rec.get("last_success") or
+                    not rec.get("last_attempt_ok", False) or
+                    (now_mono - rec["last_success"]["observed_mono"] >=
+                     self.config.mask_refresh_s))
+                if not due:
+                    continue
+                outcome = self.client.read(spec.address, spec.count)
+                self._record_mask_attempt(name, outcome, now_dt, now_mono)
+                if not outcome.ok:
+                    comm_error = comm_error or outcome.retryable_communication_error
+                    read_error = True
+                    errors.append({"mask": name,
+                                   "category": outcome.category or "read_failed",
+                                   "message": outcome.message})
+                elif not self._masks[name].get("last_attempt_ok", False):
+                    read_error = True
+                    attempt = self._masks[name].get("last_attempt") or {}
+                    errors.append({"mask": name,
+                                   "category": attempt.get("outcome") or "mask_invalid",
+                                   "message": attempt.get("message")})
+
+            for name in BLOCK_ORDER:
+                block_comm, block_error, block_errors = self._read_block(
+                    BLOCK_SPECS[name], now_mono, now_dt)
+                comm_error = comm_error or block_comm
+                read_error = read_error or block_error
+                errors.extend(block_errors)
+
+            previous_failures = self.consecutive_comm_failures
+            if comm_error:
+                self.consecutive_comm_failures += 1
+                self.last_comm_failure_at = now_dt
+                self.communication_state = "lost"
+                first_error = next(
+                    (item for item in errors
+                     if item.get("category") in COMMUNICATION_ERROR_CATEGORIES),
+                    errors[0] if errors else {})
+                self.last_error_category = first_error.get("category")
+                self.last_error_message = first_error.get("message")
+                if previous_failures == 0:
+                    self._emit("communication_lost", "warning", {
+                        "category": self.last_error_category,
+                        "message": self.last_error_message,
+                        "consecutive_failures": self.consecutive_comm_failures,
+                        "backoff_s": self.next_poll_interval(),
+                    })
+            else:
+                if previous_failures > 0:
+                    self.communication_state = "recovered"
+                    self.last_comm_recovery_at = now_dt
+                    self.last_success_at = now_dt
+                    self._emit("communication_recovered", "info", {
+                        "previous_failures": previous_failures,
+                        "last_failure_at": self.last_comm_failure_at,
+                    })
+                elif read_error:
+                    self.communication_state = "degraded"
+                else:
+                    self.communication_state = "ok"
+                    self.last_success_at = now_dt
+                self.consecutive_comm_failures = 0
+                if read_error:
+                    first_error = errors[0] if errors else {}
+                    self.last_error_category = first_error.get("category")
+                    self.last_error_message = first_error.get("message")
+                else:
+                    self.last_error_category = None
+                    self.last_error_message = None
+
+            if read_error:
+                self.incomplete_cycles += 1
+            else:
+                self.successful_cycles += 1
+            self.last_cycle_at = now_dt
+
+            report = self._build_report(now_mono, now_dt)
+            overall = report["overall_status"]
+            config_status = report["configuration"]["status"]
+            if (overall != self._last_persisted_status or
+                    config_status != self._last_persisted_config_status):
+                self._emit("status_changed", "info", {
+                    "overall_status": overall,
+                    "configuration_status": config_status,
+                    "differences": report["configuration"]["differences"],
+                    "blockers": report["blockers"],
+                    "limitations": report["limitations"],
+                })
+                self._last_persisted_status = overall
+                self._last_persisted_config_status = config_status
+            changed = (
+                self._last_persisted_comm_state != self.communication_state or
+                self._last_persisted_mono is None or
+                now_mono - self._last_persisted_mono >=
+                self.config.state_persist_interval_s)
+            if changed:
+                self._persist(report, changed=True)
+            self._last_persisted_comm_state = self.communication_state
+            return report
+
+    def next_poll_interval(self) -> float:
+        with self._lock:
+            if self.consecutive_comm_failures <= 0:
+                return self.config.poll_interval_s
+            backoff = self.config.comm_backoff_s
+            index = min(self.consecutive_comm_failures - 1, len(backoff) - 1)
+            return backoff[index]
+
+    def _block_state(self, spec: BlockSpec, now_mono: float) -> dict[str, Any]:
+        rec = self._blocks.get(spec.name) or {}
+        attempt = rec.get("last_attempt") or {}
+        success = rec.get("last_success")
+        age = None
+        if success is not None:
+            age = round(max(0.0, now_mono - success["observed_mono"]), 3)
+        outcome = attempt.get("outcome") or "missing"
+        entry: dict[str, Any] = {
+            "address": f"0x{spec.address:04X}",
+            "count": spec.count,
+            "description": spec.description,
+            "outcome": outcome,
+            "fresh": False,
+            "usable": False,
+            "observed_at": success.get("observed_at") if success else None,
+            "age_s": age,
+            "max_age_s": self.config.freshness_max_age_s,
+            "error_category": attempt.get("category"),
+            "error_message": attempt.get("message"),
+            "attempted_at": attempt.get("observed_at"),
+            "supported_words": (success.get("supported_words")
+                                if success else None),
+        }
+        if outcome == "unsupported_by_mask":
+            entry["raw"] = None
+            entry["decoded"] = None
+            return entry
+        if outcome != "success":
+            entry["last_known"] = {
+                "observed_at": success.get("observed_at") if success else None,
+                "age_s": age,
+                "stale": True,
+                "decoded": success.get("decoded") if success else None,
+            }
+            return entry
+        if success is None:
+            entry["outcome"] = "missing"
+            return entry
+        if age is not None and age > self.config.freshness_max_age_s:
+            entry["outcome"] = "stale"
+            entry["last_known"] = {
+                "observed_at": success.get("observed_at"),
+                "age_s": age, "stale": True,
+                "decoded": success.get("decoded"),
+            }
+            return entry
+        entry["fresh"] = True
+        entry["usable"] = True
+        entry["raw"] = success.get("raw")
+        entry["decoded"] = success.get("decoded")
+        return entry
+
+    def _mask_state(self, name: str, now_mono: float) -> dict[str, Any]:
+        spec = MASK_SPECS[name]
+        rec = self._masks.get(name) or {}
+        attempt = rec.get("last_attempt") or {}
+        success = rec.get("last_success")
+        age = None
+        if success is not None:
+            age = round(max(0.0, now_mono - success["observed_mono"]), 3)
+        outcome = attempt.get("outcome") or "missing"
+        entry: dict[str, Any] = {
+            "address": f"0x{spec.address:04X}", "count": spec.count,
+            "description": spec.description, "outcome": outcome,
+            "observed_at": success.get("observed_at") if success else None,
+            "age_s": age, "max_age_s": self.config.mask_max_age_s,
+            "fresh": bool(age is not None and age <= self.config.mask_max_age_s),
+            "error_category": attempt.get("category"),
+            "error_message": attempt.get("message"),
+        }
+        if success is not None and entry["fresh"]:
+            entry["raw_words"] = list(success["words"])
+            entry["self_bits_valid"] = True
+        return entry
+
+    def _build_report(self, now_mono: float,
+                      now_dt: str) -> dict[str, Any]:
+        block_states = {
+            name: self._block_state(BLOCK_SPECS[name], now_mono)
+            for name in BLOCK_ORDER
+        }
+        mask_states = {
+            name: self._mask_state(name, now_mono) for name in MASK_ORDER
+        }
+        blockers: list[str] = []
+        limitations: list[str] = []
+
+        for name, state in block_states.items():
+            if state["usable"]:
+                if (state.get("supported_words") is not None and
+                        state["supported_words"] < state["count"]):
+                    limitations.append(
+                        f"{name}_partial_mask_support_"
+                        f"{state['supported_words']}_of_{state['count']}")
+                continue
+            if state["outcome"] == "unsupported_by_mask":
+                limitations.append(f"{name}_unsupported_by_mask")
+                if BLOCK_SPECS[name].required_for_configuration:
+                    blockers.append(f"{name}_unsupported_by_mask")
+                continue
+            blockers.append(f"{name}_{state['outcome']}")
+        for name, state in mask_states.items():
+            if state["outcome"] != "success":
+                blockers.append(f"{name}_{state['outcome']}")
+            elif not state["fresh"]:
+                blockers.append(f"{name}_stale")
+
+        config_blockers = [
+            blocker for name in CONFIG_BLOCKS
+            for blocker in blockers
+            if blocker.startswith(name + "_")
+        ]
+        actual: dict[str, Any] = {
+            "mode": None, "mode_label": None, "gdes_w": None,
+            "blo_w": None, "bup_w": None, "timeout_s": None,
+            "timeout_action": None,
+        }
+        mode_state = block_states["energy_storage_mode"]
+        if mode_state["usable"]:
+            decoded = mode_state["decoded"]
+            actual["mode"] = decoded.get("mode")
+            actual["mode_label"] = decoded.get("mode_label")
+        timeout_state = block_states["passive_timeout_action"]
+        if timeout_state["usable"]:
+            decoded = timeout_state["decoded"]
+            actual["timeout_s"] = decoded.get("timeout_s")
+            actual["timeout_action"] = decoded.get("timeout_action")
+        schedule_state = block_states["passive_schedule"]
+        if schedule_state["usable"]:
+            decoded = schedule_state["decoded"]
+            actual["gdes_w"] = decoded.get("gdes_w")
+            actual["blo_w"] = decoded.get("blo_w")
+            actual["bup_w"] = decoded.get("bup_w")
+
+        differences: list[dict[str, Any]] = []
+        if config_blockers:
+            config_status = "cannot_verify"
+        else:
+            for field in ("mode", "gdes_w", "blo_w", "bup_w",
+                          "timeout_s", "timeout_action"):
+                expected = self.config.desired[field]
+                observed = actual[field]
+                if observed != expected:
+                    differences.append({
+                        "field": field, "desired": expected,
+                        "actual": observed,
+                    })
+            config_status = "differs" if differences else "matches"
+
+        safety_blockers = [
+            blocker for name in BLOCK_ORDER
+            if BLOCK_SPECS[name].name not in CONFIG_BLOCKS
+            for blocker in blockers
+            if blocker.startswith(name + "_") and
+            block_states[name]["outcome"] != "unsupported_by_mask"
+        ]
+        if config_status == "cannot_verify" or safety_blockers:
+            overall_status = "cannot_verify"
+        elif config_status == "differs":
+            overall_status = "differs"
+        else:
+            overall_status = "matches"
+        if safety_blockers:
+            blockers.extend(blocker for blocker in safety_blockers
+                            if blocker not in blockers)
+
+        # Evidence decoding: never substitute values from another block.
+        battery_state = block_states["battery_status"]
+        battery = battery_state["decoded"] if battery_state["usable"] else None
+        bms_state = block_states["bms_realtime"]
+        bms = bms_state["decoded"] if bms_state["usable"] else None
+        alarms_state = block_states["bms_alarms"]
+        alarms = alarms_state["decoded"] if alarms_state["usable"] else None
+        limits_state = block_states["battery_current_limits"]
+        limits = limits_state["decoded"] if limits_state["usable"] else None
+        operating_state = (block_states["operating_state"]["decoded"]
+                           if block_states["operating_state"]["usable"] else None)
+        fault_parts = []
+        fault_available_words = 0
+        for name in ("fault_words_1_18", "fault_words_19_30"):
+            state = block_states[name]
+            if state["usable"]:
+                fault_parts.append(state["decoded"])
+                fault_available_words += state["decoded"].get(
+                    "available_word_count", 0)
+        faults = None
+        if fault_parts:
+            active = [item for part in fault_parts
+                      for item in part.get("active_faults", [])]
+            unknown = [item for part in fault_parts
+                       for item in part.get("unknown_active", [])]
+            faults = {
+                "available_word_count": fault_available_words,
+                "expected_word_count": 30,
+                "active_faults": active,
+                "active_count": len(active),
+                "unknown_active": unknown,
+                "unknown_active_count": len(unknown),
+                "fault_map_version": fault_parts[0].get("fault_map_version"),
+                "semantics_verified": False,
+            }
+        protection = None
+        if any(item is not None for item in (bms, alarms, limits)):
+            protection = {
+                "bms_protection_0_raw": bms.get("protection_0_raw") if bms else None,
+                "bms_protection_1_raw": bms.get("protection_1_raw") if bms else None,
+                "bms_protection_nonzero": (bms.get("protection_nonzero")
+                                            if bms else None),
+                "bms_alarms_raw": alarms.get("alarms_raw") if alarms else None,
+                "bms_alarms_nonzero": alarms.get("nonzero") if alarms else None,
+                "bms_alarm_bit_meanings_verified": False,
+                "battery_charge_current_limit_a": (
+                    limits.get("charge_current_limit_a") if limits else None),
+                "battery_discharge_current_limit_a": (
+                    limits.get("discharge_current_limit_a") if limits else None),
+                "semantics_verified": False,
+            }
+        stale_blocks = [name for name, state in block_states.items()
+                        if not state["usable"] and
+                        state["outcome"] not in ("unsupported_by_mask",)]
+        comm = {
+            "state": self.communication_state,
+            "consecutive_failures": self.consecutive_comm_failures,
+            "backoff_s": self.next_poll_interval(),
+            "last_success_at": self.last_success_at,
+            "last_failure_at": self.last_comm_failure_at,
+            "last_recovery_at": self.last_comm_recovery_at,
+            "last_error_category": self.last_error_category,
+            "last_error_message": self.last_error_message,
+        }
+        return {
+            "contract": CONTROLLER_CONTRACT,
+            "service": SERVICE_NAME,
+            "service_version": VERSION,
+            "generated_at": now_dt,
+            "shadow_only": True,
+            "physical_write_capability": False,
+            "physical_transmission": False,
+            "command_credentials_configured": False,
+            "profile": {
+                "name": self.config.profile,
+                "desired": dict(self.config.desired),
+                "device_id": self.config.device_id,
+                "restoration_or_correction_performed": False,
+            },
+            "overall_status": overall_status,
+            "configuration": {
+                "status": config_status,
+                "actual": actual,
+                "desired": dict(self.config.desired),
+                "differences": differences,
+                "blockers": config_blockers,
+            },
+            "blockers": blockers,
+            "limitations": sorted(set(limitations)),
+            "evidence": {
+                "battery": battery,
+                "bms": bms,
+                "soc_pct": battery.get("soc_pct") if battery else None,
+                "bms_soc_pct": bms.get("soc_pct") if bms else None,
+                "operating_state": operating_state,
+                "faults": faults,
+                "protection": protection,
+                "blocks": block_states,
+                "masks": mask_states,
+            },
+            "freshness": {
+                "max_age_s": self.config.freshness_max_age_s,
+                "mask_max_age_s": self.config.mask_max_age_s,
+                "stale_or_unusable_blocks": stale_blocks,
+            },
+            "communication": comm,
+            "controller": {
+                "enabled": self.config.enabled,
+                "started_at": self.started_at,
+                "restart_count": self.restart_count,
+                "restart_recovered": self.restart_recovered,
+                "poll_count": self.poll_count,
+                "successful_cycles": self.successful_cycles,
+                "incomplete_cycles": self.incomplete_cycles,
+                "last_cycle_at": self.last_cycle_at,
+                "last_success_at": self.last_success_at,
+                "poll_interval_s": self.config.poll_interval_s,
+                "config_digest": self.config.config_digest,
+                "persistent_state_schema": STATE_SCHEMA,
+            },
+        }
+
+    def status(self) -> dict[str, Any]:
+        with self._lock:
+            report = self._build_report(self.clock(), _iso(self.wall_clock))
+            return report
+
+    def _state_document(self, report: Mapping[str, Any]) -> dict[str, Any]:
+        return {
+            "schema": STATE_SCHEMA,
+            "service": SERVICE_NAME,
+            "service_version": VERSION,
+            "shadow_only": True,
+            "restart_count": self.restart_count,
+            "started_at": self.started_at,
+            "poll_count": self.poll_count,
+            "successful_cycles": self.successful_cycles,
+            "incomplete_cycles": self.incomplete_cycles,
+            "last_cycle_at": self.last_cycle_at,
+            "last_success_at": self.last_success_at,
+            "last_comm_failure_at": self.last_comm_failure_at,
+            "last_comm_recovery_at": self.last_comm_recovery_at,
+            "last_overall_status": report.get("overall_status"),
+            "last_configuration_status": (
+                report.get("configuration", {}).get("status")),
+            "config_digest": self.config.config_digest,
+            "device_id": self.config.device_id,
+            "last_report": dict(report),
+        }
+
+    def _persist(self, report: Mapping[str, Any], *, changed: bool) -> None:
+        try:
+            self.state_store.save(self._state_document(report))
+            self._last_persisted_mono = self.clock()
+            self._last_persisted_status = report.get("overall_status")
+            self._last_persisted_config_status = (
+                report.get("configuration", {}).get("status"))
+            self._state_write_failed = False
+        except OSError as exc:
+            if not self._state_write_failed:
+                self._emit("state_persistence_failed", "warning", {
+                    "error": f"{type(exc).__name__}: {exc}"[:300]})
+            self._state_write_failed = True
+
+    def events(self, *, limit: int = 200) -> dict[str, Any]:
+        rows = self.event_log.read(limit=limit)
+        return {
+            "contract": CONTROLLER_CONTRACT,
+            "shadow_only": True,
+            "count": len(rows),
+            "events": rows,
+            "storage_bytes": self.event_log.storage_bytes(),
+        }
+
+    def run_forever(self, *, stop_event: threading.Event | None = None,
+                    max_cycles: int | None = None) -> None:
+        cycles = 0
+        while not (stop_event is not None and stop_event.is_set()):
+            if not self.config.enabled:
+                return
+            self.run_cycle()
+            cycles += 1
+            if max_cycles is not None and cycles >= max_cycles:
+                return
+            delay = self.next_poll_interval()
+            if stop_event is not None:
+                if stop_event.wait(delay):
+                    return
+            else:
+                self._sleeper(delay)
+
+    def close(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            report = self._build_report(self.clock(), _iso(self.wall_clock))
+            self._persist(report, changed=True)
+            self._emit("controller_stopped", "info", {
+                "poll_count": self.poll_count,
+                "overall_status": report.get("overall_status"),
+            })
+            self._closed = True
+            self.client.close()

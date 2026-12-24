@@ -1,0 +1,359 @@
+"""Strict, human-readable TOML configuration for the shadow EMS controller.
+
+The controller is read-only and shadow-only by construction: this schema has
+no command credential, no write scope, no register-write option and no
+auto-correction setting.  Loading or validating configuration never opens a
+network socket, gateway connection or serial device.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import hashlib
+import math
+from pathlib import Path
+import tomllib
+from typing import Any, Mapping
+
+from ..transport.channel import is_loopback_host
+
+FIXED_PASSIVE_PROFILE = "fixed_passive"
+FIXED_PASSIVE = {
+    "mode": 3,
+    "gdes_w": 0,
+    "blo_w": 100,
+    "bup_w": 400,
+    "timeout_s": 0,
+    "timeout_action": 0,
+}
+DEFAULT_CONTROLLER_ID = "inverter_home"
+DEFAULT_GATEWAY_CHANNEL = "inverter_1"
+DEFAULT_SLAVE_ID = 1
+
+
+class ControllerConfigError(ValueError):
+    """Invalid or unsafe controller configuration."""
+
+
+def _finite(value: Any, name: str, *, minimum: float | None = None,
+            maximum: float | None = None) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ControllerConfigError(f"{name} must be a number")
+    number = float(value)
+    if not math.isfinite(number):
+        raise ControllerConfigError(f"{name} must be finite")
+    if minimum is not None and number < minimum:
+        raise ControllerConfigError(f"{name} must be >= {minimum}")
+    if maximum is not None and number > maximum:
+        raise ControllerConfigError(f"{name} must be <= {maximum}")
+    return number
+
+
+def _integer(value: Any, name: str, *, minimum: int | None = None,
+             maximum: int | None = None) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ControllerConfigError(f"{name} must be an integer")
+    if minimum is not None and value < minimum:
+        raise ControllerConfigError(f"{name} must be >= {minimum}")
+    if maximum is not None and value > maximum:
+        raise ControllerConfigError(f"{name} must be <= {maximum}")
+    return value
+
+
+def _string(value: Any, name: str, *, allow_empty: bool = False) -> str:
+    if not isinstance(value, str):
+        raise ControllerConfigError(f"{name} must be a string")
+    if not allow_empty and not value.strip():
+        raise ControllerConfigError(f"{name} must be non-empty")
+    return value.strip() if not allow_empty else value
+
+
+def _boolean(value: Any, name: str) -> bool:
+    if not isinstance(value, bool):
+        raise ControllerConfigError(f"{name} must be a boolean")
+    return value
+
+
+def _reject_unknown(table: Mapping[str, Any], allowed: set[str],
+                    name: str) -> None:
+    unknown = sorted(set(table) - allowed)
+    if unknown:
+        raise ControllerConfigError(
+            f"{name} has unsupported field(s): " + ", ".join(unknown))
+
+
+def _table(data: Mapping[str, Any], name: str) -> Mapping[str, Any]:
+    value = data.get(name, {})
+    if not isinstance(value, Mapping):
+        raise ControllerConfigError(f"[{name}] must be a TOML table")
+    return value
+
+
+@dataclass(frozen=True)
+class GatewayEndpointConfig:
+    address: str = "127.0.0.1"
+    port: int = 8080
+    channel: str = DEFAULT_GATEWAY_CHANNEL
+    slave_id: int = DEFAULT_SLAVE_ID
+    token_file: str = "/etc/ari-sofar-gateway/token"
+    use_tls: bool = False
+    ca_file: str | None = None
+    network_timeout_s: float = 4.0
+
+    def public_dict(self) -> dict[str, Any]:
+        return {
+            "address": self.address, "port": self.port, "channel": self.channel,
+            "slave_id": self.slave_id, "use_tls": self.use_tls,
+            "ca_file": self.ca_file,
+            "network_timeout_s": self.network_timeout_s,
+            "credential": "owner_only_read_token_file",
+            "write_capability": False,
+        }
+
+
+@dataclass(frozen=True)
+class ApiConfig:
+    enabled: bool = False
+    bind_address: str = "127.0.0.1"
+    port: int = 18090
+    token_file: str = "~/.config/ari-sofar-ems-controller/api.token"
+
+    def public_dict(self) -> dict[str, Any]:
+        return {
+            "enabled": self.enabled, "bind_address": self.bind_address,
+            "port": self.port, "authentication": "bearer_owner_only_token",
+            "loopback_only": True,
+        }
+
+
+@dataclass(frozen=True)
+class EventLogConfig:
+    max_bytes: int = 8 * 1024 * 1024
+    max_files: int = 8
+    fsync: bool = True
+
+
+@dataclass(frozen=True)
+class EmsControllerConfig:
+    enabled: bool
+    device_id: str
+    profile: str
+    desired: dict[str, int]
+    gateway: GatewayEndpointConfig
+    api: ApiConfig
+    state_dir: str
+    poll_interval_s: float = 5.0
+    freshness_max_age_s: float = 15.0
+    mask_refresh_s: float = 300.0
+    mask_max_age_s: float = 360.0
+    comm_backoff_s: tuple[float, ...] = (1.0, 2.0, 5.0, 10.0, 30.0)
+    state_persist_interval_s: float = 60.0
+    event_log: EventLogConfig = field(default_factory=EventLogConfig)
+    config_path: str | None = None
+    config_digest: str | None = None
+
+    @property
+    def state_path(self) -> Path:
+        return Path(self.state_dir).expanduser() / "state.json"
+
+    @property
+    def events_dir(self) -> Path:
+        return Path(self.state_dir).expanduser() / "events"
+
+    @property
+    def resolved_api_token_file(self) -> str:
+        return str(Path(self.api.token_file).expanduser())
+
+    def public_dict(self) -> dict[str, Any]:
+        return {
+            "enabled": self.enabled,
+            "device_id": self.device_id,
+            "profile": self.profile,
+            "desired": dict(self.desired),
+            "poll_interval_s": self.poll_interval_s,
+            "freshness_max_age_s": self.freshness_max_age_s,
+            "mask_refresh_s": self.mask_refresh_s,
+            "mask_max_age_s": self.mask_max_age_s,
+            "comm_backoff_s": list(self.comm_backoff_s),
+            "state_persist_interval_s": self.state_persist_interval_s,
+            "state_dir": str(Path(self.state_dir).expanduser()),
+            "gateway": self.gateway.public_dict(),
+            "api": self.api.public_dict(),
+            "event_log": {
+                "max_bytes": self.event_log.max_bytes,
+                "max_files": self.event_log.max_files,
+                "fsync": self.event_log.fsync,
+            },
+            "shadow_only": True,
+            "physical_write_capability": False,
+            "command_credentials_configured": False,
+        }
+
+
+def default_config() -> EmsControllerConfig:
+    return EmsControllerConfig(
+        enabled=False,
+        device_id=DEFAULT_CONTROLLER_ID,
+        profile=FIXED_PASSIVE_PROFILE,
+        desired=dict(FIXED_PASSIVE),
+        gateway=GatewayEndpointConfig(),
+        api=ApiConfig(),
+        state_dir="~/.local/state/ari-sofar-ems-controller",
+    )
+
+
+def _load_desired(data: Mapping[str, Any]) -> dict[str, int]:
+    desired = _table(data, "desired")
+    _reject_unknown(desired, set(FIXED_PASSIVE), "desired")
+    values = {key: desired.get(key, default)
+              for key, default in FIXED_PASSIVE.items()}
+    for key, value in list(values.items()):
+        values[key] = _integer(value, f"desired.{key}")
+    for key, expected in FIXED_PASSIVE.items():
+        if values[key] != expected:
+            raise ControllerConfigError(
+                f"desired.{key}={values[key]} is not the shadow Fixed Passive "
+                f"reference value {expected}; only profile fixed_passive "
+                "(mode 3, Gdes 0 W, Blo 100 W, Bup 400 W, timeout/action 0/0) "
+                "is supported in Phase 2")
+    return values
+
+
+def _load_gateway(data: Mapping[str, Any]) -> GatewayEndpointConfig:
+    raw = _table(data, "gateway")
+    _reject_unknown(raw, {
+        "address", "port", "channel", "slave_id", "token_file",
+        "use_tls", "ca_file", "network_timeout_s"}, "gateway")
+    address = _string(raw.get("address", "127.0.0.1"), "gateway.address")
+    port = _integer(raw.get("port", 8080), "gateway.port", minimum=1,
+                    maximum=65535)
+    channel = _string(raw.get("channel", DEFAULT_GATEWAY_CHANNEL),
+                      "gateway.channel")
+    slave_id = _integer(raw.get("slave_id", DEFAULT_SLAVE_ID),
+                        "gateway.slave_id", minimum=1, maximum=247)
+    token_file = _string(raw.get("token_file", "/etc/ari-sofar-gateway/token"),
+                         "gateway.token_file")
+    use_tls = _boolean(raw.get("use_tls", False), "gateway.use_tls")
+    ca_file = raw.get("ca_file")
+    if ca_file is not None:
+        ca_file = _string(ca_file, "gateway.ca_file")
+    if use_tls and not ca_file:
+        raise ControllerConfigError(
+            "gateway.ca_file is required when gateway.use_tls is true")
+    if not use_tls and not is_loopback_host(address):
+        raise ControllerConfigError(
+            "Plaintext gateway HTTP is permitted only on a loopback address; "
+            "use TLS for a non-loopback gateway")
+    timeout = _finite(raw.get("network_timeout_s", 4.0),
+                      "gateway.network_timeout_s", minimum=0.1, maximum=60.0)
+    return GatewayEndpointConfig(
+        address=address, port=port, channel=channel, slave_id=slave_id,
+        token_file=token_file, use_tls=use_tls, ca_file=ca_file,
+        network_timeout_s=timeout)
+
+
+def _load_api(data: Mapping[str, Any]) -> ApiConfig:
+    raw = _table(data, "api")
+    _reject_unknown(raw, {"enabled", "bind_address", "port", "token_file"}, "api")
+    enabled = _boolean(raw.get("enabled", False), "api.enabled")
+    bind_address = _string(raw.get("bind_address", "127.0.0.1"),
+                           "api.bind_address")
+    if not is_loopback_host(bind_address):
+        raise ControllerConfigError(
+            "api.bind_address must be a loopback address; the shadow status "
+            "API is loopback-only")
+    port = _integer(raw.get("port", 18090), "api.port", minimum=1,
+                    maximum=65535)
+    token_file = _string(
+        raw.get("token_file", "~/.config/ari-sofar-ems-controller/api.token"),
+        "api.token_file")
+    return ApiConfig(enabled=enabled, bind_address=bind_address, port=port,
+                     token_file=token_file)
+
+
+def _load_event_log(data: Mapping[str, Any]) -> EventLogConfig:
+    raw = _table(data, "event_log")
+    _reject_unknown(raw, {"max_bytes", "max_files", "fsync"}, "event_log")
+    max_bytes = _integer(raw.get("max_bytes", 8 * 1024 * 1024),
+                         "event_log.max_bytes", minimum=256,
+                         maximum=256 * 1024 * 1024)
+    max_files = _integer(raw.get("max_files", 8), "event_log.max_files",
+                         minimum=1, maximum=64)
+    fsync = _boolean(raw.get("fsync", True), "event_log.fsync")
+    return EventLogConfig(max_bytes=max_bytes, max_files=max_files, fsync=fsync)
+
+
+def _load_backoff(value: Any) -> tuple[float, ...]:
+    if value is None:
+        return (1.0, 2.0, 5.0, 10.0, 30.0)
+    if not isinstance(value, list) or not value or len(value) > 8:
+        raise ControllerConfigError(
+            "comm_backoff_s must be a non-empty list of at most 8 values")
+    result = tuple(
+        _finite(item, f"comm_backoff_s[{index}]", minimum=0.1, maximum=300.0)
+        for index, item in enumerate(value))
+    return result
+
+
+def load_controller_config(path: str | Path) -> EmsControllerConfig:
+    """Load and validate a shadow controller TOML configuration."""
+    config_path = Path(path)
+    try:
+        raw_bytes = config_path.read_bytes()
+    except OSError as exc:
+        raise ControllerConfigError(
+            f"Cannot read controller configuration {config_path}: {exc}") from exc
+    try:
+        data = tomllib.loads(raw_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+        raise ControllerConfigError(
+            f"Invalid controller TOML configuration: {exc}") from exc
+    if not isinstance(data, dict):
+        raise ControllerConfigError("Controller configuration must be a TOML table")
+    _reject_unknown(data, {
+        "enabled", "device_id", "profile", "desired", "gateway", "api",
+        "state_dir", "poll_interval_s", "freshness_max_age_s",
+        "mask_refresh_s", "mask_max_age_s", "comm_backoff_s",
+        "state_persist_interval_s", "event_log"}, "controller configuration")
+    enabled = _boolean(data.get("enabled", False), "enabled")
+    device_id = _string(data.get("device_id", DEFAULT_CONTROLLER_ID),
+                        "device_id")
+    if device_id != DEFAULT_CONTROLLER_ID:
+        raise ControllerConfigError(
+            "Phase 2 controller is fixed to the ARI device_id "
+            f"{DEFAULT_CONTROLLER_ID!r}; Labor and other devices are read-only")
+    profile = _string(data.get("profile", FIXED_PASSIVE_PROFILE), "profile")
+    if profile != FIXED_PASSIVE_PROFILE:
+        raise ControllerConfigError(
+            f"Unsupported profile {profile!r}; only fixed_passive is supported")
+    desired = _load_desired(data)
+    gateway = _load_gateway(data)
+    api = _load_api(data)
+    state_dir = _string(data.get("state_dir",
+                                 "~/.local/state/ari-sofar-ems-controller"),
+                        "state_dir")
+    poll = _finite(data.get("poll_interval_s", 5.0), "poll_interval_s",
+                   minimum=1.0, maximum=3600.0)
+    freshness = _finite(data.get("freshness_max_age_s", 15.0),
+                        "freshness_max_age_s", minimum=1.0, maximum=3600.0)
+    if freshness < poll:
+        raise ControllerConfigError(
+            "freshness_max_age_s must be >= poll_interval_s")
+    mask_refresh = _finite(data.get("mask_refresh_s", 300.0),
+                           "mask_refresh_s", minimum=10.0, maximum=86400.0)
+    mask_max = _finite(data.get("mask_max_age_s", max(360.0, mask_refresh * 1.2)),
+                       "mask_max_age_s", minimum=mask_refresh,
+                       maximum=172800.0)
+    persist = _finite(data.get("state_persist_interval_s", 60.0),
+                      "state_persist_interval_s", minimum=1.0,
+                      maximum=86400.0)
+    backoff = _load_backoff(data.get("comm_backoff_s"))
+    event_log = _load_event_log(data)
+    digest = hashlib.sha256(raw_bytes).hexdigest()
+    return EmsControllerConfig(
+        enabled=enabled, device_id=device_id, profile=profile,
+        desired=desired, gateway=gateway, api=api, state_dir=state_dir,
+        poll_interval_s=poll, freshness_max_age_s=freshness,
+        mask_refresh_s=mask_refresh, mask_max_age_s=mask_max,
+        comm_backoff_s=backoff, state_persist_interval_s=persist,
+        event_log=event_log, config_path=str(config_path),
+        config_digest=digest)
