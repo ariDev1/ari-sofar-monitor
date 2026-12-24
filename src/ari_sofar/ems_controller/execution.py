@@ -4665,6 +4665,75 @@ class AutonomousExecutionManager:
                 "no_unresolved_write"),
         }
 
+    @staticmethod
+    def _status_tone(state: str) -> str:
+        if state in (STATE_ACTIVE, STATE_MONITORING):
+            return "good"
+        if state in (STATE_PAUSED, STATE_MANUAL_OWNERSHIP):
+            return "warning"
+        if state in (STATE_RECOVERING, STATE_COMMUNICATION_LOST,
+                     STATE_FAULT, STATE_RECOVERY_REQUIRED):
+            return "danger"
+        return "warning"
+
+    def _current_status_presentation(
+            self, readiness: Mapping[str, Any], state: str
+    ) -> dict[str, Any]:
+        attempt = self._supervised_attempt() or {}
+        reason = self._state.get("reason")
+        historical_interrupted = bool(
+            state == STATE_FAULT and
+            reason in (
+                "supervised_session_interrupted_no_automatic_reactivation",
+                "start_preflight_blocked", "activation_failed") and
+            not self._state.get("restoration_required") and
+            not self._unresolved_write and
+            not self._state.get("ownership_held") and
+            attempt.get("consumed") is True and
+            attempt.get("physical_transmission") is False)
+        blockers = list(readiness.get("blockers") or [])
+        if historical_interrupted:
+            ready = bool(readiness.get("ready"))
+            return {
+                "state": STATE_MONITORING if ready else "blocked",
+                "state_label": "Ready" if ready else "Blocked",
+                "tone": "good" if ready else "danger",
+                "historical_only": True,
+                "historical_state": state,
+                "historical_state_label": STATE_LABELS.get(state, state),
+                "historical_reason": reason,
+                "historical_attempt": {
+                    "attempt_id": attempt.get("attempt_id"),
+                    "state": attempt.get("state"),
+                    "authorization_id": attempt.get("authorization_id"),
+                    "consumed": bool(attempt.get("consumed")),
+                    "physical_transmission": attempt.get(
+                        "physical_transmission"),
+                    "failed_at": attempt.get("failed_at"),
+                    "error_category": attempt.get("error_category"),
+                },
+                "summary": (
+                    "Previous supervised attempt failed before physical "
+                    "transmission; no active restoration or unresolved write. "
+                    "Current non-mutating preflight is ready."
+                    if ready else
+                    "Previous supervised attempt is historical; current "
+                    "non-mutating preflight is blocked or not ready."
+                ),
+                "current_blockers": blockers,
+            }
+        return {
+            "state": state,
+            "state_label": STATE_LABELS.get(state, state),
+            "tone": self._status_tone(state),
+            "historical_only": False,
+            "historical_state": state,
+            "historical_state_label": STATE_LABELS.get(state, state),
+            "historical_reason": reason,
+            "summary": None,
+            "current_blockers": blockers,
+        }
+
     def status(self) -> dict[str, Any]:
         authorization = self._authorization_summary()
         readiness = self._evaluate_start_readiness(authorization)
@@ -4673,6 +4742,15 @@ class AutonomousExecutionManager:
         state = self._state.get("state", STATE_MONITORING)
         supervised = self._is_supervised_session()
         mode_gates, mode_requirements = self._mode_requirements()
+        current_status = self._current_status_presentation(readiness, state)
+        current_state = current_status.get("state")
+        current_monitor = dict(self._state.get("supervised_monitor") or {})
+        historical_monitor_eligibility = dict(
+            current_monitor.get("charging_eligibility") or {})
+        current_eligibility = readiness.get("charging_eligibility")
+        monitor_historical = bool(current_status.get("historical_only")) or \
+            state not in (STATE_ACTIVE, STATE_STARTING, STATE_ACTIVATING,
+                          STATE_RESTORING)
         return {
             "contract": "ems_controller_execution_v1",
             "enabled": bool(self.execution_config.enabled),
@@ -4680,6 +4758,10 @@ class AutonomousExecutionManager:
             "authorization": authorization,
             "start_readiness": readiness,
             "current_blockers": list(readiness.get("blockers") or []),
+            "current_status": current_status,
+            "persisted_state": state,
+            "persisted_state_label": STATE_LABELS.get(state, state),
+            "persisted_reason": self._state.get("reason"),
             "execution_mode": self.execution_config.mode,
             "supervised_commissioning": supervised,
             "supervised_commissioning_requirements": list(
@@ -4693,19 +4775,25 @@ class AutonomousExecutionManager:
             "supervised_attempt": self._supervised_attempt(),
             "single_activation_attempt_consumed": bool(
                 authorization.get("single_activation_attempt_consumed")),
-            "supervised_monitor": dict(
-                self._state.get("supervised_monitor") or {}),
+            "supervised_monitor": current_monitor,
+            "supervised_monitor_scope": (
+                "historical_previous_attempt" if monitor_historical
+                else "current_attempt"),
             "state": state,
             "state_label": STATE_LABELS.get(state, state),
             "reason": self._state.get("reason"),
             "desired": dict(desired),
-            "shadow_monitoring": state in (STATE_MONITORING, STATE_PAUSED,
-                                           STATE_MANUAL_OWNERSHIP),
-            "active_regulation": state in (STATE_ACTIVE, STATE_ACTIVATING,
-                                           STATE_STARTING, STATE_RESTORING),
-            "paused": state == STATE_PAUSED,
-            "manual_ownership": state == STATE_MANUAL_OWNERSHIP,
-            "recovery_required": state in (
+            "shadow_monitoring": current_state in (
+                STATE_MONITORING, STATE_PAUSED, STATE_MANUAL_OWNERSHIP),
+            "active_regulation": current_state in (
+                STATE_ACTIVE, STATE_ACTIVATING, STATE_STARTING,
+                STATE_RESTORING),
+            "paused": current_state == STATE_PAUSED,
+            "manual_ownership": current_state == STATE_MANUAL_OWNERSHIP,
+            "recovery_required": current_state in (
+                STATE_RECOVERY_REQUIRED, STATE_FAULT,
+                STATE_COMMUNICATION_LOST, STATE_RECOVERING),
+            "persisted_recovery_required": state in (
                 STATE_RECOVERY_REQUIRED, STATE_FAULT,
                 STATE_COMMUNICATION_LOST, STATE_RECOVERING),
             "ownership": {
@@ -4751,8 +4839,19 @@ class AutonomousExecutionManager:
                 "supervised commissioning uses shared temperature/current/"
                 "firmware eligibility"),
             "bms_charging_eligibility": dict(
-                (self._state.get("supervised_monitor") or {}).get(
-                    "charging_eligibility") or {}),
+                current_eligibility
+                if isinstance(current_eligibility, Mapping)
+                else historical_monitor_eligibility),
+            "bms_charging_eligibility_scope": (
+                "current_readiness"
+                if isinstance(current_eligibility, Mapping)
+                else "historical_previous_attempt"),
+            "bms_charging_eligibility_evaluated_at": (
+                readiness.get("evaluated_at")
+                if isinstance(current_eligibility, Mapping) else
+                current_monitor.get("last_checked_at")),
+            "historical_supervised_monitor_eligibility": (
+                historical_monitor_eligibility),
             "bms_low_temperature_flag_interpretation": (
                 BMS_LOW_TEMPERATURE_OPERATOR_MESSAGE),
             "bms_low_temperature_flag_safety": (

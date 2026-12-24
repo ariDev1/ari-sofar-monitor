@@ -854,6 +854,86 @@ def test_supervised_start_readiness_reports_ownership_conflict(tmp_path):
         controller.close()
 
 
+def test_supervised_historical_failed_attempt_is_distinct_from_current_readiness(
+        tmp_path):
+    gateway = _partial_fault_gateway()
+    gateway.fail_read = True
+    controller, gateway, ownership, clock = _supervised_controller(
+        tmp_path / "historical-failed", gateway=gateway)
+    try:
+        failed = controller.start_ems()
+        assert failed["request_status"] == "failure", failed
+        failed_exec = controller.execution_status()
+        assert failed_exec["state"] == STATE_COMMUNICATION_LOST
+        attempt = failed_exec["supervised_attempt"]
+        assert attempt["state"] == "preflight_blocked"
+        assert attempt["consumed"] is True
+        assert attempt["physical_transmission"] is False
+        config = controller.config
+    finally:
+        controller.close()
+
+    gateway.fail_read = False
+    auth_path = Path(config.execution.authorization_file)
+    fresh_auth = json.loads(auth_path.read_text())
+    fresh_auth["authorization_id"] = "sup-fresh"
+    auth_path.write_text(json.dumps(fresh_auth))
+    auth_path.chmod(0o600)
+    restarted = ShadowController(
+        config, transport=__import__("test_ems_controller").ReadOnlyFakeTransport(),
+        execution_reader=gateway, execution_writer=gateway,
+        execution_ownership=FakeOwnership(), clock=clock.monotonic,
+        wall_clock=clock.wall)
+    execution_path = Path(config.state_dir) / "execution.json"
+    before_bytes = execution_path.read_bytes()
+    try:
+        status = restarted.execution_status()
+        current = status["current_status"]
+        assert status["state"] == STATE_FAULT
+        assert status["persisted_state"] == STATE_FAULT
+        assert status["reason"] == \
+            "supervised_session_interrupted_no_automatic_reactivation"
+        assert current["state"] == STATE_MONITORING
+        assert current["state_label"] == "Ready"
+        assert current["tone"] == "good"
+        assert current["historical_only"] is True
+        assert current["historical_state"] == STATE_FAULT
+        assert current["historical_reason"] == \
+            "supervised_session_interrupted_no_automatic_reactivation"
+        assert current["historical_attempt"]["state"] == "preflight_blocked"
+        assert current["historical_attempt"]["consumed"] is True
+        assert current["historical_attempt"]["physical_transmission"] is False
+        assert status["start_readiness"]["ready"] is True
+        assert status["start_readiness"]["blockers"] == []
+        assert status["actions"]["start"]["available"] is True
+        assert status["single_activation_attempt_consumed"] is False
+        assert status["supervised_attempt"]["consumed"] is True
+        assert status["supervised_attempt"]["authorization_id"] == "sup-1"
+        assert status["recovery_required"] is False
+        assert status["persisted_recovery_required"] is True
+        assert status["bms_charging_eligibility"]["eligible"] is True
+        assert status["bms_charging_eligibility"]["status"] == "eligible"
+        assert status["bms_charging_eligibility_scope"] == \
+            "current_readiness"
+        assert status["supervised_monitor_scope"] == \
+            "historical_previous_attempt"
+        assert status["bms_charging_eligibility"][
+            "blockers"] == []
+        assert status["historical_supervised_monitor_eligibility"][
+            "status"] == "blocked"
+        assert gateway.write_attempts == []
+        assert execution_path.read_bytes() == before_bytes
+        # Repeated read-only status evaluation does not consume the fresh
+        # authorization or alter persisted audit/execution evidence.
+        second = restarted.execution_status()
+        assert second["actions"]["start"]["available"] is True
+        assert second["single_activation_attempt_consumed"] is False
+        assert execution_path.read_bytes() == before_bytes
+        assert auth_path.read_bytes() != b""
+    finally:
+        restarted.close()
+
+
 def test_supervised_restart_and_communication_loss_never_auto_reactivate(
         tmp_path):
     controller, gateway, ownership, clock = _supervised_controller(
@@ -913,6 +993,10 @@ def test_supervised_restart_and_communication_loss_never_auto_reactivate(
             "supervised_session_interrupted_no_automatic_reactivation"
         assert status["restoration_required"] is True
         assert status["ownership"]["held"] is False
+        assert status["current_status"]["state"] == STATE_FAULT
+        assert status["current_status"]["historical_only"] is False
+        assert status["current_status"]["tone"] == "danger"
+        assert status["recovery_required"] is True
         assert restarted.execution.supervise()["state"] == STATE_FAULT
         assert restarted.execution.recover_on_start()["state"] == STATE_FAULT
         assert len(gateway2.write_attempts) == writes_after_start
@@ -1544,3 +1628,7 @@ def test_supervised_frontend_javascript_module_loading_and_mode_contract():
     assert "ems-start-blockers" in ems_js
     assert "Preflight conditions are not met" in ems_js
     assert "Firmware-unsupported fault words" in ems_js
+    assert "current_status" in ems_js
+    assert "ems-previous-attempt" in ems_js
+    assert "Previous failed attempt (historical)" in ems_js
+    assert "Current charging eligibility" in ems_js

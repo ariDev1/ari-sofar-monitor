@@ -67,7 +67,8 @@ function modeLabel(value, label) {
 
 function executionStateInfo(controller) {
   const execution = controller?.execution || {};
-  const rawState = execution.state || "monitoring";
+  const currentStatus = execution.current_status || {};
+  const rawState = currentStatus.state || execution.state || "monitoring";
   const labels = {
     monitoring: "Monitoring",
     starting: "Starting",
@@ -80,16 +81,26 @@ function executionStateInfo(controller) {
     fault: "Fault / blocked",
     recovery_required: "Recovery required",
     restoring: "Restoring",
+    ready: "Ready",
+    blocked: "Blocked",
   };
-  const tone = rawState === "active_regulation" ? "good" :
-    rawState === "monitoring" ? "good" :
+  const fallbackTone = rawState === "active_regulation" ? "good" :
+    rawState === "monitoring" || rawState === "ready" ? "good" :
     ["paused", "manual_ownership"].includes(rawState) ? "warning" :
-    ["recovering", "communication_lost", "fault", "recovery_required"].includes(rawState)
-      ? "danger" : "warning";
+    ["recovering", "communication_lost", "fault", "recovery_required",
+      "blocked"].includes(rawState) ? "danger" : "warning";
   return {
     state: rawState,
-    label: execution.state_label || labels[rawState] || rawState,
-    tone,
+    label: currentStatus.state_label || execution.state_label ||
+      labels[rawState] || rawState,
+    tone: currentStatus.tone || fallbackTone,
+    historicalOnly: Boolean(currentStatus.historical_only),
+    historicalState: currentStatus.historical_state || execution.state,
+    historicalReason: currentStatus.historical_reason || execution.reason,
+    currentStatus,
+    summary: currentStatus.summary || "",
+    previousAttempt: currentStatus.historical_attempt ||
+      execution.supervised_attempt || null,
     execution,
     configured: Boolean(execution.configured),
     enabled: Boolean(execution.enabled),
@@ -410,7 +421,10 @@ function renderPanel() {
   heroTop.append(el("span", {
     className: `ems-state-badge ${executionInfo.tone}`,
     id: "ems-execution-state",
-    title: `Execution state: ${executionInfo.state}`,
+    title: `Current status: ${executionInfo.state}` +
+      (executionInfo.historicalOnly
+        ? ` · persisted historical state ${executionInfo.historicalState} (${executionInfo.historicalReason || "historical"})`
+        : ""),
   }, executionInfo.configured ?
     `${executionInfo.label}${supervised ? " · supervised" : ""}` :
     `${executionInfo.label} · shadow`));
@@ -419,23 +433,29 @@ function renderPanel() {
     title: "Stored reference comparison (separate from execution state)",
   }, overall.replaceAll("_", " ")));
   hero.append(heroTop);
-  const executionSub = executionInfo.state === "active_regulation"
-    ? (supervised
-      ? "Supervised commissioning active · operator supervision required · single bounded attempt · manual Stop & Restore required"
-      : "Autonomous Fixed Passive active · change-only writes · fresh readback verified")
-    : executionInfo.state === "paused"
-      ? "Paused · automatic regulation suspended · settings unchanged"
-      : executionInfo.state === "manual_ownership"
-        ? "Manual ownership · autonomous writes stopped · restoration obligation preserved"
-        : executionInfo.recovery_required
-          ? (supervised
-            ? "Supervised commissioning stopped · no automatic retry/reactivation · manual Stop & Restore required"
-            : "Recovery required · autonomous writes stopped")
-          : executionInfo.configured
+  const currentReady = Boolean(execution.start_readiness?.ready);
+  const executionSub = executionInfo.historicalOnly
+    ? (currentReady
+      ? "Ready · previous supervised attempt is historical (failed before physical transmission; no active restoration/unresolved write) · fresh preflight passed"
+      : "Blocked · previous supervised attempt is historical · current preflight has blockers")
+    : executionInfo.state === "active_regulation"
+      ? (supervised
+        ? "Supervised commissioning active · operator supervision required · single bounded attempt · manual Stop & Restore required"
+        : "Autonomous Fixed Passive active · change-only writes · fresh readback verified")
+      : executionInfo.state === "paused"
+        ? "Paused · automatic regulation suspended · settings unchanged"
+        : executionInfo.state === "manual_ownership"
+          ? "Manual ownership · autonomous writes stopped · restoration obligation preserved"
+          : executionInfo.currentStatus?.tone === "danger" ||
+              execution.recovery_required
             ? (supervised
-              ? "Supervised commissioning configured · one bounded Start EMS attempt · direct operator supervision required"
-              : "Autonomous execution configured; not actively regulating")
-            : "Monitoring only · autonomous execution not commissioned/enabled";
+              ? "Supervised commissioning blocked/stopped · no automatic retry/reactivation · manual operator action required"
+              : "Recovery required · autonomous writes stopped")
+            : executionInfo.configured
+              ? (supervised
+                ? "Supervised commissioning configured · one bounded Start EMS attempt · direct operator supervision required"
+                : "Autonomous execution configured; not actively regulating")
+              : "Monitoring only · autonomous execution not commissioned/enabled";
   hero.append(el("div", {className: "ems-hero-sub"},
     `${executionSub} · ${execution.physical_write_capability ? "write path configured" : "no inverter write capability"}`));
   host.append(hero);
@@ -521,6 +541,19 @@ function renderPanel() {
     transfer,
   );
   host.append(actions);
+  const previousAttempt = executionInfo.previousAttempt;
+  if (previousAttempt && (previousAttempt.attempt_id || previousAttempt.state)) {
+    host.append(el("p", {
+      className: `ems-compact-line${executionInfo.historicalOnly ? "" : " ems-inline-warning"}`,
+      id: "ems-previous-attempt",
+    }, `${executionInfo.historicalOnly ? "Previous failed attempt (historical)" : "Supervised attempt"}: ` +
+      `${previousAttempt.state || previousAttempt.error_category || "unknown"} · ` +
+      `authorization ${previousAttempt.authorization_id || "—"} · ` +
+      `consumed ${previousAttempt.consumed ? "yes" : "no"} · ` +
+      `physical transmission ${previousAttempt.physical_transmission ? "yes" : "no"}` +
+      (executionInfo.historicalOnly
+        ? ` · current readiness ${currentReady ? "ready" : "blocked"}` : "")));
+  }
   if (!executionInfo.configured && executionInfo.enabled) {
     const blocker = (execution.authorization?.commissioning_blockers || []);
     host.append(el("p", {className: "ems-inline-warning", id: "ems-execution-blocker"},
@@ -560,7 +593,16 @@ function renderPanel() {
     "Battery low-temperature charging indication";
   const firmware = protection.bms_firmware || lowTemperature.firmware || {};
   const thresholds = firmware.thresholds || lowTemperature.thresholds || {};
-  const eligibility = protection.bms_charging_eligibility || {};
+  const readinessEligibility = execution.start_readiness?.charging_eligibility;
+  const eligibility = (
+    readinessEligibility?.contract === "bms_charging_eligibility_v1"
+      ? readinessEligibility
+      : (execution.bms_charging_eligibility?.contract === "bms_charging_eligibility_v1"
+        ? execution.bms_charging_eligibility
+        : (protection.bms_charging_eligibility || {})));
+  const eligibilityKnown =
+    eligibility.contract === "bms_charging_eligibility_v1" &&
+    typeof eligibility.eligible === "boolean";
   const eligibilityBlocked = eligibility.status === "blocked" ||
     eligibility.eligible === false;
   const eligibilityEligible = eligibility.eligible === true;
@@ -604,7 +646,11 @@ function renderPanel() {
         : "BMS charging eligibility blocked",
       unknownAlarmBits
         ? `unknown alarm bits 0x${unknownAlarmBits.toString(16)}`
-        : (lowTemperatureFlag ? "low-temperature indication; charging blocked" : "other alarm/eligibility bits present"),
+        : (lowTemperatureFlag
+          ? (eligibilityKnown
+            ? "low-temperature indication; charging blocked"
+            : "low-temperature indication; charging eligibility not evaluated")
+          : "other alarm/eligibility bits present"),
       ...(eligibilityBlockers.length
         ? [`blockers: ${eligibilityBlockers.join(", ")}`]
         : ["other bit meanings unresolved — not treated as confirmed fault, harmless or alarm-free"]),
@@ -733,9 +779,15 @@ function renderPanel() {
       `Execution mode: ${execution.execution_mode || "permanent_autonomous"} · ` +
         `supervised ${execution.supervised_commissioning ? "yes" : "no"} · ` +
         `single attempt consumed ${execution.single_activation_attempt_consumed ? "yes" : "no"}`,
-      `Execution: ${executionInfo.label} · ownership ${execution.ownership?.held ? "held by controller" : "released/not held"} · ` +
+      `Execution: ${executionInfo.label}${executionInfo.historicalOnly
+        ? ` (persisted historical state ${executionInfo.historicalState}: ${executionInfo.historicalReason || "historical"})`
+        : ""} · ownership ${execution.ownership?.held ? "held by controller" : "released/not held"} · ` +
         `restoration obligation ${execution.restoration_required ? "preserved" : "none"} · ` +
         `writes this boot ${execution.write_count_boot ?? 0}/${execution.max_writes_per_boot ?? "—"}`,
+      `Current charging eligibility (${execution.bms_charging_eligibility_scope || "current"}): ` +
+        `${execution.bms_charging_eligibility?.status ?? "—"} · ` +
+        `min cell ${execution.bms_charging_eligibility?.minimum_cell_temperature_c ?? "—"} °C · ` +
+        `limit ${execution.bms_charging_eligibility?.dynamic_charge_current_limit_a ?? "—"} A`,
       ...(startReadiness.firmware_unsupported_fault_words?.length
         ? [`Firmware-unsupported fault words (capability mask; not required and not treated as zero): ${startReadiness.firmware_unsupported_fault_words.join(", ")}`]
         : []),
@@ -743,9 +795,9 @@ function renderPanel() {
         ? `${execution.original_snapshot.digest?.slice(0, 12) || "present"} (${execution.original_snapshot.source || "captured"})`
         : "not captured"}`,
       ...(execution.last_preflight_blockers?.length
-        ? [`Execution blockers: ${execution.last_preflight_blockers.join(", ")}`] : []),
+        ? [`${executionInfo.historicalOnly ? "Previous attempt blockers (historical)" : "Execution blockers"}: ${execution.last_preflight_blockers.join(", ")}`] : []),
       ...(execution.supervised_monitor?.last_checked_at
-        ? [`Supervised monitor: ${execution.supervised_monitor.checks ?? 0} check(s) · ` +
+        ? [`${execution.supervised_monitor_scope === "historical_previous_attempt" ? "Previous attempt monitor (historical)" : "Supervised monitor"}: ${execution.supervised_monitor.checks ?? 0} check(s) · ` +
            `${execution.supervised_monitor.battery_temperature_c ?? "—"} °C · ` +
            `SOC ${execution.supervised_monitor.battery_soc_pct ?? "—"} % · ` +
            `protection ${execution.supervised_monitor.bms_protection_0_raw ?? "—"}/` +
