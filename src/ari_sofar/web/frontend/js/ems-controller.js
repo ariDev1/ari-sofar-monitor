@@ -118,6 +118,7 @@ function actionAvailability(execution, action) {
     supervised_commissioning_only_supports_start:
       "Supervised commissioning mode supports Start EMS and Stop & Restore only",
     already_active_or_recovery_required: "Not available in the current state",
+    preflight_blocked: "Preflight conditions are not met",
     not_active: "EMS is not active",
     restoration_not_available: "No captured restoration obligation is available",
     no_unresolved_write: "No unresolved write requires reconciliation",
@@ -126,6 +127,7 @@ function actionAvailability(execution, action) {
     available: false,
     reason: reasons[entry.reason] || entry.reason ||
       "Action is not available in the current execution state",
+    blockers: Array.isArray(entry.blockers) ? entry.blockers : [],
   };
 }
 
@@ -531,6 +533,23 @@ function renderPanel() {
     host.append(el("p", {className: "ems-inline-warning", id: "ems-unresolved-write"},
       "Unresolved physical write present — no automatic retry; read-only reconciliation/recovery required."));
   }
+  const startReadiness = execution.start_readiness || {};
+  const currentBlockers = Array.isArray(startReadiness.blockers)
+    ? startReadiness.blockers
+    : (Array.isArray(execution.actions?.start?.blockers)
+      ? execution.actions.start.blockers : []);
+  if (execution.enabled && currentBlockers.length) {
+    const blockerBox = el("div", {
+      className: "ems-inline-warning", id: "ems-start-blockers",
+    });
+    blockerBox.append(el("strong", {},
+      `Start blocked — all current blockers (${currentBlockers.length})`));
+    const blockerList = el("ul", {className: "ems-blocker-list"});
+    currentBlockers.forEach(blocker => blockerList.append(
+      el("li", {}, String(blocker))));
+    blockerBox.append(blockerList);
+    host.append(blockerBox);
+  }
 
   // Visible protection warnings are never hidden in collapsible sections.
   const protectionActive = Boolean(protection.bms_protection_nonzero);
@@ -717,6 +736,9 @@ function renderPanel() {
       `Execution: ${executionInfo.label} · ownership ${execution.ownership?.held ? "held by controller" : "released/not held"} · ` +
         `restoration obligation ${execution.restoration_required ? "preserved" : "none"} · ` +
         `writes this boot ${execution.write_count_boot ?? 0}/${execution.max_writes_per_boot ?? "—"}`,
+      ...(startReadiness.firmware_unsupported_fault_words?.length
+        ? [`Firmware-unsupported fault words (capability mask; not required and not treated as zero): ${startReadiness.firmware_unsupported_fault_words.join(", ")}`]
+        : []),
       `Captured original restoration snapshot: ${execution.original_snapshot?.present
         ? `${execution.original_snapshot.digest?.slice(0, 12) || "present"} (${execution.original_snapshot.source || "captured"})`
         : "not captured"}`,

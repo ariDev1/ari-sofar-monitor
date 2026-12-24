@@ -111,6 +111,16 @@ automatically or reactivates. Controller restart during an active supervised
 session likewise enters a non-recovering fault state with the original
 restoration obligation preserved.
 
+Start availability is evaluated from a non-mutating readiness pass: fresh
+capability masks, mask-supported fault-word coverage/decoding (firmware-
+unsupported fault words are explicitly absent/not required and never treated
+as zero or proof of fault-free status, while missing/stale/failed reads of
+supported fault words block), fresh BMS/battery/configuration evidence,
+charging eligibility/current limits, authorization/state blockers and local/
+gateway ownership coordination are all reported together before Start can be
+available. The readiness pass does not acquire ownership, persist state,
+consume an authorization attempt or write to the inverter.
+
 Supervised gates are deliberately separate from the permanent unattended
 `REQUIRED_COMMISSIONING_GATES` (BMS bit-28 permission/runtime resolution,
 dynamic protection/limits validation, watchdog/comm-loss/restart/recovery

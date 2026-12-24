@@ -42,10 +42,11 @@ from .config import (
 )
 from .desired import DesiredConfigError, validate_desired_payload
 from .plan import (
-    BLOCK_SPECS, decode_block, full_block_supported, mask_self_bits_set,
-    mask_words_valid,
+    BLOCK_SPECS, MASK_SPECS, decode_block, full_block_supported,
+    mask_self_bits_set, mask_words_valid, supported_runs,
 )
 from ..control.bms import evaluate_charging_eligibility
+from ..control.fault_coverage import build_fault_coverage_policy
 from ..control.firmware_semantics import (
     BMS_LOW_TEMPERATURE_OPERATOR_MESSAGE,
     interpret_bms_low_temperature_indication,
@@ -1004,6 +1005,9 @@ class AutonomousGatewayWriteClient:
         value = envelope.get(key)
         return value if isinstance(value, bool) else None
 
+    def status(self) -> dict[str, Any]:
+        return self._ownership_client.status()
+
     def write_words(self, register_address: int, words: list[int], *,
                     request_id: str | None = None,
                     nonce: str | None = None) -> dict[str, Any]:
@@ -1211,6 +1215,9 @@ class LocalOwnershipAdapter:
     def release(self, owner_id: str) -> dict[str, Any]:
         return self._client.release_ownership(owner_id, AUTONOMOUS_OWNERSHIP_MODE)
 
+    def ownership_status(self) -> dict[str, Any]:
+        return self._client.ownership()
+
     def close(self) -> None:
         close = getattr(self._client, "close", None)
         if callable(close):
@@ -1276,6 +1283,7 @@ class AutonomousExecutionManager:
                  writer: Any | None = None,
                  ownership: Any | None = None,
                  transaction_read_client: Any | None = None,
+                 readiness_read_client: Any | None = None,
                  clock: Callable[[], float] = time.monotonic,
                  wall_clock: Callable[[], datetime] | None = None):
         self.config = config
@@ -1287,6 +1295,8 @@ class AutonomousExecutionManager:
         self._read_client = read_client
         self._read_client_external = read_client is not None
         self._transaction_read_client = transaction_read_client
+        self._readiness_read_client_configured = readiness_read_client
+        self._readiness_read_client_instance: Any | None = None
         self._command_transaction_active = False
         self._transaction_snapshot: dict[str, Any] | None = None
         self._writer = writer
@@ -1611,6 +1621,28 @@ class AutonomousExecutionManager:
         from .client import GatewayReadClient
         return GatewayReadClient(self.config.gateway)
 
+    def _readiness_read_client(self) -> Any:
+        if self._readiness_read_client_instance is not None:
+            return self._readiness_read_client_instance
+        if self._readiness_read_client_configured is not None:
+            self._readiness_read_client_instance = \
+                self._readiness_read_client_configured
+        elif self._read_client_external:
+            if self._read_client is None:
+                self._read_client = self._default_read_client()
+            self._readiness_read_client_instance = self._read_client
+        elif self.config.source == "snapshot" and \
+                self.config.snapshot is not None:
+            from .snapshot_client import SnapshotReadClient
+            self._readiness_read_client_instance = SnapshotReadClient(
+                self.config.snapshot, clock=self.clock,
+                wall_clock=self.wall_clock)
+        else:
+            if self._read_client is None:
+                self._read_client = self._default_read_client()
+            self._readiness_read_client_instance = self._read_client
+        return self._readiness_read_client_instance
+
     def _default_transaction_read_client(self) -> Any:
         if self._transaction_read_client is not None:
             return self._transaction_read_client
@@ -1640,13 +1672,17 @@ class AutonomousExecutionManager:
             self._ownership = LocalOwnershipAdapter(self.config)
         return self._read_client, self._writer
 
-    def _read_single(self, address: int, quantity: int):
+    def _read_single(self, address: int, quantity: int, *,
+                     read_client: Any | None = None):
         from .client import ReadOutcome
-        if self._read_client is None:
-            self._read_client = self._default_read_client()
-        active_client = (self._default_transaction_read_client()
-                         if self._command_transaction_active
-                         else self._read_client)
+        if read_client is not None:
+            active_client = read_client
+        else:
+            if self._read_client is None:
+                self._read_client = self._default_read_client()
+            active_client = (self._default_transaction_read_client()
+                             if self._command_transaction_active
+                             else self._read_client)
         try:
             outcome = active_client.read(address, quantity)
         except Exception as exc:
@@ -1664,46 +1700,54 @@ class AutonomousExecutionManager:
                 age_s=outcome.get("age_s"))
         return outcome
 
-    def _read_fresh_snapshot(self) -> tuple[dict[str, Any], list[str], bool]:
+    @staticmethod
+    def _fault_mask_evidence(mask_words: Any) -> dict[str, Any] | None:
+        if not mask_words_valid(mask_words) or \
+                not mask_self_bits_set(mask_words, 0x0400):
+            return None
+        expected: list[int] = []
+        supported: set[int] = set()
+        for block_name in ("fault_words_1_18", "fault_words_19_30"):
+            spec = BLOCK_SPECS[block_name]
+            expected.extend(range(spec.address, spec.address + spec.count))
+            for run_address, run_count in supported_runs(
+                    spec, mask_words, 0x0400):
+                supported.update(range(run_address, run_address + run_count))
+        unsupported = [address for address in expected
+                       if address not in supported]
+        return {
+            "address": 0x0400,
+            "raw_words": list(mask_words),
+            "self_bits_valid": True,
+            "supported_fault_words": len(supported),
+            "unsupported_fault_words": [
+                f"0x{address:04X}" for address in unsupported],
+        }
+
+    @staticmethod
+    def _is_communication_read_error(category: str) -> bool:
+        return category in (
+            "communication_error", "timeout", "connection_lost",
+            "connection_error", "gateway_unavailable", "gateway_timeout",
+            "network_timeout", "gateway_busy")
+
+    def _read_fresh_snapshot(
+            self, *, read_client: Any | None = None
+    ) -> tuple[dict[str, Any], list[str], bool]:
         blockers: list[str] = []
         comm_failure = False
         raw_blocks: dict[str, Any] = {}
         decoded_blocks: dict[str, Any] = {}
         masks: dict[str, list[int]] = {}
-        for name, address, count in REQUIRED_LOCAL_BLOCKS:
-            outcome = self._read_single(address, count)
-            if not outcome.ok:
-                category = str(outcome.category or "read_failed")
-                is_comm = bool(outcome.retryable_communication_error) or \
-                    category in (
-                        "communication_error", "timeout", "connection_lost",
-                        "connection_error", "gateway_unavailable",
-                        "gateway_timeout", "network_timeout", "gateway_busy")
-                comm_failure = comm_failure or is_comm
-                blockers.append(
-                    f"{'communication_unavailable' if is_comm else 'evidence_read_failed'}:{name}")
-                continue
-            if outcome.age_s is not None and \
-                    outcome.age_s > self.config.freshness_max_age_s:
-                blockers.append(f"stale_evidence:{name}")
-                continue
-            words = outcome.raw_words
-            try:
-                decoded = decode_block(BLOCK_SPECS[name], words)
-            except Exception:
-                blockers.append(f"invalid_evidence:{name}")
-                continue
-            raw_blocks[name] = list(words) if isinstance(words, list) else words
-            decoded_blocks[name] = decoded
+        fault_supported_read_words = 0
+        # Masks first: fault blocks may require mask-supported sub-ranges.
         for name, address, count in REQUIRED_MASKS:
-            outcome = self._read_single(address, count)
+            outcome = self._read_single(
+                address, count, read_client=read_client)
             if not outcome.ok:
                 category = str(outcome.category or "read_failed")
                 is_comm = bool(outcome.retryable_communication_error) or \
-                    category in (
-                        "communication_error", "timeout", "connection_lost",
-                        "connection_error", "gateway_unavailable",
-                        "gateway_timeout", "network_timeout", "gateway_busy")
+                    self._is_communication_read_error(category)
                 comm_failure = comm_failure or is_comm
                 blockers.append(
                     f"{'communication_unavailable' if is_comm else 'mask_unavailable'}:{name}")
@@ -1730,17 +1774,173 @@ class AutonomousExecutionManager:
                 if not full_block_supported(
                         BLOCK_SPECS[block_name], masks["bms_system_mask"], 0x9000):
                     blockers.append(f"mask_unsupported:{block_name}")
-        if "realtime_sysinfo_mask" in masks:
-            for block_name in ("operating_state", "fault_words_1_18",
-                               "fault_words_19_30"):
-                if not full_block_supported(
-                        BLOCK_SPECS[block_name],
-                        masks["realtime_sysinfo_mask"], 0x0400):
-                    blockers.append(f"mask_unsupported:{block_name}")
+        if "realtime_sysinfo_mask" in masks and \
+                not full_block_supported(
+                    BLOCK_SPECS["operating_state"],
+                    masks["realtime_sysinfo_mask"], 0x0400):
+            blockers.append("mask_unsupported:operating_state")
         if "battery_totals_mask" in masks and not full_block_supported(
                 BLOCK_SPECS["battery_current_limits"],
                 masks["battery_totals_mask"], 0x0640):
             blockers.append("mask_unsupported:battery_current_limits")
+
+        for name, address, count in REQUIRED_LOCAL_BLOCKS:
+            spec = BLOCK_SPECS[name]
+            if spec.allow_partial_mask:
+                mask_name = spec.mask_name
+                mask_words = (masks.get(mask_name)
+                              if mask_name is not None else None)
+                if mask_words is None:
+                    blockers.append(
+                        f"fault_coverage_mask_unavailable:{name}")
+                    continue
+                mask_base = MASK_SPECS[mask_name].address
+                runs = supported_runs(spec, mask_words, mask_base)
+                if not runs:
+                    blockers.append(f"fault_evidence_unavailable:{name}")
+                    continue
+                if runs != ((address, count),):
+                    raw_by_address: dict[str, int] = {}
+                    block_ok = True
+                    for run_address, run_count in runs:
+                        outcome = self._read_single(
+                            run_address, run_count, read_client=read_client)
+                        if not outcome.ok:
+                            category = str(outcome.category or "read_failed")
+                            is_comm = bool(
+                                outcome.retryable_communication_error) or \
+                                self._is_communication_read_error(category)
+                            comm_failure = comm_failure or is_comm
+                            blockers.append(
+                                f"{'communication_unavailable' if is_comm else 'evidence_read_failed'}:{name}")
+                            block_ok = False
+                            if is_comm:
+                                break
+                            continue
+                        if outcome.age_s is not None and \
+                                outcome.age_s > self.config.freshness_max_age_s:
+                            blockers.append(f"stale_evidence:{name}")
+                            block_ok = False
+                            continue
+                        words = outcome.raw_words
+                        if not isinstance(words, list) or \
+                                len(words) != run_count or any(
+                                    isinstance(word, bool) or
+                                    not isinstance(word, int) or
+                                    not 0 <= word <= 0xFFFF
+                                    for word in words):
+                            blockers.append(f"invalid_evidence:{name}")
+                            block_ok = False
+                            continue
+                        for offset, word in enumerate(words):
+                            raw_by_address[str(run_address + offset)] = word
+                    unsupported_words = [
+                        f"0x{address + offset:04X}"
+                        for offset in range(count)
+                        if str(address + offset) not in raw_by_address
+                    ]
+                    metadata = {
+                        "supported_word_count": len(raw_by_address),
+                        "expected_word_count": count,
+                        "unsupported_word_count": len(unsupported_words),
+                        "unsupported_words": unsupported_words,
+                        "firmware_unsupported_words_absent_by_capability_mask": bool(
+                            unsupported_words),
+                        "unsupported_words_treated_as_zero": False,
+                        "supported_fault_words_complete": bool(block_ok),
+                    }
+                    fault_supported_read_words += len(raw_by_address)
+                    if block_ok:
+                        try:
+                            decoded = decode_block(spec, raw_by_address)
+                        except Exception:
+                            blockers.append(f"invalid_evidence:{name}")
+                            continue
+                        decoded.update(metadata)
+                        raw_blocks[name] = dict(raw_by_address)
+                        decoded_blocks[name] = decoded
+                    elif raw_by_address:
+                        # Preserve any active/unknown supported fault bits
+                        # observed, but incomplete coverage remains blocked.
+                        try:
+                            partial_decoded = decode_block(
+                                spec, raw_by_address)
+                            partial_decoded.update(metadata)
+                            decoded_blocks[name] = partial_decoded
+                        except Exception:
+                            pass
+                    continue
+            outcome = self._read_single(
+                address, count, read_client=read_client)
+            if not outcome.ok:
+                category = str(outcome.category or "read_failed")
+                is_comm = bool(outcome.retryable_communication_error) or \
+                    self._is_communication_read_error(category)
+                comm_failure = comm_failure or is_comm
+                blockers.append(
+                    f"{'communication_unavailable' if is_comm else 'evidence_read_failed'}:{name}")
+                continue
+            if outcome.age_s is not None and \
+                    outcome.age_s > self.config.freshness_max_age_s:
+                blockers.append(f"stale_evidence:{name}")
+                continue
+            words = outcome.raw_words
+            try:
+                decoded = decode_block(spec, words)
+            except Exception:
+                blockers.append(f"invalid_evidence:{name}")
+                continue
+            if spec.kind == "fault":
+                decoded.update({
+                    "supported_word_count": count,
+                    "expected_word_count": count,
+                    "unsupported_word_count": 0,
+                    "unsupported_words": [],
+                    "firmware_unsupported_words_absent_by_capability_mask": False,
+                    "unsupported_words_treated_as_zero": False,
+                    "supported_fault_words_complete": True,
+                })
+                fault_supported_read_words += count
+            raw_blocks[name] = list(words) if isinstance(words, list) else words
+            decoded_blocks[name] = decoded
+
+        fault_mask_evidence = self._fault_mask_evidence(
+            masks.get("realtime_sysinfo_mask"))
+        coverage_policy = build_fault_coverage_policy(
+            mask_evidence=fault_mask_evidence,
+            read_word_count=fault_supported_read_words,
+            firmware_map_applicability_verified=False)
+        supported_fault_total = (
+            fault_mask_evidence.get("supported_fault_words")
+            if isinstance(fault_mask_evidence, Mapping) else None)
+        coverage_complete = bool(
+            fault_mask_evidence is not None and
+            isinstance(supported_fault_total, int) and
+            fault_supported_read_words >= 24 and
+            fault_supported_read_words >= supported_fault_total)
+        if not coverage_complete:
+            blockers.append("fault_word_coverage_incomplete")
+        fault_coverage = {
+            "mask_evidence": (dict(fault_mask_evidence)
+                              if isinstance(fault_mask_evidence, Mapping)
+                              else None),
+            "supported_fault_word_count": supported_fault_total,
+            "read_supported_fault_word_count": fault_supported_read_words,
+            "expected_map_word_count": 30,
+            "minimum_supported_fault_words_required": 24,
+            "unsupported_fault_words": (
+                list(fault_mask_evidence["unsupported_fault_words"])
+                if isinstance(fault_mask_evidence, Mapping) else []),
+            "mask_unsupported_words_absent_by_capability_mask": bool(
+                fault_mask_evidence),
+            "mask_unsupported_words_not_required": bool(
+                fault_mask_evidence),
+            "unsupported_words_treated_as_zero": False,
+            "unsupported_not_proof_of_fault_free": True,
+            "mask_supported_words_complete": coverage_complete,
+            "coverage_policy": coverage_policy,
+            "firmware_map_applicability_unverified": True,
+        }
         mode_dec = decoded_blocks.get("energy_storage_mode") or {}
         schedule_dec = decoded_blocks.get("passive_schedule") or {}
         timeout_dec = decoded_blocks.get("passive_timeout_action") or {}
@@ -1799,6 +1999,7 @@ class AutonomousExecutionManager:
             "battery": battery_dec or None,
             "protection": protection,
             "fault_count": fault_count,
+            "fault_coverage": fault_coverage,
             "masks_valid": len(masks) == len(REQUIRED_MASKS),
             "raw_blocks": raw_blocks,
             "decoded_blocks": decoded_blocks,
@@ -2517,14 +2718,10 @@ class AutonomousExecutionManager:
                                 "timeout_s", "timeout_action")
                 if snapshot.get(key) != desired.get(key)]
 
-    def _preflight(self, snapshot: Mapping[str, Any],
-                   read_blockers: list[str],
-                   authorization: Mapping[str, Any],
-                   desired: Mapping[str, Any],
-                   *, restoration_target: Mapping[str, Any] | None = None
-                   ) -> list[str]:
-        blockers = list(read_blockers)
-        blockers.extend(self._battery_limit_blockers(snapshot, authorization))
+    def _non_authorization_preflight_blockers(
+            self, snapshot: Mapping[str, Any],
+            desired: Mapping[str, Any]) -> list[str]:
+        blockers: list[str] = []
         if self.execution_config.mode == EXECUTION_MODE_SUPERVISED:
             eligibility = supervised_charging_eligibility(snapshot, desired)
             protection = snapshot.get("protection")
@@ -2548,14 +2745,26 @@ class AutonomousExecutionManager:
             blockers.append("desired_profile_invalid:" + str(exc))
         if desired.get("mode") != 3:
             blockers.append("desired_mode_not_fixed_passive")
+        if self._original_error:
+            blockers.append(self._original_error)
+        return list(dict.fromkeys(blockers))
+
+    def _preflight(self, snapshot: Mapping[str, Any],
+                   read_blockers: list[str],
+                   authorization: Mapping[str, Any],
+                   desired: Mapping[str, Any],
+                   *, restoration_target: Mapping[str, Any] | None = None
+                   ) -> list[str]:
+        blockers = list(read_blockers)
+        blockers.extend(self._battery_limit_blockers(snapshot, authorization))
+        blockers.extend(self._non_authorization_preflight_blockers(
+            snapshot, desired))
         if restoration_target is not None:
             if not self._validate_original_snapshot_dict(restoration_target):
                 blockers.append("restoration_snapshot_invalid")
             elif restoration_target.get("mode") not in \
                     authorization.get("restoration_allowed_modes", []):
                 blockers.append("restoration_mode_not_authorized")
-        if self._original_error:
-            blockers.append(self._original_error)
         return list(dict.fromkeys(blockers))
 
     def _apply_desired_profile(self, authorization: Mapping[str, Any],
@@ -4135,28 +4344,301 @@ class AutonomousExecutionManager:
             "unknown_action", f"Unsupported EMS action: {action!r}",
             ["unknown_action"])
 
-    def _actions_status(self, summary: Mapping[str, Any]) -> dict[str, Any]:
+    def _readiness_local_ownership_blockers(
+            self) -> tuple[list[str], dict[str, Any] | None]:
+        blockers: list[str] = []
+        status: dict[str, Any] | None = None
+        method = getattr(self._ownership, "ownership_status", None)
+        try:
+            if callable(method):
+                envelope = method()
+                status = (envelope.get("ownership")
+                          if isinstance(envelope, Mapping) and
+                          isinstance(envelope.get("ownership"), Mapping)
+                          else envelope)
+            elif self._ownership is None and self.config.source == "snapshot":
+                token_file = self.config.resolved_ownership_token_file
+                if token_file:
+                    client = SnapshotClient(
+                        self.config.execution.ownership_address,
+                        port=self.config.execution.ownership_port,
+                        token_file=token_file, use_tls=False,
+                        network_timeout_s=4.0)
+                    try:
+                        envelope = client.ownership()
+                    finally:
+                        client.close()
+                    status = (envelope.get("ownership")
+                              if isinstance(envelope, Mapping) and
+                              isinstance(envelope.get("ownership"), Mapping)
+                              else envelope)
+        except Exception as exc:
+            blockers.append("local_ownership_status_unavailable")
+            return blockers, {
+                "error_category": str(
+                    getattr(exc, "category", None) or
+                    "ownership_status_unavailable"),
+                "error": f"{type(exc).__name__}: {exc}"[:300],
+            }
+        if not isinstance(status, Mapping):
+            return blockers, None
+        lease = status.get("lease")
+        lease_mode = (lease.get("mode")
+                      if isinstance(lease, Mapping) else None)
+        if status.get("local_acquisition_paused_for_manual") is True or \
+                lease_mode in ("manual_control", "diagnostics_reserved",
+                               "autonomous_control"):
+            blockers.append("ownership_conflict")
+        return blockers, {
+            "lease_mode": lease_mode,
+            "local_acquisition_allowed": status.get(
+                "local_acquisition_allowed"),
+            "local_acquisition_paused_for_manual": status.get(
+                "local_acquisition_paused_for_manual"),
+            "control_reservation_active": status.get(
+                "control_reservation_active"),
+        }
+
+    def _readiness_gateway_ownership_blockers(
+            self) -> tuple[list[str], dict[str, Any] | None]:
+        blockers: list[str] = []
+        envelope: dict[str, Any] | None = None
+        method = getattr(self._writer, "status", None)
+        try:
+            if callable(method):
+                envelope = method()
+            elif self._writer is None and self.config.source == "snapshot" and \
+                    self.config.execution.enabled and \
+                    self.config.resolved_write_token_file:
+                token_file = self.config.resolved_write_token_file
+                client = CommandOwnershipClient(
+                    address=self.config.gateway.address,
+                    port=self.config.gateway.port,
+                    device_id=self.config.device_id,
+                    firmware="V120005", protocol_version="01.36",
+                    gateway_channel=self.config.gateway.channel,
+                    slave_id=self.config.gateway.slave_id,
+                    token_file=token_file,
+                    use_tls=self.config.gateway.use_tls,
+                    ca_file=self.config.gateway.ca_file,
+                    network_timeout_s=max(
+                        4.0, float(self.config.gateway.network_timeout_s)))
+                envelope = client.status()
+        except Exception as exc:
+            blockers.append("gateway_ownership_status_unavailable")
+            return blockers, {
+                "error_category": str(
+                    getattr(exc, "category", None) or
+                    "ownership_status_unavailable"),
+                "error": f"{type(exc).__name__}: {exc}"[:300],
+            }
+        if not isinstance(envelope, Mapping):
+            return blockers, None
+        ownership = envelope.get("ownership")
+        if not isinstance(ownership, Mapping):
+            return blockers, None
+        active_leases = ownership.get("active_leases")
+        active = list(active_leases) if isinstance(active_leases, list) else []
+        if ownership.get("ownership_enforced") is True and active:
+            blockers.append("gateway_command_ownership_conflict")
+        return blockers, {
+            "active_lease_count": len(active),
+            "active_owner_ids": [
+                lease.get("owner_id") for lease in active
+                if isinstance(lease, Mapping)],
+            "ownership_enforced": ownership.get("ownership_enforced"),
+            "statistics": ownership.get("statistics"),
+        }
+
+    def _evaluate_start_readiness(
+            self, summary: Mapping[str, Any] | None = None) -> dict[str, Any]:
+        """Evaluate all start preconditions without ownership/auth mutation."""
+        summary = dict(summary or {})
+        evaluated_at = _utc_iso(self.wall_clock)
+        if not self.execution_config.enabled:
+            return {
+                "read_only": True,
+                "evaluated": False,
+                "ready": False,
+                "blockers": ["execution_disabled"],
+                "authorization_blockers": ["execution_disabled"],
+                "state_blockers": [],
+                "ownership_blockers": [],
+                "preflight_blockers": [],
+                "fault_coverage": None,
+                "unsupported_fault_words_treated_as_zero": False,
+                "authorization_consumed": False,
+                "ownership_acquired": False,
+                "evaluated_at": evaluated_at,
+            }
+        authorization_blockers: list[str] = []
+        state_blockers: list[str] = []
+        ownership_blockers: list[str] = []
+        preflight_blockers: list[str] = []
+        authorization: dict[str, Any] | None = None
+        try:
+            authorization = self._ensure_authorization()
+        except AutonomousAuthorizationError as exc:
+            authorization_blockers.append(exc.category)
+            for blocker in (exc.blockers or []):
+                if blocker not in authorization_blockers:
+                    authorization_blockers.append(str(blocker))
+        if summary and summary.get("valid") is False:
+            category = summary.get("category")
+            if isinstance(category, str) and category and \
+                    category not in authorization_blockers:
+                authorization_blockers.insert(0, category)
+        if authorization is not None:
+            supervised = (
+                authorization.get("mode") == EXECUTION_MODE_SUPERVISED)
+            if supervised and self._supervised_attempt_consumed(authorization):
+                state_blockers.append("single_activation_attempt_consumed")
+        if self._unresolved_write:
+            state_blockers.append("recovery_required")
+        if self._original_error:
+            state_blockers.append(self._original_error)
+        state = self._state.get("state")
+        if state == STATE_ACTIVE:
+            state_blockers.append("already_active")
+        elif state == STATE_RECOVERY_REQUIRED:
+            state_blockers.append("recovery_required")
+        local_blockers, local_ownership = \
+            self._readiness_local_ownership_blockers()
+        gateway_blockers, gateway_ownership = \
+            self._readiness_gateway_ownership_blockers()
+        ownership_blockers.extend(local_blockers)
+        ownership_blockers.extend(gateway_blockers)
+        fault_coverage = None
+        evidence_observed_at = None
+        charging_eligibility = None
+        evidence_source = (
+            "local_acquisition_snapshot"
+            if self.config.source == "snapshot"
+            else "gateway_fc03_read")
+        try:
+            snapshot, read_blockers, _comm_failure = \
+                self._read_fresh_snapshot(
+                    read_client=self._readiness_read_client())
+            desired = self._current_desired()
+            if authorization is not None:
+                preflight_blockers = self._preflight(
+                    snapshot, read_blockers, authorization, desired)
+            else:
+                preflight_blockers = list(read_blockers) + \
+                    self._non_authorization_preflight_blockers(
+                        snapshot, desired)
+            fault_coverage = snapshot.get("fault_coverage")
+            evidence_observed_at = snapshot.get("observed_at")
+            protection = snapshot.get("protection")
+            if isinstance(protection, Mapping):
+                charging_eligibility = protection.get("charging_eligibility")
+        except Exception as exc:
+            preflight_blockers.append("readiness_evaluation_failed")
+            evidence_observed_at = _utc_iso(self.wall_clock)
+            fault_coverage = {
+                "evaluation_error": f"{type(exc).__name__}: {exc}"[:300],
+            }
+        all_blockers: list[str] = []
+        for group in (authorization_blockers, state_blockers,
+                      ownership_blockers, preflight_blockers):
+            for blocker in group:
+                if blocker not in all_blockers:
+                    all_blockers.append(blocker)
+        fault_warnings: list[str] = []
+        if isinstance(fault_coverage, Mapping):
+            policy = fault_coverage.get("coverage_policy")
+            if isinstance(policy, Mapping):
+                fault_warnings.extend(
+                    str(item) for item in (policy.get("blockers") or []))
+        return {
+            "read_only": True,
+            "evaluated": True,
+            "ready": bool(not all_blockers),
+            "blockers": all_blockers,
+            "authorization_blockers": list(dict.fromkeys(
+                authorization_blockers)),
+            "state_blockers": list(dict.fromkeys(state_blockers)),
+            "ownership_blockers": list(dict.fromkeys(ownership_blockers)),
+            "preflight_blockers": list(dict.fromkeys(preflight_blockers)),
+            "fault_coverage": (dict(fault_coverage)
+                               if isinstance(fault_coverage, Mapping)
+                               else None),
+            "firmware_unsupported_fault_words": (
+                list(fault_coverage.get("unsupported_fault_words") or [])
+                if isinstance(fault_coverage, Mapping) else []),
+            "unsupported_fault_words_not_required": bool(
+                isinstance(fault_coverage, Mapping) and
+                fault_coverage.get(
+                    "mask_unsupported_words_not_required")),
+            "unsupported_fault_words_treated_as_zero": False,
+            "warnings": list(dict.fromkeys(fault_warnings)),
+            "local_ownership": local_ownership,
+            "gateway_ownership": gateway_ownership,
+            "charging_eligibility": (
+                dict(charging_eligibility)
+                if isinstance(charging_eligibility, Mapping) else None),
+            "evidence_source": evidence_source,
+            "evidence_observed_at": evidence_observed_at,
+            "authorization_consumed": False,
+            "ownership_acquired": False,
+            "evaluated_at": evaluated_at,
+        }
+
+    def _actions_status(self, summary: Mapping[str, Any],
+                        readiness: Mapping[str, Any] | None = None
+                        ) -> dict[str, Any]:
         configured = bool(self.execution_config.enabled and summary.get("valid"))
         state = self._state.get("state")
         reason = None
+        base_blockers: list[str] = []
         if not configured:
             reason = (summary.get("category") or "execution_disabled")
+            base_blockers.extend(
+                summary.get("blockers") or
+                summary.get("commissioning_blockers") or [reason])
+            if reason not in base_blockers:
+                base_blockers.insert(0, reason)
         supervised = bool(summary.get("supervised_commissioning"))
         attempt_consumed = bool(
             summary.get("single_activation_attempt_consumed"))
-        def action(available: bool, why: str | None = None) -> dict[str, Any]:
-            return {"available": bool(available), "reason": None if available else why}
+        def action(available: bool, why: str | None = None,
+                   blockers: list[str] | None = None) -> dict[str, Any]:
+            payload = {
+                "available": bool(available),
+                "reason": None if available else why,
+            }
+            if blockers is not None:
+                payload["blockers"] = list(dict.fromkeys(blockers))
+            return payload
+        if configured and supervised and attempt_consumed and \
+                state not in (STATE_ACTIVE, STATE_RECOVERY_REQUIRED):
+            reason = "single_activation_attempt_consumed"
+            base_blockers.append("single_activation_attempt_consumed")
+        elif configured and state in (STATE_ACTIVE, STATE_RECOVERY_REQUIRED):
+            reason = "already_active_or_recovery_required"
+            base_blockers.append(
+                "already_active" if state == STATE_ACTIVE
+                else "recovery_required")
+        readiness_blockers = list(
+            (readiness or {}).get("blockers") or [])
+        start_blockers: list[str] = []
+        for blocker in base_blockers + readiness_blockers:
+            if blocker not in start_blockers:
+                start_blockers.append(blocker)
+        readiness_ready = bool(
+            readiness and readiness.get("evaluated") and
+            readiness.get("ready"))
         start_available = (
             configured and state not in (
                 STATE_ACTIVE, STATE_RECOVERY_REQUIRED) and
-            not (supervised and attempt_consumed))
+            not (supervised and attempt_consumed) and
+            readiness_ready)
         start_reason = reason or (
-            "single_activation_attempt_consumed"
-            if supervised and attempt_consumed and
-            state not in (STATE_ACTIVE, STATE_RECOVERY_REQUIRED) else
-            "already_active_or_recovery_required")
+            "preflight_blocked" if readiness_blockers
+            else "already_active_or_recovery_required")
         return {
-            "start": action(start_available, start_reason),
+            "start": action(
+                start_available, start_reason, start_blockers or None),
             "transfer-activate": action(
                 (not supervised) and configured and state not in (
                     STATE_ACTIVE, STATE_RECOVERY_REQUIRED),
@@ -4185,6 +4667,7 @@ class AutonomousExecutionManager:
 
     def status(self) -> dict[str, Any]:
         authorization = self._authorization_summary()
+        readiness = self._evaluate_start_readiness(authorization)
         desired = self._desired_provider()
         original = self._original.get("original") if self._original else None
         state = self._state.get("state", STATE_MONITORING)
@@ -4195,6 +4678,8 @@ class AutonomousExecutionManager:
             "enabled": bool(self.execution_config.enabled),
             "configured": bool(authorization.get("valid")),
             "authorization": authorization,
+            "start_readiness": readiness,
+            "current_blockers": list(readiness.get("blockers") or []),
             "execution_mode": self.execution_config.mode,
             "supervised_commissioning": supervised,
             "supervised_commissioning_requirements": list(
@@ -4282,7 +4767,7 @@ class AutonomousExecutionManager:
                 "fallback assumed on communication/controller loss"),
             "commissioning_requirements_remaining": list(mode_requirements),
             "commissioning_gates_required": list(mode_gates),
-            "actions": self._actions_status(authorization),
+            "actions": self._actions_status(authorization, readiness),
             "physical_write_capability": bool(
                 self.execution_config.configured),
         }
@@ -4304,7 +4789,8 @@ class AutonomousExecutionManager:
                     close()
                 except Exception:
                     pass
-            for client in (self._read_client, self._transaction_read_client):
+            for client in (self._read_client, self._transaction_read_client,
+                           self._readiness_read_client_instance):
                 close = getattr(client, "close", None)
                 if callable(close):
                     try:

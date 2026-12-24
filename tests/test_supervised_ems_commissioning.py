@@ -650,6 +650,210 @@ def test_supervised_low_temperature_eligibility_and_genuine_blockers(tmp_path):
         controller_monitor.close()
 
 
+def _mask_words_for(base: int, supported_addresses) -> list[int]:
+    value = 0
+    for offset in range(4):
+        value |= 1 << offset
+    for address in supported_addresses:
+        value |= 1 << (address - base)
+    return [(value >> (16 * (3 - index))) & 0xFFFF
+            for index in range(4)]
+
+
+def _partial_fault_gateway() -> FakeAutonomousGateway:
+    gateway = FakeAutonomousGateway()
+    supported = (
+        [0x0404] +
+        list(range(0x0405, 0x0411)) +
+        list(range(0x0432, 0x043E)))
+    gateway.blocks[0x0400] = _mask_words_for(0x0400, supported)
+    gateway.blocks[0x0405] = [0] * 18
+    gateway.blocks[0x0432] = [0] * 12
+    return gateway
+
+
+def test_supervised_partial_fault_mask_reads_supported_ranges_and_readiness(
+        tmp_path):
+    gateway = _partial_fault_gateway()
+    controller, gateway, ownership, _ = _supervised_controller(
+        tmp_path / "partial-mask", gateway=gateway)
+    try:
+        status = controller.execution_status()
+        readiness = status["start_readiness"]
+        assert status["actions"]["start"]["available"] is True
+        assert readiness["evaluated"] is True
+        assert readiness["ready"] is True
+        assert readiness["blockers"] == []
+        coverage = readiness["fault_coverage"]
+        assert coverage["supported_fault_word_count"] == 24
+        assert coverage["read_supported_fault_word_count"] == 24
+        assert coverage["unsupported_fault_words"] == [
+            "0x0411", "0x0412", "0x0413", "0x0414", "0x0415", "0x0416"]
+        assert coverage["mask_unsupported_words_not_required"] is True
+        assert coverage["unsupported_words_treated_as_zero"] is False
+        assert readiness["firmware_unsupported_fault_words"] == [
+            "0x0411", "0x0412", "0x0413", "0x0414", "0x0415", "0x0416"]
+        assert readiness["unsupported_fault_words_treated_as_zero"] is False
+        assert status["single_activation_attempt_consumed"] is False
+        assert status["supervised_attempt"] is None
+        assert gateway.write_attempts == []
+        assert ownership.history == []
+
+        # Fault detection on a mask-supported word remains active.
+        gateway.blocks[0x0405] = [1] + [0] * 17
+        blocked_status = controller.execution_status()
+        assert blocked_status["actions"]["start"]["available"] is False
+        assert "inverter_fault_present" in \
+            blocked_status["start_readiness"]["blockers"]
+        assert "inverter_fault_present" in \
+            blocked_status["actions"]["start"]["blockers"]
+        assert gateway.write_attempts == []
+        assert blocked_status["single_activation_attempt_consumed"] is False
+        gateway.blocks[0x0405] = [0] * 18
+
+        reads_before = list(gateway.reads)
+        started = controller.start_ems()
+        assert started["request_status"] == "success", started
+        new_reads = gateway.reads[len(reads_before):]
+        assert (0x0405, 12) in new_reads
+        assert (0x0432, 12) in new_reads
+        assert (0x0405, 18) not in new_reads
+    finally:
+        controller.close()
+
+
+def test_supervised_partial_fault_mask_distinguishes_supported_read_failures(
+        tmp_path):
+    class FaultReadFailureGateway(FakeAutonomousGateway):
+        def read(self, address, count):
+            if address == 0x0405:
+                self.reads.append((address, count))
+                return ReadOutcome(
+                    False, None, "timeout",
+                    "synthetic supported fault read timeout",
+                    retryable_communication_error=True)
+            return super().read(address, count)
+
+    gateway_fail = _partial_fault_gateway()
+    gateway_fail.__class__ = FaultReadFailureGateway
+    controller_fail, _, _, _ = _supervised_controller(
+        tmp_path / "partial-fail", gateway=gateway_fail)
+    try:
+        status = controller_fail.execution_status()
+        readiness = status["start_readiness"]
+        assert status["actions"]["start"]["available"] is False
+        assert "communication_unavailable:fault_words_1_18" in \
+            readiness["preflight_blockers"]
+        assert "fault_word_coverage_incomplete" in \
+            readiness["preflight_blockers"]
+        assert "mask_unsupported:fault_words_1_18" not in \
+            readiness["preflight_blockers"]
+        assert readiness["firmware_unsupported_fault_words"] == [
+            "0x0411", "0x0412", "0x0413", "0x0414", "0x0415", "0x0416"]
+        assert status["single_activation_attempt_consumed"] is False
+        assert gateway_fail.write_attempts == []
+    finally:
+        controller_fail.close()
+
+    class FaultReadStaleGateway(FakeAutonomousGateway):
+        def read(self, address, count):
+            if address == 0x0405:
+                self.reads.append((address, count))
+                return ReadOutcome(
+                    True, [0] * count, age_s=999.0,
+                    source="synthetic_stale")
+            return super().read(address, count)
+
+    gateway_stale = _partial_fault_gateway()
+    gateway_stale.__class__ = FaultReadStaleGateway
+    controller_stale, _, _, _ = _supervised_controller(
+        tmp_path / "partial-stale", gateway=gateway_stale)
+    try:
+        status = controller_stale.execution_status()
+        readiness = status["start_readiness"]
+        assert status["actions"]["start"]["available"] is False
+        assert "stale_evidence:fault_words_1_18" in \
+            readiness["preflight_blockers"]
+        assert "fault_word_coverage_incomplete" in \
+            readiness["preflight_blockers"]
+        assert "mask_unsupported:fault_words_1_18" not in \
+            readiness["preflight_blockers"]
+        assert status["single_activation_attempt_consumed"] is False
+        assert gateway_stale.write_attempts == []
+    finally:
+        controller_stale.close()
+
+
+def test_supervised_start_readiness_aggregates_all_blockers_read_only(
+        tmp_path):
+    gateway = _partial_fault_gateway()
+    gateway.blocks[0x0604] = [4000, 0, 0, 60, 70, 99]
+    gateway.blocks[0x1184] = [1, 0]
+    gateway.blocks[0x900E] = [70, 4000, 0, 7, 70, 99, 1, 0]
+    controller, _, ownership, _ = _supervised_controller(
+        tmp_path / "all-blockers", gateway=gateway)
+    execution_path = Path(controller.config.state_dir) / "execution.json"
+    assert not execution_path.exists()
+    try:
+        first = controller.execution_status()
+        second = controller.execution_status()
+        readiness = second["start_readiness"]
+        blockers = readiness["blockers"]
+        assert first["start_readiness"]["blockers"] == blockers
+        assert second["actions"]["start"]["available"] is False
+        assert second["actions"]["start"]["reason"] == "preflight_blocked"
+        assert second["actions"]["start"]["blockers"] == blockers
+        assert "battery_temperature_out_of_bounds" in blockers
+        assert "bms_protection_active" in blockers
+        assert "timeout_action_precondition" in blockers
+        assert "fault_word_coverage_incomplete" not in blockers
+        assert "mask_unsupported:fault_words_1_18" not in blockers
+        assert "battery_temperature_out_of_bounds" in \
+            readiness["preflight_blockers"]
+        assert second["single_activation_attempt_consumed"] is False
+        assert second["supervised_attempt"] is None
+        assert gateway.write_attempts == []
+        assert ownership.history == []
+        assert not execution_path.exists()
+    finally:
+        controller.close()
+
+
+def test_supervised_start_readiness_reports_ownership_conflict(tmp_path):
+    class ConflictOwnership(FakeOwnership):
+        def ownership_status(self):
+            return {
+                "contract": "ari_sofar_local_acquisition_snapshot_v1",
+                "ownership": {
+                    "lease": {
+                        "mode": "manual_control",
+                        "owner_id": "manual-session",
+                    },
+                    "local_acquisition_allowed": False,
+                    "local_acquisition_paused_for_manual": True,
+                    "control_reservation_active": True,
+                    "write_authority": False,
+                },
+            }
+
+    ownership = ConflictOwnership()
+    controller, gateway, _, _ = _supervised_controller(
+        tmp_path / "ownership-conflict",
+        gateway=_partial_fault_gateway(), ownership=ownership)
+    try:
+        status = controller.execution_status()
+        readiness = status["start_readiness"]
+        assert status["actions"]["start"]["available"] is False
+        assert "ownership_conflict" in readiness["ownership_blockers"]
+        assert "ownership_conflict" in readiness["blockers"]
+        assert "ownership_conflict" in status["actions"]["start"]["blockers"]
+        assert ownership.history == []
+        assert gateway.write_attempts == []
+        assert status["single_activation_attempt_consumed"] is False
+    finally:
+        controller.close()
+
+
 def test_supervised_restart_and_communication_loss_never_auto_reactivate(
         tmp_path):
     controller, gateway, ownership, clock = _supervised_controller(
@@ -1337,3 +1541,6 @@ def test_supervised_frontend_javascript_module_loading_and_mode_contract():
     assert "supervised_activation_already_attempted" in ems_js
     assert "Supervised commissioning" in ems_js
     assert "Permanent unattended" in ems_js
+    assert "ems-start-blockers" in ems_js
+    assert "Preflight conditions are not met" in ems_js
+    assert "Firmware-unsupported fault words" in ems_js
