@@ -787,9 +787,9 @@ async def diagnostics(request):
     details["poll_interval"] = device.poll_interval
     details["catalogue"] = device.catalogue
     details["last_worker_error"] = _runtime(request).last_errors.get(device.id)
-    details["acquisition"] = _runtime(request).acquisition_status(device.id)
-    details["transport_parameters"] = _transport_parameters(device)
     acquisition = _runtime(request).acquisition_status(device.id)
+    details["acquisition"] = acquisition
+    details["transport_parameters"] = _transport_parameters(device)
     details["communication"] = _communication_payload(
         device, acquisition, details,
         worker_running=details.get("worker_running"))

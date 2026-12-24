@@ -351,36 +351,41 @@ class EvidenceQueries:
 
         Each value keeps the snapshot it came from. This is a per-parameter
         last-known view; derived quantities that need one equipment state must
-        use ``battery_capacity_evidence`` instead.
+        use ``battery_capacity_evidence`` instead. Each parameter is looked up
+        through the additive control-evidence index instead of sorting all
+        historical metadata blocks.
         """
         permitted = self.METADATA_VALUES
         with self.connect() as db:
             attempt = db.execute("""SELECT snapshot_id,started_at,completed_at,discovery_status
                 FROM auxiliary_snapshots WHERE device_id=? AND kind='device_metadata'
                 ORDER BY started_at DESC LIMIT 1""", (device_id,)).fetchone()
-            rows = db.execute("""SELECT b.parameter_id,b.start_address,b.response_received_at,
-                b.raw_words_json,
-                v.value_json,v.unit,v.interpretation,v.semantic_status,v.definition_source,v.decoder_version,
-                s.snapshot_id,s.completed_at,s.catalogue_id,s.catalogue_version
-                FROM auxiliary_blocks b
-                JOIN auxiliary_snapshots s ON s.snapshot_id=b.snapshot_id
-                JOIN auxiliary_values v ON v.block_id=b.block_id
-                WHERE s.device_id=? AND s.kind='device_metadata'
-                AND s.discovery_status='completed' AND b.outcome='success'
-                AND b.decode_outcome='success'
-                ORDER BY b.response_received_at DESC,b.block_id DESC""", (device_id,)).fetchall()
             values = {}
             serial_observed = False
             serial_matches = None
-            for row in rows:
-                name = row["parameter_id"]
-                if name == "inverter_serial_14":
-                    if not serial_observed:
-                        serial_observed = True
-                        if configured_serial and configured_serial not in ("Not configured", "Not verified"):
-                            serial_matches = json.loads(row["value_json"]) == configured_serial
+            for name in (*permitted, "inverter_serial_14"):
+                row = db.execute("""SELECT b.parameter_id,b.start_address,
+                    b.response_received_at,b.raw_words_json,
+                    v.value_json,v.unit,v.interpretation,v.semantic_status,
+                    v.definition_source,v.decoder_version,
+                    s.snapshot_id,s.completed_at,s.catalogue_id,s.catalogue_version
+                    FROM auxiliary_blocks b
+                    JOIN auxiliary_snapshots s ON s.snapshot_id=b.snapshot_id
+                    JOIN auxiliary_values v ON v.block_id=b.block_id
+                    WHERE b.parameter_id=? AND b.outcome='success'
+                      AND b.decode_outcome='success'
+                      AND s.device_id=? AND s.kind='device_metadata'
+                      AND s.discovery_status='completed'
+                    ORDER BY b.response_received_at DESC,b.block_id DESC
+                    LIMIT 1""", (name, device_id)).fetchone()
+                if row is None:
                     continue
-                if name not in permitted or name in values:
+                if name == "inverter_serial_14":
+                    serial_observed = True
+                    if configured_serial and configured_serial not in (
+                            "Not configured", "Not verified"):
+                        serial_matches = (
+                            json.loads(row["value_json"]) == configured_serial)
                     continue
                 values[name] = self._metadata_value(row)
             return {"values": values,
@@ -435,42 +440,61 @@ class EvidenceQueries:
         The newest completed snapshot containing every input of a method wins;
         inputs are never assembled from different snapshots.
         """
-        names = tuple(dict.fromkeys(
-            name for group in self.METADATA_METHODS.values() for name in group))
-        placeholders = ",".join("?" for _ in names)
         with self.connect() as db:
             attempt = db.execute("""SELECT snapshot_id,started_at,completed_at,discovery_status
                 FROM auxiliary_snapshots WHERE device_id=? AND kind='device_metadata'
                 ORDER BY started_at DESC LIMIT 1""", (device_id,)).fetchone()
-            rows = db.execute(f"""SELECT b.parameter_id,b.start_address,
-                b.response_received_at,b.raw_words_json,
-                v.value_json,v.unit,v.interpretation,v.semantic_status,v.definition_source,v.decoder_version,
-                s.snapshot_id,s.started_at,s.completed_at,s.catalogue_id,s.catalogue_version
-                FROM auxiliary_snapshots s
-                JOIN auxiliary_blocks b ON b.snapshot_id=s.snapshot_id
-                JOIN auxiliary_values v ON v.block_id=b.block_id
-                WHERE s.device_id=? AND s.kind='device_metadata'
-                AND s.discovery_status='completed' AND b.outcome='success'
-                AND b.decode_outcome='success' AND b.parameter_id IN ({placeholders})
-                ORDER BY s.completed_at DESC,b.response_received_at DESC""",
-                (device_id, *names)).fetchall()
-            grouped = {}
-            for row in rows:
-                snapshot = grouped.setdefault(row["snapshot_id"], {
-                    "snapshot_id": row["snapshot_id"],
-                    "started_at": row["started_at"],
-                    "completed_at": row["completed_at"],
-                    "catalogue_id": row["catalogue_id"],
-                    "catalogue_version": row["catalogue_version"],
-                    "inputs": {}})
-                snapshot["inputs"].setdefault(row["parameter_id"],
-                                              self._metadata_value(row))
             methods = {}
             for method, required in self.METADATA_METHODS.items():
-                candidates = [snapshot for snapshot in grouped.values()
-                              if set(required) <= set(snapshot["inputs"])]
-                candidates.sort(key=lambda s: s["completed_at"] or "", reverse=True)
-                methods[method] = candidates[0] if candidates else None
+                placeholders = ",".join("?" for _ in required)
+                snapshot_row = db.execute(f"""SELECT s.snapshot_id,s.started_at,
+                    s.completed_at,s.catalogue_id,s.catalogue_version
+                    FROM auxiliary_snapshots s
+                    WHERE s.device_id=? AND s.kind='device_metadata'
+                      AND s.discovery_status='completed'
+                      AND EXISTS (
+                        SELECT 1 FROM auxiliary_blocks b
+                        JOIN auxiliary_values v ON v.block_id=b.block_id
+                        WHERE b.snapshot_id=s.snapshot_id
+                          AND b.parameter_id IN ({placeholders})
+                          AND b.outcome='success'
+                          AND b.decode_outcome='success'
+                        GROUP BY b.snapshot_id
+                        HAVING COUNT(DISTINCT b.parameter_id)=?)
+                    ORDER BY s.completed_at DESC,s.started_at DESC,
+                             s.snapshot_id DESC LIMIT 1""",
+                    (device_id, *required, len(required))).fetchone()
+                if snapshot_row is None:
+                    methods[method] = None
+                    continue
+                rows = db.execute(f"""SELECT b.parameter_id,b.start_address,
+                    b.response_received_at,b.raw_words_json,
+                    v.value_json,v.unit,v.interpretation,v.semantic_status,
+                    v.definition_source,v.decoder_version,
+                    s.snapshot_id,s.started_at,s.completed_at,s.catalogue_id,
+                    s.catalogue_version
+                    FROM auxiliary_snapshots s
+                    JOIN auxiliary_blocks b ON b.snapshot_id=s.snapshot_id
+                    JOIN auxiliary_values v ON v.block_id=b.block_id
+                    WHERE b.snapshot_id=? AND b.outcome='success'
+                      AND b.decode_outcome='success'
+                      AND b.parameter_id IN ({placeholders})
+                    ORDER BY b.response_received_at DESC,b.block_id DESC""",
+                    (snapshot_row["snapshot_id"], *required)).fetchall()
+                snapshot = {
+                    "snapshot_id": snapshot_row["snapshot_id"],
+                    "started_at": snapshot_row["started_at"],
+                    "completed_at": snapshot_row["completed_at"],
+                    "catalogue_id": snapshot_row["catalogue_id"],
+                    "catalogue_version": snapshot_row["catalogue_version"],
+                    "inputs": {}}
+                for row in rows:
+                    snapshot["inputs"].setdefault(
+                        row["parameter_id"], self._metadata_value(row))
+                if set(required) <= set(snapshot["inputs"]):
+                    methods[method] = snapshot
+                else:
+                    methods[method] = None
             latest_completed = db.execute("""SELECT snapshot_id,completed_at
                 FROM auxiliary_snapshots WHERE device_id=? AND kind='device_metadata'
                 AND discovery_status='completed'
@@ -672,16 +696,34 @@ class EvidenceQueries:
         """
         now = datetime.now(timezone.utc)
         with self.connect() as db:
-            rows = db.execute("""SELECT * FROM auxiliary_snapshots
-                WHERE device_id=? AND kind LIKE 'diagnostics_%'
-                ORDER BY started_at DESC,snapshot_id DESC""", (device_id,)).fetchall()
+            kinds = [row["kind"] for row in db.execute(
+                """SELECT DISTINCT kind FROM auxiliary_snapshots
+                   WHERE device_id=? AND kind LIKE 'diagnostics_%'""",
+                (device_id,))]
             latest, evidence = {}, {}
-            for row in rows:
-                plan = row["kind"].removeprefix("diagnostics_")
-                latest.setdefault(plan, dict(row))
-                if row["completed_at"] is not None:
-                    evidence.setdefault(plan, dict(row))
-            plan_names = list(latest)
+            for kind in kinds:
+                attempt_row = db.execute(
+                    """SELECT * FROM auxiliary_snapshots
+                       WHERE device_id=? AND kind=?
+                       ORDER BY started_at DESC,snapshot_id DESC LIMIT 1""",
+                    (device_id, kind)).fetchone()
+                if attempt_row is None:
+                    continue
+                plan_name = kind.removeprefix("diagnostics_")
+                latest[plan_name] = dict(attempt_row)
+                basis_row = db.execute(
+                    """SELECT * FROM auxiliary_snapshots
+                       WHERE device_id=? AND kind=? AND completed_at IS NOT NULL
+                       ORDER BY started_at DESC,snapshot_id DESC LIMIT 1""",
+                    (device_id, kind)).fetchone()
+                if basis_row is not None:
+                    evidence[plan_name] = dict(basis_row)
+            plan_names = sorted(
+                latest,
+                key=lambda name: (
+                    latest[name].get("started_at") or "",
+                    latest[name].get("snapshot_id") or ""),
+                reverse=True)
             plans = {}
             for plan_name in plan_names:
                 attempt = latest[plan_name]
@@ -716,24 +758,41 @@ class EvidenceQueries:
                     % ",".join("?" for _ in self.DIAGNOSTIC_FAILURE_OUTCOMES),
                     (device_id, kind, *self.DIAGNOSTIC_FAILURE_OUTCOMES)).fetchone()
                 last_successes = {}
-                # One row per parameter: the newest successful observation. The
-                # window function keeps this bounded as diagnostic history grows.
-                for block in db.execute("""SELECT * FROM (
-                    SELECT b.*,v.value_json,v.unit AS value_unit,
-                      v.semantic_status,v.decoder_version AS value_decoder_version,
-                      s.snapshot_id AS origin_snapshot,s.started_at AS snapshot_started_at,
-                      s.completed_at AS snapshot_completed_at,
-                      s.discovery_status AS snapshot_status,
-                      ROW_NUMBER() OVER (PARTITION BY b.parameter_id
-                        ORDER BY b.response_received_at DESC,b.block_id DESC) AS rank
-                    FROM auxiliary_blocks b JOIN auxiliary_snapshots s
-                    ON s.snapshot_id=b.snapshot_id
-                    LEFT JOIN auxiliary_values v ON v.block_id=b.block_id
-                    WHERE s.device_id=? AND s.kind=? AND b.outcome='success')
-                    WHERE rank=1 ORDER BY parameter_id""",
-                    (device_id, kind)):
-                    last_successes.setdefault(block["parameter_id"],
-                                              self._diagnostic_block_entry(block))
+                # One row per parameter: the newest successful observation.
+                # Parameter names come from the reviewed plan so each lookup
+                # uses the indexed parameter/outcome/time order instead of
+                # sorting all historical diagnostic blocks of this plan.
+                parameter_names = sorted(
+                    [block.name for block in plan.blocks] if plan is not None
+                    else [row["parameter_id"] for row in db.execute(
+                        """SELECT DISTINCT b.parameter_id FROM auxiliary_blocks b
+                           JOIN auxiliary_snapshots s
+                             ON s.snapshot_id=b.snapshot_id
+                           WHERE s.device_id=? AND s.kind=?
+                             AND b.outcome='success'""",
+                        (device_id, kind))])
+                for parameter_id in parameter_names:
+                    block = db.execute(
+                        """SELECT b.*,v.value_json,v.unit AS value_unit,
+                           v.semantic_status,
+                           v.decoder_version AS value_decoder_version,
+                           s.snapshot_id AS origin_snapshot,
+                           s.started_at AS snapshot_started_at,
+                           s.completed_at AS snapshot_completed_at,
+                           s.discovery_status AS snapshot_status
+                           FROM auxiliary_blocks b
+                           JOIN auxiliary_snapshots s
+                             ON s.snapshot_id=b.snapshot_id
+                           LEFT JOIN auxiliary_values v
+                             ON v.block_id=b.block_id
+                           WHERE b.parameter_id=? AND b.outcome='success'
+                             AND s.device_id=? AND s.kind=?
+                           ORDER BY b.response_received_at DESC,
+                                    b.block_id DESC LIMIT 1""",
+                        (parameter_id, device_id, kind)).fetchone()
+                    if block is not None:
+                        last_successes[parameter_id] = \
+                            self._diagnostic_block_entry(block)
                 masks, mask_observed = {}, None
                 for address, name in MASK_DEFINITIONS.items():
                     row = db.execute("""SELECT b.raw_words_json,b.response_received_at
@@ -832,8 +891,10 @@ class EvidenceQueries:
                 WHERE s.device_id=? AND s.kind=?
                   AND b.response_received_at>=? AND b.response_received_at<=?
                   AND b.outcome='success' AND b.decode_outcome='success'
+                  AND json_extract(v.value_json, ?) IS NOT NULL
                 ORDER BY b.response_received_at,b.block_id LIMIT ?""",
-                (device_id, kind, start, end, limit + 1)).fetchall()
+                (device_id, kind, start, end,
+                 f'$.fields.{field}.value', limit + 1)).fetchall()
             points = []
             for row in rows[:limit]:
                 try:
@@ -1376,7 +1437,8 @@ class EvidenceQueries:
             last_success = db.execute("""SELECT response_received_at FROM blocks
                 WHERE device_id=? AND outcome='success'
                 ORDER BY block_id DESC LIMIT 1""", (device_id,)).fetchone()
-            last_failure = db.execute("""SELECT request_started_at,outcome,error FROM blocks
+            last_failure = db.execute("""SELECT request_started_at,outcome,error
+                FROM blocks INDEXED BY blocks_device_outcome_latest
                 WHERE device_id=? AND outcome IN ('communication_error','connection_error')
                 ORDER BY block_id DESC LIMIT 1""", (device_id,)).fetchone()
             recent = db.execute("""SELECT outcome,decode_outcome,storage_outcome,latency_ms,error

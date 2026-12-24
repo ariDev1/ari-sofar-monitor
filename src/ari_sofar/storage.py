@@ -88,6 +88,16 @@ _CONTROL_EVIDENCE_INDEXES = (
             response_received_at DESC,block_id DESC,snapshot_id)"""),
     ("measurements_device_time", """CREATE INDEX IF NOT EXISTS
         measurements_device_time ON measurements(device_id,response_received_at)"""),
+    ("auxiliary_snapshots_device_started", """CREATE INDEX IF NOT EXISTS
+        auxiliary_snapshots_device_started
+        ON auxiliary_snapshots(device_id,started_at DESC,snapshot_id DESC)"""),
+    ("auxiliary_blocks_parameter_latest", """CREATE INDEX IF NOT EXISTS
+        auxiliary_blocks_parameter_latest
+        ON auxiliary_blocks(parameter_id,outcome,response_received_at DESC,
+            block_id DESC,snapshot_id)"""),
+    ("cycles_device_started_id", """CREATE INDEX IF NOT EXISTS
+        cycles_device_started_id
+        ON cycles(device_id,started_at DESC,cycle_id DESC)"""),
 )
 
 SCHEMA_INDEXES = (
