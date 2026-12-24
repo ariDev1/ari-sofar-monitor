@@ -48,6 +48,28 @@ def _manager(request):
     return _runtime(request).interactive_control
 
 
+async def _run_control_operation(runtime, fn, *args):
+    """Run a mutating control operation outside the shared default API pool."""
+    executor = getattr(runtime, "control_executor", None)
+    if executor is not None:
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(executor, fn, *args)
+    return await asyncio.to_thread(fn, *args)
+
+
+def _device_control_lock(runtime, device_id: str) -> asyncio.Lock:
+    """One async admission lock per device so queued requests hold no worker."""
+    locks = getattr(runtime, "_control_device_locks", None)
+    if locks is None:
+        locks = {}
+        runtime._control_device_locks = locks
+    lock = locks.get(device_id)
+    if lock is None:
+        lock = asyncio.Lock()
+        locks[device_id] = lock
+    return lock
+
+
 async def _json_object(request):
     if not request.can_read_body:
         return {}
@@ -391,10 +413,11 @@ async def _control_response(request, method, *, body=True, authorization=None,
                            request.headers.get("X-Control-Trace", ""))
         except Exception:
             pass
-    if op is None:
-        result = await asyncio.to_thread(fn, *args)
-    else:
-        result = await asyncio.to_thread(op.run, fn, *args)
+    async with _device_control_lock(runtime, device.id):
+        if op is None:
+            result = await _run_control_operation(runtime, fn, *args)
+        else:
+            result = await _run_control_operation(runtime, op.run, fn, *args)
     if authorization:
         _record_authorization_outcome(runtime, device, result, kind=authorization)
     # Audit is already durable. Only live followers need the derived display

@@ -7,6 +7,7 @@ audit store.  No transport is opened and no physical command is transmitted.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
@@ -117,6 +118,7 @@ from ari_sofar.ems.simulator import (
     decode_passive_scheduling, decode_passive_setpoints,
     encode_passive_scheduling, encode_passive_setpoints,
 )
+from ari_sofar.transport.channel import device_channel_key
 
 INTERACTIVE_CONTRACT = "interactive_physical_control_v1"
 RECOVERY_CAPTURE_PERSISTENCE_ERROR = "recovery_capture_persistence_failed"
@@ -3941,10 +3943,15 @@ class InteractiveControlManager:
                  physical_apply_recovery_wait_s: float = DEFAULT_APPLY_RECOVERY_WAIT_S):
         self.runtime = runtime
         # _lock only guards short in-memory session snapshots/mutations.
-        # _command_lock serializes session-mutating control operations; it is
-        # never used by GET /control, so serial/gateway waits cannot block it.
+        # Mutating control operations serialize per device so slow gateway,
+        # preflight or worker waits on one inverter cannot block another.
+        # Physical-channel locks preserve exclusive ownership if two device
+        # definitions ever reference the same channel key.
         self._lock = threading.RLock()
-        self._command_lock = threading.Lock()
+        self._command_locks_guard = threading.Lock()
+        self._command_locks: dict[str, threading.RLock] = {}
+        self._channel_locks_guard = threading.Lock()
+        self._channel_locks: dict[tuple, threading.RLock] = {}
         self._audit_lock = threading.RLock()
         self._sessions: dict[str, dict[str, Any]] = {}
         self.physical_authorization_path = physical_authorization_path
@@ -3965,6 +3972,36 @@ class InteractiveControlManager:
             0.0, min(float(physical_apply_recovery_wait_s), MAX_RECOVERY_WAIT_S))
         self.physical_recovery_poll_s = 0.5
         self._load_unresolved_recovery_sessions()
+
+    def _command_lock_for(self, device_id: str) -> threading.RLock:
+        """Return the stable per-device command lock for one inverter."""
+        key = str(device_id or "")
+        with self._command_locks_guard:
+            lock = self._command_locks.get(key)
+            if lock is None:
+                lock = threading.RLock()
+                self._command_locks[key] = lock
+            return lock
+
+    def _physical_channel_lock_for(self, device) -> threading.RLock:
+        """Return the exclusive physical-channel lock for one device.
+
+        The configuration rejects duplicate active channels; keying by the
+        canonical channel identity also preserves exclusive ownership for
+        synthetic or future configurations that alias one physical channel.
+        """
+        try:
+            key = device_channel_key(device)
+        except Exception:
+            key = None
+        if not key:
+            key = ("device", getattr(device, "id", None))
+        with self._channel_locks_guard:
+            lock = self._channel_locks.get(key)
+            if lock is None:
+                lock = threading.RLock()
+                self._channel_locks[key] = lock
+            return lock
 
     @staticmethod
     def _peak_shaving_decision(device) -> dict[str, Any]:
@@ -6009,6 +6046,20 @@ class InteractiveControlManager:
                                       body: Mapping[str, Any] | None = None,
                                       *, restore_only: bool = False
                                       ) -> dict[str, Any]:
+        """Create authorization under per-device serialization."""
+        try:
+            device = self._device(device_id)
+        except ValueError as exc:
+            return {"request_status": "failure", "error_category": "unknown_device",
+                    "error_message": str(exc)}
+        with progress.command_lock(self._command_lock_for(device.id)):
+            return self._create_physical_authorization_locked(
+                device_id, body, restore_only=restore_only)
+
+    def _create_physical_authorization_locked(
+            self, device_id: str,
+            body: Mapping[str, Any] | None = None,
+            *, restore_only: bool = False) -> dict[str, Any]:
         """Create the short-lived owner-only authorization from explicit operator confirmations."""
         try:
             device = self._device(device_id)
@@ -6251,7 +6302,10 @@ class InteractiveControlManager:
         except ValueError as exc:
             return {"request_status": "failure", "error_category": "invalid_request",
                     "error_message": str(exc), "state": self.state(device_id)}
-        with self._lock:
+        # The outer per-device command lock already serializes session and
+        # authorization mutations for this inverter. Do not hold the global
+        # session lock across template/token file I/O and authorization writes.
+        with self._command_lock_for(device.id):
             session = self._sessions.get(device.id)
             if session is not None and not restore_only:
                 return {"request_status": "failure", "error_category": "session_active",
@@ -6605,6 +6659,11 @@ class InteractiveControlManager:
         except ValueError as exc:
             return {"request_status": "failure", "error_category": "unknown_device",
                     "error_message": str(exc)}
+        with progress.command_lock(self._command_lock_for(device.id)):
+            return self._revoke_physical_authorization_locked(device, device_id)
+
+    def _revoke_physical_authorization_locked(
+            self, device, device_id: str) -> dict[str, Any]:
         forbidden = self._forbidden(device)
         if forbidden:
             return {"request_status": "failure", "error_category": "control_forbidden",
@@ -6614,17 +6673,17 @@ class InteractiveControlManager:
                 return {"request_status": "failure", "error_category": "session_active",
                         "error_message": "Use Restore and finish to end the active session",
                         "state": self.state(device_id)}
-            path = authorization_path_for(device.id,
-                                          self.physical_authorization_path)
-            removed = False
-            try:
-                if path.exists():
-                    path.unlink()
-                    removed = True
-            except OSError as exc:
-                return {"request_status": "failure",
-                        "error_category": "authorization_revoke_failed",
-                        "error_message": str(exc), "state": self.state(device_id)}
+        path = authorization_path_for(device.id,
+                                      self.physical_authorization_path)
+        removed = False
+        try:
+            if path.exists():
+                path.unlink()
+                removed = True
+        except OSError as exc:
+            return {"request_status": "failure",
+                    "error_category": "authorization_revoke_failed",
+                    "error_message": str(exc), "state": self.state(device_id)}
         return {"request_status": "success", "removed": removed,
                 "state": self.state(device_id)}
 
@@ -7154,7 +7213,7 @@ class InteractiveControlManager:
             experimental_policy = (requested_policy or
                                    DEFAULT_EXPERIMENTAL_POLICY)
         policy_info = _experimental_policy_info(experimental_policy)
-        with self._command_lock:
+        with progress.command_lock(self._command_lock_for(device.id)):
             with self._lock:
                 already_active = device.id in self._sessions
             if already_active:
@@ -7694,7 +7753,7 @@ class InteractiveControlManager:
         return device, session
 
     def propose(self, device_id: str, body: Mapping[str, Any] | None = None) -> dict[str, Any]:
-        with progress.command_lock(self._command_lock):
+        with progress.command_lock(self._command_lock_for(device_id)):
             error = None
             with self._lock:
                 try:
@@ -8943,7 +9002,7 @@ class InteractiveControlManager:
 
     def review(self, device_id: str, body: Mapping[str, Any] | None = None) -> dict[str, Any]:
         review_started = time.perf_counter()
-        with progress.command_lock(self._command_lock):
+        with progress.command_lock(self._command_lock_for(device_id)):
             error = None
             with self._lock:
                 try:
@@ -10967,17 +11026,32 @@ class InteractiveControlManager:
         # avoids gateway_busy races and preserves exact channel ownership.
         progress.stage("Waiting for communication channel")
         gate_pause_started = time.perf_counter()
-        control, should_resume, gate_note = self._acquire_acquisition_gate(device.id)
+        channel_lock = self._physical_channel_lock_for(device)
+        channel_lock.acquire()
+        try:
+            control, should_resume, gate_note = \
+                self._acquire_acquisition_gate(device.id)
+        except BaseException:
+            channel_lock.release()
+            raise
         if timing is not None:
             timing["gate_pause_s"] = round(
                 time.perf_counter() - gate_pause_started, 3)
         gate_released = False
+        channel_lock_released = False
 
         def release_gate():
-            nonlocal gate_released
+            nonlocal gate_released, channel_lock_released
             if not gate_released:
-                self._release_acquisition_gate(control, should_resume)
-                gate_released = True
+                try:
+                    self._release_acquisition_gate(control, should_resume)
+                finally:
+                    gate_released = True
+            if not channel_lock_released:
+                try:
+                    channel_lock.release()
+                finally:
+                    channel_lock_released = True
 
         try:
             # Fresh live readback immediately before transmission. No write yet.
@@ -11909,7 +11983,7 @@ class InteractiveControlManager:
 
     def apply(self, device_id: str, body: Mapping[str, Any] | None = None) -> dict[str, Any]:
         apply_started = time.perf_counter()
-        with progress.command_lock(self._command_lock):
+        with progress.command_lock(self._command_lock_for(device_id)):
             error = None
             with self._lock:
                 try:
@@ -12347,14 +12421,29 @@ class InteractiveControlManager:
                 "error_category": "physical_command_client_unavailable",
                 "error_message": str(exc), "entries": [],
             }
-        control, should_resume, gate_note = self._acquire_acquisition_gate(device.id)
+        channel_lock = self._physical_channel_lock_for(device)
+        channel_lock.acquire()
+        try:
+            control, should_resume, gate_note = \
+                self._acquire_acquisition_gate(device.id)
+        except BaseException:
+            channel_lock.release()
+            raise
         gate_released = False
+        channel_lock_released = False
 
         def release_gate():
-            nonlocal gate_released
+            nonlocal gate_released, channel_lock_released
             if not gate_released:
-                self._release_acquisition_gate(control, should_resume)
-                gate_released = True
+                try:
+                    self._release_acquisition_gate(control, should_resume)
+                finally:
+                    gate_released = True
+            if not channel_lock_released:
+                try:
+                    channel_lock.release()
+                finally:
+                    channel_lock_released = True
 
         entries = []
         try:
@@ -12439,7 +12528,7 @@ class InteractiveControlManager:
 
     def restore(self, device_id: str, body: Mapping[str, Any] | None = None) -> dict[str, Any]:
         restore_started = time.perf_counter()
-        with progress.command_lock(self._command_lock):
+        with progress.command_lock(self._command_lock_for(device_id)):
             error = None
             with self._lock:
                 try:
@@ -13620,7 +13709,7 @@ class InteractiveControlManager:
                                  body: Mapping[str, Any] | None = None
                                  ) -> dict[str, Any]:
         """Update bounded experimental grid-import criteria inside a session."""
-        with self._command_lock:
+        with progress.command_lock(self._command_lock_for(device_id)):
             error = None
             with self._lock:
                 try:
@@ -14011,7 +14100,7 @@ class InteractiveControlManager:
 
     def reconcile_restored_session(self, device_id: str) -> dict[str, Any]:
         """Fresh read-only confirmation of every applicable restoration family."""
-        with progress.command_lock(self._command_lock):
+        with progress.command_lock(self._command_lock_for(device_id)):
             with self._lock:
                 try:
                     device, session = self._require_session(device_id)
@@ -14276,7 +14365,7 @@ class InteractiveControlManager:
 
     def end_session(self, device_id: str,
                     body: Mapping[str, Any] | None = None) -> dict[str, Any]:
-        with progress.command_lock(self._command_lock):
+        with progress.command_lock(self._command_lock_for(device_id)):
             device = self._device(device_id)
             session = None
             with self._lock:

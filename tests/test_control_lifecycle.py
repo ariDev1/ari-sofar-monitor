@@ -1,0 +1,406 @@
+"""Synthetic control lifecycle, concurrency, lock and shutdown regressions."""
+from __future__ import annotations
+
+import asyncio
+from dataclasses import replace
+from datetime import datetime, timezone
+import json
+from pathlib import Path
+import threading
+import time
+
+from aiohttp.test_utils import TestClient, TestServer
+
+from ari_sofar.acquisition import run_worker
+from ari_sofar.command.unbalanced_support import authorization_path_for
+from ari_sofar.storage import Store
+from ari_sofar.web.keys import RUNTIME
+
+from test_interactive_control import _add_aux
+from test_unbalanced_support_physical import (
+    FakeSchedulePhysicalClient, LoadSyntheticTransport, V06,
+    _recovery_service, _refresh_telemetry_timestamps, _seed_zero_schedule,
+)
+
+
+class DeviceFakeSchedulePhysicalClient(FakeSchedulePhysicalClient):
+    """Per-device synthetic physical client with truthful response identity."""
+
+    def __init__(self, *, device_id, firmware, protocol_version,
+                 gateway_channel, **kwargs):
+        super().__init__(**kwargs)
+        self.device_id = device_id
+        self.firmware = firmware
+        self.protocol_version = protocol_version
+        self.gateway_channel = gateway_channel
+
+    def write_words(self, words, *, register_address=None, register_width=None,
+                    nonce=None, request_id=None):
+        result = super().write_words(
+            words, register_address=register_address,
+            register_width=register_width, nonce=nonce, request_id=request_id)
+        result.update({
+            "device_id": self.device_id,
+            "firmware": self.firmware,
+            "protocol_version": self.protocol_version,
+            "channel": self.gateway_channel,
+        })
+        return result
+
+
+def _two_device_service(tmp_path):
+    """Create two independent controllable synthetic inverters with separate auths."""
+    service = _recovery_service(tmp_path, max_commands=6,
+                                max_session_duration_s=600)
+    runtime = service["runtime"]
+    manager = service["manager"]
+    home = service["home"]
+    lab = replace(
+        home, id="inverter_lab", name="Labor synthetic",
+        firmware="V112351", protocol_version="01.08",
+        transport="remote_rtu", control_enabled=True,
+        control_commissioned_commands=("operating_mode", "passive_schedule"),
+        address="127.0.0.1", port=18081, use_tls=False,
+        gateway_channel="inverter_2", slave_id=1,
+        token_file=str(tmp_path / "read.token"),
+        catalogue="sofar_hyd_g3_v06", poll_interval=5.0,
+        state_policy="adaptive", dc_bus_policy="adaptive",
+        diagnostics_policy="disabled")
+    runtime.settings = replace(runtime.settings, devices=(home, lab))
+    runtime.controls[lab.id] = type(runtime.controls[home.id])()
+    store = Store(service["production"])
+    try:
+        with store.db:
+            store.db.execute("DELETE FROM measurements WHERE device_id=?",
+                             (lab.id,))
+            store.db.execute("DELETE FROM blocks WHERE device_id=?",
+                             (lab.id,))
+            store.db.execute("DELETE FROM cycles WHERE device_id=?",
+                             (lab.id,))
+        run_worker(lab, lambda _device: LoadSyntheticTransport(), V06,
+                   store, cycles=1)
+        cycle_id = store.db.execute(
+            "SELECT cycle_id FROM cycles WHERE device_id=? "
+            "ORDER BY started_at DESC LIMIT 1", (lab.id,)).fetchone()[0]
+        at = datetime.now(timezone.utc)
+        with store.db:
+            store.db.execute(
+                "UPDATE cycles SET started_at=?,completed_at=? WHERE cycle_id=?",
+                (at.isoformat(), at.isoformat(), cycle_id))
+            for table in ("blocks", "measurements"):
+                store.db.execute(
+                    f"UPDATE {table} SET request_started_at=?,"
+                    "response_received_at=? WHERE device_id=?",
+                    (at.isoformat(), at.isoformat(), lab.id))
+    finally:
+        store.close()
+    _seed_zero_schedule(service["production"], lab.id)
+    at = datetime.now(timezone.utc)
+    store = Store(service["production"])
+    try:
+        _add_aux(store, lab.id, at, "diagnostics_fault_status", [
+            ("fault_words_1_18_0405", 0x0405, 12, (0,) * 12,
+             {"faults": {"active": [], "unknown_active": [],
+                         "read_word_count": 12}}, "success"),
+            ("fault_words_19_30", 0x0432, 12, (0,) * 12,
+             {"faults": {"active": [], "unknown_active": [],
+                         "read_word_count": 12}}, "success"),
+        ])
+        _add_aux(store, lab.id, at, "diagnostics_bms", [
+            ("bms_realtime", 0x900E, 8, (0,) * 8,
+             {"fields": {
+                 "bms_protection_0": {"raw_words": [0], "value": 0},
+                 "bms_protection_1": {"raw_words": [0], "value": 0}}},
+             "success"),
+            ("bms_alarms", 0x9016, 2, (0x1000, 0),
+             {"fields": {"bms_alarms": {"raw_words": [4096, 0],
+                                         "value": 268435456}}},
+             "success"),
+        ])
+        _add_aux(store, lab.id, at, "diagnostics_battery_limits", [
+            ("battery_current_limits", 0x0644, 2, (1000, 1333), {
+                "fields": {
+                    "battery_charge_current_limit": {
+                        "value": 10.0, "unit": "A", "raw_words": [1000]},
+                    "battery_discharge_current_limit": {
+                        "value": 13.33, "unit": "A", "raw_words": [1333]}}},
+             "success")])
+        _add_aux(store, lab.id, at,
+                 "diagnostics_battery_configured_limits", [
+                     ("battery_configured_limits", 0x104B, 2, (3500, 3500), {
+                         "fields": {
+                             "battery_max_charge_current": {
+                                 "value": 35.0, "unit": "A", "raw_words": [3500]},
+                             "battery_max_discharge_current": {
+                                 "value": 35.0, "unit": "A", "raw_words": [3500]}}},
+                      "success")])
+    finally:
+        store.close()
+    base = Path(manager.physical_authorization_path)
+    lab_auth_path = authorization_path_for(lab.id, base)
+    lab_data = json.loads(base.read_text())
+    lab_data.update({
+        "authorization_id": "labor-control-auth",
+        "experiment_id": "labor-control",
+        "device_id": lab.id,
+        "firmware": lab.firmware,
+        "protocol_version": lab.protocol_version,
+        "gateway_channel": lab.gateway_channel,
+        "gateway_port": lab.port,
+        "command_token_file": str(tmp_path / "command.token"),
+    })
+    lab_auth_path.write_text(json.dumps(lab_data))
+    lab_auth_path.chmod(0o600)
+    home_client = DeviceFakeSchedulePhysicalClient(
+        device_id=home.id, firmware=home.firmware,
+        protocol_version=home.protocol_version,
+        gateway_channel=home.gateway_channel)
+    lab_client = DeviceFakeSchedulePhysicalClient(
+        device_id=lab.id, firmware=lab.firmware,
+        protocol_version=lab.protocol_version,
+        gateway_channel=lab.gateway_channel)
+    clients = {home.id: home_client, lab.id: lab_client}
+    manager.physical_client_factory = lambda auth: clients[auth.device_id]
+    service.update({
+        "lab": lab,
+        "lab_auth_path": lab_auth_path,
+        "clients": clients,
+        "home_client": home_client,
+        "lab_client": lab_client,
+    })
+    return service
+
+
+def _start_mode_apply(service, device):
+    manager = service["manager"]
+    production = service["production"]
+    _refresh_telemetry_timestamps(production, device.id)
+    started = manager.request_session(
+        device.id, {"operator": "test-op", "experiment_id": "lifecycle"})
+    assert started["request_status"] == "success", started
+    _refresh_telemetry_timestamps(production, device.id)
+    proposed = manager.propose(
+        device.id, {"values": {"energy_storage_mode": 3}})
+    assert proposed["request_status"] == "success", proposed
+    reviewed = manager.review(device.id, {})
+    assert reviewed["request_status"] == "success", reviewed
+    assert reviewed["review"]["executable"] is True, reviewed
+    return started
+
+
+def test_slow_ari_preflight_does_not_block_labor_control_or_state(
+        tmp_path, monkeypatch):
+    service = _two_device_service(tmp_path)
+    manager = service["manager"]
+    home, lab = service["home"], service["lab"]
+    _start_mode_apply(service, home)
+    _start_mode_apply(service, lab)
+    entered, release = threading.Event(), threading.Event()
+    original = manager._physical_preflight
+    calls = []
+
+    def slow_home_preflight(device, *args, **kwargs):
+        calls.append(device.id)
+        if device.id == home.id and not entered.is_set():
+            entered.set()
+            assert release.wait(10)
+        return original(device, *args, **kwargs)
+
+    monkeypatch.setattr(manager, "_physical_preflight", slow_home_preflight)
+    home_result = {}
+
+    def run_home():
+        home_result.update(manager.apply(home.id, {"recovery_wait_s": 0}))
+
+    home_thread = threading.Thread(target=run_home)
+    home_thread.start()
+    try:
+        assert entered.wait(2.0)
+        # Labor state, review and a complete physical apply stay independent
+        # while the ARI command is paused in slow preflight.
+        _refresh_telemetry_timestamps(service["production"], lab.id)
+        started = time.monotonic()
+        state = manager.state(lab.id)
+        proposal = manager.propose(
+            lab.id, {"values": {"energy_storage_mode": 3}})
+        review = manager.review(lab.id, {})
+        applied = manager.apply(lab.id, {"recovery_wait_s": 0})
+        elapsed = time.monotonic() - started
+        assert state["device_id"] == lab.id
+        assert proposal["request_status"] == "success", proposal
+        assert review["request_status"] == "success", review
+        assert applied["request_status"] == "success", applied
+        assert elapsed < 3.0
+        assert service["lab_client"].writes == [(0x1110, [3])]
+        assert service["home_client"].writes == []
+        assert home_thread.is_alive()
+    finally:
+        release.set()
+        home_thread.join(5)
+    assert not home_thread.is_alive()
+    assert home_result["request_status"] == "success", home_result
+    assert service["home_client"].writes == [(0x1110, [3])]
+    assert calls.count(home.id) >= 1
+
+
+def test_slow_ari_gateway_write_does_not_block_labor_apply(
+        tmp_path, monkeypatch):
+    service = _two_device_service(tmp_path)
+    manager = service["manager"]
+    home, lab = service["home"], service["lab"]
+    _start_mode_apply(service, home)
+    _start_mode_apply(service, lab)
+    home_client = service["home_client"]
+    entered, release = threading.Event(), threading.Event()
+    original_write = home_client.write_words
+
+    def slow_home_write(*args, **kwargs):
+        entered.set()
+        assert release.wait(10)
+        return original_write(*args, **kwargs)
+
+    monkeypatch.setattr(home_client, "write_words", slow_home_write)
+    home_result = {}
+
+    def run_home():
+        home_result.update(manager.apply(home.id, {"recovery_wait_s": 0}))
+
+    home_thread = threading.Thread(target=run_home)
+    home_thread.start()
+    try:
+        assert entered.wait(3.0)
+        _refresh_telemetry_timestamps(service["production"], lab.id)
+        started = time.monotonic()
+        lab_result = manager.apply(lab.id, {"recovery_wait_s": 0})
+        elapsed = time.monotonic() - started
+        assert lab_result["request_status"] == "success", lab_result
+        assert elapsed < 3.0
+        assert service["lab_client"].writes == [(0x1110, [3])]
+        assert home_thread.is_alive()
+    finally:
+        release.set()
+        home_thread.join(5)
+    assert not home_thread.is_alive()
+    assert home_result["request_status"] == "success", home_result
+    assert home_client.writes == [(0x1110, [3])]
+
+
+def test_same_device_simultaneous_requests_serialize_without_interleaving(
+        tmp_path, monkeypatch):
+    service = _two_device_service(tmp_path)
+    manager = service["manager"]
+    home = service["home"]
+    _start_mode_apply(service, home)
+    entered, release = threading.Event(), threading.Event()
+    original = manager._physical_preflight
+    first = {"armed": True}
+
+    def slow_first_preflight(device, *args, **kwargs):
+        if device.id == home.id and first["armed"]:
+            first["armed"] = False
+            entered.set()
+            assert release.wait(10)
+        return original(device, *args, **kwargs)
+
+    monkeypatch.setattr(manager, "_physical_preflight", slow_first_preflight)
+    apply_result, propose_result = {}, {}
+
+    def run_apply():
+        apply_result.update(manager.apply(home.id, {"recovery_wait_s": 0}))
+
+    def run_propose():
+        propose_result.update(manager.propose(
+            home.id, {"values": {"energy_storage_mode": 3, "blo_w": 0}}))
+
+    apply_thread = threading.Thread(target=run_apply)
+    propose_thread = threading.Thread(target=run_propose)
+    apply_thread.start()
+    propose_started = False
+    try:
+        assert entered.wait(2.0)
+        propose_thread.start()
+        propose_started = True
+        time.sleep(0.2)
+        # The same-device request is queued behind the admitted apply and has
+        # not interleaved any session mutation or second physical attempt.
+        assert propose_thread.is_alive()
+        assert service["home_client"].writes == []
+        assert manager.state(home.id)["session_active"] is True
+        state_elapsed = time.monotonic()
+        manager.state(service["lab"].id)
+        assert time.monotonic() - state_elapsed < 1.0
+    finally:
+        release.set()
+        apply_thread.join(5)
+        if propose_started:
+            propose_thread.join(5)
+    assert not apply_thread.is_alive()
+    assert not propose_thread.is_alive()
+    assert apply_result["request_status"] == "success", apply_result
+    assert propose_result["request_status"] == "success", propose_result
+    assert service["home_client"].writes == [(0x1110, [3])]
+
+
+def test_api_responsive_while_slow_control_and_same_device_queue_blocked(
+        tmp_path, monkeypatch):
+    service = _two_device_service(tmp_path)
+    app = service["app"]
+    runtime = app[RUNTIME]
+    manager = service["manager"]
+    home, lab = service["home"], service["lab"]
+    _start_mode_apply(service, home)
+    _start_mode_apply(service, lab)
+    entered, release = threading.Event(), threading.Event()
+    original = manager._physical_preflight
+
+    def slow_home_preflight(device, *args, **kwargs):
+        if device.id == home.id and not entered.is_set():
+            entered.set()
+            assert release.wait(10)
+        return original(device, *args, **kwargs)
+
+    monkeypatch.setattr(manager, "_physical_preflight", slow_home_preflight)
+
+    async def run():
+        async with TestClient(TestServer(app)) as client:
+            apply_task = asyncio.create_task(client.post(
+                f"/api/v1/ems/devices/{home.id}/control/apply", json={}))
+            try:
+                assert await asyncio.to_thread(entered.wait, 3.0)
+                # Queue simultaneous requests for the blocked device; they wait
+                # on the async per-device slot and must not consume API workers.
+                queued = [
+                    asyncio.create_task(client.post(
+                        f"/api/v1/ems/devices/{home.id}/control/propose",
+                        json={"values": {"energy_storage_mode": 3}}))
+                    for _ in range(6)
+                ]
+                await asyncio.sleep(0.05)
+                assert not any(task.done() for task in queued)
+                started = time.monotonic()
+                state_response = await client.get(
+                    f"/api/v1/ems/devices/{lab.id}/control")
+                unrelated = await client.get("/api/v1/version")
+                lab_response = await client.post(
+                    f"/api/v1/ems/devices/{lab.id}/control/propose",
+                    json={"values": {"energy_storage_mode": 3}})
+                elapsed = time.monotonic() - started
+                assert state_response.status == 200
+                assert (await state_response.json())["device_id"] == lab.id
+                assert unrelated.status == 200
+                assert lab_response.status == 200
+                assert (await lab_response.json())["request_status"] == "success"
+                assert elapsed < 2.0
+            finally:
+                release.set()
+            apply_response = await asyncio.wait_for(apply_task, 5)
+            apply_body = await apply_response.json()
+            assert apply_body["request_status"] == "success", apply_body
+            for task in queued:
+                response = await asyncio.wait_for(task, 5)
+                body = await response.json()
+                assert response.status == 200
+                assert body["request_status"] in ("success", "failure"), body
+            assert service["home_client"].writes == [(0x1110, [3])]
+
+    asyncio.run(run())

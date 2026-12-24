@@ -137,6 +137,13 @@ class MonitorRuntime:
         self.loop = None
         self.executor = ThreadPoolExecutor(max_workers=max(2, len(catalogues) + 1),
                                            thread_name_prefix="sofar-worker")
+        # Mutating control operations get a dedicated bounded pool so slow
+        # gateway/preflight waits cannot occupy the default asyncio worker
+        # pool used by read-only state, history and unrelated API requests.
+        self.control_executor = ThreadPoolExecutor(
+            max_workers=max(4, len(catalogues) * 2 + 2),
+            thread_name_prefix="sofar-control")
+        self._control_device_locks: dict[str, asyncio.Lock] = {}
         self.retention = RetentionManager(database, config_path,
                                           settings.retention_hours)
         self.active_exports = 0
@@ -967,6 +974,7 @@ class MonitorRuntime:
             await asyncio.gather(*tuple(self.ems_tasks), return_exceptions=True)
             self.ems_tasks.clear()
         self.executor.shutdown(wait=True)
+        self.control_executor.shutdown(wait=True)
         if self.ems_runner is not None:
             try:
                 await asyncio.to_thread(self.ems_runner.close)
