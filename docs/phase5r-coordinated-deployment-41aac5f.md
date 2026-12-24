@@ -1,16 +1,54 @@
 # Phase 5R — coordinated deployment and commissioning of EMS revision 41aac5f
 
-Status: **prepared only; not deployed.** 2026-12-24, branch
-`feature/autonomous-ems-controller`. The active supervised experiment remains
-untouched and running; no service restart, inverter write, authorization
-consumption, desired-reference change, gateway change or Labor modification was
-performed during preparation.
+Status: **deployed and accepted.** Initial preparation was on 2026-12-24,
+branch `feature/autonomous-ems-controller`. Recovery, deployment and read-only
+acceptance were completed under explicit operator authorization; see the
+completion record below.
 
 Deployment candidate: `bba92fa` (base `416f077` plus the focused
 physical-transmission audit reconciliation, publication-freshness cap and
 stale-transaction read-connection reset). Desired configuration remains Fixed
 Passive **`3 / 0 / 100 / 400`** with timeout/action `0/0`. The earlier
 `41aac5f` staging is superseded and must not be deployed.
+
+## Completion record
+
+* Operator-authorized controller-only recovery restart preserved
+  `restoration_required=true`, `restoration_verified=false`,
+  `unresolved_write=null`, `original-snapshot.json` digest, desired reference
+  `3/0/100/400`, and fresh protection evidence; local acquisition and gateway
+  were not restarted.
+* One operator-authorized Stop & Restore succeeded: restoration schedule
+  `[0, 0, 0, 0, 0, 0]` was physically written at `0x1187`, read back and
+  verified; controller execution became `state=monitoring`,
+  `reason=restored_and_stopped`, `restoration_required=false`,
+  `restoration_verified=true`, `unresolved_write=null` with ownership released.
+  Local acquisition subsequently reported fresh mode `3`, schedule
+  `[0, 0, 0, 0, 0, 0]`, timeout/action `[0, 0]`.
+* Omarchy controller and local acquisition were deployed from the verified
+  `bba92fa` staging bundle; controller PID 764415 and local acquisition PID
+  764363 run from
+  `/home/rene/Projects/ari-sofar-ems-controller-bba92fa`. Gateway PID 172772 was
+  left unchanged.
+* Workstation Viewer was activated at the validated immutable `bba92fa`
+  snapshot `20261224T225657Z-bba92fa-d8fa4c37edad-9a9798` (previous
+  `d6ad2d1` preserved for rollback). The CLI update wrapper refused because the
+  local branch is ahead of its stale upstream ref; activation used the same
+  lifecycle lock, clean-tree check, control-state gate, validation, ordered
+  stop/activate/start and automatic rollback path without fetching or rewriting
+  history.
+* All prepared live read-only acceptance checks passed, including controller and
+  Viewer proxy latency, authoritative publication contract/freshness and
+  `max_age_s=15.0`, acquisition cycle budget, `max_control_blocks_per_cycle=3`,
+  BMS/fault block `max_age_s=12.5` advancing timestamps, restoration state,
+  desired reference `3/0/100/400`, ownership release, stale-control guards,
+  and both inverter devices online. Labor was not modified.
+* Evidence (including restoration, deployment logs, acceptance output and final
+  state) is preserved and SHA-256 verified under
+  `.private-evidence/ems-coordinated-deployment-41aac5f-20261224T223834Z/`.
+* A live emergency Stop & Restore exercise remains intentionally deferred to a
+  separately authorized future supervised session with independent shutdown
+  readiness.
 
 ## Confirmed restoration preflight defect and recovery path
 
