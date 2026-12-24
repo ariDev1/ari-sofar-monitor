@@ -70,6 +70,25 @@ def _device_control_lock(runtime, device_id: str) -> asyncio.Lock:
     return lock
 
 
+async def _acquire_device_control_slot(runtime, device_id: str):
+    """Acquire a per-device slot while remaining responsive to shutdown."""
+    if getattr(runtime, "_shutdown_started", False):
+        return None
+    lock = _device_control_lock(runtime, device_id)
+    while True:
+        if getattr(runtime, "_shutdown_started", False):
+            return None
+        try:
+            await asyncio.wait_for(lock.acquire(), timeout=0.05)
+            break
+        except asyncio.TimeoutError:
+            continue
+    if getattr(runtime, "_shutdown_started", False):
+        lock.release()
+        return None
+    return lock
+
+
 async def _json_object(request):
     if not request.can_read_body:
         return {}
@@ -413,11 +432,15 @@ async def _control_response(request, method, *, body=True, authorization=None,
                            request.headers.get("X-Control-Trace", ""))
         except Exception:
             pass
-    async with _device_control_lock(runtime, device.id):
+    slot = await _acquire_device_control_slot(runtime, device.id)
+    try:
         if op is None:
             result = await _run_control_operation(runtime, fn, *args)
         else:
             result = await _run_control_operation(runtime, op.run, fn, *args)
+    finally:
+        if slot is not None:
+            slot.release()
     if authorization:
         _record_authorization_outcome(runtime, device, result, kind=authorization)
     # Audit is already durable. Only live followers need the derived display

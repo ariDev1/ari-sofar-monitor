@@ -2084,3 +2084,37 @@ only the deployed Labor gateway `0x1110` `[0,3,4]` rule is needed; persistent
 threshold modification additionally requires the operator acceptance decision,
 Labor `peak_shaving_thresholds` commissioning/private config change and a
 separate `0x1130/4` gateway rule.
+
+## 44. Control lifecycle, device independence and safe shutdown (Phase 2B)
+
+The control manager now serializes mutating operations per device instead of
+holding one global command lock across ARI/Labor operations. Physical writes
+additionally acquire a canonical physical-channel lock, preserving exclusive
+ownership if synthetic or future configurations alias one channel. Slow ARI
+gateway/preflight waits therefore do not block Labor state, proposals,
+reviews, apply/restore or unrelated API requests. Mutating API operations run
+on a dedicated bounded control executor, and same-device HTTP requests wait on
+an async per-device admission slot instead of occupying worker threads;
+read-only control state/history endpoints remain on the separate API path.
+
+Service shutdown is coordinated across `MonitorRuntime.begin_shutdown()`,
+`close()`, aiohttp shutdown hooks and cleanup contexts:
+
+* `InteractiveControlManager.begin_shutdown()` immediately refuses new
+  session, authorization, proposal, review, apply, restore, reconcile,
+  finish, envelope and acquisition-start commands with
+  `REFUSED_SERVICE_SHUTTING_DOWN` (`error_category=service_shutting_down`,
+  no physical transmission) while preserving read-only state queries.
+* In-flight preflight loops stop before dispatch; the dispatch boundary
+  rechecks shutdown under the same lock that revalidates authorization/session
+  and increments `command_count`, so no write is admitted after shutdown.
+* Already-admitted physical dispatches finish their write/readback/audit path
+  within a bounded drain (default 5 s) before runtime cleanup; if the drain
+  timeout expires, any still-active dispatch is marked uncertain with
+  `physical_command_shutdown_interrupted`, preserving the existing audit
+  attempt without fabricating readback or retrying.
+* Shutdown never auto-restores or closes unresolved sessions; durable recovery
+  captures and hash-chained audit evidence remain intact for restart
+  reconciliation and explicit restoration. Phase 2A authorization, command
+  budgets, restoration ordering, uncertain-write reconciliation and class-B
+  retention semantics are unchanged.

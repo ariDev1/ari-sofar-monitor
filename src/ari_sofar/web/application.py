@@ -180,6 +180,13 @@ class MonitorRuntime:
             return
         self._shutdown_started = True
         self.stop.set()
+        manager = getattr(self, "interactive_control", None)
+        begin_control_shutdown = getattr(manager, "begin_shutdown", None)
+        if callable(begin_control_shutdown):
+            try:
+                begin_control_shutdown(reason="service_shutdown")
+            except Exception:
+                pass
         self._stop_control_audit_projection(wait=False)
         if self._async_stop is not None:
             try:
@@ -949,12 +956,27 @@ class MonitorRuntime:
             except asyncio.CancelledError:
                 return
 
+    async def _drain_control_shutdown(self) -> dict:
+        manager = getattr(self, "interactive_control", None)
+        drain = getattr(manager, "wait_for_shutdown_drain", None)
+        if not callable(drain):
+            return {"active_control_operations": 0,
+                    "active_physical_dispatches": 0}
+        try:
+            return await asyncio.to_thread(drain)
+        except Exception as exc:
+            _LOGGER.error("event=control_shutdown_drain_failure error_class=%s",
+                          type(exc).__name__)
+            return {"active_control_operations": 1,
+                    "drain_error": f"{type(exc).__name__}: {exc}"}
+
     async def close(self):
         if self._closed:
             return
         self._closed = True
         self.begin_shutdown()
         await self.close_websockets()
+        control_status = await self._drain_control_shutdown()
         if self._system_log_monitor_task is not None:
             await asyncio.gather(self._system_log_monitor_task,
                                  return_exceptions=True)
@@ -974,7 +996,11 @@ class MonitorRuntime:
             await asyncio.gather(*tuple(self.ems_tasks), return_exceptions=True)
             self.ems_tasks.clear()
         self.executor.shutdown(wait=True)
-        self.control_executor.shutdown(wait=True)
+        if (control_status.get("active_control_operations", 0) or
+                control_status.get("drain_timed_out")):
+            self.control_executor.shutdown(wait=False, cancel_futures=True)
+        else:
+            self.control_executor.shutdown(wait=True)
         if self.ems_runner is not None:
             try:
                 await asyncio.to_thread(self.ems_runner.close)

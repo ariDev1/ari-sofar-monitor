@@ -12,7 +12,10 @@ import time
 from aiohttp.test_utils import TestClient, TestServer
 
 from ari_sofar.acquisition import run_worker
-from ari_sofar.command.unbalanced_support import authorization_path_for
+from ari_sofar.command.unbalanced_support import (
+    PhysicalCommandTransportError, authorization_path_for)
+from ari_sofar.control.audit import ControlAuditStore
+from ari_sofar.control.interactive import InteractiveControlManager
 from ari_sofar.storage import Store
 from ari_sofar.web.keys import RUNTIME
 
@@ -404,3 +407,334 @@ def test_api_responsive_while_slow_control_and_same_device_queue_blocked(
             assert service["home_client"].writes == [(0x1110, [3])]
 
     asyncio.run(run())
+
+
+def _capture_path(service, session):
+    return (Path(service["production"]).parent / "control-recovery-snapshots" /
+            (session["session_id"] + ".json"))
+
+
+def test_shutdown_before_physical_dispatch_refuses_new_commands(tmp_path):
+    service = _two_device_service(tmp_path)
+    runtime = service["runtime"]
+    manager = service["manager"]
+    home = service["home"]
+    started = _start_mode_apply(service, home)
+    runtime.begin_shutdown()
+    assert manager.is_shutting_down() is True
+    for call in (
+        lambda: manager.apply(home.id, {"recovery_wait_s": 0}),
+        lambda: manager.propose(
+            home.id, {"values": {"energy_storage_mode": 3}}),
+        lambda: manager.review(home.id, {}),
+        lambda: manager.restore(home.id, {"recovery_wait_s": 0}),
+        lambda: manager.end_session(home.id),
+        lambda: manager.request_session(
+            service["lab"].id, {"operator": "test-op",
+                                "experiment_id": "blocked"}),
+        lambda: manager.create_physical_authorization(
+            home.id, {"operator_on_site": True,
+                      "independent_shutdown_ready": True,
+                      "explicit_write_authorization": True}),
+    ):
+        outcome = call()
+        assert outcome["request_status"] == "failure", outcome
+        assert outcome["status"] == "REFUSED_SERVICE_SHUTTING_DOWN"
+        assert outcome["error_category"] == "service_shutting_down"
+        assert outcome["physical_transmission"] is False
+    assert service["home_client"].writes == []
+    assert service["lab_client"].writes == []
+    # Read-only state remains available during shutdown.
+    state = manager.state(home.id)
+    assert state["device_id"] == home.id
+    assert state["session"]["session_id"] == started["session"]["session_id"]
+    assert manager.shutdown_status()["unresolved_restoration_sessions"] == []
+    asyncio.run(runtime.close())
+
+
+def test_shutdown_during_slow_preflight_refuses_before_any_write(
+        tmp_path, monkeypatch):
+    service = _two_device_service(tmp_path)
+    runtime = service["runtime"]
+    manager = service["manager"]
+    home = service["home"]
+    _start_mode_apply(service, home)
+    entered, release = threading.Event(), threading.Event()
+    original = manager._physical_preflight
+
+    def blocked_preflight(device, *args, **kwargs):
+        if device.id == home.id:
+            entered.set()
+            assert release.wait(10)
+        return original(device, *args, **kwargs)
+
+    monkeypatch.setattr(manager, "_physical_preflight", blocked_preflight)
+    result = {}
+
+    def run_apply():
+        result.update(manager.apply(home.id, {"recovery_wait_s": 0}))
+
+    thread = threading.Thread(target=run_apply)
+    thread.start()
+    try:
+        assert entered.wait(2.0)
+        runtime.begin_shutdown()
+        # New commands are refused promptly even while the preflight thread
+        # is still inside a slow hook.
+        started = time.monotonic()
+        refused = manager.request_session(
+            service["lab"].id, {"operator": "test-op",
+                                "experiment_id": "shutdown"})
+        assert time.monotonic() - started < 0.5
+        assert refused["status"] == "REFUSED_SERVICE_SHUTTING_DOWN"
+        assert service["home_client"].writes == []
+    finally:
+        release.set()
+        thread.join(5)
+    assert not thread.is_alive()
+    assert result["request_status"] == "failure", result
+    assert result["status"] == "REFUSED_SERVICE_SHUTTING_DOWN"
+    assert result["physical_transmission"] is False
+    assert service["home_client"].writes == []
+    with manager._lock:
+        execution = manager._sessions[home.id].get("physical_execution") or {}
+        assert execution.get("command_count", 0) == 0
+    audit_path = Path(service["production"]).parent / (
+        "ari-sofar-control-audit.sqlite")
+    store = ControlAuditStore(audit_path, read_only=True)
+    try:
+        audit_session_id = manager._sessions[home.id]["audit_session_id"]
+        assert store.physical_commands(audit_session_id) == []
+    finally:
+        store.close()
+
+
+def test_shutdown_during_physical_dispatch_finishes_and_records_outcome(
+        tmp_path, monkeypatch):
+    service = _two_device_service(tmp_path)
+    runtime = service["runtime"]
+    manager = service["manager"]
+    home = service["home"]
+    started = _start_mode_apply(service, home)
+    home_client = service["home_client"]
+    entered, release = threading.Event(), threading.Event()
+    original_write = home_client.write_words
+
+    def blocked_write(*args, **kwargs):
+        entered.set()
+        assert release.wait(10)
+        return original_write(*args, **kwargs)
+
+    monkeypatch.setattr(home_client, "write_words", blocked_write)
+    result = {}
+
+    def run_apply():
+        result.update(manager.apply(home.id, {"recovery_wait_s": 0}))
+
+    thread = threading.Thread(target=run_apply)
+    thread.start()
+    close_result = {}
+    try:
+        assert entered.wait(3.0)
+        runtime.begin_shutdown()
+        assert manager.shutdown_status()["active_physical_dispatches"] == 1
+        refused = manager.request_session(
+            service["lab"].id, {"operator": "test-op",
+                                "experiment_id": "during-write"})
+        assert refused["status"] == "REFUSED_SERVICE_SHUTTING_DOWN"
+
+        def release_later():
+            time.sleep(0.15)
+            release.set()
+
+        timer = threading.Thread(target=release_later)
+        timer.start()
+        started_close = time.monotonic()
+        asyncio.run(runtime.close())
+        close_result["elapsed"] = time.monotonic() - started_close
+        timer.join(2)
+        thread.join(5)
+    finally:
+        release.set()
+        thread.join(5)
+    assert not thread.is_alive()
+    assert result["request_status"] == "success", result
+    assert result["readback"]["value"] == 3
+    assert home_client.writes == [(0x1110, [3])]
+    assert close_result["elapsed"] >= 0.1
+    assert close_result["elapsed"] < 4.0
+    audit_path = Path(service["production"]).parent / (
+        "ari-sofar-control-audit.sqlite")
+    store = ControlAuditStore(audit_path, read_only=True)
+    try:
+        rows = store.physical_commands(started["session"]["audit_session_id"])
+        assert len(rows) == 1
+        assert rows[0]["readback"]["value"] == 3
+        audit = store.session(started["session"]["audit_session_id"])
+        assert audit["status"] == "in_progress"
+    finally:
+        store.close()
+    capture = _capture_path(service, started["session"])
+    assert capture.is_file()
+
+
+def test_shutdown_after_dispatch_preserves_unresolved_restoration_for_restart(
+        tmp_path):
+    service = _two_device_service(tmp_path)
+    runtime = service["runtime"]
+    manager = service["manager"]
+    home = service["home"]
+    started = _start_mode_apply(service, home)
+    applied = manager.apply(home.id, {"recovery_wait_s": 0})
+    assert applied["request_status"] == "success", applied
+    assert service["home_client"].writes == [(0x1110, [3])]
+    runtime.begin_shutdown()
+    restored = manager.restore(home.id, {"recovery_wait_s": 0})
+    assert restored["status"] == "REFUSED_SERVICE_SHUTTING_DOWN"
+    ended = manager.end_session(home.id)
+    assert ended["status"] == "REFUSED_SERVICE_SHUTTING_DOWN"
+    assert service["home_client"].writes == [(0x1110, [3])]
+    asyncio.run(runtime.close())
+    assert service["home_client"].writes == [(0x1110, [3])]
+    capture = _capture_path(service, started["session"])
+    assert capture.is_file()
+    audit_path = Path(service["production"]).parent / (
+        "ari-sofar-control-audit.sqlite")
+    store = ControlAuditStore(audit_path, read_only=True)
+    try:
+        audit = store.session(started["session"]["audit_session_id"])
+        assert audit["status"] == "in_progress"
+    finally:
+        store.close()
+    # Restart recovery sees the same unresolved restoration obligation; no
+    # automatic restoration write was issued by shutdown.
+    recovered = InteractiveControlManager(runtime)
+    session = recovered._sessions.get(home.id)
+    assert session is not None
+    assert session["recovery_requires_reconciliation"] is True
+    assert session["original"]["energy_storage_mode"] == 0
+    assert session["current_verified"]["energy_storage_mode"] == 3
+    assert recovered._restoration_differences(session)
+    assert service["home_client"].writes == [(0x1110, [3])]
+
+
+def test_shutdown_interrupted_readback_preserves_uncertain_restoration(
+        tmp_path, monkeypatch):
+    service = _two_device_service(tmp_path)
+    runtime = service["runtime"]
+    manager = service["manager"]
+    home = service["home"]
+    started = _start_mode_apply(service, home)
+    home_client = service["home_client"]
+    entered, release = threading.Event(), threading.Event()
+    original_write = home_client.write_words
+
+    def write_with_bad_readback(*args, **kwargs):
+        entered.set()
+        assert release.wait(10)
+        result = original_write(*args, **kwargs)
+        result["readback_raw_words"] = [0]
+        result["readback_match"] = False
+        result["outcome"] = "write_acknowledged_readback_mismatch"
+        return result
+
+    monkeypatch.setattr(home_client, "write_words", write_with_bad_readback)
+    result = {}
+
+    def run_apply():
+        result.update(manager.apply(home.id, {"recovery_wait_s": 0}))
+
+    thread = threading.Thread(target=run_apply)
+    thread.start()
+    try:
+        assert entered.wait(3.0)
+        runtime.begin_shutdown()
+        release.set()
+        thread.join(5)
+    finally:
+        release.set()
+        thread.join(5)
+    assert not thread.is_alive()
+    assert result["request_status"] == "failure", result
+    assert result["status"] == "PHYSICAL_READBACK_MISMATCH"
+    assert result["result_classification"] == "readback_mismatch"
+    with manager._lock:
+        uncertain = manager._uncertain_writes(manager._sessions[home.id])
+    assert len(uncertain) == 1
+    assert uncertain[0]["register_address"] == 0x1110
+    assert uncertain[0]["status"] == "PHYSICAL_READBACK_MISMATCH"
+    asyncio.run(runtime.close())
+    assert service["home_client"].writes == [(0x1110, [3])]
+    recovered = InteractiveControlManager(runtime)
+    session = recovered._sessions.get(home.id)
+    assert session is not None
+    assert session["recovery_requires_reconciliation"] is True
+    assert any(item.get("register_address") == 0x1110
+               for item in session.get("uncertain_physical_writes") or [])
+    capture = _capture_path(service, started["session"])
+    assert capture.is_file()
+
+
+def test_shutdown_drain_timeout_marks_in_flight_dispatch_uncertain(
+        tmp_path, monkeypatch):
+    service = _two_device_service(tmp_path)
+    runtime = service["runtime"]
+    manager = service["manager"]
+    home = service["home"]
+    _start_mode_apply(service, home)
+    manager._shutdown_drain_timeout_s = 0.2
+    home_client = service["home_client"]
+    entered, release = threading.Event(), threading.Event()
+
+    def interrupted_write(*args, **kwargs):
+        entered.set()
+        assert release.wait(10)
+        raise PhysicalCommandTransportError(
+            "synthetic interrupted write during shutdown",
+            category="readback_timeout", physical_transmission=True,
+            outcome_unknown=True, write_acknowledged=False)
+
+    monkeypatch.setattr(home_client, "write_words", interrupted_write)
+    result = {}
+
+    def run_apply():
+        result.update(manager.apply(home.id, {"recovery_wait_s": 0}))
+
+    thread = threading.Thread(target=run_apply)
+    thread.start()
+    try:
+        assert entered.wait(3.0)
+        runtime.begin_shutdown()
+        started = time.monotonic()
+        status = manager.wait_for_shutdown_drain()
+        elapsed = time.monotonic() - started
+        assert elapsed < 1.5
+        assert status["drain_timed_out"] is True
+        assert status["interrupted_dispatches"] == 1
+        assert status["active_physical_dispatches"] == 0
+        with manager._lock:
+            uncertain = manager._uncertain_writes(
+                manager._sessions[home.id])
+        assert any(item.get("status") == "PHYSICAL_WRITE_OUTCOME_UNKNOWN"
+                   and item.get("register_address") == 0x1110
+                   for item in uncertain)
+        audit_path = Path(service["production"]).parent / (
+            "ari-sofar-control-audit.sqlite")
+        store = ControlAuditStore(audit_path, read_only=True)
+        try:
+            events = store.physical_events(
+                manager._sessions[home.id]["audit_session_id"])
+            assert any(event.get("event_type") ==
+                       "physical_command_shutdown_interrupted"
+                       for event in events)
+        finally:
+            store.close()
+    finally:
+        release.set()
+        thread.join(5)
+    assert not thread.is_alive()
+    assert result["request_status"] == "failure", result
+    assert result["outcome_unknown"] is True
+    with manager._lock:
+        uncertain = manager._uncertain_writes(manager._sessions[home.id])
+    assert any(item.get("register_address") == 0x1110 for item in uncertain)

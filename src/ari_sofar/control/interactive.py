@@ -11,6 +11,7 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
+import logging
 import math
 import os
 from pathlib import Path
@@ -118,8 +119,9 @@ from ari_sofar.ems.simulator import (
     decode_passive_scheduling, decode_passive_setpoints,
     encode_passive_scheduling, encode_passive_setpoints,
 )
-from ari_sofar.transport.channel import device_channel_key
+from ari_sofar.observability import redact_text
 
+_LOGGER = logging.getLogger("ari_sofar.control.interactive")
 INTERACTIVE_CONTRACT = "interactive_physical_control_v1"
 RECOVERY_CAPTURE_PERSISTENCE_ERROR = "recovery_capture_persistence_failed"
 
@@ -3952,6 +3954,13 @@ class InteractiveControlManager:
         self._command_locks: dict[str, threading.RLock] = {}
         self._channel_locks_guard = threading.Lock()
         self._channel_locks: dict[tuple, threading.RLock] = {}
+        self._lifecycle_condition = threading.Condition(threading.RLock())
+        self._shutting_down = False
+        self._shutdown_started_at: str | None = None
+        self._shutdown_completed_at: str | None = None
+        self._active_control_operations = 0
+        self._active_physical_dispatches: dict[str, dict[str, Any]] = {}
+        self._shutdown_drain_timeout_s = 5.0
         self._audit_lock = threading.RLock()
         self._sessions: dict[str, dict[str, Any]] = {}
         self.physical_authorization_path = physical_authorization_path
@@ -3983,6 +3992,39 @@ class InteractiveControlManager:
                 self._command_locks[key] = lock
             return lock
 
+    @staticmethod
+    def _physical_channel_key(device):
+        """Canonical channel identity without importing transport modules."""
+        interfaces = getattr(device, "interfaces", ())
+        if interfaces:
+            active = getattr(device, "active_interface", None)
+            if active in (None, "none"):
+                return None
+            target = next((item for item in interfaces
+                           if getattr(item, "id", None) == active), None)
+            if target is None:
+                return None
+        else:
+            if getattr(device, "active_interface", None) == "none":
+                return None
+            target = device
+        transport = getattr(target, "transport", None)
+        if transport == "modbus_rtu":
+            address = str(getattr(target, "address", "") or "").strip()
+            if not address:
+                return ("modbus_rtu", "")
+            expanded = os.path.expanduser(address)
+            return ("modbus_rtu",
+                    os.path.normpath(os.path.realpath(expanded)))
+        if transport == "remote_rtu":
+            return ("remote_rtu",
+                    str(getattr(target, "address", "") or "").strip().lower(),
+                    getattr(target, "port", None),
+                    str(getattr(target, "gateway_channel", "") or "").strip())
+        return (getattr(target, "address", None),
+                getattr(target, "port", None),
+                getattr(target, "logger_serial", None))
+
     def _physical_channel_lock_for(self, device) -> threading.RLock:
         """Return the exclusive physical-channel lock for one device.
 
@@ -3991,7 +4033,7 @@ class InteractiveControlManager:
         synthetic or future configurations that alias one physical channel.
         """
         try:
-            key = device_channel_key(device)
+            key = self._physical_channel_key(device)
         except Exception:
             key = None
         if not key:
@@ -4002,6 +4044,268 @@ class InteractiveControlManager:
                 lock = threading.RLock()
                 self._channel_locks[key] = lock
             return lock
+
+    @contextmanager
+    def _control_operation(self, device_id: str):
+        """Admit one mutating control request under shutdown and per-device rules.
+
+        The shutdown check happens before waiting on the per-device lock so a
+        new request is refused promptly even while another operation for the
+        same inverter is in flight.
+        """
+        with self._lifecycle_condition:
+            if self._shutting_down:
+                early_refusal = True
+            else:
+                early_refusal = False
+        if early_refusal:
+            yield False
+            return
+        lock = self._command_lock_for(device_id)
+        with progress.command_lock(lock):
+            with self._lifecycle_condition:
+                admitted = not self._shutting_down
+                if admitted:
+                    self._active_control_operations += 1
+            try:
+                yield admitted
+            finally:
+                if admitted:
+                    with self._lifecycle_condition:
+                        self._active_control_operations = max(
+                            0, self._active_control_operations - 1)
+                        self._lifecycle_condition.notify_all()
+
+    def is_shutting_down(self) -> bool:
+        with self._lifecycle_condition:
+            return self._shutting_down
+
+    def _shutdown_command_refusal(self, action: str | None = None) -> dict[str, Any]:
+        message = (
+            "Service shutdown is in progress; no new control command or "
+            "physical write was admitted.")
+        result = {
+            "request_status": "failure",
+            "error_category": "service_shutting_down",
+            "status": "REFUSED_SERVICE_SHUTTING_DOWN",
+            "requested_at": iso_now(),
+            "executed": False,
+            "applied": False,
+            "physical_transmission": False,
+            "physical_write_authorized": False,
+            "no_automatic_retry": True,
+            "shutting_down": True,
+            "blockers": [{
+                "code": "service_shutting_down",
+                "detail": message,
+            }],
+            "error_message": message,
+            "message": message,
+        }
+        if action:
+            result["action"] = action
+        return result
+
+    def begin_shutdown(self, *, reason: str = "service_shutdown") -> dict[str, Any]:
+        """Stop admitting new control commands; never fabricate restoration."""
+        with self._lifecycle_condition:
+            first = not self._shutting_down
+            self._shutting_down = True
+            if first:
+                self._shutdown_started_at = iso_now()
+            self._lifecycle_condition.notify_all()
+        if first:
+            # Release bounded preflight refresh waits promptly. Paused
+            # acquisition controls were already requested by the runtime.
+            for control in (getattr(self.runtime, "controls", {}) or {}).values():
+                clear = getattr(control, "clear_priority_refresh", None)
+                if callable(clear):
+                    try:
+                        clear()
+                    except Exception:
+                        pass
+            _LOGGER.info("event=control_shutdown_requested reason=%s",
+                         redact_text(str(reason or "service_shutdown")))
+        return self.shutdown_status()
+
+    def shutdown_status(self) -> dict[str, Any]:
+        with self._lifecycle_condition:
+            status = {
+                "shutting_down": bool(self._shutting_down),
+                "started_at": self._shutdown_started_at,
+                "completed_at": self._shutdown_completed_at,
+                "active_control_operations": int(
+                    self._active_control_operations),
+                "active_physical_dispatches": len(
+                    self._active_physical_dispatches),
+            }
+        with self._lock:
+            unresolved = []
+            for session in self._sessions.values():
+                differences = self._restoration_differences(session)
+                uncertain = self._uncertain_writes(session)
+                if (differences or uncertain or
+                        session.get("recovery_requires_reconciliation")):
+                    unresolved.append({
+                        "device_id": session.get("device_id"),
+                        "session_id": session.get("session_id"),
+                        "restoration_required": bool(differences or uncertain),
+                        "uncertain_write_count": len(uncertain),
+                        "recovery_requires_reconciliation": bool(
+                            session.get("recovery_requires_reconciliation")),
+                    })
+        status["unresolved_restoration_sessions"] = unresolved
+        return status
+
+    def wait_for_shutdown_drain(
+            self, timeout_s: float | None = None) -> dict[str, Any]:
+        """Boundedly wait for in-flight work without inventing outcomes.
+
+        Physical dispatches are allowed to finish their write/readback/audit
+        path. If the bounded drain expires, any still-active admitted dispatch
+        is marked uncertain and left for explicit recovery; no automatic retry
+        or automatic restoration is issued.
+        """
+        timeout = (self._shutdown_drain_timeout_s if timeout_s is None
+                   else max(0.0, float(timeout_s)))
+        deadline = time.monotonic() + timeout
+        interrupted: list[dict[str, Any]] = []
+        timed_out = False
+        with self._lifecycle_condition:
+            while self._active_physical_dispatches:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    timed_out = True
+                    break
+                self._lifecycle_condition.wait(min(0.05, remaining))
+            if self._active_physical_dispatches:
+                for token in list(self._active_physical_dispatches):
+                    record = self._active_physical_dispatches.pop(token, None)
+                    if record is not None:
+                        interrupted.append(record)
+            # Give non-dispatched preflight requests a brief chance to abort;
+            # they cannot transmit after the shutdown flag is set.
+            control_deadline = min(deadline, time.monotonic() + 0.5)
+            while self._active_control_operations > 0:
+                remaining = control_deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                self._lifecycle_condition.wait(min(0.05, remaining))
+            if not self._active_physical_dispatches and \
+                    self._active_control_operations == 0:
+                self._shutdown_completed_at = iso_now()
+            self._lifecycle_condition.notify_all()
+        for record in interrupted:
+            self._mark_dispatch_interrupted(
+                record,
+                reason=("Service shutdown drain timeout interrupted an "
+                        "in-flight physical command"),
+                status="PHYSICAL_WRITE_OUTCOME_UNKNOWN",
+                error_category="service_shutdown_interrupted")
+        status = self.shutdown_status()
+        status["drain_timed_out"] = bool(timed_out or interrupted)
+        status["interrupted_dispatches"] = len(interrupted)
+        return status
+
+    def _register_physical_dispatch(
+            self, device, session, *, action: str, register: int, width: int,
+            request_id: str, proposed_value: Any,
+            last_verified_value: Any) -> str:
+        token = f"{device.id}:{uuid.uuid4().hex}"
+        record = {
+            "token": token,
+            "device_id": device.id,
+            "session_id": session.get("session_id"),
+            "session": session,
+            "action": action,
+            "register_address": register,
+            "register_width": width,
+            "request_id": request_id,
+            "proposed_value": (
+                dict(proposed_value)
+                if isinstance(proposed_value, Mapping)
+                else proposed_value),
+            "last_verified_value": (
+                dict(last_verified_value)
+                if isinstance(last_verified_value, Mapping)
+                else last_verified_value),
+            "started_at": iso_now(),
+        }
+        with self._lifecycle_condition:
+            self._active_physical_dispatches[token] = record
+        return token
+
+    def _finish_physical_dispatch(self, token: str | None, *,
+                                  error: BaseException | None = None) -> None:
+        if not token:
+            return
+        with self._lifecycle_condition:
+            record = self._active_physical_dispatches.pop(token, None)
+            self._lifecycle_condition.notify_all()
+        if record is not None and error is not None:
+            self._mark_dispatch_interrupted(
+                record,
+                reason=(f"Physical dispatch raised after admission: "
+                        f"{type(error).__name__}: {redact_text(str(error))}"),
+                status="PHYSICAL_WRITE_OUTCOME_UNKNOWN",
+                error_category="physical_command_interrupted")
+
+    def _mark_dispatch_interrupted(
+            self, record: Mapping[str, Any], *, reason: str, status: str,
+            error_category: str) -> None:
+        session = record.get("session")
+        if not isinstance(session, dict):
+            return
+        action = str(record.get("action") or "unknown")
+        request_id = record.get("request_id")
+        register = int(record.get("register_address") or 0)
+        width = int(record.get("register_width") or 0)
+        transmission = {
+            "request_status": "failure",
+            "error_category": error_category,
+            "error_message": reason,
+            "request_id": request_id,
+            "physical_transmission": True,
+            "outcome_unknown": True,
+            "write_acknowledged": False,
+        }
+        with self._lock:
+            self._register_uncertain_write(
+                session, register=register, width=width, action=action,
+                status=status, error_category=error_category,
+                proposed_value=record.get("proposed_value"),
+                last_verified_value=record.get("last_verified_value"),
+                readback=None, transmission=transmission)
+            session["last_shutdown_interruption"] = {
+                "request_id": request_id,
+                "action": action,
+                "register_address": register,
+                "register_width": width,
+                "status": status,
+                "reason": reason,
+                "recorded_at": iso_now(),
+            }
+        try:
+            self._physical_audit_event(
+                session, "physical_command_shutdown_interrupted", {
+                    "action": action,
+                    "request_id": request_id,
+                    "status": status,
+                    "error_category": error_category,
+                    "register_address": register,
+                    "register_width": width,
+                    "physical_transmission": True,
+                    "outcome_unknown": True,
+                    "write_acknowledged": False,
+                    "reason": reason,
+                    "summary": ("Physical command interrupted by service "
+                                "shutdown; outcome uncertain; no automatic retry"),
+                    "display_label": "Physical write interrupted by shutdown",
+                    "execution_classification":
+                        COMMAND_EXECUTION_CLASSIFICATION,
+                })
+        except Exception:
+            pass
 
     @staticmethod
     def _peak_shaving_decision(device) -> dict[str, Any]:
@@ -4362,7 +4666,11 @@ class InteractiveControlManager:
                     # observation and never accumulates into abort windows.
                     _append_research_sample(
                         session, live, list_key="research_baseline_samples")
-                self._ensure_session_continuous_hold(device, session)
+                if (not self.is_shutting_down() and
+                        physical_authorization is not None):
+                    self._ensure_session_continuous_hold(
+                        device, session,
+                        authorization=physical_authorization)
                 manual_research = self._manual_research_payload(
                     device, session, live, physical_authorization,
                     physical_auth_error,
@@ -6052,7 +6360,9 @@ class InteractiveControlManager:
         except ValueError as exc:
             return {"request_status": "failure", "error_category": "unknown_device",
                     "error_message": str(exc)}
-        with progress.command_lock(self._command_lock_for(device.id)):
+        with self._control_operation(device.id) as admitted:
+            if not admitted:
+                return self._shutdown_command_refusal("authorization")
             return self._create_physical_authorization_locked(
                 device_id, body, restore_only=restore_only)
 
@@ -6659,7 +6969,9 @@ class InteractiveControlManager:
         except ValueError as exc:
             return {"request_status": "failure", "error_category": "unknown_device",
                     "error_message": str(exc)}
-        with progress.command_lock(self._command_lock_for(device.id)):
+        with self._control_operation(device.id) as admitted:
+            if not admitted:
+                return self._shutdown_command_refusal("authorization_revoke")
             return self._revoke_physical_authorization_locked(device, device_id)
 
     def _revoke_physical_authorization_locked(
@@ -6687,9 +6999,11 @@ class InteractiveControlManager:
         return {"request_status": "success", "removed": removed,
                 "state": self.state(device_id)}
 
-    def _ensure_session_continuous_hold(self, device, session: dict[str, Any]):
+    def _ensure_session_continuous_hold(
+            self, device, session: dict[str, Any], *, authorization=None):
         """Start/keep the deadline-aware control hold for an authorized session."""
-        authorization, _ = self._physical_authorization_for(device)
+        if authorization is None:
+            authorization, _ = self._physical_authorization_for(device)
         if authorization is None:
             return session.get("continuous_hold")
         control = self._active_acquisition_control(device.id)
@@ -7176,6 +7490,8 @@ class InteractiveControlManager:
         if forbidden:
             return {"request_status": "failure", "error_category": "control_forbidden",
                     "error_message": forbidden["reason"], "state": self.state(device_id)}
+        if self.is_shutting_down():
+            return self._shutdown_command_refusal("request_session")
         body = dict(body or {})
         operator = body.get("operator") or "viewer-operator"
         experiment_id = body.get("experiment_id") or "interactive-research"
@@ -7213,7 +7529,9 @@ class InteractiveControlManager:
             experimental_policy = (requested_policy or
                                    DEFAULT_EXPERIMENTAL_POLICY)
         policy_info = _experimental_policy_info(experimental_policy)
-        with progress.command_lock(self._command_lock_for(device.id)):
+        with self._control_operation(device.id) as admitted:
+            if not admitted:
+                return self._shutdown_command_refusal("request_session")
             with self._lock:
                 already_active = device.id in self._sessions
             if already_active:
@@ -7753,7 +8071,9 @@ class InteractiveControlManager:
         return device, session
 
     def propose(self, device_id: str, body: Mapping[str, Any] | None = None) -> dict[str, Any]:
-        with progress.command_lock(self._command_lock_for(device_id)):
+        with self._control_operation(device_id) as admitted:
+            if not admitted:
+                return self._shutdown_command_refusal("propose")
             error = None
             with self._lock:
                 try:
@@ -9002,7 +9322,9 @@ class InteractiveControlManager:
 
     def review(self, device_id: str, body: Mapping[str, Any] | None = None) -> dict[str, Any]:
         review_started = time.perf_counter()
-        with progress.command_lock(self._command_lock_for(device_id)):
+        with self._control_operation(device_id) as admitted:
+            if not admitted:
+                return self._shutdown_command_refusal("review")
             error = None
             with self._lock:
                 try:
@@ -9779,39 +10101,49 @@ class InteractiveControlManager:
             mode_before = ((session.get("current_verified") or
                             session.get("original") or {})
                            .get("energy_storage_mode"))
-        outcome = self._execute_physical_command_body(
-            device, session, authorization, proposed_value=proposed_value,
-            action=action, changes=changes, review=review,
-            register_address=register_address, register_width=register_width,
-            recovery_wait_s=recovery_wait_s, timing=timing)
-        timing["total_s"] = round(time.perf_counter() - started, 3)
-        timing.update(progress.operation_timing())
-        outcome = dict(outcome)
-        with self._lock:
-            mode_after = ((session.get("current_verified") or
-                           session.get("original") or {})
-                          .get("energy_storage_mode"))
-        outcome["timing"] = timing
-        outcome["verified_operating_mode_before"] = mode_before
-        outcome["verified_operating_mode_after"] = mode_after
-        classification = _classify_physical_outcome(outcome)
-        outcome["result_classification"] = classification
-        outcome["verification_record"] = _physical_verification_record(
-            outcome, device)
-        self._physical_audit_event(
-            session, "physical_command_verification_recorded", {
-                "action": action,
-                "status": outcome.get("status"),
-                "result_classification": classification,
-                "verification_record": outcome["verification_record"],
-                "timing": timing,
-                "summary": (f"Physical {action} {classification}: "
-                            f"{outcome.get('status')}"),
-                "display_label": "Command verification recorded",
-                "physical_transmission": bool(
-                    outcome.get("physical_transmission")),
-                "execution_classification": COMMAND_EXECUTION_CLASSIFICATION,
-            })
+        dispatch_tracker: dict[str, Any] = {}
+        try:
+            outcome = self._execute_physical_command_body(
+                device, session, authorization, proposed_value=proposed_value,
+                action=action, changes=changes, review=review,
+                register_address=register_address,
+                register_width=register_width,
+                recovery_wait_s=recovery_wait_s, timing=timing,
+                dispatch_tracker=dispatch_tracker)
+            timing["total_s"] = round(time.perf_counter() - started, 3)
+            timing.update(progress.operation_timing())
+            outcome = dict(outcome)
+            with self._lock:
+                mode_after = ((session.get("current_verified") or
+                               session.get("original") or {})
+                              .get("energy_storage_mode"))
+            outcome["timing"] = timing
+            outcome["verified_operating_mode_before"] = mode_before
+            outcome["verified_operating_mode_after"] = mode_after
+            classification = _classify_physical_outcome(outcome)
+            outcome["result_classification"] = classification
+            outcome["verification_record"] = _physical_verification_record(
+                outcome, device)
+            self._physical_audit_event(
+                session, "physical_command_verification_recorded", {
+                    "action": action,
+                    "status": outcome.get("status"),
+                    "result_classification": classification,
+                    "verification_record": outcome["verification_record"],
+                    "timing": timing,
+                    "summary": (f"Physical {action} {classification}: "
+                                f"{outcome.get('status')}"),
+                    "display_label": "Command verification recorded",
+                    "physical_transmission": bool(
+                        outcome.get("physical_transmission")),
+                    "execution_classification":
+                        COMMAND_EXECUTION_CLASSIFICATION,
+                })
+        except BaseException as exc:
+            self._finish_physical_dispatch(dispatch_tracker.get("token"),
+                                           error=exc)
+            raise
+        self._finish_physical_dispatch(dispatch_tracker.get("token"))
         return outcome
 
     def _persist_verified_remote_power_readback(
@@ -10255,6 +10587,7 @@ class InteractiveControlManager:
         register_width: int | None = None,
         recovery_wait_s: float = 0.0,
         timing: dict[str, Any] | None = None,
+        dispatch_tracker: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         requested_at = iso_now()
         initial_session_id = session.get("session_id")
@@ -10596,6 +10929,14 @@ class InteractiveControlManager:
                       "detail": "Authorization register/value scope mismatch"}])
             return None
 
+        if self.is_shutting_down():
+            return refused(
+                "REFUSED_SERVICE_SHUTTING_DOWN",
+                "service_shutting_down",
+                "Service shutdown is in progress; no physical command was transmitted.",
+                blockers=[{"code": "service_shutting_down",
+                           "detail": ("New physical commands are refused while "
+                                      "the service is shutting down")}])
         if authorization is None:
             return refused(
                 "REFUSED_PRECONDITIONS_NOT_SATISFIED",
@@ -10787,6 +11128,8 @@ class InteractiveControlManager:
         refresh_plans = preflight_plans
         refresh_blocks = preflight_blocks
         while True:
+            if self.is_shutting_down():
+                break
             # First evaluate the already persisted telemetry through the
             # unchanged fail-closed freshness/protection policy. Only when
             # command-required evidence is missing or stale request fresh
@@ -10996,6 +11339,16 @@ class InteractiveControlManager:
             "protections_bypassed": False,
             "last_control_acquisition": last_control_acquisition,
         }
+        if self.is_shutting_down():
+            return refused(
+                "REFUSED_SERVICE_SHUTTING_DOWN",
+                "service_shutting_down",
+                "Service shutdown is in progress; no physical command was transmitted.",
+                blockers=[{"code": "service_shutting_down",
+                           "detail": ("New physical commands are refused while "
+                                      "the service is shutting down")}],
+                preflight=preflight,
+                extra={"recovery_wait": recovery_wait_info})
         if not preflight["ready"]:
             return refused(
                 "REFUSED_PRECONDITIONS_NOT_SATISFIED",
@@ -11054,6 +11407,17 @@ class InteractiveControlManager:
                     channel_lock_released = True
 
         try:
+            if self.is_shutting_down():
+                release_gate()
+                return refused(
+                    "REFUSED_SERVICE_SHUTTING_DOWN",
+                    "service_shutting_down",
+                    "Service shutdown is in progress; no physical command was transmitted.",
+                    blockers=[{"code": "service_shutting_down",
+                               "detail": ("New physical commands are refused "
+                                          "while the service is shutting down")}],
+                    preflight=preflight,
+                    extra={"recovery_wait": recovery_wait_info})
             # Fresh live readback immediately before transmission. No write yet.
             progress.stage("Reading current register values")
             pre_readback_started = time.perf_counter()
@@ -11325,7 +11689,15 @@ class InteractiveControlManager:
         dispatch_refusal = None
         with self._lock:
             active_session = self._sessions.get(device.id)
-            if (active_session is not session or
+            if self.is_shutting_down():
+                dispatch_refusal = (
+                    "REFUSED_SERVICE_SHUTTING_DOWN",
+                    "service_shutting_down",
+                    "Service shutdown is in progress; no physical command was transmitted.",
+                    [{"code": "service_shutting_down",
+                      "detail": ("New physical commands are refused while "
+                                 "the service is shutting down")}])
+            elif (active_session is not session or
                     session.get("session_id") != initial_session_id or
                     session.get("audit_session_id") != initial_audit_session_id or
                     session.get("device_id") != device.id or
@@ -11448,6 +11820,16 @@ class InteractiveControlManager:
                             if dispatch_refusal is None:
                                 dispatch_state["command_count"] = fresh_count + 1
                                 authorization = dispatch_authorization
+                                if dispatch_tracker is not None:
+                                    token = self._register_physical_dispatch(
+                                        device, session, action=action,
+                                        register=register, width=width,
+                                        request_id=request_id,
+                                        proposed_value=proposed_value,
+                                        last_verified_value=(
+                                            current_block if is_block
+                                            else current_value))
+                                    dispatch_tracker["token"] = token
         if dispatch_refusal is not None:
             status, category, message, blockers = dispatch_refusal
             release_gate()
@@ -11498,6 +11880,15 @@ class InteractiveControlManager:
                 error = PhysicalCommandTransportError(
                     str(exc), category="client_validation_error",
                     physical_transmission=False, outcome_unknown=False,
+                    write_acknowledged=False)
+            except Exception as exc:
+                # Never turn an unexpected post-dispatch client failure into
+                # an unaudited 500 or a silent success; outcome is uncertain.
+                error = PhysicalCommandTransportError(
+                    f"Unexpected physical command client failure: "
+                    f"{type(exc).__name__}: {exc}",
+                    category="client_internal_error",
+                    physical_transmission=True, outcome_unknown=True,
                     write_acknowledged=False)
         finally:
             if timing is not None:
@@ -11983,7 +12374,9 @@ class InteractiveControlManager:
 
     def apply(self, device_id: str, body: Mapping[str, Any] | None = None) -> dict[str, Any]:
         apply_started = time.perf_counter()
-        with progress.command_lock(self._command_lock_for(device_id)):
+        with self._control_operation(device_id) as admitted:
+            if not admitted:
+                return self._shutdown_command_refusal("apply")
             error = None
             with self._lock:
                 try:
@@ -12528,7 +12921,9 @@ class InteractiveControlManager:
 
     def restore(self, device_id: str, body: Mapping[str, Any] | None = None) -> dict[str, Any]:
         restore_started = time.perf_counter()
-        with progress.command_lock(self._command_lock_for(device_id)):
+        with self._control_operation(device_id) as admitted:
+            if not admitted:
+                return self._shutdown_command_refusal("restore")
             error = None
             with self._lock:
                 try:
@@ -13709,7 +14104,10 @@ class InteractiveControlManager:
                                  body: Mapping[str, Any] | None = None
                                  ) -> dict[str, Any]:
         """Update bounded experimental grid-import criteria inside a session."""
-        with progress.command_lock(self._command_lock_for(device_id)):
+        with self._control_operation(device_id) as admitted:
+            if not admitted:
+                return self._shutdown_command_refusal(
+                    "update_research_envelope")
             error = None
             with self._lock:
                 try:
@@ -13887,6 +14285,12 @@ class InteractiveControlManager:
                 "action": "stop",
                 "control_hold": hold,
             }
+        if self.is_shutting_down():
+            return {
+                **self._shutdown_command_refusal("observation_acquisition"),
+                "read_only": True,
+                "device_id": device.id,
+            }
         if action != "start":
             return {"request_status": "failure", "error_category": "invalid_request",
                     "message": "action must be start or stop",
@@ -13937,6 +14341,12 @@ class InteractiveControlManager:
         except KeyError:
             return {"request_status": "failure", "error_category": "unknown_device",
                     "message": "Unknown device", "physical_transmission": False}
+        if self.is_shutting_down():
+            return {
+                **self._shutdown_command_refusal("verify_control_preflight"),
+                "device_id": device.id,
+                "read_only": True,
+            }
         body = body if isinstance(body, Mapping) else {}
         try:
             iterations = int(body.get("iterations", 20))
@@ -14100,7 +14510,10 @@ class InteractiveControlManager:
 
     def reconcile_restored_session(self, device_id: str) -> dict[str, Any]:
         """Fresh read-only confirmation of every applicable restoration family."""
-        with progress.command_lock(self._command_lock_for(device_id)):
+        with self._control_operation(device_id) as admitted:
+            if not admitted:
+                return self._shutdown_command_refusal(
+                    "reconcile_restored_session")
             with self._lock:
                 try:
                     device, session = self._require_session(device_id)
@@ -14365,7 +14778,9 @@ class InteractiveControlManager:
 
     def end_session(self, device_id: str,
                     body: Mapping[str, Any] | None = None) -> dict[str, Any]:
-        with progress.command_lock(self._command_lock_for(device_id)):
+        with self._control_operation(device_id) as admitted:
+            if not admitted:
+                return self._shutdown_command_refusal("end_session")
             device = self._device(device_id)
             session = None
             with self._lock:
