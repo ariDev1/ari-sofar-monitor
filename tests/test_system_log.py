@@ -1093,6 +1093,34 @@ def test_system_log_inherits_retention_hours_and_enforces_size_budget(tmp_path):
         service.close()
 
 
+def test_system_log_temporal_retention_deletes_in_bounded_batches(tmp_path):
+    path = tmp_path / "batched-retention.sqlite"
+    store = SystemLogStore(path)
+    now = datetime.now(timezone.utc)
+    try:
+        for index in range(1200):
+            store.append_event(make_event(
+                event_type="expired_event",
+                message=f"Expired event {index}",
+                category="system", severity="INFO", source="Application",
+                timestamp_utc=(now - timedelta(hours=3, seconds=index)).isoformat()))
+        store.append_event(make_event(
+            event_type="fresh_event", message="Fresh event",
+            category="system", severity="INFO", source="Application",
+            timestamp_utc=now.isoformat()))
+        result = store.enforce_limits(
+            time_cutoff_utc=(now - timedelta(hours=1)).isoformat(),
+            now_utc=now.isoformat())
+        assert result["time_pruned_events"] == 1200
+        assert result["time_prune_batches"] == 3
+        assert result["time_prune_truncated"] is False
+        assert result["stored_events"] == 1
+        remaining, _ = store.list_events(limit=10)
+        assert [item["event_type"] for item in remaining] == ["fresh_event"]
+    finally:
+        store.close()
+
+
 def test_system_log_blocked_wal_checkpoint_stops_size_pruning_and_recovers(tmp_path):
     path = tmp_path / "blocked-checkpoint.sqlite"
     store = SystemLogStore(path)

@@ -52,6 +52,9 @@ DEFAULT_PAGE_SIZE = 200
 MAX_SCAN_EVENTS = 8000
 MAX_EXPORT_EVENTS = 5000
 AGGREGATION_WINDOW_S = 10.0
+RETENTION_DELETE_BATCH = 500
+RETENTION_SIZE_BATCH_MAX = 512
+RETENTION_MAX_BATCHES = 200
 
 
 def _file_bytes(path: str | Path) -> int:
@@ -530,21 +533,54 @@ class SystemLogStore:
                 pass
         return info
 
+    def _delete_older_than_batched(
+            self, cutoff_utc: str, *,
+            batch_size: int = RETENTION_DELETE_BATCH,
+            max_batches: int = RETENTION_MAX_BATCHES
+    ) -> tuple[int, int, bool]:
+        """Delete expired operational rows in bounded transactions.
+
+        Each batch is independently committed/reclaimed so a large retention
+        backlog never holds one long write transaction. The policy remains
+        oldest-first deletion of only the dedicated System Log table.
+        """
+        removed_total = 0
+        batches = 0
+        truncated = False
+        size = max(1, int(batch_size))
+        for _ in range(max(1, int(max_batches))):
+            cursor = self.db.execute(
+                """DELETE FROM system_log_events WHERE seq IN (
+                     SELECT seq FROM system_log_events
+                     WHERE timestamp_utc < ?
+                     ORDER BY timestamp_utc ASC, seq ASC LIMIT ?)""",
+                (cutoff_utc, size))
+            self.db.commit()
+            removed = int(cursor.rowcount or 0)
+            if removed == 0:
+                break
+            removed_total += removed
+            batches += 1
+            if removed < size:
+                break
+        else:
+            truncated = bool(self.db.execute(
+                "SELECT 1 FROM system_log_events WHERE timestamp_utc<? LIMIT 1",
+                (cutoff_utc,)).fetchone())
+        return removed_total, batches, truncated
+
     def prune(self, cutoff_utc: str) -> int:
-        cursor = self.db.execute(
-            "DELETE FROM system_log_events WHERE timestamp_utc < ?",
-            (cutoff_utc,))
-        self.db.commit()
-        return int(cursor.rowcount or 0)
+        removed, _batches, _truncated = self._delete_older_than_batched(cutoff_utc)
+        return removed
 
     def enforce_limits(self, *, time_cutoff_utc: str | None = None,
                        max_size_bytes: int | None = None,
                        now_utc: str | None = None) -> dict[str, Any]:
         """Enforce temporal retention and bounded SQLite+WAL+SHM storage.
 
-        Deletes only dedicated operational events, oldest first. Pages are
-        reclaimed with WAL checkpoint + incremental_vacuum under size pressure;
-        no full VACUUM is executed automatically.
+        Deletes only dedicated operational events, oldest first, in bounded
+        batches. Pages are reclaimed with WAL checkpoint + incremental_vacuum
+        under size pressure; no full VACUUM is executed automatically.
         """
         before = self.storage_bytes()
         result: dict[str, Any] = {
@@ -553,7 +589,10 @@ class SystemLogStore:
             "max_size_bytes": max_size_bytes,
             "storage_before": before,
             "time_pruned_events": 0,
+            "time_prune_batches": 0,
+            "time_prune_truncated": False,
             "size_pruned_events": 0,
+            "size_prune_batches": 0,
             "pruned_events": 0,
             "reclaimed_pages": False,
             "wal_checkpoint_blocked": False,
@@ -563,11 +602,11 @@ class SystemLogStore:
             "storage_after": before,
         }
         if time_cutoff_utc:
-            cursor = self.db.execute(
-                "DELETE FROM system_log_events WHERE timestamp_utc < ?",
-                (time_cutoff_utc,))
-            self.db.commit()
-            result["time_pruned_events"] = int(cursor.rowcount or 0)
+            removed, batches, truncated = self._delete_older_than_batched(
+                time_cutoff_utc)
+            result["time_pruned_events"] = removed
+            result["time_prune_batches"] = batches
+            result["time_prune_truncated"] = truncated
         current = self.storage_bytes()
         if max_size_bytes is not None and max_size_bytes > 0 and \
                 current["total_bytes"] > max_size_bytes:
@@ -580,11 +619,11 @@ class SystemLogStore:
                 result["reclaim_stopped_reason"] = "wal_checkpoint_blocked"
             current = self.storage_bytes()
             if not reclaim["blocked"]:
-                for _ in range(200):
+                remaining = self.count()
+                for _ in range(RETENTION_MAX_BATCHES):
                     if current["total_bytes"] <= max_size_bytes:
                         break
-                    count = self.count()
-                    if count == 0:
+                    if remaining == 0:
                         reclaim = self._reclaim_space()
                         result["reclaimed_pages"] = bool(
                             result["reclaimed_pages"] or reclaim["checkpointed"] or
@@ -594,7 +633,11 @@ class SystemLogStore:
                             result["reclaim_stopped_reason"] = "wal_checkpoint_blocked"
                         current = self.storage_bytes()
                         break
-                    batch = max(32, min(count, max(1, count // 10)))
+                    # Adaptive small batch (capped) avoids overshooting the
+                    # budget while keeping every delete transaction bounded.
+                    batch = min(
+                        RETENTION_SIZE_BATCH_MAX,
+                        max(32, max(1, remaining // 10)))
                     cursor = self.db.execute(
                         """DELETE FROM system_log_events WHERE seq IN (
                              SELECT seq FROM system_log_events
@@ -602,7 +645,9 @@ class SystemLogStore:
                         (batch,))
                     self.db.commit()
                     removed = int(cursor.rowcount or 0)
+                    remaining = max(0, remaining - removed)
                     result["size_pruned_events"] += removed
+                    result["size_prune_batches"] += 1
                     reclaim = self._reclaim_space()
                     result["reclaimed_pages"] = bool(
                         result["reclaimed_pages"] or reclaim["checkpointed"] or
