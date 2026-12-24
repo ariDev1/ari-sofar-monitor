@@ -6,11 +6,80 @@ untouched and running; no service restart, inverter write, authorization
 consumption, desired-reference change, gateway change or Labor modification was
 performed during preparation.
 
-Deployment candidate: `41aac5f016a773654e60e999db74def1c02df896` (base
-`416f077308b6a017ea3ca80cfe97c29192c19db9` plus the focused
-physical-transmission audit reconciliation and publication-freshness cap).
-Desired configuration remains Fixed Passive **`3 / 0 / 100 / 400`** with
-timeout/action `0/0`.
+Deployment candidate: `bba92fa` (base `416f077` plus the focused
+physical-transmission audit reconciliation, publication-freshness cap and
+stale-transaction read-connection reset). Desired configuration remains Fixed
+Passive **`3 / 0 / 100 / 400`** with timeout/action `0/0`. The earlier
+`41aac5f` staging is superseded and must not be deployed.
+
+## Confirmed restoration preflight defect and recovery path
+
+Both failed live Stop & Restore attempts (`22:44:06` and `22:51:11 UTC`) had
+identical blockers: `communication_unavailable:realtime_sysinfo_mask`,
+fault-coverage-mask unavailable for `fault_words_1_18/19_30`,
+`fault_word_coverage_incomplete` and `capability_masks_not_usable`, with no
+physical write. Normal readiness/monitoring used fresh local-acquisition
+snapshots and showed all masks/protection blocks fresh. Restoration evidence
+acquisition is different:
+
+1. initial restoration preflight uses the normal read path and passes;
+2. `_begin_command_transaction` pauses local acquisition via the
+   `manual_control` lease, then reads direct gateway FC03 evidence through a
+   cached `GatewayReadClient`/`RemoteRtuTransport` keep-alive connection;
+3. that cached connection had been idle since the earlier activation
+   transaction. The gateway closed the idle socket; the first transaction read
+   (`0x0400`/4 `realtime_sysinfo_mask`) failed on the stale socket before
+   reaching the gateway (absent from gateway request audit), then the next read
+   reconnected and all later masks/blocks succeeded. The missing realtime mask
+   skipped fault-word reads and produced the exact blockers.
+
+`bba92fa` adds a local read-only `reset_connection()` on the transaction client
+after ownership pause and before the single bounded preflight, so the
+transaction opens a fresh gateway socket without retry or protection changes.
+The focused regression test
+`test_supervised_restoration_resets_stale_transaction_gateway_connection`
+reproduces failure on a stale keep-alive socket without the reset and validates
+the complete activation→pause→transaction-preflight→write→readback→restored
+transaction with it. Failed-attempt evidence is preserved under
+`.private-evidence/ems-coordinated-deployment-41aac5f-20261224T223834Z/restoration-attempts/`.
+
+### Safe recovery path for the currently deployed controller
+
+The currently deployed controller (`2c662c9`) still holds the stale cached
+transaction read client in memory. Do **not** perform another blind retry.
+The safe operator-controlled recovery, requiring explicit operator
+authorization, is:
+
+1. Preserve current evidence/backups (`phase5r-bba92fa-20261224T225651Z`) and
+   verify no ownership lease is active (`ownership.held=false`, gateway lease
+   null), state `fault`, `restoration_required=true`,
+   `restoration_verified=false`, `unresolved_write=null`, original snapshot
+   digest `1e0d9cfa5f8d8cdb0f2a0baa8ac417edf0a2f1093deeb8376caf92925cab2f13`.
+2. Operator-authorized **controller-only service restart on Omarchy** to clear
+   the in-memory stale client (no code/config/unit change, no deployment, no
+   local-acquisition/gateway/Labor restart):
+   `systemctl --user restart ari-sofar-ems-controller.service`.
+   The persisted `execution.json`, `original-snapshot.json`, `desired.json`,
+   `restoration_required` and restoration authorization are unchanged; restart
+   neither restores nor writes the inverter automatically.
+3. Read-only post-restart check: state remains `fault`,
+   `restoration_required=true`, `restoration_verified=false`,
+   `unresolved_write=null`, `ownership.held=false`; all five capability masks
+   fresh/success, fault words/BMS protection fresh, `stop-restore` available.
+4. Operator explicitly authorizes and performs **one** Stop & Restore. With a
+   fresh transaction client it must create a fresh gateway socket, pass all
+   capability/fault-coverage preflight checks, write only the captured
+   restoration schedule `[0,0,0,0,0,0]` (or ordered original restoration
+   steps), verify immediate/fresh readback and final mode/schedule/timeout
+   evidence, then set `restoration_required=false`,
+   `restoration_verified=true`, `unresolved_write=null`, ownership released.
+5. If that attempt fails or does not produce verified restoration, stop
+   retrying and use the documented independent electrical shutdown/manual
+   operator recovery path; never bypass protection or clear the restoration
+   obligation manually.
+
+Once recovery is verified, continue the coordinated commissioning deployment
+below with the `bba92fa` staging.
 
 ## 1. Preserved active supervised experiment evidence
 
@@ -62,14 +131,14 @@ exactly one physical write:
 ### Omarchy controller/local acquisition
 
 * Staged immutable project:
-  `/home/rene/Projects/ari-sofar-ems-controller-41aac5f`
-  (full commit `41aac5f`; includes the transmission reconciliation).
+  `/home/rene/Projects/ari-sofar-ems-controller-bba92fa`
+  (full commit `bba92fa`; includes all fixes).
 * Staged venv:
-  `/home/rene/.local/venvs/ari-sofar-ems-41aac5f`
+  `/home/rene/.local/venvs/ari-sofar-ems-bba92fa`
   (installed from the staged project; source/installed `execution.py` hashes
   verified equal).
 * Deployment/rollback bundle:
-  `/home/rene/.config/ari-sofar-deployment-backups/phase5r-41aac5f-20261224T223942Z/`
+  `/home/rene/.config/ari-sofar-deployment-backups/phase5r-bba92fa-20261224T225651Z/`
   containing:
   * `config/` — live controller/local/gateway configs and authorization copies
     captured before transition (no token values);
@@ -102,8 +171,9 @@ exactly one physical write:
 ### Workstation Viewer
 
 * Prepared immutable Viewer snapshot:
-  `/home/rene1/ari-sofar-monitor/.ari-sofar-runtime/deployments/20261224T224027Z-41aac5f016a7-ce3449bf559f-381eb3`
-  (validated; active pointer unchanged at `d6ad2d1`).
+  `/home/rene1/ari-sofar-monitor/.ari-sofar-runtime/deployments/20261224T225657Z-bba92fa-d8fa4c37edad-9a9798`
+  (validated; active pointer unchanged at `d6ad2d1`). The earlier `41aac5f`
+  snapshot is superseded.
 * Current Viewer rollback backup:
   `/home/rene1/.config/ari-sofar-monitor/private-backups/phase5r-viewer-d6ad2d1-20261224T224028Z/`
   (`active.json`, `release.json`, `config.toml`, `SHA256SUMS`).
@@ -141,13 +211,13 @@ explicit deployment authorization.
 3. **Record explicit operator deployment authorization** (operator/time) and
    verify backup hashes:
    ```bash
-   cd /home/rene/.config/ari-sofar-deployment-backups/phase5r-41aac5f-20261224T223942Z
+   cd /home/rene/.config/ari-sofar-deployment-backups/phase5r-bba92fa-20261224T225651Z
    sha256sum -c SHA256SUMS
    ```
 4. **Deploy Omarchy controller + local acquisition (ordered):**
    ```bash
    ARI_EMS_DEPLOY_CONFIRM=after-stop-restore-authorized \
-     /home/rene/.config/ari-sofar-deployment-backups/phase5r-41aac5f-20261224T223942Z/deploy.sh
+     /home/rene/.config/ari-sofar-deployment-backups/phase5r-bba92fa-20261224T225651Z/deploy.sh
    ```
    The script refuses unless the controller is safely idle/restored and the
    confirmation token is present; it validates staged configs/binaries, stops
@@ -188,7 +258,7 @@ explicit deployment authorization.
      `restoration_required=false`; do not induce stale state in production.
 8. **If deployment validation/startup fails — rollback sequence:**
    * On Omarchy run
-     `/home/rene/.config/ari-sofar-deployment-backups/phase5r-41aac5f-20261224T223942Z/rollback.sh`
+     `/home/rene/.config/ari-sofar-deployment-backups/phase5r-bba92fa-20261224T225651Z/rollback.sh`
      (refuses active/restoration-obligated session; restores previous
      controller/local units + configs and restarts them, preserving live state).
    * On Workstation run `./update-sofar-monitor.sh --rollback` (restores
