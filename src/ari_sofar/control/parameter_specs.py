@@ -733,4 +733,3 @@ CATEGORY_LABELS = {
     "measurement_not_control_usable": "Measurement not control-usable",
     "missing_independent_validation": "Missing independent validation",
 }
-

@@ -677,5 +677,3 @@ def storage_overview(runtime, *, now_monotonic: float | None = None,
     for key, entry in entries:
         payload[key] = entry
     return payload
-
-

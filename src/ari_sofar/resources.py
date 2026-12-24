@@ -24,4 +24,3 @@ def bundled_asset_path(relative: str | Path) -> Path | None:
         return path if path.is_file() else None
     candidate = shared_asset_root() / path
     return candidate if candidate.is_file() else None
-

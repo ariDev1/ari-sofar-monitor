@@ -445,4 +445,3 @@ def _research_observation_active(session: Mapping[str, Any]) -> bool:
     current = session.get("current_verified") or original
     return any(original.get(key) != current.get(key)
                for key in RESEARCH_RESTORATION_TRACKED_KEYS)
-
