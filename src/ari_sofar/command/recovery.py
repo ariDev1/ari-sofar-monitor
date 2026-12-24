@@ -36,6 +36,8 @@ from ari_sofar.command.unbalanced_support import (
     evaluate_peak_shaving_thresholds_preflight,
     peak_shaving_values_in_manufacturer_range,
     validate_peak_shaving_values,
+    COMMAND_REGISTER_ADDRESS, COMMAND_REGISTER_WIDTH,
+    COMMAND_ALLOWED_VALUES, evaluate_unbalanced_support_preflight,
 )
 from ari_sofar.command.physical import verify_physical_snapshot
 from ari_sofar.control.audit import ControlAuditStore
@@ -122,8 +124,14 @@ def _new_journal(path, entry):
 def _captured_remote_original(capture) -> dict[str, int] | None:
     """Return captured 0x1105/5 original when complete (old/partial omit it)."""
     original = capture.get("original_values") or {}
-    if not all(field in original and original.get(field) is not None
-               for field in REMOTE_POWER_FIELDS):
+    complete = all(field in original and original.get(field) is not None
+                   for field in REMOTE_POWER_FIELDS)
+    if not complete:
+        if (capture.get("remote_power_block_used") or
+                "remote_power_block" in (capture.get("restoration_obligations") or ())):
+            raise RecoveryRefused(
+                "Captured original remote power block is incomplete for an "
+                "audited restoration obligation")
         return None
     remote = {field: original.get(field) for field in REMOTE_POWER_FIELDS}
     ok, reason = validate_remote_power_values(remote)
@@ -139,7 +147,9 @@ def _captured_feed_in_original(capture) -> dict[str, int] | None:
     original = capture.get("original_values") or {}
     if not all(field in original and original.get(field) is not None
                for field in FEED_IN_LIMIT_FIELDS):
-        return None
+        raise RecoveryRefused(
+            "Captured original feed-in limit fields are incomplete for an "
+            "audited restoration obligation")
     values = {field: original.get(field) for field in FEED_IN_LIMIT_FIELDS}
     ok, reason = validate_feed_in_limit_values(values)
     if not ok:
@@ -158,6 +168,18 @@ def _captured_remote_on_off_original(capture) -> dict[str, int] | None:
         raise RecoveryRefused(
             f"Captured remote on/off original is invalid: {reason}")
     return {REMOTE_ON_OFF_FIELD: int(value)}
+
+
+def _captured_unbalanced_original(capture) -> dict[str, int] | None:
+    """Return captured 0x1038 original only when obligated/used."""
+    if not capture.get("unbalanced_support_used"):
+        return None
+    original = capture.get("original_values") or {}
+    value = original.get("unbalanced_support")
+    if isinstance(value, bool) or value not in COMMAND_ALLOWED_VALUES:
+        raise RecoveryRefused(
+            "Captured original Unbalanced Support value is incomplete or invalid")
+    return {"unbalanced_support": int(value)}
 
 
 def _capture_peak_shaving_class_b(capture) -> bool:
@@ -187,7 +209,9 @@ def _captured_peak_shaving_original(capture) -> dict[str, int] | None:
     original = capture.get("original_values") or {}
     if not all(field in original and original.get(field) is not None
                for field in PEAK_SHAVING_FIELDS):
-        return None
+        raise RecoveryRefused(
+            "Captured original Peak Shaving thresholds are incomplete for an "
+            "audited restoration obligation")
     values = {field: original.get(field) for field in PEAK_SHAVING_FIELDS}
     if not peak_shaving_values_in_manufacturer_range(values):
         raise RecoveryRefused(
@@ -251,6 +275,9 @@ def _capture_exact_original(capture) -> dict[str, int]:
     remote_on_off = _captured_remote_on_off_original(capture)
     if remote_on_off is not None:
         exact.update(remote_on_off)
+    unbalanced = _captured_unbalanced_original(capture)
+    if unbalanced is not None:
+        exact.update(unbalanced)
     return exact
 
 
@@ -295,6 +322,7 @@ def load_capture(path):
         _captured_feed_in_original(capture)
         _captured_peak_shaving_original(capture)
         _captured_remote_on_off_original(capture)
+        _captured_unbalanced_original(capture)
         if capture.get("extended_schedule_used"):
             original = capture.get("original_values") or {}
             for field in PASSIVE_EXTENDED_FIELDS:
@@ -397,17 +425,465 @@ def derive_verified_from_audit(capture, store):
             value = readback.get("value")
             if isinstance(value, int) and not isinstance(value, bool):
                 verified["energy_storage_mode"] = value
+        elif register == COMMAND_REGISTER_ADDRESS:
+            value = readback.get("value")
+            if not isinstance(value, int) or isinstance(value, bool):
+                raw_words = readback.get("raw_words")
+                if isinstance(raw_words, list) and len(raw_words) == 1:
+                    value = raw_words[0]
+            if not isinstance(value, bool) and value in COMMAND_ALLOWED_VALUES:
+                verified["unbalanced_support"] = int(value)
     return verified
+
+
+def _family_for_register(register, width=None) -> str | None:
+    if register == 0x1110:
+        return "operating_mode"
+    if register == 0x1187:
+        return ("passive_schedule_extended"
+                if width == PASSIVE_EXTENDED_REGISTER_WIDTH
+                else "passive_schedule")
+    if register == REMOTE_POWER_BLOCK_ADDRESS:
+        return "remote_power_block"
+    if register == FEED_IN_LIMIT_ADDRESS:
+        return "feed_in_limit"
+    if register == REMOTE_ON_OFF_ADDRESS:
+        return "remote_on_off"
+    if register == PEAK_SHAVING_ADDRESS:
+        return "peak_shaving_thresholds"
+    if register == COMMAND_REGISTER_ADDRESS:
+        return "unbalanced_support"
+    return None
+
+
+def _family_default_width(family: str | None) -> int | None:
+    return {
+        "operating_mode": 1,
+        "passive_schedule": 6,
+        "passive_schedule_extended": PASSIVE_EXTENDED_REGISTER_WIDTH,
+        "remote_power_block": REMOTE_POWER_BLOCK_WIDTH,
+        "feed_in_limit": FEED_IN_LIMIT_WIDTH,
+        "remote_on_off": REMOTE_ON_OFF_WIDTH,
+        "peak_shaving_thresholds": PEAK_SHAVING_WIDTH,
+        "unbalanced_support": COMMAND_REGISTER_WIDTH,
+    }.get(family)
+
+
+def _family_for_command_type(command_type: str | None) -> str | None:
+    return {
+        "prepare_operating_mode_transition": "operating_mode",
+        "prepare_combined_passive_target": "passive_schedule",
+        "prepare_extended_passive_scheduling_block": "passive_schedule_extended",
+        "prepare_remote_power_block": "remote_power_block",
+        "prepare_ac_feed_in_limit_block": "feed_in_limit",
+        "prepare_remote_on_off_control": "remote_on_off",
+        "prepare_peak_shaving_thresholds_block": "peak_shaving_thresholds",
+        "prepare_unbalanced_support_mode": "unbalanced_support",
+        "prepare_unbalanced_support": "unbalanced_support",
+    }.get(str(command_type or ""))
+
+
+def _command_family_details(command: Mapping[str, Any]
+                            ) -> tuple[str | None, int | None, int | None]:
+    """Extract the reviewed register family from one audit command/event row."""
+    if not isinstance(command, Mapping):
+        return None, None, None
+    register = width = None
+    containers = [
+        command.get("readback"),
+        command.get("transmission_result"),
+        command.get("simulated_transmission_result"),
+        command.get("payload"),
+        command,
+    ]
+    for container in containers:
+        if not isinstance(container, Mapping):
+            continue
+        if register is None:
+            candidate = container.get("register_address")
+            if candidate is None:
+                candidate = container.get("address")
+            if isinstance(candidate, int) and not isinstance(candidate, bool) and \
+                    0 <= candidate <= 0xFFFF:
+                register = candidate
+        if width is None:
+            candidate = container.get("register_width")
+            if candidate is None:
+                candidate = container.get("width")
+            if candidate is None:
+                candidate = container.get("quantity")
+            if isinstance(candidate, int) and not isinstance(candidate, bool) and \
+                    candidate > 0:
+                width = candidate
+        if register is not None and width is not None:
+            break
+    command_type = command.get("command_type")
+    if command_type is None:
+        payload = command.get("payload")
+        if isinstance(payload, Mapping):
+            command_type = payload.get("command_type")
+    family_hint = _family_for_command_type(command_type)
+    if register is None and family_hint is not None:
+        register = {
+            "operating_mode": 0x1110,
+            "passive_schedule": 0x1187,
+            "passive_schedule_extended": 0x1187,
+            "remote_power_block": REMOTE_POWER_BLOCK_ADDRESS,
+            "feed_in_limit": FEED_IN_LIMIT_ADDRESS,
+            "remote_on_off": REMOTE_ON_OFF_ADDRESS,
+            "peak_shaving_thresholds": PEAK_SHAVING_ADDRESS,
+            "unbalanced_support": COMMAND_REGISTER_ADDRESS,
+        }.get(family_hint)
+    if register == 0x1187 and width is None:
+        readback = command.get("readback")
+        payload = command.get("payload")
+        for container in (readback, payload):
+            if not isinstance(container, Mapping):
+                continue
+            raw_words = container.get("raw_words")
+            if isinstance(raw_words, (list, tuple)) and len(raw_words) in (6, 10):
+                width = len(raw_words)
+                break
+            decoded = container.get("decoded")
+            if isinstance(decoded, Mapping) and (
+                    "allowed_feed_in_w" in decoded or
+                    "allowed_grid_import_w" in decoded):
+                width = PASSIVE_EXTENDED_REGISTER_WIDTH
+                break
+    if width is None and family_hint is not None:
+        width = _family_default_width(family_hint)
+    family = _family_for_register(register, width) if register is not None else None
+    if family is None and family_hint is not None:
+        family = family_hint
+    if width is None and family is not None:
+        width = _family_default_width(family)
+    if register is None and family is not None:
+        register = {
+            "operating_mode": 0x1110,
+            "passive_schedule": 0x1187,
+            "passive_schedule_extended": 0x1187,
+            "remote_power_block": REMOTE_POWER_BLOCK_ADDRESS,
+            "feed_in_limit": FEED_IN_LIMIT_ADDRESS,
+            "remote_on_off": REMOTE_ON_OFF_ADDRESS,
+            "peak_shaving_thresholds": PEAK_SHAVING_ADDRESS,
+            "unbalanced_support": COMMAND_REGISTER_ADDRESS,
+        }.get(family)
+    return family, register, width
+
+
+def _evidence_family_details(payload: Mapping[str, Any]
+                             ) -> tuple[str | None, int | None, int | None]:
+    if not isinstance(payload, Mapping):
+        return None, None, None
+    command = payload.get("command")
+    if isinstance(command, Mapping):
+        return _command_family_details(command)
+    register = payload.get("register_address")
+    if register is None:
+        register = payload.get("address")
+    width = payload.get("register_width")
+    if width is None:
+        width = payload.get("width")
+    if width is None:
+        width = payload.get("quantity")
+    if register is not None and width is None:
+        family = _family_for_register(register, width)
+        width = _family_default_width(family)
+    family = _family_for_register(register, width) if register is not None else None
+    if family is None:
+        family = _family_for_command_type(payload.get("command_type"))
+        if register is None and family is not None:
+            register = {
+                "operating_mode": 0x1110,
+                "passive_schedule": 0x1187,
+                "passive_schedule_extended": 0x1187,
+                "remote_power_block": REMOTE_POWER_BLOCK_ADDRESS,
+                "feed_in_limit": FEED_IN_LIMIT_ADDRESS,
+                "remote_on_off": REMOTE_ON_OFF_ADDRESS,
+                "peak_shaving_thresholds": PEAK_SHAVING_ADDRESS,
+                "unbalanced_support": COMMAND_REGISTER_ADDRESS,
+            }.get(family)
+        if width is None:
+            width = _family_default_width(family)
+    return family, register, width
+
+
+def _capture_obligation_families(capture: Mapping[str, Any],
+                                 verified: Mapping[str, Any] | None = None
+                                 ) -> set[str]:
+    """Obligations evidenced by capture ORIGINAL settings/differences and flags.
+
+    Capture flags are treated as one additional signal only; immutable audit
+    evidence is merged separately by derive_restoration_obligations_from_audit.
+    """
+    families: set[str] = set()
+    if capture.get("extended_schedule_used"):
+        families.add("passive_schedule_extended")
+    if capture.get("feed_in_limit_used"):
+        families.add("feed_in_limit")
+    if capture.get("remote_on_off_used"):
+        families.add("remote_on_off")
+    if capture.get("peak_shaving_thresholds_used"):
+        families.add("peak_shaving_thresholds")
+    if capture.get("unbalanced_support_used"):
+        families.add("unbalanced_support")
+    if capture.get("remote_power_block_used"):
+        families.add("remote_power_block")
+    original = capture.get("original_values") or {}
+    current = (verified if verified is not None else
+               (capture.get("current_verified_values") or original))
+    if isinstance(original, Mapping) and isinstance(current, Mapping):
+        if any(original.get(field) != current.get(field)
+               for field in ("allowed_feed_in_w", "allowed_grid_import_w")):
+            families.add("passive_schedule_extended")
+        if any(original.get(field) != current.get(field)
+               for field in REMOTE_POWER_FIELDS):
+            families.add("remote_power_block")
+        if any(original.get(field) != current.get(field)
+               for field in FEED_IN_LIMIT_FIELDS):
+            families.add("feed_in_limit")
+        if original.get(REMOTE_ON_OFF_FIELD) != current.get(REMOTE_ON_OFF_FIELD):
+            families.add("remote_on_off")
+        if any(original.get(field) != current.get(field)
+               for field in PEAK_SHAVING_FIELDS):
+            families.add("peak_shaving_thresholds")
+        if original.get("unbalanced_support") != current.get("unbalanced_support"):
+            families.add("unbalanced_support")
+    return families
+
+
+def _effective_capture(capture: Mapping[str, Any],
+                       obligations: Mapping[str, Any]) -> dict[str, Any]:
+    effective = dict(capture)
+    families = set(obligations.get("families") or ())
+    effective["extended_schedule_used"] = bool(
+        capture.get("extended_schedule_used") or
+        "passive_schedule_extended" in families)
+    effective["feed_in_limit_used"] = bool(
+        capture.get("feed_in_limit_used") or "feed_in_limit" in families)
+    effective["remote_on_off_used"] = bool(
+        capture.get("remote_on_off_used") or "remote_on_off" in families)
+    effective["peak_shaving_thresholds_used"] = bool(
+        capture.get("peak_shaving_thresholds_used") or
+        "peak_shaving_thresholds" in families)
+    effective["unbalanced_support_used"] = bool(
+        capture.get("unbalanced_support_used") or
+        "unbalanced_support" in families)
+    effective["remote_power_block_used"] = bool(
+        capture.get("remote_power_block_used") or
+        "remote_power_block" in families)
+    effective["restoration_obligations"] = sorted(families)
+    effective["obligation_evidence_at"] = dict(
+        obligations.get("family_evidence_at") or {})
+    return effective
+
+
+def derive_restoration_obligations_from_audit(
+        capture: Mapping[str, Any], store) -> dict[str, Any]:
+    """Derive every restoration register family touched per immutable audit.
+
+    Sources are persisted physical audit commands and hash-chained physical
+    events (attempt-prepared, completed, recovery writes), plus captured
+    original settings. Mutable capture flags are only a conservative fallback,
+    never the sole authority. Returns verified values, family obligations,
+    per-family latest attempt timestamps and unresolved uncertain writes.
+    """
+    audit_session_id = capture["audit_session_id"]
+    verified = derive_verified_from_audit(capture, store)
+    families = set(_capture_obligation_families(capture, verified))
+    attempted_at: dict[str, str] = {}
+    command_at: dict[str, str] = {}
+    uncertain: dict[tuple[int, int], dict[str, Any]] = {}
+
+    def note_attempt(family, timestamp):
+        if family and timestamp:
+            previous = attempted_at.get(family)
+            if previous is None or str(timestamp) > str(previous):
+                attempted_at[family] = str(timestamp)
+
+    def note_command(family, timestamp):
+        if family and timestamp:
+            previous = command_at.get(family)
+            if previous is None or str(timestamp) > str(previous):
+                command_at[family] = str(timestamp)
+
+    def uncertain_entry(family, register, width, *, status, error_category,
+                        recorded_at, action="unknown", source="audit"):
+        return {
+            "register_address": register,
+            "register_width": width,
+            "family": family,
+            "action": action,
+            "status": status,
+            "error_category": error_category,
+            "recorded_at": recorded_at,
+            "source": source,
+            "physical_transmission": True,
+            "outcome_unknown": status == "PHYSICAL_WRITE_OUTCOME_UNKNOWN",
+            "no_automatic_retry": True,
+        }
+
+    for row in store.physical_commands(audit_session_id):
+        family, register, width = _command_family_details(row)
+        if family is None:
+            continue
+        families.add(family)
+        recorded_at = row.get("recorded_at")
+        note_command(family, recorded_at)
+        readback = row.get("readback")
+        readback = readback if isinstance(readback, Mapping) else {}
+        transmission = row.get("transmission_result")
+        transmission = transmission if isinstance(transmission, Mapping) else {}
+        physical = bool(row.get("physical_transmission") or
+                        transmission.get("physical_transmission") is True)
+        outcome_unknown = bool(transmission.get("outcome_unknown") is True)
+        match = readback.get("match")
+        key = (int(register), int(width)) if register is not None and width else None
+        if key is None:
+            continue
+        if match is True and physical:
+            uncertain.pop(key, None)
+        elif outcome_unknown or match is False or (physical and match is not True):
+            action = str(row.get("payload", {}).get("action")
+                         if isinstance(row.get("payload"), Mapping) else
+                         row.get("action") or "unknown")
+            category = str(transmission.get("error_category") or
+                           ("readback_mismatch" if match is False else
+                            "unknown"))
+            status = ("PHYSICAL_WRITE_OUTCOME_UNKNOWN" if outcome_unknown else
+                      "PHYSICAL_READBACK_MISMATCH" if match is False else
+                      "PHYSICAL_WRITE_FAILED_OR_UNCERTAIN")
+            uncertain[key] = uncertain_entry(
+                family, int(register), int(width), status=status,
+                error_category=category, recorded_at=recorded_at,
+                action=action, source="physical_command")
+        elif not physical and not outcome_unknown and match is True:
+            uncertain.pop(key, None)
+
+    pending_attempts: dict[str, tuple[str, int, int, str]] = {}
+    events = store.physical_events(audit_session_id)
+    for event in events:
+        event_type = event.get("event_type")
+        payload = event.get("payload")
+        payload = payload if isinstance(payload, Mapping) else {}
+        created_at = event.get("created_at")
+        request_id = payload.get("request_id")
+        if event_type == "physical_command_attempt_prepared":
+            family, register, width = _evidence_family_details(payload)
+            if family is None:
+                continue
+            families.add(family)
+            note_attempt(family, created_at)
+            if request_id and register is not None and width is not None:
+                pending_attempts[str(request_id)] = (
+                    family, int(register), int(width), str(created_at))
+        elif event_type == "physical_command_completed":
+            family, register, width = _evidence_family_details(payload)
+            attempt = pending_attempts.pop(str(request_id), None) \
+                if request_id else None
+            if family is None and attempt is not None:
+                family, register, width = attempt[0], attempt[1], attempt[2]
+            if family is None or register is None or width is None:
+                continue
+            families.add(family)
+            readback = payload.get("readback")
+            readback = readback if isinstance(readback, Mapping) else {}
+            physical = payload.get("physical_transmission") is True
+            outcome_unknown = payload.get("outcome_unknown") is True
+            match = readback.get("match")
+            key = (int(register), int(width))
+            if match is True and physical:
+                uncertain.pop(key, None)
+            elif outcome_unknown or match is False or (physical and match is not True):
+                uncertain[key] = uncertain_entry(
+                    family, int(register), int(width),
+                    status=("PHYSICAL_WRITE_OUTCOME_UNKNOWN" if outcome_unknown
+                            else "PHYSICAL_READBACK_MISMATCH" if match is False
+                            else "PHYSICAL_WRITE_FAILED_OR_UNCERTAIN"),
+                    error_category=str(payload.get("error_category") or
+                                       ("readback_mismatch" if match is False
+                                        else "unknown")),
+                    recorded_at=created_at,
+                    action=str(payload.get("action") or "unknown"),
+                    source="physical_event")
+        elif event_type in (
+                "physical_recovery_write_prepared",
+                "physical_recovery_write_verified",
+                "physical_recovery_write_failed_or_uncertain",
+                "physical_recovery_readback_mismatch"):
+            family, register, width = _evidence_family_details(payload)
+            if family is None or register is None or width is None:
+                continue
+            families.add(family)
+            note_attempt(family, created_at)
+            key = (int(register), int(width))
+            if event_type in ("physical_recovery_write_verified",):
+                uncertain.pop(key, None)
+            else:
+                uncertain[key] = uncertain_entry(
+                    family, int(register), int(width),
+                    status=("PHYSICAL_WRITE_OUTCOME_UNKNOWN"
+                            if payload.get("outcome_unknown") is True
+                            else "PHYSICAL_WRITE_FAILED_OR_UNCERTAIN"),
+                    error_category=str(payload.get("error_category") or
+                                       "unknown"),
+                    recorded_at=created_at, action="restore",
+                    source="recovery_event")
+    for request_id, (family, register, width, created_at) in pending_attempts.items():
+        families.add(family)
+        note_attempt(family, created_at)
+        key = (int(register), int(width))
+        if key not in uncertain:
+            uncertain[key] = uncertain_entry(
+                family, int(register), int(width),
+                status="ATTEMPT_WITHOUT_COMPLETED_OUTCOME",
+                error_category="outcome_unknown", recorded_at=created_at,
+                source="physical_event")
+    family_evidence_at = {}
+    for family in families:
+        family_evidence_at[family] = (attempted_at.get(family) or
+                                      command_at.get(family))
+    return {
+        "verified": verified,
+        "families": sorted(families),
+        "family_evidence_at": family_evidence_at,
+        "uncertain_writes": list(uncertain.values()),
+    }
 
 
 def prepare_authorization(capture, *, template_path, authorization_path,
                           operator, operator_on_site,
                           independent_shutdown_ready,
-                          explicit_write_authorization):
-    """Create an owner-only exact-original grant; never transmit a command."""
+                          explicit_write_authorization, audit_path=None):
+    """Create an owner-only exact-original grant; never transmit a command.
+
+    When ``audit_path`` is supplied, restoration families/scopes are derived
+    from the immutable audit chain rather than capture flags alone.
+    """
     if (not operator_on_site or not independent_shutdown_ready or
             not explicit_write_authorization or not operator or len(operator) > 200):
         raise RecoveryRefused("Explicit on-site, independent-shutdown and write confirmations required")
+    if audit_path is not None:
+        audit_path = Path(audit_path)
+        if not audit_path.is_file():
+            raise RecoveryRefused("Existing audit database missing")
+        store = ControlAuditStore(audit_path, read_only=True)
+        try:
+            if not store.verify_chain(capture["audit_session_id"]) or \
+                    not store.verify_physical_chain(capture["audit_session_id"]):
+                raise RecoveryRefused("Audit chain invalid")
+            obligations = derive_restoration_obligations_from_audit(capture, store)
+        finally:
+            store.close()
+    else:
+        obligations = {
+            "families": sorted(_capture_obligation_families(
+                capture, capture.get("current_verified_values") or
+                capture.get("original_values"))),
+            "family_evidence_at": {},
+            "uncertain_writes": [],
+        }
+    capture = _effective_capture(capture, obligations)
     template_path = Path(template_path)
     if template_path.stat().st_mode & 0o077:
         raise RecoveryRefused("Template must be owner-only")
@@ -435,6 +911,9 @@ def prepare_authorization(capture, *, template_path, authorization_path,
     remote_on_off = _captured_remote_on_off_original(capture)
     if remote_on_off is not None:
         exact.update(remote_on_off)
+    unbalanced = _captured_unbalanced_original(capture)
+    if unbalanced is not None:
+        exact.update(unbalanced)
     allowed_modes = _capture_operating_mode_allowed_values(capture)
     if exact["energy_storage_mode"] not in allowed_modes or any(
             isinstance(value, bool) or not isinstance(value, int)
@@ -484,6 +963,12 @@ def prepare_authorization(capture, *, template_path, authorization_path,
             "register_address": REMOTE_ON_OFF_ADDRESS,
             "width": REMOTE_ON_OFF_WIDTH, "function_code": 16,
             "allowed_values": list(REMOTE_ON_OFF_ALLOWED_VALUES)})
+    if unbalanced is not None:
+        allowed_commands.append({
+            "kind": "unbalanced_support",
+            "register_address": COMMAND_REGISTER_ADDRESS,
+            "width": COMMAND_REGISTER_WIDTH, "function_code": 16,
+            "allowed_values": list(COMMAND_ALLOWED_VALUES)})
     device_id = capture.get("device_id")
     firmware = capture.get("firmware")
     protocol_version = capture.get("protocol_version")
@@ -519,7 +1004,8 @@ def prepare_authorization(capture, *, template_path, authorization_path,
                          (1 if remote is not None else 0) +
                          (1 if feed_in is not None else 0) +
                          (1 if peak is not None else 0) +
-                         (1 if remote_on_off is not None else 0)),
+                         (1 if remote_on_off is not None else 0) +
+                         (1 if unbalanced is not None else 0)),
         "max_session_duration_s": 600,
         "operator_on_site": True, "independent_shutdown_ready": True,
         "explicit_write_authorization": True, "function_code": 16,
@@ -669,6 +1155,22 @@ def production_preflight(base, *, config_path, ems_config_path,
                     "original": remote_on_off_current,
                     "proposed": remote_on_off_original}},
                 action="restore")
+        elif address == COMMAND_REGISTER_ADDRESS:
+            unbalanced_original = original["unbalanced_support"]
+            unbalanced_current = verified["unbalanced_support"]
+            result = evaluate_unbalanced_support_preflight(
+                frame=frame, evidence=evidence, device_id=device.id,
+                firmware=getattr(device, "firmware", "") or "",
+                protocol_version=getattr(device, "protocol_version", "") or None,
+                gateway_channel=getattr(device, "gateway_channel", "") or None,
+                authorization=auth,
+                original_value=unbalanced_original,
+                proposed_value=unbalanced_original,
+                current_value=unbalanced_current,
+                changes={"unbalanced_support": {
+                    "original": unbalanced_current,
+                    "proposed": unbalanced_original}},
+                action="restore")
         elif address == 0x1187:
             ext_scope = auth.scope_for(0x1187, PASSIVE_EXTENDED_REGISTER_WIDTH)
             extended = bool(capture.get("extended_schedule_used") or
@@ -721,12 +1223,6 @@ def recover(capture, *, base, authorization_path, audit_path, journal_path,
     if state.get("physical_write_authorized"):
         raise RecoveryRefused("Experimental write authorization is still active")
     auth = load_physical_command_authorization(authorization_path)
-    exact = _capture_exact_original(capture)
-    if (auth is None or auth.purpose != "restore_only" or
-            auth.recovery_session_id != capture["session_id"] or
-            auth.recovery_snapshot_sha256 != capture["snapshot_integrity_sha256"] or
-            auth.recovery_original != exact):
-        raise RecoveryRefused("Restoration-only grant is not bound to this captured session")
     audit_path = Path(audit_path)
     if not audit_path.is_file():
         raise RecoveryRefused("Existing audit database missing")
@@ -735,11 +1231,20 @@ def recover(capture, *, base, authorization_path, audit_path, journal_path,
         if not store.verify_chain(capture["audit_session_id"]) or \
                 not store.verify_physical_chain(capture["audit_session_id"]):
             raise RecoveryRefused("Audit chain invalid")
-        capture = dict(capture)
-        capture["current_verified_values"] = derive_verified_from_audit(
-            capture, store)
+        obligations = derive_restoration_obligations_from_audit(capture, store)
     finally:
         store.close()
+    capture = _effective_capture(dict(capture), obligations)
+    capture["current_verified_values"] = dict(obligations["verified"])
+    exact = _capture_exact_original(capture)
+    if (auth is None or auth.purpose != "restore_only" or
+            auth.recovery_session_id != capture["session_id"] or
+            auth.recovery_snapshot_sha256 != capture["snapshot_integrity_sha256"] or
+            auth.recovery_original != exact):
+        raise RecoveryRefused(
+            "Restoration-only grant is not bound to this captured session or "
+            "audit-derived restoration obligations; prepare a fresh grant with "
+            "the immutable audit evidence")
     client = PhysicalCommandClient(
         address=auth.gateway_address, port=auth.gateway_port,
         gateway_channel=auth.gateway_channel, slave_id=1,
@@ -759,6 +1264,7 @@ def recover(capture, *, base, authorization_path, audit_path, journal_path,
         schedule_width = 6
     verified = capture["current_verified_values"]
     steps = []
+    post_verify_steps: dict[int, list[tuple[str, int, int, list[int]]]] = {}
     remote = _captured_remote_original(capture)
     if remote is not None:
         verified_remote = {field: verified.get(field)
@@ -767,15 +1273,14 @@ def recover(capture, *, base, authorization_path, audit_path, journal_path,
                for value in verified_remote.values()):
             raise RecoveryRefused(
                 "Verified remote power block is incomplete; cannot reconcile")
-        if verified_remote != remote:
-            try:
-                expected_before_remote = encode_remote_power_block(verified_remote)
-                target_remote = encode_remote_power_block(remote)
-            except Exception as exc:
-                raise RecoveryRefused(
-                    f"Remote power block cannot be encoded for restoration: {exc}") from exc
-            steps.append((REMOTE_POWER_BLOCK_ADDRESS, REMOTE_POWER_BLOCK_WIDTH,
-                          expected_before_remote, target_remote))
+        try:
+            expected_before_remote = encode_remote_power_block(verified_remote)
+            target_remote = encode_remote_power_block(remote)
+        except Exception as exc:
+            raise RecoveryRefused(
+                f"Remote power block cannot be encoded for restoration: {exc}") from exc
+        steps.append((REMOTE_POWER_BLOCK_ADDRESS, REMOTE_POWER_BLOCK_WIDTH,
+                      expected_before_remote, target_remote))
     feed_in = _captured_feed_in_original(capture)
     if feed_in is not None:
         verified_feed = {field: verified.get(field)
@@ -784,15 +1289,14 @@ def recover(capture, *, base, authorization_path, audit_path, journal_path,
                for value in verified_feed.values()):
             raise RecoveryRefused(
                 "Verified feed-in limit block is incomplete; cannot reconcile")
-        if verified_feed != feed_in:
-            try:
-                expected_before_feed = encode_feed_in_limit_block(verified_feed)
-                target_feed = encode_feed_in_limit_block(feed_in)
-            except Exception as exc:
-                raise RecoveryRefused(
-                    f"Feed-in limit block cannot be encoded for restoration: {exc}") from exc
-            steps.append((FEED_IN_LIMIT_ADDRESS, FEED_IN_LIMIT_WIDTH,
-                          expected_before_feed, target_feed))
+        try:
+            expected_before_feed = encode_feed_in_limit_block(verified_feed)
+            target_feed = encode_feed_in_limit_block(feed_in)
+        except Exception as exc:
+            raise RecoveryRefused(
+                f"Feed-in limit block cannot be encoded for restoration: {exc}") from exc
+        steps.append((FEED_IN_LIMIT_ADDRESS, FEED_IN_LIMIT_WIDTH,
+                      expected_before_feed, target_feed))
     peak = _captured_peak_shaving_original(capture)
     peak_step = None
     if peak is not None:
@@ -802,17 +1306,17 @@ def recover(capture, *, base, authorization_path, audit_path, journal_path,
             raise RecoveryRefused(
                 "Verified Peak Shaving threshold state is incomplete or "
                 "outside manufacturer-safe range; cannot reconcile")
-        if verified_peak != peak:
-            try:
-                expected_before_peak = encode_peak_shaving_block(verified_peak)
-                target_peak = encode_peak_shaving_block(peak)
-            except Exception as exc:
-                raise RecoveryRefused(
-                    f"Peak Shaving thresholds cannot be encoded for restoration: {exc}") from exc
-            peak_step = (PEAK_SHAVING_ADDRESS, PEAK_SHAVING_WIDTH,
-                         expected_before_peak, target_peak)
+        try:
+            expected_before_peak = encode_peak_shaving_block(verified_peak)
+            target_peak = encode_peak_shaving_block(peak)
+        except Exception as exc:
+            raise RecoveryRefused(
+                f"Peak Shaving thresholds cannot be encoded for restoration: {exc}") from exc
+        peak_step = (PEAK_SHAVING_ADDRESS, PEAK_SHAVING_WIDTH,
+                     expected_before_peak, target_peak)
     remote_on_off = _captured_remote_on_off_original(capture)
     restoring_from_remote_stop = False
+    remote_on_off_step_index = None
     if remote_on_off is not None:
         verified_remote_on_off = verified.get(REMOTE_ON_OFF_FIELD)
         if verified_remote_on_off not in REMOTE_ON_OFF_ALLOWED_VALUES:
@@ -821,10 +1325,22 @@ def recover(capture, *, base, authorization_path, audit_path, journal_path,
         target_remote_on_off = remote_on_off[REMOTE_ON_OFF_FIELD]
         restoring_from_remote_stop = bool(
             verified_remote_on_off == 0 and target_remote_on_off == 1)
-        if verified_remote_on_off != target_remote_on_off:
-            steps.append((REMOTE_ON_OFF_ADDRESS, REMOTE_ON_OFF_WIDTH,
-                          [int(verified_remote_on_off)],
-                          [int(target_remote_on_off)]))
+        remote_on_off_step_index = len(steps)
+        steps.append((REMOTE_ON_OFF_ADDRESS, REMOTE_ON_OFF_WIDTH,
+                      [int(verified_remote_on_off)],
+                      [int(target_remote_on_off)]))
+    unbalanced = _captured_unbalanced_original(capture)
+    unbalanced_step = None
+    if unbalanced is not None:
+        verified_unbalanced = verified.get("unbalanced_support")
+        if (isinstance(verified_unbalanced, bool) or
+                verified_unbalanced not in COMMAND_ALLOWED_VALUES):
+            raise RecoveryRefused(
+                "Verified Unbalanced Support state is incomplete; cannot reconcile")
+        unbalanced_step = (
+            COMMAND_REGISTER_ADDRESS, COMMAND_REGISTER_WIDTH,
+            [int(verified_unbalanced)],
+            [int(unbalanced["unbalanced_support"])])
     if extended:
         verified_schedule = encode_passive_scheduling(
             verified["gdes_w"], verified["blo_w"], verified["bup_w"],
@@ -840,16 +1356,31 @@ def recover(capture, *, base, authorization_path, audit_path, journal_path,
     if restoring_from_remote_stop:
         # Power-on restoration from an operational stop must not require
         # unchanged schedule/mode preflights that assume grid-connected state 2.
-        # Only include them if they actually differ and require restoration.
+        # Include verification-only readbacks for unchanged families in the
+        # same paused serial window so restoration still proves every family.
         if verified_schedule != expected_schedule:
             steps.append(schedule_step)
+        else:
+            if remote_on_off_step_index is not None:
+                post_verify_steps.setdefault(
+                    remote_on_off_step_index, []).append(
+                    ("passive_schedule", 0x1187, schedule_width,
+                     list(expected_schedule)))
         if verified["energy_storage_mode"] != exact["energy_storage_mode"]:
             steps.append(mode_step)
+        else:
+            if remote_on_off_step_index is not None:
+                post_verify_steps.setdefault(
+                    remote_on_off_step_index, []).append(
+                    ("operating_mode", 0x1110, 1,
+                     [int(exact["energy_storage_mode"])]))
     else:
         steps.extend([schedule_step, mode_step])
     if peak_step is not None:
         # Ordered after mode restoration by design.
         steps.append(peak_step)
+    if unbalanced_step is not None:
+        steps.append(unbalanced_step)
     _atomic_new(journal_path, {
         "contract": "ari_restoration_recovery_attempt_v1",
         "session_id": capture["session_id"],
@@ -866,7 +1397,8 @@ def recover(capture, *, base, authorization_path, audit_path, journal_path,
             authorization_path=authorization_path, auth=auth,
             client=client, steps=steps, expected_schedule=expected_schedule,
             verified=verified, preflight_check=preflight_check,
-            journal_events=journal_events)
+            journal_events=journal_events,
+            post_verify_steps=post_verify_steps)
     except RecoveryRefused as exc:
         _journal(journal_events, {
             "event": "recovery_stopped_or_failed", "error": str(exc),
@@ -933,8 +1465,10 @@ def recover(capture, *, base, authorization_path, audit_path, journal_path,
 
 def _recover_steps(capture, *, base, audit_path, authorization_path, auth,
                    client, steps, expected_schedule, verified,
-                   preflight_check, journal_events):
-    for address, width, expected_before, target in steps:
+                   preflight_check, journal_events,
+                   post_verify_steps=None):
+    post_verify_steps = post_verify_steps or {}
+    for step_index, (address, width, expected_before, target) in enumerate(steps):
         current_auth = load_physical_command_authorization(authorization_path)
         if (current_auth is None or
                 current_auth.authorization_id != auth.authorization_id or
@@ -1058,6 +1592,21 @@ def _recover_steps(capture, *, base, audit_path, authorization_path, auth,
             _journal(journal_events, {"event": "step_readback_verified",
                                       "address": address, "target": target,
                                       "at": datetime.now(timezone.utc).isoformat()})
+            for label, verify_address, verify_width, verify_target in \
+                    post_verify_steps.get(step_index, []):
+                check = client.readback(
+                    register_address=verify_address,
+                    register_width=verify_width)
+                if list(check.get("raw_words") or []) != list(verify_target):
+                    raise RecoveryRefused(
+                        f"Fresh {label} verification readback at "
+                        f"0x{verify_address:04X} differs from captured original")
+                _journal(journal_events, {
+                    "event": "post_step_readback_verified",
+                    "family": label,
+                    "address": verify_address,
+                    "target": verify_target,
+                    "at": datetime.now(timezone.utc).isoformat()})
         finally:
             if paused:
                 _gate(base, capture["device_id"], pause=False)

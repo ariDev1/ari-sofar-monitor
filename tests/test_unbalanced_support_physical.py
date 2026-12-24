@@ -1200,6 +1200,63 @@ def test_viewer_apply_and_restore_execute_only_exact_authorized_0x1110(tmp_path)
     asyncio.run(run())
 
 
+def _seed_feed_in_evidence(production, device_id, mode, power_w, *, at=None):
+    at = at or datetime.now(timezone.utc)
+    if power_w % 100 != 0:
+        raise ValueError("feed-in synthetic power must be a multiple of 100 W")
+    raw_power = int(power_w) // 100
+    store = Store(production)
+    try:
+        _add_aux(store, device_id, at, "diagnostics_regulation_research", [
+            ("export_limitation_mode", 0x1023, 1, (int(mode),), {
+                "fields": {"export_limitation_mode": {
+                    "parameter_id": "export_limitation_mode",
+                    "address": 0x1023, "raw_words": [int(mode)],
+                    "value": int(mode), "unit": "mode", "scale": 1,
+                    "data_type": "U16",
+                    "semantic_status": "documented_unverified"}}}, "success"),
+            ("export_power_limit", 0x1024, 1, (raw_power,), {
+                "fields": {"export_power_limit": {
+                    "parameter_id": "export_power_limit",
+                    "address": 0x1024, "raw_words": [raw_power],
+                    "value": int(power_w), "unit": "W", "scale": 100,
+                    "data_type": "U16",
+                    "semantic_status": "documented_unverified"}}}, "success"),
+        ])
+    finally:
+        store.close()
+
+
+def _seed_peak_shaving_evidence(production, device_id, threshold_1_w,
+                                threshold_2_w, *, at=None):
+    at = at or datetime.now(timezone.utc)
+    words = [
+        (int(threshold_1_w) >> 16) & 0xFFFF, int(threshold_1_w) & 0xFFFF,
+        (int(threshold_2_w) >> 16) & 0xFFFF, int(threshold_2_w) & 0xFFFF,
+    ]
+    store = Store(production)
+    try:
+        _add_aux(store, device_id, at, "diagnostics_tou_timed_peak", [
+            ("peak_shaving_thresholds", 0x1130, 4, tuple(words), {
+                "fields": {
+                    "peak_shaving_max_import_power_w": {
+                        "parameter_id": "peak_shaving_max_import_power_w",
+                        "address": 0x1130, "raw_words": words[:2],
+                        "value": int(threshold_1_w), "unit": "W", "scale": 1,
+                        "data_type": "U32", "word_order": "high_first",
+                        "semantic_status": "documented_unverified"},
+                    "peak_shaving_max_export_power_w": {
+                        "parameter_id": "peak_shaving_max_export_power_w",
+                        "address": 0x1132, "raw_words": words[2:],
+                        "value": int(threshold_2_w), "unit": "W", "scale": 1,
+                        "data_type": "U32", "word_order": "high_first",
+                        "semantic_status": "documented_unverified"}}},
+             "success"),
+        ])
+    finally:
+        store.close()
+
+
 def _seed_remote_on_off(production, device_id, value, *, at=None):
     at = at or datetime.now(timezone.utc)
     store = Store(production)
@@ -5157,6 +5214,226 @@ def test_unresolved_session_snapshot_survives_simulated_service_interruption(tmp
     reconciled = recovered.reconcile_restored_session(home.id)
     assert reconciled["request_status"] == "success", reconciled
     assert reconciled["restoration_verified"] is True
+    assert recovered.end_session(home.id)["request_status"] == "success"
+
+
+def test_reconcile_requires_fresh_verification_of_audit_derived_feed_in_family(
+        tmp_path):
+    from ari_sofar.command import recovery as recovery_module
+    from ari_sofar.control.interactive import InteractiveControlManager
+
+    app, home, lab, production = _make_physical_service(tmp_path)
+    _seed_zero_schedule(production, home.id)
+    _seed_feed_in_evidence(production, home.id, 0, 0)
+    runtime = app[RUNTIME]
+    manager = runtime.interactive_control
+    runtime.ownership = DummyOwnership()
+    runtime.controls[home.id] = RecordingAcquisitionControl()
+    started = manager.request_session(
+        home.id, {"operator": "test-op", "experiment_id": "reconcile-feed"})
+    assert started["request_status"] == "success", started
+    session_id = started["session"]["session_id"]
+    audit_session_id = started["session"]["audit_session_id"]
+    capture_path = (production.parent / "control-recovery-snapshots" /
+                    (session_id + ".json"))
+    assert capture_path.is_file()
+
+    audit = ControlAuditStore(tmp_path / "ari-sofar-control-audit.sqlite")
+    try:
+        audit.record_physical_event(
+            audit_session_id, "physical_command_attempt_prepared", {
+                "action": "apply", "request_id": "feed-attempt-1",
+                "command": {
+                    "command_type": "prepare_ac_feed_in_limit_block",
+                    "register_address": 0x1023, "register_width": 2,
+                    "firmware": "V120005", "device_id": "inverter_home"},
+                "physical_transmission": False,
+                "execution_classification":
+                    "physical_inverter_commissioning"})
+        audit.record_physical_command(
+            audit_session_id,
+            command={
+                "command_id": "feed-cmd-1",
+                "command_type": "prepare_ac_feed_in_limit_block",
+                "device_id": "inverter_home", "firmware": "V120005",
+                "register_address": 0x1023, "register_width": 2},
+            readback={"register_address": 0x1023, "register_width": 2,
+                      "decoded": {"feed_in_limitation_mode": 1,
+                                  "feed_in_power_limit_w": 200},
+                      "match": True},
+            physical_transmission=True)
+        audit.record_physical_event(
+            audit_session_id, "physical_command_completed", {
+                "action": "apply", "request_id": "feed-attempt-1",
+                "status": "PHYSICAL_WRITE_ACKNOWLEDGED_AND_READBACK_VERIFIED",
+                "physical_transmission": True, "write_acknowledged": True,
+                "outcome_unknown": False,
+                "readback": {"register_address": 0x1023,
+                             "register_width": 2,
+                             "decoded": {"feed_in_limitation_mode": 1,
+                                         "feed_in_power_limit_w": 200},
+                             "match": True},
+                "execution_classification":
+                    "physical_inverter_commissioning"})
+        obligations = recovery_module.derive_restoration_obligations_from_audit(
+            recovery_module.load_capture(capture_path), audit)
+        assert "feed_in_limit" in obligations["families"]
+        assert "feed_in_limit" in obligations["family_evidence_at"]
+        assert obligations["uncertain_writes"] == []
+    finally:
+        audit.close()
+
+    # Simulate the historical crash window before the mutable capture flag
+    # was persisted: audit evidence still proves feed-in was changed.
+    raw_capture = json.loads(capture_path.read_text())
+    raw_capture.pop("capture_sha256", None)
+    raw_capture["feed_in_limit_used"] = False
+    raw_capture["capture_sha256"] = recovery_module._digest(raw_capture)
+    capture_path.write_text(json.dumps(raw_capture, sort_keys=True, indent=2) + "\n")
+    capture_path.chmod(0o600)
+
+    recovered = InteractiveControlManager(runtime)
+    recovered_session = recovered.state(home.id)["session"]
+    assert recovered_session["feed_in_limit_used"] is True
+    assert "feed_in_limit" in recovered_session["restoration_obligations"]
+    assert "feed_in_limit" in recovered_session[
+        "restoration_obligation_evidence_at"]
+
+    # Fresh schedule/mode evidence only; feed-in evidence still predates the
+    # audited attempt, so reconciliation must remain unresolved.
+    _seed_zero_schedule(production, home.id)
+    _seed_energy_storage_mode(production, home.id, 0)
+    result = recovered.reconcile_restored_session(home.id)
+    assert result["request_status"] == "failure", result
+    assert result["error_category"] == "physical_original_not_verified"
+    assert result["family"] == "feed_in_limit"
+    assert result["reason"] == "evidence_predates_audit_attempt"
+    assert recovered.end_session(home.id)["request_status"] == "failure"
+
+    # Fresh evidence still showing the changed value must also be rejected.
+    now = datetime.now(timezone.utc) + timedelta(milliseconds=5)
+    _seed_feed_in_evidence(production, home.id, 1, 200, at=now)
+    result = recovered.reconcile_restored_session(home.id)
+    assert result["request_status"] == "failure", result
+    assert result["family"] == "feed_in_limit"
+    assert result["reason"] == "value_mismatch"
+    assert result["actual"] == 1
+    assert result["expected"] == 0
+
+    # Fresh evidence proving the captured original resolves all families and
+    # clears uncertainty only after every applicable family is verified.
+    _seed_feed_in_evidence(
+        production, home.id, 0, 0,
+        at=now + timedelta(milliseconds=5))
+    result = recovered.reconcile_restored_session(home.id)
+    assert result["request_status"] == "success", result
+    assert result["restoration_verified"] is True
+    assert "feed_in_limit" in result["verified_families"]
+    assert recovered.end_session(home.id)["request_status"] == "success"
+
+
+def test_reconcile_verifies_all_audit_obligated_optional_families(tmp_path):
+    from ari_sofar.command.unbalanced_support import (
+        encode_peak_shaving_block,
+    )
+    from ari_sofar.control.interactive import InteractiveControlManager
+
+    app, home, lab, production = _make_physical_service(tmp_path)
+    _seed_zero_schedule(production, home.id)
+    _seed_remote_on_off(production, home.id, 1)
+    _seed_peak_shaving_evidence(production, home.id, 100, 200)
+    runtime = app[RUNTIME]
+    manager = runtime.interactive_control
+    runtime.ownership = DummyOwnership()
+    runtime.controls[home.id] = RecordingAcquisitionControl()
+    started = manager.request_session(
+        home.id, {"operator": "test-op", "experiment_id": "reconcile-all"})
+    assert started["request_status"] == "success", started
+    audit_session_id = started["session"]["audit_session_id"]
+    assert started["session"]["original_values"]["remote_on_off"] == 1
+    assert started["session"]["original_values"]["unbalanced_support"] == 1
+    assert started["session"]["original_values"][
+        "peak_shaving_threshold_1_w"] == 100
+    assert started["session"]["original_values"][
+        "peak_shaving_threshold_2_w"] == 200
+
+    audit = ControlAuditStore(tmp_path / "ari-sofar-control-audit.sqlite")
+    try:
+        audit.record_physical_command(
+            audit_session_id,
+            command={"command_id": "roo-family",
+                     "command_type": "prepare_remote_on_off_control",
+                     "device_id": "inverter_home", "firmware": "V120005",
+                     "register_address": 0x1104, "register_width": 1},
+            readback={"register_address": 0x1104, "register_width": 1,
+                      "value": 0, "raw_words": [0], "match": True},
+            physical_transmission=True)
+        audit.record_physical_command(
+            audit_session_id,
+            command={"command_id": "peak-family",
+                     "command_type": "prepare_peak_shaving_thresholds_block",
+                     "device_id": "inverter_home", "firmware": "V120005",
+                     "register_address": 0x1130, "register_width": 4},
+            readback={
+                "register_address": 0x1130, "register_width": 4,
+                "value": {"peak_shaving_threshold_1_w": 300,
+                          "peak_shaving_threshold_2_w": 400},
+                "decoded": {"peak_shaving_threshold_1_w": 300,
+                            "peak_shaving_threshold_2_w": 400},
+                "raw_words": encode_peak_shaving_block(
+                    {"peak_shaving_threshold_1_w": 300,
+                     "peak_shaving_threshold_2_w": 400}),
+                "match": True},
+            physical_transmission=True)
+        audit.record_physical_command(
+            audit_session_id,
+            command={"command_id": "unbalanced-family",
+                     "command_type": "prepare_unbalanced_support_mode",
+                     "device_id": "inverter_home", "firmware": "V120005",
+                     "register_address": 0x1038, "register_width": 1},
+            readback={"register_address": 0x1038, "register_width": 1,
+                      "value": 0, "raw_words": [0], "match": True},
+            physical_transmission=True)
+    finally:
+        audit.close()
+
+    recovered = InteractiveControlManager(runtime)
+    session = recovered.state(home.id)["session"]
+    assert set(session["restoration_obligations"]) >= {
+        "remote_on_off", "peak_shaving_thresholds", "unbalanced_support"}
+    assert session["current_verified_values"]["remote_on_off"] == 0
+    assert session["current_verified_values"][
+        "peak_shaving_threshold_1_w"] == 300
+    assert session["current_verified_values"]["unbalanced_support"] == 0
+
+    # Fresh core evidence, plus fresh original evidence for remote on/off and
+    # unbalanced support, while Peak still reads the changed thresholds.
+    _seed_zero_schedule(production, home.id)
+    _seed_energy_storage_mode(production, home.id, 0)
+    assert recovered._persist_verified_remote_on_off_readback(
+        home, [1])["persisted"] is True
+    assert recovered._persist_verified_unbalanced_support_readback(
+        home, [1])["persisted"] is True
+    assert recovered._persist_verified_peak_shaving_readback(
+        home, encode_peak_shaving_block(
+            {"peak_shaving_threshold_1_w": 300,
+             "peak_shaving_threshold_2_w": 400}))["persisted"] is True
+    refused = recovered.reconcile_restored_session(home.id)
+    assert refused["request_status"] == "failure", refused
+    assert refused["family"] == "peak_shaving_thresholds"
+    assert refused["reason"] == "value_mismatch"
+    assert refused["parameter"] == "peak_shaving_threshold_1_w"
+    assert recovered.end_session(home.id)["request_status"] == "failure"
+
+    # Fresh original Peak readback resolves the final remaining family.
+    assert recovered._persist_verified_peak_shaving_readback(
+        home, encode_peak_shaving_block(
+            {"peak_shaving_threshold_1_w": 100,
+             "peak_shaving_threshold_2_w": 200}))["persisted"] is True
+    reconciled = recovered.reconcile_restored_session(home.id)
+    assert reconciled["request_status"] == "success", reconciled
+    assert {"remote_on_off", "peak_shaving_thresholds",
+            "unbalanced_support"} <= set(reconciled["verified_families"])
     assert recovered.end_session(home.id)["request_status"] == "success"
 
 

@@ -4000,7 +4000,8 @@ class InteractiveControlManager:
         A recovered session never authorizes experimental Apply. Readback-based
         reconciliation is mandatory before it can be finished.
         """
-        from ari_sofar.command.recovery import derive_verified_from_audit, load_capture
+        from ari_sofar.command.recovery import (
+            derive_restoration_obligations_from_audit, load_capture)
         audit_path = _control_audit_path(self.runtime)
         if not audit_path.is_file():
             return
@@ -4018,7 +4019,10 @@ class InteractiveControlManager:
                     raise ValueError("Multiple unresolved sessions for one device")
                 original = dict(capture["original_values"])
                 physical_commands = store.physical_commands(capture["audit_session_id"])
-                verified = derive_verified_from_audit(capture, store)
+                obligations = derive_restoration_obligations_from_audit(
+                    capture, store)
+                verified = dict(obligations["verified"])
+                obligated_families = set(obligations["families"])
                 session = {
                     "session_id": capture["session_id"],
                     "audit_session_id": capture["audit_session_id"],
@@ -4047,11 +4051,24 @@ class InteractiveControlManager:
                             for field in REMOTE_POWER_KEYS}},
                     "original_ac_power_regulation": {
                         key: original.get(key) for key in AC_PROPOSAL_KEYS},
-                    "feed_in_limit_used": bool(capture.get("feed_in_limit_used")),
-                    "remote_on_off_used": bool(capture.get("remote_on_off_used")),
+                    "feed_in_limit_used": bool(
+                        capture.get("feed_in_limit_used") or
+                        "feed_in_limit" in obligated_families),
+                    "remote_on_off_used": bool(
+                        capture.get("remote_on_off_used") or
+                        "remote_on_off" in obligated_families),
                     "peak_shaving_thresholds_used": bool(
-                        capture.get("peak_shaving_thresholds_used")),
-                    "extended_schedule_used": bool(capture.get("extended_schedule_used")),
+                        capture.get("peak_shaving_thresholds_used") or
+                        "peak_shaving_thresholds" in obligated_families),
+                    "extended_schedule_used": bool(
+                        capture.get("extended_schedule_used") or
+                        "passive_schedule_extended" in obligated_families),
+                    "unbalanced_support_used": bool(
+                        capture.get("unbalanced_support_used") or
+                        "unbalanced_support" in obligated_families),
+                    "restoration_obligations": sorted(obligated_families),
+                    "restoration_obligation_evidence_at": dict(
+                        obligations.get("family_evidence_at") or {}),
                     "peak_shaving_persistent_configuration_accepted": bool(
                         capture.get("peak_shaving_persistent_configuration_accepted")),
                     "peak_shaving_persistent_retention_selected": bool(
@@ -4080,7 +4097,10 @@ class InteractiveControlManager:
                                   "exclusive_control_ownership": False},
                     "recovery_capture_path": str(path),
                     "recovery_requires_reconciliation": True,
-                    "uncertain_physical_writes": [],
+                    "uncertain_physical_writes": [
+                        dict(item) for item in
+                        (obligations.get("uncertain_writes") or [])
+                        if isinstance(item, Mapping)],
                 }
                 self._sessions[capture["device_id"]] = session
         finally:
@@ -7053,6 +7073,12 @@ class InteractiveControlManager:
             "peak_restoration_classification": session.get(
                 "peak_restoration_classification"),
             "extended_schedule_used": bool(session.get("extended_schedule_used")),
+            "unbalanced_support_used": bool(
+                session.get("unbalanced_support_used")),
+            "restoration_obligations": list(
+                session.get("restoration_obligations") or []),
+            "restoration_obligation_evidence_at": dict(
+                session.get("restoration_obligation_evidence_at") or {}),
             "snapshot_complete": bool(session.get("snapshot_complete")),
             "snapshot_integrity_sha256": session.get("snapshot_integrity_sha256"),
             "physical_snapshot": session.get("physical_snapshot"),
@@ -10092,6 +10118,77 @@ class InteractiveControlManager:
         finally:
             store.close()
 
+    def _persist_verified_unbalanced_support_readback(
+            self, device, readback_words: Sequence[int]) -> dict[str, Any]:
+        """Persist immediate gateway FC03 readback of 0x1038 as evidence."""
+        words = [int(word) for word in readback_words]
+        if len(words) != COMMAND_REGISTER_WIDTH:
+            return {"persisted": False,
+                    "error": "unbalanced_support_readback_requires_one_word"}
+        if isinstance(words[0], bool) or words[0] not in COMMAND_ALLOWED_VALUES:
+            return {"persisted": False,
+                    "error": f"unbalanced_support_readback_invalid:{words[0]}"}
+        value = int(words[0])
+        observed = datetime.now(timezone.utc)
+        snapshot_id = str(uuid.uuid4())
+        key = "unbalanced_support"
+        try:
+            from ari_sofar.measurements import BlockResult
+            from ari_sofar.storage import Store
+        except Exception as exc:  # pragma: no cover - import safety
+            return {"persisted": False, "error": f"{type(exc).__name__}: {exc}"}
+        store = Store(self.runtime.queries.path)
+        try:
+            store.begin_auxiliary(
+                snapshot_id, device.id, "physical_command_verified_readback",
+                observed.isoformat(), "sofar_g3_aux_122_research",
+                "physical-command-readback-v1",
+                "ari-sofar-physical-command-readback/1.0.0",
+                compatibility_status="documented_unverified", status="in_progress")
+            block = BlockResult(
+                name=key, address=COMMAND_REGISTER_ADDRESS,
+                count=COMMAND_REGISTER_WIDTH,
+                request_started_at=observed, response_received_at=observed,
+                latency_ms=None, raw=(value,), outcome="success")
+            block_id = store.add_auxiliary_block(snapshot_id, key, block)
+            payload = {
+                "block": key, "device_id": device.id,
+                "address": COMMAND_REGISTER_ADDRESS,
+                "count": COMMAND_REGISTER_WIDTH, "function_code": 3,
+                "raw_words": [value], "value": value,
+                "fields": {key: {
+                    "parameter_id": key, "address": COMMAND_REGISTER_ADDRESS,
+                    "word_offset": 0, "word_count": 1, "raw_words": [value],
+                    "decoded_candidate": value, "value": value,
+                    "unit": "mode", "scale": 1, "data_type": "U16",
+                    "access": "R",
+                    "definition_source": ("Immediate gateway FC03 readback after "
+                                          "verified physical command"),
+                    "firmware_applicability": (
+                        f"{_device_firmware(device)}/"
+                        f"{_device_protocol_version(device)}"),
+                    "semantic_status": "documented_unverified",
+                }},
+            }
+            store.add_auxiliary_value(
+                block_id, payload, "mode", "physical_command_readback",
+                "documented_unverified",
+                "gateway immediate FC03 readback after FC16 verified write",
+                "ari-sofar-physical-command-readback/1.0.0")
+            store.finish_auxiliary(snapshot_id, observed.isoformat(), status="completed")
+            return {"persisted": True, "snapshot_id": snapshot_id,
+                    "observed_at": observed.isoformat(), "raw_words": words,
+                    "decoded": {key: value}}
+        except Exception as exc:
+            try:
+                store.finish_auxiliary(snapshot_id, iso_now(), status="failed")
+            except Exception:
+                pass
+            return {"persisted": False,
+                    "error": f"{type(exc).__name__}: {exc}"}
+        finally:
+            store.close()
+
     def _execute_physical_command_body(
         self, device, session, authorization, *, proposed_value,
         action: str, changes: Mapping[str, Any], review=None,
@@ -11375,6 +11472,10 @@ class InteractiveControlManager:
                 self._persist_verified_operating_mode_readback(
                     device, readback_words,
                     observed_at=readback["observed_at"])
+        elif register == COMMAND_REGISTER_ADDRESS:
+            persisted_readback = \
+                self._persist_verified_unbalanced_support_readback(
+                    device, readback_words)
         # Update current verified state only after readback matches.
         updated_verified = dict(current_verified)
         if is_block:
@@ -13714,7 +13815,7 @@ class InteractiveControlManager:
         }
 
     def reconcile_restored_session(self, device_id: str) -> dict[str, Any]:
-        """Read-only confirmation after externally verified emergency restoration."""
+        """Fresh read-only confirmation of every applicable restoration family."""
         with progress.command_lock(self._command_lock):
             with self._lock:
                 try:
@@ -13731,94 +13832,248 @@ class InteractiveControlManager:
                 return {"request_status": "failure",
                         "error_category": "acquisition_unavailable"}
             spec = COMMAND_PREFLIGHT_ACQUISITION[OPERATING_MODE_REGISTER_ADDRESS]
+            refresh_plans = list(spec["diagnostics_plans"])
+            refresh_blocks = {
+                name: list(blocks)
+                for name, blocks in (spec.get("diagnostic_blocks") or {}).items()}
+            if _session_uses_remote_on_off(session):
+                if "remote_on_off" not in refresh_plans:
+                    refresh_plans.append("remote_on_off")
+            if (_session_uses_peak_shaving_thresholds(session) and
+                    not _session_peak_shaving_class_b(session)):
+                if "tou_timed_peak" not in refresh_plans:
+                    refresh_plans.append("tou_timed_peak")
+                refresh_blocks.setdefault("tou_timed_peak", [])
+                if "peak_shaving_thresholds" not in refresh_blocks["tou_timed_peak"]:
+                    refresh_blocks["tou_timed_peak"].append(
+                        "peak_shaving_thresholds")
             progress.stage("Refreshing required measurements")
             refreshed = self._request_control_acquisition(
                 control, reason="reconcile:restored_original",
-                diagnostics_plans=spec["diagnostics_plans"],
-                diagnostic_blocks=spec["diagnostic_blocks"])
+                diagnostics_plans=tuple(refresh_plans),
+                diagnostic_blocks=refresh_blocks)
             if not refreshed.get("completed"):
                 return {"request_status": "failure",
                         "error_category": "physical_readback_refresh_incomplete",
                         "acquisition": refreshed}
             evidence = read_persisted_control_evidence(
                 self.runtime.queries.path, device.id)
+            config = evidence.get("configuration_readback") or {}
             records = _actual_records(evidence)
+            ac_records = _ac_records(evidence)
             original = session["original"]
-            names = ("energy_storage_mode", "timeout_s", "timeout_action",
-                     *PASSIVE_SCHEDULE_FIELDS)
-            observed = {}
-            for name in names:
-                record = records.get(name)
-                age = ((datetime.now(timezone.utc) -
-                        parse_timestamp(record["observed_at"])).total_seconds()
-                       if isinstance(record, Mapping) and
-                       parse_timestamp(record.get("observed_at")) else None)
-                value = _actual_int(record)
-                raw = record.get("raw_words") if isinstance(record, Mapping) else None
-                expected_raw = session["original_raw_words"].get(name)
-                if (age is None or age < -1.0 or age > 60.0 or
-                        value != original.get(name) or
-                        (expected_raw is not None and
-                         list(raw or []) != list(expected_raw))):
-                    return {"request_status": "failure",
-                            "error_category": "physical_original_not_verified",
-                            "parameter": name, "actual": value,
-                            "expected": original.get(name), "age_s": age,
-                            "raw_words_match": raw == expected_raw}
+            obligation_at = dict(
+                session.get("restoration_obligation_evidence_at") or {})
+            observed: dict[str, dict[str, Any]] = {}
+            verified_families: list[str] = []
+            now_dt = datetime.now(timezone.utc)
+
+            def failure(family, name, *, reason, expected, actual=None,
+                        record=None, raw=None, observed_at=None, age=None,
+                        raw_expected=None):
+                return {
+                    "request_status": "failure",
+                    "error_category": "physical_original_not_verified",
+                    "family": family,
+                    "parameter": name,
+                    "actual": actual,
+                    "expected": expected,
+                    "reason": reason,
+                    "age_s": age,
+                    "observed_at": observed_at,
+                    "required_observed_after": obligation_at.get(family),
+                    "raw_words_match": (
+                        raw == raw_expected if raw_expected is not None else None),
+                    "evidence_present": bool(record),
+                    "snapshot_sha256": session.get("snapshot_integrity_sha256"),
+                    "physical_transmission": False,
+                    "no_automatic_retry": True,
+                    "message": (
+                        "Fresh read-only verification did not prove the "
+                        "captured original for this restoration register family; "
+                        "restoration remains unresolved."),
+                    "state": self.state(device_id),
+                }
+
+            def check_record(family, name, record, expected_value,
+                             expected_raw, *, actual_value=None):
+                if expected_value is None:
+                    return failure(family, name, reason="missing_captured_original",
+                                   expected=None, record=record)
+                if not isinstance(record, Mapping) or not record:
+                    return failure(family, name, reason="missing_evidence",
+                                   expected=expected_value)
+                observed_at = record.get("observed_at")
+                parsed_at = parse_timestamp(observed_at)
+                age = ((now_dt - parsed_at).total_seconds()
+                       if parsed_at is not None else None)
+                if parsed_at is None or age is None or age < -1.0 or age > 60.0:
+                    return failure(family, name, reason="missing_or_stale_evidence",
+                                   expected=expected_value,
+                                   record=record,
+                                   observed_at=observed_at, age=age)
+                required_after = obligation_at.get(family)
+                required_dt = (parse_timestamp(required_after)
+                               if required_after else None)
+                if required_dt is not None and parsed_at < required_dt:
+                    return failure(
+                        family, name, reason="evidence_predates_audit_attempt",
+                        expected=expected_value, record=record,
+                        observed_at=observed_at, age=age)
+                actual = (_actual_int(record) if actual_value is None
+                          else actual_value)
+                raw = (record.get("raw_words")
+                       if isinstance(record, Mapping) else None)
+                if actual != expected_value:
+                    return failure(family, name, reason="value_mismatch",
+                                   expected=expected_value, actual=actual,
+                                   record=record, raw=raw, observed_at=observed_at,
+                                   age=age, raw_expected=expected_raw)
+                if expected_raw is not None and list(raw or []) != list(expected_raw):
+                    return failure(family, name, reason="raw_words_mismatch",
+                                   expected=expected_value, actual=actual,
+                                   record=record, raw=raw, observed_at=observed_at,
+                                   age=age, raw_expected=expected_raw)
                 observed[name] = {
-                    "value": value, "observed_at": record["observed_at"],
-                    "raw_words": record.get("raw_words")}
+                    "value": actual,
+                    "observed_at": observed_at,
+                    "raw_words": raw,
+                    "family": family,
+                }
+                return None
+
+            schedule_fields = (
+                PASSIVE_EXTENDED_FIELDS if
+                _session_uses_extended_schedule(session)
+                else PASSIVE_SCHEDULE_FIELDS)
+            extended_schedule = _session_uses_extended_schedule(session)
+            schedule_family = ("passive_schedule_extended"
+                               if extended_schedule else "passive_schedule")
+            core_names = ("energy_storage_mode", "timeout_s", "timeout_action",
+                          *schedule_fields)
+            for name in core_names:
+                family = ("operating_mode" if name == "energy_storage_mode"
+                          else schedule_family)
+                error = check_record(
+                    family, name, records.get(name), original.get(name),
+                    session["original_raw_words"].get(name))
+                if error is not None:
+                    return error
+            verified_families.append("operating_mode")
+            verified_families.append(schedule_family)
+
             remote_expected = _session_original_remote_power(session)
             if remote_expected is not None:
-                config = evidence.get("configuration_readback") or {}
+                remote_actual = remote_power_values_from_config(config)
                 for name in REMOTE_POWER_KEYS:
                     record = config.get(REMOTE_POWER_EVIDENCE_KEYS[name])
-                    observed_at = (record.get("observed_at")
-                                   if isinstance(record, Mapping) else None)
-                    parsed_at = parse_timestamp(observed_at)
-                    age = ((datetime.now(timezone.utc) - parsed_at).total_seconds()
-                           if parsed_at is not None else None)
-                    actual_values = remote_power_values_from_config(config)
-                    value = actual_values.get(name)
-                    raw = record.get("raw_words") if isinstance(record, Mapping) else None
-                    expected_raw = session["original_raw_words"].get(name)
-                    if (age is None or age < -1.0 or age > 60.0 or
-                            value != remote_expected.get(name) or
-                            (expected_raw is not None and
-                             list(raw or []) != list(expected_raw))):
-                        return {"request_status": "failure",
-                                "error_category": "physical_original_not_verified",
-                                "parameter": name, "actual": value,
-                                "expected": remote_expected.get(name),
-                                "age_s": age,
-                                "raw_words_match": raw == expected_raw}
-                    observed[name] = {
-                        "value": value, "observed_at": observed_at,
-                        "raw_words": raw}
+                    error = check_record(
+                        "remote_power_block", name, record,
+                        remote_expected.get(name),
+                        session["original_raw_words"].get(name),
+                        actual_value=remote_actual.get(name))
+                    if error is not None:
+                        return error
+                verified_families.append("remote_power_block")
+
+            if _session_uses_feed_in_limit(session):
+                feed_actual = feed_in_limit_values_from_config(config)
+                for name in FEED_IN_LIMIT_FIELDS:
+                    error = check_record(
+                        "feed_in_limit", name, ac_records.get(name),
+                        original.get(name),
+                        session["original_raw_words"].get(name),
+                        actual_value=feed_actual.get(name))
+                    if error is not None:
+                        return error
+                verified_families.append("feed_in_limit")
+
+            if _session_uses_remote_on_off(session):
+                record = (config.get(REMOTE_ON_OFF_FIELD) or
+                          config.get("remote_on_off_control"))
+                actual = remote_on_off_value_from_config(config)
+                error = check_record(
+                    "remote_on_off", REMOTE_ON_OFF_FIELD, record,
+                    original.get(REMOTE_ON_OFF_FIELD),
+                    session["original_raw_words"].get(REMOTE_ON_OFF_FIELD),
+                    actual_value=actual)
+                if error is not None:
+                    return error
+                verified_families.append("remote_on_off")
+
+            retained_peak: dict[str, int] = {}
+            if _session_uses_peak_shaving_thresholds(session):
+                if _session_peak_shaving_class_b(session):
+                    prior = session.get("current_verified") or {}
+                    retained_peak = {
+                        field: prior.get(field) for field in PEAK_SHAVING_KEYS
+                        if isinstance(prior.get(field), int) and
+                        not isinstance(prior.get(field), bool)}
+                    if not peak_shaving_values_in_manufacturer_range(retained_peak):
+                        return failure(
+                            "peak_shaving_thresholds",
+                            "peak_shaving_thresholds",
+                            reason="retained_thresholds_not_established",
+                            expected=dict(retained_peak))
+                    expected_peak = dict(retained_peak)
+                else:
+                    expected_peak = {
+                        field: original.get(field)
+                        for field in PEAK_SHAVING_KEYS}
+                    if not peak_shaving_values_in_manufacturer_range(expected_peak):
+                        return failure(
+                            "peak_shaving_thresholds",
+                            "peak_shaving_thresholds",
+                            reason="original_thresholds_not_restorable",
+                            expected=expected_peak)
+                peak_actual = peak_shaving_values_from_config(config)
+                for field in PEAK_SHAVING_KEYS:
+                    expected_value = expected_peak[field]
+                    expected_raw = session["original_raw_words"].get(field)
+                    if (_session_peak_shaving_class_b(session) or
+                            expected_raw is None):
+                        expected_raw = [
+                            (int(expected_value) >> 16) & 0xFFFF,
+                            int(expected_value) & 0xFFFF]
+                    error = check_record(
+                        "peak_shaving_thresholds", field, config.get(field),
+                        expected_value, expected_raw,
+                        actual_value=peak_actual.get(field))
+                    if error is not None:
+                        return error
+                verified_families.append("peak_shaving_thresholds")
+
+            if _session_uses_unbalanced(session):
+                error = check_record(
+                    "unbalanced_support", "unbalanced_support",
+                    ac_records.get("unbalanced_support"),
+                    original.get("unbalanced_support"),
+                    session["original_raw_words"].get("unbalanced_support"))
+                if error is not None:
+                    return error
+                verified_families.append("unbalanced_support")
+
             self._physical_audit_event(session, "physical_recovery_original_reconciled", {
                 "observed": observed,
+                "verified_families": sorted(set(verified_families)),
                 "snapshot_sha256": session["snapshot_integrity_sha256"],
                 "physical_transmission": False,
-                "summary": "Worker FC03 readbacks equal immutable captured originals",
+                "summary": ("Fresh worker FC03 readbacks equal immutable "
+                            "captured originals for all applicable register families"),
             })
-            retained_peak = {}
-            if _session_peak_shaving_class_b(session):
-                prior = session.get("current_verified") or {}
-                retained_peak = {
-                    field: prior.get(field) for field in PEAK_SHAVING_KEYS
-                    if isinstance(prior.get(field), int) and
-                    not isinstance(prior.get(field), bool)}
             with self._lock:
                 updated = dict(original)
                 updated.update(retained_peak)
                 session["current_verified"] = updated
                 session["current_verified_at"] = iso_now()
+                session["uncertain_physical_writes"] = []
                 session["recovery_requires_reconciliation"] = False
                 session["status"] = (
                     "recovered_original_mode_persistent_thresholds_retained"
                     if retained_peak else "recovered_original_verified")
             return {"request_status": "success",
                     "restoration_verified": True,
+                    "verified_families": sorted(set(verified_families)),
                     "persistent_thresholds_retained": bool(retained_peak),
                     "retained_threshold_values": retained_peak or None,
                     "physical_transmission": False,

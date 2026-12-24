@@ -904,6 +904,397 @@ def test_standalone_feed_in_limit_restoration_recovery(tmp_path, monkeypatch):
     assert registers[0x1110] == [0]
 
 
+def test_audit_derived_obligation_restores_feed_in_without_capture_flag(
+        tmp_path, monkeypatch):
+    from ari_sofar.command.unbalanced_support import (
+        decode_feed_in_limit_block, encode_feed_in_limit_block,
+    )
+    from ari_sofar.ems.simulator import encode_passive_setpoints
+    original_feed = {"feed_in_limitation_mode": 0,
+                     "feed_in_power_limit_w": 0}
+    changed_feed = {"feed_in_limitation_mode": 1,
+                    "feed_in_power_limit_w": 200}
+    original = {"energy_storage_mode": 0, "gdes_w": 0, "blo_w": 0,
+                "bup_w": 0, **original_feed}
+    snapshot = build_physical_snapshot_from_readback({
+        "energy_storage_mode": 0, "timeout_s": 0, "timeout_action": 0,
+        "gdes_w": 0, "blo_w": 0, "bup_w": 0,
+        "raw_words": {0x1110: [0], 0x1184: [0, 0], 0x1187: [0] * 6}})
+    payload = {
+        "contract": "ari_restoration_recovery_snapshot_v1",
+        "session_id": "session-audit-feed-1",
+        "audit_session_id": "audit-audit-feed-1",
+        "device_id": "inverter_home",
+        "snapshot_integrity_sha256": snapshot["integrity_sha256"],
+        # Deliberately stale/missing mutable capture flag: the immutable audit
+        # row below is the authoritative evidence of the feed-in attempt.
+        "feed_in_limit_used": False,
+        "original_values": original,
+        "original_raw_words": {},
+        "original_observed_at": {},
+        "current_verified_values": dict(original),
+        "physical_snapshot": snapshot,
+    }
+    payload["capture_sha256"] = recovery._digest(payload)
+    capture_path = tmp_path / "captured-audit-feed.json"
+    recovery._atomic_new(capture_path, payload)
+    capture = recovery.load_capture(capture_path)
+
+    token = tmp_path / "token"
+    token.write_text("synthetic-token\n")
+    token.chmod(0o600)
+    template = tmp_path / "template.json"
+    recovery._atomic_new(template, {
+        "gateway_address": "127.0.0.1", "gateway_port": 18080,
+        "gateway_channel": "inverter_1",
+        "expected_serial_path": "/dev/serial/by-id/usb-SYNTHETIC",
+        "command_token_file": str(token)})
+    old_auth_path = tmp_path / "restoration-auth-without-audit.json"
+    old_auth = recovery.prepare_authorization(
+        capture, template_path=template, authorization_path=old_auth_path,
+        operator="owner", operator_on_site=True,
+        independent_shutdown_ready=True, explicit_write_authorization=True)
+    assert old_auth.max_commands == 2
+    assert all(scope.kind != "feed_in_limit"
+               for scope in old_auth.command_scopes)
+
+    audit = tmp_path / "control-audit-feed-flag.sqlite"
+    store = ControlAuditStore(audit)
+    sid = store.begin_session(device_id="inverter_home", firmware="V120005",
+                              operator="owner",
+                              started_at=datetime.now(timezone.utc).isoformat())
+    store.db.execute("UPDATE control_sessions SET session_id=? WHERE session_id=?",
+                     (capture["audit_session_id"], sid))
+    store.db.commit()
+    store.record_physical_event(
+        capture["audit_session_id"], "physical_command_attempt_prepared", {
+            "action": "apply", "request_id": "feed-request-1",
+            "command": {
+                "command_type": "prepare_ac_feed_in_limit_block",
+                "register_address": 0x1023, "register_width": 2,
+                "device_id": "inverter_home", "firmware": "V120005"},
+            "physical_transmission": False,
+            "execution_classification": "physical_inverter_commissioning"})
+    store.record_physical_command(
+        capture["audit_session_id"],
+        command={"command_id": "feed-audit-cmd-1",
+                 "command_type": "prepare_ac_feed_in_limit_block",
+                 "device_id": "inverter_home", "firmware": "V120005",
+                 "register_address": 0x1023, "register_width": 2},
+        readback={"register_address": 0x1023, "register_width": 2,
+                  "decoded": changed_feed, "match": True,
+                  "raw_words": encode_feed_in_limit_block(changed_feed)},
+        physical_transmission=True)
+    store.record_physical_event(
+        capture["audit_session_id"], "physical_command_completed", {
+            "action": "apply", "request_id": "feed-request-1",
+            "status": "PHYSICAL_WRITE_ACKNOWLEDGED_AND_READBACK_VERIFIED",
+            "physical_transmission": True, "write_acknowledged": True,
+            "outcome_unknown": False,
+            "readback": {"register_address": 0x1023,
+                         "register_width": 2,
+                         "decoded": changed_feed, "match": True},
+            "execution_classification": "physical_inverter_commissioning"})
+    obligations = recovery.derive_restoration_obligations_from_audit(
+        capture, store)
+    assert "feed_in_limit" in obligations["families"]
+    assert obligations["uncertain_writes"] == []
+    store.close()
+
+    new_auth_path = tmp_path / "restoration-auth-with-audit.json"
+    new_auth = recovery.prepare_authorization(
+        capture, template_path=template, authorization_path=new_auth_path,
+        operator="owner", operator_on_site=True,
+        independent_shutdown_ready=True, explicit_write_authorization=True,
+        audit_path=audit)
+    assert new_auth.max_commands == 3
+    assert "feed_in_limit" in {scope.kind for scope in new_auth.command_scopes}
+    assert new_auth.recovery_original == original
+
+    registers = {0x1187: encode_passive_setpoints(0, 0, 0), 0x1110: [0],
+                 0x1023: encode_feed_in_limit_block(changed_feed)}
+    actions = []
+    acquisition = {"requested": True, "actual": "online"}
+
+    def api(_base, method, path, body=None):
+        if path.endswith("/control"):
+            return {"session": {
+                "session_id": capture["session_id"],
+                "audit_session_id": capture["audit_session_id"],
+                "snapshot_integrity_sha256": capture["snapshot_integrity_sha256"],
+                "original_values": capture["original_values"]},
+                "physical_write_authorized": False}
+        if method == "PUT":
+            acquisition.update(requested=body["action"] == "resume",
+                               actual="online" if body["action"] == "resume"
+                               else "paused")
+            actions.append(body["action"])
+        return {**acquisition, "in_flight": 0}
+
+    class FeedClient:
+        def __init__(self, **_kwargs):
+            pass
+
+        def readback(self, *, register_address, register_width):
+            assert len(registers[register_address]) == register_width
+            return {"raw_words": registers[register_address][:]}
+
+        def write_words(self, words, *, register_address, register_width):
+            registers[register_address] = list(words)
+            return {"readback_raw_words": list(words),
+                    "readback_match": True, "request_id": "synthetic-audit-feed"}
+
+    monkeypatch.setattr(recovery, "_api", api)
+    monkeypatch.setattr(recovery, "PhysicalCommandClient",
+                        lambda **_kw: FeedClient())
+    # The pre-audit grant does not cover the audit-derived feed-in obligation.
+    with pytest.raises(recovery.RecoveryRefused, match="audit-derived"):
+        recovery.recover(
+            capture, base="http://127.0.0.1:8788",
+            authorization_path=old_auth_path, audit_path=audit,
+            journal_path=tmp_path / "attempt-old-auth.json",
+            preflight_check=lambda *_: None)
+    assert actions == [] and registers[0x1023] == encode_feed_in_limit_block(
+        changed_feed)
+
+    checked = []
+    assert recovery.recover(
+        capture, base="http://127.0.0.1:8788",
+        authorization_path=new_auth_path, audit_path=audit,
+        journal_path=tmp_path / "attempt-new-auth.json",
+        preflight_check=lambda address, *_: checked.append(address))
+    assert checked == [0x1023, 0x1187, 0x1110]
+    assert decode_feed_in_limit_block(registers[0x1023]) == original_feed
+    assert registers[0x1187] == [0] * 6
+    assert registers[0x1110] == [0]
+    assert not new_auth_path.exists()
+
+
+def test_audit_attempt_only_creates_uncertain_obligation_and_refuses_unknown_state(
+        tmp_path, monkeypatch):
+    from ari_sofar.command.unbalanced_support import encode_feed_in_limit_block
+    from ari_sofar.ems.simulator import encode_passive_setpoints
+    original = {"energy_storage_mode": 0, "gdes_w": 0, "blo_w": 0,
+                "bup_w": 0, "feed_in_limitation_mode": 0,
+                "feed_in_power_limit_w": 0}
+    snapshot = build_physical_snapshot_from_readback({
+        "energy_storage_mode": 0, "timeout_s": 0, "timeout_action": 0,
+        "gdes_w": 0, "blo_w": 0, "bup_w": 0,
+        "raw_words": {0x1110: [0], 0x1184: [0, 0], 0x1187: [0] * 6}})
+    payload = {
+        "contract": "ari_restoration_recovery_snapshot_v1",
+        "session_id": "session-attempt-only-1",
+        "audit_session_id": "audit-attempt-only-1",
+        "device_id": "inverter_home",
+        "snapshot_integrity_sha256": snapshot["integrity_sha256"],
+        "original_values": original,
+        "original_raw_words": {}, "original_observed_at": {},
+        "current_verified_values": dict(original),
+        "physical_snapshot": snapshot,
+    }
+    payload["capture_sha256"] = recovery._digest(payload)
+    capture_path = tmp_path / "captured-attempt-only.json"
+    recovery._atomic_new(capture_path, payload)
+    capture = recovery.load_capture(capture_path)
+    audit = tmp_path / "control-audit-attempt-only.sqlite"
+    store = ControlAuditStore(audit)
+    sid = store.begin_session(device_id="inverter_home", firmware="V120005",
+                              operator="owner")
+    store.db.execute("UPDATE control_sessions SET session_id=? WHERE session_id=?",
+                     (capture["audit_session_id"], sid))
+    store.db.commit()
+    store.record_physical_event(
+        capture["audit_session_id"], "physical_command_attempt_prepared", {
+            "action": "apply", "request_id": "crash-window-1",
+            "command": {
+                "command_type": "prepare_ac_feed_in_limit_block",
+                "register_address": 0x1023, "register_width": 2,
+                "device_id": "inverter_home", "firmware": "V120005"},
+            "physical_transmission": False,
+            "execution_classification": "physical_inverter_commissioning"})
+    obligations = recovery.derive_restoration_obligations_from_audit(
+        capture, store)
+    assert "feed_in_limit" in obligations["families"]
+    assert any(item.get("family") == "feed_in_limit" and
+               item.get("status") == "ATTEMPT_WITHOUT_COMPLETED_OUTCOME"
+               for item in obligations["uncertain_writes"])
+    store.close()
+
+    token = tmp_path / "token-attempt-only"
+    token.write_text("synthetic-token\n")
+    token.chmod(0o600)
+    template = tmp_path / "template-attempt-only.json"
+    recovery._atomic_new(template, {
+        "gateway_address": "127.0.0.1", "gateway_port": 18080,
+        "gateway_channel": "inverter_1",
+        "expected_serial_path": "/dev/serial/by-id/usb-SYNTHETIC",
+        "command_token_file": str(token)})
+    auth_path = tmp_path / "restoration-auth-attempt-only.json"
+    recovery.prepare_authorization(
+        capture, template_path=template, authorization_path=auth_path,
+        operator="owner", operator_on_site=True,
+        independent_shutdown_ready=True, explicit_write_authorization=True,
+        audit_path=audit)
+
+    # The audited attempt has no readback proof; if the device value differs
+    # from the captured original, recovery must refuse rather than guess.
+    registers = {0x1187: encode_passive_setpoints(0, 0, 0), 0x1110: [0],
+                 0x1023: encode_feed_in_limit_block(
+                     {"feed_in_limitation_mode": 1,
+                      "feed_in_power_limit_w": 200})}
+    actions = []
+    acquisition = {"requested": True, "actual": "online"}
+
+    def api(_base, method, path, body=None):
+        if path.endswith("/control"):
+            return {"session": {
+                "session_id": capture["session_id"],
+                "audit_session_id": capture["audit_session_id"],
+                "snapshot_integrity_sha256": capture["snapshot_integrity_sha256"],
+                "original_values": capture["original_values"]},
+                "physical_write_authorized": False}
+        if method == "PUT":
+            acquisition.update(requested=body["action"] == "resume",
+                               actual="online" if body["action"] == "resume"
+                               else "paused")
+            actions.append(body["action"])
+        return {**acquisition, "in_flight": 0}
+
+    class UnknownClient:
+        def __init__(self, **_kwargs):
+            self.writes = []
+
+        def readback(self, *, register_address, register_width):
+            return {"raw_words": registers[register_address][:]}
+
+        def write_words(self, words, *, register_address, register_width):
+            self.writes.append((register_address, list(words)))
+            return {"readback_raw_words": list(words),
+                    "readback_match": True, "request_id": "unexpected"}
+
+    client = UnknownClient()
+    monkeypatch.setattr(recovery, "_api", api)
+    monkeypatch.setattr(recovery, "PhysicalCommandClient",
+                        lambda **_kw: client)
+    with pytest.raises(recovery.RecoveryRefused,
+                       match="does not match verified state or original"):
+        recovery.recover(
+            capture, base="http://127.0.0.1:8788",
+            authorization_path=auth_path, audit_path=audit,
+            journal_path=tmp_path / "attempt-uncertain.json",
+            preflight_check=lambda *_: None)
+    assert client.writes == []
+    assert actions == ["pause", "resume"]
+    assert auth_path.exists()
+
+
+def test_standalone_unbalanced_support_restoration_recovery(
+        tmp_path, monkeypatch):
+    from ari_sofar.ems.simulator import encode_passive_setpoints
+    original = {"energy_storage_mode": 0, "gdes_w": 0, "blo_w": 0,
+                "bup_w": 0, "unbalanced_support": 1}
+    snapshot = build_physical_snapshot_from_readback({
+        "energy_storage_mode": 0, "timeout_s": 0, "timeout_action": 0,
+        "gdes_w": 0, "blo_w": 0, "bup_w": 0,
+        "raw_words": {0x1110: [0], 0x1184: [0, 0], 0x1187: [0] * 6}})
+    payload = {
+        "contract": "ari_restoration_recovery_snapshot_v1",
+        "session_id": "session-unbalanced-1",
+        "audit_session_id": "audit-unbalanced-1",
+        "device_id": "inverter_home",
+        "snapshot_integrity_sha256": snapshot["integrity_sha256"],
+        "original_values": original,
+        "original_raw_words": {}, "original_observed_at": {},
+        "current_verified_values": dict(original),
+        "physical_snapshot": snapshot,
+    }
+    payload["capture_sha256"] = recovery._digest(payload)
+    capture_path = tmp_path / "captured-unbalanced.json"
+    recovery._atomic_new(capture_path, payload)
+    capture = recovery.load_capture(capture_path)
+    audit = tmp_path / "control-audit-unbalanced.sqlite"
+    store = ControlAuditStore(audit)
+    sid = store.begin_session(device_id="inverter_home", firmware="V120005",
+                              operator="owner")
+    store.db.execute("UPDATE control_sessions SET session_id=? WHERE session_id=?",
+                     (capture["audit_session_id"], sid))
+    store.db.commit()
+    store.record_physical_command(
+        capture["audit_session_id"],
+        command={"command_id": "unbalanced-cmd",
+                 "command_type": "prepare_unbalanced_support_mode",
+                 "device_id": "inverter_home", "firmware": "V120005",
+                 "register_address": 0x1038, "register_width": 1},
+        readback={"register_address": 0x1038, "register_width": 1,
+                  "value": 0, "raw_words": [0], "match": True},
+        physical_transmission=True)
+    obligations = recovery.derive_restoration_obligations_from_audit(
+        capture, store)
+    assert "unbalanced_support" in obligations["families"]
+    store.close()
+    token = tmp_path / "token-unbalanced"
+    token.write_text("synthetic-token\n")
+    token.chmod(0o600)
+    template = tmp_path / "template-unbalanced.json"
+    recovery._atomic_new(template, {
+        "gateway_address": "127.0.0.1", "gateway_port": 18080,
+        "gateway_channel": "inverter_1",
+        "expected_serial_path": "/dev/serial/by-id/usb-SYNTHETIC",
+        "command_token_file": str(token)})
+    auth_path = tmp_path / "restoration-auth-unbalanced.json"
+    auth = recovery.prepare_authorization(
+        capture, template_path=template, authorization_path=auth_path,
+        operator="owner", operator_on_site=True,
+        independent_shutdown_ready=True, explicit_write_authorization=True,
+        audit_path=audit)
+    assert auth.max_commands == 3
+    assert "unbalanced_support" in {scope.kind for scope in auth.command_scopes}
+    registers = {0x1187: encode_passive_setpoints(0, 0, 0), 0x1110: [0],
+                 0x1038: [0]}
+    actions = []
+    acquisition = {"requested": True, "actual": "online"}
+
+    def api(_base, method, path, body=None):
+        if path.endswith("/control"):
+            return {"session": {
+                "session_id": capture["session_id"],
+                "audit_session_id": capture["audit_session_id"],
+                "snapshot_integrity_sha256": capture["snapshot_integrity_sha256"],
+                "original_values": capture["original_values"]},
+                "physical_write_authorized": False}
+        if method == "PUT":
+            acquisition.update(requested=body["action"] == "resume",
+                               actual="online" if body["action"] == "resume"
+                               else "paused")
+            actions.append(body["action"])
+        return {**acquisition, "in_flight": 0}
+
+    class UnbalancedClient:
+        def __init__(self, **_kwargs):
+            pass
+
+        def readback(self, *, register_address, register_width):
+            return {"raw_words": registers[register_address][:]}
+
+        def write_words(self, words, *, register_address, register_width):
+            registers[register_address] = list(words)
+            return {"readback_raw_words": list(words),
+                    "readback_match": True, "request_id": "synthetic-unbalanced"}
+
+    monkeypatch.setattr(recovery, "_api", api)
+    monkeypatch.setattr(recovery, "PhysicalCommandClient",
+                        lambda **_kw: UnbalancedClient())
+    checked = []
+    assert recovery.recover(
+        capture, base="http://127.0.0.1:8788", authorization_path=auth_path,
+        audit_path=audit, journal_path=tmp_path / "attempt-unbalanced.json",
+        preflight_check=lambda address, *_: checked.append(address))
+    assert checked == [0x1187, 0x1110, 0x1038]
+    assert registers[0x1038] == [1]
+    assert registers[0x1187] == [0] * 6
+    assert registers[0x1110] == [0]
+
+
 def test_standalone_remote_on_off_restoration_recovery(tmp_path, monkeypatch):
     from ari_sofar.ems.simulator import encode_passive_setpoints
     original = {"energy_storage_mode": 0, "gdes_w": 0, "blo_w": 0,
