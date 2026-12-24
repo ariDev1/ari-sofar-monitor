@@ -123,20 +123,25 @@ network_timeout_s = 4.0
                 state="visible", timeout=10000)
             body_text = page.locator("#control-ems-transfer-body").inner_text()
             assert "Existing EMS stored" in body_text
-            assert "Proposed verified manual" in body_text
-            assert "0/0 compatible" in body_text
-            assert "never activates regulation" in body_text.lower()
+            assert "Proposed manual" in body_text
+            assert "no inverter command" in body_text.lower()
+            assert "{" not in body_text
+            evidence_details = page.locator("#control-ems-transfer-evidence")
+            assert evidence_details.count() == 1
+            assert not evidence_details.evaluate("node => node.open")
+            evidence_details.locator("summary").click()
+            assert "0/0 compatible" in evidence_details.inner_text()
             confirm = page.locator("#control-ems-transfer-confirm")
             assert confirm.is_enabled()
             confirm.click()
             page.wait_for_function(
-                "() => /Transferred to EMS shadow reference/.test(document.getElementById('control-ems-transfer-body')?.textContent || '')",
+                "() => /Stored EMS profile updated and verified|Already matches the stored EMS profile/.test(document.getElementById('control-ems-transfer-body')?.textContent || '')",
                 timeout=15000)
             success = page.locator("#control-ems-transfer-body").inner_text()
-            assert "readback verified" in success
-            assert "previous profile preserved for rollback" in success
-            assert "no inverter command transmitted" in success
-            assert "restoration obligations unchanged" in success
+            assert "Previous profile preserved for rollback" in success
+            assert "no inverter command sent" in success
+            assert "restoration unchanged" in success
+            assert "{" not in success
             page.locator("#control-ems-transfer-done").click()
             assert controller.configuration_payload()["desired"] == manual_values
             assert controller.configuration_payload()["previous_profile"]["desired"]["blo_w"] == 100

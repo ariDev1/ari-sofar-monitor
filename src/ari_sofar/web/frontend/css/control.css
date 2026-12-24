@@ -1838,7 +1838,7 @@
 .control-transfer-row {
   display: grid;
   grid-template-columns: minmax(100px, 1fr) minmax(110px, 1fr)
-    minmax(130px, 1fr) minmax(70px, .6fr);
+    minmax(130px, 1fr);
   gap: 3px 8px; align-items: baseline;
   padding: 2px 3px; border-bottom: 1px solid var(--row-divider);
   font: .60rem/1.3 var(--mono);
@@ -1848,7 +1848,12 @@
   text-transform: uppercase; letter-spacing: .04em; }
 .control-transfer-label { color: var(--muted); }
 .control-transfer-changed { color: var(--warning); }
-.control-transfer-age { color: var(--muted); text-align: right; }
 .control-transfer-error { margin: 0; color: var(--danger);
   font: 600 .60rem/1.35 var(--mono); overflow-wrap: anywhere; }
 .control-transfer-success { color: var(--good); font-weight: 700; }
+.control-transfer-evidence { margin-top: 2px; border-top: 1px solid var(--row-divider); padding-top: 4px; }
+.control-transfer-evidence > summary { cursor: pointer; color: var(--muted);
+  font: 600 .56rem/1.3 var(--mono); }
+.control-transfer-evidence-body { display: grid; gap: 3px; margin-top: 4px; }
+.control-transfer-evidence-list { margin: 0; padding-left: 16px; color: var(--muted);
+  font: .54rem/1.4 var(--mono); }

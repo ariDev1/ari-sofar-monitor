@@ -9,6 +9,8 @@ from __future__ import annotations
 
 from dataclasses import replace
 from datetime import datetime, timezone
+import hashlib
+import json
 from pathlib import Path
 import threading
 import time
@@ -938,6 +940,94 @@ class ShadowController:
             if self._closed:
                 raise DesiredConfigError("controller is closed")
             previous = dict(self.config.desired)
+            if previous == validated:
+                # Identical already-stored profile: validate evidence above,
+                # verify current persisted readback, make no file change and
+                # preserve any existing rollback profile.
+                readback = self.desired_store.load()
+                file_exists = self.desired_store.path.is_file()
+                if readback is not None:
+                    verified = bool(
+                        dict(readback.get("desired") or {}) == dict(validated))
+                    if not verified:
+                        raise DesiredConfigError(
+                            "stored reference readback verification failed")
+                    persisted = True
+                    stored_updated_at = readback.get("updated_at")
+                    stored_digest = readback.get("digest")
+                    previous_profile = (readback.get("previous")
+                                        or self._desired_metadata.get("previous"))
+                elif file_exists:
+                    raise DesiredConfigError(
+                        "stored reference readback verification failed")
+                else:
+                    verified = True
+                    persisted = False
+                    stored_updated_at = None
+                    stored_digest = hashlib.sha256(json.dumps(
+                        validated, sort_keys=True,
+                        separators=(",", ":")).encode()).hexdigest()
+                    previous_profile = self._desired_metadata.get("previous")
+                self._emit("ems_profile_transferred", "info", {
+                    "source": "manual_inverter_control",
+                    "transfer_method": "verified_manual_settings_transfer",
+                    "no_change": True,
+                    "changed": False,
+                    "previous": previous,
+                    "desired": dict(validated),
+                    "previous_profile": previous_profile,
+                    "rollback_available": bool(previous_profile),
+                    "active_manual_session": bool(
+                        payload.get("active_manual_session")),
+                    "restoration_obligations_unchanged": True,
+                    "evidence_digest": digest,
+                    "evidence_observed_at": {
+                        key: evidence[key].get("observed_at")
+                        for key in required_keys
+                    },
+                    "persisted": persisted,
+                    "updated_at": stored_updated_at,
+                    "digest": stored_digest,
+                    "shadow_reference_only": True,
+                    "physical_write_capability": False,
+                    "physical_transmission": False,
+                    "message": (
+                        "Verified manual settings already match the stored EMS "
+                        f"reference (mode {validated['mode']}, "
+                        f"Gdes {validated['gdes_w']} W, "
+                        f"Blo {validated['blo_w']} W, "
+                        f"Bup {validated['bup_w']} W); no profile change was "
+                        "needed; shadow-only, no inverter writes or "
+                        "restoration changes"),
+                })
+                report = self._build_report(self.clock(), _iso(self.wall_clock))
+                self._persist(report, changed=False)
+                configuration = self.configuration_payload()
+                configuration["readback"] = {
+                    "verified": verified,
+                    "persisted": bool(persisted),
+                    "no_change": True,
+                    "read_back_from_disk": bool(readback is not None),
+                    "updated_at": stored_updated_at,
+                    "digest": stored_digest,
+                    "read_back_at": _iso(self.wall_clock),
+                }
+                configuration["comparison_status"] = (
+                    report["configuration"]["status"])
+                configuration["differences"] = (
+                    report["configuration"]["differences"])
+                configuration["transfer"] = {
+                    "completed": True,
+                    "changed": False,
+                    "no_change": True,
+                    "source": "manual_inverter_control",
+                    "evidence_digest": digest,
+                    "previous_profile": previous_profile,
+                    "rollback_available": bool(previous_profile),
+                    "restoration_obligations_unchanged": True,
+                    "physical_transmission": False,
+                }
+                return configuration
             stored = self.desired_store.save(
                 validated,
                 previous_profile=(previous if previous != validated else None))
@@ -966,6 +1056,8 @@ class ShadowController:
             self._emit("ems_profile_transferred", "info", {
                 "source": "manual_inverter_control",
                 "transfer_method": "verified_manual_settings_transfer",
+                "no_change": False,
+                "changed": True,
                 "previous": previous,
                 "desired": dict(validated),
                 "previous_profile": previous_profile,
@@ -1000,6 +1092,7 @@ class ShadowController:
             configuration["readback"] = {
                 "verified": verified,
                 "persisted": True,
+                "no_change": False,
                 "read_back_from_disk": True,
                 "updated_at": stored.get("updated_at"),
                 "digest": stored.get("digest"),
@@ -1009,6 +1102,8 @@ class ShadowController:
             configuration["differences"] = report["configuration"]["differences"]
             configuration["transfer"] = {
                 "completed": True,
+                "changed": True,
+                "no_change": False,
                 "source": "manual_inverter_control",
                 "evidence_digest": digest,
                 "previous_profile": previous_profile,

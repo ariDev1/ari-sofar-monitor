@@ -367,6 +367,24 @@ def test_viewer_config_validation_and_frontend_panel_static_contract(tmp_path):
     assert "var(--surface)" in css and "var(--warning)" in css
     assert "#" not in css
 
+    api_js = (Path(__file__).parents[1] /
+              "src/ari_sofar/web/frontend/js/api.js").read_text()
+    inverter_js = (Path(__file__).parents[1] /
+                   "src/ari_sofar/web/frontend/js/inverter-control.js").read_text()
+    control_css = (Path(__file__).parents[1] /
+                   "src/ari_sofar/web/frontend/css/control.css").read_text()
+    helper = api_js[api_js.index("async function controlTransferJson"):
+                    api_js.index("export const interactiveControlEmsTransferPreview")]
+    assert "await response.json()" in helper
+    assert "response.text()" not in helper
+    assert "Transfer request failed. Please try again." in helper
+    assert "Evidence details" in inverter_js
+    assert "control-ems-transfer-evidence" in inverter_js
+    assert "control-transfer-evidence" in control_css
+    assert "Evidence age" not in inverter_js
+    assert "freshness max" not in inverter_js
+    assert "function transferHumanError" in inverter_js
+
 
 def test_manual_control_separate_and_shared_snapshot_transport_limitation():
     from dataclasses import replace
@@ -392,7 +410,8 @@ def test_manual_control_separate_and_shared_snapshot_transport_limitation():
 
 def _write_transfer_evidence(db_path: Path, *, observed,
                               values: dict | None = None,
-                              kind="diagnostics_passive_configuration") -> dict:
+                              kind="diagnostics_passive_configuration",
+                              snapshot_id="transfer-evidence-1") -> dict:
     from datetime import datetime
     from ari_sofar.ems.simulator import encode_i32, encode_passive_setpoints
     from ari_sofar.measurements import BlockResult
@@ -403,7 +422,6 @@ def _write_transfer_evidence(db_path: Path, *, observed,
     if isinstance(observed, str):
         observed = datetime.fromisoformat(observed.replace("Z", "+00:00"))
     store = Store(db_path)
-    snapshot_id = "transfer-evidence-1"
     store.begin_auxiliary(
         snapshot_id, "inverter_home", kind, observed.isoformat(),
         "sofar_hyd_g3", "v1", "test-decoder",
@@ -622,6 +640,26 @@ def test_controller_transfer_endpoint_persists_previous_profile_and_event(tmp_pa
             token=config_token.read_text(), payload=invalid)
         assert status == 400
         assert json.loads(desired_file.read_text())["desired"] == desired
+        # Repeating the identical verified profile is a successful validated
+        # no-change operation: file/rollback profile remain untouched.
+        bytes_before = desired_file.read_bytes()
+        status, repeated = _http_json(
+            base + "/v1/configuration/transfer", method="PUT",
+            token=config_token.read_text(), payload=payload)
+        assert status == 200
+        assert repeated["readback"]["verified"] is True
+        assert repeated["readback"]["no_change"] is True
+        assert repeated["transfer"]["completed"] is True
+        assert repeated["transfer"]["changed"] is False
+        assert repeated["transfer"]["no_change"] is True
+        assert repeated["previous_profile"]["desired"]["blo_w"] == 100
+        assert repeated["rollback_available"] is True
+        assert desired_file.read_bytes() == bytes_before
+        repeated_events = [event for event in
+                           controller.events(limit=100)["events"]
+                           if event["event"] == "ems_profile_transferred"]
+        assert repeated_events[-1]["details"]["no_change"] is True
+        assert "already match" in repeated_events[-1]["details"]["message"]
     finally:
         api.stop()
         controller.close()
@@ -837,4 +875,276 @@ def test_shared_snapshot_control_handover_capability_and_local_lease(tmp_path):
         assert status == 200
     finally:
         api.stop()
+        owner.close()
+
+
+def test_transfer_digest_stable_across_volatile_refresh_and_sensitive_to_changes():
+    from datetime import datetime, timedelta, timezone
+    import copy
+    from ari_sofar.control.ems_transfer import build_transfer_candidate
+    from ari_sofar.ems.simulator import encode_passive_setpoints
+
+    now = datetime(2026, 12, 24, 12, 0, tzinfo=timezone.utc)
+    observed = now - timedelta(seconds=5)
+    words = encode_passive_setpoints(0, 100, 400)
+    evidence = {"configuration_readback": {
+        "energy_management_mode": {"value": 3, "raw_words": [3],
+                                   "observed_at": observed.isoformat(),
+                                   "kind": "diagnostics_energy_storage_mode"},
+        "passive_manual_gdes": {"value": 0, "raw_words": words[0:2],
+                                "observed_at": observed.isoformat(),
+                                "kind": "diagnostics_passive_configuration"},
+        "passive_battery_min": {"value": 100, "raw_words": words[2:4],
+                                "observed_at": observed.isoformat(),
+                                "kind": "diagnostics_passive_configuration"},
+        "passive_battery_max": {"value": 400, "raw_words": words[4:6],
+                                "observed_at": observed.isoformat(),
+                                "kind": "diagnostics_passive_configuration"},
+        "passive_timeout": {"value": 0, "raw_words": [0],
+                            "observed_at": observed.isoformat(),
+                            "kind": "diagnostics_passive_configuration"},
+        "passive_timeout_action": {"value": 0, "raw_words": [0],
+                                   "observed_at": observed.isoformat(),
+                                   "kind": "diagnostics_passive_configuration"},
+    }}
+    base = build_transfer_candidate(evidence, device_id="inverter_home", now=now)
+    assert base["ready"] is True
+    assert base["digest"]
+    # Continuous acquisition refresh changes timestamps, snapshot IDs,
+    # measurement IDs, sequence numbers and kind/provenance but not settings.
+    refreshed = copy.deepcopy(evidence)
+    newer = (observed + timedelta(seconds=20)).isoformat()
+    for record in refreshed["configuration_readback"].values():
+        record["observed_at"] = newer
+        record["snapshot_id"] = "new-snapshot-id"
+        record["measurement_id"] = "new-measurement-id"
+        record["measurement_ids"] = ["new-measurement-id"]
+        record["sequence"] = 999999
+    refreshed["configuration_readback"]["passive_manual_gdes"]["kind"] = (
+        "physical_command_verified_readback")
+    refreshed_candidate = build_transfer_candidate(
+        refreshed, device_id="inverter_home", now=now + timedelta(seconds=5))
+    assert refreshed_candidate["ready"] is True
+    assert refreshed_candidate["digest"] == base["digest"]
+    # Genuine setting/raw-word change invalidates the digest.
+    changed = copy.deepcopy(refreshed)
+    changed_words = encode_passive_setpoints(-10, 100, 400)
+    changed["configuration_readback"]["passive_manual_gdes"]["value"] = -10
+    changed["configuration_readback"]["passive_manual_gdes"]["raw_words"] = \
+        changed_words[0:2]
+    changed_candidate = build_transfer_candidate(
+        changed, device_id="inverter_home", now=now + timedelta(seconds=5))
+    assert changed_candidate["ready"] is True
+    assert changed_candidate["digest"] != base["digest"]
+    # Authorization/context changes also invalidate; uncertain writes block.
+    active = build_transfer_candidate(
+        evidence, device_id="inverter_home", now=now, active_session=True,
+        authorization_context={"session_id": "session-a"})
+    active_other = build_transfer_candidate(
+        refreshed, device_id="inverter_home", now=now, active_session=True,
+        authorization_context={"session_id": "session-b"})
+    assert active["ready"] is True and active_other["ready"] is True
+    assert active["digest"] != active_other["digest"]
+    assert build_transfer_candidate(
+        evidence, device_id="inverter_home", now=now,
+        uncertain_writes=True)["ready"] is False
+
+
+def test_viewer_transfer_confirm_continuous_acquisition_no_change_and_changed(tmp_path):
+    import asyncio
+    from datetime import datetime, timedelta, timezone
+    from aiohttp import web
+    from ari_sofar.control.api import register_control_routes
+    from ari_sofar.devices import Device
+
+    controller, owner, clock, owner_transport, status_token, config_token = \
+        _controller_with_snapshot(tmp_path)
+    controller.run_cycle()
+    controller_calls = len(owner_transport.calls)
+    api = StatusApi(controller.config.api, controller).start()
+    config_path = tmp_path / "monitor.toml"
+    config_path.write_text(f'''[ems_controller]
+enabled = true
+address = "127.0.0.1"
+port = {api.port}
+status_token_file = "{status_token}"
+config_token_file = "{config_token}"
+use_tls = false
+network_timeout_s = 4.0
+''')
+    proxy = EmsControllerProxy.from_config_path(config_path)
+    db_path = tmp_path / "viewer-continuous.sqlite"
+    base_time = datetime.now(timezone.utc) - timedelta(seconds=10)
+    default_values = {"mode": 3, "gdes_w": 0, "blo_w": 100, "bup_w": 400,
+                      "timeout_s": 0, "timeout_action": 0}
+    changed_a = {"mode": 3, "gdes_w": -20, "blo_w": 80, "bup_w": 350,
+                 "timeout_s": 0, "timeout_action": 0}
+    changed_b = {"mode": 3, "gdes_w": -30, "blo_w": 70, "bup_w": 340,
+                 "timeout_s": 0, "timeout_action": 0}
+    changed_c = {"mode": 3, "gdes_w": -10, "blo_w": 90, "bup_w": 300,
+                 "timeout_s": 0, "timeout_action": 0}
+    _write_transfer_evidence(
+        db_path, observed=base_time, values=default_values,
+        snapshot_id="continuous-1")
+    # Persisted stored profile already equals the verified manual settings.
+    controller.update_desired(default_values)
+    desired_file = Path(controller.config.state_dir) / "desired.json"
+    desired_bytes = desired_file.read_bytes()
+    desired_stat = desired_file.stat()
+    device = Device(id="inverter_home", name="ARI synthetic",
+                    transport="shared_snapshot", address="127.0.0.1",
+                    port=18082, token_file=str(tmp_path / "snapshot.token"),
+                    use_tls=False, enabled=True, model="HYD 10KTL-3PH",
+                    firmware="V120005", protocol_version="01.36",
+                    control_enabled=True)
+    manager = InteractiveControlManager(type(
+        "Runtime", (), {
+            "queries": type("Queries", (), {"path": str(db_path)})(),
+        })())
+    runtime = type("Runtime", (), {
+        "settings": type("Settings", (), {"devices": (device,)})(),
+        "queries": type("Queries", (), {"path": str(db_path)})(),
+        "interactive_control": manager,
+        "ems_controller_proxy": proxy,
+    })()
+    app = web.Application()
+    app[RUNTIME] = runtime
+    register_control_routes(app)
+
+    async def scenario():
+        async with TestClient(TestServer(app)) as client:
+            # Preview shows identical stored/proposed settings.
+            r = await client.get(
+                "/api/v1/ems/devices/inverter_home/control/ems-transfer")
+            assert r.status == 200
+            preview = await r.json()
+            assert preview["ready"] is True
+            assert preview["no_change"] is True
+            assert preview["will_change"] is False
+            assert preview["existing_profile"] == default_values
+            assert preview["proposed_profile"] == default_values
+            first_digest = preview["candidate"]["digest"]
+
+            # Continuous acquisition refreshes evidence with a new snapshot,
+            # timestamps and sequence while values/raw words are unchanged.
+            _write_transfer_evidence(
+                db_path, observed=base_time + timedelta(seconds=1),
+                values=default_values, snapshot_id="continuous-2")
+            r = await client.get(
+                "/api/v1/ems/devices/inverter_home/control/ems-transfer")
+            assert r.status == 200
+            refreshed_preview = await r.json()
+            assert refreshed_preview["candidate"]["digest"] == first_digest
+            assert refreshed_preview["no_change"] is True
+            # Confirmation with the original fresh preview digest succeeds as
+            # a validated no-change operation and leaves desired.json untouched.
+            r = await client.post(
+                "/api/v1/ems/devices/inverter_home/control/ems-transfer",
+                json={"confirm": True, "digest": first_digest})
+            assert r.status == 200
+            no_change = await r.json()
+            assert no_change["transferred"] is True
+            assert no_change["no_change"] is True
+            assert no_change["changed"] is False
+            assert no_change["readback"]["verified"] is True
+            assert no_change["message"] == (
+                "Already matches the stored EMS profile; verified with no change made.")
+            assert desired_file.read_bytes() == desired_bytes
+            assert desired_file.stat().st_mtime_ns == desired_stat.st_mtime_ns
+            assert controller.configuration_payload()["desired"] == default_values
+            events = [e for e in controller.events(limit=100)["events"]
+                      if e["event"] == "ems_profile_transferred"]
+            assert events
+            assert events[-1]["details"]["no_change"] is True
+            assert "already match" in events[-1]["details"]["message"]
+
+            # Changed verified settings are accepted after refreshed evidence
+            # when the preview digest still covers the same values.
+            _write_transfer_evidence(
+                db_path, observed=base_time + timedelta(seconds=2),
+                values=changed_a, snapshot_id="continuous-3")
+            r = await client.get(
+                "/api/v1/ems/devices/inverter_home/control/ems-transfer")
+            preview_a = await r.json()
+            assert preview_a["no_change"] is False
+            assert preview_a["will_change"] is True
+            assert preview_a["proposed_profile"] == changed_a
+            digest_a = preview_a["candidate"]["digest"]
+            _write_transfer_evidence(
+                db_path, observed=base_time + timedelta(seconds=3),
+                values=changed_a, snapshot_id="continuous-4")
+            r = await client.post(
+                "/api/v1/ems/devices/inverter_home/control/ems-transfer",
+                json={"confirm": True, "digest": digest_a})
+            assert r.status == 200
+            changed_result = await r.json()
+            assert changed_result["transferred"] is True
+            assert changed_result["changed"] is True
+            assert changed_result["no_change"] is False
+            assert changed_result["readback"]["verified"] is True
+            assert changed_result["previous_profile"]["desired"] == default_values
+            assert changed_result["configuration"]["desired"] == changed_a
+            assert desired_file.read_bytes() != desired_bytes
+
+            # Genuinely changed settings between preview and confirmation are
+            # rejected with a concise human message and no profile change.
+            _write_transfer_evidence(
+                db_path, observed=base_time + timedelta(seconds=4),
+                values=changed_b, snapshot_id="continuous-5")
+            r = await client.get(
+                "/api/v1/ems/devices/inverter_home/control/ems-transfer")
+            preview_b = await r.json()
+            digest_b = preview_b["candidate"]["digest"]
+            _write_transfer_evidence(
+                db_path, observed=base_time + timedelta(seconds=5),
+                values=changed_c, snapshot_id="continuous-6")
+            stored_a_bytes = desired_file.read_bytes()
+            event_count_before = len(controller.events(limit=200)["events"])
+            r = await client.post(
+                "/api/v1/ems/devices/inverter_home/control/ems-transfer",
+                json={"confirm": True, "digest": digest_b})
+            assert r.status == 409
+            rejected = await r.json()
+            assert rejected["transferred"] is False
+            assert rejected["error"]["category"] == "candidate_changed_or_stale"
+            message = rejected["error"]["message"]
+            assert "Settings changed after this preview" in message
+            assert "{" not in message and "}" not in message
+            assert desired_file.read_bytes() == stored_a_bytes
+            assert controller.configuration_payload()["desired"] == changed_a
+            assert len(controller.events(limit=200)["events"]) == event_count_before
+
+            # Stale evidence is rejected at confirmation with a concise message.
+            stale_time = datetime.now(timezone.utc) - timedelta(seconds=300)
+            import sqlite3
+            with sqlite3.connect(db_path) as db:
+                db.execute(
+                    "UPDATE auxiliary_blocks SET response_received_at=? "
+                    "WHERE snapshot_id IN (SELECT snapshot_id FROM "
+                    "auxiliary_snapshots WHERE device_id='inverter_home')",
+                    (stale_time.isoformat(),))
+                db.execute(
+                    "UPDATE auxiliary_snapshots SET completed_at=? "
+                    "WHERE device_id='inverter_home'",
+                    (stale_time.isoformat(),))
+                db.commit()
+            r = await client.post(
+                "/api/v1/ems/devices/inverter_home/control/ems-transfer",
+                json={"confirm": True, "digest": digest_b})
+            assert r.status == 409
+            stale = await r.json()
+            assert stale["transferred"] is False
+            assert stale["error"]["category"] == (
+                "stale_unverified_or_unsupported_settings")
+            assert "stale" in stale["error"]["message"].lower()
+            assert "{" not in stale["error"]["message"]
+            assert desired_file.read_bytes() == stored_a_bytes
+
+    try:
+        asyncio.run(scenario())
+        assert len(owner_transport.calls) == controller_calls
+        assert manager.session_transfer_state("inverter_home")["active"] is False
+    finally:
+        api.stop()
+        controller.close()
         owner.close()

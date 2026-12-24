@@ -427,16 +427,19 @@ class EmsControllerProxy:
             result = self.client.request(
                 "PUT", "/v1/configuration/transfer",
                 token_file=self.config.config_token_file, payload=body)
+            transfer_info = result.get("transfer") or {}
             return {
                 "contract": "ems_controller_viewer_v1",
                 "configured": True,
                 "online": True,
-                "transferred": bool(result.get("transfer", {}).get("completed")),
+                "transferred": bool(transfer_info.get("completed")),
+                "changed": bool(transfer_info.get("changed")),
+                "no_change": bool(transfer_info.get("no_change")),
                 "configuration": result,
                 "readback": result.get("readback"),
                 "previous_profile": result.get("previous_profile"),
                 "rollback_available": bool(result.get("rollback_available")),
-                "transfer": result.get("transfer"),
+                "transfer": transfer_info,
                 "shadow_reference_only": True,
                 "physical_write_capability": False,
                 "physical_transmission": False,

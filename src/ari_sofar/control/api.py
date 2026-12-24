@@ -234,6 +234,13 @@ def _ems_transfer_preview(runtime, device) -> dict:
         blockers.append("ems_controller_not_configured")
     elif not ems["online"]:
         blockers.append("ems_controller_offline")
+    blockers = list(dict.fromkeys(blockers))
+    existing_profile = ems["existing_profile"]
+    proposed_profile = candidate.get("values")
+    no_change = bool(
+        existing_profile is not None and proposed_profile is not None and
+        dict(existing_profile) == dict(proposed_profile))
+    from ari_sofar.control.ems_transfer import blocker_message
     ready = bool(candidate.get("ready") and ems["configured"] and
                  ems["online"] and not blockers)
     return {
@@ -242,12 +249,17 @@ def _ems_transfer_preview(runtime, device) -> dict:
         "profile": "fixed_passive",
         "candidate": candidate,
         "ems": ems,
-        "existing_profile": ems["existing_profile"],
-        "proposed_profile": candidate.get("values"),
+        "existing_profile": existing_profile,
+        "proposed_profile": proposed_profile,
+        "no_change": no_change,
+        "will_change": bool(
+            existing_profile is not None and proposed_profile is not None and
+            not no_change),
         "rollback_available": ems["rollback_available"],
         "previous_profile": ems["previous_profile"],
         "ready": ready,
-        "blockers": list(dict.fromkeys(blockers)),
+        "blockers": blockers,
+        "blocker_messages": [blocker_message(item) for item in blockers],
         "source": "persisted_verified_fc03_readback",
         "shadow_reference_only": True,
         "physical_write_capability": False,
@@ -276,17 +288,23 @@ async def control_ems_transfer_confirm(request):
         raise web.HTTPBadRequest(text="verified candidate digest is required")
     preview = await asyncio.to_thread(_ems_transfer_preview, runtime, device)
     candidate = preview["candidate"]
+    from ari_sofar.control.ems_transfer import blocker_message
     if not candidate.get("ready"):
+        messages = preview.get("blocker_messages") or [
+            blocker_message(item) for item in preview.get("blockers") or []]
+        message = (messages[0] if messages else
+                   "Current settings are stale, unverified, or unsupported. "
+                   "Review the refreshed settings.")
         return web.json_response({
             "contract": "ems_transfer_result_v1",
             "transferred": False,
             "confirmation_required": False,
             "error": {
                 "category": "stale_unverified_or_unsupported_settings",
-                "message": ("Transfer rejected: settings are stale, "
-                            "unverified or unsupported"),
+                "message": message,
             },
             "blockers": preview["blockers"],
+            "blocker_messages": messages,
             "candidate": candidate,
             "physical_transmission": False,
             "shadow_reference_only": True,
@@ -298,23 +316,27 @@ async def control_ems_transfer_confirm(request):
             "confirmation_required": True,
             "error": {
                 "category": "candidate_changed_or_stale",
-                "message": ("Verified settings changed since preview; "
-                            "review a fresh capture before confirming"),
+                "message": ("Settings changed after this preview. Review the "
+                            "refreshed settings before confirming."),
             },
             "current_digest": candidate.get("digest"),
             "blockers": ["candidate_changed_or_stale"],
+            "blocker_messages": [blocker_message("candidate_changed_or_stale")],
             "physical_transmission": False,
             "shadow_reference_only": True,
         }, status=409)
     if not preview["ready"]:
+        messages = preview.get("blocker_messages") or [
+            "EMS Controller is offline. No profile change was made."]
         return web.json_response({
             "contract": "ems_transfer_result_v1",
             "transferred": False,
             "error": {
                 "category": "ems_controller_unavailable",
-                "message": "EMS controller is not configured or offline",
+                "message": messages[0],
             },
             "blockers": preview["blockers"],
+            "blocker_messages": messages,
             "physical_transmission": False,
             "shadow_reference_only": True,
         }, status=503)
@@ -344,10 +366,24 @@ async def control_ems_transfer_confirm(request):
         category = getattr(exc, "category", "transfer_failed")
         status = (400 if category == "configuration_rejected" or
                   getattr(exc, "status", None) == 400 else 503)
+        if status == 400:
+            message = str(exc) or "Settings were rejected by the EMS Controller."
+        elif category in ("controller_unavailable", "timeout",
+                          "authentication_error", "configuration_error"):
+            message = ("EMS Controller is unavailable or could not authenticate. "
+                       "No profile change was confirmed.")
+        elif category in ("controller_rejected", "readback_verification_failed"):
+            message = ("EMS Controller could not verify the stored profile. "
+                       "Review its status before retrying.")
+        else:
+            message = "Transfer could not be completed. Please try again."
+        if "{" in message or "}" in message:
+            message = ("Transfer could not be completed. Please review the "
+                       "settings and try again.")
         return web.json_response({
             "contract": "ems_transfer_result_v1",
             "transferred": False,
-            "error": {"category": category, "message": str(exc)},
+            "error": {"category": category, "message": message},
             "physical_transmission": False,
             "shadow_reference_only": True,
         }, status=status)
@@ -360,15 +396,22 @@ async def control_ems_transfer_confirm(request):
             "transferred": False,
             "error": {
                 "category": "readback_verification_failed",
-                "message": "EMS controller readback verification failed",
+                "message": ("Stored profile could not be verified after the "
+                            "request. Review EMS Controller status before retrying."),
             },
             "configuration": result.get("configuration"),
             "physical_transmission": False,
             "shadow_reference_only": True,
         }, status=503)
+    no_change = bool(result.get("no_change") or
+                     (result.get("transfer") or {}).get("no_change"))
+    changed = bool(result.get("changed") or
+                   (result.get("transfer") or {}).get("changed"))
     return web.json_response({
         "contract": "ems_transfer_result_v1",
         "transferred": True,
+        "changed": changed and not no_change,
+        "no_change": no_change,
         "candidate": candidate,
         "existing_profile_before": preview["existing_profile"],
         "proposed_profile": candidate.get("values"),
@@ -384,6 +427,10 @@ async def control_ems_transfer_confirm(request):
         "physical_write_capability": False,
         "physical_transmission": False,
         "no_inverter_command_transmitted": True,
+        "message": (
+            "Already matches the stored EMS profile; verified with no change made."
+            if no_change else
+            "Stored EMS profile updated and verified."),
     })
 
 

@@ -96,20 +96,31 @@ compatibility from the monitor database (manual session readbacks persist
 immediate FC03 schedule/mode evidence; diagnostics persist timeout/action).
 Proposal/preview records, stale observations, raw/value mismatches,
 non-Passive modes, non-0/0 timeout/action, out-of-bounds values and unresolved
-uncertain writes are rejected. The confirmation dialog compares the existing
-EMS stored profile with the proposed verified manual profile; confirming
-re-captures and checks the preview digest, then:
+uncertain writes are rejected. Confirmation re-captures fresh authoritative
+evidence and checks a semantic confirmation digest over the verified values,
+raw words, device/profile identity and stable authorization context; it
+deliberately excludes volatile observation timestamps, snapshot/measurement
+IDs and acquisition sequence numbers so continuously refreshed evidence for
+unchanged settings remains confirmable. Any genuine value/raw-word/identity or
+context change invalidates the digest, and stale/unverified/uncertain settings
+are rejected. Confirming:
 
-* persists the profile atomically owner-only on Omarchy with the previous
-  stored profile preserved for rollback;
+* treats an identical already-stored profile as a validated successful
+  no-change operation (no file rewrite, existing rollback profile preserved);
+* otherwise persists the profile atomically owner-only on Omarchy with the
+  previous stored profile preserved for rollback;
 * re-reads `desired.json` from disk and returns verified readback/digest;
-* records a human-readable `ems_profile_transferred` event;
+* records a human-readable `ems_profile_transferred` event with no-change
+  status;
 * leaves manual session state, restoration obligations and captured original
   settings untouched and transmits no inverter command.
 
-Controller endpoint `PUT /v1/configuration/transfer` uses the separate
-configuration token and re-validates device/profile/source, evidence raw
-words and Fixed Passive bounds. It remains shadow-reference-only.
+The compact confirmation dialog shows existing versus proposed settings with
+evidence details in a collapsible section and concise human-readable results
+and errors (never raw JSON errors). Controller endpoint
+`PUT /v1/configuration/transfer` uses the separate configuration token and
+re-validates device/profile/source, evidence raw words and Fixed Passive
+bounds. It remains shadow-reference-only.
 
 ## Manual Inverter Control with shared acquisition handover
 

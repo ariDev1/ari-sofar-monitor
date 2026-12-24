@@ -139,10 +139,34 @@ export const interactiveControlAuthorizationRevoke = id =>
 export const interactiveControlRestorationAuthorization = (id, body) =>
   postJson(`${controlPath(id)}/authorization/restore`, body);
 export const interactiveControlReconcile = (id, trace) =>
-  postJson(`${controlPath(id)}/reconcile`, {}, trace);export const interactiveControlEmsTransferPreview = id =>
-  get(`${controlPath(id)}/ems-transfer`);
+  postJson(`${controlPath(id)}/reconcile`, {}, trace);
+
+async function controlTransferJson(path, {method = "GET", body} = {}) {
+  const response = await fetch(path, {
+    method, credentials: "same-origin",
+    headers: body !== undefined ? {"Content-Type": "application/json"} : undefined,
+    body: body !== undefined ? JSON.stringify(body) : undefined,
+  });
+  let data = null;
+  try { data = await response.json(); } catch { data = null; }
+  if (!response.ok) {
+    const message =
+      (typeof data?.error?.message === "string" && data.error.message.trim()) ||
+      (typeof data?.message === "string" && data.message.trim()) ||
+      (response.status === 409
+        ? "Settings need fresh review before transfer."
+        : "Transfer request failed. Please try again.");
+    throw new Error(message);
+  }
+  if (!data || typeof data !== "object") {
+    throw new Error("Transfer response was invalid. Please try again.");
+  }
+  return data;
+}
+export const interactiveControlEmsTransferPreview = id =>
+  controlTransferJson(`${controlPath(id)}/ems-transfer`);
 export const interactiveControlEmsTransfer = (id, body) =>
-  postJson(`${controlPath(id)}/ems-transfer`, body);
+  controlTransferJson(`${controlPath(id)}/ems-transfer`, {method: "POST", body});
 
 export const interactiveControlPropose = (id, values, trace) =>
   postJson(`${controlPath(id)}/propose`, {values}, trace);
