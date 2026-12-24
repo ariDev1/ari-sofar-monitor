@@ -42,6 +42,8 @@ from ari_sofar.ems.api import register_ems_routes
 from ari_sofar.control.api import register_control_routes
 from ari_sofar.control.system_log import (SystemLogHandler, SystemLogService,
                                            make_event)
+from .ems_controller import (EmsControllerProxy,
+                             register_ems_controller_routes)
 from .ownership import ServiceOwnership, ServiceOwnershipError
 from .keys import RUNTIME, ACCESS_TOKEN, BIND_HOST
 from .queries import EvidenceQueries
@@ -173,6 +175,7 @@ class MonitorRuntime:
         from ari_sofar.control.interactive import InteractiveControlManager
         self.interactive_control = InteractiveControlManager(self)
         self.supervised_regulation = SupervisedRegulationService(self)
+        self.ems_controller_proxy = EmsControllerProxy.from_config_path(config_path)
 
     def begin_shutdown(self):
         """Stop new acquisition/EMS/retention work at the first shutdown stage."""
@@ -1150,6 +1153,7 @@ def create_app(settings, catalogues, database, *, start_workers=True,
     register_routes(app)
     register_ems_routes(app)
     register_control_routes(app)
+    register_ems_controller_routes(app)
     async def shutdown_hook(app):
         runtime.begin_shutdown()
         await runtime.close_websockets()

@@ -13,6 +13,7 @@ import {setupWorkspace, updateSummaries, isPanelContentHidden, isFocusMode,
 import {setupMeasurementPresentation} from "./measurement-presentation.js";
 import {setupBaseline, recordSnapshot, renderBaseline} from "./baseline.js";
 import {setupInverterControl} from "./inverter-control.js";
+import {setupEmsController} from "./ems-controller.js";
 import {setupSystemLog} from "./system-log.js";
 import {setupControlExtensions} from "./control-extensions.js";
 const text = (id, value) => { document.getElementById(id).textContent = value ?? "—"; };
@@ -462,6 +463,7 @@ async function init() {
   setupMeasurementPresentation();
   setupBaseline();
   setupInverterControl();
+  setupEmsController();
   setupWorkspace();
   setupSystemLog();
   setupDrawers();

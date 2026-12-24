@@ -1,0 +1,460 @@
+"""Viewer backend proxy for the external Omarchy shadow EMS controller.
+
+Communication uses a dedicated authenticated loopback tunnel endpoint with
+owner-only bearer tokens.  Status/events are read with the status token; the
+persistent desired-reference endpoint uses a separate configuration token.
+No inverter command, write or correction route exists here.
+"""
+from __future__ import annotations
+
+import asyncio
+from dataclasses import dataclass
+import http.client
+import json
+import math
+import socket
+import ssl
+import threading
+import time
+from pathlib import Path
+import tomllib
+from typing import Any, Mapping
+from urllib.parse import quote, urlparse
+
+from aiohttp import web
+
+from ..ems_controller.desired import DesiredConfigError, validate_desired_payload
+from ..gateway.security import load_owner_only_token
+from ..transport.channel import is_loopback_host
+from .keys import RUNTIME
+
+MAX_RESPONSE_BYTES = 512 * 1024
+MAX_REQUEST_BYTES = 4096
+
+
+class EmsControllerProxyError(RuntimeError):
+    def __init__(self, message: str, *, category: str = "controller_unavailable",
+                 status: int | None = None):
+        super().__init__(message)
+        self.category = category
+        self.status = status
+
+
+@dataclass(frozen=True)
+class EmsControllerViewConfig:
+    enabled: bool = False
+    address: str = "127.0.0.1"
+    port: int = 18090
+    status_token_file: str | None = None
+    config_token_file: str | None = None
+    use_tls: bool = False
+    ca_file: str | None = None
+    network_timeout_s: float = 4.0
+
+    def public_dict(self) -> dict[str, Any]:
+        return {
+            "enabled": self.enabled,
+            "address": self.address,
+            "port": self.port,
+            "use_tls": self.use_tls,
+            "network_timeout_s": self.network_timeout_s,
+            "status_token_configured": bool(self.status_token_file),
+            "configuration_token_configured": bool(self.config_token_file),
+            "separate_configuration_authentication": True,
+            "physical_write_capability": False,
+        }
+
+
+def load_ems_controller_view_config(config_path: str | Path | None
+                                    ) -> EmsControllerViewConfig:
+    if config_path is None:
+        return EmsControllerViewConfig()
+    path = Path(config_path).expanduser()
+    try:
+        data = tomllib.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return EmsControllerViewConfig()
+    raw = data.get("ems_controller")
+    if raw is None:
+        return EmsControllerViewConfig()
+    if not isinstance(raw, Mapping):
+        raise ValueError("[ems_controller] must be a TOML table")
+    allowed = {
+        "enabled", "address", "port", "status_token_file",
+        "config_token_file", "use_tls", "ca_file", "network_timeout_s",
+    }
+    unknown = sorted(set(raw) - allowed)
+    if unknown:
+        raise ValueError("[ems_controller] unsupported field(s): " +
+                         ", ".join(unknown))
+    enabled = raw.get("enabled", False)
+    if not isinstance(enabled, bool):
+        raise ValueError("ems_controller.enabled must be a boolean")
+    address = raw.get("address", "127.0.0.1")
+    if not isinstance(address, str) or not address.strip():
+        raise ValueError("ems_controller.address must be a non-empty string")
+    address = address.strip()
+    port = raw.get("port", 18090)
+    if isinstance(port, bool) or not isinstance(port, int) or \
+            not 1 <= port <= 65535:
+        raise ValueError("ems_controller.port must be 1..65535")
+    use_tls = raw.get("use_tls", False)
+    if not isinstance(use_tls, bool):
+        raise ValueError("ems_controller.use_tls must be a boolean")
+    if not use_tls and not is_loopback_host(address):
+        raise ValueError(
+            "Plaintext ems_controller endpoint is loopback-only; use the "
+            "dedicated SSH tunnel or TLS")
+    ca_file = raw.get("ca_file")
+    if ca_file is not None and (not isinstance(ca_file, str) or not ca_file.strip()):
+        raise ValueError("ems_controller.ca_file must be a non-empty path")
+    if use_tls and not ca_file:
+        raise ValueError("ems_controller.ca_file is required with use_tls")
+    timeout = raw.get("network_timeout_s", 4.0)
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or \
+            not math.isfinite(timeout) or timeout <= 0 or timeout > 60:
+        raise ValueError("ems_controller.network_timeout_s must be 0..60")
+
+    def optional_path(name: str) -> str | None:
+        value = raw.get(name)
+        if value is None:
+            return None
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(f"ems_controller.{name} must be a path")
+        path_value = Path(value).expanduser()
+        if not path_value.is_absolute():
+            path_value = (path.parent / path_value).resolve()
+        return str(path_value)
+
+    status_token = optional_path("status_token_file")
+    config_token = optional_path("config_token_file")
+    if enabled and not status_token:
+        raise ValueError("ems_controller.status_token_file is required when enabled")
+    return EmsControllerViewConfig(
+        enabled=enabled, address=address, port=port,
+        status_token_file=status_token, config_token_file=config_token,
+        use_tls=use_tls, ca_file=ca_file, network_timeout_s=float(timeout))
+
+
+class EmsControllerHttpClient:
+    """Small authenticated loopback/TLS JSON client; no retries."""
+
+    def __init__(self, config: EmsControllerViewConfig):
+        self.config = config
+        self._connection = None
+        self._lock = threading.RLock()
+        self._ssl_context = None
+        if config.use_tls:
+            try:
+                self._ssl_context = ssl.create_default_context(
+                    cafile=config.ca_file)
+                self._ssl_context.check_hostname = True
+                self._ssl_context.verify_mode = ssl.CERT_REQUIRED
+            except (OSError, ssl.SSLError) as exc:
+                raise EmsControllerProxyError(
+                    f"Cannot load TLS configuration: {exc}",
+                    category="configuration_error") from exc
+
+    def _close(self) -> None:
+        connection, self._connection = self._connection, None
+        if connection is not None:
+            try:
+                connection.close()
+            except Exception:
+                pass
+
+    def _connect(self):
+        if self._connection is not None:
+            return self._connection
+        try:
+            if self.config.use_tls:
+                connection = http.client.HTTPSConnection(
+                    self.config.address, self.config.port,
+                    timeout=self.config.network_timeout_s,
+                    context=self._ssl_context)
+            else:
+                connection = http.client.HTTPConnection(
+                    self.config.address, self.config.port,
+                    timeout=self.config.network_timeout_s)
+            connection.connect()
+            self._connection = connection
+            return connection
+        except (socket.timeout, TimeoutError) as exc:
+            self._close()
+            raise EmsControllerProxyError(
+                f"EMS controller timeout: {exc}", category="timeout") from exc
+        except (OSError, http.client.HTTPException) as exc:
+            self._close()
+            raise EmsControllerProxyError(
+                f"EMS controller unavailable: {type(exc).__name__}: {exc}",
+                category="controller_unavailable") from exc
+
+    def request(self, method: str, path: str, *, token_file: str | None,
+                payload: Mapping[str, Any] | None = None) -> dict[str, Any]:
+        if not token_file:
+            raise EmsControllerProxyError(
+                "Required EMS controller token file is not configured",
+                category="configuration_error")
+        try:
+            token = load_owner_only_token(token_file)
+        except Exception as exc:
+            raise EmsControllerProxyError(
+                str(exc), category="configuration_error") from exc
+        body = None if payload is None else json.dumps(
+            payload, separators=(",", ":")).encode("utf-8")
+        headers = {
+            "Accept": "application/json",
+            "Authorization": f"Bearer {token}",
+            "Connection": "keep-alive",
+        }
+        if body is not None:
+            headers["Content-Type"] = "application/json"
+        with self._lock:
+            connection = self._connect()
+            try:
+                connection.request(method, path, body=body, headers=headers)
+                response = connection.getresponse()
+                raw = response.read(MAX_RESPONSE_BYTES + 1)
+                status = response.status
+                if response.will_close:
+                    self._close()
+            except (socket.timeout, TimeoutError) as exc:
+                self._close()
+                raise EmsControllerProxyError(
+                    f"EMS controller request timeout: {exc}",
+                    category="timeout") from exc
+            except (OSError, http.client.HTTPException) as exc:
+                self._close()
+                raise EmsControllerProxyError(
+                    f"EMS controller request failed: {type(exc).__name__}: {exc}",
+                    category="controller_unavailable") from exc
+        if len(raw) > MAX_RESPONSE_BYTES:
+            self._close()
+            raise EmsControllerProxyError(
+                "EMS controller response exceeded bound",
+                category="invalid_response")
+        try:
+            parsed = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError) as exc:
+            self._close()
+            raise EmsControllerProxyError(
+                f"EMS controller returned invalid JSON (HTTP {status})",
+                category="invalid_response") from exc
+        if not isinstance(parsed, dict):
+            raise EmsControllerProxyError(
+                "EMS controller response must be a JSON object",
+                category="invalid_response")
+        if status == 401:
+            raise EmsControllerProxyError(
+                str(parsed.get("error") or "EMS controller authentication failed"),
+                category="authentication_error", status=401)
+        if status != 200:
+            raise EmsControllerProxyError(
+                str(parsed.get("message") or parsed.get("error")
+                    or f"EMS controller HTTP {status}"),
+                category="controller_rejected", status=status)
+        return parsed
+
+    def close(self) -> None:
+        with self._lock:
+            self._close()
+
+
+class EmsControllerProxy:
+    def __init__(self, config: EmsControllerViewConfig, *,
+                 client: EmsControllerHttpClient | None = None):
+        self.config = config
+        self.client = client or EmsControllerHttpClient(config)
+
+    @classmethod
+    def from_config_path(cls, config_path: str | Path | None
+                         ) -> "EmsControllerProxy":
+        try:
+            config = load_ems_controller_view_config(config_path)
+        except (OSError, ValueError):
+            config = EmsControllerViewConfig()
+        return cls(config)
+
+    def _offline_payload(self, exc: EmsControllerProxyError,
+                         *, include_error: bool = True) -> dict[str, Any]:
+        return {
+            "contract": "ems_controller_viewer_v1",
+            "configured": bool(self.config.enabled),
+            "enabled": bool(self.config.enabled),
+            "online": False,
+            "service_status": "offline" if self.config.enabled else "disabled",
+            "error": (
+                {"category": exc.category, "message": str(exc)}
+                if include_error else None),
+            "endpoint": self.config.public_dict(),
+            "controller": None,
+            "events": [],
+            "events_meta": {"count": 0, "storage_bytes": None},
+            "physical_write_capability": False,
+        }
+
+    def _require_enabled(self) -> None:
+        if not self.config.enabled:
+            raise EmsControllerProxyError(
+                "EMS controller is not configured for this Viewer",
+                category="not_configured")
+
+    def status_payload(self, *, events_limit: int = 20) -> dict[str, Any]:
+        try:
+            self._require_enabled()
+            status = self.client.request(
+                "GET", "/v1/status", token_file=self.config.status_token_file)
+            events = self.client.request(
+                "GET", f"/v1/events?limit={int(events_limit)}",
+                token_file=self.config.status_token_file)
+            return {
+                "contract": "ems_controller_viewer_v1",
+                "configured": True,
+                "enabled": True,
+                "online": True,
+                "service_status": "online",
+                "error": None,
+                "endpoint": self.config.public_dict(),
+                "controller": status,
+                "events": events.get("events") or [],
+                "events_meta": {
+                    "count": events.get("count"),
+                    "storage_bytes": events.get("storage_bytes"),
+                },
+                "physical_write_capability": False,
+                "note": ("Read-only shadow controller proxy; configuration edits "
+                         "change shadow reference values only"),
+            }
+        except EmsControllerProxyError as exc:
+            return self._offline_payload(exc)
+
+    def events_payload(self, *, limit: int = 50) -> dict[str, Any]:
+        try:
+            self._require_enabled()
+            result = self.client.request(
+                "GET", f"/v1/events?limit={int(limit)}",
+                token_file=self.config.status_token_file)
+            return {
+                "contract": "ems_controller_viewer_v1",
+                "configured": True,
+                "online": True,
+                "error": None,
+                "events": result.get("events") or [],
+                "count": result.get("count"),
+                "storage_bytes": result.get("storage_bytes"),
+            }
+        except EmsControllerProxyError as exc:
+            payload = self._offline_payload(exc)
+            payload.update({"events": [], "count": 0})
+            return payload
+
+    def configuration_payload(self) -> dict[str, Any]:
+        try:
+            self._require_enabled()
+            result = self.client.request(
+                "GET", "/v1/configuration",
+                token_file=self.config.status_token_file)
+            return {
+                "contract": "ems_controller_viewer_v1",
+                "configured": True,
+                "online": True,
+                "error": None,
+                "configuration": result,
+                "physical_write_capability": False,
+            }
+        except EmsControllerProxyError as exc:
+            payload = self._offline_payload(exc)
+            payload["configuration"] = None
+            return payload
+
+    def update_configuration(self, payload: Mapping[str, Any]
+                             ) -> dict[str, Any]:
+        try:
+            self._require_enabled()
+            validated = validate_desired_payload(payload)
+            result = self.client.request(
+                "PUT", "/v1/configuration",
+                token_file=self.config.config_token_file, payload=validated)
+            return {
+                "contract": "ems_controller_viewer_v1",
+                "configured": True,
+                "online": True,
+                "updated": True,
+                "configuration": result,
+                "readback": result.get("readback"),
+                "shadow_reference_only": True,
+                "physical_write_capability": False,
+            }
+        except DesiredConfigError as exc:
+            raise EmsControllerProxyError(
+                str(exc), category="configuration_rejected", status=400) from exc
+        except EmsControllerProxyError:
+            raise
+
+
+def register_ems_controller_routes(app: web.Application) -> None:
+    def proxy(request) -> EmsControllerProxy:
+        runtime = request.app[RUNTIME]
+        value = getattr(runtime, "ems_controller_proxy", None)
+        if value is None:
+            value = EmsControllerProxy(EmsControllerViewConfig())
+            runtime.ems_controller_proxy = value
+        return value
+
+    async def status(request):
+        from urllib.parse import parse_qs, urlparse
+        query = parse_qs(urlparse(request.path_qs).query)
+        try:
+            limit = max(1, min(100, int((query.get("limit") or ["20"])[0])))
+        except (TypeError, ValueError):
+            raise web.HTTPBadRequest(text="limit must be an integer 1..100")
+        result = await asyncio.to_thread(
+            proxy(request).status_payload, events_limit=limit)
+        return web.json_response(result)
+
+    async def events(request):
+        from urllib.parse import parse_qs, urlparse
+        query = parse_qs(urlparse(request.path_qs).query)
+        try:
+            limit = max(1, min(200, int((query.get("limit") or ["50"])[0])))
+        except (TypeError, ValueError):
+            raise web.HTTPBadRequest(text="limit must be an integer 1..200")
+        result = await asyncio.to_thread(proxy(request).events_payload,
+                                         limit=limit)
+        return web.json_response(result)
+
+    async def configuration_get(request):
+        result = await asyncio.to_thread(
+            proxy(request).configuration_payload)
+        return web.json_response(result)
+
+    async def configuration_put(request):
+        body = await request.read()
+        if len(body) > MAX_REQUEST_BYTES:
+            raise web.HTTPRequestEntityTooLarge(
+                max_size=MAX_REQUEST_BYTES, actual_size=len(body))
+        try:
+            payload = json.loads(body.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError) as exc:
+            raise web.HTTPBadRequest(text="valid JSON object required") from exc
+        if not isinstance(payload, dict):
+            raise web.HTTPBadRequest(text="JSON object required")
+        try:
+            result = await asyncio.to_thread(
+                proxy(request).update_configuration, payload)
+        except EmsControllerProxyError as exc:
+            status = 400 if exc.category == "configuration_rejected" else 503
+            return web.json_response({
+                "contract": "ems_controller_viewer_v1",
+                "updated": False,
+                "error": {"category": exc.category, "message": str(exc)},
+                "physical_write_capability": False,
+            }, status=status)
+        return web.json_response(result)
+
+    app.router.add_get("/api/v1/ems-controller/status", status)
+    app.router.add_get("/api/v1/ems-controller/events", events)
+    app.router.add_get("/api/v1/ems-controller/configuration",
+                       configuration_get)
+    app.router.add_put("/api/v1/ems-controller/configuration",
+                       configuration_put)

@@ -106,6 +106,28 @@ export const emsSupervisedRegulation = (id, signal) => get(
 export const emsSupervisedRegulationTransfer = id => postJson(
   `/api/v1/ems/devices/${encodeURIComponent(id)}/supervised-regulation/transfer`, {});
 export const emsStatus = signal => get("/api/v1/ems/status", signal);
+export const emsControllerStatus = (signal, limit = 20) => get(
+  `/api/v1/ems-controller/status?${new URLSearchParams({limit})}`, signal);
+export const emsControllerEvents = (limit = 50) => get(
+  `/api/v1/ems-controller/events?${new URLSearchParams({limit})}`);
+export const emsControllerConfiguration = () => get(
+  "/api/v1/ems-controller/configuration");
+export async function emsControllerSaveConfiguration(payload) {
+  const response = await fetch("/api/v1/ems-controller/configuration", {
+    method: "PUT", credentials: "same-origin",
+    headers: {"Content-Type": "application/json"},
+    body: JSON.stringify(payload),
+  });
+  const text = await response.text();
+  let data = null;
+  try { data = JSON.parse(text); } catch { data = null; }
+  if (!response.ok) {
+    const message = data?.error?.message || data?.message || text ||
+      `HTTP ${response.status}`;
+    throw new Error(message);
+  }
+  return data;
+}
 const controlPath = id => `/api/v1/ems/devices/${encodeURIComponent(id)}/control`;
 export const interactiveControlState = (id, signal) => get(controlPath(id), signal);
 export const interactiveControlSession = (id, body = {}) =>

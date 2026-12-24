@@ -135,12 +135,17 @@ class ApiConfig:
     bind_address: str = "127.0.0.1"
     port: int = 18090
     token_file: str = "~/.config/ari-sofar-ems-controller/api.token"
+    configuration_token_file: str | None = None
 
     def public_dict(self) -> dict[str, Any]:
         return {
             "enabled": self.enabled, "bind_address": self.bind_address,
             "port": self.port, "authentication": "bearer_owner_only_token",
             "loopback_only": True,
+            "configuration_endpoint": "/v1/configuration",
+            "configuration_authentication": (
+                "separate_owner_only_token"
+                if self.configuration_token_file else "not_configured"),
         }
 
 
@@ -184,6 +189,12 @@ class EmsControllerConfig:
     def resolved_api_token_file(self) -> str:
         return str(Path(self.api.token_file).expanduser())
 
+    @property
+    def resolved_configuration_token_file(self) -> str | None:
+        if self.api.configuration_token_file is None:
+            return None
+        return str(Path(self.api.configuration_token_file).expanduser())
+
     def public_dict(self) -> dict[str, Any]:
         return {
             "enabled": self.enabled,
@@ -202,6 +213,10 @@ class EmsControllerConfig:
             "snapshot": (self.snapshot.public_dict()
                          if self.snapshot is not None else None),
             "api": self.api.public_dict(),
+            "configuration_endpoint": "/v1/configuration",
+            "configuration_endpoint_authentication": (
+                "separate_owner_only_token"
+                if self.api.configuration_token_file else "not_configured"),
             "event_log": {
                 "max_bytes": self.event_log.max_bytes,
                 "max_files": self.event_log.max_files,
@@ -306,7 +321,8 @@ def _load_snapshot_source(data: Mapping[str, Any]) -> SnapshotSourceConfig:
 
 def _load_api(data: Mapping[str, Any]) -> ApiConfig:
     raw = _table(data, "api")
-    _reject_unknown(raw, {"enabled", "bind_address", "port", "token_file"}, "api")
+    _reject_unknown(raw, {"enabled", "bind_address", "port", "token_file",
+                          "configuration_token_file"}, "api")
     enabled = _boolean(raw.get("enabled", False), "api.enabled")
     bind_address = _string(raw.get("bind_address", "127.0.0.1"),
                            "api.bind_address")
@@ -319,8 +335,13 @@ def _load_api(data: Mapping[str, Any]) -> ApiConfig:
     token_file = _string(
         raw.get("token_file", "~/.config/ari-sofar-ems-controller/api.token"),
         "api.token_file")
+    config_token_file = raw.get("configuration_token_file")
+    if config_token_file is not None:
+        config_token_file = _string(config_token_file,
+                                    "api.configuration_token_file")
     return ApiConfig(enabled=enabled, bind_address=bind_address, port=port,
-                     token_file=token_file)
+                     token_file=token_file,
+                     configuration_token_file=config_token_file)
 
 
 def _load_event_log(data: Mapping[str, Any]) -> EventLogConfig:

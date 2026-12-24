@@ -13,6 +13,7 @@
   <link rel="stylesheet" href="/static/css/control.css?v=0.10.0">
   <link rel="stylesheet" href="/static/css/system-log.css?v=0.10.0">
   <link rel="stylesheet" href="/static/css/capabilities.css?v=0.10.0">
+  <link rel="stylesheet" href="/static/css/ems-controller.css?v=0.10.0">
   <script type="module" src="/static/js/app.js?v=0.10.0"></script>
 </head>
 <body>
@@ -39,6 +40,7 @@
     </div>
     <nav class="utility-controls" aria-label="Evidence utilities">
       <button type="button" class="utility-button control-open-button" id="control-open" aria-expanded="false" aria-controls="inverter-control-panel" title="Toggle integrated inverter control panel"><small>Inverter Control</small><strong id="control-summary">Selected inverter</strong></button>
+      <button type="button" class="utility-button" id="ems-controller-open" aria-expanded="false" aria-controls="ems-controller-panel" title="Compact Omarchy shadow EMS Controller panel (read-only status and shadow reference configuration; no inverter writes)"><small>EMS Controller</small><strong id="ems-controller-summary">Checking…</strong></button>
       <button type="button" class="utility-button console-group-toggle" popovertarget="console-monitoring" title="Monitoring options"><small>Monitoring ▾</small><strong>Diagnostics · Energy · Meter</strong></button>
       <div class="console-options" popover="auto" id="console-monitoring">
         <button type="button" class="utility-button" data-open="diagnostics" title="Communication and acquisition diagnostics"><small>Diagnostics</small><strong id="diag-summary">No data</strong></button>
@@ -74,6 +76,13 @@
       <button type="button" id="control-close" class="control-close" aria-label="Close inverter control panel">Close</button>
     </div>
     <div id="control-body" class="control-workspace" aria-live="polite"></div>
+  </section>
+  <section class="ems-controller-panel" id="ems-controller-panel" hidden aria-label="EMS Controller">
+    <div class="control-panel-head">
+      <div><strong>EMS Controller · Omarchy shadow</strong><span class="control-panel-subtitle">Shared acquisition · read-only shadow · no inverter writes</span></div>
+      <button type="button" id="ems-controller-close" class="control-close" aria-label="Close EMS Controller panel">Close</button>
+    </div>
+    <div id="ems-controller-body" class="ems-controller-body" aria-live="polite"></div>
   </section>
   <section class="ac-section" aria-label="Three-phase electrical measurements">
     <div class="ac-header">

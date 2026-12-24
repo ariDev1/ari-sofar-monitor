@@ -43,15 +43,26 @@ class _StatusHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(encoded)
 
-    def _authenticated(self) -> bool:
+    def _bearer(self) -> str | None:
         header = self.headers.get("Authorization", "")
         prefix = "Bearer "
         if not header.startswith(prefix):
-            return False
+            return None
         provided = header[len(prefix):].strip()
+        return provided or None
+
+    def _authenticated(self) -> bool:
+        provided = self._bearer()
         if not provided:
             return False
         expected = self.server.api_token  # type: ignore[attr-defined]
+        return hmac.compare_digest(provided, expected)
+
+    def _authenticated_configuration(self) -> bool:
+        provided = self._bearer()
+        expected = getattr(self.server, "config_token", None)
+        if not provided or not expected:
+            return False
         return hmac.compare_digest(provided, expected)
 
     def do_GET(self):  # noqa: N802 - stdlib handler API
@@ -92,6 +103,9 @@ class _StatusHandler(BaseHTTPRequestHandler):
                 return
             self._json(200, result)
             return
+        if path == "/v1/configuration":
+            self._json(200, controller.configuration_payload())
+            return
         self._json(404, {
             "contract": CONTROLLER_CONTRACT,
             "error": "not_found",
@@ -101,6 +115,46 @@ class _StatusHandler(BaseHTTPRequestHandler):
         self._method_not_allowed()
 
     def do_PUT(self):  # noqa: N802
+        parsed = urlparse(self.path)
+        if parsed.path == "/v1/configuration":
+            if not self._authenticated_configuration():
+                self._json(401, {
+                    "contract": "ems_controller_configuration_v1",
+                    "error": "configuration_authentication_required",
+                    "separate_configuration_token_required": True,
+                }, authenticate=True)
+                return
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+            except ValueError:
+                length = -1
+            if length < 0 or length > 4096:
+                self._json(400, {
+                    "contract": "ems_controller_configuration_v1",
+                    "error": "bounded_configuration_json_required",
+                })
+                return
+            try:
+                payload = json.loads(self.rfile.read(length).decode("utf-8"))
+            except (UnicodeDecodeError, ValueError):
+                self._json(400, {
+                    "contract": "ems_controller_configuration_v1",
+                    "error": "invalid_json",
+                })
+                return
+            controller = self.server.controller  # type: ignore[attr-defined]
+            try:
+                result = controller.update_desired(payload)
+            except ValueError as exc:
+                self._json(400, {
+                    "contract": "ems_controller_configuration_v1",
+                    "error": "configuration_rejected",
+                    "message": str(exc),
+                    "physical_write_capability": False,
+                })
+                return
+            self._json(200, result)
+            return
         self._method_not_allowed()
 
     def do_PATCH(self):  # noqa: N802
@@ -127,7 +181,8 @@ class StatusApi:
     """Small stdlib HTTP status server; GET only, bearer token, loopback only."""
 
     def __init__(self, config: ApiConfig, controller, *,
-                 token: str | None = None):
+                 token: str | None = None,
+                 configuration_token: str | None = None):
         if not is_loopback_host(config.bind_address):
             raise StatusApiError("status API bind address must be loopback")
         self.config = config
@@ -136,6 +191,15 @@ class StatusApi:
             config.token_file)
         if not isinstance(self._token, str) or not self._token.strip():
             raise StatusApiError("status API token must be non-empty")
+        self._config_token = configuration_token
+        if self._config_token is None and config.configuration_token_file:
+            from ..gateway.security import load_owner_only_token
+            self._config_token = load_owner_only_token(
+                str(Path(config.configuration_token_file).expanduser()))
+        if self._config_token is not None and (
+                not isinstance(self._config_token, str) or
+                not self._config_token.strip()):
+            raise StatusApiError("configuration token must be non-empty")
         self._server: HTTPServer | None = None
         self._thread: threading.Thread | None = None
 
@@ -146,6 +210,7 @@ class StatusApi:
                             _StatusHandler)
         server.controller = self.controller  # type: ignore[attr-defined]
         server.api_token = self._token  # type: ignore[attr-defined]
+        server.config_token = self._config_token  # type: ignore[attr-defined]
         server.daemon_threads = True
         self._server = server
         self._thread = threading.Thread(

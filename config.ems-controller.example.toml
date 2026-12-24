@@ -48,6 +48,8 @@ enabled = false
 bind_address = "127.0.0.1"
 port = 18090
 token_file = "/etc/ari-sofar-ems-controller/api.token"
+# Separate owner-only token for persistent desired-reference configuration.
+configuration_token_file = "/etc/ari-sofar-ems-controller/configuration.token"
 
 [event_log]
 max_bytes = 8388608

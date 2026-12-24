@@ -1,0 +1,16 @@
+# Sanitized example only. Do not install during development.
+# Dedicated authenticated SSH tunnel from the workstation Viewer backend to
+# the Omarchy shadow EMS Controller API (loopback only). Keep tokens owner-only.
+[Unit]
+Description=ARI SOFAR authenticated SSH tunnel to EMS Controller API
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/ssh -N -i /home/rene1/.ssh/id_ed25519 -L 127.0.0.1:18090:127.0.0.1:18090 -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -o ServerAliveCountMax=3 -o ConnectTimeout=10 -o BatchMode=yes rene@OMARCHY_HOST
+Restart=always
+RestartSec=5
+TimeoutStopSec=10
+
+[Install]
+WantedBy=default.target

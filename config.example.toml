@@ -25,6 +25,18 @@ system_log_max_size_mb = 50
 # Workstation lifecycle configuration. Manual viewer startup is the default for
 # new installations; automatic startup is opt-in. Dedicated gateways and
 # required tunnels keep their own independent service configuration.
+# Optional Phase 4A Viewer proxy for the Omarchy shadow EMS controller through
+# a dedicated authenticated SSH tunnel. Configuration edits change shadow
+# reference values only; no inverter writes occur from this endpoint.
+# [ems_controller]
+# enabled = false
+# address = "127.0.0.1"
+# port = 18090
+# status_token_file = "/home/rene1/.config/ari-sofar-monitor/controller-api.token"
+# config_token_file = "/home/rene1/.config/ari-sofar-monitor/controller-config.token"
+# use_tls = false
+# network_timeout_s = 4.0
+
 [service]
 host = "127.0.0.1"
 port = 8788

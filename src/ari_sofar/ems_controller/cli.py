@@ -38,6 +38,9 @@ def _check_config(config) -> None:
         load_token_file(config.gateway.token_file)
     if config.api.enabled:
         load_api_token(config.resolved_api_token_file)
+        if config.resolved_configuration_token_file:
+            from ..gateway.security import load_owner_only_token
+            load_owner_only_token(config.resolved_configuration_token_file)
     # Parent of state/events must be creatable or already exist; do not create
     # or write anything during --check.
     state = Path(config.state_dir).expanduser()
@@ -64,6 +67,10 @@ def main(argv=None) -> int:
                 "snapshot": (config.snapshot.public_dict()
                              if config.snapshot is not None else None),
                 "api": config.api.public_dict(),
+                "configuration_endpoint_authentication": (
+                    "separate_owner_only_token"
+                    if config.api.configuration_token_file else
+                    "not_configured"),
                 "enabled": config.enabled,
             }, sort_keys=True, indent=2))
             return 0

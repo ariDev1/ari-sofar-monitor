@@ -47,6 +47,7 @@ where = ["src"]
     "docs/ari-sofar-gateway.service.example",
     "docs/ari-sofar-ems-controller.service.example",
     "docs/ari-sofar-local-acquisition.service.example",
+    "docs/ari-sofar-controller-tunnel.service.example",
 ]
 
 [tool.pytest.ini_options]

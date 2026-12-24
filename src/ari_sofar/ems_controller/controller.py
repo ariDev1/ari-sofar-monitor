@@ -7,7 +7,9 @@ loads a command credential and never corrects inverter settings.
 """
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import datetime, timezone
+from pathlib import Path
 import threading
 import time
 from typing import Any, Callable, Mapping
@@ -17,6 +19,8 @@ from .client import (COMMUNICATION_ERROR_CATEGORIES, GatewayReadClient,
                      ReadOutcome)
 from .snapshot_client import SnapshotReadClient
 from .config import EmsControllerConfig
+from .desired import (DesiredConfigError, DesiredConfigStore, EDITABLE_BOUNDS,
+                      FIXED_FIELDS, validate_desired_payload)
 from .events import EventLog
 from .plan import (
     BLOCK_ORDER, BLOCK_SPECS, CONFIG_BLOCKS, MASK_ORDER, MASK_SPECS,
@@ -40,8 +44,26 @@ class ShadowController:
                  clock: Callable[[], float] = time.monotonic,
                  wall_clock: Callable[[], datetime] | None = None,
                  sleeper: Callable[[float], None] = time.sleep):
-        self.config = config
         self.clock = clock
+        self.desired_store = DesiredConfigStore(
+            Path(config.state_dir).expanduser() / "desired.json",
+            device_id=config.device_id, wall_clock=wall_clock)
+        persisted_desired = self.desired_store.load()
+        desired_metadata: dict[str, Any] = {
+            "source": "config_default",
+            "persisted": False,
+            "updated_at": None,
+        }
+        if persisted_desired is not None:
+            config = replace(config, desired=dict(persisted_desired["desired"]))
+            desired_metadata = {
+                "source": persisted_desired["source"],
+                "persisted": True,
+                "updated_at": persisted_desired.get("updated_at"),
+                "path_name": persisted_desired.get("path_name"),
+            }
+        self.config = config
+        self._desired_metadata = desired_metadata
         self.wall_clock = wall_clock or (lambda: datetime.now(timezone.utc))
         self._sleeper = sleeper
         self._lock = threading.RLock()
@@ -755,6 +777,68 @@ class ShadowController:
         with self._lock:
             report = self._build_report(self.clock(), _iso(self.wall_clock))
             return report
+
+    def configuration_payload(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "contract": "ems_controller_configuration_v1",
+                "device_id": self.config.device_id,
+                "profile": self.config.profile,
+                "desired": dict(self.config.desired),
+                "editable_fields": list(EDITABLE_BOUNDS),
+                "editable_bounds": {
+                    key: {"min": low, "max": high, "unit": "W"}
+                    for key, (low, high) in EDITABLE_BOUNDS.items()
+                },
+                "fixed_fields": dict(FIXED_FIELDS),
+                "constraints": ["blo_w <= bup_w", "integers only",
+                                "reviewed Fixed Passive bounds"],
+                "storage": dict(self._desired_metadata),
+                "shadow_reference_only": True,
+                "physical_write_capability": False,
+                "physical_transmission": False,
+                "command_credentials_configured": False,
+                "note": ("Changes affect shadow reference values only; no "
+                         "inverter write or automatic correction occurs"),
+            }
+
+    def update_desired(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        with self._lock:
+            if self._closed:
+                raise DesiredConfigError("controller is closed")
+            validated = validate_desired_payload(payload)
+            previous = dict(self.config.desired)
+            stored = self.desired_store.save(validated)
+            self.config = replace(self.config, desired=dict(validated))
+            self._desired_metadata = {
+                "source": stored["source"],
+                "persisted": True,
+                "updated_at": stored.get("updated_at"),
+                "path_name": stored.get("path_name"),
+                "digest": stored.get("digest"),
+            }
+            self._emit("desired_configuration_updated", "info", {
+                "previous": previous,
+                "desired": dict(validated),
+                "persisted": True,
+                "updated_at": stored.get("updated_at"),
+                "digest": stored.get("digest"),
+                "shadow_reference_only": True,
+                "physical_write_capability": False,
+            })
+            report = self._build_report(self.clock(), _iso(self.wall_clock))
+            self._persist(report, changed=True)
+            configuration = self.configuration_payload()
+            configuration["readback"] = {
+                "verified": configuration["desired"] == dict(validated),
+                "persisted": True,
+                "updated_at": stored.get("updated_at"),
+                "digest": stored.get("digest"),
+                "read_back_at": _iso(self.wall_clock),
+            }
+            configuration["comparison_status"] = report["configuration"]["status"]
+            configuration["differences"] = report["configuration"]["differences"]
+            return configuration
 
     def _state_document(self, report: Mapping[str, Any]) -> dict[str, Any]:
         return {
