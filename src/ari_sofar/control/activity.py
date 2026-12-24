@@ -25,6 +25,7 @@ ACTIVITY_CONTRACT = "interactive_activity_log_v1"
 DEFAULT_PAGE_SIZE = 25
 MAX_PAGE_SIZE = 200
 MEASUREMENT_LINK_WINDOW_SECONDS = 300
+MAX_ACTIVITY_EXPORT_EVENTS = 5000
 
 CATEGORY_LABELS = {
     "session": "Session",
@@ -1013,20 +1014,30 @@ def build_audit_events(snapshot: Mapping[str, Any],
 def _observed_state_events(queries_path: str | Path | None,
                            devices: list[Mapping[str, Any]],
                            start_at: str | None, end_at: str | None,
-                           *, limit: int = 500) -> list[dict[str, Any]]:
+                           *, limit: int = 500,
+                           with_status: bool = False):
+    """Bounded observed-state transitions/fault evidence in the requested range.
+
+    State transitions use the indexed measurement history range and one
+    preceding-row lookup instead of a full-history window function. Fault
+    snapshots are date-bounded in SQL and newest-first before the bound so a
+    long history cannot silently omit recent evidence.
+    """
     if not queries_path:
-        return []
+        return ([], False) if with_status else []
     path = Path(queries_path)
     if not path.is_file():
-        return []
+        return ([], False) if with_status else []
     events: list[dict[str, Any]] = []
+    truncated = False
     try:
         uri = path.resolve().as_uri()
         separator = "&" if "?" in uri else "?"
         db = sqlite3.connect(f"{uri}{separator}mode=ro", uri=True,
                              timeout=10, check_same_thread=False)
     except (OSError, sqlite3.Error):
-        return []
+        return ([], False) if with_status else []
+    state_limit = max(1, int(limit))
     try:
         db.row_factory = sqlite3.Row
         for device in devices:
@@ -1035,149 +1046,163 @@ def _observed_state_events(queries_path: str | Path | None,
                 continue
             try:
                 rows = db.execute("""
-                    WITH state_rows AS (
-                      SELECT m.measurement_id,m.cycle_id,m.response_received_at,
-                             m.value,m.unit,m.raw_words_json,m.catalogue_id,
-                             m.catalogue_version,m.semantic_status,
-                             LAG(m.value) OVER (
-                               ORDER BY m.response_received_at,m.measurement_id
-                             ) AS previous_value,
-                             LAG(m.measurement_id) OVER (
-                               ORDER BY m.response_received_at,m.measurement_id
-                             ) AS previous_measurement_id,
-                             LAG(m.cycle_id) OVER (
-                               ORDER BY m.response_received_at,m.measurement_id
-                             ) AS previous_cycle_id,
-                             LAG(m.response_received_at) OVER (
-                               ORDER BY m.response_received_at,m.measurement_id
-                             ) AS previous_response_received_at,
-                             LAG(m.raw_words_json) OVER (
-                               ORDER BY m.response_received_at,m.measurement_id
-                             ) AS previous_raw_words_json
-                      FROM measurements m
-                      JOIN cycles c ON c.cycle_id=m.cycle_id
-                      WHERE m.device_id=? AND m.name='inverter_operating_state'
-                        AND c.completed_at IS NOT NULL
-                    )
-                    SELECT * FROM state_rows
-                    WHERE previous_value IS NOT NULL AND value IS NOT NULL
-                      AND value != previous_value
-                      AND (? IS NULL OR response_received_at>=?)
-                      AND (? IS NULL OR response_received_at<=?)
-                    ORDER BY response_received_at,measurement_id
+                    SELECT m.measurement_id,m.cycle_id,m.response_received_at,
+                           m.value,m.unit,m.raw_words_json,m.catalogue_id,
+                           m.catalogue_version,m.semantic_status
+                    FROM measurements m
+                    JOIN cycles c ON c.cycle_id=m.cycle_id
+                    WHERE m.device_id=? AND m.name='inverter_operating_state'
+                      AND c.completed_at IS NOT NULL
+                      AND (? IS NULL OR m.response_received_at>=?)
+                      AND (? IS NULL OR m.response_received_at<=?)
+                    ORDER BY m.response_received_at DESC,m.measurement_id DESC
                     LIMIT ?
-                """, (device_id, start_at, start_at, end_at, end_at, limit + 1)).fetchall()
+                """, (device_id, start_at, start_at, end_at, end_at,
+                      state_limit + 1)).fetchall()
             except sqlite3.Error:
                 continue
-            for row in rows[:limit]:
-                prev_words = _list(row["previous_raw_words_json"]) or []
-                raw_words = _list(row["raw_words_json"]) or []
-                observed_at = row["response_received_at"]
-                payload = {
-                    "previous_value": row["previous_value"],
-                    "observed_value": row["value"],
-                    "physical_transition_time": None,
-                    "previous_measurement": {
-                        "measurement_id": row["previous_measurement_id"],
-                        "cycle_id": row["previous_cycle_id"],
-                        "response_received_at": row["previous_response_received_at"],
-                        "raw_words": prev_words,
-                    },
-                    "first_observed_measurement": {
-                        "measurement_id": row["measurement_id"],
-                        "cycle_id": row["cycle_id"],
-                        "response_received_at": observed_at,
-                        "raw_words": raw_words,
-                        "catalogue_id": row["catalogue_id"],
-                        "catalogue_version": row["catalogue_version"],
-                        "semantic_status": row["semantic_status"],
-                    },
-                }
-                event = _base_event(
-                    activity_id=(f"observed_state:{device_id}:"
-                                 f"{row['measurement_id']}:"
-                                 f"{row['previous_measurement_id']}"),
-                    created_at=observed_at,
-                    device_id=device_id,
-                    device_name=device.get("name"),
-                    event_class="observed_state",
-                    layer="observed",
-                    category="observed_state",
-                    event_type="observed_operating_state_transition",
-                    result="info",
-                    label=(f"Observed operating state {row['previous_value']} → "
-                           f"{row['value']}"),
-                    summary=("Independently observed inverter operating-state change "
-                             "in stored measurements; physical transition time is "
-                             "not known"),
-                    physical_transmission=False,
-                    source_table="measurements",
-                    source_id=row["measurement_id"],
-                    session=None,
-                    payload=payload,
-                    details={
-                        "record_class": "observed_measurement",
-                        "source_table": "measurements",
-                        "measurement_id": row["measurement_id"],
-                        "cycle_id": row["cycle_id"],
-                        "previous_measurement_id": row["previous_measurement_id"],
-                        "previous_cycle_id": row["previous_cycle_id"],
-                        "previous_value": row["previous_value"],
-                        "observed_value": row["value"],
-                        "unit": row["unit"],
-                        "raw_words": raw_words,
-                        "previous_raw_words": prev_words,
-                        "previous_observed_at": row["previous_response_received_at"],
-                        "first_observed_at": observed_at,
-                        "physical_transition_time": None,
-                        "catalogue_id": row["catalogue_id"],
-                        "catalogue_version": row["catalogue_version"],
-                        "semantic_status": row["semantic_status"],
-                        "measurement_history": {
+            if len(rows) > state_limit:
+                truncated = True
+                rows = rows[:state_limit]
+            if not rows:
+                continue
+            rows = list(reversed(rows))
+            first = rows[0]
+            previous = db.execute("""
+                SELECT m.measurement_id,m.cycle_id,m.response_received_at,
+                       m.value,m.raw_words_json
+                FROM measurements m
+                JOIN cycles c ON c.cycle_id=m.cycle_id
+                WHERE m.device_id=? AND m.name='inverter_operating_state'
+                  AND c.completed_at IS NOT NULL
+                  AND (m.response_received_at<? OR
+                       (m.response_received_at=? AND m.measurement_id<?))
+                ORDER BY m.response_received_at DESC,m.measurement_id DESC LIMIT 1
+            """, (device_id, first["response_received_at"],
+                  first["response_received_at"], first["measurement_id"])).fetchone()
+            previous_row = previous
+            for row in rows:
+                if previous_row is not None:
+                    previous_value = previous_row["value"]
+                    previous_measurement_id = previous_row["measurement_id"]
+                    previous_cycle_id = previous_row["cycle_id"]
+                    previous_response_received_at = previous_row["response_received_at"]
+                    prev_words = _list(previous_row["raw_words_json"]) or []
+                    if (previous_value is not None and row["value"] is not None
+                            and row["value"] != previous_value):
+                        raw_words = _list(row["raw_words_json"]) or []
+                        observed_at = row["response_received_at"]
+                        payload = {
+                            "previous_value": previous_value,
+                            "observed_value": row["value"],
+                            "physical_transition_time": None,
+                            "previous_measurement": {
+                                "measurement_id": previous_measurement_id,
+                                "cycle_id": previous_cycle_id,
+                                "response_received_at": previous_response_received_at,
+                                "raw_words": prev_words,
+                            },
+                            "first_observed_measurement": {
+                                "measurement_id": row["measurement_id"],
+                                "cycle_id": row["cycle_id"],
+                                "response_received_at": observed_at,
+                                "raw_words": raw_words,
+                                "catalogue_id": row["catalogue_id"],
+                                "catalogue_version": row["catalogue_version"],
+                                "semantic_status": row["semantic_status"],
+                            },
+                        }
+                        event = _base_event(
+                            activity_id=(f"observed_state:{device_id}:"
+                                         f"{row['measurement_id']}:"
+                                         f"{previous_measurement_id}"),
+                            created_at=observed_at,
+                            device_id=device_id,
+                            device_name=device.get("name"),
+                            event_class="observed_state",
+                            layer="observed",
+                            category="observed_state",
+                            event_type="observed_operating_state_transition",
+                            result="info",
+                            label=(f"Observed operating state {previous_value} → "
+                                   f"{row['value']}"),
+                            summary=("Independently observed inverter operating-state change "
+                                     "in stored measurements; physical transition time is "
+                                     "not known"),
+                            physical_transmission=False,
+                            source_table="measurements",
+                            source_id=row["measurement_id"],
+                            session=None,
+                            payload=payload,
+                            details={
+                                "record_class": "observed_measurement",
+                                "source_table": "measurements",
+                                "measurement_id": row["measurement_id"],
+                                "cycle_id": row["cycle_id"],
+                                "previous_measurement_id": previous_measurement_id,
+                                "previous_cycle_id": previous_cycle_id,
+                                "previous_value": previous_value,
+                                "observed_value": row["value"],
+                                "unit": row["unit"],
+                                "raw_words": raw_words,
+                                "previous_raw_words": prev_words,
+                                "previous_observed_at": previous_response_received_at,
+                                "first_observed_at": observed_at,
+                                "physical_transition_time": None,
+                                "catalogue_id": row["catalogue_id"],
+                                "catalogue_version": row["catalogue_version"],
+                                "semantic_status": row["semantic_status"],
+                                "measurement_history": {
+                                    "available": True,
+                                    "measurement_id": row["measurement_id"],
+                                    "cycle_id": row["cycle_id"],
+                                    "timestamp": observed_at,
+                                },
+                            },
+                            sequence=row["measurement_id"],
+                        )
+                        event["measurement_history"] = {
                             "available": True,
+                            "timestamp": observed_at,
+                            "device_id": device_id,
                             "measurement_id": row["measurement_id"],
                             "cycle_id": row["cycle_id"],
-                            "timestamp": observed_at,
-                        },
-                    },
-                    sequence=row["measurement_id"],
-                )
-                event["measurement_history"] = {
-                    "available": True,
-                    "timestamp": observed_at,
-                    "device_id": device_id,
-                    "measurement_id": row["measurement_id"],
-                    "cycle_id": row["cycle_id"],
-                    "window_seconds": MEASUREMENT_LINK_WINDOW_SECONDS,
-                    "exact_stored_measurement": True,
-                }
-                events.append(event)
+                            "window_seconds": MEASUREMENT_LINK_WINDOW_SECONDS,
+                            "exact_stored_measurement": True,
+                        }
+                        events.append(event)
+                previous_row = row
         # Observed active/unknown fault bits from persisted diagnostic snapshots.
+        ids = [item["id"] for item in devices if item.get("id")]
         try:
-            fault_rows = db.execute("""
-                SELECT s.snapshot_id,s.device_id,s.started_at,b.parameter_id,
-                       b.raw_words_json,b.response_received_at,v.value_json
-                FROM auxiliary_snapshots s
-                JOIN auxiliary_blocks b ON b.snapshot_id=s.snapshot_id
-                JOIN auxiliary_values v ON v.block_id=b.block_id
-                WHERE s.kind='diagnostics_fault_status'
-                  AND s.device_id IN (%s)
-                  AND b.parameter_id LIKE 'fault_words%%'
-                  AND b.outcome='success'
-                  AND b.raw_words_json IS NOT NULL
-                  AND (? IS NULL OR b.response_received_at>=?)
-                  AND (? IS NULL OR b.response_received_at<=?)
-                ORDER BY b.response_received_at,b.block_id
-                LIMIT 4000
-            """ % ",".join("?" for _ in devices if _.get("id")),
-                (*[item["id"] for item in devices if item.get("id")],
-                 start_at, start_at, end_at, end_at)).fetchall()
+            if ids:
+                rows = db.execute("""
+                    SELECT s.snapshot_id,s.device_id,s.started_at,b.parameter_id,
+                           b.raw_words_json,b.response_received_at,v.value_json,
+                           b.block_id
+                    FROM auxiliary_snapshots s
+                    JOIN auxiliary_blocks b ON b.snapshot_id=s.snapshot_id
+                    JOIN auxiliary_values v ON v.block_id=b.block_id
+                    WHERE s.kind='diagnostics_fault_status'
+                      AND s.device_id IN (%s)
+                      AND b.parameter_id LIKE 'fault_words%%'
+                      AND b.outcome='success'
+                      AND b.raw_words_json IS NOT NULL
+                      AND (? IS NULL OR b.response_received_at>=?)
+                      AND (? IS NULL OR b.response_received_at<=?)
+                    ORDER BY b.response_received_at DESC,b.block_id DESC
+                    LIMIT ?
+                """ % ",".join("?" for _ in ids),
+                    (*ids, start_at, start_at, end_at, end_at, 4001)).fetchall()
+            else:
+                rows = []
         except sqlite3.Error:
-            fault_rows = []
+            rows = []
+        if len(rows) > 4000:
+            truncated = True
+            rows = rows[:4000]
         devices_by_id = {item.get("id"): item for item in devices}
-        for row in fault_rows:
-            if len(events) >= limit:
-                break
+        for row in rows:
             value = _dict(row["value_json"])
             faults = value.get("faults")
             if not isinstance(faults, Mapping):
@@ -1248,7 +1273,7 @@ def _observed_state_events(queries_path: str | Path | None,
             events.append(event)
     finally:
         db.close()
-    return events
+    return (events, truncated) if with_status else events
 
 
 def _measurement_ranges(queries_path: str | Path | None,
@@ -1317,6 +1342,15 @@ def build_observed_events(queries_path: str | Path | None,
                           devices: list[Mapping[str, Any]],
                           start_at: str | None, end_at: str | None) -> list[dict[str, Any]]:
     return _observed_state_events(queries_path, devices, start_at, end_at)
+
+
+def build_observed_events_with_status(
+        queries_path: str | Path | None,
+        devices: list[Mapping[str, Any]],
+        start_at: str | None, end_at: str | None,
+        *, limit: int = 500) -> tuple[list[dict[str, Any]], bool]:
+    return _observed_state_events(queries_path, devices, start_at, end_at,
+                                  limit=limit, with_status=True)
 
 
 def _sort_value(event: Mapping[str, Any]) -> tuple[Any, int, str]:
@@ -1396,7 +1430,8 @@ def activity_payload(events: list[dict[str, Any]],
                      search: str | None = None,
                      page: int = 1, page_size: int = DEFAULT_PAGE_SIZE,
                      order: str = "desc",
-                     selected_device: str | None = None) -> dict[str, Any]:
+                     selected_device: str | None = None,
+                     history_truncated: bool = False) -> dict[str, Any]:
     device_map = {item.get("id"): item for item in devices}
     session_map = {item["session_id"]: item for item in sessions}
     # Session facets always contain every persisted session for the selected
@@ -1515,6 +1550,7 @@ def activity_payload(events: list[dict[str, Any]],
         },
         "physical_transmission": any(
             bool(item.get("physical_transmission")) for item in page_events),
+        "history_truncated": bool(history_truncated),
         "note": ("Activity Log is a read-only normalized view of persisted audit, "
                  "physical-command and measurement records. It never transmits to "
                  "or writes to a device and does not replace original audit chains."),

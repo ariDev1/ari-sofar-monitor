@@ -14978,15 +14978,26 @@ def activity_log(runtime, device_ids: list[str] | tuple[str, ...] | None = None,
         finally:
             store.close()
     events = activity_module.build_audit_events(snapshot, device_map)
-    events.extend(activity_module.build_observed_events(
-        getattr(getattr(runtime, "queries", None), "path", None),
-        devices, start, end))
+    history_truncated = False
+    # Observed measurement/fault events never carry a control session_id; when
+    # a session filter is active they cannot match, so skip that query and the
+    # measurement-link range lookup entirely.
+    if not session_id:
+        observed, history_truncated = activity_module.build_observed_events_with_status(
+            getattr(getattr(runtime, "queries", None), "path", None),
+            devices, start, end)
+        events.extend(observed)
     activity_module.annotate_measurement_history(
         events, getattr(getattr(runtime, "queries", None), "path", None))
     if format in ("csv", "jsonl"):
         filtered = activity_module.filter_activity_events(
             events, session_id=session_id, category=category, result=result,
             event_class=event_class, search=search, order=order)
+        if len(filtered) > activity_module.MAX_ACTIVITY_EXPORT_EVENTS:
+            raise ValueError(
+                f"Export exceeds bounded limit of "
+                f"{activity_module.MAX_ACTIVITY_EXPORT_EVENTS} events; "
+                "narrow the filters or time range")
         return activity_module.export_events(filtered, format)
     selected_device = devices[0]["id"] if len(devices) == 1 else "all"
     return activity_module.activity_payload(
@@ -14994,7 +15005,8 @@ def activity_log(runtime, device_ids: list[str] | tuple[str, ...] | None = None,
         start=start, end=end, session_id=session_id, category=category,
         result=result, event_class=event_class, search=search,
         page=page, page_size=page_size, order=order,
-        selected_device=selected_device)
+        selected_device=selected_device,
+        history_truncated=history_truncated)
 
 
 __all__ = [

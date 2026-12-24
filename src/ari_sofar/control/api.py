@@ -764,14 +764,17 @@ async def device_control_events(request):
         raise web.HTTPBadRequest(text="Unknown view")
     if view == "activity":
         args = _activity_arguments(request, fixed_device_id=device.id)
-        result = await asyncio.to_thread(
-            _activity_log, runtime, args["device_ids"],
-            start=args["start"], end=args["end"],
-            session_id=args["session_id"], category=args["category"],
-            result=args["result"], event_class=args["event_class"],
-            search=args["search"], page=args["page"],
-            page_size=args["page_size"], order=args["order"],
-            format=args["format"])
+        try:
+            result = await asyncio.to_thread(
+                _activity_log, runtime, args["device_ids"],
+                start=args["start"], end=args["end"],
+                session_id=args["session_id"], category=args["category"],
+                result=args["result"], event_class=args["event_class"],
+                search=args["search"], page=args["page"],
+                page_size=args["page_size"], order=args["order"],
+                format=args["format"])
+        except ValueError as exc:
+            raise web.HTTPBadRequest(text=str(exc)) from exc
         return _response_for_activity(result)
     start = request.query.get("start")
     end = request.query.get("end")
@@ -798,14 +801,17 @@ async def activity(request):
         missing = [item for item in device_ids if item not in known]
         if missing:
             raise web.HTTPNotFound(text="Unknown device")
-    result = await asyncio.to_thread(
-        _activity_log, runtime, device_ids,
-        start=args["start"], end=args["end"],
-        session_id=args["session_id"], category=args["category"],
-        result=args["result"], event_class=args["event_class"],
-        search=args["search"], page=args["page"],
-        page_size=args["page_size"], order=args["order"],
-        format=args["format"])
+    try:
+        result = await asyncio.to_thread(
+            _activity_log, runtime, device_ids,
+            start=args["start"], end=args["end"],
+            session_id=args["session_id"], category=args["category"],
+            result=args["result"], event_class=args["event_class"],
+            search=args["search"], page=args["page"],
+            page_size=args["page_size"], order=args["order"],
+            format=args["format"])
+    except ValueError as exc:
+        raise web.HTTPBadRequest(text=str(exc)) from exc
     return _response_for_activity(result)
 
 
@@ -813,14 +819,17 @@ async def device_activity(request):
     device = _device(request)
     runtime = _runtime(request)
     args = _activity_arguments(request, fixed_device_id=device.id)
-    result = await asyncio.to_thread(
-        _activity_log, runtime, args["device_ids"],
-        start=args["start"], end=args["end"],
-        session_id=args["session_id"], category=args["category"],
-        result=args["result"], event_class=args["event_class"],
-        search=args["search"], page=args["page"],
-        page_size=args["page_size"], order=args["order"],
-        format=args["format"])
+    try:
+        result = await asyncio.to_thread(
+            _activity_log, runtime, args["device_ids"],
+            start=args["start"], end=args["end"],
+            session_id=args["session_id"], category=args["category"],
+            result=args["result"], event_class=args["event_class"],
+            search=args["search"], page=args["page"],
+            page_size=args["page_size"], order=args["order"],
+            format=args["format"])
+    except ValueError as exc:
+        raise web.HTTPBadRequest(text=str(exc)) from exc
     return _response_for_activity(result)
 
 

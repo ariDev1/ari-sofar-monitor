@@ -739,6 +739,51 @@ def test_activity_log_normalizes_legacy_session_end_wording():
         "no physical command transmitted")
 
 
+def test_activity_log_observed_state_bound_keeps_newest_and_reports_truncation(tmp_path):
+    from ari_sofar.control.activity import build_observed_events_with_status
+    app, home, lab, production = _service(tmp_path)
+    store = Store(production)
+    base = datetime.now(timezone.utc) - timedelta(seconds=70)
+    try:
+        for index, value in enumerate((2.0, 3.0, 2.0, 3.0, 2.0, 3.0, 2.0)):
+            at = base + timedelta(seconds=index)
+            cycle_id = f"bounded-state-{index}"
+            store.db.execute(
+                """INSERT INTO cycles(cycle_id,device_id,started_at,completed_at,
+                   catalogue_id,catalogue_version,decoder_version,communication_outcome)
+                   VALUES(?,?,?,?,?,?,?,?)""",
+                (cycle_id, home.id, at.isoformat(), at.isoformat(),
+                 "test", "1", "test", "success"))
+            store.db.execute(
+                """INSERT INTO measurements(cycle_id,device_id,name,raw_address,
+                   raw_words_json,value,unit,decoder_version,semantic_status,
+                   catalogue_version,catalogue_id,request_started_at,
+                   response_received_at,sign_status,validation_status)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (cycle_id, home.id, "inverter_operating_state", 0x0200,
+                 json.dumps([int(value)]), value, "code", "test", "validated",
+                 "1", "test", at.isoformat(), at.isoformat(),
+                 "not_applicable", "validated"))
+        store.db.commit()
+    finally:
+        store.close()
+    events, truncated = build_observed_events_with_status(
+        production, [{"id": home.id, "name": home.name}], None, None, limit=2)
+    assert truncated is True
+    assert len(events) == 2
+    # Newest transitions survive; the oldest bounded transitions are omitted
+    # and reported explicitly instead of silently misreporting a total.
+    assert [event["details"]["observed_value"] for event in events] == [3.0, 2.0]
+    assert all(event["details"]["previous_value"] is not None for event in events)
+    in_window, truncated_window = build_observed_events_with_status(
+        production, [{"id": home.id, "name": home.name}],
+        (base + timedelta(seconds=2)).isoformat(),
+        (base + timedelta(seconds=4)).isoformat(), limit=10)
+    assert truncated_window is False
+    assert [event["details"]["observed_value"] for event in in_window] == [2.0, 3.0, 2.0]
+    assert all(event["details"]["previous_value"] is not None for event in in_window)
+
+
 def test_activity_log_observed_states_without_audit_database(tmp_path):
     app, home, lab, production = _service(tmp_path)
     audit_path = tmp_path / "ari-sofar-control-audit.sqlite"

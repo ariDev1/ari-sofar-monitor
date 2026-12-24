@@ -86,6 +86,8 @@ _CONTROL_EVIDENCE_INDEXES = (
         auxiliary_blocks_control_latest
         ON auxiliary_blocks(parameter_id,outcome,decode_outcome,
             response_received_at DESC,block_id DESC,snapshot_id)"""),
+    ("measurements_device_time", """CREATE INDEX IF NOT EXISTS
+        measurements_device_time ON measurements(device_id,response_received_at)"""),
 )
 
 SCHEMA_INDEXES = (
