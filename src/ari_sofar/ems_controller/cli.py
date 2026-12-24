@@ -42,9 +42,9 @@ def _check_config(config) -> None:
             from ..gateway.security import load_owner_only_token
             load_owner_only_token(config.resolved_configuration_token_file)
     if config.execution.enabled:
-        from .execution import load_autonomous_authorization
+        from .execution import load_execution_authorization
         from ..gateway.security import load_owner_only_token
-        load_autonomous_authorization(config)
+        load_execution_authorization(config)
         if config.resolved_write_token_file:
             load_owner_only_token(config.resolved_write_token_file)
         if config.resolved_ownership_token_file:
