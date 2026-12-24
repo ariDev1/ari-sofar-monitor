@@ -43,10 +43,13 @@ def _const_eval(node: ast.AST, env: dict[str, Any]) -> Any:
     raise ValueError(f"unsupported constant expression: {ast.dump(node)}")
 
 
-def extract_constants(path: Path) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
+def extract_constants(
+        path: Path,
+        initial_env: dict[str, Any] | None = None,
+) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
     source = path.read_text(encoding="utf-8")
     tree = ast.parse(source)
-    env: dict[str, Any] = {}
+    env: dict[str, Any] = dict(initial_env or {})
     locations: dict[str, dict[str, Any]] = {}
     for node in tree.body:
         targets: list[ast.expr] = []
@@ -150,8 +153,12 @@ def build_inventory(root: Path) -> dict[str, Any]:
     }
     envs: dict[str, dict[str, Any]] = {}
     locations: dict[str, dict[str, dict[str, Any]]] = {}
+    device_ids = root / "src/ari_sofar/device_ids.py"
+    device_env, _ = extract_constants(device_ids)
     for key in ("interactive", "unbalanced", "gateway_config", "ems_config"):
         envs[key], locations[key] = extract_constants(files[key])
+    envs["operating_modes"], locations["operating_modes"] = extract_constants(
+        files["operating_modes"], device_env)
 
     def pick(env_key: str, names: list[str]) -> dict[str, Any]:
         result = {}
@@ -238,8 +245,11 @@ def build_inventory(root: Path) -> dict[str, Any]:
         },
         "peak_mode4_reviewed_dual_identity_present": {
             "value": (
-                '("inverter_home", "V120005"): "01.36"' in operating_text and
-                '("inverter_lab", "V112351"): "01.08"' in operating_text and
+                envs["operating_modes"].get(
+                    "PEAK_SHAVING_MODE4_IDENTITY_PROTOCOLS") == {
+                        ("inverter_home", "V120005"): "01.36",
+                        ("inverter_lab", "V112351"): "01.08",
+                    } and
                 "inverter_home/V120005/01.36 or inverter_lab/V112351/01.08"
                 in gateway_text),
             "detail": "both reviewed identities are explicit in capability/gateway validation",
