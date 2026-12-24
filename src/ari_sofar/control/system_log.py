@@ -1863,7 +1863,7 @@ def _fault_rows(queries_path: str | Path | None,
             selected.reverse()
             boundary_rows = []
             boundary_at = boundary_before
-            if boundary_at is None and selected:
+            if boundary_at is None and (start is not None or truncated):
                 boundary_at = selected[0].get("observed_at")
             if boundary_at:
                 for row in db.execute(
@@ -2108,8 +2108,8 @@ def _derive_config_events(queries_path, devices, start, end,
             rows = rows[:6000]
         rows = [dict(row) for row in reversed(rows)]
         boundary_rows = []
-        if rows:
-            boundary_at = start or rows[0]["observed_at"]
+        if rows and (start is not None or truncated):
+            boundary_at = rows[0]["observed_at"]
             if boundary_at:
                 boundary_rows = [dict(row) for row in db.execute(
                     f"""WITH ranked AS (
@@ -2255,8 +2255,8 @@ def _derive_bms_events(queries_path, devices, start, end,
             truncated = True
             rows = rows[:6000]
         rows = [dict(row) for row in reversed(rows)]
-        if rows:
-            boundary_at = start or rows[0]["observed_at"]
+        if rows and (start is not None or truncated):
+            boundary_at = rows[0]["observed_at"]
             if boundary_at:
                 boundary_rows = [dict(row) for row in db.execute(
                     f"""WITH ranked AS (
