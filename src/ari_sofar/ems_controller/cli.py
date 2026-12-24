@@ -28,8 +28,14 @@ def parser():
 
 
 def _check_config(config) -> None:
-    from ..transport.remote_rtu import load_token_file
-    load_token_file(config.gateway.token_file)
+    if config.source == "snapshot":
+        from ..gateway.security import load_owner_only_token
+        if config.snapshot is None:
+            raise ControllerConfigError("source='snapshot' requires snapshot settings")
+        load_owner_only_token(config.snapshot.token_file)
+    else:
+        from ..transport.remote_rtu import load_token_file
+        load_token_file(config.gateway.token_file)
     if config.api.enabled:
         load_api_token(config.resolved_api_token_file)
     # Parent of state/events must be creatable or already exist; do not create
@@ -53,7 +59,10 @@ def main(argv=None) -> int:
                 "command_credentials_configured": False,
                 "profile": config.profile,
                 "desired": config.desired,
+                "source": config.source,
                 "gateway": config.gateway.public_dict(),
+                "snapshot": (config.snapshot.public_dict()
+                             if config.snapshot is not None else None),
                 "api": config.api.public_dict(),
                 "enabled": config.enabled,
             }, sort_keys=True, indent=2))

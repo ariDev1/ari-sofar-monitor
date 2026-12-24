@@ -1,0 +1,342 @@
+"""Strict TOML configuration for the local ARI acquisition owner (Phase 3B).
+
+Read-only by construction: there is no command credential, write scope or
+register-write option.  Validation never opens a socket or serial port.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import hashlib
+import math
+from pathlib import Path
+import tomllib
+from typing import Any, Mapping
+
+from ..transport.channel import is_loopback_host
+
+LOCAL_DEVICE_ID = "inverter_home"
+DEFAULT_API_PORT = 18082
+
+
+class LocalAcquisitionConfigError(ValueError):
+    pass
+
+
+def _finite(value: Any, name: str, *, minimum: float | None = None,
+            maximum: float | None = None) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a number")
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError(f"{name} must be finite")
+    if minimum is not None and number < minimum:
+        raise ValueError(f"{name} must be >= {minimum}")
+    if maximum is not None and number > maximum:
+        raise ValueError(f"{name} must be <= {maximum}")
+    return number
+
+
+def _integer(value: Any, name: str, *, minimum: int | None = None,
+             maximum: int | None = None) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{name} must be an integer")
+    if minimum is not None and value < minimum:
+        raise ValueError(f"{name} must be >= {minimum}")
+    if maximum is not None and value > maximum:
+        raise ValueError(f"{name} must be <= {maximum}")
+    return value
+
+
+def _string(value: Any, name: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{name} must be a non-empty string")
+    return value.strip()
+
+
+def _boolean(value: Any, name: str) -> bool:
+    if not isinstance(value, bool):
+        raise ValueError(f"{name} must be a boolean")
+    return value
+
+
+def _table(data: Mapping[str, Any], name: str) -> Mapping[str, Any]:
+    value = data.get(name, {})
+    if not isinstance(value, Mapping):
+        raise ValueError(f"[{name}] must be a TOML table")
+    return value
+
+
+def _reject_unknown(table: Mapping[str, Any], allowed: set[str],
+                    name: str) -> None:
+    unknown = sorted(set(table) - allowed)
+    if unknown:
+        raise ValueError(f"{name} has unsupported field(s): " + ", ".join(unknown))
+
+
+@dataclass(frozen=True)
+class LocalGatewayConfig:
+    address: str = "127.0.0.1"
+    port: int = 8080
+    channel: str = "inverter_1"
+    slave_id: int = 1
+    token_file: str = "/etc/ari-sofar-gateway/token"
+    use_tls: bool = False
+    ca_file: str | None = None
+    network_timeout_s: float = 4.0
+
+    def public_dict(self) -> dict[str, Any]:
+        return {
+            "address": self.address, "port": self.port,
+            "channel": self.channel, "slave_id": self.slave_id,
+            "use_tls": self.use_tls, "ca_file": self.ca_file,
+            "network_timeout_s": self.network_timeout_s,
+            "credential": "owner_only_read_token_file",
+            "write_capability": False,
+        }
+
+
+@dataclass(frozen=True)
+class LocalApiConfig:
+    enabled: bool = False
+    bind_address: str = "127.0.0.1"
+    port: int = DEFAULT_API_PORT
+    token_file: str = "~/.config/ari-sofar-local-acquisition/api.token"
+    request_timeout_s: float = 4.0
+
+    def public_dict(self) -> dict[str, Any]:
+        return {
+            "enabled": self.enabled, "bind_address": self.bind_address,
+            "port": self.port, "authentication": "bearer_owner_only_token",
+            "loopback_only": True, "endpoints": "read_only_snapshot_and_ondemand_read",
+            "request_timeout_s": self.request_timeout_s,
+        }
+
+
+@dataclass(frozen=True)
+class LocalEventLogConfig:
+    max_bytes: int = 8 * 1024 * 1024
+    max_files: int = 8
+    fsync: bool = True
+
+
+@dataclass(frozen=True)
+class LocalAcquisitionConfig:
+    enabled: bool
+    device_id: str
+    owner_id: str
+    catalogue_id: str
+    catalogue_version: str
+    gateway: LocalGatewayConfig
+    api: LocalApiConfig
+    state_dir: str
+    poll_interval_s: float = 1.0
+    state_interval_s: float = 3.0
+    dc_bus_interval_s: float = 3.0
+    mode_interval_s: float = 5.0
+    battery_limits_interval_s: float = 5.0
+    passive_fault_bms_interval_s: float = 10.0
+    mask_refresh_s: float = 300.0
+    cycle_budget_s: float = 0.90
+    on_demand_margin_s: float = 0.05
+    max_control_blocks_per_cycle: int = 2
+    snapshot_max_age_s: float = 3.0
+    ownership_ttl_s: float = 30.0
+    event_log: LocalEventLogConfig = field(default_factory=LocalEventLogConfig)
+    config_path: str | None = None
+    config_digest: str | None = None
+
+    @property
+    def state_path(self) -> Path:
+        return Path(self.state_dir).expanduser() / "state.json"
+
+    @property
+    def ownership_path(self) -> Path:
+        return Path(self.state_dir).expanduser() / "ownership.json"
+
+    @property
+    def events_dir(self) -> Path:
+        return Path(self.state_dir).expanduser() / "events"
+
+    @property
+    def resolved_api_token_file(self) -> str:
+        return str(Path(self.api.token_file).expanduser())
+
+    def public_dict(self) -> dict[str, Any]:
+        return {
+            "enabled": self.enabled,
+            "device_id": self.device_id,
+            "owner_id": self.owner_id,
+            "catalogue_id": self.catalogue_id,
+            "catalogue_version": self.catalogue_version,
+            "poll_interval_s": self.poll_interval_s,
+            "state_interval_s": self.state_interval_s,
+            "dc_bus_interval_s": self.dc_bus_interval_s,
+            "mode_interval_s": self.mode_interval_s,
+            "battery_limits_interval_s": self.battery_limits_interval_s,
+            "passive_fault_bms_interval_s": self.passive_fault_bms_interval_s,
+            "mask_refresh_s": self.mask_refresh_s,
+            "cycle_budget_s": self.cycle_budget_s,
+            "on_demand_margin_s": self.on_demand_margin_s,
+            "max_control_blocks_per_cycle": self.max_control_blocks_per_cycle,
+            "snapshot_max_age_s": self.snapshot_max_age_s,
+            "ownership_ttl_s": self.ownership_ttl_s,
+            "state_dir": str(Path(self.state_dir).expanduser()),
+            "gateway": self.gateway.public_dict(),
+            "api": self.api.public_dict(),
+            "event_log": {
+                "max_bytes": self.event_log.max_bytes,
+                "max_files": self.event_log.max_files,
+                "fsync": self.event_log.fsync,
+            },
+            "read_only": True,
+            "physical_write_capability": False,
+            "command_credentials_configured": False,
+        }
+
+
+def _load_gateway(data: Mapping[str, Any]) -> LocalGatewayConfig:
+    raw = _table(data, "gateway")
+    _reject_unknown(raw, {
+        "address", "port", "channel", "slave_id", "token_file",
+        "use_tls", "ca_file", "network_timeout_s"}, "gateway")
+    address = _string(raw.get("address", "127.0.0.1"), "gateway.address")
+    port = _integer(raw.get("port", 8080), "gateway.port", minimum=1,
+                    maximum=65535)
+    channel = _string(raw.get("channel", "inverter_1"), "gateway.channel")
+    slave_id = _integer(raw.get("slave_id", 1), "gateway.slave_id",
+                        minimum=1, maximum=247)
+    token_file = _string(raw.get("token_file", "/etc/ari-sofar-gateway/token"),
+                         "gateway.token_file")
+    use_tls = _boolean(raw.get("use_tls", False), "gateway.use_tls")
+    ca_file = raw.get("ca_file")
+    if ca_file is not None:
+        ca_file = _string(ca_file, "gateway.ca_file")
+    if use_tls and not ca_file:
+        raise ValueError("gateway.ca_file is required when gateway.use_tls is true")
+    if not use_tls and not is_loopback_host(address):
+        raise ValueError(
+            "Plaintext gateway HTTP is permitted only on loopback; use TLS "
+            "for non-loopback endpoints")
+    timeout_s = _finite(raw.get("network_timeout_s", 4.0),
+                        "gateway.network_timeout_s", minimum=0.1, maximum=60.0)
+    return LocalGatewayConfig(
+        address=address, port=port, channel=channel, slave_id=slave_id,
+        token_file=token_file, use_tls=use_tls, ca_file=ca_file,
+        network_timeout_s=timeout_s)
+
+
+def _load_api(data: Mapping[str, Any]) -> LocalApiConfig:
+    raw = _table(data, "api")
+    _reject_unknown(raw, {"enabled", "bind_address", "port", "token_file",
+                          "request_timeout_s"}, "api")
+    enabled = _boolean(raw.get("enabled", False), "api.enabled")
+    bind_address = _string(raw.get("bind_address", "127.0.0.1"),
+                           "api.bind_address")
+    if not is_loopback_host(bind_address):
+        raise ValueError("api.bind_address must be loopback")
+    port = _integer(raw.get("port", DEFAULT_API_PORT), "api.port",
+                    minimum=1, maximum=65535)
+    token_file = _string(
+        raw.get("token_file", "~/.config/ari-sofar-local-acquisition/api.token"),
+        "api.token_file")
+    request_timeout_s = _finite(raw.get("request_timeout_s", 4.0),
+                                "api.request_timeout_s", minimum=0.1,
+                                maximum=30.0)
+    return LocalApiConfig(enabled=enabled, bind_address=bind_address, port=port,
+                          token_file=token_file,
+                          request_timeout_s=request_timeout_s)
+
+
+def _load_event_log(data: Mapping[str, Any]) -> LocalEventLogConfig:
+    raw = _table(data, "event_log")
+    _reject_unknown(raw, {"max_bytes", "max_files", "fsync"}, "event_log")
+    return LocalEventLogConfig(
+        max_bytes=_integer(raw.get("max_bytes", 8 * 1024 * 1024),
+                           "event_log.max_bytes", minimum=256,
+                           maximum=256 * 1024 * 1024),
+        max_files=_integer(raw.get("max_files", 8), "event_log.max_files",
+                           minimum=1, maximum=64),
+        fsync=_boolean(raw.get("fsync", True), "event_log.fsync"))
+
+
+def load_local_acquisition_config(path: str | Path) -> LocalAcquisitionConfig:
+    config_path = Path(path)
+    try:
+        raw_bytes = config_path.read_bytes()
+    except OSError as exc:
+        raise LocalAcquisitionConfigError(
+            f"Cannot read local acquisition configuration {config_path}: {exc}") from exc
+    try:
+        data = tomllib.loads(raw_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+        raise LocalAcquisitionConfigError(
+            f"Invalid local acquisition TOML: {exc}") from exc
+    if not isinstance(data, dict):
+        raise ValueError("Local acquisition configuration must be a TOML table")
+    _reject_unknown(data, {
+        "enabled", "device_id", "owner_id", "catalogue_id", "catalogue_version",
+        "gateway", "api", "state_dir", "poll_interval_s", "state_interval_s",
+        "dc_bus_interval_s", "mode_interval_s", "battery_limits_interval_s",
+        "passive_fault_bms_interval_s", "mask_refresh_s", "cycle_budget_s",
+        "on_demand_margin_s", "max_control_blocks_per_cycle",
+        "snapshot_max_age_s", "ownership_ttl_s", "event_log"},
+        "local acquisition configuration")
+    enabled = _boolean(data.get("enabled", False), "enabled")
+    device_id = _string(data.get("device_id", LOCAL_DEVICE_ID), "device_id")
+    if device_id != LOCAL_DEVICE_ID:
+        raise ValueError(
+            "Phase 3B local acquisition is fixed to ARI device_id "
+            f"{LOCAL_DEVICE_ID!r}; Labor remains unchanged")
+    owner_id = _string(data.get("owner_id", "omarchy-local-acquisition"),
+                       "owner_id")
+    catalogue_id = _string(data.get("catalogue_id", "sofar_hyd_g3_v06"),
+                           "catalogue_id")
+    catalogue_version = _string(data.get("catalogue_version", "0.6.0"),
+                                "catalogue_version")
+    gateway = _load_gateway(data)
+    api = _load_api(data)
+    state_dir = _string(data.get("state_dir",
+                                 "~/.local/state/ari-sofar-local-acquisition"),
+                        "state_dir")
+    poll = _finite(data.get("poll_interval_s", 1.0), "poll_interval_s",
+                   minimum=0.5, maximum=60.0)
+    state_interval = _finite(data.get("state_interval_s", 3.0),
+                             "state_interval_s", minimum=poll, maximum=3600.0)
+    dc_interval = _finite(data.get("dc_bus_interval_s", 3.0),
+                          "dc_bus_interval_s", minimum=poll, maximum=3600.0)
+    mode_interval = _finite(data.get("mode_interval_s", 5.0),
+                            "mode_interval_s", minimum=poll, maximum=3600.0)
+    limits_interval = _finite(data.get("battery_limits_interval_s", 5.0),
+                              "battery_limits_interval_s", minimum=poll,
+                              maximum=3600.0)
+    passive_interval = _finite(
+        data.get("passive_fault_bms_interval_s", 10.0),
+        "passive_fault_bms_interval_s", minimum=poll, maximum=3600.0)
+    mask_refresh = _finite(data.get("mask_refresh_s", 300.0),
+                           "mask_refresh_s", minimum=10.0, maximum=86400.0)
+    budget = _finite(data.get("cycle_budget_s", 0.90), "cycle_budget_s",
+                     minimum=0.1, maximum=poll)
+    margin = _finite(data.get("on_demand_margin_s", 0.05),
+                     "on_demand_margin_s", minimum=0.0, maximum=1.0)
+    max_control = _integer(data.get("max_control_blocks_per_cycle", 2),
+                           "max_control_blocks_per_cycle", minimum=0,
+                           maximum=20)
+    snapshot_age = _finite(data.get("snapshot_max_age_s", 3.0),
+                           "snapshot_max_age_s", minimum=poll, maximum=3600.0)
+    ownership_ttl = _finite(data.get("ownership_ttl_s", 30.0),
+                            "ownership_ttl_s", minimum=2.0, maximum=3600.0)
+    event_log = _load_event_log(data)
+    return LocalAcquisitionConfig(
+        enabled=enabled, device_id=device_id, owner_id=owner_id,
+        catalogue_id=catalogue_id, catalogue_version=catalogue_version,
+        gateway=gateway, api=api, state_dir=state_dir,
+        poll_interval_s=poll, state_interval_s=state_interval,
+        dc_bus_interval_s=dc_interval, mode_interval_s=mode_interval,
+        battery_limits_interval_s=limits_interval,
+        passive_fault_bms_interval_s=passive_interval,
+        mask_refresh_s=mask_refresh, cycle_budget_s=budget,
+        on_demand_margin_s=margin,
+        max_control_blocks_per_cycle=max_control,
+        snapshot_max_age_s=snapshot_age, ownership_ttl_s=ownership_ttl,
+        event_log=event_log, config_path=str(config_path),
+        config_digest=hashlib.sha256(raw_bytes).hexdigest())

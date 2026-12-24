@@ -111,6 +111,25 @@ class GatewayEndpointConfig:
 
 
 @dataclass(frozen=True)
+class SnapshotSourceConfig:
+    address: str = "127.0.0.1"
+    port: int = 18082
+    token_file: str = "~/.config/ari-sofar-local-acquisition/api.token"
+    use_tls: bool = False
+    ca_file: str | None = None
+    network_timeout_s: float = 4.0
+
+    def public_dict(self) -> dict[str, Any]:
+        return {
+            "address": self.address, "port": self.port,
+            "use_tls": self.use_tls, "ca_file": self.ca_file,
+            "network_timeout_s": self.network_timeout_s,
+            "credential": "owner_only_snapshot_token_file",
+            "write_capability": False,
+        }
+
+
+@dataclass(frozen=True)
 class ApiConfig:
     enabled: bool = False
     bind_address: str = "127.0.0.1"
@@ -148,6 +167,8 @@ class EmsControllerConfig:
     comm_backoff_s: tuple[float, ...] = (1.0, 2.0, 5.0, 10.0, 30.0)
     state_persist_interval_s: float = 60.0
     event_log: EventLogConfig = field(default_factory=EventLogConfig)
+    source: str = "gateway"
+    snapshot: SnapshotSourceConfig | None = None
     config_path: str | None = None
     config_digest: str | None = None
 
@@ -176,7 +197,10 @@ class EmsControllerConfig:
             "comm_backoff_s": list(self.comm_backoff_s),
             "state_persist_interval_s": self.state_persist_interval_s,
             "state_dir": str(Path(self.state_dir).expanduser()),
+            "source": self.source,
             "gateway": self.gateway.public_dict(),
+            "snapshot": (self.snapshot.public_dict()
+                         if self.snapshot is not None else None),
             "api": self.api.public_dict(),
             "event_log": {
                 "max_bytes": self.event_log.max_bytes,
@@ -251,6 +275,35 @@ def _load_gateway(data: Mapping[str, Any]) -> GatewayEndpointConfig:
         network_timeout_s=timeout)
 
 
+def _load_snapshot_source(data: Mapping[str, Any]) -> SnapshotSourceConfig:
+    raw = _table(data, "snapshot")
+    _reject_unknown(raw, {
+        "address", "port", "token_file", "use_tls", "ca_file",
+        "network_timeout_s"}, "snapshot")
+    address = _string(raw.get("address", "127.0.0.1"), "snapshot.address")
+    port = _integer(raw.get("port", 18082), "snapshot.port", minimum=1,
+                    maximum=65535)
+    token_file = _string(
+        raw.get("token_file", "~/.config/ari-sofar-local-acquisition/api.token"),
+        "snapshot.token_file")
+    use_tls = _boolean(raw.get("use_tls", False), "snapshot.use_tls")
+    ca_file = raw.get("ca_file")
+    if ca_file is not None:
+        ca_file = _string(ca_file, "snapshot.ca_file")
+    if use_tls and not ca_file:
+        raise ControllerConfigError(
+            "snapshot.ca_file is required when snapshot.use_tls is true")
+    if not use_tls and not is_loopback_host(address):
+        raise ControllerConfigError(
+            "Plaintext snapshot HTTP is permitted only on a loopback address; "
+            "use TLS for a non-loopback snapshot endpoint")
+    timeout = _finite(raw.get("network_timeout_s", 4.0),
+                      "snapshot.network_timeout_s", minimum=0.1, maximum=60.0)
+    return SnapshotSourceConfig(
+        address=address, port=port, token_file=token_file, use_tls=use_tls,
+        ca_file=ca_file, network_timeout_s=timeout)
+
+
 def _load_api(data: Mapping[str, Any]) -> ApiConfig:
     raw = _table(data, "api")
     _reject_unknown(raw, {"enabled", "bind_address", "port", "token_file"}, "api")
@@ -311,10 +364,16 @@ def load_controller_config(path: str | Path) -> EmsControllerConfig:
         raise ControllerConfigError("Controller configuration must be a TOML table")
     _reject_unknown(data, {
         "enabled", "device_id", "profile", "desired", "gateway", "api",
-        "state_dir", "poll_interval_s", "freshness_max_age_s",
-        "mask_refresh_s", "mask_max_age_s", "comm_backoff_s",
-        "state_persist_interval_s", "event_log"}, "controller configuration")
+        "state_dir", "source", "snapshot", "poll_interval_s",
+        "freshness_max_age_s", "mask_refresh_s", "mask_max_age_s",
+        "comm_backoff_s", "state_persist_interval_s", "event_log"},
+        "controller configuration")
     enabled = _boolean(data.get("enabled", False), "enabled")
+    source = _string(data.get("source", "gateway"), "source")
+    if source not in ("gateway", "snapshot"):
+        raise ControllerConfigError(
+            "source must be 'gateway' (direct rollback) or 'snapshot' "
+            "(local acquisition shared snapshot)")
     device_id = _string(data.get("device_id", DEFAULT_CONTROLLER_ID),
                         "device_id")
     if device_id != DEFAULT_CONTROLLER_ID:
@@ -327,6 +386,13 @@ def load_controller_config(path: str | Path) -> EmsControllerConfig:
             f"Unsupported profile {profile!r}; only fixed_passive is supported")
     desired = _load_desired(data)
     gateway = _load_gateway(data)
+    snapshot = _load_snapshot_source(data) if "snapshot" in data else None
+    if source == "snapshot" and snapshot is None:
+        snapshot = SnapshotSourceConfig()
+    if source == "gateway" and snapshot is not None:
+        raise ControllerConfigError(
+            "Remove [snapshot] or set source='snapshot'; direct gateway "
+            "rollback keeps source='gateway' explicitly")
     api = _load_api(data)
     state_dir = _string(data.get("state_dir",
                                  "~/.local/state/ari-sofar-ems-controller"),
@@ -349,9 +415,16 @@ def load_controller_config(path: str | Path) -> EmsControllerConfig:
     backoff = _load_backoff(data.get("comm_backoff_s"))
     event_log = _load_event_log(data)
     digest = hashlib.sha256(raw_bytes).hexdigest()
+    if source == "snapshot":
+        from ..transport.channel import is_loopback_host as _loop
+        if snapshot is not None and not snapshot.use_tls and \
+                not _loop(snapshot.address):
+            raise ControllerConfigError(
+                "Plaintext snapshot HTTP is permitted only on loopback")
     return EmsControllerConfig(
         enabled=enabled, device_id=device_id, profile=profile,
         desired=desired, gateway=gateway, api=api, state_dir=state_dir,
+        source=source, snapshot=snapshot,
         poll_interval_s=poll, freshness_max_age_s=freshness,
         mask_refresh_s=mask_refresh, mask_max_age_s=mask_max,
         comm_backoff_s=backoff, state_persist_interval_s=persist,

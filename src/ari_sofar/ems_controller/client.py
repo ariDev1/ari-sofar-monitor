@@ -33,6 +33,13 @@ class ReadOutcome:
     message: str | None = None
     exception_code: int | None = None
     retryable_communication_error: bool = False
+    source: str | None = None
+    request_started_at: str | None = None
+    response_received_at: str | None = None
+    latency_ms: float | None = None
+    snapshot_sequence: int | None = None
+    age_s: float | None = None
+    provenance: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         result: dict[str, Any] = {
@@ -44,6 +51,20 @@ class ReadOutcome:
         }
         if self.exception_code is not None:
             result["modbus_exception_code"] = self.exception_code
+        if self.source is not None:
+            result["source"] = self.source
+        if self.request_started_at is not None:
+            result["request_started_at"] = self.request_started_at
+        if self.response_received_at is not None:
+            result["response_received_at"] = self.response_received_at
+        if self.latency_ms is not None:
+            result["latency_ms"] = self.latency_ms
+        if self.snapshot_sequence is not None:
+            result["snapshot_sequence"] = self.snapshot_sequence
+        if self.age_s is not None:
+            result["age_s"] = self.age_s
+        if self.provenance is not None:
+            result["provenance"] = dict(self.provenance)
         return result
 
 

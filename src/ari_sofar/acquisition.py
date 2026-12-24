@@ -178,6 +178,41 @@ def _disconnect(device, transport):
         raise
 
 
+def _parse_snapshot_time(value):
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def _transport_snapshot_provenance(transport, address, count,
+                                   request_at, response_at, latency):
+    """Preserve original timestamps when a shared snapshot supplied raw words."""
+    provider = getattr(transport, "snapshot_provenance", None)
+    if not callable(provider):
+        return request_at, response_at, latency
+    try:
+        provenance = provider(address, count)
+    except Exception:
+        return request_at, response_at, latency
+    if not isinstance(provenance, dict):
+        return request_at, response_at, latency
+    original_request = _parse_snapshot_time(provenance.get("request_started_at"))
+    original_response = _parse_snapshot_time(provenance.get("response_received_at"))
+    original_latency = provenance.get("latency_ms")
+    return (
+        original_request or request_at,
+        original_response or response_at,
+        original_latency if isinstance(original_latency, (int, float))
+        and not isinstance(original_latency, bool) else latency,
+    )
+
+
 def _read_block(device, transport, name, address, count):
     """Read one reviewed FC03 block, returning BlockResult or None when paused."""
     try:
@@ -200,6 +235,8 @@ def _read_block(device, transport, name, address, count):
             else:
                 response_at = datetime.now(timezone.utc)
                 latency = (time.monotonic() - monotonic_start) * 1000
+                request_at, response_at, latency = _transport_snapshot_provenance(
+                    transport, address, count, request_at, response_at, latency)
                 if len(raw) != count:
                     return BlockResult(
                         name, address, count, request_at, response_at, latency,

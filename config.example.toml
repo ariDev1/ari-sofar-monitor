@@ -83,6 +83,21 @@ auto_start = false
 # token_file = "/etc/ari-sofar-monitor/gateway.token"
 # network_timeout_s = 4.0
 #
+# Phase 3B optional ARI monitor source via Omarchy local acquisition snapshots
+# (authenticated SSH tunnel to the local owner API; direct remote_rtu above
+# remains the explicitly selectable rollback interface):
+#
+# [[devices.interfaces]]
+# id = "local_snapshot"
+# name = "Omarchy local acquisition snapshot"
+# transport = "shared_snapshot"
+# enabled = true
+# address = "127.0.0.1"
+# port = 18082
+# token_file = "/etc/ari-sofar-monitor/snapshot.token"
+# use_tls = false
+# network_timeout_s = 4.0
+#
 # Only the selected interface is opened/polled; inactive alternatives are
 # `Not selected — not polled` and need not be reachable. Changing active
 # interface currently requires configuration selection and controlled service

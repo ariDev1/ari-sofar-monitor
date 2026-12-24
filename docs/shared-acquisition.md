@@ -1,0 +1,100 @@
+# Phase 3B shared acquisition (Option D implementation)
+
+Status: implementation and focused synthetic validation only, 2026-12-24,
+branch `feature/autonomous-ems-controller`. **No live deployment, service
+restart, gateway change, inverter write or Labor modification was performed.**
+This implements the accepted
+[ownership decision](ems-controller-ownership-decision.md).
+
+## Components
+
+| Path | Role |
+|---|---|
+| `src/ari_sofar/local_acquisition/` | Lightweight Omarchy-local ARI acquisition owner: existing `acquisition` block plan/read helper, `scheduling` timing constants, gateway `RemoteRtuTransport`, snapshot/status lifecycle, on-demand read-only diagnostics proxy |
+| `config.local-acquisition.example.toml`, `docs/ari-sofar-local-acquisition.service.example` | Sanitized owner configuration and systemd template (not installed) |
+| `src/ari_sofar/ems_controller/snapshot_client.py`, `config.ems-controller.snapshot.example.toml` | Shadow controller snapshot source (`source = "snapshot"`); original timestamps/provenance preserved; direct gateway source remains selectable rollback |
+| `src/ari_sofar/transport/shared_snapshot.py` | Optional monitor transport `shared_snapshot`: shared blocks from latest snapshot, non-shared diagnostics via owner on-demand proxy; never calls the gateway directly |
+| `src/ari_sofar/local_acquisition/ownership.py` | Owner-only durable acquisition/control lease; manual/autonomous/diagnostic reservations preempt local acquisition, which yields and resumes; write authority remains false |
+| `tests/test_shared_acquisition.py` | Focused synthetic tests for duplicate prevention, stale snapshots, reconnect/workstation absence, rollback config, history/timestamps and ownership |
+
+## Scheduling based on Phase 3A measurements
+
+The Phase 3A live measurement (ARI, 9600 baud, monitor 1 s cadence) was avg
+cycle **0.668 s** (0.594–0.782 s), avg inter-cycle gap **0.092 s**, AC
+**179.9 ms**, PV **64.2 ms**, battery **64.3 ms**, each LOAD block **62–64 ms**,
+state **50.6 ms**, DC bus **60.7 ms**. The local owner therefore:
+
+* keeps the existing essential AC/PV/battery + LOAD plan at a default 1 s target;
+* defaults estimates to those measured block values and updates with recent
+  maxima (bounded window from `scheduling.py`);
+* uses remaining slack under `cycle_budget_s = 0.90 s` for state/DC-bus and
+  control blocks (`mode`/limits 5 s, Passive/fault/BMS 10 s, masks 300 s), with
+  at most `max_control_blocks_per_cycle = 2` so cycles do not burst;
+* reports overrun, observed cycle duration and estimated duration in the
+  snapshot/status.
+
+## Snapshot and on-demand API
+
+The owner exposes an authenticated loopback API (bearer owner-only token,
+default `127.0.0.1:18082`; optional TLS/tunnel):
+
+* `GET /v1/snapshot` — raw shared blocks with original `request_started_at` /
+  `response_received_at`, `latency_ms`, outcome, error/category, observed
+  sequence, `max_age_s`/`age_s`/freshness, complete provenance (device, owner,
+  gateway channel/slave/session, catalogue identity, config digest, sequence),
+  read-only/no-command-capability markers and ownership state. Failed/stale
+  blocks expose no current raw words; previous success is separate/stale.
+* `GET /v1/status`, `GET /v1/events`, `GET /v1/health`.
+* `POST /v1/read` — bounded **read-only** address/quantity/timeout request for
+  workstation-specific diagnostic blocks not in the shared snapshot. The
+  owner executes it only in available timing slack (never against an active
+  manual/control lease) and returns raw words with original timestamps and
+  provenance. Write-like fields/methods are rejected.
+
+The shadow controller with `source = "snapshot"` reads snapshots only (never
+the gateway and never on-demand reads). The monitor transport
+`shared_snapshot` serves shared blocks from snapshots and routes missing
+diagnostic blocks through `POST /v1/read`, preserving existing decoding,
+SQLite raw-before-decode history, diagnostic capabilities and timestamps via
+transport provenance hooks.
+
+## Compatibility and rollback
+
+* Existing direct `remote_rtu` gateway acquisition and controller
+  `source = "gateway"` (or absent source) remain unchanged and explicitly
+  selectable; `supported_transport_ids()` retains the historical three IDs
+  while `shared_snapshot` is an opt-in monitor source transport.
+* Labor is rejected by local-owner config and `shared_snapshot`; its existing
+  path is untouched.
+* Existing viewer/API/storage schema v9 contracts are unchanged; provenance
+  timestamps are stored in existing block/measurement timestamp fields.
+* Physical write authority is absent everywhere; the ownership lease records
+  `write_authority=false` for future control coordination only.
+
+## Focused validation
+
+`tests/test_shared_acquisition.py` covers snapshot contract/provenance, stale
+and failed blocks never substituted, measured-timing budget/max-control
+spreading, duplicate request prevention, API auth/read-only rejection and
+on-demand read, controller snapshot consumption without gateway polling,
+monitor shared-block/timestamp/history preservation and on-demand diagnostic
+proxy, Workstation/API absence while local acquisition continues and
+reconnection recovery, ownership manual preemption/yield/resume/expiry, and
+explicit direct-gateway rollback configuration.
+
+## Proposed deployment sequence (not performed)
+
+1. Install the local owner in an isolated Omarchy environment; keep the
+   existing gateway and its allowlist unchanged. Validate `--check` and run one
+   `--once` cycle; verify snapshot sequence/timings and zero writes.
+2. Start the local owner under a supervised unit (no boot autostart yet) and
+   verify snapshot freshness/overhead against the Phase 3A baseline.
+3. Add a separate authenticated SSH tunnel forward for the snapshot API (no
+   gateway change), configure the monitor's ARI interface as
+   `shared_snapshot` with a fallback plan to switch `active_interface` back to
+   `remote_rtu` (direct gateway) if diagnostics/history verification fails.
+4. Verify monitor cycles, original timestamps/raw words, diagnostics on-demand
+   reads and no duplicate gateway requests; then switch the shadow controller
+   to `source = "snapshot"` and verify `matches`/matches-with-provenance.
+5. Stop before any active control; future writes require the gateway/lease
+   safety gates and separate authorization.

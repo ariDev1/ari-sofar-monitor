@@ -1,0 +1,753 @@
+"""Lightweight local acquisition owner (single ARI gateway poller on Omarchy).
+
+Reuses the existing FC03 acquisition block plan/read helper, scheduling timing
+constants and gateway transport.  It produces bounded raw snapshot blocks with
+original timestamps and provenance and serves authenticated loopback snapshot
+reads plus on-demand read-only diagnostic reads.  No register writes exist.
+"""
+from __future__ import annotations
+
+from collections import deque
+from dataclasses import dataclass
+from datetime import datetime, timezone
+import threading
+import time
+from types import SimpleNamespace
+from typing import Any, Callable, Mapping
+import uuid
+
+from ..acquisition import ChannelLockError, _read_block
+from ..ems_controller.events import EventLog
+from ..ems_controller.state import StateStore
+from ..measurements import BlockResult
+from ..transport.remote_rtu import RemoteRtuTransport
+from . import SERVICE_NAME, SNAPSHOT_CONTRACT, VERSION
+from .config import LocalAcquisitionConfig
+from .ownership import AcquisitionOwnership
+from .plan import (
+    ALL_SPECS, DC_BUS_SPEC, ESSENTIAL_SPECS, MASK_SPECS_ORDER,
+    CONTROL_SPECS_ORDER, SPEC_BY_NAME, STATE_SPEC, LocalBlockSpec,
+    TimingEstimator, spec_for_range,
+)
+
+STATE_SCHEMA = "ari_sofar_local_acquisition_state_v1"
+MAX_PENDING_READS = 32
+STATE_SAVE_INTERVAL_S = 60.0
+
+
+def _utc(wall_clock: Callable[[], datetime]) -> datetime:
+    value = wall_clock()
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc)
+
+
+def _iso(value: datetime) -> str:
+    return value.astimezone(timezone.utc).isoformat()
+
+
+def _parse_ts(value: str | None) -> datetime | None:
+    if not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+@dataclass
+class _PendingRead:
+    request_id: str
+    address: int
+    quantity: int
+    deadline_wall: float
+    deadline_mono: float
+    event: threading.Event
+    result: dict[str, Any] | None = None
+
+
+class LocalAcquisitionOwner:
+    def __init__(self, config: LocalAcquisitionConfig, *,
+                 transport: Any | None = None,
+                 clock: Callable[[], float] = time.monotonic,
+                 wall_clock: Callable[[], datetime] | None = None,
+                 sleeper: Callable[[float], None] = time.sleep):
+        self.config = config
+        self.clock = clock
+        self.wall_clock = wall_clock or (lambda: datetime.now(timezone.utc))
+        self._sleeper = sleeper
+        self._lock = threading.RLock()
+        self._condition = threading.Condition(self._lock)
+        self.transport = transport if transport is not None else RemoteRtuTransport(
+            config.gateway.address, port=config.gateway.port,
+            gateway_channel=config.gateway.channel,
+            slave_id=config.gateway.slave_id,
+            token_file=config.gateway.token_file,
+            use_tls=config.gateway.use_tls, ca_file=config.gateway.ca_file,
+            network_timeout_s=config.gateway.network_timeout_s)
+        self._device = SimpleNamespace(
+            id=config.device_id, transport="remote_rtu",
+            address=config.gateway.address, port=config.gateway.port,
+            gateway_channel=config.gateway.channel,
+            interfaces=(), active_interface=None)
+        self.event_log = EventLog(
+            config.events_dir, max_bytes=config.event_log.max_bytes,
+            max_files=config.event_log.max_files, fsync=config.event_log.fsync,
+            wall_clock=self.wall_clock, monotonic_clock=self.clock)
+        self.state_store = StateStore(config.state_path, wall_clock=self.wall_clock)
+        self.ownership = AcquisitionOwnership(config.ownership_path,
+                                              wall_clock=self.wall_clock)
+        previous = self.state_store.load()
+        self.restart_count = int(previous.get("restart_count", 0)) + 1
+        self.restart_recovered = bool(previous)
+        self.sequence = int(previous.get("sequence", 0))
+        self.cycle_count = int(previous.get("cycle_count", 0))
+        self.successful_cycles = int(previous.get("successful_cycles", 0))
+        self.failed_cycles = int(previous.get("failed_cycles", 0))
+        self.on_demand_count = int(previous.get("on_demand_count", 0))
+        self._timing = TimingEstimator()
+        self._blocks: dict[str, dict[str, Any]] = {}
+        self._last_attempt_mono: dict[str, float] = {}
+        self._cycle_started_at: str | None = None
+        self._cycle_completed_at: str | None = None
+        self._cycle_started_mono: float | None = None
+        self._communication_outcome = "not_acquired"
+        self._overrun = False
+        self._last_cycle_duration_s: float | None = None
+        self._last_cycle_est_s: float | None = None
+        self._last_control_blocks = 0
+        self._pending: deque[_PendingRead] = deque()
+        self._paused_for_ownership = False
+        self._last_persist_mono: float | None = None
+        self._closed = False
+        self.started_at = _iso(_utc(self.wall_clock))
+        self._emit("local_acquisition_started", "info", {
+            "service": SERVICE_NAME, "version": VERSION,
+            "device_id": config.device_id, "read_only": True,
+            "physical_write_capability": False,
+            "restart_recovered": self.restart_recovered,
+            "restart_count": self.restart_count,
+            "config_digest": config.config_digest,
+        })
+        self._persist()
+
+    # -- provenance / snapshots -------------------------------------------------
+    def _gateway_session(self) -> str | None:
+        diagnostics = getattr(self.transport, "diagnostics", None)
+        if callable(diagnostics):
+            try:
+                value = diagnostics()
+            except Exception:
+                return None
+            if isinstance(value, Mapping):
+                session = value.get("last_gateway_session_id")
+                return session if isinstance(session, str) else None
+        return None
+
+    def _provenance(self, *, sequence: int | None = None) -> dict[str, Any]:
+        return {
+            "source": "local_acquisition",
+            "device_id": self.config.device_id,
+            "owner_id": self.config.owner_id,
+            "transport": "remote_rtu_gateway_fc03",
+            "gateway_protocol": "ari-rtu-gateway/1",
+            "gateway_channel": self.config.gateway.channel,
+            "gateway_slave_id": self.config.gateway.slave_id,
+            "gateway_session_id": self._gateway_session(),
+            "catalogue_id": self.config.catalogue_id,
+            "catalogue_version": self.config.catalogue_version,
+            "config_digest": self.config.config_digest,
+            "acquisition_sequence": sequence if sequence is not None else self.sequence,
+            "write_capability": False,
+        }
+
+    def _block_max_age_s(self, spec: LocalBlockSpec) -> float:
+        if spec.interval_group in ("essential",):
+            return self.config.snapshot_max_age_s
+        if spec.interval_group == "state":
+            return max(self.config.snapshot_max_age_s,
+                       self.config.state_interval_s * 2 + self.config.poll_interval_s)
+        if spec.interval_group == "dc_bus":
+            return max(self.config.snapshot_max_age_s,
+                       self.config.dc_bus_interval_s * 2 + self.config.poll_interval_s)
+        if spec.interval_group == "mask":
+            return max(60.0, self.config.mask_refresh_s * 2)
+        if spec.interval_group == "mode":
+            return max(15.0, self.config.mode_interval_s * 2.5)
+        if spec.interval_group == "battery_limits":
+            return max(15.0, self.config.battery_limits_interval_s * 2.5)
+        return max(20.0, self.config.passive_fault_bms_interval_s * 2.5)
+
+    def _interval_for(self, spec: LocalBlockSpec) -> float:
+        if spec.interval_group == "state":
+            return self.config.state_interval_s
+        if spec.interval_group == "dc_bus":
+            return self.config.dc_bus_interval_s
+        if spec.interval_group == "mask":
+            return self.config.mask_refresh_s
+        if spec.interval_group == "mode":
+            return self.config.mode_interval_s
+        if spec.interval_group == "battery_limits":
+            return self.config.battery_limits_interval_s
+        if spec.interval_group == "passive_fault_bms":
+            return self.config.passive_fault_bms_interval_s
+        return self.config.poll_interval_s
+
+    def _internal_success_entry(self, spec: LocalBlockSpec, result: BlockResult,
+                                sequence: int, observed_mono: float) -> dict[str, Any]:
+        return {
+            "name": spec.name, "address": spec.address, "count": spec.count,
+            "outcome": "success",
+            "raw_words": list(result.raw) if result.raw is not None else None,
+            "request_started_at": _iso(result.request_started_at)
+            if result.request_started_at else None,
+            "response_received_at": _iso(result.response_received_at)
+            if result.response_received_at else None,
+            "latency_ms": result.latency_ms,
+            "error": None, "error_category": None,
+            "observed_sequence": sequence,
+            "source": "local_acquisition",
+            "provenance": self._provenance(sequence=sequence),
+            "_observed_mono": observed_mono,
+        }
+
+    def _record_result(self, spec: LocalBlockSpec, result: BlockResult,
+                       sequence: int, now_mono: float) -> None:
+        self._timing.record(spec, result.latency_ms, now_mono)
+        current = self._blocks.setdefault(spec.name, {
+            "latest": None, "last_success": None})
+        if result.outcome == "success" and result.raw is not None and \
+                len(result.raw) == spec.count:
+            entry = self._internal_success_entry(spec, result, sequence, now_mono)
+            current["latest"] = entry
+            current["last_success"] = entry
+        else:
+            current["latest"] = {
+                "name": spec.name, "address": spec.address,
+                "count": spec.count,
+                "outcome": result.outcome
+                if result.outcome != "success" else "malformed_response",
+                "raw_words": None,
+                "request_started_at": _iso(result.request_started_at)
+                if result.request_started_at else None,
+                "response_received_at": _iso(result.response_received_at)
+                if result.response_received_at else None,
+                "latency_ms": result.latency_ms,
+                "error": result.error,
+                "error_category": result.error_category,
+                "observed_sequence": sequence,
+                "source": "local_acquisition",
+                "provenance": self._provenance(sequence=sequence),
+                "_observed_mono": now_mono,
+            }
+
+    def _read_spec(self, spec: LocalBlockSpec, sequence: int,
+                   now_mono: float) -> BlockResult:
+        try:
+            result = _read_block(self._device, self.transport, spec.name,
+                                 spec.address, spec.count)
+        except Exception as exc:  # coordination/transport failure
+            at = _utc(self.wall_clock)
+            result = BlockResult(
+                spec.name, spec.address, spec.count, at, at, None, None,
+                "communication_error", f"{type(exc).__name__}: {exc}",
+                error_category=("coordination_error"
+                                if isinstance(exc, ChannelLockError)
+                                else "communication_error"))
+        self._record_result(spec, result, sequence, now_mono)
+        self._last_attempt_mono[spec.name] = now_mono
+        return result
+
+    def _public_block(self, spec: LocalBlockSpec, now_mono: float) -> dict[str, Any]:
+        internal = self._blocks.get(spec.name) or {}
+        latest = internal.get("latest")
+        last_success = internal.get("last_success")
+        max_age = self._block_max_age_s(spec)
+        base_prov = self._provenance(sequence=self.sequence)
+        if latest is None:
+            return {
+                "name": spec.name, "address": spec.address,
+                "count": spec.count, "kind": spec.kind,
+                "description": spec.description,
+                "outcome": "not_acquired", "raw_words": None,
+                "request_started_at": None, "response_received_at": None,
+                "latency_ms": None, "error": None, "error_category": None,
+                "observed_sequence": None, "age_s": None,
+                "max_age_s": max_age, "fresh": False,
+                "source": "local_acquisition", "provenance": base_prov,
+                "last_success": None,
+            }
+        age = round(max(0.0, now_mono - latest.get("_observed_mono", now_mono)), 3)
+        outcome = latest.get("outcome")
+        fresh = False
+        raw_words = None
+        if outcome == "success" and age <= max_age:
+            fresh = True
+            raw_words = latest.get("raw_words")
+        elif outcome == "success":
+            outcome = "stale"
+        last_success_public = None
+        if last_success is not None:
+            success_age = round(
+                max(0.0, now_mono - last_success.get("_observed_mono", now_mono)), 3)
+            last_success_public = {
+                key: value for key, value in last_success.items()
+                if not key.startswith("_")
+            }
+            last_success_public["age_s"] = success_age
+            last_success_public["stale"] = (
+                success_age > self._block_max_age_s(spec))
+        return {
+            "name": spec.name, "address": spec.address,
+            "count": spec.count, "kind": spec.kind,
+            "description": spec.description,
+            "outcome": outcome,
+            "raw_words": raw_words,
+            "request_started_at": latest.get("request_started_at"),
+            "response_received_at": latest.get("response_received_at"),
+            "latency_ms": latest.get("latency_ms"),
+            "error": latest.get("error"),
+            "error_category": latest.get("error_category"),
+            "observed_sequence": latest.get("observed_sequence"),
+            "age_s": age, "max_age_s": max_age, "fresh": fresh,
+            "source": "local_acquisition",
+            "provenance": latest.get("provenance") or base_prov,
+            "last_success": last_success_public,
+        }
+
+    def snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            now_mono = self.clock()
+            now_dt = _iso(_utc(self.wall_clock))
+            blocks = {
+                spec.name: self._public_block(spec, now_mono)
+                for spec in ALL_SPECS
+            }
+            ownership = self.ownership.status()
+            paused = (ownership.get("lease") is not None and
+                      not ownership.get("local_acquisition_allowed"))
+            return {
+                "contract": SNAPSHOT_CONTRACT,
+                "service": SERVICE_NAME,
+                "service_version": VERSION,
+                "generated_at": now_dt,
+                "source": "local_acquisition",
+                "read_only": True,
+                "physical_write_capability": False,
+                "command_credentials_configured": False,
+                "device_id": self.config.device_id,
+                "owner_id": self.config.owner_id,
+                "catalogue_id": self.config.catalogue_id,
+                "catalogue_version": self.config.catalogue_version,
+                "config_digest": self.config.config_digest,
+                "sequence": self.sequence,
+                "cycle_started_at": self._cycle_started_at,
+                "cycle_completed_at": self._cycle_completed_at,
+                "communication_outcome": self._communication_outcome,
+                "overrun": self._overrun,
+                "paused_for_ownership": paused,
+                "ownership": ownership,
+                "gateway": {
+                    "protocol": "ari-rtu-gateway/1",
+                    "channel": self.config.gateway.channel,
+                    "slave_id": self.config.gateway.slave_id,
+                    "gateway_session_id": self._gateway_session(),
+                    "write_capability": False,
+                },
+                "scheduling": {
+                    "poll_interval_s": self.config.poll_interval_s,
+                    "cycle_budget_s": self.config.cycle_budget_s,
+                    "max_control_blocks_per_cycle":
+                        self.config.max_control_blocks_per_cycle,
+                    "last_cycle_duration_s": self._last_cycle_duration_s,
+                    "last_cycle_estimated_s": self._last_cycle_est_s,
+                    "last_control_blocks": self._last_control_blocks,
+                    "timing_basis": "phase3a_measured_defaults_plus_recent_max",
+                },
+                "blocks": blocks,
+            }
+
+    # -- scheduled cycle --------------------------------------------------------
+    def _emit(self, event: str, severity: str,
+              details: Mapping[str, Any] | None = None) -> None:
+        try:
+            self.event_log.append(event, severity=severity, details=details)
+        except OSError:
+            pass
+
+    def _fail_pending(self, category: str, message: str) -> None:
+        while self._pending:
+            pending = self._pending.popleft()
+            pending.result = {
+                "request_status": "failure", "request_id": pending.request_id,
+                "address": pending.address, "quantity": pending.quantity,
+                "raw_words": None, "outcome": category,
+                "error_category": category, "error": message,
+                "source": "local_acquisition",
+                "provenance": self._provenance(),
+            }
+            pending.event.set()
+
+    def _run_scheduled_cycle(self) -> dict[str, Any]:
+        now_mono = self.clock()
+        wall = _utc(self.wall_clock)
+        self.sequence += 1
+        self.cycle_count += 1
+        sequence = self.sequence
+        self._cycle_started_at = _iso(wall)
+        self._cycle_started_mono = now_mono
+        lease, allowed = self.ownership.ensure_local(
+            self.config.owner_id, ttl_s=self.config.ownership_ttl_s)
+        if not allowed:
+            if not self._paused_for_ownership:
+                self._emit("ownership_yielded", "warning", {
+                    "lease": lease, "owner_id": self.config.owner_id})
+            self._paused_for_ownership = True
+            self._fail_pending("ownership_paused",
+                               "Local acquisition yielded to another ownership lease")
+            self._communication_outcome = "paused_for_ownership"
+            self._overrun = False
+            self._last_cycle_duration_s = round(self.clock() - now_mono, 3)
+            self._cycle_completed_at = _iso(_utc(self.wall_clock))
+            return self.snapshot()
+        if self._paused_for_ownership:
+            self._paused_for_ownership = False
+            self._emit("ownership_resumed", "info", {
+                "owner_id": self.config.owner_id})
+        errors = 0
+        reads = 0
+        control_reads = 0
+        estimated_total = 0.0
+        connection_lost = False
+
+        # Essential one-second sequence (existing reviewed plan).
+        for spec in ESSENTIAL_SPECS:
+            if connection_lost:
+                break
+            estimated_total += self._timing.estimate(spec, self.clock())
+            result = self._read_spec(spec, sequence, self.clock())
+            reads += 1
+            if result.outcome != "success":
+                errors += 1
+            if result.error_category == "connection_lost":
+                connection_lost = True
+
+        # Optional state/DC bus and control blocks in measured budget slack.
+        now = self.clock()
+        candidates: list[tuple[float, LocalBlockSpec]] = []
+        for spec in (STATE_SPEC, DC_BUS_SPEC) + MASK_SPECS_ORDER + CONTROL_SPECS_ORDER:
+            last = self._last_attempt_mono.get(spec.name)
+            interval = self._interval_for(spec)
+            due_at = (last + interval) if last is not None else 0.0
+            if now >= due_at:
+                candidates.append((due_at, spec))
+        candidates.sort(key=lambda item: (item[0], ALL_SPECS.index(item[1])))
+        max_control = self.config.max_control_blocks_per_cycle
+        for _due_at, spec in candidates:
+            if connection_lost or control_reads >= max_control:
+                break
+            estimate = self._timing.estimate(spec, self.clock())
+            elapsed = self.clock() - now_mono
+            if elapsed + estimate + self.config.on_demand_margin_s > \
+                    self.config.cycle_budget_s:
+                continue
+            estimated_total += estimate
+            result = self._read_spec(spec, sequence, self.clock())
+            reads += 1
+            control_reads += 1
+            if result.outcome != "success":
+                errors += 1
+            if result.error_category == "connection_lost":
+                connection_lost = True
+
+        completed = self.clock()
+        elapsed = completed - now_mono
+        self._cycle_completed_at = _iso(_utc(self.wall_clock))
+        self._overrun = elapsed > self.config.poll_interval_s
+        self._last_cycle_duration_s = round(elapsed, 3)
+        self._last_cycle_est_s = round(estimated_total, 3)
+        self._last_control_blocks = control_reads
+        self._communication_outcome = (
+            "success" if reads > 0 and errors == 0
+            else "partial_failure" if reads > 0 else "no_reads")
+        if errors == 0:
+            self.successful_cycles += 1
+        else:
+            self.failed_cycles += 1
+        self._maybe_persist()
+        return self.snapshot()
+
+    def run_cycle(self) -> dict[str, Any]:
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("local acquisition owner is closed")
+            return self._run_scheduled_cycle()
+
+    # -- on-demand read-only diagnostic reads ----------------------------------
+    def request_read(self, address: int, quantity: int, *,
+                     timeout_s: float | None = None,
+                     request_id: str | None = None) -> dict[str, Any]:
+        if isinstance(address, bool) or not isinstance(address, int) or \
+                not 0 <= address <= 65535:
+            return {"request_status": "failure", "error_category": "invalid_request",
+                    "error": "address must be 0..65535", "raw_words": None,
+                    "source": "local_acquisition"}
+        if isinstance(quantity, bool) or not isinstance(quantity, int) or \
+                not 1 <= quantity <= 125:
+            return {"request_status": "failure", "error_category": "invalid_request",
+                    "error": "quantity must be 1..125", "raw_words": None,
+                    "source": "local_acquisition"}
+        if address + quantity > 65536:
+            return {"request_status": "failure", "error_category": "invalid_request",
+                    "error": "register range exceeds 16-bit space",
+                    "raw_words": None, "source": "local_acquisition"}
+        timeout = float(timeout_s if timeout_s is not None
+                        else self.config.api.request_timeout_s)
+        timeout = max(0.1, min(timeout, 30.0))
+        now_mono = self.clock()
+        with self._condition:
+            if self._closed:
+                return {"request_status": "failure",
+                        "error_category": "service_closed",
+                        "error": "local acquisition owner is closed",
+                        "raw_words": None, "source": "local_acquisition"}
+            if not self.ownership.allows_local_acquisition(self.config.owner_id):
+                return {"request_status": "failure",
+                        "error_category": "ownership_paused",
+                        "error": "local acquisition yielded to another ownership lease",
+                        "raw_words": None, "source": "local_acquisition"}
+            if len(self._pending) >= MAX_PENDING_READS:
+                return {"request_status": "failure",
+                        "error_category": "read_queue_full",
+                        "error": "on-demand read queue is full",
+                        "raw_words": None, "source": "local_acquisition"}
+            pending = _PendingRead(
+                request_id=request_id or str(uuid.uuid4()),
+                address=address, quantity=quantity,
+                deadline_wall=time.time() + timeout,
+                deadline_mono=now_mono + timeout,
+                event=threading.Event())
+            self._pending.append(pending)
+            self._condition.notify_all()
+        if not pending.event.wait(timeout):
+            with self._condition:
+                try:
+                    self._pending.remove(pending)
+                except ValueError:
+                    pass
+                if pending.result is None:
+                    pending.result = {
+                        "request_status": "failure",
+                        "request_id": pending.request_id,
+                        "address": address, "quantity": quantity,
+                        "error_category": "on_demand_timeout",
+                        "error": "timed out waiting for local acquisition slack",
+                        "raw_words": None, "source": "local_acquisition",
+                    }
+            if not pending.event.is_set():
+                return pending.result
+        return pending.result or {
+            "request_status": "failure",
+            "request_id": pending.request_id,
+            "error_category": "on_demand_failed",
+            "error": "no result", "raw_words": None,
+            "source": "local_acquisition",
+        }
+
+    def process_pending_read(self, deadline_mono: float | None = None) -> bool:
+        """Execute one queued on-demand read if budget/slack permits."""
+        with self._condition:
+            if not self._pending:
+                return False
+            if not self.ownership.allows_local_acquisition(self.config.owner_id):
+                self._fail_pending("ownership_paused",
+                                   "Local acquisition yielded to another ownership lease")
+                return True
+            pending = self._pending[0]
+            now = self.clock()
+            estimate = self._timing.estimate_range(
+                pending.address, pending.quantity, now)
+            if deadline_mono is not None and \
+                    deadline_mono - now < estimate + self.config.on_demand_margin_s:
+                return False
+            self._pending.popleft()
+        spec = spec_for_range(pending.address, pending.quantity)
+        name = spec.name if spec is not None else "on_demand_read"
+        started = _utc(self.wall_clock)
+        start_mono = self.clock()
+        try:
+            result = _read_block(self._device, self.transport, name,
+                                 pending.address, pending.quantity)
+        except Exception as exc:
+            at = _utc(self.wall_clock)
+            result = BlockResult(
+                name, pending.address, pending.quantity, at, at,
+                (self.clock() - start_mono) * 1000.0, None,
+                "communication_error", f"{type(exc).__name__}: {exc}",
+                error_category=("coordination_error"
+                                if isinstance(exc, ChannelLockError)
+                                else "communication_error"))
+        with self._lock:
+            self.on_demand_count += 1
+            if result.outcome == "success" and result.raw is not None and \
+                    len(result.raw) == pending.quantity:
+                payload = {
+                    "request_status": "success",
+                    "request_id": pending.request_id,
+                    "address": pending.address,
+                    "quantity": pending.quantity,
+                    "raw_words": list(result.raw),
+                    "outcome": "success",
+                    "error": None, "error_category": None,
+                    "request_started_at": _iso(result.request_started_at),
+                    "response_received_at": _iso(result.response_received_at)
+                    if result.response_received_at else None,
+                    "latency_ms": result.latency_ms,
+                    "source": "local_acquisition",
+                    "snapshot_sequence": self.sequence,
+                    "provenance": self._provenance(),
+                }
+            else:
+                payload = {
+                    "request_status": "failure",
+                    "request_id": pending.request_id,
+                    "address": pending.address,
+                    "quantity": pending.quantity,
+                    "raw_words": None,
+                    "outcome": result.outcome,
+                    "error": result.error,
+                    "error_category": result.error_category or "read_failed",
+                    "request_started_at": _iso(result.request_started_at)
+                    if result.request_started_at else None,
+                    "response_received_at": _iso(result.response_received_at)
+                    if result.response_received_at else None,
+                    "latency_ms": result.latency_ms,
+                    "source": "local_acquisition",
+                    "snapshot_sequence": self.sequence,
+                    "provenance": self._provenance(),
+                }
+            pending.result = payload
+            pending.event.set()
+            return True
+
+    # -- runner / persistence / lifecycle --------------------------------------
+    def run_forever(self, *, stop_event: threading.Event | None = None,
+                    max_cycles: int | None = None) -> None:
+        cycles = 0
+        next_deadline = self.clock()
+        while not (stop_event is not None and stop_event.is_set()):
+            if not self.config.enabled:
+                return
+            now = self.clock()
+            if now >= next_deadline:
+                started = now
+                self.run_cycle()
+                cycles += 1
+                if max_cycles is not None and cycles >= max_cycles:
+                    return
+                elapsed = self.clock() - started
+                next_deadline = started + self.config.poll_interval_s
+                if elapsed > self.config.poll_interval_s:
+                    next_deadline = self.clock() + self.config.poll_interval_s
+            else:
+                # Drain at most one on-demand read in available slack.
+                self.process_pending_read(deadline_mono=next_deadline)
+                now = self.clock()
+                wait = max(0.005, min(0.05, next_deadline - now))
+                with self._condition:
+                    self._condition.wait(timeout=wait)
+
+    def _state_document(self) -> dict[str, Any]:
+        return {
+            "schema": STATE_SCHEMA,
+            "service": SERVICE_NAME,
+            "service_version": VERSION,
+            "read_only": True,
+            "restart_count": self.restart_count,
+            "started_at": self.started_at,
+            "sequence": self.sequence,
+            "cycle_count": self.cycle_count,
+            "successful_cycles": self.successful_cycles,
+            "failed_cycles": self.failed_cycles,
+            "on_demand_count": self.on_demand_count,
+            "cycle_started_at": self._cycle_started_at,
+            "cycle_completed_at": self._cycle_completed_at,
+            "communication_outcome": self._communication_outcome,
+            "paused_for_ownership": self._paused_for_ownership,
+            "last_cycle_duration_s": self._last_cycle_duration_s,
+            "config_digest": self.config.config_digest,
+        }
+
+    def _persist(self) -> None:
+        try:
+            self.state_store.save(self._state_document())
+            self._last_persist_mono = self.clock()
+        except OSError:
+            pass
+
+    def _maybe_persist(self) -> None:
+        now = self.clock()
+        if self._last_persist_mono is None or \
+                now - self._last_persist_mono >= STATE_SAVE_INTERVAL_S:
+            self._persist()
+
+    def events(self, *, limit: int = 200) -> dict[str, Any]:
+        rows = self.event_log.read(limit=limit)
+        return {
+            "contract": SNAPSHOT_CONTRACT,
+            "read_only": True,
+            "count": len(rows),
+            "events": rows,
+            "storage_bytes": self.event_log.storage_bytes(),
+        }
+
+    def status(self) -> dict[str, Any]:
+        snap = self.snapshot()
+        return {
+            "contract": SNAPSHOT_CONTRACT,
+            "service": SERVICE_NAME,
+            "service_version": VERSION,
+            "enabled": self.config.enabled,
+            "device_id": self.config.device_id,
+            "sequence": snap["sequence"],
+            "generated_at": snap["generated_at"],
+            "communication_outcome": snap["communication_outcome"],
+            "paused_for_ownership": snap["paused_for_ownership"],
+            "ownership": snap["ownership"],
+            "read_only": True,
+            "physical_write_capability": False,
+            "command_credentials_configured": False,
+            "restart_count": self.restart_count,
+            "cycle_count": self.cycle_count,
+            "successful_cycles": self.successful_cycles,
+            "failed_cycles": self.failed_cycles,
+            "on_demand_count": self.on_demand_count,
+            "last_cycle_duration_s": self._last_cycle_duration_s,
+            "last_cycle_estimated_s": self._last_cycle_est_s,
+            "scheduling": snap["scheduling"],
+        }
+
+    def close(self) -> None:
+        with self._condition:
+            if self._closed:
+                return
+            self._closed = True
+            self._fail_pending("service_closed", "local acquisition owner is closing")
+            self._persist()
+            self._emit("local_acquisition_stopped", "info", {
+                "sequence": self.sequence,
+                "cycle_count": self.cycle_count,
+            })
+            try:
+                self.ownership.release(self.config.owner_id)
+            except Exception:
+                pass
+            disconnect = getattr(self.transport, "disconnect", None)
+            if callable(disconnect):
+                try:
+                    disconnect()
+                except Exception:
+                    pass

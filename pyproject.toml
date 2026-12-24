@@ -22,6 +22,7 @@ ari-sofar = "ari_sofar.cli:main"
 ari-sofar-gateway = "ari_sofar.gateway.cli:main"
 ari-sofar-command-gateway = "ari_sofar.command.cli:main"
 ari-sofar-ems-controller = "ari_sofar.ems_controller.cli:main"
+ari-sofar-local-acquisition = "ari_sofar.local_acquisition.cli:main"
 
 [tool.setuptools]
 package-dir = {"" = "src"}
@@ -39,10 +40,13 @@ where = ["src"]
     "config.gateway.example.toml",
     "config.ems.example.toml",
     "config.ems-controller.example.toml",
+    "config.ems-controller.snapshot.example.toml",
+    "config.local-acquisition.example.toml",
 ]
 "share/ari-sofar-monitor/docs" = [
     "docs/ari-sofar-gateway.service.example",
     "docs/ari-sofar-ems-controller.service.example",
+    "docs/ari-sofar-local-acquisition.service.example",
 ]
 
 [tool.pytest.ini_options]

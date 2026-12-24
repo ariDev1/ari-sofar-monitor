@@ -15,6 +15,7 @@ from typing import Any, Callable, Mapping
 from . import CONTROLLER_CONTRACT, SERVICE_NAME, VERSION
 from .client import (COMMUNICATION_ERROR_CATEGORIES, GatewayReadClient,
                      ReadOutcome)
+from .snapshot_client import SnapshotReadClient
 from .config import EmsControllerConfig
 from .events import EventLog
 from .plan import (
@@ -44,7 +45,15 @@ class ShadowController:
         self.wall_clock = wall_clock or (lambda: datetime.now(timezone.utc))
         self._sleeper = sleeper
         self._lock = threading.RLock()
-        self.client = client or GatewayReadClient(config.gateway, transport=transport)
+        if client is not None:
+            self.client = client
+        elif config.source == "snapshot":
+            if config.snapshot is None:
+                raise ValueError("source='snapshot' requires snapshot settings")
+            self.client = SnapshotReadClient(
+                config.snapshot, clock=self.clock, wall_clock=self.wall_clock)
+        else:
+            self.client = GatewayReadClient(config.gateway, transport=transport)
         self.state_store = StateStore(config.state_path, wall_clock=self.wall_clock)
         self.event_log = EventLog(
             config.events_dir, max_bytes=config.event_log.max_bytes,
@@ -97,15 +106,40 @@ class ShadowController:
         except OSError:
             pass
 
+    @staticmethod
+    def _outcome_observation(outcome: ReadOutcome, default_at: str,
+                             default_mono: float) -> tuple[str, float]:
+        observed_at = outcome.response_received_at or default_at
+        observed_mono = default_mono
+        if outcome.age_s is not None:
+            observed_mono = default_mono - float(outcome.age_s)
+        return observed_at, observed_mono
+
+    @staticmethod
+    def _outcome_metadata(outcome: ReadOutcome) -> dict[str, Any]:
+        return {
+            "source": outcome.source,
+            "request_started_at": outcome.request_started_at,
+            "response_received_at": outcome.response_received_at,
+            "latency_ms": outcome.latency_ms,
+            "snapshot_sequence": outcome.snapshot_sequence,
+            "provenance": (dict(outcome.provenance)
+                           if outcome.provenance is not None else None),
+        }
+
     def _record_mask_attempt(self, name: str, outcome: ReadOutcome,
                              observed_at: str, observed_mono: float) -> None:
         rec = self._masks.setdefault(name, {})
+        attempt_at, attempt_mono = self._outcome_observation(
+            outcome, observed_at, observed_mono) if outcome.ok else (
+            observed_at, observed_mono)
         rec["last_attempt"] = {
             "outcome": "success" if outcome.ok else (outcome.category or "read_failed"),
             "category": outcome.category,
             "message": outcome.message,
-            "observed_at": observed_at,
-            "observed_mono": observed_mono,
+            "observed_at": attempt_at,
+            "observed_mono": attempt_mono,
+            **self._outcome_metadata(outcome),
         }
         if not outcome.ok:
             rec["last_attempt_ok"] = False
@@ -122,8 +156,9 @@ class ShadowController:
             rec["last_attempt"]["message"] = "capability mask self-bits are not set"
             return
         rec["last_success"] = {
-            "words": list(words), "observed_at": observed_at,
-            "observed_mono": observed_mono,
+            "words": list(words), "observed_at": attempt_at,
+            "observed_mono": attempt_mono,
+            **self._outcome_metadata(outcome),
         }
         rec["last_attempt_ok"] = True
 
@@ -147,16 +182,23 @@ class ShadowController:
     def _record_block_success(self, name: str, raw: Any,
                               decoded: dict[str, Any], observed_at: str,
                               observed_mono: float, *,
-                              supported_words: int | None = None) -> None:
+                              supported_words: int | None = None,
+                              outcome: ReadOutcome | None = None) -> None:
         rec = self._blocks.setdefault(name, {})
+        metadata = self._outcome_metadata(outcome) if outcome is not None else {}
+        if outcome is not None:
+            observed_at, observed_mono = self._outcome_observation(
+                outcome, observed_at, observed_mono)
         rec["last_success"] = {
             "raw": raw, "decoded": decoded, "observed_at": observed_at,
             "observed_mono": observed_mono,
             "supported_words": supported_words,
+            **metadata,
         }
         rec["last_attempt"] = {
             "outcome": "success", "observed_at": observed_at,
             "observed_mono": observed_mono,
+            **metadata,
         }
 
     def _record_block_failure(self, name: str, outcome: str, *,
@@ -207,6 +249,7 @@ class ShadowController:
                         observed_at=now_dt, observed_mono=now_mono)
                     return False, False, errors
                 raw_by_address: dict[str, int] = {}
+                last_ok_outcome: ReadOutcome | None = None
                 for address, quantity in runs:
                     outcome = self.client.read(address, quantity)
                     if not outcome.ok:
@@ -224,6 +267,7 @@ class ShadowController:
                         if outcome.retryable_communication_error:
                             break
                         continue
+                    last_ok_outcome = outcome
                     for offset, word in enumerate(outcome.raw_words or []):
                         raw_by_address[str(address + offset)] = word
                 if read_error:
@@ -240,7 +284,8 @@ class ShadowController:
                     return False, True, errors
                 self._record_block_success(
                     spec.name, raw_by_address, decoded, now_dt, now_mono,
-                    supported_words=len(raw_by_address))
+                    supported_words=len(raw_by_address),
+                    outcome=last_ok_outcome)
                 return False, False, errors
         outcome = self.client.read(spec.address, spec.count)
         if not outcome.ok:
@@ -263,7 +308,7 @@ class ShadowController:
             return False, True, errors
         self._record_block_success(
             spec.name, list(outcome.raw_words or []), decoded,
-            now_dt, now_mono, supported_words=spec.count)
+            now_dt, now_mono, supported_words=spec.count, outcome=outcome)
         return False, False, errors
 
     def run_cycle(self) -> dict[str, Any]:
@@ -414,6 +459,17 @@ class ShadowController:
             "attempted_at": attempt.get("observed_at"),
             "supported_words": (success.get("supported_words")
                                 if success else None),
+            "source": success.get("source") if success else attempt.get("source"),
+            "snapshot_sequence": (success.get("snapshot_sequence")
+                                  if success else attempt.get("snapshot_sequence")),
+            "request_started_at": (success.get("request_started_at")
+                                   if success else attempt.get("request_started_at")),
+            "response_received_at": (success.get("response_received_at")
+                                     if success else attempt.get("response_received_at")),
+            "latency_ms": (success.get("latency_ms")
+                           if success else attempt.get("latency_ms")),
+            "provenance": (success.get("provenance")
+                           if success else attempt.get("provenance")),
         }
         if outcome == "unsupported_by_mask":
             entry["raw"] = None
@@ -461,6 +517,17 @@ class ShadowController:
             "fresh": bool(age is not None and age <= self.config.mask_max_age_s),
             "error_category": attempt.get("category"),
             "error_message": attempt.get("message"),
+            "source": success.get("source") if success else attempt.get("source"),
+            "snapshot_sequence": (success.get("snapshot_sequence")
+                                  if success else attempt.get("snapshot_sequence")),
+            "request_started_at": (success.get("request_started_at")
+                                   if success else attempt.get("request_started_at")),
+            "response_received_at": (success.get("response_received_at")
+                                     if success else attempt.get("response_received_at")),
+            "latency_ms": (success.get("latency_ms")
+                           if success else attempt.get("latency_ms")),
+            "provenance": (success.get("provenance")
+                           if success else attempt.get("provenance")),
         }
         if success is not None and entry["fresh"]:
             entry["raw_words"] = list(success["words"])
@@ -631,6 +698,10 @@ class ShadowController:
             "physical_write_capability": False,
             "physical_transmission": False,
             "command_credentials_configured": False,
+            "acquisition": {
+                "source": self.config.source,
+                "snapshot": getattr(self.client, "last_snapshot_metadata", None),
+            },
             "profile": {
                 "name": self.config.profile,
                 "desired": dict(self.config.desired),

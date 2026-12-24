@@ -1,0 +1,31 @@
+# Sanitized example only. Do not install during development.
+# Local read-only ARI acquisition owner (Option D): single local gateway reader
+# supplying controller and optional workstation monitor snapshots.  No serial
+# device access, command credential or write capability.
+[Unit]
+Description=ARI SOFAR Local Acquisition Owner (read-only)
+After=network.target ari-sofar-gateway.service
+Wants=ari-sofar-gateway.service
+
+[Service]
+Type=simple
+User=ari-acquisition
+Group=ari-acquisition
+ExecStartPre=/opt/ari-sofar/.venv/bin/ari-sofar-local-acquisition --config /etc/ari-sofar-local-acquisition/config.toml --check
+ExecStart=/opt/ari-sofar/.venv/bin/ari-sofar-local-acquisition --config /etc/ari-sofar-local-acquisition/config.toml
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=15
+Environment=PYTHONUNBUFFERED=1
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+ReadWritePaths=/var/lib/ari-sofar-local-acquisition
+StateDirectory=ari-sofar-local-acquisition
+
+[Install]
+WantedBy=multi-user.target

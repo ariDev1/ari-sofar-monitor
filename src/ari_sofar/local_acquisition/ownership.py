@@ -1,0 +1,248 @@
+"""Durable local acquisition/control ownership lease coordination.
+
+The lease file is owner-only and guarded by an advisory file lock.  It defines
+exclusive ownership between the local acquisition owner, manual control and
+future autonomous control reservations.  It grants no physical write
+capability: the EMS/controller remains write-disabled in shadow mode.
+"""
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+import fcntl
+import json
+import os
+from pathlib import Path
+import threading
+import uuid
+from typing import Any, Callable
+
+LOCAL_ACQUISITION = "local_acquisition"
+MANUAL_CONTROL = "manual_control"
+AUTONOMOUS_CONTROL = "autonomous_control"
+DIAGNOSTICS_RESERVED = "diagnostics_reserved"
+VALID_MODES = frozenset({
+    LOCAL_ACQUISITION, MANUAL_CONTROL, AUTONOMOUS_CONTROL,
+    DIAGNOSTICS_RESERVED,
+})
+CONTROL_MODES = frozenset({MANUAL_CONTROL, AUTONOMOUS_CONTROL,
+                           DIAGNOSTICS_RESERVED})
+
+
+class OwnershipError(RuntimeError):
+    """Ownership coordination failure, never a device communication failure."""
+
+
+class OwnershipConflictError(OwnershipError):
+    """An active lease owned by another owner/mode already exists."""
+
+
+def _parse(value: str | None) -> datetime | None:
+    if not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+class AcquisitionOwnership:
+    """Owner-only lease store shared by local acquisition and future control."""
+
+    def __init__(self, path: str | Path, *,
+                 wall_clock: Callable[[], datetime] | None = None):
+        self.path = Path(path).expanduser()
+        self.lock_path = self.path.with_name(self.path.name + ".lock")
+        self._wall_clock = wall_clock or (lambda: datetime.now(timezone.utc))
+        self._lock = threading.RLock()
+
+    def _now(self) -> datetime:
+        value = self._wall_clock()
+        if value.tzinfo is None:
+            value = value.replace(tzinfo=timezone.utc)
+        return value.astimezone(timezone.utc)
+
+    def _read_locked(self) -> dict[str, Any] | None:
+        if not self.path.is_file():
+            return None
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        if not isinstance(data, dict):
+            return None
+        if data.get("mode") not in VALID_MODES:
+            return None
+        expires = _parse(data.get("expires_at"))
+        if expires is None or expires <= self._now():
+            return None
+        return data
+
+    def _write_locked(self, data: dict[str, Any] | None) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            self.path.parent.chmod(0o700)
+        except OSError:
+            pass
+        if data is None:
+            try:
+                self.path.unlink()
+            except FileNotFoundError:
+                pass
+            return
+        payload = (json.dumps(data, sort_keys=True, indent=2) + "\n").encode()
+        temp = self.path.with_name(f".{self.path.name}.tmp.{os.getpid()}")
+        fd = os.open(temp, os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o600)
+        try:
+            os.write(fd, payload)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(temp, self.path)
+
+    def _with_lock(self, callback):
+        with self._lock:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            fd = os.open(self.lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                return callback()
+            finally:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                finally:
+                    os.close(fd)
+
+    def _public(self, lease: dict[str, Any] | None) -> dict[str, Any] | None:
+        if lease is None:
+            return None
+        result = dict(lease)
+        result["write_authority"] = False
+        return result
+
+    def current(self) -> dict[str, Any] | None:
+        with self._lock:
+            def read():
+                lease = self._read_locked()
+                return self._public(lease)
+            return self._with_lock(read)
+
+    def acquire(self, mode: str, owner_id: str, *, ttl_s: float = 30.0,
+                reason: str | None = None) -> dict[str, Any]:
+        if mode not in VALID_MODES:
+            raise OwnershipError(f"Unsupported ownership mode: {mode!r}")
+        if not isinstance(owner_id, str) or not owner_id.strip():
+            raise OwnershipError("owner_id is required")
+        if not isinstance(ttl_s, (int, float)) or isinstance(ttl_s, bool) \
+                or ttl_s <= 0 or ttl_s > 3600:
+            raise OwnershipError("ttl_s must be in (0, 3600]")
+
+        def mutate():
+            existing = self._read_locked()
+            now = self._now()
+            if existing is not None:
+                same = (existing.get("owner_id") == owner_id and
+                        existing.get("mode") == mode)
+                if same:
+                    existing["expires_at"] = (
+                        now + timedelta(seconds=float(ttl_s))).isoformat()
+                    existing["renewed_at"] = now.isoformat()
+                    existing["reason"] = reason or existing.get("reason")
+                    self._write_locked(existing)
+                    return self._public(existing)
+                # Manual/autonomous/diagnostic control explicitly preempts the
+                # local acquisition lease; local acquisition must yield.
+                if existing.get("mode") == LOCAL_ACQUISITION and \
+                        mode in CONTROL_MODES:
+                    pass
+                else:
+                    raise OwnershipConflictError(
+                        "Active acquisition ownership lease held by "
+                        f"{existing.get('mode')}:{existing.get('owner_id')}")
+            lease = {
+                "lease_id": str(uuid.uuid4()),
+                "mode": mode,
+                "owner_id": owner_id,
+                "acquired_at": now.isoformat(),
+                "renewed_at": now.isoformat(),
+                "expires_at": (now + timedelta(seconds=float(ttl_s))).isoformat(),
+                "ttl_s": float(ttl_s),
+                "reason": reason,
+                "preempted_local_acquisition": bool(
+                    existing is not None and
+                    existing.get("mode") == LOCAL_ACQUISITION),
+                "write_authority": False,
+            }
+            self._write_locked(lease)
+            return self._public(lease)
+
+        return self._with_lock(mutate)
+
+    def release(self, owner_id: str, mode: str | None = None) -> bool:
+        def mutate():
+            existing = self._read_locked()
+            if existing is None:
+                return False
+            if existing.get("owner_id") != owner_id:
+                raise OwnershipConflictError(
+                    "Cannot release a lease owned by another owner")
+            if mode is not None and existing.get("mode") != mode:
+                raise OwnershipConflictError("Ownership mode mismatch on release")
+            self._write_locked(None)
+            return True
+
+        return self._with_lock(mutate)
+
+    def ensure_local(self, owner_id: str, *, ttl_s: float = 30.0
+                     ) -> tuple[dict[str, Any] | None, bool]:
+        """Renew/acquire local acquisition lease if no conflicting lease exists."""
+        def mutate():
+            existing = self._read_locked()
+            now = self._now()
+            if existing is None:
+                lease = {
+                    "lease_id": str(uuid.uuid4()),
+                    "mode": LOCAL_ACQUISITION,
+                    "owner_id": owner_id,
+                    "acquired_at": now.isoformat(),
+                    "renewed_at": now.isoformat(),
+                    "expires_at": (now + timedelta(seconds=float(ttl_s))).isoformat(),
+                    "ttl_s": float(ttl_s),
+                    "reason": "local acquisition owner",
+                    "write_authority": False,
+                }
+                self._write_locked(lease)
+                return self._public(lease), True
+            if existing.get("mode") == LOCAL_ACQUISITION and \
+                    existing.get("owner_id") == owner_id:
+                existing["expires_at"] = (
+                    now + timedelta(seconds=float(ttl_s))).isoformat()
+                existing["renewed_at"] = now.isoformat()
+                self._write_locked(existing)
+                return self._public(existing), True
+            return self._public(existing), False
+
+        return self._with_lock(mutate)
+
+    def allows_local_acquisition(self, owner_id: str) -> bool:
+        def read():
+            existing = self._read_locked()
+            if existing is None:
+                return True
+            return (existing.get("mode") == LOCAL_ACQUISITION and
+                    existing.get("owner_id") == owner_id)
+        return self._with_lock(read)
+
+    def status(self) -> dict[str, Any]:
+        lease = self.current()
+        return {
+            "active": lease is not None,
+            "lease": lease,
+            "local_acquisition_allowed": (
+                lease is None or lease.get("mode") == LOCAL_ACQUISITION),
+            "control_reservation_active": bool(
+                lease is not None and lease.get("mode") in CONTROL_MODES),
+            "write_authority": False,
+        }

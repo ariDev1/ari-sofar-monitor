@@ -1,0 +1,50 @@
+# Sanitized example configuration for the Phase 3B local ARI acquisition owner.
+# Read-only FC03 through the existing local gateway; NO command credential, NO
+# register writes and NO automatic inverter correction exist in this service.
+# Copy to an owner-only ignored local path and replace placeholder paths.
+
+enabled = false
+device_id = "inverter_home"          # ARI only; Labor remains unchanged
+owner_id = "omarchy-local-acquisition"
+catalogue_id = "sofar_hyd_g3_v06"
+catalogue_version = "0.6.0"
+
+# Actual Phase 3A measurements: avg monitor cycle 0.668 s at 1 s cadence with
+# ~0.092 s slack; target one-second essential cadence and use remaining slack
+# for state/DC-bus/control blocks without exceeding cycle_budget_s.
+poll_interval_s = 1.0
+cycle_budget_s = 0.90
+on_demand_margin_s = 0.05
+state_interval_s = 3.0
+dc_bus_interval_s = 3.0
+mode_interval_s = 5.0
+battery_limits_interval_s = 5.0
+passive_fault_bms_interval_s = 10.0
+mask_refresh_s = 300.0
+max_control_blocks_per_cycle = 2
+snapshot_max_age_s = 3.0
+ownership_ttl_s = 30.0
+state_dir = "/var/lib/ari-sofar-local-acquisition"
+
+[gateway]
+address = "127.0.0.1"
+port = 8080
+channel = "inverter_1"
+slave_id = 1
+token_file = "/etc/ari-sofar-gateway/token"
+use_tls = false
+network_timeout_s = 4.0
+
+[api]
+# Loopback-only authenticated snapshot + read-only on-demand proxy API for
+# controller and optional central monitor (via existing SSH tunnel).
+enabled = true
+bind_address = "127.0.0.1"
+port = 18082
+token_file = "/etc/ari-sofar-local-acquisition/api.token"
+request_timeout_s = 4.0
+
+[event_log]
+max_bytes = 8388608
+max_files = 8
+fsync = true

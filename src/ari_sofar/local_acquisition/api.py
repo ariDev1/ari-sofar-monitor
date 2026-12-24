@@ -1,0 +1,208 @@
+"""Loopback-only authenticated snapshot/on-demand read API for local owner."""
+from __future__ import annotations
+
+from http.server import BaseHTTPRequestHandler, HTTPServer
+import hmac
+import json
+from pathlib import Path
+import threading
+from typing import Any
+from urllib.parse import parse_qs, urlparse
+
+from ..gateway.security import load_owner_only_token
+from ..transport.channel import is_loopback_host
+from . import SERVICE_NAME, SNAPSHOT_CONTRACT, VERSION
+from .config import LocalApiConfig
+
+MAX_REQUEST_BYTES = 4096
+
+
+def load_local_api_token(token_file: str | Path) -> str:
+    return load_owner_only_token(token_file)
+
+
+class LocalApiError(ValueError):
+    pass
+
+
+class _LocalHandler(BaseHTTPRequestHandler):
+    server_version = SERVICE_NAME
+    sys_version = ""
+
+    def log_message(self, format, *args):  # noqa: A002
+        return
+
+    def _json(self, status: int, payload: dict[str, Any], *,
+              authenticate: bool = False) -> None:
+        encoded = json.dumps(payload, sort_keys=True,
+                             separators=(",", ":")).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(encoded)))
+        self.send_header("Cache-Control", "no-store")
+        if authenticate:
+            self.send_header("WWW-Authenticate", "Bearer")
+        self.end_headers()
+        self.wfile.write(encoded)
+
+    def _authenticated(self) -> bool:
+        header = self.headers.get("Authorization", "")
+        prefix = "Bearer "
+        if not header.startswith(prefix):
+            return False
+        provided = header[len(prefix):].strip()
+        if not provided:
+            return False
+        return hmac.compare_digest(provided, self.server.api_token)  # type: ignore[attr-defined]
+
+    def do_GET(self):  # noqa: N802
+        if not self._authenticated():
+            self._json(401, {"contract": SNAPSHOT_CONTRACT,
+                             "error": "authentication_required"},
+                       authenticate=True)
+            return
+        parsed = urlparse(self.path)
+        owner = self.server.owner  # type: ignore[attr-defined]
+        if parsed.path == "/v1/health":
+            self._json(200, {
+                "contract": SNAPSHOT_CONTRACT,
+                "service": SERVICE_NAME,
+                "service_version": VERSION,
+                "status": "ok",
+                "read_only": True,
+                "physical_write_capability": False,
+            })
+            return
+        if parsed.path == "/v1/snapshot":
+            self._json(200, owner.snapshot())
+            return
+        if parsed.path == "/v1/status":
+            self._json(200, owner.status())
+            return
+        if parsed.path == "/v1/events":
+            query = parse_qs(parsed.query)
+            raw_limit = (query.get("limit") or ["200"])[0]
+            try:
+                limit = int(raw_limit)
+                result = owner.events(limit=limit)
+            except (TypeError, ValueError):
+                self._json(400, {"contract": SNAPSHOT_CONTRACT,
+                                 "error": "invalid_limit"})
+                return
+            self._json(200, result)
+            return
+        self._json(404, {"contract": SNAPSHOT_CONTRACT, "error": "not_found"})
+
+    def do_POST(self):  # noqa: N802
+        if not self._authenticated():
+            self._json(401, {"contract": SNAPSHOT_CONTRACT,
+                             "error": "authentication_required"},
+                       authenticate=True)
+            return
+        parsed = urlparse(self.path)
+        if parsed.path != "/v1/read":
+            self._json(404, {"contract": SNAPSHOT_CONTRACT,
+                             "error": "not_found",
+                             "message": "Only read-only snapshot and /v1/read exist"})
+            return
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            length = -1
+        if length < 0 or length > MAX_REQUEST_BYTES:
+            self._json(400, {"request_status": "failure",
+                             "error_category": "invalid_request",
+                             "error": "bounded JSON body required"})
+            return
+        raw = self.rfile.read(length)
+        try:
+            payload = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            self._json(400, {"request_status": "failure",
+                             "error_category": "invalid_request",
+                             "error": "invalid JSON"})
+            return
+        allowed = {"request_id", "address", "quantity", "timeout_s"}
+        if not isinstance(payload, dict) or set(payload) - allowed:
+            self._json(400, {"request_status": "failure",
+                             "error_category": "invalid_request",
+                             "error": "Only read-only address/quantity/timeout_s fields are allowed"})
+            return
+        address = payload.get("address")
+        quantity = payload.get("quantity")
+        timeout_s = payload.get("timeout_s")
+        request_id = payload.get("request_id")
+        if request_id is not None and not isinstance(request_id, str):
+            self._json(400, {"request_status": "failure",
+                             "error_category": "invalid_request",
+                             "error": "request_id must be a string"})
+            return
+        owner = self.server.owner  # type: ignore[attr-defined]
+        result = owner.request_read(address, quantity, timeout_s=timeout_s,
+                                    request_id=request_id)
+        self._json(200, result)
+
+    def do_PUT(self):  # noqa: N802
+        self._method_not_allowed()
+
+    def do_PATCH(self):  # noqa: N802
+        self._method_not_allowed()
+
+    def do_DELETE(self):  # noqa: N802
+        self._method_not_allowed()
+
+    def _method_not_allowed(self):
+        if not self._authenticated():
+            self._json(401, {"contract": SNAPSHOT_CONTRACT,
+                             "error": "authentication_required"},
+                       authenticate=True)
+            return
+        self._json(405, {"contract": SNAPSHOT_CONTRACT,
+                         "error": "read_only_api",
+                         "message": "No register-write or configuration endpoints exist"})
+
+
+class LocalAcquisitionApi:
+    def __init__(self, config: LocalApiConfig, owner, *,
+                 token: str | None = None):
+        if not is_loopback_host(config.bind_address):
+            raise LocalApiError("local acquisition API bind address must be loopback")
+        self.config = config
+        self.owner = owner
+        self._token = token if token is not None else load_local_api_token(
+            config.token_file)
+        if not isinstance(self._token, str) or not self._token.strip():
+            raise LocalApiError("local acquisition API token must be non-empty")
+        self._server: HTTPServer | None = None
+        self._thread: threading.Thread | None = None
+
+    def start(self) -> "LocalAcquisitionApi":
+        if self._server is not None:
+            return self
+        server = HTTPServer((self.config.bind_address, self.config.port),
+                            _LocalHandler)
+        server.owner = self.owner  # type: ignore[attr-defined]
+        server.api_token = self._token  # type: ignore[attr-defined]
+        server.daemon_threads = True
+        self._server = server
+        self._thread = threading.Thread(
+            target=server.serve_forever, kwargs={"poll_interval": 0.2},
+            name="local-acquisition-api", daemon=True)
+        self._thread.start()
+        return self
+
+    @property
+    def port(self) -> int:
+        if self._server is None:
+            return self.config.port
+        return int(self._server.server_address[1])
+
+    def stop(self) -> None:
+        server, thread = self._server, self._thread
+        self._server = None
+        self._thread = None
+        if server is not None:
+            server.shutdown()
+            server.server_close()
+        if thread is not None:
+            thread.join(timeout=2.0)

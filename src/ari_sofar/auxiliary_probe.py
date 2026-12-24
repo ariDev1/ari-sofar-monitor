@@ -156,8 +156,29 @@ def auxiliary_read(device, transport, definition, store, snapshot_id):
                                 error_category=category)
         else:
             at = datetime.now(timezone.utc)
+            latency = (time.monotonic() - start) * 1000
+            provider = getattr(transport, "snapshot_provenance", None)
+            if callable(provider):
+                try:
+                    prov = provider(definition.address, definition.count)
+                except Exception:
+                    prov = None
+                if isinstance(prov, dict):
+                    from .acquisition import _parse_snapshot_time
+                    original_req = _parse_snapshot_time(
+                        prov.get("request_started_at"))
+                    original_resp = _parse_snapshot_time(
+                        prov.get("response_received_at"))
+                    original_latency = prov.get("latency_ms")
+                    if original_req is not None:
+                        requested = original_req
+                    if original_resp is not None:
+                        at = original_resp
+                    if isinstance(original_latency, (int, float)) and \
+                            not isinstance(original_latency, bool):
+                        latency = original_latency
             block = BlockResult(definition.id, definition.address, definition.count,
-                                requested, at, (time.monotonic() - start) * 1000,
+                                requested, at, latency,
                                 words, "success" if len(words) == definition.count
                                 else "malformed_response",
                                 None if len(words) == definition.count else

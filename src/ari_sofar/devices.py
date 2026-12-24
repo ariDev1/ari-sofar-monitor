@@ -13,12 +13,13 @@ import tempfile
 import tomllib
 
 from .transport.channel import canonical_serial_path
-from .transport.factory import (SUPPORTED_TRANSPORT_IDS, validate_interface_fields,
+from .transport.factory import (ALL_TRANSPORT_IDS, SUPPORTED_TRANSPORT_IDS,
+                                validate_interface_fields,
                                 validate_transport_fields)
 
 RETENTION_HOURS = (6, 12, 24, 48, 168)
 UNLIMITED_RETENTION_VALUES = (None, 0, "unlimited", "off", "disabled")
-SUPPORTED_TRANSPORTS = SUPPORTED_TRANSPORT_IDS
+SUPPORTED_TRANSPORTS = ALL_TRANSPORT_IDS
 LEGACY_INTERFACE_ID = "legacy"
 NO_ACTIVE_INTERFACE = "none"
 
@@ -35,6 +36,9 @@ INTERFACE_TRANSPORT_FIELDS = {
     "remote_rtu": frozenset({
         "address", "port", "gateway_channel", "slave_id", "use_tls",
         "ca_file", "token_file", "network_timeout_s"}),
+    "shared_snapshot": frozenset({
+        "address", "port", "use_tls", "ca_file", "token_file",
+        "network_timeout_s"}),
 }
 LEGACY_TRANSPORT_FIELDS = frozenset({
     "transport", "address", "port", "logger_serial", "slave_id",
@@ -485,6 +489,9 @@ def _parse_interface(raw_row, config_path: Path) -> CommunicationInterface:
     elif transport == "remote_rtu":
         if row.get("port") is None:
             row["port"] = 8443
+    elif transport == "shared_snapshot":
+        if row.get("port") is None:
+            row["port"] = 18082
     else:
         row["port"] = None
     interface = CommunicationInterface(**row)
