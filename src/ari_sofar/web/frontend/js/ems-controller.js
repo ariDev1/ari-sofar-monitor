@@ -1,6 +1,6 @@
-// Phase 4B compact Viewer panel for the Omarchy shadow EMS controller.
+// Compact Viewer panel for the Omarchy EMS controller.
 // Communication is through the monitor backend proxy and dedicated tunnel.
-// Editing persists only shadow reference values; no inverter writes exist.
+// Stored-reference editing does not itself write inverter registers.
 import {
   emsControllerStatus, emsControllerConfiguration,
   emsControllerSaveConfiguration, emsControllerAction,
@@ -192,19 +192,112 @@ function differenceFields() {
   return new Set(differences.map(item => item.field));
 }
 
+function profileSummary(controller) {
+  const configuration = controller?.configuration || {};
+  const actual = configuration.actual || {};
+  const desired = configuration.desired || controller?.profile?.desired || {};
+  const values = {
+    mode: actual.mode ?? desired.mode,
+    gdes_w: actual.gdes_w ?? desired.gdes_w,
+    blo_w: actual.blo_w ?? desired.blo_w,
+    bup_w: actual.bup_w ?? desired.bup_w,
+  };
+  if ([values.mode, values.gdes_w, values.blo_w, values.bup_w]
+      .some(value => value === null || value === undefined)) return "";
+  const modeName = values.mode === 3 ? "Passive" : "Mode";
+  return `${modeName} ${values.mode} / ${values.gdes_w} / ${values.blo_w} / ${values.bup_w}`;
+}
+
+function ownershipSummary(controller) {
+  const execution = controller?.execution || {};
+  const own = execution.ownership || {};
+  const snapshot = controller?.acquisition?.snapshot || {};
+  const localOwnership = snapshot.ownership || {};
+  const lease = localOwnership.lease || {};
+  const leaseMode = lease.mode || null;
+  const leaseOwner = lease.owner_id || null;
+  const manualActive = Boolean(
+    localOwnership.local_acquisition_paused_for_manual ||
+    leaseMode === "manual_control" ||
+    leaseMode === "diagnostics_reserved" ||
+    String(leaseOwner || "").startsWith("viewer-manual-control"));
+  const autonomousHeld = Boolean(own.held);
+  if (manualActive) {
+    return {
+      mode: "manual",
+      text: `Control ownership: manual control active (${leaseOwner || "operator"}) · local acquisition paused · autonomous EMS ownership ${autonomousHeld ? "still held" : "released/not active"}`,
+    };
+  }
+  if (autonomousHeld) {
+    return {
+      mode: "autonomous",
+      text: `Control ownership: autonomous EMS controller (${own.owner_id || "controller"}) · gateway command lease ${own.gateway_lease?.lease_id ? "active" : "not recorded"} · local read-only acquisition continues · manual control inactive`,
+    };
+  }
+  if (leaseMode === "local_acquisition") {
+    return {
+      mode: "local",
+      text: "Control ownership: local acquisition only (read-only) · autonomous EMS ownership released/not active · manual control inactive",
+    };
+  }
+  if (leaseMode) {
+    return {
+      mode: "other",
+      text: `Control ownership: ${leaseMode} (${leaseOwner || "unknown"}) · autonomous EMS ownership ${autonomousHeld ? "held" : "released/not active"} · manual control ${manualActive ? "active" : "inactive"}`,
+    };
+  }
+  return {mode: "unknown", text: "Control ownership: status unavailable"};
+}
+
 function renderSummary() {
   const node = document.getElementById("ems-controller-summary");
   if (!node) return;
-  if (state.online === true) {
-    const status = state.status?.controller?.overall_status || "unknown";
-    node.textContent = status === "matches" ? "Online · matches" :
-      status === "differs" ? "Online · differs" :
-      status === "cannot_verify" ? "Online · cannot verify" : "Online";
+  const title = document.getElementById("ems-controller-title");
+  const subtitle = document.getElementById("ems-controller-subtitle");
+  const status = state.status || {};
+  const controller = status.controller || null;
+  const executionInfo = executionStateInfo(controller);
+  const profile = profileSummary(controller);
+  const overall = controller?.overall_status || "unknown";
+  let summary = "Checking…";
+  let heading = "EMS Controller";
+  let sub = "Loading controller state…";
+  if (state.online === true && controller) {
+    if (executionInfo.state === "active_regulation") {
+      summary = `Active regulation${profile ? ` · ${profile}` : ""} · ${overall === "matches" ? "matches" : overall}`;
+      heading = `EMS Controller · ${executionInfo.label}${executionInfo.supervised ? " · supervised" : ""}`;
+      sub = `${executionInfo.supervised ? "Supervised commissioning" : "Autonomous Fixed Passive"} active${profile ? ` · ${profile}` : ""} · autonomous control ownership · ${overall === "matches" ? "matches stored reference" : `stored reference ${overall}`}`;
+    } else if (executionInfo.historicalOnly) {
+      summary = `${executionInfo.label} · previous attempt historical`;
+      heading = `EMS Controller · ${executionInfo.label}${executionInfo.supervised ? " · supervised" : ""}`;
+      sub = `Previous supervised attempt is historical · no active regulation · current preflight ${execution.start_readiness?.ready ? "ready" : "blocked"}`;
+    } else {
+      summary = `${executionInfo.label}${executionInfo.configured ? " · monitoring" : " · not commissioned"} · ${overall === "matches" ? "matches" : overall}`;
+      heading = `EMS Controller · ${executionInfo.label}${executionInfo.supervised ? " · supervised" : ""}`;
+      sub = executionInfo.state === "manual_ownership"
+        ? "Manual control ownership · autonomous writes stopped · restoration obligation preserved"
+        : executionInfo.configured
+          ? `No active regulation · autonomous control ownership ${controller?.execution?.ownership?.held ? "held" : "not held"}`
+          : "Monitoring only · autonomous execution not commissioned/enabled · local read-only acquisition";
+    }
+  } else if (status.transient_timeout && controller) {
+    summary = `Status timeout · last ${executionInfo.label}`;
+    heading = `EMS Controller · transient status timeout · last known ${executionInfo.label}`;
+    sub = `Status request timed out; showing last known state from ${fmtTime(status.last_success_at)} · inverter/shared acquisition independent`;
+  } else if (status.persistent_timeout && controller) {
+    summary = `Controller unreachable · last ${executionInfo.label}`;
+    heading = `EMS Controller · status unreachable · last known ${executionInfo.label}`;
+    sub = `Persistent Viewer status timeout since ${fmtTime(status.last_success_at)} · last known state shown separately`;
   } else if (state.online === false) {
-    node.textContent = state.status?.configured === false ? "Not configured" : "Offline";
-  } else {
-    node.textContent = "Checking…";
+    summary = status.configured === false ? "Not configured" : "Offline";
+    heading = "EMS Controller";
+    sub = status.configured === false
+      ? "EMS Controller proxy is not configured for this Viewer"
+      : `Controller unreachable · ${status.error?.message || "no response"}`;
   }
+  node.textContent = summary;
+  if (title) title.textContent = heading;
+  if (subtitle) subtitle.textContent = sub;
 }
 
 function valueRow(label, stored, actual, unit, differs, key = null) {
@@ -275,10 +368,10 @@ function renderEditor(container) {
   form.append(grid);
   form.append(el("p", {className: "ems-hint"},
     "Mode 3, timeout 0 and action 0 are fixed by the Fixed Passive profile. " +
-    "Validated edits persist on Omarchy and change only the shadow stored reference."));
+    "Validated edits persist the controller's stored reference; editing does not itself write inverter registers."));
   const actions = el("div", {className: "ems-config-actions"});
   const save = el("button", {type: "submit", className: "ems-primary",
-    title: "Persist stored shadow reference values on Omarchy"},
+    title: "Persist stored reference values on Omarchy"},
     state.busy ? "Saving…" : "Save desired reference");
   save.disabled = state.busy;
   const reset = el("button", {type: "button", className: "ems-secondary",
@@ -379,12 +472,14 @@ function renderPanel() {
   const status = state.status || {};
   const controller = status.controller || null;
   const online = state.online === true && controller;
+  const linkTimeout = Boolean(
+    !online && controller && (status.transient_timeout || status.persistent_timeout));
   if (state.online === false && status.configured === false) {
     host.append(el("div", {className: "ems-banner warning"},
       "EMS Controller proxy is not configured for this Viewer."));
     return;
   }
-  if (!online) {
+  if (!online && !linkTimeout) {
     const backend = el("div", {className: "ems-banner danger"});
     backend.append(el("strong", {}, "EMS Controller offline"));
     backend.append(el("span", {}, ` · ${status.error?.message || status.error || "unreachable"}`));
@@ -410,14 +505,19 @@ function renderPanel() {
   const executionInfo = executionStateInfo(controller);
   const execution = executionInfo.execution;
   const supervised = executionInfo.supervised;
-  const heroTone = executionInfo.configured ? executionInfo.tone :
-    (overall === "matches" ? "good" : overall === "differs" ? "warning" : "danger");
+  const activeRegulation = executionInfo.state === "active_regulation";
+  const heroTone = linkTimeout
+    ? (status.persistent_timeout ? "danger" : "warning")
+    : (executionInfo.configured ? executionInfo.tone :
+      (overall === "matches" ? "good" : overall === "differs" ? "warning" : "danger"));
   const hero = el("section", {className: `ems-hero ${heroTone}`});
   const heroTop = el("div", {className: "ems-hero-top"});
   heroTop.append(el("strong", {className: "ems-controller-name"},
     `${controller.service || "EMS controller"} ${controller.service_version || ""}`.trim()));
-  heroTop.append(el("span", {className: "ems-connection-badge"},
-    `${status.service_status || "online"} · ${status.endpoint?.address || "loopback"}:${status.endpoint?.port || "—"}`));
+  heroTop.append(el("span", {className: "ems-connection-badge", id: "ems-connection-badge"},
+    linkTimeout
+      ? `${status.persistent_timeout ? "status unreachable" : "transient status timeout"} · last known ${fmtTime(status.last_success_at)} · ${status.endpoint?.address || "loopback"}:${status.endpoint?.port || "—"}`
+      : `${status.service_status || "online"} · ${status.endpoint?.address || "loopback"}:${status.endpoint?.port || "—"}`));
   heroTop.append(el("span", {
     className: `ems-state-badge ${executionInfo.tone}`,
     id: "ems-execution-state",
@@ -425,9 +525,7 @@ function renderPanel() {
       (executionInfo.historicalOnly
         ? ` · persisted historical state ${executionInfo.historicalState} (${executionInfo.historicalReason || "historical"})`
         : ""),
-  }, executionInfo.configured ?
-    `${executionInfo.label}${supervised ? " · supervised" : ""}` :
-    `${executionInfo.label} · shadow`));
+  }, `${executionInfo.label}${supervised ? " · supervised" : ""}${linkTimeout ? " · last known" : ""}`));
   heroTop.append(el("span", {
     className: `ems-state-badge ${overall === "matches" ? "good" : overall === "differs" ? "warning" : "danger"}`,
     title: "Stored reference comparison (separate from execution state)",
@@ -459,6 +557,20 @@ function renderPanel() {
   hero.append(el("div", {className: "ems-hero-sub"},
     `${executionSub} · ${execution.physical_write_capability ? "write path configured" : "no inverter write capability"}`));
   host.append(hero);
+  if (linkTimeout) {
+    const banner = el("div", {
+      className: `ems-banner ${status.persistent_timeout ? "danger" : "warning"}`,
+      id: status.persistent_timeout
+        ? "ems-controller-persistent-timeout" : "ems-controller-transient-timeout",
+    });
+    banner.append(el("strong", {},
+      status.persistent_timeout
+        ? "Controller status unreachable (persistent timeout)"
+        : "Transient Viewer status timeout"));
+    banner.append(el("span", {},
+      ` · showing last known controller state from ${fmtTime(status.last_success_at)} · ${status.error?.message || "request timed out"} · status-link timeout only; inverter and shared acquisition continue independently.`));
+    host.append(banner);
+  }
 
   // Primary lifecycle actions; all fail closed when commissioning gates or
   // authorization are unresolved.  Manual Control still opens the existing
@@ -508,22 +620,25 @@ function renderPanel() {
     if (panel?.hidden) document.getElementById("control-open")?.click();
     window.dispatchEvent(new CustomEvent("ari:ems-transfer-open"));
   });
-  actions.append(
-    actionButton("start", supervised ? "Start Supervised EMS" : "Start EMS",
-      "ems-start-ems", {
+  if (!activeRegulation) {
+    actions.append(
+      actionButton("start", supervised ? "Start Supervised EMS" : "Start EMS",
+        "ems-start-ems", {
+          primary: true,
+          title: supervised
+            ? "Start one bounded supervised Fixed Passive commissioning attempt with fresh preflight, readback verification and continuous battery/protection monitoring"
+            : "Load stored Fixed Passive profile, capture original obligation and start",
+          confirmText: supervised
+            ? "Start supervised EMS commissioning? Consumes the single bounded attempt, writes only Fixed Passive 0/100/400 differences after fresh preflight/readback, monitors battery/protection continuously, and requires manual Stop & Restore. No retry or unattended reactivation."
+            : "Start autonomous Fixed Passive EMS? Exclusive ownership is acquired and only differing settings are written.",
+        }),
+      actionButton("transfer-activate", "Transfer & Activate", "ems-transfer-activate", {
         primary: true,
-        title: supervised
-          ? "Start one bounded supervised Fixed Passive commissioning attempt with fresh preflight, readback verification and continuous battery/protection monitoring"
-          : "Load stored Fixed Passive profile, capture original obligation and start",
-        confirmText: supervised
-          ? "Start supervised EMS commissioning? Consumes the single bounded attempt, writes only Fixed Passive 0/100/400 differences after fresh preflight/readback, monitors battery/protection continuously, and requires manual Stop & Restore. No retry or unattended reactivation."
-          : "Start autonomous Fixed Passive EMS? Exclusive ownership is acquired and only differing settings are written.",
-      }),
-    actionButton("transfer-activate", "Transfer & Activate", "ems-transfer-activate", {
-      primary: true,
-      title: "Transfer verified manual settings/ownership without intermediate restoration",
-      confirmText: "Transfer verified manual settings and ownership to EMS now?",
-    }),
+        title: "Transfer verified manual settings/ownership without intermediate restoration",
+        confirmText: "Transfer verified manual settings and ownership to EMS now?",
+      }));
+  }
+  actions.append(
     actionButton("pause", "Pause EMS", "ems-pause-ems", {
       title: "Suspend automatic regulation without changing inverter settings",
     }),
@@ -541,6 +656,11 @@ function renderPanel() {
     transfer,
   );
   host.append(actions);
+  const ownershipInfo = ownershipSummary(controller);
+  host.append(el("div", {
+    className: "ems-compact-line",
+    id: "ems-ownership-summary",
+  }, ownershipInfo.text));
   const previousAttempt = executionInfo.previousAttempt;
   if (previousAttempt && (previousAttempt.attempt_id || previousAttempt.state)) {
     host.append(el("p", {
@@ -571,7 +691,7 @@ function renderPanel() {
     ? startReadiness.blockers
     : (Array.isArray(execution.actions?.start?.blockers)
       ? execution.actions.start.blockers : []);
-  if (execution.enabled && currentBlockers.length) {
+  if (execution.enabled && !activeRegulation && currentBlockers.length) {
     const blockerBox = el("div", {
       className: "ems-inline-warning", id: "ems-start-blockers",
     });
@@ -697,7 +817,7 @@ function renderPanel() {
   acquisitionLine.textContent =
     `Acquisition: ${controller.acquisition?.source === "snapshot" ? "shared snapshot" : "direct gateway"} · ` +
     `${snapshot.communication_outcome || "—"} · blocks ${freshCount}/${blockValues.length} · ` +
-    `seq ${fmtValue(snapshot.sequence ?? controller.acquisition?.source)} · ownership ${ownershipMode}`;
+    `seq ${fmtValue(snapshot.sequence ?? controller.acquisition?.source)} · local lease ${ownershipMode}`;
   host.append(acquisitionLine);
   if (stale.length) {
     host.append(el("p", {className: "ems-inline-warning"},
@@ -783,9 +903,19 @@ function renderPanel() {
         `single attempt consumed ${execution.single_activation_attempt_consumed ? "yes" : "no"}`,
       `Execution: ${executionInfo.label}${executionInfo.historicalOnly
         ? ` (persisted historical state ${executionInfo.historicalState}: ${executionInfo.historicalReason || "historical"})`
-        : ""} · ownership ${execution.ownership?.held ? "held by controller" : "released/not held"} · ` +
-        `restoration obligation ${execution.restoration_required ? "preserved" : "none"} · ` +
+        : ""} · restoration obligation ${execution.restoration_required ? "preserved" : "none"} · ` +
         `writes this boot ${execution.write_count_boot ?? 0}/${execution.max_writes_per_boot ?? "—"}`,
+      `Autonomous control ownership: ${execution.ownership?.held
+        ? `held · mode ${execution.ownership?.mode || "—"} · owner ${execution.ownership?.owner_id || "—"} · gateway lease ${execution.ownership?.gateway_lease?.lease_id || "—"}`
+        : "released/not held"} · manual control ${ownershipInfo.mode === "manual" ? "active" : "inactive"}`,
+      `Local acquisition lease: ${snapshot.ownership?.lease?.mode || "—"} · owner ${snapshot.ownership?.lease?.owner_id || "—"} · read-only acquisition ${snapshot.ownership?.local_acquisition_allowed === false ? "paused" : "continues"} · manual pause ${snapshot.ownership?.local_acquisition_paused_for_manual ? "yes" : "no"}`,
+      ...(activeRegulation
+        ? [`Start restrictions during active regulation (expected): ${
+            (execution.actions?.start?.blockers?.length
+              ? execution.actions.start.blockers
+              : [execution.actions?.start?.reason || "already_active"]).join(", ")}`]
+        : currentBlockers.length
+          ? [`Current start blockers: ${currentBlockers.join(", ")}`] : []),
       `Current charging eligibility (${execution.bms_charging_eligibility_scope || "current"}): ` +
         `${execution.bms_charging_eligibility?.status ?? "—"} · ` +
         `min cell ${execution.bms_charging_eligibility?.minimum_cell_temperature_c ?? "—"} °C · ` +
@@ -816,7 +946,7 @@ function renderPanel() {
     for (const line of lines) body.append(el("p", {className: "ems-hint"}, line));
   });
 
-  collapsible(host, "editor", "Edit stored reference (shadow only)", body => {
+  collapsible(host, "editor", "Edit stored reference", body => {
     renderEditor(body);
   });
 
@@ -829,6 +959,7 @@ async function refreshStatus() {
     state.status = result;
     state.online = Boolean(result.online);
     state.events = result.events || [];
+    const linkTimeout = Boolean(result.transient_timeout || result.persistent_timeout);
     if (result.online) {
       try {
         const config = await emsControllerConfiguration();
@@ -839,7 +970,9 @@ async function refreshStatus() {
         // Status remains usable; configuration read errors are shown below.
       }
     }
-    state.error = result.error?.message ? `${result.error.category || "error"}: ${result.error.message}` : state.error && state.online ? "" : state.error;
+    state.error = result.error?.message && !linkTimeout
+      ? `${result.error.category || "error"}: ${result.error.message}`
+      : (state.error && state.online ? "" : (linkTimeout ? "" : state.error));
     if (result.online && !state.error) state.error = "";
   } catch (error) {
     state.online = false;

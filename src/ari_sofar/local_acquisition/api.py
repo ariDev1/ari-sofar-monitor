@@ -1,7 +1,7 @@
 """Loopback-only authenticated snapshot/on-demand read API for local owner."""
 from __future__ import annotations
 
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import hmac
 import json
 from pathlib import Path
@@ -262,8 +262,8 @@ class LocalAcquisitionApi:
     def start(self) -> "LocalAcquisitionApi":
         if self._server is not None:
             return self
-        server = HTTPServer((self.config.bind_address, self.config.port),
-                            _LocalHandler)
+        server = ThreadingHTTPServer(
+            (self.config.bind_address, self.config.port), _LocalHandler)
         server.owner = self.owner  # type: ignore[attr-defined]
         server.api_token = self._token  # type: ignore[attr-defined]
         server.daemon_threads = True

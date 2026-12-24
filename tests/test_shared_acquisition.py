@@ -448,6 +448,58 @@ def test_local_owner_ownership_yield_manual_preempt_and_recovery(tmp_path):
     owner.close()
 
 
+def test_local_api_snapshot_not_blocked_by_waiting_on_demand_read(tmp_path):
+    from dataclasses import replace
+
+    clock = FakeClock()
+    transport = FakeReadTransport()
+    owner, _ = _owner(tmp_path, transport, clock)
+    owner.run_cycle()
+    api_token = tmp_path / "api.token"
+    token_text = api_token.read_text()
+    api = LocalAcquisitionApi(
+        replace(owner.config.api, port=0), owner).start()
+    base = f"http://127.0.0.1:{api.port}"
+    holder = {}
+
+    def waiting_request():
+        req = urllib.request.Request(
+            base + "/v1/read", method="POST",
+            data=json.dumps({
+                "request_id": "blocking-read", "address": 0x06C4,
+                "quantity": 8, "timeout_s": 1.2,
+            }).encode(),
+            headers={"Content-Type": "application/json",
+                     "Authorization": f"Bearer {token_text}"})
+        with urllib.request.urlopen(req, timeout=4) as response:
+            holder["payload"] = json.loads(response.read())
+
+    thread = threading.Thread(target=waiting_request)
+    thread.start()
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline and not owner._pending:
+        time.sleep(0.01)
+    assert owner._pending
+    try:
+        started = time.monotonic()
+        req = urllib.request.Request(
+            base + "/v1/snapshot",
+            headers={"Authorization": f"Bearer {token_text}"})
+        with urllib.request.urlopen(req, timeout=1.0) as response:
+            status = response.status
+            snapshot = json.loads(response.read())
+        elapsed = time.monotonic() - started
+        assert status == 200
+        assert snapshot["sequence"] >= 1
+        # The old single-threaded HTTPServer blocked this request behind the
+        # waiting on-demand read until its timeout.
+        assert elapsed < 0.5
+    finally:
+        thread.join(4.0)
+        api.stop()
+        owner.close()
+
+
 def test_local_owner_transient_timeout_does_not_starve_battery_limits_retry(
         tmp_path):
     from ari_sofar.local_acquisition.plan import SPEC_BY_NAME

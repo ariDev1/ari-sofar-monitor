@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass
+from datetime import datetime, timezone
 import http.client
 import json
 import math
@@ -261,10 +262,22 @@ class EmsControllerHttpClient:
 
 
 class EmsControllerProxy:
+    """Viewer-side proxy preserving last-known state across short timeouts."""
+
+    TRANSIENT_MAX_FAILURES = 2
+    TRANSIENT_MAX_AGE_S = 20.0
+
     def __init__(self, config: EmsControllerViewConfig, *,
-                 client: EmsControllerHttpClient | None = None):
+                 client: EmsControllerHttpClient | None = None,
+                 clock=time.monotonic):
         self.config = config
         self.client = client or EmsControllerHttpClient(config)
+        self._clock = clock
+        self._last_success_status: dict[str, Any] | None = None
+        self._last_success_events: list[dict[str, Any]] = []
+        self._last_success_mono: float | None = None
+        self._last_success_at: str | None = None
+        self._consecutive_timeouts = 0
 
     @classmethod
     def from_config_path(cls, config_path: str | Path | None
@@ -299,6 +312,41 @@ class EmsControllerProxy:
                 "EMS controller is not configured for this Viewer",
                 category="not_configured")
 
+    def _cached_timeout_payload(self, exc: EmsControllerProxyError,
+                                events_limit: int) -> dict[str, Any]:
+        now_mono = self._clock()
+        self._consecutive_timeouts += 1
+        age_s = max(0.0, now_mono - (self._last_success_mono or now_mono))
+        persistent = bool(
+            self._consecutive_timeouts > self.TRANSIENT_MAX_FAILURES or
+            age_s > self.TRANSIENT_MAX_AGE_S)
+        service_status = ("stale_timeout" if persistent else
+                          "transient_timeout")
+        events = list(self._last_success_events)[-max(0, int(events_limit)):]
+        return {
+            "contract": "ems_controller_viewer_v1",
+            "configured": True,
+            "enabled": True,
+            "online": False,
+            "service_status": service_status,
+            "transient_timeout": not persistent,
+            "persistent_timeout": persistent,
+            "stale": True,
+            "last_success_at": self._last_success_at,
+            "stale_age_s": round(age_s, 3),
+            "consecutive_timeouts": self._consecutive_timeouts,
+            "error": {"category": exc.category, "message": str(exc)},
+            "endpoint": self.config.public_dict(),
+            "controller": self._last_success_status,
+            "events": events,
+            "events_meta": {"count": len(events), "storage_bytes": None},
+            "physical_write_capability": False,
+            "note": (
+                "Viewer status request timed out; showing the last known "
+                "controller snapshot. A status-link timeout is not proof of an "
+                "inverter or regulation fault."),
+        }
+
     def status_payload(self, *, events_limit: int = 20) -> dict[str, Any]:
         try:
             self._require_enabled()
@@ -307,12 +355,22 @@ class EmsControllerProxy:
             events = self.client.request(
                 "GET", f"/v1/events?limit={int(events_limit)}",
                 token_file=self.config.status_token_file)
+            self._last_success_status = status
+            self._last_success_events = list(events.get("events") or [])
+            self._last_success_mono = self._clock()
+            self._last_success_at = datetime.now(timezone.utc).isoformat()
+            self._consecutive_timeouts = 0
             return {
                 "contract": "ems_controller_viewer_v1",
                 "configured": True,
                 "enabled": True,
                 "online": True,
                 "service_status": "online",
+                "transient_timeout": False,
+                "persistent_timeout": False,
+                "stale": False,
+                "last_success_at": self._last_success_at,
+                "consecutive_timeouts": 0,
                 "error": None,
                 "endpoint": self.config.public_dict(),
                 "controller": status,
@@ -326,6 +384,9 @@ class EmsControllerProxy:
                          "change shadow reference values only"),
             }
         except EmsControllerProxyError as exc:
+            if exc.category == "timeout" and \
+                    self._last_success_status is not None:
+                return self._cached_timeout_payload(exc, events_limit)
             return self._offline_payload(exc)
 
     def events_payload(self, *, limit: int = 50) -> dict[str, Any]:

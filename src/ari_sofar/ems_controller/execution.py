@@ -3864,7 +3864,13 @@ class AutonomousExecutionManager:
                 "physical_transmission": False,
             })
             return self.status()
-        snapshot, read_blockers, comm_failure = self._read_fresh_snapshot()
+        # Continuous monitoring uses the validated local-acquisition snapshot
+        # rather than sixteen sequential on-demand reads.  The snapshot reader
+        # enforces block freshness/age and remains read-only; avoiding the
+        # blocking on-demand chain keeps the controller status API responsive
+        # while regulation is active.
+        snapshot, read_blockers, comm_failure = self._read_fresh_snapshot(
+            read_client=self._readiness_read_client())
         desired = self._current_desired()
         blockers = self._preflight(
             snapshot, read_blockers, authorization, desired)
@@ -4385,9 +4391,16 @@ class AutonomousExecutionManager:
         lease = status.get("lease")
         lease_mode = (lease.get("mode")
                       if isinstance(lease, Mapping) else None)
+        lease_owner = (lease.get("owner_id")
+                       if isinstance(lease, Mapping) else None)
+        own_controller_autonomous = bool(
+            lease_mode == AUTONOMOUS_OWNERSHIP_MODE and
+            self._state.get("ownership_held") and
+            lease_owner == self._state.get("owner_id"))
         if status.get("local_acquisition_paused_for_manual") is True or \
-                lease_mode in ("manual_control", "diagnostics_reserved",
-                               "autonomous_control"):
+                (lease_mode in ("manual_control", "diagnostics_reserved",
+                                "autonomous_control") and
+                 not own_controller_autonomous):
             blockers.append("ownership_conflict")
         return blockers, {
             "lease_mode": lease_mode,
@@ -4439,13 +4452,26 @@ class AutonomousExecutionManager:
             return blockers, None
         active_leases = ownership.get("active_leases")
         active = list(active_leases) if isinstance(active_leases, list) else []
-        if ownership.get("ownership_enforced") is True and active:
+        controller_owner = self._state.get("owner_id")
+        own_controller_lease = []
+        conflicting_leases = []
+        for lease in active:
+            if isinstance(lease, Mapping) and \
+                    self._state.get("ownership_held") and \
+                    lease.get("owner_id") == controller_owner and \
+                    lease.get("mode") == AUTONOMOUS_OWNERSHIP_MODE:
+                own_controller_lease.append(lease)
+            else:
+                conflicting_leases.append(lease)
+        if ownership.get("ownership_enforced") is True and conflicting_leases:
             blockers.append("gateway_command_ownership_conflict")
         return blockers, {
             "active_lease_count": len(active),
             "active_owner_ids": [
                 lease.get("owner_id") for lease in active
                 if isinstance(lease, Mapping)],
+            "own_controller_lease_active": bool(own_controller_lease),
+            "conflicting_lease_count": len(conflicting_leases),
             "ownership_enforced": ownership.get("ownership_enforced"),
             "statistics": ownership.get("statistics"),
         }

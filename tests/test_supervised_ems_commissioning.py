@@ -1118,6 +1118,61 @@ def test_supervised_end_to_end_acquisition_snapshots_and_simulated_transport(
         owner.close()
 
 
+def test_supervised_active_monitor_uses_snapshot_reader(
+        tmp_path):
+    owner_dir = tmp_path / "owner"
+    owner_dir.mkdir()
+    clock = FakeClock()
+    transport = FakeReadTransport()
+    transport.words[0x1110] = 0
+    for address in range(0x1187, 0x118D):
+        transport.words[address] = 0
+    transport.words[0x9016] = 4096
+    transport.words[0x9017] = 0
+    owner, _ = _owner(owner_dir, transport, clock)
+    owner.run_cycle()
+    sim = SimulatedCommandTransport(transport.words)
+    controller_dir = tmp_path / "controller"
+    controller_dir.mkdir()
+    config = load_controller_config(_write_supervised_config(
+        controller_dir, source="snapshot", snapshot_port=18082))
+    owner_client = _OwnerSnapshotClient(owner)
+    snapshot_adapter = SnapshotReadClient(
+        config.snapshot, client=owner_client, clock=clock.monotonic,
+        wall_clock=clock.wall)
+    controller = ShadowController(
+        config, client=snapshot_adapter,
+        execution_reader=sim, execution_writer=sim,
+        execution_ownership=FakeOwnership(),
+        execution_transaction_reader=sim,
+        clock=clock.monotonic, wall_clock=clock.wall)
+    try:
+        started = controller.start_ems()
+        assert started["request_status"] == "success", started
+        clock.advance(11.0)
+        owner.run_cycle()
+        sim.reads.clear()
+        fetches_before = owner_client.fetch_count
+        monitored = controller.execution.supervise()
+        assert monitored["state"] == STATE_ACTIVE
+        assert monitored["supervised_monitor"]["checks"] >= 1
+        assert sim.reads == []
+        assert owner_client.fetch_count > fetches_before
+        # The shared snapshot path is also exposed read-only; the active
+        # session/ownership/restoration state is unchanged by status.
+        status = controller.execution_status()
+        assert status["state"] == STATE_ACTIVE
+        assert status["ownership"]["held"] is True
+        assert status["restoration_required"] is True
+        assert status["current_status"]["historical_only"] is False
+        assert "ownership_conflict" not in status["start_readiness"]["blockers"]
+        assert "gateway_command_ownership_conflict" not in \
+            status["start_readiness"]["blockers"]
+    finally:
+        controller.close()
+        owner.close()
+
+
 def test_supervised_authorization_expiry_still_allows_stop_restore(tmp_path):
     controller, gateway, ownership, _ = _supervised_controller(
         tmp_path / "expiry")
@@ -1579,9 +1634,41 @@ def test_supervised_execution_reads_use_local_acquisition_proxy(
     controller_dir.mkdir()
     config = load_controller_config(_write_supervised_config(
         controller_dir, source="snapshot", snapshot_port=18082))
+    from ari_sofar.ems_controller.execution import (
+        REQUIRED_LOCAL_BLOCKS, REQUIRED_MASKS,
+    )
+
+    class StaticSnapshotClient:
+        def fetch_snapshot(self):
+            now = clock.wall().isoformat()
+            blocks = {}
+            for name, address, count in (
+                    REQUIRED_LOCAL_BLOCKS + REQUIRED_MASKS):
+                blocks[name] = {
+                    "name": name, "address": address, "count": count,
+                    "outcome": "success", "fresh": True,
+                    "raw_words": [transport.words.get(address + offset, 0)
+                                  for offset in range(count)],
+                    "request_started_at": now, "response_received_at": now,
+                    "latency_ms": 1.0, "observed_sequence": 1,
+                    "max_age_s": 60.0,
+                    "provenance": {"source": "local_acquisition"},
+                }
+            return {
+                "device_id": "inverter_home", "sequence": 1,
+                "generated_at": now, "read_only": True,
+                "physical_write_capability": False, "blocks": blocks,
+            }
+
+        def request_read(self, *args, **kwargs):
+            raise AssertionError("snapshot reader must not use on-demand reads")
+
+        def close(self):
+            pass
+
     snapshot_adapter = SnapshotReadClient(
-        config.snapshot, client=object(), clock=clock.monotonic,
-        wall_clock=clock.wall)
+        config.snapshot, client=StaticSnapshotClient(),
+        clock=clock.monotonic, wall_clock=clock.wall)
     ownership = FakeOwnership()
     controller = ShadowController(
         config, client=snapshot_adapter,
@@ -1601,6 +1688,7 @@ def test_supervised_execution_reads_use_local_acquisition_proxy(
         assert (0x1110, 1) in sim.reads
         assert (0x1187, 6) in sim.reads
         assert controller.execution_status()["state"] == STATE_ACTIVE
+        clock.advance(1.0)
         monitored = controller.execution.supervise()
         assert monitored["state"] == STATE_ACTIVE
         assert monitored["supervised_monitor"]["checks"] == 2
@@ -1633,3 +1721,16 @@ def test_supervised_frontend_javascript_module_loading_and_mode_contract():
     assert "Previous failed attempt (historical)" in ems_js
     assert "Current charging eligibility" in ems_js
     assert "not itself a confirmed charging prohibition" in ems_js
+    assert "ems-controller-title" in ems_js
+    assert "ems-controller-subtitle" in ems_js
+    assert "ems-ownership-summary" in ems_js
+    assert "Control ownership: autonomous EMS controller" in ems_js
+    assert "Control ownership: manual control active" in ems_js
+    assert "ems-controller-transient-timeout" in ems_js
+    assert "ems-controller-persistent-timeout" in ems_js
+    assert "Transient Viewer status timeout" in ems_js
+    assert "Start restrictions during active regulation" in ems_js
+    index_html = (js_dir.parent / "index.html").read_text(encoding="utf-8")
+    assert "ems-controller-title" in index_html
+    assert "ems-controller-subtitle" in index_html
+    assert "Omarchy shadow" not in index_html

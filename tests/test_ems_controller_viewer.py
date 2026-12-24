@@ -265,6 +265,86 @@ network_timeout_s = 4.0
         owner.close()
 
 
+def test_viewer_proxy_distinguishes_transient_and_persistent_timeouts(tmp_path):
+    from ari_sofar.web.ems_controller import EmsControllerViewConfig
+
+    class Clock:
+        def __init__(self):
+            self.now = 0.0
+
+        def __call__(self):
+            return self.now
+
+    class SequenceClient:
+        def __init__(self, sequence):
+            self.sequence = list(sequence)
+            self.calls = 0
+
+        def request(self, method, path, *, token_file=None, payload=None):
+            item = self.sequence[min(self.calls, len(self.sequence) - 1)]
+            self.calls += 1
+            if isinstance(item, Exception):
+                raise item
+            return item
+
+    status_token = tmp_path / "status.token"
+    status_token.write_text("status-token")
+    status_token.chmod(0o600)
+    config = EmsControllerViewConfig(
+        enabled=True, status_token_file=str(status_token),
+        config_token_file=None)
+    status = {
+        "overall_status": "matches",
+        "execution": {
+            "current_status": {
+                "state": "active_regulation",
+                "state_label": "Active regulation",
+                "tone": "good",
+            },
+            "ownership": {"held": True, "mode": "autonomous_control",
+                          "owner_id": "ems-autonomous:inverter_home:2"},
+        },
+    }
+    events = {"events": [{"sequence": 1, "event": "active"}], "count": 1}
+    timeout = EmsControllerProxyError(
+        "EMS controller request timeout: timed out", category="timeout")
+    clock = Clock()
+    client = SequenceClient([
+        status, events,
+        timeout,
+        timeout,
+        timeout,
+        status, events,
+    ])
+    proxy = EmsControllerProxy(config, client=client, clock=clock)
+    online = proxy.status_payload()
+    assert online["online"] is True
+    assert online["service_status"] == "online"
+    assert online["consecutive_timeouts"] == 0
+    transient = proxy.status_payload()
+    assert transient["online"] is False
+    assert transient["service_status"] == "transient_timeout"
+    assert transient["transient_timeout"] is True
+    assert transient["persistent_timeout"] is False
+    assert transient["controller"] == status
+    assert transient["events"] == events["events"]
+    assert transient["consecutive_timeouts"] == 1
+    assert transient["last_success_at"]
+    second = proxy.status_payload()
+    assert second["transient_timeout"] is True
+    assert second["consecutive_timeouts"] == 2
+    persistent = proxy.status_payload()
+    assert persistent["transient_timeout"] is False
+    assert persistent["persistent_timeout"] is True
+    assert persistent["service_status"] == "stale_timeout"
+    assert persistent["controller"] == status
+    assert persistent["consecutive_timeouts"] == 3
+    recovered = proxy.status_payload()
+    assert recovered["online"] is True
+    assert recovered["consecutive_timeouts"] == 0
+    assert recovered["transient_timeout"] is False
+
+
 def test_viewer_proxy_http_routes_and_disabled_state(tmp_path):
     controller, owner, clock, owner_transport, status_token, config_token = \
         _controller_with_snapshot(tmp_path)

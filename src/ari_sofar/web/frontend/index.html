@@ -40,7 +40,7 @@
     </div>
     <nav class="utility-controls" aria-label="Evidence utilities">
       <button type="button" class="utility-button control-open-button" id="control-open" aria-expanded="false" aria-controls="inverter-control-panel" title="Toggle integrated inverter control panel"><small>Inverter Control</small><strong id="control-summary">Selected inverter</strong></button>
-      <button type="button" class="utility-button" id="ems-controller-open" aria-expanded="false" aria-controls="ems-controller-panel" title="Compact Omarchy shadow EMS Controller panel (read-only status and shadow reference configuration; no inverter writes)"><small>EMS Controller</small><strong id="ems-controller-summary">Checking…</strong></button>
+      <button type="button" class="utility-button" id="ems-controller-open" aria-expanded="false" aria-controls="ems-controller-panel" title="Compact EMS Controller status panel (read-only monitoring plus explicit authorized controller actions)"><small>EMS Controller</small><strong id="ems-controller-summary">Checking…</strong></button>
       <button type="button" class="utility-button console-group-toggle" popovertarget="console-monitoring" title="Monitoring options"><small>Monitoring ▾</small><strong>Diagnostics · Energy · Meter</strong></button>
       <div class="console-options" popover="auto" id="console-monitoring">
         <button type="button" class="utility-button" data-open="diagnostics" title="Communication and acquisition diagnostics"><small>Diagnostics</small><strong id="diag-summary">No data</strong></button>
@@ -79,7 +79,7 @@
   </section>
   <section class="ems-controller-panel" id="ems-controller-panel" hidden aria-label="EMS Controller">
     <div class="control-panel-head">
-      <div><strong>EMS Controller · Omarchy shadow</strong><span class="control-panel-subtitle">Shared acquisition · read-only shadow · no inverter writes</span></div>
+      <div><strong id="ems-controller-title">EMS Controller</strong><span id="ems-controller-subtitle" class="control-panel-subtitle">Loading controller state…</span></div>
       <button type="button" id="ems-controller-close" class="control-close" aria-label="Close EMS Controller panel">Close</button>
     </div>
     <div id="ems-controller-body" class="ems-controller-body" aria-live="polite"></div>
