@@ -1,17 +1,57 @@
 # Phase 5P — permanent unattended Fixed Passive commissioning (417cfef)
 
-Status: **prepared and staged; awaiting consolidated operator approval.** No
-live controller config, unit, authorization, service enablement or inverter
-activation change has been applied by this preparation. The previous supervised
-session was stopped and restored through the Viewer at `2026-12-24T23:20:08Z`;
-the inverter is currently in its restored original state (mode `3`, schedule
-`0/0/0`, timeout/action `0/0`) and the desired reference remains Fixed Passive
-`3 / 0 / 100 / 400`.
+Status: **approved, deployed, active and verified by targeted live acceptance.**
+The operator confirmed independent electrical shutdown readiness and approved
+the permanent unattended transition on 2026-12-24. The prior supervised session
+was stopped and restored through the Viewer at `2026-12-24T23:20:08Z`; the
+permanent transition then activated Fixed Passive `3 / 0 / 100 / 400`.
 
-Branch `feature/autonomous-ems-controller`, candidate commit
-`417cfefb35ea2c0265cc25928ef30c65fc77e0f8`. It builds on `d795f58` and changes
-only the documented BMS low-temperature eligibility policy for permanent mode
-plus focused tests/documentation.
+Branch `feature/autonomous-ems-controller`, BMS policy commit
+`417cfefb35ea2c0265cc25928ef30c65fc77e0f8` plus live acceptance fix
+`2af4f1c508c32a6ec70b4bd2dbab40780d110759` (permanent supervision now uses
+the validated local-acquisition snapshot path instead of blocking sequential
+on-demand reads, keeping background publication fresh and protection cadence
+on plan). It builds on `d795f58` and changes only the documented BMS
+low-temperature eligibility policy for permanent mode, monitoring read path
+and focused tests/documentation.
+
+## Completed live transition (2026-12-24T23:24Z–23:29Z)
+
+* Operator approval installed owner-only `/home/rene/.config/ari-sofar-ems-controller/autonomous_authorization.json`
+  (`ari_sofar_ems_controller_autonomous_authorization_v1`, canonical digest
+  `8ab4f63c353bd411fb43a2d7d1d4a42570cdd3a56565291795cdd8fe5dfe603f`,
+  valid to `2027-12-24T23:22:19Z`, all eight gates approved/true).
+* Deployed `417cfef` permanent config/units, enabled
+  `ari-sofar-ems-controller.service` and
+  `ari-sofar-local-acquisition.service` (gateway already enabled; linger
+  enabled), and activated permanent Fixed Passive `3 / 0 / 100 / 400`.
+  Activation made exactly one change-only physical schedule write at `0x1187`
+  (`[0,0,0,100,0,400]`), verified immediate/fresh readback; mode `3` and
+  timeout/action `[0,0]` were already original and untouched.
+* Captured original restoration snapshot digest
+  `3c27c8a2cfbfd74d7e6b91f0bdda3597b09ffb5ac14ff03566a188a8a982f39e`
+  (mode `3`, schedule `0/0/0`, timeout/action `0/0`); restoration obligation
+  preserved and `stop-restore` available on the independent Omarchy API.
+* Deployed `2af4f1c` controller-only after live acceptance found permanent
+  supervision doing 16 blocking on-demand reads per cycle. Live validated:
+  controller recovered automatically on controller-only restart
+  (`recovering` → recovered fixed Passive verified), preserving the original
+  snapshot and sending zero extra writes.
+* Targeted live acceptance passed: publication remained fresh every sample
+  (max age 10.8 s below 15 s), status p95 `8.37 ms`, execution p95 `6.08 ms`,
+  local snapshot sequence advanced (`25402` → `25425`), local and gateway
+  ownership leases renewed repeatedly (`23:28:43`/`53`/`23:29:03`), protection
+  and fault blocks fresh, BMS eligibility `eligible` with documented
+  low-temperature warning only, protection raw `0/0` and alarms `[4096,0]`.
+* Omarchy services now run independently of Workstation/Viewer with
+  loopback-only listeners (`127.0.0.1:8080`, `18082`, `18090`), all three
+  enabled for startup with `Linger=yes`. Evidence archive:
+  `.private-evidence/ems-permanent-commissioning-417cfef-20261224T2315Z/`.
+* Rollback preserved at
+  `/home/rene/.config/ari-sofar-deployment-backups/phase5p-2af4f1c-20261224T232743Z/`
+  (restores previous `417cfef` permanent controller units/configs; earlier
+  `phase5p-417cfef-20261224T232217Z` retains the pre-permanent supervised
+  rollback). Gateway process/config unchanged; Labor untouched.
 
 ## BMS low-temperature indication resolution
 
