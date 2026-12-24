@@ -451,69 +451,201 @@ def test_supervised_single_attempt_continuous_monitoring_and_restore(tmp_path):
         controller.close()
 
 
-def test_supervised_preserves_bms_and_battery_blockers_without_bypass(tmp_path):
-    # BMS alarm bit 12/28 set: supervised authorization gates cannot bypass.
+def test_supervised_low_temperature_eligibility_and_genuine_blockers(tmp_path):
+    # Actual ARI conditions: known V010033 firmware, low-temperature indication
+    # bit 12/28 asserted, BMS protection words 0/0, cell/battery temperature
+    # 7 C, fresh dynamic charge limit 2.66 A covering the fixed 0/100/400 target.
     gateway = FakeAutonomousGateway()
     gateway.blocks[0x9016] = [4096, 0]
+    gateway.blocks[0x900E] = [70, 4000, 0, 70, 70, 99, 0, 0]
     controller, gateway, ownership, _ = _supervised_controller(
-        tmp_path / "bms", gateway=gateway)
+        tmp_path / "low-temp-eligible", gateway=gateway)
     try:
         result = controller.start_ems()
-        assert result["request_status"] == "failure"
-        assert result["error_category"] == "preflight_blocked"
-        assert "bms_alarm_bits_unresolved" in result["blockers"]
-        assert "bms_alarm_bit28_unresolved" in result["blockers"]
-        assert result["physical_transmission"] is False
-        assert gateway.write_attempts == []
-        assert ownership.holder is None
+        assert result["request_status"] == "success", result
         status = controller.execution_status()
+        assert status["state"] == STATE_ACTIVE
+        monitor = status["supervised_monitor"]
+        assert monitor["bms_firmware"] == "V010033"
+        assert monitor["bms_cell_temperature_c"] == 7.0
+        assert monitor["bms_flag_set"] is True
+        eligibility = monitor["charging_eligibility"]
+        assert eligibility["eligible"] is True
+        assert eligibility["status"] == "eligible"
+        assert eligibility["low_temperature_indication_only"] is True
+        assert eligibility["charging_prohibition_confirmed"] is False
+        assert eligibility["minimum_cell_temperature_c"] == 7.0
+        assert eligibility["dynamic_charge_current_limit_a"] == 2.66
+        assert eligibility["approximate_charge_current_a"] == 1.0
+        assert eligibility["blockers"] == []
+        assert "bms_low_temperature_charging_indication" in eligibility["warnings"]
+        # Continuous monitoring remains eligible; no extra writes.
+        writes_after_start = len(gateway.write_attempts)
+        assert controller.execution.supervise()["state"] == STATE_ACTIVE
+        assert len(gateway.write_attempts) == writes_after_start
+    finally:
+        controller.close()
+
+    # 5.0 C is the indication activation threshold, not a 10.9 C charging
+    # permission gate: charging remains eligible above the 0 C protection floor.
+    gateway_5c = FakeAutonomousGateway()
+    gateway_5c.blocks[0x9016] = [4096, 0]
+    gateway_5c.blocks[0x0604] = [4000, 0, 0, 5, 70, 99]
+    gateway_5c.blocks[0x900E] = [70, 4000, 0, 50, 70, 99, 0, 0]
+    controller_5c, _, _, _ = _supervised_controller(
+        tmp_path / "low-temp-5c", gateway=gateway_5c)
+    try:
+        assert controller_5c.start_ems()["request_status"] == "success"
+        eligibility_5c = controller_5c.execution_status()[
+            "supervised_monitor"]["charging_eligibility"]
+        assert eligibility_5c["eligible"] is True
+        assert eligibility_5c["minimum_cell_temperature_c"] == 5.0
+    finally:
+        controller_5c.close()
+
+    # Missing BMS firmware identification blocks low-temperature eligibility.
+    gateway_no_fw = FakeAutonomousGateway()
+    gateway_no_fw.blocks[0x9016] = [4096, 0]
+    gateway_no_fw.blocks[0x900B] = [0]
+    controller_no_fw, gateway_no_fw, ownership_no_fw, _ = _supervised_controller(
+        tmp_path / "bms-no-firmware", gateway=gateway_no_fw)
+    try:
+        blocked = controller_no_fw.start_ems()
+        assert blocked["request_status"] == "failure"
+        assert blocked["error_category"] == "preflight_blocked"
+        assert "bms_firmware_identification_missing" in blocked["blockers"]
+        assert gateway_no_fw.write_attempts == []
+        assert ownership_no_fw.holder is None
+    finally:
+        controller_no_fw.close()
+
+    # Unknown alarm bits remain blockers even when bit 12/28 is the known
+    # low-temperature indication.
+    gateway_unknown = FakeAutonomousGateway()
+    gateway_unknown.blocks[0x9016] = [4096 | 8192, 0]
+    controller_unknown, gateway_unknown, ownership_unknown, _ = _supervised_controller(
+        tmp_path / "bms-unknown-alarm", gateway=gateway_unknown)
+    try:
+        blocked = controller_unknown.start_ems()
+        assert blocked["request_status"] == "failure"
+        assert blocked["error_category"] == "preflight_blocked"
+        assert "bms_alarm_bits_unresolved" in blocked["blockers"]
+        assert "bms_alarm_bit28_unresolved" not in blocked["blockers"]
+        assert gateway_unknown.write_attempts == []
+        assert ownership_unknown.holder is None
+        status = controller_unknown.execution_status()
         assert status["state"] == STATE_FAULT
         assert status["supervised_attempt"]["consumed"] is True
         assert status["supervised_attempt"]["state"] == "preflight_blocked"
         assert status["restoration_required"] is False
-        # Single attempt is consumed even though preflight blocked writes.
-        again = controller.start_ems()
+        again = controller_unknown.start_ems()
         assert again["request_status"] == "failure"
         assert again["error_category"] == \
             "supervised_activation_already_attempted"
-        assert gateway.write_attempts == []
+        assert gateway_unknown.write_attempts == []
     finally:
-        controller.close()
+        controller_unknown.close()
 
-    # Battery temperature violation also fails closed before ownership/write.
-    gateway2 = FakeAutonomousGateway()
-    gateway2.blocks[0x0604] = [4000, 0, 0, 60, 70, 99]
-    controller2, gateway2, ownership2, _ = _supervised_controller(
-        tmp_path / "battery", gateway=gateway2)
+    # Genuine BMS protection bits remain blockers.
+    gateway_protection = FakeAutonomousGateway()
+    gateway_protection.blocks[0x9016] = [4096, 0]
+    gateway_protection.blocks[0x900E] = [70, 4000, 0, 70, 70, 99, 1, 0]
+    controller_protection, gateway_protection, ownership_protection, _ = \
+        _supervised_controller(tmp_path / "bms-protection",
+                               gateway=gateway_protection)
     try:
-        result = controller2.start_ems()
+        blocked = controller_protection.start_ems()
+        assert blocked["request_status"] == "failure"
+        assert "bms_protection_active" in blocked["blockers"]
+        assert gateway_protection.write_attempts == []
+        assert ownership_protection.holder is None
+    finally:
+        controller_protection.close()
+
+    # At or below 0 C the manufacturer low-temperature charging boundary blocks.
+    gateway_cold = FakeAutonomousGateway()
+    gateway_cold.blocks[0x9016] = [4096, 0]
+    gateway_cold.blocks[0x0604] = [4000, 0, 0, 0, 70, 99]
+    gateway_cold.blocks[0x900E] = [70, 4000, 0, 0, 70, 99, 0, 0]
+    controller_cold, gateway_cold, ownership_cold, _ = _supervised_controller(
+        tmp_path / "bms-cold", gateway=gateway_cold)
+    try:
+        blocked = controller_cold.start_ems()
+        assert blocked["request_status"] == "failure"
+        assert "bms_cell_temperature_below_charging_minimum" in blocked["blockers"]
+        assert gateway_cold.write_attempts == []
+        assert ownership_cold.holder is None
+    finally:
+        controller_cold.close()
+
+    # Dynamic charge current limit: zero/denied blocks, and a positive limit
+    # below the proposed fixed-profile current blocks.
+    gateway_zero_limit = FakeAutonomousGateway()
+    gateway_zero_limit.blocks[0x9016] = [4096, 0]
+    gateway_zero_limit.blocks[0x0644] = [0, 1333]
+    controller_zero, gateway_zero, ownership_zero, _ = _supervised_controller(
+        tmp_path / "bms-zero-current-limit", gateway=gateway_zero_limit)
+    try:
+        blocked = controller_zero.start_ems()
+        assert blocked["request_status"] == "failure"
+        assert "battery_current_limit_missing_or_stale" in blocked["blockers"]
+        assert gateway_zero.write_attempts == []
+        assert ownership_zero.holder is None
+    finally:
+        controller_zero.close()
+
+    gateway_small_limit = FakeAutonomousGateway()
+    gateway_small_limit.blocks[0x9016] = [4096, 0]
+    gateway_small_limit.blocks[0x0644] = [50, 1333]
+    controller_small, gateway_small, ownership_small, _ = _supervised_controller(
+        tmp_path / "bms-small-current-limit", gateway=gateway_small_limit)
+    try:
+        blocked = controller_small.start_ems()
+        assert blocked["request_status"] == "failure"
+        assert "proposed_battery_current_exceeds_limit" in blocked["blockers"]
+        assert gateway_small.write_attempts == []
+        assert ownership_small.holder is None
+    finally:
+        controller_small.close()
+
+    # Battery temperature authorization violation also fails closed before
+    # ownership/write.
+    gateway_battery = FakeAutonomousGateway()
+    gateway_battery.blocks[0x0604] = [4000, 0, 0, 60, 70, 99]
+    controller_battery, gateway_battery, ownership_battery, _ = \
+        _supervised_controller(tmp_path / "battery-temp",
+                               gateway=gateway_battery)
+    try:
+        result = controller_battery.start_ems()
         assert result["request_status"] == "failure"
         assert result["error_category"] == "preflight_blocked"
         assert "battery_temperature_out_of_bounds" in result["blockers"]
-        assert gateway2.write_attempts == []
-        assert ownership2.holder is None
+        assert gateway_battery.write_attempts == []
+        assert ownership_battery.holder is None
     finally:
-        controller2.close()
+        controller_battery.close()
 
-    # Continuous monitoring detects BMS alarm/protection appearing while active
-    # and stops writes without automatic retry/restore.
-    gateway3 = FakeAutonomousGateway()
-    controller3, gateway3, ownership3, _ = _supervised_controller(
-        tmp_path / "monitor-bms", gateway=gateway3)
+    # Continuous monitoring detects an unknown alarm/protection change while
+    # active and stops writes without automatic retry/restore.
+    gateway_monitor = FakeAutonomousGateway()
+    gateway_monitor.blocks[0x9016] = [4096, 0]
+    controller_monitor, gateway_monitor, ownership_monitor, _ = \
+        _supervised_controller(tmp_path / "monitor-bms",
+                               gateway=gateway_monitor)
     try:
-        assert controller3.start_ems()["request_status"] == "success"
-        writes_before = len(gateway3.write_attempts)
-        gateway3.blocks[0x9016] = [4096, 0]
-        status = controller3.execution.supervise()
+        assert controller_monitor.start_ems()["request_status"] == "success"
+        writes_before = len(gateway_monitor.write_attempts)
+        gateway_monitor.blocks[0x9016] = [4096 | 8192, 0]
+        status = controller_monitor.execution.supervise()
         assert status["state"] == STATE_FAULT
         assert status["reason"] == \
             "supervised_battery_or_protection_monitoring_blocked"
-        assert "bms_alarm_bit28_unresolved" in status["last_preflight_blockers"]
-        assert len(gateway3.write_attempts) == writes_before
-        assert ownership3.holder is None
+        assert "bms_alarm_bits_unresolved" in status["last_preflight_blockers"]
+        assert len(gateway_monitor.write_attempts) == writes_before
+        assert ownership_monitor.holder is None
         assert status["restoration_required"] is True
     finally:
-        controller3.close()
+        controller_monitor.close()
 
 
 def test_supervised_restart_and_communication_loss_never_auto_reactivate(
@@ -599,8 +731,9 @@ def test_supervised_end_to_end_acquisition_snapshots_and_simulated_transport(
     transport.words[0x0404] = 2
     transport.words[0x9014] = 0
     transport.words[0x9015] = 0
-    transport.words[0x9016] = 0
+    transport.words[0x9016] = 4096
     transport.words[0x9017] = 0
+    transport.words[0x900B] = 10033
     transport.words[0x0607] = 7
     owner, _ = _owner(owner_dir, transport, clock, poll_interval_s=1.0,
                       mode_interval_s=5.0, battery_limits_interval_s=5.0,
@@ -631,6 +764,13 @@ def test_supervised_end_to_end_acquisition_snapshots_and_simulated_transport(
 
         started = controller.start_ems()
         assert started["request_status"] == "success", started
+        report_protection = controller.status()["evidence"]["protection"]
+        assert report_protection["bms_firmware"]["firmware"] == "V010033"
+        assert report_protection["bms_cell_temperature_c"] == 7.0
+        assert report_protection["bms_alarms_raw"] == 0x10000000
+        assert report_protection["charging_eligibility"]["eligible"] is True
+        assert report_protection["charging_eligibility"][
+            "low_temperature_indication_only"] is True
         assert [(addr, words) for addr, words in sim.writes] == [
             (0x1110, [3]), (0x1187, encode_schedule(FIXED_PASSIVE))]
         assert sim.write_attempts == sim.writes

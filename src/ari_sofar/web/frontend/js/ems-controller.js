@@ -541,24 +541,66 @@ function renderPanel() {
     "Battery low-temperature charging indication";
   const firmware = protection.bms_firmware || lowTemperature.firmware || {};
   const thresholds = firmware.thresholds || lowTemperature.thresholds || {};
+  const eligibility = protection.bms_charging_eligibility || {};
+  const eligibilityBlocked = eligibility.status === "blocked" ||
+    eligibility.eligible === false;
+  const eligibilityEligible = eligibility.eligible === true;
+  const unknownAlarmBits = Number(eligibility.alarm_unknown_bits || 0);
+  const lowTemperatureOnly = Boolean(
+    lowTemperatureFlag && eligibility.low_temperature_indication_only &&
+    eligibilityEligible);
   const firmwareThresholdText = thresholds.activation_threshold_c !== undefined
-    ? `${firmware.firmware || "BMS"} firmware defaults: activation ≤${thresholds.activation_threshold_c} °C, release >${thresholds.release_threshold_c} °C (not runtime configuration)`
-    : "BMS firmware profile unresolved; firmware-default thresholds unavailable";
+    ? `${firmware.firmware || "BMS"} defaults: indication activation ≤${thresholds.activation_threshold_c} °C, hysteresis release >${thresholds.release_threshold_c} °C (not a charging-permission threshold or runtime configuration)`
+    : "BMS firmware profile unresolved; firmware-default indication thresholds unavailable";
+  const minimumCellTemperature = eligibility.minimum_cell_temperature_c ??
+    protection.bms_cell_temperature_c;
+  const dynamicChargeLimit = eligibility.dynamic_charge_current_limit_a ??
+    protection.battery_charge_current_limit_a;
+  const proposedChargeCurrent = eligibility.approximate_charge_current_a;
+  const eligibilityBlockers = Array.isArray(eligibility.blockers)
+    ? eligibility.blockers : [];
   const protectionLine = el("div", {
-    className: `ems-protection-line ${protectionActive ? "danger" : alarmsActive ? "warning" : "good"}`,
+    className: `ems-protection-line ${protectionActive || (eligibilityBlocked && alarmsActive) ? "danger" : alarmsActive || eligibilityBlocked ? "warning" : "good"}`,
     id: "ems-protection-warning",
   });
-  const protectionParts = protectionActive
-    ? [`Protection: BMS protection bits set (${protection.bms_protection_0_raw ?? "—"} / ${protection.bms_protection_1_raw ?? "—"})`]
-    : alarmsActive
-      ? [`Protection: BMS alarm bits set (${fmtValue(protection.bms_alarms_raw)})`,
-         lowTemperatureFlag ? lowTemperatureMessage :
-           `word-0 bit 12 / combined bit 28 = ${lowTemperatureMessage} when set`,
-         firmwareThresholdText,
-         "other bit meanings unresolved — not treated as confirmed fault, harmless or alarm-free"]
-      : [`Protection: BMS protection ${protection.bms_protection_0_raw ?? "—"}/${protection.bms_protection_1_raw ?? "—"}`,
-         `alarms ${fmtValue(protection.bms_alarms_raw)} (bit 12/28 clear; other bits unresolved)`,
-         `limits ${fmtValue(protection.battery_charge_current_limit_a, "A")} / ${fmtValue(protection.battery_discharge_current_limit_a, "A")}`];
+  let protectionParts;
+  if (protectionActive) {
+    protectionParts = [
+      `Protection: BMS protection bits set (${protection.bms_protection_0_raw ?? "—"} / ${protection.bms_protection_1_raw ?? "—"})`,
+      ...eligibilityBlockers,
+    ];
+  } else if (lowTemperatureOnly) {
+    protectionParts = [
+      `BMS indication: ${lowTemperatureMessage} (bit 12/28)${firmware.firmware ? ` · ${firmware.firmware}` : ""}`,
+      "not a confirmed charging prohibition",
+      `supervised eligible · min cell ${fmtValue(minimumCellTemperature, "°C")} · limit ${fmtValue(dynamicChargeLimit, "A")}` +
+        (proposedChargeCurrent !== null && proposedChargeCurrent !== undefined
+          ? ` · ≈${fmtValue(proposedChargeCurrent, "A")} proposed` : ""),
+      firmwareThresholdText,
+    ];
+  } else if (alarmsActive || eligibilityBlocked) {
+    protectionParts = [
+      alarmsActive
+        ? `Protection: BMS alarm bits set (${fmtValue(protection.bms_alarms_raw)})`
+        : "BMS charging eligibility blocked",
+      unknownAlarmBits
+        ? `unknown alarm bits 0x${unknownAlarmBits.toString(16)}`
+        : (lowTemperatureFlag ? "low-temperature indication; charging blocked" : "other alarm/eligibility bits present"),
+      ...(eligibilityBlockers.length
+        ? [`blockers: ${eligibilityBlockers.join(", ")}`]
+        : ["other bit meanings unresolved — not treated as confirmed fault, harmless or alarm-free"]),
+      firmwareThresholdText,
+    ];
+  } else {
+    protectionParts = [
+      `Protection: BMS protection ${protection.bms_protection_0_raw ?? "—"}/${protection.bms_protection_1_raw ?? "—"}`,
+      `alarms ${fmtValue(protection.bms_alarms_raw)} (bit 12/28 clear; other bits unresolved)`,
+      `limits ${fmtValue(protection.battery_charge_current_limit_a, "A")} / ${fmtValue(protection.battery_discharge_current_limit_a, "A")}`,
+    ];
+    if (eligibilityEligible) {
+      protectionParts.push(`charging eligible · min cell ${fmtValue(minimumCellTemperature, "°C")}`);
+    }
+  }
   protectionLine.textContent = protectionParts.join(" · ");
   protectionLine.title = `${lowTemperatureMessage} · ${firmwareThresholdText} · other alarm bit meanings unresolved; zero is not alarm-free`;
   host.append(protectionLine);
@@ -686,7 +728,10 @@ function renderPanel() {
            `SOC ${execution.supervised_monitor.battery_soc_pct ?? "—"} % · ` +
            `protection ${execution.supervised_monitor.bms_protection_0_raw ?? "—"}/` +
            `${execution.supervised_monitor.bms_protection_1_raw ?? "—"} · ` +
-           `alarms ${execution.supervised_monitor.bms_alarms_raw ?? "—"}`] : []),
+           `alarms ${execution.supervised_monitor.bms_alarms_raw ?? "—"} · ` +
+           `cell ${execution.supervised_monitor.bms_cell_temperature_c ?? "—"} °C · ` +
+           `firmware ${execution.supervised_monitor.bms_firmware ?? "—"} · ` +
+           `charging ${execution.supervised_monitor.charging_eligibility?.status ?? "—"}`] : []),
       `Watchdog/failure policy: ${execution.passive_watchdog_behavior || "timeout 0/0 disabled"}`,
       ...(execution.commissioning_requirements_remaining || []).map(item => `Commissioning: ${item}`),
       ...(execution.supervised_commissioning_requirements || []).map(item => `Supervised commissioning: ${item}`),

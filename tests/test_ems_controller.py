@@ -113,7 +113,7 @@ def _default_words() -> dict[int, int]:
         0x0607: 7, 0x0608: 70, 0x0609: 99,
         0x9012: 70, 0x9013: 99, 0x9014: 0, 0x9015: 0,
         0x900E: 70, 0x900F: 4000, 0x9010: 26, 0x9011: 70,
-        0x9016: 0, 0x9017: 0,
+        0x9016: 0, 0x9017: 0, 0x900B: 10033,
         0x0644: 266, 0x0645: 1333,
     })
     return words
@@ -518,7 +518,7 @@ def test_loopback_gateway_authenticated_fc03_e2e_zero_writes(tmp_path):
         (0x0400, 4), (0x0404, 1), (0x0405, 18), (0x0432, 12),
         (0x0604, 6), (0x0640, 4), (0x0644, 2), (0x1100, 4),
         (0x1110, 1), (0x1180, 4), (0x1184, 2), (0x1187, 6),
-        (0x9000, 4), (0x900E, 8), (0x9016, 2),
+        (0x9000, 4), (0x900E, 8), (0x9016, 2), (0x900B, 1),
     ))
     _write_config(tmp_path)  # creates the owner-only gateway read token file
     channel = _channel(path=f"/dev/fake-controller-{os.getpid()}",

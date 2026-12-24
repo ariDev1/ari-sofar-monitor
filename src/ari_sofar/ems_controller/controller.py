@@ -31,7 +31,9 @@ from .plan import (
     mask_words_valid, supported_runs,
 )
 from .state import STATE_SCHEMA, StateStore
-from ..control.bms import derive_battery_power_limit
+from ..control.bms import (
+    derive_battery_power_limit, evaluate_charging_eligibility,
+)
 from ..control.firmware_semantics import (
     BMS_LOW_TEMPERATURE_OPERATOR_MESSAGE,
     interpret_bms_low_temperature_indication,
@@ -689,6 +691,11 @@ class ShadowController:
         bms = bms_state["decoded"] if bms_state["usable"] else None
         alarms_state = block_states["bms_alarms"]
         alarms = alarms_state["decoded"] if alarms_state["usable"] else None
+        version_state = block_states.get("bms_version")
+        version = (version_state["decoded"]
+                   if version_state is not None and version_state["usable"]
+                   else None)
+        raw_version = version.get("raw_version_code") if version else None
         limits_state = block_states["battery_current_limits"]
         limits = limits_state["decoded"] if limits_state["usable"] else None
         operating_state = (block_states["operating_state"]["decoded"]
@@ -718,13 +725,14 @@ class ShadowController:
                 "semantics_verified": False,
             }
         protection = None
-        if any(item is not None for item in (bms, alarms, limits)):
+        if any(item is not None for item in (bms, alarms, version, limits)):
             alarm_words = (alarms_state.get("raw")
                            if alarms_state.get("usable") else None)
             battery_temp = battery.get("temperature_c") if battery else None
             low_temperature = interpret_bms_low_temperature_indication(
                 alarm_words,
                 alarm_u32=(alarms.get("alarms_raw") if alarms else None),
+                bms_version_raw=raw_version,
                 battery_temperature_c=battery_temp)
             battery_voltage = battery.get("voltage_v") if battery else None
             limits_observed = (limits_state.get("observed_at")
@@ -763,6 +771,10 @@ class ShadowController:
                                             if bms else None),
                 "bms_alarms_raw": alarms.get("alarms_raw") if alarms else None,
                 "bms_alarms_nonzero": alarms.get("nonzero") if alarms else None,
+                "bms_alarm_words": alarm_words,
+                "bms_version_raw": raw_version,
+                "bms_cell_temperature_c": (
+                    bms.get("cell_average_temperature_c") if bms else None),
                 "bms_alarm_bit_meanings_verified": False,
                 "bms_low_temperature_charging": low_temperature,
                 "bms_low_temperature_charging_message": (
@@ -780,6 +792,23 @@ class ShadowController:
                     "0.9 * P_raw; display candidate only, not a BMS permission"),
                 "semantics_verified": False,
             }
+            proposed_values = [self.config.desired.get("blo_w"),
+                               self.config.desired.get("bup_w")]
+            proposed_charge_power = max(
+                [0.0, *[float(value) for value in proposed_values
+                        if isinstance(value, (int, float)) and
+                        not isinstance(value, bool)]])
+            protection["charging_eligibility"] = evaluate_charging_eligibility(
+                protection_0_raw=protection["bms_protection_0_raw"],
+                protection_1_raw=protection["bms_protection_1_raw"],
+                alarm_raw=protection["bms_alarms_raw"],
+                alarm_words=alarm_words,
+                bms_version_raw=raw_version,
+                battery_temperature_c=battery_temp,
+                cell_temperature_c=protection["bms_cell_temperature_c"],
+                battery_voltage_v=battery_voltage,
+                dynamic_charge_current_limit_a=charge_a,
+                proposed_charge_power_w=proposed_charge_power)
         stale_blocks = [name for name, state in block_states.items()
                         if not state["usable"] and
                         state["outcome"] not in ("unsupported_by_mask",)]

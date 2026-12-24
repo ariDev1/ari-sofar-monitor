@@ -138,6 +138,190 @@ def derive_battery_power_limit(
     return result
 
 
+BMS_CHARGING_ELIGIBILITY_CONTRACT = "bms_charging_eligibility_v1"
+BMS_MINIMUM_CHARGING_CELL_TEMPERATURE_C = 0.0
+
+
+def evaluate_charging_eligibility(
+    *,
+    protection_0_raw: Any,
+    protection_1_raw: Any,
+    alarm_raw: Any,
+    alarm_words: Any = None,
+    bms_version_raw: Any = None,
+    battery_temperature_c: Any = None,
+    cell_temperature_c: Any = None,
+    battery_voltage_v: Any = None,
+    dynamic_charge_current_limit_a: Any = None,
+    configured_charge_current_limit_a: Any = None,
+    proposed_charge_power_w: Any = None,
+    minimum_cell_temperature_c: float = BMS_MINIMUM_CHARGING_CELL_TEMPERATURE_C,
+) -> dict[str, Any]:
+    """BMS supervision eligibility shared with manual-control policy.
+
+    The firmware-identified 0x9016 word-0 bit 12 / combined U32 bit 28 is a
+    low-temperature charging *indication*, not by itself a charging
+    prohibition.  Charging remains eligible only while genuine protections are
+    clear, no unknown alarm bits are set, the firmware profile is identified
+    when the low-temperature bit is asserted, the available cell/battery
+    temperature is above the low-temperature charging protection boundary,
+    and the proposed charge current is within fresh dynamic/configured limits.
+    The 5.0 C indication activation and 10.9 C hysteresis release thresholds
+    are never used as a charging-permission gate.
+    """
+    from ari_sofar.control.firmware_semantics import (
+        BMS_LOW_TEMPERATURE_FLAG_U32_BIT,
+    )
+
+    blockers: list[str] = []
+    warnings: list[str] = []
+    p0 = protection_0_raw
+    p1 = protection_1_raw
+    if p0 is None or p1 is None or isinstance(p0, bool) or isinstance(p1, bool) or \
+            not isinstance(p0, int) or not isinstance(p1, int):
+        blockers.append("bms_protection_status_unknown")
+    elif p0 or p1:
+        blockers.append("bms_protection_active")
+
+    alarm_missing = alarm_raw is None and (
+        not isinstance(alarm_words, (list, tuple)) or not alarm_words)
+    if alarm_missing:
+        blockers.append("bms_alarm_status_unknown")
+    elif isinstance(alarm_raw, bool) or (
+            alarm_raw is not None and not isinstance(alarm_raw, (int, str))):
+        blockers.append("bms_alarm_status_invalid")
+
+    interpretation = interpret_bms_low_temperature_indication(
+        alarm_words if alarm_words is not None else alarm_raw,
+        bms_version_raw=bms_version_raw,
+        battery_temperature_c=(
+            cell_temperature_c
+            if finite_number(cell_temperature_c)
+            else battery_temperature_c))
+    raw_u32 = interpretation.get("raw_u32")
+    known_low_temperature_mask = 1 << BMS_LOW_TEMPERATURE_FLAG_U32_BIT
+    alarm_value = raw_u32 if isinstance(raw_u32, int) and not isinstance(
+        raw_u32, bool) else None
+    unknown_alarm_bits = (
+        0 if alarm_value is None else alarm_value & ~known_low_temperature_mask)
+    if unknown_alarm_bits:
+        blockers.append("bms_alarm_bits_unresolved")
+    low_temperature_flag = bool(interpretation.get("flag_set") is True)
+    firmware_known = bool(
+        isinstance(interpretation.get("firmware"), Mapping) and
+        interpretation["firmware"].get("known_profile"))
+    if low_temperature_flag:
+        if not firmware_known:
+            blockers.append("bms_firmware_identification_missing")
+        else:
+            warnings.append("bms_low_temperature_charging_indication")
+    elif alarm_value not in (None, 0):
+        warnings.append("bms_alarm_bits_unresolved")
+
+    cell_temp = (float(cell_temperature_c)
+                 if finite_number(cell_temperature_c) else None)
+    battery_temp = (float(battery_temperature_c)
+                    if finite_number(battery_temperature_c) else None)
+    if cell_temp is None:
+        blockers.append("bms_cell_temperature_missing")
+    temperatures = [value for value in (cell_temp, battery_temp)
+                    if value is not None]
+    minimum_temperature = min(temperatures) if temperatures else None
+    if minimum_temperature is not None and \
+            minimum_temperature <= float(minimum_cell_temperature_c):
+        blockers.append("bms_cell_temperature_below_charging_minimum")
+
+    dynamic_limit = (
+        float(dynamic_charge_current_limit_a)
+        if finite_number(dynamic_charge_current_limit_a) else None)
+    if dynamic_limit is None or dynamic_limit <= 0.0:
+        blockers.append("battery_current_limit_missing_or_stale")
+    configured_limit = None
+    if configured_charge_current_limit_a is not None:
+        if finite_number(configured_charge_current_limit_a) and \
+                float(configured_charge_current_limit_a) > 0.0:
+            configured_limit = float(configured_charge_current_limit_a)
+        else:
+            blockers.append("battery_current_limit_missing_or_stale")
+
+    voltage = (float(battery_voltage_v)
+               if finite_number(battery_voltage_v) and
+               float(battery_voltage_v) > 0.0 else None)
+    proposed_power = (float(proposed_charge_power_w)
+                      if finite_number(proposed_charge_power_w) else None)
+    approximate_current = None
+    if proposed_power is not None and proposed_power > 0.0:
+        if voltage is None:
+            blockers.append("battery_limit_voltage_unavailable")
+        else:
+            approximate_current = proposed_power / voltage
+            if dynamic_limit is not None and dynamic_limit > 0.0 and \
+                    approximate_current > dynamic_limit:
+                blockers.append("proposed_battery_current_exceeds_limit")
+            if configured_limit is not None and \
+                    approximate_current > configured_limit:
+                blockers.append("proposed_battery_current_exceeds_limit")
+
+    blockers = list(dict.fromkeys(blockers))
+    warnings = list(dict.fromkeys(warnings))
+    protection_active = "bms_protection_active" in blockers
+    dynamic_prohibition = dynamic_limit is not None and dynamic_limit <= 0.0
+    charging_prohibition_confirmed = bool(
+        protection_active or dynamic_prohibition)
+    eligible = not blockers
+    result = {
+        "contract": BMS_CHARGING_ELIGIBILITY_CONTRACT,
+        "eligible": eligible,
+        "status": "eligible" if eligible else "blocked",
+        "verified_bms_charging_permission": eligible,
+        "charging_prohibition_confirmed": charging_prohibition_confirmed,
+        "low_temperature_indication": interpretation,
+        "low_temperature_indication_only": bool(
+            low_temperature_flag and not charging_prohibition_confirmed),
+        "low_temperature_charging_indication_active": low_temperature_flag,
+        "firmware": interpretation.get("firmware"),
+        "firmware_identified": firmware_known,
+        "alarm_unknown_bits": unknown_alarm_bits,
+        "minimum_cell_temperature_c": minimum_temperature,
+        "minimum_cell_temperature_threshold_c": float(
+            minimum_cell_temperature_c),
+        "cell_temperature_c": cell_temp,
+        "battery_temperature_c": battery_temp,
+        "battery_voltage_v": voltage,
+        "dynamic_charge_current_limit_a": dynamic_limit,
+        "configured_charge_current_limit_a": configured_limit,
+        "proposed_charge_power_w": proposed_power,
+        "approximate_charge_current_a": (
+            None if approximate_current is None else round(
+                approximate_current, 4)),
+        "blockers": blockers,
+        "warnings": warnings,
+        "permission_basis": {
+            "bms_protection_words_clear": not protection_active and
+                "bms_protection_status_unknown" not in blockers,
+            "unknown_alarm_bits_clear": not unknown_alarm_bits,
+            "firmware_profile_identified": firmware_known,
+            "low_temperature_indication_is_not_prohibition": True,
+            "minimum_cell_temperature_above_0c": bool(
+                minimum_temperature is not None and
+                minimum_temperature > float(minimum_cell_temperature_c)),
+            "dynamic_charge_current_limit_positive": bool(
+                dynamic_limit is not None and dynamic_limit > 0.0),
+            "proposed_current_within_dynamic_limit": bool(
+                approximate_current is None or dynamic_limit is None or
+                approximate_current <= dynamic_limit),
+        },
+        "policy_source": (
+            "shared manual-control charging eligibility: BMS protection clear, "
+            "alarm bits classified (known low-temperature indication allowed; "
+            "unknown bits remain blockers), firmware identified for the "
+            "indication, available cell/battery temperature above the "
+            "low-temperature charging protection boundary, fresh positive "
+            "dynamic current limits and proposed charge current within them"),
+    }
+    return result
+
+
 def _parse_permission(value: Any) -> str:
     if isinstance(value, bool):
         return "permitted" if value else "denied"

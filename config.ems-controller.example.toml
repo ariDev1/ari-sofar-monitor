@@ -71,6 +71,6 @@ fsync = true
 #   0x0640/4, 0x0644/2                          battery limits mask and current limits
 #   0x1100/4, 0x1110/1                          remote mask and energy storage mode
 #   0x1180/4, 0x1184/2, 0x1187/6                passive mask, timeout/action, Gdes/Blo/Bup
-#   0x9000/4, 0x900E/8, 0x9016/2                BMS mask, realtime/protection, alarms
+#   0x9000/4, 0x900E/8, 0x9016/2, 0x900B/1    BMS mask, realtime/protection, alarms, firmware version
 # Read authorization is enforced by the existing gateway; missing or denied
 # intervals are reported as cannot_verify, never replaced with guessed values.

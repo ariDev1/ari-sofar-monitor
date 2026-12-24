@@ -99,9 +99,19 @@ Supervised gates are deliberately separate from the permanent unattended
 `REQUIRED_COMMISSIONING_GATES` (BMS bit-28 permission/runtime resolution,
 dynamic protection/limits validation, watchdog/comm-loss/restart/recovery
 verification, independent electrical shutdown, permanent operator approval).
-Supervised mode does **not** bypass runtime BMS alarm/protection blockers,
-battery safety limits or fixed profile/timeout preconditions and does not
-satisfy permanent unattended gates.
+Supervised mode does **not** bypass runtime BMS protection blockers, unknown
+alarm bits, battery safety limits or fixed profile/timeout preconditions, and
+does not satisfy permanent unattended gates. The firmware-identified 0x9016
+word-0 bit 12 / combined U32 bit 28 low-temperature charging *indication* is
+not treated as a confirmed charging prohibition: supervised eligibility uses
+the same validated manual-control policy as Passive scheduling — BMS
+protection words clear, no unknown alarm bits, identified BMS firmware
+(0x900B), available cell/battery temperature above the 0 °C low-temperature
+charging protection boundary, and fresh positive dynamic current limits
+covering the proposed Fixed Passive charge current. The firmware-default
+5.0 °C indication activation and 10.9 °C hysteresis release values are never
+used as a charging-permission gate. Permanent unattended execution retains
+the strict unresolved-alarm blocker.
 
 ## BMS alarm bit 28 investigation
 

@@ -45,6 +45,7 @@ from .plan import (
     BLOCK_SPECS, decode_block, full_block_supported, mask_self_bits_set,
     mask_words_valid,
 )
+from ..control.bms import evaluate_charging_eligibility
 from ..control.firmware_semantics import (
     BMS_LOW_TEMPERATURE_OPERATOR_MESSAGE,
     interpret_bms_low_temperature_indication,
@@ -163,6 +164,7 @@ REQUIRED_LOCAL_BLOCKS = (
     ("fault_words_19_30", 0x0432, 12),
     ("bms_realtime", 0x900E, 8),
     ("bms_alarms", 0x9016, 2),
+    ("bms_version", 0x900B, 1),
     ("battery_current_limits", 0x0644, 2),
 )
 REQUIRED_MASKS = (
@@ -279,17 +281,12 @@ def decode_schedule(words: list[int]) -> dict[str, int]:
 
 
 def bms_safety_blockers(protection: Mapping[str, Any] | None) -> list[str]:
-    """Fail-closed BMS protection/alarm interpretation.
+    """Strict fail-closed BMS blockers for permanent unattended execution.
 
-    BMS alarm word 0x9016 word 0 bit 12 (mask 0x1000; combined U32 bit 28 =
-    0x10000000) is persistently set on ARI in existing register evidence.
-    Firmware research identifies it as the Battery low-temperature charging
-    indication with firmware-default hysteresis, but the actual runtime
-    configuration and charging-permission interaction remain unverified;
-    existing telemetry shows charging while the bit is set, so it is neither
-    proven harmless nor proven an unconditional charge prohibition.
-    Autonomous execution therefore continues to refuse any nonzero unresolved
-    alarm word, preserving the explicit bit-28 blocker.
+    Permanent unattended mode keeps the full unresolved-alarm restriction
+    (including 0x9016 bit 12/28) as a separate commissioning gate.  Supervised
+    commissioning uses the shared manual-control charging-eligibility policy
+    via :func:`supervised_charging_eligibility` instead.
     """
     if not isinstance(protection, Mapping):
         return ["bms_status_missing"]
@@ -310,6 +307,58 @@ def bms_safety_blockers(protection: Mapping[str, Any] | None) -> list[str]:
     elif isinstance(alarms, bool) or not isinstance(alarms, int):
         blockers.append("bms_alarm_status_invalid")
     return blockers
+
+
+def supervised_charging_eligibility(
+    snapshot: Mapping[str, Any],
+    desired: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    """Evaluate supervised charging eligibility from one fresh snapshot.
+
+    Reuses the established manual-control charging criteria: clear BMS
+    protection words, alarm-bit classification that treats the known
+    low-temperature bit as an indication while preserving unknown alarm
+    blockers, identified BMS firmware, available temperature above the
+    low-temperature charging protection boundary, and fresh dynamic current
+    limits containing the proposed fixed-passive charge current.
+    """
+    protection = (snapshot.get("protection")
+                  if isinstance(snapshot.get("protection"), Mapping) else {})
+    battery = (snapshot.get("battery")
+               if isinstance(snapshot.get("battery"), Mapping) else {})
+    desired = desired if isinstance(desired, Mapping) else {}
+    blo = desired.get("blo_w")
+    bup = desired.get("bup_w")
+    values = [value for value in (blo, bup)
+              if isinstance(value, (int, float)) and
+              not isinstance(value, bool)]
+    proposed_charge_power_w = max([0.0, *[float(value) for value in values]]) \
+        if values else None
+    firmware = protection.get("bms_firmware")
+    bms_version_raw = protection.get("bms_version_raw")
+    if bms_version_raw is None and isinstance(firmware, Mapping):
+        bms_version_raw = firmware.get("raw_version_code")
+    return evaluate_charging_eligibility(
+        protection_0_raw=protection.get("bms_protection_0_raw"),
+        protection_1_raw=protection.get("bms_protection_1_raw"),
+        alarm_raw=protection.get("bms_alarms_raw"),
+        alarm_words=protection.get("bms_alarm_words"),
+        bms_version_raw=bms_version_raw,
+        battery_temperature_c=(
+            battery.get("temperature_c")
+            if battery.get("temperature_c") is not None
+            else protection.get("battery_temperature_c")),
+        cell_temperature_c=protection.get("bms_cell_temperature_c"),
+        battery_voltage_v=(
+            battery.get("voltage_v")
+            if battery.get("voltage_v") is not None
+            else protection.get("battery_voltage_v")),
+        dynamic_charge_current_limit_a=protection.get(
+            "battery_charge_current_limit_a"),
+        configured_charge_current_limit_a=protection.get(
+            "battery_configured_charge_current_limit_a"),
+        proposed_charge_power_w=proposed_charge_power_w,
+    )
 
 
 def _owner_only_file(path: Path) -> Path:
@@ -1399,6 +1448,26 @@ class AutonomousExecutionManager:
                 protection.get("bms_alarms_raw"),
                 battery_temperature_c=battery.get("temperature_c"))
         thresholds = low_temperature.get("thresholds")
+        eligibility = protection.get("charging_eligibility")
+        if not isinstance(eligibility, Mapping):
+            eligibility = supervised_charging_eligibility(
+                snapshot, {"gdes_w": 0, "blo_w": 100, "bup_w": 400})
+        eligibility_summary = {
+            key: eligibility.get(key) for key in (
+                "contract", "status", "eligible",
+                "verified_bms_charging_permission",
+                "charging_prohibition_confirmed",
+                "low_temperature_indication_only",
+                "low_temperature_charging_indication_active",
+                "firmware_identified", "alarm_unknown_bits",
+                "minimum_cell_temperature_c",
+                "minimum_cell_temperature_threshold_c",
+                "cell_temperature_c", "battery_temperature_c",
+                "battery_voltage_v", "dynamic_charge_current_limit_a",
+                "configured_charge_current_limit_a",
+                "proposed_charge_power_w", "approximate_charge_current_a",
+                "blockers", "warnings", "permission_basis")
+        }
         return {
             "battery_temperature_c": battery.get("temperature_c"),
             "battery_soc_pct": battery.get("soc_pct"),
@@ -1406,10 +1475,20 @@ class AutonomousExecutionManager:
             "bms_protection_0_raw": protection.get("bms_protection_0_raw"),
             "bms_protection_1_raw": protection.get("bms_protection_1_raw"),
             "bms_alarms_raw": protection.get("bms_alarms_raw"),
+            "bms_version_raw": protection.get("bms_version_raw"),
+            "bms_firmware": (
+                (low_temperature.get("firmware") or {}).get("firmware")
+                if isinstance(low_temperature.get("firmware"), Mapping)
+                else None),
+            "bms_cell_temperature_c": protection.get(
+                "bms_cell_temperature_c"),
+            "bms_charge_current_limit_a": protection.get(
+                "battery_charge_current_limit_a"),
             "bms_flag_set": low_temperature.get("flag_set"),
             "bms_operator_message": low_temperature.get("operator_message"),
             "bms_temperature_thresholds_defaults_only": thresholds,
             "bms_temperature_thresholds_runtime_verified": False,
+            "charging_eligibility": eligibility_summary,
         }
 
     def _authorization_summary(self) -> dict[str, Any]:
@@ -1608,16 +1687,19 @@ class AutonomousExecutionManager:
         battery_dec = decoded_blocks.get("battery_status") or {}
         bms_dec = decoded_blocks.get("bms_realtime") or {}
         alarms_dec = decoded_blocks.get("bms_alarms") or {}
+        version_dec = decoded_blocks.get("bms_version") or {}
         limits_dec = decoded_blocks.get("battery_current_limits") or {}
+        raw_version = version_dec.get("raw_version_code")
         fault_count = 0
         for block_name in ("fault_words_1_18", "fault_words_19_30"):
             fault = decoded_blocks.get(block_name) or {}
             fault_count += int(fault.get("active_count", 0))
             fault_count += int(fault.get("unknown_active_count", 0))
         protection = None
-        if bms_dec or alarms_dec or limits_dec:
+        if bms_dec or alarms_dec or version_dec or limits_dec:
             low_temperature = interpret_bms_low_temperature_indication(
-                alarms_dec.get("alarms_raw"),
+                raw_blocks.get("bms_alarms") or alarms_dec.get("alarms_raw"),
+                bms_version_raw=raw_version,
                 battery_temperature_c=battery_dec.get("temperature_c"))
             protection = {
                 "bms_protection_0_raw": bms_dec.get("protection_0_raw"),
@@ -1625,6 +1707,10 @@ class AutonomousExecutionManager:
                 "bms_protection_nonzero": bms_dec.get("protection_nonzero"),
                 "bms_alarms_raw": alarms_dec.get("alarms_raw"),
                 "bms_alarms_nonzero": alarms_dec.get("nonzero"),
+                "bms_alarm_words": raw_blocks.get("bms_alarms"),
+                "bms_version_raw": raw_version,
+                "bms_cell_temperature_c": bms_dec.get(
+                    "cell_average_temperature_c"),
                 "bms_low_temperature_charging": low_temperature,
                 "bms_low_temperature_charging_message": (
                     BMS_LOW_TEMPERATURE_OPERATOR_MESSAGE
@@ -1656,7 +1742,14 @@ class AutonomousExecutionManager:
             "raw_blocks": raw_blocks,
             "decoded_blocks": decoded_blocks,
         }
-        blockers.extend(bms_safety_blockers(protection))
+        if self.execution_config.mode == EXECUTION_MODE_SUPERVISED:
+            eligibility = supervised_charging_eligibility(
+                snapshot, self._current_desired())
+            if isinstance(protection, dict):
+                protection["charging_eligibility"] = eligibility
+            blockers.extend(eligibility["blockers"])
+        else:
+            blockers.extend(bms_safety_blockers(protection))
         if fault_count:
             blockers.append("inverter_fault_present")
         if snapshot["mode"] is None or snapshot["gdes_w"] is None or \
@@ -2145,7 +2238,14 @@ class AutonomousExecutionManager:
                    ) -> list[str]:
         blockers = list(read_blockers)
         blockers.extend(self._battery_limit_blockers(snapshot, authorization))
-        blockers.extend(bms_safety_blockers(snapshot.get("protection")))
+        if self.execution_config.mode == EXECUTION_MODE_SUPERVISED:
+            eligibility = supervised_charging_eligibility(snapshot, desired)
+            protection = snapshot.get("protection")
+            if isinstance(protection, dict):
+                protection["charging_eligibility"] = eligibility
+            blockers.extend(eligibility["blockers"])
+        else:
+            blockers.extend(bms_safety_blockers(snapshot.get("protection")))
         if snapshot.get("fault_count"):
             blockers.append("inverter_fault_present")
         if snapshot.get("timeout_s") != 0 or \
@@ -3273,7 +3373,8 @@ class AutonomousExecutionManager:
         if blockers:
             battery_protection = list(dict.fromkeys(
                 self._battery_limit_blockers(snapshot, authorization) +
-                bms_safety_blockers(snapshot.get("protection"))))
+                supervised_charging_eligibility(
+                    snapshot, desired).get("blockers", [])))
             self._state["state"] = (
                 STATE_COMMUNICATION_LOST if comm_failure else STATE_FAULT)
             self._state["reason"] = (
@@ -3865,12 +3966,21 @@ class AutonomousExecutionManager:
             "write_cooldown_s": self.execution_config.write_cooldown_s,
             "restart_recovery_writes": self._restart_write_count,
             "bms_alarm_bit28_policy": (
-                "block_unattended_execution_until_resolved"),
+                "block_permanent_unattended_execution_until_resolved; "
+                "supervised commissioning uses shared temperature/current/"
+                "firmware eligibility"),
+            "bms_charging_eligibility": dict(
+                (self._state.get("supervised_monitor") or {}).get(
+                    "charging_eligibility") or {}),
             "bms_low_temperature_flag_interpretation": (
                 BMS_LOW_TEMPERATURE_OPERATOR_MESSAGE),
             "bms_low_temperature_flag_safety": (
-                "not_harmless_not_unconditional_prohibition_"
-                "runtime_permission_unverified_fail_closed"),
+                "indication_only_not_confirmed_prohibition; supervised "
+                "eligibility requires identified firmware, clear BMS "
+                "protections, no unknown alarm bits, minimum cell/battery "
+                "temperature above 0 C and fresh positive dynamic charge "
+                "limit covering proposed current; permanent unattended "
+                "blocker preserved"),
             "passive_watchdog_behavior": (
                 "stored timeout/action 0/0 disabled; no automatic firmware "
                 "fallback assumed on communication/controller loss"),

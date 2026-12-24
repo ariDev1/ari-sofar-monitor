@@ -33,6 +33,7 @@ PHASE3A_MEASURED_LATENCY_S = {
     "fault_words_19_30": 0.058,
     "bms_realtime": 0.050,
     "bms_alarms": 0.040,
+    "bms_version": 0.036,
     "battery_current_limits": 0.040,
     "realtime_sysinfo_mask": 0.042,
     "battery_totals_mask": 0.042,
@@ -76,13 +77,13 @@ MASK_NAMES = tuple(EMS_MASK_SPECS)
 CONTROL_NAMES = (
     "energy_storage_mode", "passive_timeout_action", "passive_schedule",
     "fault_words_1_18", "fault_words_19_30", "bms_realtime",
-    "bms_alarms", "battery_current_limits",
+    "bms_alarms", "bms_version", "battery_current_limits",
 )
 
 def _control_group(name: str) -> str:
     if name == "energy_storage_mode":
         return "mode"
-    if name == "battery_current_limits":
+    if name in ("battery_current_limits", "bms_version"):
         return "battery_limits"
     return "passive_fault_bms"
 
