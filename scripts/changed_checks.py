@@ -2,14 +2,16 @@
 """Risk-based validation for the current working tree changes.
 
 Classifies changed/untracked files into documentation, research and application
-changes, runs only the relevant checks, and selects affected application tests.
-Full regression is selected only as an explicit fallback for an unmapped broad
-or shared application change. Never contacts devices, services or production
+changes, runs only the relevant checks, and selects affected-component tests.
+Architectural changes retain the mandatory control-safety regression set;
+complete release regression is only an explicit fallback for shared test or
+packaging configuration. Never contacts devices, services or production
 configuration.
 """
 from __future__ import annotations
 
 import argparse
+import os
 import py_compile
 import re
 import subprocess
@@ -93,6 +95,42 @@ PHYSICAL_CONTROL_TESTS = t(
     "test_modbus_rtu.py",
     "test_remote_rtu.py",
 )
+
+# Architectural changes can alter the read-only acquisition/control boundary,
+# ownership, persistence or request routing. Keep this mandatory synthetic
+# safety/authorization/restoration regression set at the component level even
+# when the complete release (including all browser suites) is not warranted.
+MANDATORY_CONTROL_SAFETY_TESTS = PHYSICAL_CONTROL_TESTS
+
+ARCHITECTURAL_MODULES = {
+    "acquisition.py",
+    "acquisition_control.py",
+    "backup.py",
+    "devices.py",
+    "identity.py",
+    "lifecycle.py",
+    "migration_lock.py",
+    "retention.py",
+    "runtime.py",
+    "scheduling.py",
+    "storage.py",
+}
+
+ARCHITECTURAL_PREFIXES = (
+    "ems/",
+    "gateway/",
+    "local_acquisition/",
+    "transport/",
+)
+
+
+def is_architectural_source(sub: str) -> bool:
+    """Return whether a src/ari_sofar path requires mandatory safety coverage."""
+    if sub.startswith("web/frontend/"):
+        return False
+    if sub in ARCHITECTURAL_MODULES or sub.startswith(ARCHITECTURAL_PREFIXES):
+        return True
+    return sub.startswith("web/")
 
 TOP_LEVEL_SOURCE = {
     "acquisition.py": t("test_acquisition.py", "test_scheduling.py", "test_state_acceptance.py",
@@ -185,9 +223,11 @@ FRONTEND_TESTS = {
                           "test_control_response_browser.py"),
     "history.js": t("test_history_layers_browser.py",
                     "test_history_panel_geometry_browser.py",
-                    "test_workspace_browser.py", "test_focus_mode_browser.py"),
+                    "test_workspace_browser.py", "test_focus_mode_browser.py",
+                    "test_battery_history_browser.py"),
     "history-config.js": t("test_history_layers_browser.py",
-                           "test_history_panel_geometry_browser.py"),
+                           "test_history_panel_geometry_browser.py",
+                           "test_battery_history_browser.py"),
     "trend.js": t("test_history_layers_browser.py", "test_electrical_visualization_browser.py"),
     "workspace.js": t("test_workspace_browser.py", "test_focus_mode_browser.py",
                       "test_focus_dynamic_geometry_browser.py",
@@ -199,11 +239,13 @@ FRONTEND_TESTS = {
     "activity.js": t("test_activity_log_browser.py"),
     "system-log.js": t("test_system_log_browser.py", "test_compact_console_browser.py"),
     "system-log.css": t("test_system_log_browser.py", "test_compact_console_browser.py"),
-    "storage.js": t("test_storage_browser.py"),
+    "storage.js": t("test_storage_browser.py",
+                    "test_battery_history_browser.py"),
     "measurement-presentation.js": t("test_measurement_origins_browser.py",
                                      "test_history_layers_browser.py"),
     "measurements.js": t("test_measurement_origins_browser.py",
-                         "test_history_layers_browser.py", "test_browser.py"),
+                         "test_history_layers_browser.py", "test_browser.py",
+                         "test_battery_history_browser.py"),
     "chart.js": t("test_color_semantics_browser.py",
                   "test_electrical_visualization_browser.py",
                   "test_history_layers_browser.py"),
@@ -265,6 +307,9 @@ def select_tests(changed: list[str]) -> tuple[set[str], bool, list[str]]:
             continue
         if rel.startswith("src/ari_sofar/"):
             sub = rel[len("src/ari_sofar/"):]
+            if is_architectural_source(sub):
+                selected |= MANDATORY_CONTROL_SAFETY_TESTS
+                reasons.append(f"{rel}: mandatory control-safety regression set")
             if sub.startswith("web/frontend/"):
                 name = Path(sub).name
                 if name in FRONTEND_TESTS:
@@ -281,13 +326,22 @@ def select_tests(changed: list[str]) -> tuple[set[str], bool, list[str]]:
                     full = True
                     reasons.append(f"{rel}: unmapped frontend asset")
                 continue
+            if sub in {"web/application.py", "web/routes.py", "web/queries.py",
+                        "web/snapshot_views.py"}:
+                selected |= t("test_web.py", "test_v092_architecture.py",
+                              "test_shared_acquisition.py",
+                              "test_ram_first_storage.py")
+                reasons.append(f"{rel}: core web/API affected-component regression")
+                continue
             if sub.startswith("web/"):
-                if sub in {"web/application.py", "web/routes.py", "web/queries.py"}:
-                    full = True
-                    reasons.append(f"{rel}: broad web API surface")
-                else:
-                    selected |= t("test_web.py", "test_v092_architecture.py")
-                    reasons.append(f"{rel}: web API checks")
+                selected |= t("test_web.py", "test_v092_architecture.py")
+                reasons.append(f"{rel}: web API checks")
+                continue
+            if sub.startswith("local_acquisition/"):
+                selected |= t("test_shared_acquisition.py",
+                              "test_ram_first_storage.py",
+                              "test_web.py", "test_v092_architecture.py")
+                reasons.append(f"{rel}: RAM-first/shared acquisition component regression")
                 continue
             if sub.startswith("control/"):
                 if sub == "control/activity.py":
@@ -366,14 +420,15 @@ def select_tests(changed: list[str]) -> tuple[set[str], bool, list[str]]:
                 reasons.append(f"{rel}: module subsystem")
                 continue
             # Unknown application module: use direct references if any, else
-            # conservatively fall back to the full regression suite.
+            # retain the architectural check and mandatory safety set without
+            # escalating to the complete release/browser suite.
             refs = referencing_tests(Path(sub).stem)
             if refs:
                 selected |= refs
                 reasons.append(f"{rel}: referencing tests")
             else:
-                full = True
-                reasons.append(f"{rel}: unmapped application module")
+                selected |= t("test_v092_architecture.py")
+                reasons.append(f"{rel}: unmapped module architecture check")
             continue
         if rel.startswith("registers/"):
             selected |= t("test_catalogue.py", "test_decoder.py", "test_capability_mask.py",
@@ -484,8 +539,17 @@ def main(argv: list[str] | None = None) -> int:
     for reason in reasons:
         print(f"  select: {reason}")
     if full:
-        print("Broad/unmapped application change: running full regression suite.")
-        return run(["bash", "scripts/test.sh", "full"]).returncode
+        approval = os.environ.get("ARI_FULL_REGRESSION_APPROVED", "").strip().lower()
+        if approval not in {"1", "true", "yes"}:
+            print(
+                "Shared test/packaging configuration changed: release validation required. "
+                "Full regression requires explicit operator approval; run: "
+                "ARI_FULL_REGRESSION_APPROVED=1 scripts/test.sh release",
+                file=sys.stderr,
+            )
+            return 77
+        print("Shared test/packaging configuration changed: running approved release validation.")
+        return run(["bash", "scripts/test.sh", "release"]).returncode
     if not selected:
         print("No affected pytest files selected; compile and consistency checks passed.")
         return 0

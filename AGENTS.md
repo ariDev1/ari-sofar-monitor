@@ -29,39 +29,60 @@ Local-first SOFAR HYD monitor: Python 3.12/aiohttp, SQLite schema v9, vanilla JS
 
 ```bash
 .venv/bin/python -m pip install -e '.[test,solarman,rtu]'
-scripts/test.sh changed                     # default: checks/tests selected from changed files
-scripts/test.sh changed --base origin/main  # branch validation incl. committed changes
+scripts/test.sh focused [pytest args]       # level 1: fast focused tests (default: control/config smoke ~3 s)
+scripts/test.sh component                   # level 2 default: affected-component regression from changed files
+scripts/test.sh component --base origin/main  # branch validation incl. committed changes
+scripts/test.sh release                     # level 3: full regression + browser; requires explicit operator approval below
+scripts/test.sh changed                     # compatibility alias for component
 scripts/test.sh docs                        # docs-only: git diff --check + relative-link check
 scripts/test.sh research                    # affected research checks; --all/--public/--models/--measurement/--firmware
 scripts/test.sh targeted tests/test_modbus_rtu.py tests/test_remote_rtu.py
-scripts/test.sh fast                        # explicit control/config smoke subset (~3 s)
+scripts/test.sh fast                        # compatibility alias: control/config smoke subset (~3 s)
 scripts/test.sh control                     # explicit control/auth/physical synthetic suite (~50 s)
-scripts/test.sh full                        # full regression + browser; ONLY for triggers below
+scripts/test.sh full                        # compatibility alias for release (approval required)
 ```
 
 Use isolated temp databases and fake serial/loopback gateway fixtures. Never touch production config/databases/services, real serial ports, inverters/loggers or Omarchy; never restart production services.
 
 ## Risk-based testing policy
 
-The default is `scripts/test.sh changed` (also `scripts/test.sh` with no
-arguments). It inspects `git diff HEAD` plus untracked files, compiles only
-changed Python files, runs relevant documentation/research checks, and selects
-the affected pytest files. The full regression suite is not the default for
-every development task, commit, push or research deployment. Do not repeatedly
-execute the entire suite after small changes.
+Three validation levels are established in `scripts/test.sh` and
+`docs/testing-workflow.md`:
 
-Start with `git status --short` and `git diff --name-only HEAD`. Use the task →
-authority → tests map in `docs/README.md` and read only the mapped source, topic
-doc and focused tests; do not scan all docs/tests or re-read docs already read in
-the same session. See `docs/testing-workflow.md` for the change-to-check matrix.
+1. **Fast focused** (`scripts/test.sh focused [pytest args]`): quick targeted
+   tests or the default control/config smoke subset for the inner edit loop.
+2. **Affected-component regression** (`scripts/test.sh component [--base REF]`,
+   default and alias `changed`): inspects `git diff HEAD` plus untracked files,
+   compiles only changed Python files, runs relevant documentation/research
+   checks, and selects affected subsystem/component tests. Architectural
+   changes retain the mandatory control-safety regression set, but do not
+   automatically run unrelated browser suites or the full release suite.
+3. **Full release validation** (`ARI_FULL_REGRESSION_APPROVED=1 scripts/test.sh
+   release`, alias `full`): complete regression + browser suite only for the
+   explicit triggers below AND only with explicit operator approval. The runner
+   refuses unapproved runs, enforces a single-run lock, requires pytest-xdist
+   and caps workers (default 2, maximum 4 via `PYTEST_WORKERS`).
+
+Do not bypass the approved test runner with bare/unrestricted `pytest` or
+`python -m pytest` commands, ad-hoc `-n`/`--dist` overrides, or direct
+full-suite invocations. Use `scripts/test.sh focused` during edits and
+`scripts/test.sh component` for affected-component validation. Do not
+repeatedly execute the entire suite after small changes, and do not start an
+unrelated full suite to validate a focused edit. Start with
+`git status --short` and `git diff --name-only HEAD`. Use the task → authority →
+tests map in `docs/README.md` and read only the mapped source, topic doc and
+focused tests; do not scan all docs/tests or re-read docs already read in the
+same session. See `docs/testing-workflow.md` for the change-to-check matrix.
 
 Default development workflow:
 
 1. Identify changed files and affected functionality.
-2. Run `scripts/test.sh changed` (or select the smallest sufficient subset with
-   `scripts/test.sh targeted`/`docs`/`research`).
+2. Run focused tests during edits, then `scripts/test.sh component` (or select
+   the smallest sufficient subset with `scripts/test.sh focused/targeted`,
+   `docs` or `research`) for the affected component.
 3. Include directly affected dependencies and contracts; run affected browser
-   component tests only when UI/frontend changed.
+   component tests only when UI/frontend changed; architectural changes keep
+   mandatory control-safety coverage.
 4. Compile changed Python files and run `git diff --check` where applicable.
 5. Report the selected checks, rationale and results in the final response.
 
@@ -82,7 +103,8 @@ Specific change classes:
   frontend files; backend-only changes do not need browser suites.
 - Physical control changes must always retain all relevant safety,
   authorization, transport, restoration and failure-handling regression
-  coverage; the changed selector includes that safety set, with full suite
+  coverage; architectural changes also retain the mandatory control-safety
+  regression set in component validation, with full release validation
   additional only for the triggers below.
 - Do not repeat successful tests when neither the relevant source code nor its
   dependencies have changed (including when later edits are docs-only).
@@ -90,13 +112,21 @@ Specific change classes:
   acceptance criteria to reduce runtime. Preserve all existing safety
   invariants and acceptance criteria.
 
-Run the complete regression suite (`scripts/test.sh full`) only for:
+Run the complete regression suite (`ARI_FULL_REGRESSION_APPROVED=1
+scripts/test.sh release`, alias `full`) only for:
 
 - Official releases.
 - Integration into `main`.
 - Major architectural changes.
 - Broad cross-cutting changes with uncertain impact.
+- Shared test/packaging configuration changes affecting every suite.
 - Explicit operator requests.
+
+The runner enforces explicit operator approval, refuses concurrent full runs,
+requires pytest-xdist, uses `--dist loadfile` with conservative workers
+(default 2, maximum 4) and preserves mandatory control-safety regression
+coverage in component validation. Never bypass it with unrestricted pytest
+commands.
 
 ## Workflow and publication
 

@@ -36,6 +36,7 @@ grant authority. See [interactive physical control](interactive-physical-control
 - [Development and testing workflow](testing-workflow.md) — risk-based change-to-check matrix, selective research validation and full-regression triggers.
 - [Version-controlled research directory](../research/README.md) — methodology, reusable models/scripts, conclusions and ARI/Labor workstation sync procedure.
 - [Architecture](architecture.md) — runtime boundaries, source ownership, data flow and invariants, including the read-only/physical-control boundary.
+- [RAM-first storage](ram-first-storage.md) — Omarchy-authoritative live/energy/summary architecture, change-based events, bounded operator sessions and rollback checkpoints.
 - [README](../README.md) — installation, operation, CLI, backup and security overview.
 - [Web API](web-api.md) — `/api/v1` and WebSocket contracts, compact/full modes and exports.
 - Configuration examples: [config.example.toml](../config.example.toml), [config.gateway.example.toml](../config.gateway.example.toml), [config.ems.example.toml](../config.ems.example.toml), [gateway service example](ari-sofar-gateway.service.example).
@@ -87,6 +88,7 @@ grant authority. See [interactive physical control](interactive-physical-control
 | Passive autonomy, direct-step evidence and persistent Self-use alternatives (2026-12-23): historical direct-transition review, distinguishable-hypothesis limits, Viewer-free mode/volatility assessment, Self-use/Peak-Shaving alternatives and Emonio boundary note | preserved audit/telemetry and cited static firmware; no application code change | [passive-autonomy-direct-step-20261223](research/passive-autonomy-direct-step-20261223.md) | `research/measurement/test_ari_reproduction_20261223.py`, `research/measurement/analyze_ari_reproduction_20261223.py` |
 | ARI Passive charging reproduction at ~2026-12-23 21:48 UTC (Bup=300 W, session-transition survival, three-case comparison, Blo setpoint, ~151 W Emonio/SOFAR phase-angle geometry, sustained energy) | preserved telemetry/audit/System Log/recovery/Emonio snapshot and operator screenshot metadata; no application code change | [ari-passive-reproduction-2148-20261223](research/ari-passive-reproduction-2148-20261223.md) | `research/measurement/test_ari_reproduction_2148_20261223.py`, `research/measurement/analyze_ari_reproduction_2148_20261223.py` |
 | Database schema/migrations/evidence export | `storage.py`, `migration_lock.py`, `evidence.py`, `evidence_export.py` | [database-migration](database-migration.md), [backup-recovery](backup-recovery.md), [configuration-evidence](configuration-evidence.md) | `test_storage.py`, `test_v092_database_migration.py`, `test_v092_backup_recovery.py`, `test_v092_measurement_integrity.py` |
+| RAM-first ARI live ring, energy summaries, change events and operator sessions | `local_acquisition/ram_first.py`, `recorder.py`, `owner.py`, `api.py`, `client.py`, `web/snapshot_views.py` | [ram-first-storage](ram-first-storage.md), [shared-acquisition](shared-acquisition.md) | `test_shared_acquisition.py`, `test_ram_first_storage.py` |
 | Retention and device Pause/Resume | `retention.py`, `acquisition_control.py` | [retention](retention.md), [acquisition-control](acquisition-control.md) | `test_retention.py`, `test_acquisition_control.py` |
 | API, frontend history/workspace/themes/electrical visualization | `web/application.py`, `routes.py`, `queries.py`, `frontend/` | [web-api](web-api.md), [history-display](history-display.md), [theme-system](theme-system.md), [electrical-visualization](electrical-visualization.md), [design-compatibility](design-compatibility.md) | `test_web.py`, `test_history_layers_browser.py`, `test_workspace_browser.py`, `test_theme_browser.py`, `test_color_semantics_browser.py`, `test_electrical_visualization_browser.py`, `test_focus_mode_browser.py`, `test_performance_browser.py` |
 | Workstation lifecycle, version-consistent deployment and update/rollback | `lifecycle.py`, `revision.py`, root `*-sofar-monitor.sh` scripts | [application-lifecycle](application-lifecycle.md), [web-api](web-api.md) | `test_lifecycle.py` |
@@ -95,23 +97,31 @@ grant authority. See [interactive physical control](interactive-physical-control
 
 ## Test entry points
 
-The default workflow is change-based; see [testing-workflow.md](testing-workflow.md)
-for the change-to-check matrix and full-regression triggers.
+Three validation levels are defined in [testing-workflow.md](testing-workflow.md):
+fast focused tests, affected-component regression and full release validation.
 
 ```bash
-scripts/test.sh changed                               # default: docs/research/targeted affected tests
+scripts/test.sh focused [pytest args]                 # level 1: fast focused tests (default: control/config smoke ~3 s)
+scripts/test.sh component [--base REF]                # level 2 default: affected-component regression
+ARI_FULL_REGRESSION_APPROVED=1 scripts/test.sh release  # level 3: approved full regression + browser (xdist required)
+scripts/test.sh changed                               # compatibility alias for component
 scripts/test.sh docs                                  # docs: git diff --check + relative-link check
 scripts/test.sh research                              # affected research checks (add --all for complete reproduction)
-scripts/test.sh fast                                  # explicit control/config smoke subset (~3 s)
+scripts/test.sh fast                                  # compatibility alias: control/config smoke subset
 scripts/test.sh control                               # explicit control/auth/physical synthetic suite (~50 s)
 scripts/test.sh targeted tests/test_interactive_control.py
 scripts/test.sh unit                                  # non-browser regression
-scripts/test.sh full                                  # full regression + browser (full triggers only; xdist when installed)
+scripts/test.sh full                                  # compatibility alias for release
 ```
 
-Use the subsystem test names in the task map above with `scripts/test.sh targeted`;
-do not run the full suite by default. `scripts/test.sh changed` selects the
-affected test files automatically from changed/untracked files.
+Use the subsystem test names in the task map above with `scripts/test.sh focused`
+or `targeted`; do not run the full release suite by default.
+`scripts/test.sh component` selects affected component tests automatically from
+changed/untracked files and retains mandatory control-safety regression coverage
+for architectural changes. Full release validation requires explicit operator
+approval, requires installed `pytest-xdist`, uses a single-run lock and
+conservative worker limits (default 2, max 4), and should not be bypassed with
+unrestricted pytest commands.
 
 ## Historical material
 

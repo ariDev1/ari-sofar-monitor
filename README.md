@@ -240,9 +240,12 @@ Run the affected offline checks with `scripts/test.sh changed` (risk-based
 default; see [development and testing workflow](docs/testing-workflow.md)).
 Optional Chromium browser tests require `pip install -e '.[browser]'` and
 `python -m playwright install chromium` (testing only, not runtime); the full
-regression suite (`scripts/test.sh full`) is reserved for releases, `main`
-integration, major architectural changes, broad uncertain changes and explicit
-operator requests. For deliberately bounded, **physical** read-only acceptance,
+regression suite (`ARI_FULL_REGRESSION_APPROVED=1 scripts/test.sh release`,
+alias `full`) requires explicit operator approval, installed `pytest-xdist`,
+capped parallel workers and a single-run lock, and is reserved for releases,
+`main` integration, major architectural changes, broad uncertain changes and
+explicit operator requests. Do not bypass the approved test runner with
+unrestricted pytest commands. For deliberately bounded, **physical** read-only acceptance,
 see `python tools/hardware_acceptance.py --help`. Do not run physical acceptance
 if another workstation owns acquisition.
 
