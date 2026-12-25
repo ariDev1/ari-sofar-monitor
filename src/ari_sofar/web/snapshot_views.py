@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime, timezone
 from typing import Any, Mapping
 
 from ari_sofar.auxiliary import mask_self_bits_set, mask_supports
@@ -164,6 +165,188 @@ def snapshot_to_latest(snapshot: Mapping[str, Any], device, catalogue) -> dict[s
             "persistence": "ram_only",
         },
         "blocks_by_name": block_bytes,
+    }
+
+
+
+
+def _diagnostic_ts(value: Any) -> datetime | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def snapshot_to_diagnostics(snapshot: Mapping[str, Any], device,
+                            catalogue=None, *, max_age_seconds: float = 10.0,
+                            now: datetime | None = None) -> dict[str, Any]:
+    """Project diagnostics/freshness from the authoritative Omarchy RAM snapshot.
+
+    Live ARI freshness must not depend on legacy SQLite cycles/blocks, which
+    intentionally stop receiving continuous rows after the RAM-first migration.
+    Snapshot age, cycle outcome and block outcomes remain authoritative, so a
+    genuinely old or failed snapshot is still reported stale.
+    """
+    now = now or datetime.now(timezone.utc)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    now = now.astimezone(timezone.utc)
+    sequence = int(snapshot.get("sequence") or 0)
+    generated_text = snapshot.get("generated_at")
+    started = snapshot.get("cycle_started_at") or generated_text
+    completed = snapshot.get("cycle_completed_at") or generated_text
+    generated = _diagnostic_ts(generated_text or completed or started)
+    cycle_id = f"omarchy:{device.id}:{sequence}"
+    blocks_out = []
+    success_times = []
+    failures = []
+    latencies = []
+    success_count = 0
+    failed_count = 0
+    timeout_count = 0
+    crc_count = 0
+    block_map = snapshot.get("blocks") or {}
+    for name, block in block_map.items():
+        if not isinstance(block, Mapping):
+            continue
+        outcome = block.get("outcome")
+        error = block.get("error")
+        error_text = str(error or "").lower()
+        request_at = block.get("request_started_at")
+        response_at = block.get("response_received_at")
+        latency = block.get("latency_ms")
+        if isinstance(latency, (int, float)) and not isinstance(latency, bool):
+            latencies.append(float(latency))
+        if outcome == "success":
+            success_count += 1
+            timestamp = _diagnostic_ts(response_at)
+            if timestamp is not None:
+                success_times.append(timestamp)
+        if outcome in ("communication_error", "connection_error"):
+            failed_count += 1
+            if "timeout" in error_text:
+                timeout_count += 1
+            if any(term in error_text for term in (
+                    "crc", "protocol", "malformed", "invalid response")):
+                crc_count += 1
+            failures.append({
+                "request_started_at": request_at,
+                "outcome": outcome,
+                "error": error,
+                "_sort": (_diagnostic_ts(request_at) or datetime.min.replace(
+                    tzinfo=timezone.utc), response_at or ""),
+            })
+        blocks_out.append({
+            "name": name,
+            "outcome": outcome,
+            "latency_ms": latency,
+            "decode_outcome": "success" if outcome == "success" else "not_run",
+            "storage_outcome": "not_persisted",
+            "error": error,
+            "error_category": block.get("error_category"),
+            "request_started_at": request_at,
+            "response_received_at": response_at,
+            "fresh": bool(block.get("fresh")),
+        })
+    last_success_at = (max(success_times).isoformat()
+                       if success_times else None)
+    last_failure = None
+    if failures:
+        failures.sort(key=lambda item: item["_sort"])
+        last_failure = {key: value for key, value in failures[-1].items()
+                        if key != "_sort"}
+    age = max(0.0, (now - generated).total_seconds()) if generated else None
+    communication_outcome = snapshot.get("communication_outcome")
+    fresh = bool(
+        generated is not None and age is not None and
+        age <= max_age_seconds and
+        communication_outcome == "success" and
+        success_count > 0)
+    compatibility = (catalogue.compatibility(device.model, device.firmware)[1]
+                     if catalogue is not None else "unverified")
+    duration = None
+    started_at = _diagnostic_ts(started)
+    completed_at = _diagnostic_ts(completed)
+    if started_at is not None and completed_at is not None:
+        duration = (completed_at - started_at).total_seconds()
+    latest_cycle = None
+    if started is not None:
+        latest_cycle = {
+            "cycle_id": cycle_id,
+            "device_id": device.id,
+            "started_at": started,
+            "completed_at": completed,
+            "catalogue_id": getattr(catalogue, "id", None),
+            "catalogue_version": getattr(catalogue, "version", None),
+            "decoder_version": "ari-sofar-decoder/0.1.1",
+            "overrun": bool(snapshot.get("overrun")),
+            "communication_outcome": communication_outcome,
+            "catalogue_compatibility_status": compatibility,
+        }
+    return {
+        "device_id": device.id,
+        "has_history": bool(sequence or block_map),
+        "latest_cycle": latest_cycle,
+        "last_success_at": last_success_at,
+        "last_communication_failure": last_failure,
+        "age_seconds": round(age, 3) if age is not None else None,
+        "fresh": fresh,
+        "previous_cycle_started_at": None,
+        "actual_cycle_interval_seconds": None,
+        "cycle_duration_seconds": duration,
+        "recent_window_blocks": len(blocks_out),
+        "recent_successful_requests": success_count,
+        "recent_failed_requests": failed_count,
+        "recent_decoder_failures": 0,
+        "recent_storage_failures": 0,
+        "recent_timeout_failures": timeout_count,
+        "recent_crc_protocol_failures": crc_count,
+        "recent_min_latency_ms": min(latencies) if latencies else None,
+        "recent_max_latency_ms": max(latencies) if latencies else None,
+        "freshness_source": "omarchy_ram_snapshot",
+        "snapshot_sequence": sequence,
+        "snapshot_generated_at": generated_text,
+        "blocks": blocks_out,
+    }
+
+
+def snapshot_diagnostics_unavailable(device, error: Exception, *,
+                                     now: datetime | None = None
+                                     ) -> dict[str, Any]:
+    """Explicit stale/unavailable diagnostics when the snapshot endpoint fails."""
+    now = now or datetime.now(timezone.utc)
+    return {
+        "device_id": device.id,
+        "has_history": False,
+        "latest_cycle": None,
+        "last_success_at": None,
+        "last_communication_failure": {
+            "request_started_at": now.astimezone(timezone.utc).isoformat(),
+            "outcome": "communication_error",
+            "error": str(error),
+        },
+        "age_seconds": None,
+        "fresh": False,
+        "previous_cycle_started_at": None,
+        "actual_cycle_interval_seconds": None,
+        "cycle_duration_seconds": None,
+        "recent_window_blocks": 0,
+        "recent_successful_requests": 0,
+        "recent_failed_requests": 1,
+        "recent_decoder_failures": 0,
+        "recent_storage_failures": 0,
+        "recent_timeout_failures": 0,
+        "recent_crc_protocol_failures": 0,
+        "recent_min_latency_ms": None,
+        "recent_max_latency_ms": None,
+        "freshness_source": "omarchy_ram_snapshot",
+        "snapshot_error": str(error),
+        "blocks": [],
     }
 
 

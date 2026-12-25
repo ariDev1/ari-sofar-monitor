@@ -63,6 +63,11 @@ Local owner state files:
 
 * `GET /api/v1/devices/inverter_home/latest` — for `shared_snapshot`, projected
   read-only from the Omarchy snapshot. No Workstation measurement row is needed.
+* `GET /api/v1/devices/inverter_home/diagnostics` and registry `communication`
+  freshness for `shared_snapshot` are projected from the authoritative Omarchy
+  RAM snapshot (`freshness_source: omarchy_ram_snapshot`), not legacy persisted
+  SQLite cycles/blocks. Snapshot age/outcome/block failures still mark genuine
+  stale or failed communication explicitly.
 * `GET /api/v1/devices/inverter_home/local-history` and
   `/omarchy-history` — 15-minute RAM samples for recent windows and compact
   minute/hour/day summaries for longer windows; failed/missing intervals remain

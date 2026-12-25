@@ -429,3 +429,162 @@ def test_local_history_degrades_without_snapshot_interface_instead_of_404(tmp_pa
             assert session_payload["error_category"] == "local_snapshot_not_configured"
 
     asyncio.run(check())
+
+
+def test_snapshot_diagnostics_fresh_and_genuine_stale_detection(tmp_path):
+    from copy import deepcopy
+    from ari_sofar.web.snapshot_views import (
+        snapshot_diagnostics_unavailable, snapshot_to_diagnostics,
+    )
+
+    clock = FakeClock()
+    transport = FakeReadTransport()
+    owner, _ = _owner(tmp_path, transport, clock)
+    try:
+        snapshot = owner.run_cycle()
+        catalogue = load_catalogue(ROOT_PATH / "registers/sofar_hyd_g3_v06.toml")
+        device = Device(
+            id="inverter_home", name="ARI", transport="shared_snapshot",
+            address="127.0.0.1", port=18082, token_file=str(tmp_path / "api.token"),
+            use_tls=False, enabled=True, catalogue="sofar_hyd_g3_v06",
+            model="HYD 10KTL-3PH", firmware="V120005",
+            protocol_version="01.36", poll_interval=1.0)
+        generated = datetime.fromisoformat(snapshot["generated_at"])
+        fresh = snapshot_to_diagnostics(
+            snapshot, device, catalogue, max_age_seconds=10.0, now=generated)
+        assert fresh["fresh"] is True
+        assert fresh["has_history"] is True
+        assert fresh["age_seconds"] == pytest.approx(0.0)
+        assert fresh["latest_cycle"]["cycle_id"].startswith("omarchy:")
+        assert fresh["latest_cycle"]["communication_outcome"] == "success"
+        assert fresh["last_success_at"]
+        assert fresh["recent_successful_requests"] > 0
+        assert fresh["recent_failed_requests"] == 0
+        assert fresh["freshness_source"] == "omarchy_ram_snapshot"
+        stale = snapshot_to_diagnostics(
+            snapshot, device, catalogue, max_age_seconds=10.0,
+            now=generated + timedelta(seconds=30))
+        assert stale["fresh"] is False
+        assert stale["age_seconds"] == pytest.approx(30.0)
+        assert stale["last_success_at"] == fresh["last_success_at"]
+        failed_snapshot = deepcopy(snapshot)
+        failed_snapshot["communication_outcome"] = "partial_failure"
+        failed_snapshot["blocks"]["ac"]["outcome"] = "communication_error"
+        failed_snapshot["blocks"]["ac"]["fresh"] = False
+        failed_snapshot["blocks"]["ac"]["error"] = "synthetic timeout"
+        failed_snapshot["blocks"]["ac"]["error_category"] = "timeout"
+        failed = snapshot_to_diagnostics(
+            failed_snapshot, device, catalogue, max_age_seconds=10.0, now=generated)
+        assert failed["fresh"] is False
+        assert failed["last_communication_failure"]["outcome"] == "communication_error"
+        assert failed["last_communication_failure"]["error"] == "synthetic timeout"
+        assert failed["recent_failed_requests"] == 1
+        assert failed["recent_timeout_failures"] == 1
+        offline = snapshot_diagnostics_unavailable(device, RuntimeError("offline"))
+        assert offline["fresh"] is False
+        assert offline["has_history"] is False
+        assert offline["freshness_source"] == "omarchy_ram_snapshot"
+        assert offline["last_communication_failure"]["error"] == "offline"
+    finally:
+        owner.close()
+
+
+def test_viewer_diagnostics_and_registry_freshness_use_ram_snapshot_not_legacy_db(
+        tmp_path, monkeypatch):
+    import asyncio
+    from copy import deepcopy
+    from aiohttp.test_utils import TestClient, TestServer
+    from ari_sofar.devices import Settings
+    from ari_sofar.measurements import BlockResult
+    from ari_sofar.web import snapshot_views
+    from ari_sofar.web.application import create_app
+
+    clock = FakeClock()
+    transport = FakeReadTransport()
+    owner, _ = _owner(tmp_path, transport, clock)
+    snapshot = owner.run_cycle()
+    owner.close()
+    now = datetime.now(timezone.utc)
+    fresh_snapshot = deepcopy(snapshot)
+    fresh_snapshot["generated_at"] = now.isoformat()
+    fresh_snapshot["cycle_started_at"] = (now - timedelta(seconds=1)).isoformat()
+    fresh_snapshot["cycle_completed_at"] = now.isoformat()
+    for block in fresh_snapshot["blocks"].values():
+        if isinstance(block, dict) and block.get("outcome") == "success":
+            block["request_started_at"] = (now - timedelta(seconds=1)).isoformat()
+            block["response_received_at"] = now.isoformat()
+            block["fresh"] = True
+
+    from ari_sofar.devices import CommunicationInterface, Device
+    device = Device(
+        id="inverter_home", name="ARI", transport="shared_snapshot",
+        address="127.0.0.1", port=18082, token_file=str(tmp_path / "api.token"),
+        use_tls=False, enabled=True, catalogue="sofar_hyd_g3_v06",
+        model="HYD 10KTL-3PH", firmware="V120005", protocol_version="01.36",
+        active_interface="local_snapshot",
+        interfaces=(CommunicationInterface(
+            id="local_snapshot", name="Omarchy local snapshot",
+            transport="shared_snapshot", enabled=True, address="127.0.0.1",
+            port=18082, token_file=str(tmp_path / "api.token"), use_tls=False,
+            network_timeout_s=4.0),))
+    database = tmp_path / "viewer.sqlite"
+    store = Store(database)
+    catalogue = load_catalogue(ROOT_PATH / "registers/sofar_hyd_g3_v06.toml")
+    old = datetime(2020, 1, 1, tzinfo=timezone.utc)
+    try:
+        store.begin_cycle("legacy-cycle", "inverter_home", old.isoformat(),
+                          catalogue.id, catalogue.version, "test")
+        block = BlockResult("ac", 0x0480, 4, old, old, 1.0, [0, 0, 0, 0],
+                            "success")
+        block_id = store.add_block("legacy-cycle", "inverter_home", block,
+                                   catalogue.id, catalogue.version, "test")
+        store.set_decode_outcome(block_id, "success")
+        store.finish_cycle("legacy-cycle", old.isoformat(), False, "success")
+    finally:
+        store.close()
+    settings = Settings(
+        database=str(database),
+        catalogue_path=str(ROOT_PATH / "registers/sofar_hyd_g3.toml"),
+        devices=(device,), retention_hours=6)
+
+    async def fake_fetch(_device):
+        return fresh_snapshot
+
+    monkeypatch.setattr(snapshot_views, "fetch_snapshot_for_device", fake_fetch)
+
+    async def check():
+        app = create_app(settings, {"inverter_home": catalogue}, str(database),
+                         start_workers=False)
+        async with TestClient(TestServer(app)) as client:
+            response = await client.get(
+                "/api/v1/devices/inverter_home/diagnostics")
+            assert response.status == 200
+            payload = await response.json()
+            assert payload["fresh"] is True
+            assert payload["age_seconds"] < 10
+            assert payload["has_history"] is True
+            assert payload["freshness_source"] == "omarchy_ram_snapshot"
+            assert payload["latest_cycle"]["cycle_id"].startswith("omarchy:")
+            assert payload["last_success_at"] == now.isoformat()
+            assert payload["last_communication_failure"] is None
+            assert payload["recent_failed_requests"] == 0
+            assert payload["blocks"]
+            registry_response = await client.get("/api/v1/devices")
+            assert registry_response.status == 200
+            registry = await registry_response.json()
+            home = next(item for item in registry["devices"]
+                        if item["id"] == "inverter_home")
+            assert home["communication"]["last_success_at"] == now.isoformat()
+            assert home["communication"]["last_communication_failure"] is None
+            # Genuine stale snapshot data remains stale through the same route.
+            fresh_snapshot["generated_at"] = (
+                now - timedelta(seconds=30)).isoformat()
+            stale_response = await client.get(
+                "/api/v1/devices/inverter_home/diagnostics")
+            stale = await stale_response.json()
+            assert stale["fresh"] is False
+            assert stale["age_seconds"] == pytest.approx(30.0, abs=1.0)
+            assert stale["freshness_source"] == "omarchy_ram_snapshot"
+            assert stale["last_success_at"] == now.isoformat()
+
+    asyncio.run(check())

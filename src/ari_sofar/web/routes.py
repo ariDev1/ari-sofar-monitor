@@ -525,6 +525,19 @@ async def application_revision(request):
     return web.json_response(await asyncio.to_thread(application_info))
 
 
+async def _ari_snapshot_diagnostics(request, device):
+    from .snapshot_views import (
+        fetch_snapshot_for_device, snapshot_diagnostics_unavailable,
+        snapshot_to_diagnostics,
+    )
+    catalogue = _runtime(request).catalogues.get(device.id)
+    try:
+        snapshot = await fetch_snapshot_for_device(device)
+    except Exception as exc:
+        return snapshot_diagnostics_unavailable(device, exc)
+    return snapshot_to_diagnostics(snapshot, device, catalogue)
+
+
 async def devices(request):
     runtime = _runtime(request)
     devices = [d for d in runtime.settings.devices]
@@ -535,7 +548,10 @@ async def devices(request):
         evidence = await _query(request, "battery_capacity_evidence", device.id)
         pack = await _query(request, "battery_pack_evidence", device.id)
         pcc = await _query(request, "pcc_source_evidence", device.id)
-        diagnostic_payload = await _query(request, "diagnostics", device.id)
+        if getattr(device, "transport", None) == "shared_snapshot":
+            diagnostic_payload = await _ari_snapshot_diagnostics(request, device)
+        else:
+            diagnostic_payload = await _query(request, "diagnostics", device.id)
         bms_status = await _query(request, "bms_status_evidence", device.id)
         return discovery, evidence, pack, pcc, diagnostic_payload, bms_status
 
@@ -861,7 +877,10 @@ async def catalogue(request):
 
 async def diagnostics(request):
     device = _device(request)
-    details = await _query(request, "diagnostics", device.id)
+    if getattr(device, "transport", None) == "shared_snapshot":
+        details = await _ari_snapshot_diagnostics(request, device)
+    else:
+        details = await _query(request, "diagnostics", device.id)
     details["worker_running"] = device.id in _runtime(request).workers and not (
         _runtime(request).workers[device.id].done())
     details["poll_interval"] = device.poll_interval
