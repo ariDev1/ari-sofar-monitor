@@ -114,8 +114,9 @@ def test_compact_console_navigation_all_controls_and_no_recording(tmp_path):
                             (node.getAttribute('popovertarget') ??
                              node.dataset.open ?? node.textContent.trim()))""")
                 assert nav_keys == [
-                    "control-open", "console-monitoring", "system-log-open",
-                    "console-tools", "settings", "theme-toggle"], nav_keys
+                    "control-open", "ems-controller-open", "console-monitoring",
+                    "system-log-open", "console-tools", "settings",
+                    "theme-toggle"], nav_keys
                 nav_controls = page.locator(
                     ".utility-controls > button").evaluate_all(
                         """nodes => nodes.filter(n => n.getClientRects().length > 0)
@@ -137,7 +138,7 @@ def test_compact_console_navigation_all_controls_and_no_recording(tmp_path):
                           })""")
                 text_controls = [item for item in nav_controls
                                  if item["key"] != "theme-toggle"]
-                assert len(text_controls) == 5
+                assert len(text_controls) == 6
                 assert {item["height"] for item in nav_controls} == {36}, nav_controls
                 assert len({item["fontFamily"] for item in text_controls}) == 1
                 assert len({item["padding"] for item in text_controls}) == 1

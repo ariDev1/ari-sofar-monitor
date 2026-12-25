@@ -481,9 +481,10 @@ def test_configuration_requires_a_catalogue_when_diagnostics_are_enabled(tmp_pat
     source = (ROOT / "config.example.toml").read_text()
     source = source.replace(
         'database = "ari-sofar.sqlite"', f'database = "{tmp_path / "evidence.sqlite"}"')
-    source = source.replace('id = "inverter_home"',
-                            'id = "inverter_home"').replace(
-        "enabled = false", "enabled = false\ndiagnostics_policy = \"adaptive\"", 1)
+    source = source.replace(
+        'enabled = false\ncatalogue = "sofar_hyd_g3"',
+        'enabled = false\ndiagnostics_policy = "adaptive"\ncatalogue = "sofar_hyd_g3"',
+        1)
     path = tmp_path / "config.toml"
     path.write_text(source)
     settings = load_settings(path)

@@ -270,13 +270,19 @@ def test_repeated_mode_and_schedule_operations_with_stale_readback_and_temp_pass
             first_schedule = await _apply_values(
                 client, home, {"gdes_w": 0, "blo_w": 0, "bup_w": 100})
             assert first_schedule["request_status"] == "success", first_schedule
+            assert first_schedule["persisted_readback"]["persisted"] is True
+            assert first_schedule["persisted_readback"]["raw_words"] == [
+                0, 0, 0, 0, 0, 100]
             _refresh_telemetry_timestamps(production, home.id)
             second_schedule = await _apply_values(
                 client, home, {"gdes_w": 0, "blo_w": 0, "bup_w": 150})
             assert second_schedule["request_status"] == "success", second_schedule
-            assert "persisted_passive_schedule_evidence_stale" in {
+            # The immediate FC03 readback above is persisted as authoritative
+            # current schedule evidence, so this is not a stale persisted lag.
+            assert "persisted_passive_schedule_evidence_stale" not in {
                 item["code"] for item in second_schedule["preflight"].get(
                     "warnings", [])}
+            assert "persisted_passive_schedule_mismatch" not in                 second_schedule["preflight"].get("blocker_codes", [])
 
             # Return to Self-use while a non-original schedule remains, then
             # restore: the ordered plan must enter Passive temporarily,
@@ -362,6 +368,52 @@ def test_operating_mode_preflight_retains_stale_persisted_evidence_warning(
     assert result["state_tracking"]["current_physical_observed"] == 3
     assert result["state_tracking"]["last_verified_applied"] == 3
     assert result["state_tracking"]["immutable_original"] == 0
+
+
+def test_passive_schedule_preflight_retains_stale_persisted_evidence_warning(
+        tmp_path):
+    """Older persisted schedule evidence warns while fresh readback stays mandatory."""
+    from copy import deepcopy
+    from datetime import datetime, timedelta, timezone
+
+    from ari_sofar.command.unbalanced_support import (
+        evaluate_passive_schedule_preflight, load_physical_command_authorization,
+    )
+    from ari_sofar.control.evidence import read_persisted_control_evidence
+
+    app, home, production, manager, _fake_client, auth_path = _control_service(tmp_path)
+    _refresh_telemetry_timestamps(production, home.id)
+    authorization = load_physical_command_authorization(auth_path)
+    frame = manager._fresh_frame_for_physical(home)
+    evidence = deepcopy(read_persisted_control_evidence(production, home.id))
+    now = datetime.now(timezone.utc)
+    stale_at = (now - timedelta(seconds=30)).isoformat()
+    for key in ("passive_manual_gdes", "passive_battery_min",
+                "passive_battery_max"):
+        evidence["configuration_readback"][key] = {
+            "value": 0, "observed_at": stale_at,
+            "kind": "persisted_stale", "raw_address": 0x1187,
+            "raw_words": [0, 0],
+        }
+    current = {"gdes_w": 0, "blo_w": 0, "bup_w": 100}
+    proposed = {"gdes_w": 0, "blo_w": 0, "bup_w": 150}
+    result = evaluate_passive_schedule_preflight(
+        frame=frame, evidence=evidence, device_id=home.id,
+        firmware="V120005", protocol_version="01.36",
+        gateway_channel="inverter_1", authorization=authorization,
+        current_value=current, proposed_value=proposed,
+        changes={"bup_w": {"original": 100, "proposed": 150}},
+        action="apply", current_mode=3, original_value={
+            "gdes_w": 0, "blo_w": 0, "bup_w": 0},
+        current_verified_at=now.isoformat())
+    warning_codes = {item["code"] for item in result.get("warnings", [])}
+    assert "persisted_passive_schedule_evidence_stale" in warning_codes
+    assert "persisted_passive_schedule_mismatch" not in result["blocker_codes"]
+    assert result["state_tracking"]["current_physical_observed"] == {
+        "gdes_w": 0, "blo_w": 0, "bup_w": 0}
+    assert result["state_tracking"]["last_verified_applied"] == current
+    assert result["state_tracking"]["immutable_original"] == {
+        "gdes_w": 0, "blo_w": 0, "bup_w": 0}
 
 
 def test_restore_only_renewal_after_switch_to_self_use_includes_temp_passive_step(tmp_path):

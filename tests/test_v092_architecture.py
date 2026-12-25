@@ -40,6 +40,7 @@ def _module_import_graph():
             parts = parts[:-1]
         module = ".".join(parts)
         tree = ast.parse(path.read_text())
+        package_parts = parts if path.name == "__init__.py" else parts[:-1]
         imports = set()
         for node in tree.body:
             if isinstance(node, ast.Import):
@@ -50,7 +51,9 @@ def _module_import_graph():
                         imports.add("ari_sofar")
             elif isinstance(node, ast.ImportFrom):
                 if node.level:
-                    base_parts = parts[:-node.level + 1] if node.level > 1 else parts[:1]
+                    if node.level > len(package_parts):
+                        continue
+                    base_parts = package_parts[:len(package_parts) - node.level + 1]
                     base = ".".join(base_parts)
                     target = f"{base}.{node.module}" if node.module else base
                 else:
