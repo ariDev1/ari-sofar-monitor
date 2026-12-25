@@ -15,7 +15,8 @@ This implements the accepted
 | `src/ari_sofar/ems_controller/snapshot_client.py`, `config.ems-controller.snapshot.example.toml` | Shadow controller snapshot source (`source = "snapshot"`); original timestamps/provenance preserved; direct gateway source remains selectable rollback |
 | `src/ari_sofar/transport/shared_snapshot.py` | Optional monitor transport `shared_snapshot`: shared blocks from latest snapshot, non-shared diagnostics via owner on-demand proxy; never calls the gateway directly |
 | `src/ari_sofar/local_acquisition/ownership.py` | Owner-only durable acquisition/control lease; manual/diagnostic reservations preempt local acquisition (which yields and resumes), while command-only `autonomous_control` ownership leaves normal local acquisition/Viewer snapshots running and serialized through the gateway; write authority remains false |
-| `src/ari_sofar/local_acquisition/api.py`, `client.py` | Authenticated ownership endpoints `GET /v1/ownership`, `POST /v1/ownership/acquire`, `POST /v1/ownership/release` plus client methods for coordinated manual control handover |
+| `src/ari_sofar/local_acquisition/ram_first.py`, `recorder.py` | Default RAM-first runtime: bounded 15-minute live ring, continuous RAM energy integration, compact minute/hour/day summaries, change-based events, small protection/energy checkpoints and explicit channel-selective, time/quota-bounded operator sessions consuming existing snapshots only. The previous continuous SQLite recorder remains selectable as `recording.mode = "legacy"` for rollback; no additional Modbus requests are issued. |
+| `src/ari_sofar/local_acquisition/api.py`, `client.py` | Authenticated ownership endpoints `GET /v1/ownership`, `POST /v1/ownership/acquire`, `POST /v1/ownership/release`, bounded `GET /v1/history` plus client methods for coordinated handover and Viewer history retrieval |
 | `src/ari_sofar/control/interactive.py`, `control/capabilities.py` | Manual Inverter Control resolves a configured enabled `remote_rtu` interface as physical gateway target while `shared_snapshot` remains active, acquires a manual local ownership lease around pre-write readback/write/reconciliation and releases it afterwards |
 | `tests/test_shared_acquisition.py`, `tests/test_ems_controller_viewer.py` | Focused synthetic tests for duplicate prevention, stale snapshots, reconnect/workstation absence, rollback config, history/timestamps, ownership conflicts/yield and handover |
 
@@ -71,6 +72,45 @@ default `127.0.0.1:18082`; optional TLS/tunnel):
   owner executes it only in available timing slack (never against an active
   manual/control lease) and returns raw words with original timestamps and
   provenance. Write-like fields/methods are rejected.
+
+## Persistent local measurement recording and Viewer retrieval
+
+The default local owner is **RAM-first** and persists only compact summaries,
+change events and small checkpoints; detailed history is limited to the
+15-minute RAM ring unless an operator starts an explicit bounded session. It
+consumes already-acquired snapshots and on-demand responses without a second
+poller or additional Modbus requests. See
+[ram-first-storage](ram-first-storage.md). The previous continuous recorder
+configuration (`[recording] mode = "legacy"`, `retention_hours = 48.0`,
+`max_rows = 4000000`, `prune_interval_s = 60.0`, SQLite at
+`state_dir/measurements.sqlite3`) remains available only as an explicit
+rollback checkpoint; raw-before-decode and quality/outcome semantics are
+unchanged in that mode and in explicit operator sessions.
+Recorded channels include battery voltage/signed current/signed power/SOC/SOH/
+temperature, BMS SOC/capacity/SOH/voltage/current/protection, PV voltage/
+current/power, PCC active/reactive/apparent power and phases, inverter AC
+power/phases/frequency, LOAD/EPS active power/phases and system load,
+operating state, DC-bus voltage, and the twelve device energy counters when the
+reviewed `energy_statistics` block is present. Local integrated counters
+(`integrated_battery_charge_wh`, `integrated_battery_discharge_wh`,
+`integrated_battery_net_wh`, `integrated_pv_wh`, `integrated_inverter_ac_wh`,
+`integrated_pcc_import_wh`, `integrated_pcc_export_wh`, `integrated_load_wh`)
+are also derived from the recorded snapshot power samples without additional
+Modbus traffic; integration never bridges missing blocks or gaps >5 s and
+history rows are emitted at most once per minute. Rolling time and row-count
+retention bound disk use; the service status exposes `recording` storage
+health/rows/oldest-newest timestamps and last error. Recording failures never
+block acquisition, controller monitoring or physical-control safeguards.
+
+Authenticated `GET /v1/history` returns `ari_sofar_local_acquisition_history_v1`
+with bounded `start`/`end`, optional `channel`/`channels` allowlist, `limit`
+(1–5000), `after` measurement-ID cursor and optional `include_raw`; failed/
+stale rows carry null values and explicit quality, and missing intervals are
+not interpolated. The Viewer exposes the same read-only authenticated history
+through `GET /api/v1/devices/inverter_home/local-history` (alias
+`/api/v1/devices/inverter_home/omarchy-history`), using the configured
+`shared_snapshot` endpoint/token after Workstation reconnection. Labor remains
+rejected by the local recorder/shared-snapshot boundary and unchanged.
 
 The shadow controller with `source = "snapshot"` reads monitoring snapshots
 only (never the gateway and never on-demand reads). For active execution

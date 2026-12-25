@@ -134,8 +134,13 @@ SCHEMA_INDEXES = (
 
 
 class Store:
-    def __init__(self, path: str | Path):
+    def __init__(self, path: str | Path, *, history_enabled: bool = True):
         self.path = str(path)
+        # Shared-snapshot ARI workers keep the authoritative history on Omarchy;
+        # this switch disables only continuous cycle/measurement inserts while
+        # retaining auxiliary diagnostics/control evidence and schema access.
+        self.history_enabled = bool(history_enabled)
+        self._ephemeral_block_id = 0
         self.db = sqlite3.connect(self.path, timeout=30, check_same_thread=False)
         self.db.execute("PRAGMA busy_timeout=30000")
         self.db.execute("PRAGMA journal_mode=WAL")
@@ -554,6 +559,8 @@ class Store:
     def begin_cycle(self, cycle_id: str, device_id: str, started_at: str,
                     catalogue_id: str, catalogue_version: str, decoder_version: str,
                     compatibility_status: str = "unverified") -> None:
+        if not self.history_enabled:
+            return
         self.db.execute("""INSERT INTO cycles(cycle_id,device_id,started_at,catalogue_id,
                            catalogue_version,decoder_version,catalogue_compatibility_status)
                            VALUES(?,?,?,?,?,?,?)""",
@@ -564,6 +571,9 @@ class Store:
     def add_block(self, cycle_id: str, device_id: str, block: BlockResult,
                   catalogue_id: str | None = None, catalogue_version: str | None = None,
                   decoder_version: str | None = None) -> int:
+        if not self.history_enabled:
+            self._ephemeral_block_id += 1
+            return self._ephemeral_block_id
         cursor = self.db.execute("""INSERT INTO blocks(cycle_id,device_id,name,start_address,register_count,
           request_started_at,response_received_at,latency_ms,outcome,error,raw_words_json,
           catalogue_id,catalogue_version,decoder_version,storage_outcome)
@@ -576,11 +586,15 @@ class Store:
         return cursor.lastrowid
 
     def set_decode_outcome(self, block_id: int, outcome: str, error: str | None = None):
+        if not self.history_enabled:
+            return
         self.db.execute("UPDATE blocks SET decode_outcome=?, decode_error=? WHERE block_id=?",
                         (outcome, error, block_id))
         self._commit()
 
     def set_storage_outcome(self, block_id: int, outcome: str, error: str | None = None):
+        if not self.history_enabled:
+            return
         self.db.execute("UPDATE blocks SET storage_outcome=?, storage_error=? WHERE block_id=?",
                         (outcome, error, block_id))
         self._commit()
@@ -589,6 +603,8 @@ class Store:
                          catalogue_version: str, block_id: int, block: BlockResult,
                          measurements: tuple[DecodedMeasurement, ...],
                          sign_status: dict[str, str] | None = None) -> None:
+        if not self.history_enabled:
+            return
         rows = [
             (cycle_id, device_id, m.measurement_id, m.raw_address,
              json.dumps(m.raw_words), m.value, m.unit, m.decoder_version,
@@ -625,6 +641,8 @@ class Store:
 
     def finish_cycle(self, cycle_id: str, completed_at: str, overrun: bool = False,
                      communication_outcome: str = "success") -> None:
+        if not self.history_enabled:
+            return
         self.db.execute("UPDATE cycles SET completed_at=?, overrun=?, communication_outcome=? WHERE cycle_id=?",
                         (completed_at, int(overrun), communication_outcome, cycle_id))
         self._commit()
@@ -634,6 +652,8 @@ class Store:
                                   decoder_version: str, error: str,
                                   compatibility_status: str = "unverified",
                                   failure_outcome: str = "connection_error") -> None:
+        if not self.history_enabled:
+            return
         with self.transaction():
             self.begin_cycle(cycle_id, device_id, at, catalogue_id, catalogue_version,
                              decoder_version, compatibility_status)

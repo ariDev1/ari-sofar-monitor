@@ -31,6 +31,9 @@ from ari_sofar.local_acquisition.ownership import (
     AcquisitionOwnership, OwnershipConflictError,
 )
 from ari_sofar.local_acquisition.owner import LocalAcquisitionOwner
+from ari_sofar.local_acquisition.recorder import (
+    HISTORY_CONTRACT, LocalAcquisitionRecorder,
+)
 from ari_sofar.local_acquisition.plan import (
     ALL_SPECS, ESSENTIAL_SPECS, PHASE3A_MEASURED_LATENCY_S,
 )
@@ -295,6 +298,10 @@ def test_local_config_example_and_validation():
     assert config.public_dict()["read_only"] is True
     assert config.public_dict()["physical_write_capability"] is False
     assert config.public_dict()["command_credentials_configured"] is False
+    assert config.recording.enabled is True
+    assert config.recording.retention_hours == 48.0
+    assert config.recording.max_rows == 4_000_000
+    assert config.public_dict()["recording"]["additional_modbus_requests"] is False
     snapshot_example = load_controller_config(
         ROOT / "config.ems-controller.snapshot.example.toml")
     assert snapshot_example.source == "snapshot"
@@ -947,3 +954,377 @@ enabled = false
     labor = replace(device, id="inverter_lab")
     with pytest.raises(Exception):
         build_transport(labor)
+
+
+def _u32_words(*values: int) -> list[int]:
+    words: list[int] = []
+    for value in values:
+        raw = value & 0xFFFFFFFF
+        words.extend([(raw >> 16) & 0xFFFF, raw & 0xFFFF])
+    return words
+
+
+def test_local_recorder_persists_snapshot_measurements_without_extra_requests(
+        tmp_path):
+    clock = FakeClock()
+    transport = FakeReadTransport()
+    owner, _ = _owner(tmp_path, transport, clock)
+    try:
+        calls_before = len(transport.calls)
+        snapshot = owner.run_cycle()
+        calls_after = len(transport.calls)
+        assert calls_after > calls_before
+        # Recording is solely a consumer of the already-acquired snapshot.
+        history = owner.history(
+            start=clock.base.isoformat(),
+            end=(clock.base + timedelta(seconds=10)).isoformat(),
+            channels=[
+                "battery1_voltage", "battery1_current", "battery1_power",
+                "battery1_soc", "bms_soc", "bms_realtime_capacity",
+                "pv1_power", "pcc_active_power_total",
+                "inverter_active_power_total", "load_active_power_total",
+            ],
+            limit=100,
+        )
+        assert history["contract"] == HISTORY_CONTRACT
+        assert history["read_only"] is True
+        assert history["physical_write_capability"] is False
+        by_name = {row["name"]: row for row in history["samples"]}
+        assert by_name["battery1_voltage"]["value"] == 400.0
+        assert by_name["battery1_current"]["value"] == 0.26
+        assert by_name["battery1_power"]["value"] == 100.0
+        assert by_name["battery1_soc"]["value"] == 70.0
+        assert by_name["bms_soc"]["value"] == 70.0
+        assert by_name["bms_realtime_capacity"]["value"] == 70.0
+        assert by_name["pv1_power"]["value"] == 0.0
+        assert by_name["load_active_power_total"]["value"] == 0.0
+        assert by_name["battery1_power"]["quality"] == "fresh_success"
+        assert by_name["battery1_power"]["fresh"] is True
+        assert by_name["battery1_power"]["outcome"] == "success"
+        assert by_name["battery1_power"]["recorded_at"] == \
+            snapshot["generated_at"]
+        assert by_name["battery1_power"]["response_received_at"] == \
+            snapshot["blocks"]["battery"]["response_received_at"]
+        assert by_name["battery1_power"]["sequence"] == snapshot["sequence"]
+        # No duplicate slow-block rows within one cycle; one row per channel.
+        assert len([r for r in history["samples"]
+                    if r["name"] == "battery1_power"]) == 1
+        # A second cycle adds new rows, still with no recorder transport.
+        calls_before_second = len(transport.calls)
+        clock.advance(1.0)
+        owner.run_cycle()
+        assert len(transport.calls) > calls_before_second
+        history2 = owner.history(
+            start=clock.base.isoformat(),
+            end=(clock.base + timedelta(seconds=10)).isoformat(),
+            channels=["battery1_power"], limit=10)
+        assert [r["value"] for r in history2["samples"]] == [100.0, 100.0]
+        assert history2["samples"][0]["measurement_id"] < \
+            history2["samples"][1]["measurement_id"]
+        status = owner.status()["recording"]
+        assert status["enabled"] is True
+        assert status["additional_modbus_requests"] is False
+        assert status["measurement_rows"] >= 10
+        assert status["last_error"] is None
+    finally:
+        owner.close()
+
+
+def test_local_recorder_energy_counters_quality_and_stale_missingness(tmp_path):
+    clock = FakeClock()
+    recorder = LocalAcquisitionRecorder(
+        tmp_path / "history.sqlite3", device_id="inverter_home",
+        catalogue_id="sofar_hyd_g3_v06", catalogue_version="0.6.0",
+        clock=clock.monotonic, wall_clock=clock.wall)
+    try:
+        energy_raw = _u32_words(1, 550, 2, 331, 5, 132, 0, 70,
+                                2, 304, 0, 25)
+        snapshot = {
+            "device_id": "inverter_home",
+            "sequence": 1,
+            "generated_at": clock.wall().isoformat(),
+            "cycle_started_at": clock.wall().isoformat(),
+            "cycle_completed_at": clock.wall().isoformat(),
+            "communication_outcome": "success",
+            "overrun": False,
+            "paused_for_ownership": False,
+            "config_digest": "digest",
+            "gateway": {"gateway_session_id": "session"},
+            "blocks": {
+                "energy_statistics": {
+                    "name": "energy_statistics", "address": 0x0684,
+                    "count": 24, "outcome": "success", "fresh": True,
+                    "raw_words": energy_raw,
+                    "request_started_at": clock.wall().isoformat(),
+                    "response_received_at": clock.wall().isoformat(),
+                    "observed_sequence": 1,
+                },
+                "battery": {
+                    "name": "battery", "address": 0x0604, "count": 6,
+                    "outcome": "stale", "fresh": False, "raw_words": None,
+                    "request_started_at": None, "response_received_at": None,
+                    "error_category": None, "error": None,
+                    "observed_sequence": 1,
+                },
+            },
+        }
+        recorder.record_snapshot(snapshot)
+        start = clock.wall().isoformat()
+        end = (clock.wall() + timedelta(seconds=1)).isoformat()
+        history = recorder.query_history(
+            start=start, end=end, channels=[
+                "battery_charge_total_lifetime", "battery_charge_daily",
+                "battery_discharge_total_lifetime", "grid_purchase_total",
+                "pv_energy_total", "battery1_power",
+            ], limit=100)
+        by_name = {r["name"]: r for r in history["samples"]}
+        assert by_name["battery_charge_total_lifetime"]["value"] == pytest.approx(30.4)
+        assert by_name["battery_charge_daily"]["value"] == pytest.approx(0.02)
+        assert by_name["battery_discharge_total_lifetime"]["value"] == pytest.approx(2.5)
+        assert by_name["grid_purchase_total"]["value"] == pytest.approx(13.2)
+        assert by_name["pv_energy_total"]["value"] == pytest.approx(55.0)
+        assert by_name["battery_charge_total_lifetime"]["quality"] == "fresh_success"
+        # Stale blocks record explicit missingness, never fabricated values.
+        assert by_name["battery1_power"]["value"] is None
+        assert by_name["battery1_power"]["quality"] == "stale"
+        assert by_name["battery1_power"]["fresh"] is False
+        assert by_name["battery1_power"]["outcome"] == "stale"
+    finally:
+        recorder.close()
+
+
+def test_local_recorder_on_demand_energy_and_retention_bounds(tmp_path):
+    clock = FakeClock()
+    recorder = LocalAcquisitionRecorder(
+        tmp_path / "history.sqlite3", device_id="inverter_home",
+        catalogue_id="sofar_hyd_g3_v06", catalogue_version="0.6.0",
+        retention_hours=1.0, max_rows=12, prune_interval_s=1.0,
+        clock=clock.monotonic, wall_clock=clock.wall)
+    try:
+        # Existing Workstation on-demand energy read is tapped, not re-issued.
+        result = {
+            "request_status": "success", "address": 0x0684, "quantity": 24,
+            "raw_words": _u32_words(0, 550, 0, 331, 0, 132, 0, 70,
+                                    0, 304, 0, 25),
+            "request_started_at": clock.wall().isoformat(),
+            "response_received_at": clock.wall().isoformat(),
+            "latency_ms": 50.0, "snapshot_sequence": 1,
+            "provenance": {"config_digest": "digest"},
+        }
+        recorder.record_on_demand_result(result)
+        history = recorder.query_history(
+            start=clock.wall().isoformat(),
+            end=(clock.wall() + timedelta(seconds=1)).isoformat(),
+            channels=["battery_charge_total_lifetime"], limit=10)
+        assert history["samples"][0]["value"] == pytest.approx(30.4)
+        # Advance beyond retention; new recording prunes old evidence.
+        clock.advance(4000.0)
+        recorder.record_on_demand_result({
+            **result,
+            "request_started_at": clock.wall().isoformat(),
+            "response_received_at": clock.wall().isoformat(),
+        })
+        status = recorder.status()
+        assert status["measurement_rows"] <= 12
+        old = recorder.query_history(
+            start=clock.base.isoformat(),
+            end=(clock.base + timedelta(seconds=10)).isoformat(),
+            channels=["battery_charge_total_lifetime"], limit=10)
+        assert old["samples"] == []
+        recent = recorder.query_history(
+            start=(clock.wall() - timedelta(seconds=1)).isoformat(),
+            end=(clock.wall() + timedelta(seconds=1)).isoformat(),
+            channels=["battery_charge_total_lifetime"], limit=10)
+        assert recent["samples"][0]["value"] == pytest.approx(30.4)
+        assert recorder.path.stat().st_mode & 0o777 == 0o600
+        with pytest.raises(ValueError):
+            recorder.query_history(channels=["nonexistent_channel"])
+        with pytest.raises(ValueError):
+            recorder.query_history(limit=5001)
+    finally:
+        recorder.close()
+
+
+def test_local_recorder_derived_energy_counters_do_not_bridge_gaps(tmp_path):
+    clock = FakeClock()
+    recorder = LocalAcquisitionRecorder(
+        tmp_path / "history.sqlite3", device_id="inverter_home",
+        catalogue_id="sofar_hyd_g3_v06", catalogue_version="0.6.0",
+        clock=clock.monotonic, wall_clock=clock.wall)
+    try:
+        def snapshot(sequence, battery_fresh=True):
+            battery = {
+                "name": "battery", "address": 0x0604, "count": 6,
+                "outcome": "success" if battery_fresh else "stale",
+                "fresh": battery_fresh,
+                "raw_words": [4000, 26, 10, 7, 65, 100] if battery_fresh else None,
+                "request_started_at": clock.wall().isoformat() if battery_fresh else None,
+                "response_received_at": clock.wall().isoformat() if battery_fresh else None,
+                "observed_sequence": sequence,
+            }
+            return {
+                "device_id": "inverter_home", "sequence": sequence,
+                "generated_at": clock.wall().isoformat(),
+                "cycle_started_at": clock.wall().isoformat(),
+                "cycle_completed_at": clock.wall().isoformat(),
+                "communication_outcome": "success", "overrun": False,
+                "paused_for_ownership": False, "config_digest": "digest",
+                "gateway": {"gateway_session_id": "session"},
+                "blocks": {"battery": battery},
+            }
+        recorder.record_snapshot(snapshot(1))
+        clock.advance(1.0)
+        recorder.record_snapshot(snapshot(2))
+        # 100 W over 1 s = 0.027777... Wh accumulated in state, not yet emitted.
+        clock.advance(60.0)
+        recorder.record_snapshot(snapshot(3, battery_fresh=False))
+        history = recorder.query_history(
+            start=clock.base.isoformat(),
+            end=(clock.wall() + timedelta(seconds=1)).isoformat(),
+            channels=["integrated_battery_charge_wh",
+                      "integrated_battery_net_wh"], limit=20)
+        by_name = {row["name"]: row for row in history["samples"]}
+        assert by_name["integrated_battery_charge_wh"]["value"] == pytest.approx(
+            100.0 / 3600.0)
+        assert by_name["integrated_battery_net_wh"]["value"] == pytest.approx(
+            100.0 / 3600.0)
+        assert by_name["integrated_battery_charge_wh"]["quality"] == \
+            "derived_integration"
+        assert by_name["integrated_battery_charge_wh"]["source"] == \
+            "local_acquisition_integration"
+        # The 60 s missing-block interval is not bridged on the next fresh cycle.
+        clock.advance(100.0)
+        recorder.record_snapshot(snapshot(4, battery_fresh=True))
+        clock.advance(60.0)
+        recorder.record_snapshot(snapshot(5, battery_fresh=True))
+        history2 = recorder.query_history(
+            start=clock.base.isoformat(),
+            end=(clock.wall() + timedelta(seconds=1)).isoformat(),
+            channels=["integrated_battery_charge_wh"], limit=20)
+        assert history2["samples"][-1]["value"] == pytest.approx(100.0 / 3600.0)
+    finally:
+        recorder.close()
+
+
+def test_local_history_api_auth_pagination_and_client(tmp_path):
+    from dataclasses import replace as dc_replace
+    from ari_sofar.local_acquisition.client import SnapshotClient
+
+    clock = FakeClock()
+    transport = FakeReadTransport()
+    owner, _ = _owner(tmp_path, transport, clock)
+    token_text = (tmp_path / "api.token").read_text()
+    api = LocalAcquisitionApi(dc_replace(owner.config.api, port=0), owner).start()
+    base = f"http://127.0.0.1:{api.port}"
+
+    def get(path, token=None):
+        req = urllib.request.Request(base + path)
+        if token:
+            req.add_header("Authorization", f"Bearer {token}")
+        try:
+            with urllib.request.urlopen(req, timeout=4) as response:
+                return response.status, json.loads(response.read())
+        except urllib.error.HTTPError as exc:
+            return exc.code, json.loads(exc.read())
+
+    try:
+        owner.run_cycle()
+        clock.advance(1.0)
+        owner.run_cycle()
+        start = clock.base.isoformat()
+        end = (clock.base + timedelta(seconds=10)).isoformat()
+        status, _ = get(f"/v1/history?start={start}&end={end}")
+        assert status == 401
+        status, page = get(
+            f"/v1/history?start={start}&end={end}&channel=battery1_power&limit=1",
+            token=token_text)
+        assert status == 200
+        assert page["contract"] == HISTORY_CONTRACT
+        assert page["count"] == 1 and page["has_more"] is True
+        assert page["samples"][0]["value"] == 100.0
+        status, page2 = get(
+            f"/v1/history?start={start}&end={end}&channel=battery1_power"
+            f"&limit=10&after={page['next_after']}", token=token_text)
+        assert status == 200
+        assert page2["count"] == 1 and page2["has_more"] is False
+        assert page2["samples"][0]["measurement_id"] > \
+            page["samples"][0]["measurement_id"]
+        status, error = get(
+            f"/v1/history?start={start}&end={end}&channel=unknown",
+            token=token_text)
+        assert status == 400 and error["error"] == "invalid_history_query"
+        status, error = get(
+            f"/v1/history?start={start}&end={start}&limit=5001",
+            token=token_text)
+        assert status == 400
+        # Viewer-side client contract + include_raw.
+        client = SnapshotClient("127.0.0.1", port=api.port, token=token_text)
+        try:
+            result = client.fetch_history(
+                start=start, end=end, channels=["battery1_power"],
+                limit=10, include_raw=True)
+            assert result["samples"][0]["raw_words"] == [4000, 26, 10, 7, 70, 99]
+            assert result["samples"][0]["quality"] == "fresh_success"
+        finally:
+            client.close()
+    finally:
+        api.stop()
+        owner.close()
+
+
+def test_viewer_local_history_route_retrieves_omarchy_history(tmp_path):
+    import asyncio
+    import urllib.parse
+    from aiohttp.test_utils import TestClient, TestServer
+    from ari_sofar.devices import CommunicationInterface, Device, Settings
+    from ari_sofar.storage import Store
+    from ari_sofar.web.application import create_app
+    from dataclasses import replace as dc_replace
+
+    clock = FakeClock()
+    transport = FakeReadTransport()
+    owner, _ = _owner(tmp_path, transport, clock)
+    api = LocalAcquisitionApi(dc_replace(owner.config.api, port=0), owner).start()
+    token_path = tmp_path / "api.token"
+    device = Device(
+        id="inverter_home", name="ARI", transport="shared_snapshot",
+        address="127.0.0.1", port=api.port, token_file=str(token_path),
+        use_tls=False, enabled=True, catalogue="sofar_hyd_g3_v06",
+        active_interface="local_snapshot",
+        interfaces=(CommunicationInterface(
+            id="local_snapshot", name="Omarchy local snapshot",
+            transport="shared_snapshot", enabled=True, address="127.0.0.1",
+            port=api.port, token_file=str(token_path), use_tls=False,
+            network_timeout_s=4.0),))
+    db = tmp_path / "viewer.sqlite"
+    Store(db).close()
+    catalogue = load_catalogue(ROOT / "registers/sofar_hyd_g3_v06.toml")
+    settings = Settings(database=str(db), catalogue_path=str(
+        ROOT / "registers/sofar_hyd_g3.toml"), devices=(device,),
+        retention_hours=6)
+    try:
+        owner.run_cycle()
+        clock.advance(1.0)
+        owner.run_cycle()
+        start = clock.base.isoformat()
+        end = (clock.base + timedelta(seconds=10)).isoformat()
+        query = urllib.parse.urlencode({
+            "start": start, "end": end, "channel": "battery1_power",
+            "limit": 10,
+        })
+        async def check():
+            app = create_app(settings, {"inverter_home": catalogue}, str(db),
+                             start_workers=False)
+            async with TestClient(TestServer(app)) as client:
+                response = await client.get(
+                    f"/api/v1/devices/inverter_home/local-history?{query}")
+                assert response.status == 200
+                payload = await response.json()
+                assert payload["online"] is True
+                assert payload["contract"] == HISTORY_CONTRACT
+                assert [s["value"] for s in payload["samples"]] == [100.0, 100.0]
+                assert payload["viewer_source"] == "local_acquisition_history"
+        asyncio.run(check())
+    finally:
+        api.stop()
+        owner.close()

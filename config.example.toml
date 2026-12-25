@@ -17,6 +17,10 @@ retention_hours = 24
 # this total SQLite+WAL+SHM budget is reached. Authoritative audit and
 # measurement evidence is never shortened by System Log retention.
 system_log_max_size_mb = 50
+# ARI shared_snapshot acquisition is authoritative on Omarchy (RAM ring plus
+# compact summaries). The Workstation legacy history mirror is disabled by
+# default; set true only for the explicit rollback checkpoint.
+shared_snapshot_persist_history = false
 # Optional local private CHINT passive evidence files. Leave absent to disable
 # the meter path; the web service never opens a meter interface itself.
 # meter_database = "ari-sofar-meters.sqlite"

@@ -51,6 +51,24 @@ export const energy = (id, channel, start, end) => get(
   `${path(id)}/energy?${new URLSearchParams({channel, start, end})}`);
 export const series = (id, channel, start, end, limit = 1200, cursor = {}, signal) => get(
   `${path(id)}/history/series?${new URLSearchParams({channel, start, end, limit, ...cursor})}`, signal);
+export const localHistory = (id, {start, end, channels = [], limit = 1000,
+  after = null, includeRaw = false} = {}, signal) => {
+  const params = new URLSearchParams();
+  if (start) params.set("start", start);
+  if (end) params.set("end", end);
+  for (const channel of channels) params.append("channel", channel);
+  params.set("limit", String(limit));
+  if (after != null) params.set("after", String(after));
+  if (includeRaw) params.set("include_raw", "1");
+  return get(`${path(id)}/local-history?${params}`, signal);
+};
+export const recordingSessions = (id = "inverter_home", signal) =>
+  get(`${path(id)}/recording-sessions`, signal);
+export const startRecordingSession = (body, id = "inverter_home") =>
+  postJson(`${path(id)}/recording-sessions/start`, body);
+export const stopRecordingSession = (sessionId, id = "inverter_home") =>
+  postJson(`${path(id)}/recording-sessions/stop`,
+    sessionId ? {session_id: sessionId} : {});
 export const diagnosticHistory = (id, kind, field, start, end, signal) => get(
   `${path(id)}/diagnostic-history?${new URLSearchParams({kind, field, start, end})}`, signal);
 export const auxiliarySnapshots = id => get(`${path(id)}/auxiliary/snapshots`);

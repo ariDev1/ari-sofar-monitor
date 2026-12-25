@@ -1,6 +1,7 @@
 """Loopback-only authenticated snapshot/on-demand read API for local owner."""
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import hmac
 import json
@@ -13,12 +14,73 @@ from ..gateway.security import load_owner_only_token
 from ..transport.channel import is_loopback_host
 from . import SERVICE_NAME, SNAPSHOT_CONTRACT, VERSION
 from .config import LocalApiConfig
+from .recorder import (
+    DEFAULT_HISTORY_LIMIT, HISTORY_CONTRACT, MAX_HISTORY_LIMIT,
+)
 
 MAX_REQUEST_BYTES = 4096
 
 
 def load_local_api_token(token_file: str | Path) -> str:
     return load_owner_only_token(token_file)
+
+
+def _history_time(value: str, name: str) -> str:
+    try:
+        text = value.strip()
+        # Raw '+' in an unescaped query string can decode as a space; ISO
+        # timestamps never contain spaces, so normalize only that case.
+        if " " in text:
+            text = text.replace(" ", "+")
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise ValueError(f"invalid {name} timestamp") from exc
+    if parsed.tzinfo is None:
+        raise ValueError(f"{name} timezone required")
+    return parsed.astimezone(timezone.utc).isoformat()
+
+
+def _history_query(parsed, query: dict[str, list[str]]) -> dict[str, Any]:
+    start = end = None
+    if "start" in query:
+        start = _history_time(query["start"][0], "start")
+    if "end" in query:
+        end = _history_time(query["end"][0], "end")
+    channels: list[str] = []
+    for key in ("channel", "channels"):
+        for raw_value in query.get(key, []):
+            for part in raw_value.split(","):
+                if part.strip() and part.strip() not in channels:
+                    channels.append(part.strip())
+    raw_limit = (query.get("limit") or [str(DEFAULT_HISTORY_LIMIT)])[0]
+    try:
+        limit = int(raw_limit)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("invalid limit") from exc
+    if not 1 <= limit <= MAX_HISTORY_LIMIT:
+        raise ValueError(f"limit must be 1..{MAX_HISTORY_LIMIT}")
+    after = None
+    if "after" in query:
+        try:
+            after = int(query["after"][0])
+        except (TypeError, ValueError) as exc:
+            raise ValueError("invalid after cursor") from exc
+        if after < 0:
+            raise ValueError("after must be non-negative")
+    include_raw_raw = (query.get("include_raw") or ["0"])[0].strip().lower()
+    if include_raw_raw not in ("0", "1", "false", "true", "no", "yes"):
+        raise ValueError("invalid include_raw")
+    include_raw = include_raw_raw in ("1", "true", "yes")
+    allowed = {"start", "end", "channel", "channels", "limit", "after",
+               "include_raw"}
+    unknown = sorted(set(query) - allowed)
+    if unknown:
+        raise ValueError("unsupported query field(s): " + ", ".join(unknown))
+    return {
+        "start": start, "end": end,
+        "channels": channels or None, "limit": limit,
+        "after": after, "include_raw": include_raw,
+    }
 
 
 class LocalApiError(ValueError):
@@ -98,6 +160,39 @@ class _LocalHandler(BaseHTTPRequestHandler):
                 "ownership": owner.ownership.status(),
             })
             return
+        if parsed.path == "/v1/history":
+            query = parse_qs(parsed.query, keep_blank_values=False)
+            try:
+                kwargs = _history_query(parsed, query)
+                result = owner.history(**kwargs)
+            except (TypeError, ValueError) as exc:
+                self._json(400, {"contract": HISTORY_CONTRACT,
+                                 "read_only": True,
+                                 "physical_write_capability": False,
+                                 "error": "invalid_history_query",
+                                 "message": str(exc)})
+                return
+            self._json(200, result)
+            return
+        if parsed.path == "/v1/sessions":
+            self._json(200, owner.recording_sessions())
+            return
+        if parsed.path.startswith("/v1/sessions/") and \
+                parsed.path.endswith("/history"):
+            session_id = parsed.path[len("/v1/sessions/"):-len("/history")]
+            query = parse_qs(parsed.query, keep_blank_values=False)
+            try:
+                kwargs = _history_query(parsed, query)
+                result = owner.recording_session_history(session_id, **kwargs)
+            except (TypeError, ValueError) as exc:
+                self._json(400, {"contract": HISTORY_CONTRACT,
+                                 "read_only": True,
+                                 "physical_write_capability": False,
+                                 "error": "invalid_session_query",
+                                 "message": str(exc)})
+                return
+            self._json(200, result)
+            return
         self._json(404, {"contract": SNAPSHOT_CONTRACT, "error": "not_found"})
 
     def do_POST(self):  # noqa: N802
@@ -108,10 +203,11 @@ class _LocalHandler(BaseHTTPRequestHandler):
             return
         parsed = urlparse(self.path)
         if parsed.path not in ("/v1/read", "/v1/ownership/acquire",
-                               "/v1/ownership/release"):
+                               "/v1/ownership/release",
+                               "/v1/sessions/start", "/v1/sessions/stop"):
             self._json(404, {"contract": SNAPSHOT_CONTRACT,
                              "error": "not_found",
-                             "message": "Only snapshot/read/ownership endpoints exist"})
+                             "message": "Only snapshot/read/ownership/session endpoints exist"})
             return
         try:
             length = int(self.headers.get("Content-Length", "0"))
@@ -131,6 +227,48 @@ class _LocalHandler(BaseHTTPRequestHandler):
                              "error": "invalid JSON"})
             return
         owner = self.server.owner  # type: ignore[attr-defined]
+        if parsed.path == "/v1/sessions/start":
+            allowed = {"channels", "duration_s", "quota_bytes", "label"}
+            if not isinstance(payload, dict) or set(payload) - allowed:
+                self._json(400, {"request_status": "failure",
+                                 "error_category": "invalid_request",
+                                 "error": "only channels/duration_s/quota_bytes/label are allowed"})
+                return
+            channels = payload.get("channels")
+            if channels is not None and (
+                    not isinstance(channels, list) or any(
+                        not isinstance(item, str) for item in channels)):
+                self._json(400, {"request_status": "failure",
+                                 "error_category": "invalid_request",
+                                 "error": "channels must be an array of channel names"})
+                return
+            try:
+                result = owner.start_recording_session(
+                    channels=channels, duration_s=payload.get("duration_s"),
+                    quota_bytes=payload.get("quota_bytes"),
+                    label=payload.get("label"))
+            except (TypeError, ValueError) as exc:
+                self._json(400, {"request_status": "failure",
+                                 "error_category": "invalid_session",
+                                 "error": str(exc)})
+                return
+            self._json(200, {"request_status": "success", **result})
+            return
+        if parsed.path == "/v1/sessions/stop":
+            if not isinstance(payload, dict) or set(payload) - {"session_id"}:
+                self._json(400, {"request_status": "failure",
+                                 "error_category": "invalid_request",
+                                 "error": "only session_id is allowed"})
+                return
+            try:
+                result = owner.stop_recording_session(payload.get("session_id"))
+            except (TypeError, ValueError) as exc:
+                self._json(409, {"request_status": "failure",
+                                 "error_category": "session_not_active",
+                                 "error": str(exc)})
+                return
+            self._json(200, {"request_status": "success", **result})
+            return
         if parsed.path in ("/v1/ownership/acquire", "/v1/ownership/release"):
             from .ownership import (CONTROL_MODES, OwnershipConflictError,
                                     OwnershipError)

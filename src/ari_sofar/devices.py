@@ -224,6 +224,10 @@ class Settings:
     meter_registry: str | None = None
     retention_hours: int | None = None
     system_log_max_size_mb: int = 50
+    # Rollback checkpoint: shared_snapshot ARI cycles are authoritative on
+    # Omarchy and are not mirrored into the Workstation measurement history by
+    # default. Set true only for the explicit legacy persistence rollback.
+    shared_snapshot_persist_history: bool = False
 
 
 def parse_system_log_max_size_mb(value) -> int:
@@ -742,6 +746,9 @@ def load_settings(path: str | Path) -> Settings:
     retention_hours = parse_retention_hours(data.get("retention_hours"))
     system_log_max_size_mb = parse_system_log_max_size_mb(
         data.get("system_log_max_size_mb", 50))
+    shared_snapshot_persist = _boolean(
+        data.get("shared_snapshot_persist_history", False),
+        "shared_snapshot_persist_history")
     return Settings(str(resolved_database),
                      str(resolve_config_path(config_path, catalogue_raw)),
                      tuple(d for d in devices if d.id not in unsafe),
@@ -750,7 +757,8 @@ def load_settings(path: str | Path) -> Settings:
                      str(resolve_config_path(config_path, meter_registry_raw))
                      if meter_registry_raw is not None else None,
                      retention_hours,
-                     system_log_max_size_mb)
+                     system_log_max_size_mb,
+                     shared_snapshot_persist)
 
 
 def get_device(settings: Settings, device_id: str) -> Device:

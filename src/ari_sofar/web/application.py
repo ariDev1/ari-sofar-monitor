@@ -713,7 +713,10 @@ class MonitorRuntime:
         task.add_done_callback(self.ems_tasks.discard)
 
     def _run(self, device):
-        store = Store(self.queries.path)
+        history_enabled = not (
+            getattr(device, "transport", None) == "shared_snapshot" and
+            not getattr(self.settings, "shared_snapshot_persist_history", False))
+        store = Store(self.queries.path, history_enabled=history_enabled)
         control = self.controls[device.id]
         self.record_system_event(
             event_type="worker_started", message=f"Acquisition worker started for {device.name}",
@@ -771,8 +774,36 @@ class MonitorRuntime:
                 metadata={"transport": getattr(device, "transport", None)})
 
     def storage_status(self, *, force=False):
-        return self.retention.stats(force=force,
-                                    devices=tuple(d.id for d in self.settings.devices))
+        result = self.retention.stats(
+            force=force, devices=tuple(d.id for d in self.settings.devices))
+        device = next((item for item in self.settings.devices
+                       if item.id == "inverter_home" and
+                       getattr(item, "transport", None) == "shared_snapshot"), None)
+        if device is not None:
+            from .snapshot_views import snapshot_client_for_device
+            client = None
+            try:
+                client = snapshot_client_for_device(device)
+                status = client.status()
+                result["ram_first"] = {
+                    "online": True,
+                    "mode": (status.get("recording") or {}).get("mode"),
+                    "recording": status.get("recording"),
+                    "sessions": (status.get("recording") or {}).get("sessions"),
+                }
+            except Exception as exc:
+                result["ram_first"] = {
+                    "online": False,
+                    "error": str(exc),
+                    "category": getattr(exc, "category", "snapshot_unavailable"),
+                }
+            finally:
+                if client is not None:
+                    try:
+                        client.close()
+                    except Exception:
+                        pass
+        return result
 
     def acquisition_status(self, device_id):
         control = self.controls.get(device_id)

@@ -2,13 +2,16 @@ import {series as querySeries, sample as querySample, cycle as queryCycle,
   energy as queryEnergy, diagnosticHistory as queryDiagnosticHistory,
   calculatedSample as queryCalculatedSample,
   extendedDiagnostics as queryExtendedDiagnostics,
-  controlEvents as queryControlEvents} from "./api.js";
+  controlEvents as queryControlEvents,
+  localHistory as queryLocalHistory} from "./api.js";
 import {formatValue} from "./formatting.js";
 import {electricalPresentation, applyElectricalValue, channelMarker}
   from "./color-semantics.js";
 import {FIELDS, GROUPS, PHASES, channelFor, seriesFor, isDiagnosticGroup,
   isCounterGroup, diagnosticField, seriesColor, fieldLabel,
-  isCalculatedHistoryChannel, isEstimatedHistoryChannel} from "./history-config.js";
+  isCalculatedHistoryChannel, isEstimatedHistoryChannel,
+  isPersistentHistoryGroup, persistentLocalChannels,
+  PERSISTENT_FIELD_LABELS} from "./history-config.js";
 import {isPanelCollapsed, isPanelContentHidden, isPanelFocused,
   isPanelHiddenByFocus, onPanelExpanded, onFocusChange, setPanelSummary} from "./workspace.js";
 import {rollingTrend, stepPath, monotonePath} from "./trend.js";
@@ -124,6 +127,8 @@ export const state = {
   counterInterpretations: new Map(), diagnosticError: null,
   controlEvents: [], controlEventsAt: 0, controlEventsDevice: null,
   availabilityController: null,
+  localError: null, localCoverage: null, localRetention: null,
+  localStorageInfo: null,
 };
 function layersText() {
   const counter = isCounterGroup(state.group);
@@ -183,7 +188,9 @@ function mode() {
   const group = GROUPS[state.group] || state.group;
   const where = state.group === "ac" ?
     (state.location === "pcc" ? " · PCC" : " · Inverter") : "";
-  const quantity = spec ? spec.label : `${fieldLabel(state.field)}(t)`;
+  const quantity = isPersistentHistoryGroup(state.group) ?
+    (PERSISTENT_FIELD_LABELS[state.field] || fieldLabel(state.field)) :
+    spec ? spec.label : `${fieldLabel(state.field)}(t)`;
   const running = state.pinned ? "selected" : state.paused ? "paused" :
     state.follow ? "live" : "historical";
   setPanelSummary("history", `${group}${where} · ${quantity} · ${running}`);
@@ -301,6 +308,9 @@ export function resetHistory(deviceId, definitions = [], loadAvailability = true
   state.diagnosticIntervals = new Map();
   state.counterInterpretations = new Map();
   state.diagnosticError = null;
+  state.localError = null; state.localCoverage = null;
+  state.localRetention = null; state.localStorageInfo = null;
+  updatePersistentMeta();
   element("history-group").value = state.group;
   element("history-location").value = state.location;
   element("sample-summary").textContent = "Select a stored point";
@@ -358,10 +368,18 @@ function updateControls() {
   fields.replaceChildren();
   for (const field of FIELDS[state.group]) {
     const spec = diagnostic ? diagnosticField(state.group, field) : null;
+    const persistent = isPersistentHistoryGroup(state.group);
+    const persistentSeriesInfo = persistent ?
+      seriesFor(state.group, state.location, field, state.available) : [];
     const button = document.createElement("button");
     button.type = "button";
-    button.textContent = spec ? spec.label : `${fieldLabel(field)}(t)`;
-    button.title = spec ? `${spec.label} · ${spec.kind} · stored diagnostic evidence` :
+    button.textContent = persistent ?
+      (PERSISTENT_FIELD_LABELS[field] || field) :
+      spec ? spec.label : `${fieldLabel(field)}(t)`;
+    button.title = persistent ?
+      `${PERSISTENT_FIELD_LABELS[field] || field} · persistent Omarchy history · ` +
+      persistentSeriesInfo.map(item => item.boundary).filter(Boolean).join("; ") :
+      spec ? `${spec.label} · ${spec.kind} · stored diagnostic evidence` :
       `${fieldLabel(field)}(t)`;
     button.dataset.field = field;
     button.disabled = diagnostic ? !diagnosticAvailable(field) :
@@ -375,8 +393,12 @@ function updateControls() {
   controls.replaceChildren();
   if (!diagnostic) {
     const available = seriesFor(state.group, state.location, state.field, state.available);
+    const persistent = isPersistentHistoryGroup(state.group);
     for (const phase of PHASES) {
       if (state.group === "battery" && phase !== "total") continue;
+      const persistentItem = persistent ?
+        available.find(s => s.phase === phase) : null;
+      if (persistent && !persistentItem) continue;
       const check = document.createElement("input");
       check.type = "checkbox"; check.checked = state.visible.has(phase);
       check.disabled = !available.some(s => s.phase === phase);
@@ -388,10 +410,15 @@ function updateControls() {
       });
       const l = document.createElement("label");
       l.dataset.series = phase;
-      l.append(check, document.createTextNode(
-         state.group === "pv" ? {l1: "PV1", l2: "PV2", l3: "—", total: "Total*"}[phase] :
-         state.group === "battery" ? (phase === "total" ? "Battery" : "—") :
-           phase === "total" ? "Total" : phase.toUpperCase()));
+      if (persistentItem) {
+        l.title = persistentItem.boundary || persistentItem.label || "";
+        l.append(check, document.createTextNode(persistentItem.label || phase.toUpperCase()));
+      } else {
+        l.append(check, document.createTextNode(
+           state.group === "pv" ? {l1: "PV1", l2: "PV2", l3: "—", total: "Total*"}[phase] :
+           state.group === "battery" ? (phase === "total" ? "Battery" : "—") :
+             phase === "total" ? "Total" : phase.toUpperCase()));
+      }
       controls.append(l);
     }
   }
@@ -400,6 +427,7 @@ function updateControls() {
   // discrete internal state have no energy section.
   // Counters are diagnostic-sourced but still use the summary area.
   element("energy-meta").hidden = measurementKind() === "diagnostic" ||
+    isPersistentHistoryGroup(state.group) ||
     state.group === "internal" ||
     (measurementKind() === "instantaneous" && state.field !== "P");
   state.series = seriesFor(state.group, state.location, state.field,
@@ -446,6 +474,9 @@ function changeContext(change) {
   state.failures = new Map(); state.counterInterpretations = new Map();
   state.controlEvents = []; state.controlEventsAt = 0;
   state.controlEventsDevice = null;
+  state.localError = null; state.localCoverage = null;
+  state.localRetention = null; state.localStorageInfo = null;
+  updatePersistentMeta();
   state.selectionGeneration++;
   state.selected = state.selectedEvidence = null; state.pinned = false;
   state.energyAt = 0; state.partial = false;
@@ -538,7 +569,285 @@ async function loadChannel(series, start, end, incremental, signal,
   return {samples: all.sort(ordered), partial: page.has_more, failures: page.failures};
 }
 
+function updatePersistentMeta() {
+  const meta = element("history-persistent-meta");
+  if (!meta) return;
+  if (!isPersistentHistoryGroup(state.group)) {
+    meta.hidden = true;
+    return;
+  }
+  meta.hidden = false;
+  const source = meta.querySelector("[data-persistent-source]");
+  const span = meta.querySelector("[data-persistent-span]");
+  const coverage = meta.querySelector("[data-persistent-coverage]");
+  const retention = meta.querySelector("[data-persistent-retention]");
+  if (source) {
+    source.textContent = state.localError ?
+      `Omarchy local SQLite · RAM-first + summaries · unavailable: ${state.localError}` :
+      "Omarchy local SQLite · RAM-first + summaries · independent of Workstation";
+    source.title = "Persistent Omarchy recorder read-only history; Workstation/Viewer outages do not interrupt Omarchy recording.";
+  }
+  if (span) {
+    span.textContent = state.localCoverage?.first && state.localCoverage?.last ?
+      `${utcLabel(state.localCoverage.first)} – ${utcLabel(state.localCoverage.last)}` : "—";
+  }
+  if (coverage) {
+    coverage.textContent = state.localCoverage ?
+      `${(state.localCoverage.coverage * 100).toFixed(1)}% of selected window · ` +
+      `${state.localCoverage.gaps} gap(s) · ${state.localCoverage.samples} samples` : "—";
+    coverage.title = "Coverage is calculated from consecutive stored samples of the primary plotted series; gaps above the recording cadence are reported, never filled.";
+  }
+  if (retention) {
+    const r = state.localRetention || {};
+    const s = state.localStorageInfo || {};
+    const pieces = [];
+    if (r.retention_hours != null)
+      pieces.push(`${r.retention_hours} h / ${Number(r.max_rows || 0).toLocaleString("en-GB")} rows`);
+    if (r.prune_interval_s != null) pieces.push(`prune ${r.prune_interval_s} s`);
+    if (r.mode) pieces.push(`mode ${r.mode}`);
+    if (r.summary_retention_days != null) pieces.push(`summaries ${r.summary_retention_days} d`);
+    if (s.measurement_rows != null) pieces.push(`${Number(s.measurement_rows).toLocaleString("en-GB")} stored rows`);
+    if (s.db_bytes != null) pieces.push(`${(Number(s.db_bytes) / 1048576).toFixed(1)} MiB DB`);
+    retention.textContent = pieces.length ? pieces.join(" · ") : "—";
+    retention.title = "Configured Omarchy retention bounds and current RAM/summary storage; detailed history is the 15-minute RAM ring, longer spans use compact minute/hour/day summaries.";
+  }
+}
+function localRecordedAt(sample) {
+  return sample?.recorded_at || sample?.response_received_at || sample?.observed_at || null;
+}
+function localRawSample(channel, raw) {
+  const unit = channel === "bms_realtime_capacity" ? "raw" : raw.unit;
+  const recordedAt = localRecordedAt(raw);
+  return {
+    ...raw,
+    device_id: state.deviceId,
+    name: channel,
+    series_id: channel,
+    cycle_id: raw.sequence,
+    block_id: raw.block_name || channel,
+    // Persistent history is plotted at the Omarchy snapshot recording time so
+    // every recorded field shares a coherent x-axis; the original block
+    // request/response timestamps remain preserved for inspection.
+    original_request_started_at: raw.request_started_at || null,
+    original_response_received_at: raw.response_received_at || null,
+    response_received_at: recordedAt,
+    observed_at: recordedAt,
+    recorded_at: recordedAt,
+    original_unit: raw.unit,
+    recorder_source: raw.source,
+    source: "local_acquisition_history",
+    unit,
+    display_unit: unit,
+  };
+}
+function usableLocalRaw(sample) {
+  return sample && sample.fresh === true && sample.outcome === "success" &&
+    sample.value != null && Number.isFinite(Number(sample.value));
+}
+function pairedLocalSeries(rawByChannel, channelA, channelB, build) {
+  const first = rawByChannel.get(channelA) || [];
+  const second = rawByChannel.get(channelB) || [];
+  const bySequenceA = new Map();
+  const bySequenceB = new Map();
+  for (const sample of first)
+    if (usableLocalRaw(sample) && sample.sequence != null)
+      bySequenceA.set(String(sample.sequence), sample);
+  for (const sample of second)
+    if (usableLocalRaw(sample) && sample.sequence != null)
+      bySequenceB.set(String(sample.sequence), sample);
+  const sequences = [...bySequenceA.keys()].filter(key => bySequenceB.has(key))
+    .sort((a, b) => (Number(a) || 0) - (Number(b) || 0));
+  return sequences.map(sequence =>
+    build(bySequenceA.get(sequence), bySequenceB.get(sequence), sequence));
+}
+function deriveLocalSeries(channel, rawByChannel) {
+  const base = {
+    device_id: state.deviceId,
+    series_id: channel,
+    name: channel,
+    block_id: "derived_local",
+    measurement_id: null,
+    source: "local_acquisition_history",
+    derived_local: true,
+    calculated: true,
+    semantic_status: "calculated",
+  };
+  if (channel === "derived_soc_difference") {
+    return pairedLocalSeries(rawByChannel, "battery1_soc", "bms_soc",
+      (inverter, bms, sequence) => {
+        const recordedAt = localRecordedAt(bms) || localRecordedAt(inverter);
+        return {
+          ...base,
+          cycle_id: sequence,
+          recorded_at: recordedAt,
+          observed_at: recordedAt,
+          response_received_at: recordedAt,
+          value: Number(bms.value) - Number(inverter.value),
+          unit: "pp", display_unit: "pp",
+          formula: "bms_soc − battery1_soc",
+          assumption: "Same Omarchy recording snapshot; inverter and BMS SOC definitions/scales are not independently validated",
+          source_location: "Same snapshot inverter battery SOC 0x0608 and BMS pack SOC 0x9012",
+          boundary: "Boundary-crossing calculated difference; not calibrated SOC agreement",
+          sources: [
+            {name: "battery1_soc", value: inverter.value, unit: inverter.unit,
+             measurement_id: inverter.measurement_id, recorded_at: localRecordedAt(inverter)},
+            {name: "bms_soc", value: bms.value, unit: bms.unit,
+             measurement_id: bms.measurement_id, recorded_at: localRecordedAt(bms)},
+          ],
+        };
+      });
+  }
+  if (channel === "derived_bms_power_candidate") {
+    return pairedLocalSeries(rawByChannel, "bms_total_voltage", "bms_total_current",
+      (voltage, current, sequence) => {
+        const recordedAt = localRecordedAt(current) || localRecordedAt(voltage);
+        return {
+          ...base,
+          cycle_id: sequence,
+          recorded_at: recordedAt,
+          observed_at: recordedAt,
+          response_received_at: recordedAt,
+          value: Number(voltage.value) * Number(current.value),
+          unit: "W", display_unit: "W",
+          estimated: true, calculation_origin: "estimated",
+          source_qualified: true, validation_status: "documented_unverified",
+          formula: "bms_total_voltage × bms_total_current",
+          assumption: "Display candidate from unverified BMS voltage/current scales and unresolved BMS current sign/measurement point; not a BMS power measurement",
+          source_location: "BMS pack telemetry 0x900E/8 (0x900F voltage, 0x9010 current)",
+          boundary: "Derived candidate; no BMS power register is recorded",
+          sources: [
+            {name: "bms_total_voltage", value: voltage.value, unit: voltage.unit,
+             measurement_id: voltage.measurement_id, recorded_at: localRecordedAt(voltage)},
+            {name: "bms_total_current", value: current.value, unit: current.unit,
+             measurement_id: current.measurement_id, recorded_at: localRecordedAt(current)},
+          ],
+        };
+      });
+  }
+  return [];
+}
+async function loadPersistentHistory(field, start, end, signal) {
+  const channels = persistentLocalChannels(field);
+  let after = null;
+  let retention = null, storage = null, hasMore = false;
+  const collected = new Map();
+  for (let page = 0; page < 12; page += 1) {
+    const payload = await queryLocalHistory(state.deviceId, {
+      start, end, channels, limit: 2000, after, includeRaw: true,
+    }, signal);
+    retention = retention || payload.retention || null;
+    storage = storage || payload.storage || null;
+    for (const sample of payload.samples || []) {
+      const key = sample.measurement_id ?? `${sample.sequence}:${localRecordedAt(sample)}`;
+      if (!collected.has(sample.name)) collected.set(sample.name, new Map());
+      collected.get(sample.name).set(key, sample);
+    }
+    hasMore = Boolean(payload.has_more);
+    if (!hasMore || payload.next_after == null) break;
+    if (payload.next_after === after) break;
+    after = payload.next_after;
+  }
+  const rawByChannel = new Map();
+  for (const [channel, entries] of collected) {
+    rawByChannel.set(channel, [...entries.values()].sort((a, b) =>
+      String(localRecordedAt(a)).localeCompare(String(localRecordedAt(b))) ||
+      (a.measurement_id || 0) - (b.measurement_id || 0)));
+  }
+  return {rawByChannel, retention, storage, hasMore};
+}
+async function refreshPersistentHistory(force = false) {
+  if (!state.deviceId || (state.paused && !force) || !state.series.length) return;
+  if (!force && (state.controller || isPanelContentHidden("history") ||
+                 document.visibilityState === "hidden" ||
+                 Date.now() - state.lastRefreshAt < 4000)) return;
+  invalidate();
+  const generation = state.generation, deviceId = state.deviceId;
+  const controller = new AbortController();
+  state.controller = controller;
+  state.lastRefreshAt = Date.now();
+  const end = state.follow ? new Date() : new Date(state.end);
+  const start = new Date(end.getTime() - Number(element("history-window").value) * 1000);
+  const startISO = start.toISOString(), endISO = end.toISOString();
+  try {
+    const loaded = await loadPersistentHistory(state.field, startISO, endISO,
+      controller.signal);
+    if (generation !== state.generation || deviceId !== state.deviceId) return;
+    const pages = new Map();
+    for (const series of state.series) {
+      const samples = series.channel.startsWith("derived_") ?
+        deriveLocalSeries(series.channel, loaded.rawByChannel) :
+        (loaded.rawByChannel.get(series.channel) || [])
+          .map(raw => localRawSample(series.channel, raw));
+      pages.set(series.channel, samples);
+    }
+    state.pages = pages;
+    state.failures = new Map();
+    state.samples = state.series.flatMap(series =>
+      (pages.get(series.channel) || []).map(item => ({
+        ...item, phase: series.phase, series_id: series.channel}))).sort(ordered);
+    state.partial = loaded.hasMore;
+    state.end = endISO;
+    state.localError = null;
+    state.localRetention = loaded.retention;
+    state.localStorageInfo = loaded.storage;
+    const primarySeries = state.series[0] || null;
+    const primary = primarySeries ? (pages.get(primarySeries.channel) || []) : [];
+    const times = primary.map(item => Date.parse(localRecordedAt(item)))
+      .filter(Number.isFinite).sort((a, b) => a - b);
+    const gapMs = seriesGapSeconds(primarySeries || {}) * 1000;
+    let coveredMs = 0, gaps = 0;
+    for (let index = 1; index < times.length; index += 1) {
+      const dt = times[index] - times[index - 1];
+      if (dt > gapMs) gaps += 1;
+      else if (dt > 0) coveredMs += dt;
+    }
+    state.localCoverage = times.length ? {
+      first: new Date(times[0]).toISOString(),
+      last: new Date(times.at(-1)).toISOString(),
+      coverage: Math.min(1, coveredMs / Math.max(1, end - start)),
+      gaps, samples: primary.length,
+    } : {first: null, last: null, coverage: 0, gaps: 0, samples: 0};
+    updatePersistentMeta();
+    const visible = state.samples.filter(sample => state.visible.has(sample.phase));
+    element("history-count").textContent = `${visible.length}${state.partial ? "+" : ""}`;
+    element("history-count").title = `${visible.length} individual stored points across visible persistent Omarchy series${state.partial ?
+      "; additional stored points outside this page" : ""}; not acquisition cycles`;
+    const last = state.samples.at(-1);
+    element("history-last").textContent = utcLabel(last && timestamp(last));
+    element("history-last").title = (last && timestamp(last)) || "—";
+    const autoSelectDue = Date.now() - (state.lastAutoSelectAt || 0) >= 4000;
+    if (!state.pinned && state.follow && !state.paused && visible.length &&
+        autoSelectDue &&
+        (!state.selected || identity(visible.at(-1)) !== identity(state.selected) ||
+         !state.selectedEvidence)) {
+      state.lastAutoSelectAt = Date.now();
+      select(visible.at(-1), false).catch(console.error);
+    }
+    renderPlot();
+  } catch (error) {
+    if (error.name === "AbortError") return;
+    if (generation !== state.generation || deviceId !== state.deviceId) return;
+    state.localError = (error.message || "unavailable").slice(0, 160);
+    state.localCoverage = null;
+    state.pages = new Map();
+    state.samples = [];
+    state.failures = new Map();
+    state.partial = false;
+    state.end = endISO;
+    updatePersistentMeta();
+    element("history-count").textContent = "0";
+    element("history-last").textContent = "—";
+    renderPlot();
+  } finally {
+    if (state.controller === controller) state.controller = null;
+  }
+}
+
 export async function refreshHistory(force = false) {
+  if (isPersistentHistoryGroup(state.group)) {
+    await refreshPersistentHistory(force);
+    return;
+  }
   if (!state.deviceId || (state.paused && !force) || !state.series.length) return;
   if (!force && (state.controller || isPanelContentHidden("history") ||
                  document.visibilityState === "hidden" ||
@@ -705,7 +1014,8 @@ function renderCounterSummary() {
   target.append(table);
 }
 async function refreshEnergy(force = false) {
-  if (isDiagnosticGroup(state.group) || isCounterGroup(state.group)) {
+  if (isPersistentHistoryGroup(state.group) ||
+      isDiagnosticGroup(state.group) || isCounterGroup(state.group)) {
     element("energy-summary").textContent = "—";
     return;
   }
@@ -743,10 +1053,16 @@ function seriesGapSeconds(series) {
     const interval = state.diagnosticIntervals.get(series.kind) || 300;
     return Math.max(10, interval * 2.5);
   }
+  if (isPersistentHistoryGroup(state.group)) {
+    if (series.channel?.startsWith("integrated_")) return 130;
+    return Math.max(2.5, state.pollInterval * 2.5);
+  }
   return Math.max(2, state.pollInterval * 2);
 }
 function groupTitle() {
   if (isDiagnosticGroup(state.group)) return specFor()?.label || state.field;
+  if (isPersistentHistoryGroup(state.group))
+    return `${PERSISTENT_FIELD_LABELS[state.field] || state.field} · Persistent Omarchy (ARI)`;
   return `${fieldLabel(state.field)}(t) · ${
     state.group === "ac" ? state.location === "pcc" ? "Grid (PCC)" : "Inverter AC" :
       state.group === "pv" ? "DC input" :
@@ -790,6 +1106,7 @@ export function renderPlot() {
   svg.dataset.viewWidth = String(dims.width);
   svg.dataset.viewHeight = String(dims.height);
   const diagnostic = isDiagnosticGroup(state.group);
+  const persistent = isPersistentHistoryGroup(state.group);
   const counter = isCounterGroup(state.group);
   const kind = measurementKind();
   const trendActive = state.layerTrend && !counter && kind !== "state";
@@ -798,7 +1115,8 @@ export function renderPlot() {
     state.samples.filter(s => state.visible.has(s.phase));
   const spec = specFor();
   const unit = incrementMode ? `${spec?.unit || "kWh"} increment` :
-    (visible[0]?.display_unit || visible[0]?.unit || spec?.unit || "—");
+    (visible[0]?.display_unit || visible[0]?.unit || spec?.unit ||
+      state.series[0]?.unit || "—");
   const counterData = counter ? counterPoints() : [];
   const backendCounter = counter ? counterIntervalEntries() : null;
   const incrementData = incrementMode && backendCounter ?
@@ -809,7 +1127,8 @@ export function renderPlot() {
       value: s.value, sample: s})));
   const values = plotted.map(p => p.value);
   const signed = !counter && (state.field === "P" || state.field === "Q" ||
-    state.field === "PF" || (state.group === "battery" && state.field === "I"));
+    state.field === "PF" || (state.group === "battery" && state.field === "I") ||
+    (persistent && ["I", "P", "DSOC", "ENET"].includes(state.field)));
   let minimum, maximum;
   if (signed) {
     minimum = -Math.max(1, ...values.map(Math.abs));
@@ -918,7 +1237,8 @@ export function renderPlot() {
   const diagnosticPower = state.group === "ac" && state.field === "P" &&
     state.samples.some(s => s.capability_status === "unsupported");
   element("chart-scale").textContent = `${unit} · ${signed ? "Signed" : "Observed"} · ` +
-    layersText() + (state.partial ? " · More samples available" : "") +
+    layersText() + (persistent ? " · Omarchy persistent SQLite/RAM-first summaries" : "") +
+    (state.partial ? " · More samples available" : "") +
     (diagnosticPower ? " · † diagnostic source (mask-unsupported phase P)" : "") +
     (state.field === "PF" && values.some(v => Math.abs(v) > 1) ?
       " · |PF| > 1 unexpected, unchanged" : "");
@@ -944,9 +1264,12 @@ export function renderPlot() {
   for (const s of state.series.filter(s => state.visible.has(s.phase) || diagnostic)) {
     const segment = document.createElement("span");
     segment.style.color = seriesColor(state.group, state.field, s.phase, s.channel);
-    segment.dataset.marker = channelMarker(s.phase, state.group);
+    segment.dataset.marker = s.marker || channelMarker(s.phase, state.group);
     segment.dataset.series = s.phase;
-    const baseLabel = diagnostic ? (spec?.label || s.channel) :
+    if (s.dashed) segment.dataset.dashed = "true";
+    if (s.kind) segment.dataset.seriesKind = s.kind;
+    const baseLabel = persistent ? (s.label || s.channel) :
+      diagnostic ? (spec?.label || s.channel) :
       state.group === "pv" ? {l1: "PV1", l2: "PV2", total: "Total"}[s.phase] :
       state.group === "battery" ? "Battery" :
       state.group === "internal" ? "Internal" : s.phase.toUpperCase();
@@ -974,9 +1297,12 @@ export function renderPlot() {
       electricalPresentation(s.channel, seriesSample.value, seriesSample, {
         valueText: "value",
       }).direction : null;
-    segment.title = `${s.channel} · ${diagnostic ? "stored diagnostic evidence" :
+    segment.title = `${s.channel} · ${persistent ?
+      "persistent Omarchy recorded history" :
+      diagnostic ? "stored diagnostic evidence" :
       s.channel.includes("candidate") ? "provisional definition" : "exact stored channel"}${unsupported ?
         " · † mask-unsupported phase active power; not physically validated; excluded from energy integration" : ""}${
+        persistent && s.boundary ? ` · ${s.boundary}` : ""}${
         directionInfo?.qualification ? ` · ${directionInfo.qualification}` : ""}${
         seriesInfo.description ? ` · ${seriesInfo.description}` : ""}`;
     legend.append(segment);
@@ -1009,8 +1335,11 @@ export function renderPlot() {
           (trendActive ? " is-secondary" : ""),
         stroke: seriesColor(state.group, state.field, s.phase, s.channel), fill: "none", "data-series": s.channel,
         "data-diagnostic": diagnosticLine ? "true" : "false",
+        "data-series-kind": s.kind || "",
+        "data-dashed": s.dashed ? "true" : "false",
         "data-segments": geometry.segments});
       if (diagnosticLine) path.setAttribute("stroke-dasharray", "3 3");
+      else if (s.dashed) path.setAttribute("stroke-dasharray", "5 3");
       path.setAttribute("aria-label", `${s.phase} step/hold trace of ` +
         `${counter && incrementMode ? "derived counter increments" : "stored samples"}; ` +
         `${geometry.segments} segment(s), broken at missing data`);
@@ -1052,9 +1381,11 @@ export function renderPlot() {
         const path = node("path", {d: geometry.d, class: "history-trend",
           stroke: seriesColor(state.group, state.field, s.phase, s.channel), fill: "none", "data-series": s.channel,
           "data-diagnostic": diagnosticLine ? "true" : "false",
+          "data-series-kind": s.kind || "",
           "data-interpolation": "monotone",
           "data-window": state.trendWindow, "data-method": state.trendMethod});
         if (diagnosticLine) path.setAttribute("stroke-dasharray", "3 3");
+        else if (s.dashed) path.setAttribute("stroke-dasharray", "4 3");
         path.setAttribute("aria-label", `${s.phase} derived ${state.trendMethod} trend ` +
           `over ${state.trendWindow} s; not a measurement`);
         svg.append(path);
@@ -1073,7 +1404,7 @@ export function renderPlot() {
           identity({...sample, series_id: s.channel}) === identity(state.selected);
         const baseRadius = {l1: 2.7, l2: 3, l3: 3.5, total: 2.5}[s.phase];
         const sampleInfo = measurementIndicator(sample || seriesMeta);
-        const markerName = channelMarker(s.phase, state.group);
+        const markerName = s.marker || channelMarker(s.phase, state.group);
         const radius = selected ? (trendActive ? 5.5 : 5) :
           trendActive ? baseRadius * .62 : baseRadius;
         const seriesFill = seriesColor(state.group, state.field, s.phase, s.channel);
@@ -1156,6 +1487,11 @@ export function renderPlot() {
       dims.plotTop + dims.plotHeight / 2,
       `Stored diagnostic history unavailable · ${state.diagnosticError}`,
       "middle", "history-unavailable");
+  else if (persistent && state.localError && !visible.length)
+    label(svg, dims.plotLeft + dims.plotWidth / 2,
+      dims.plotTop + dims.plotHeight / 2,
+      `Persistent Omarchy history unavailable · ${state.localError}`,
+      "middle", "history-unavailable");
   else if (!visible.length && !counter)
     label(svg, dims.plotLeft + dims.plotWidth / 2,
       dims.plotTop + dims.plotHeight / 2,
@@ -1211,6 +1547,88 @@ function setupHistoryResize() {
   }
   window.addEventListener("resize", scheduleHistoryResize);
 }
+function renderLocalSelection(pinned) {
+  const persistent = isPersistentHistoryGroup(state.group);
+  const fieldText = persistent ?
+    (PERSISTENT_FIELD_LABELS[state.field] || state.field) : state.field;
+  const info = measurementIndicator(pinned, {valueText: `${pinned.value} ${pinned.unit}`});
+  const summary = element("sample-summary");
+  summary.replaceChildren();
+  const add = (title, value) => {
+    const span = document.createElement("span");
+    span.appendChild(document.createTextNode(`${title}: `));
+    const strong = document.createElement("strong");
+    strong.className = "sample-value";
+    strong.textContent = String(value);
+    span.append(strong);
+    summary.append(span);
+  };
+  const measurementSpan = document.createElement("span");
+  measurementSpan.append(document.createTextNode("Measurement: "));
+  const strong = document.createElement("strong");
+  strong.className = "sample-value";
+  strong.textContent = `${formatValue(pinned.value, pinned.name, pinned.unit)} ${pinned.unit}`;
+  measurementSpan.append(strong);
+  if (info.symbols) {
+    const indicator = document.createElement("sup");
+    indicator.className = "measurement-indicator";
+    measurementSpan.append(indicator);
+    applyMeasurementIndicator(measurementSpan, pinned, {
+      indicator, info, prefix: measurementSpan.textContent});
+  }
+  summary.append(measurementSpan);
+  add("Recorded timestamp (UTC)", localRecordedAt(pinned));
+  add("Source block response (UTC)", pinned.original_response_received_at ||
+    (pinned.derived_local ? "same paired snapshot" : pinned.response_received_at || "—"));
+  add("Channel", pinned.series_id || pinned.name);
+  add("Snapshot sequence", pinned.sequence ?? pinned.cycle_id ?? "—");
+  add("Quality / outcome", `${pinned.quality || "—"} / ${pinned.outcome || "—"}`);
+  add("Fresh", pinned.fresh === true ? "yes" : "no");
+  add("Field", fieldText);
+  const details = element("sample-details");
+  details.replaceChildren();
+  renderDetails(details, {
+    "Recording source": "Persistent Omarchy local acquisition SQLite (read-only) · RAM-first 15 min + compact summaries",
+    "Measurement origin": info.originLabel,
+    "Qualification": info.qualificationText || "None",
+    "Formula": info.formula || "—",
+    "Assumption": info.assumption || "—",
+    "Source location": info.sourceLocation || "—",
+    "Boundary": pinned.boundary || "—",
+    "Source measurements": info.sourceText || "—",
+    "Device": pinned.device_id,
+    "Channel": pinned.series_id || pinned.name,
+    "Value": `${pinned.value} ${pinned.unit}`,
+    "Unit": pinned.unit,
+    "Original recorder unit": pinned.original_unit || pinned.unit,
+    "Recorded (UTC)": localRecordedAt(pinned),
+    "Source block request (UTC)": pinned.original_request_started_at ||
+      pinned.request_started_at || "—",
+    "Source block response (UTC)": pinned.original_response_received_at ||
+      (pinned.derived_local ? "same paired snapshot" : pinned.response_received_at || "—"),
+    "Snapshot sequence": pinned.sequence ?? "—",
+    "Block": pinned.block_name || pinned.block_id || "—",
+    "Measurement ID": pinned.measurement_id ?? "—",
+    "Quality": pinned.quality || "—",
+    "Outcome": pinned.outcome || "—",
+    "Fresh": pinned.fresh === true ? "yes" : "no",
+    "Error category": pinned.error_category || "—",
+    "Error": pinned.error || "—",
+    "Semantic status": pinned.semantic_status || "—",
+    "Sign status": pinned.sign_status || "—",
+    "Catalogue": pinned.catalogue_id ?
+      `${pinned.catalogue_id}@${pinned.catalogue_version}` : "—",
+    "Decoder": pinned.decoder_version || "—",
+    "Recorder source": pinned.recorder_source || pinned.source || "—",
+    "Original words": pinned.raw_words == null ? "—" : JSON.stringify(pinned.raw_words),
+    "Series ID": identity(pinned),
+    "Coverage": state.localCoverage ?
+      `${(state.localCoverage.coverage * 100).toFixed(1)}% selected window · ${state.localCoverage.gaps} gap(s)` : "—",
+  });
+  state.selectedEvidence = {selected: pinned, local_history: true,
+    coverage: state.localCoverage, retention: state.localRetention};
+}
+
 export async function select(item, pin = true) {
   if (!item) return;
   const pinned = {...item};
@@ -1220,6 +1638,11 @@ export async function select(item, pin = true) {
   clearCopyFeedback();
   mode();
   renderPlot();
+  if (pinned.source === "local_acquisition_history" ||
+      pinned.source === "local_acquisition_integration") {
+    renderLocalSelection(pinned);
+    return;
+  }
   if (pinned.source === "diagnostic") {
     renderDiagnosticSelection(pinned);
     return;

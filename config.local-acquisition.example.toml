@@ -29,6 +29,26 @@ snapshot_max_age_s = 3.0
 ownership_ttl_s = 30.0
 state_dir = "/var/lib/ari-sofar-local-acquisition"
 
+# Default RAM-first storage: 15-minute decoded history in RAM, continuous
+# energy integration in RAM and compact minute/hour/day summaries written by a
+# background writer. Detailed sessions are explicit, channel-selective,
+# time-limited and quota-bounded. `mode = "legacy"` (or legacy_continuous =
+# true) is the rollback checkpoint to the previous continuous SQLite recorder.
+[recording]
+enabled = true
+mode = "summaries"
+history_seconds = 900.0
+minute_retention_days = 7
+hour_retention_days = 730
+day_retention_days = 3650
+energy_checkpoint_interval_s = 60.0
+session_max_duration_s = 3600.0
+session_max_bytes = 67108864
+# Legacy continuous recorder rollback bounds (only used when mode = "legacy").
+retention_hours = 48.0
+max_rows = 4000000
+prune_interval_s = 60.0
+
 [gateway]
 address = "127.0.0.1"
 port = 8080

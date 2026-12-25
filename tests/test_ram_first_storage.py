@@ -1,0 +1,431 @@
+"""Focused RAM-first storage architecture tests (synthetic/offline only)."""
+from __future__ import annotations
+
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone
+import json
+from pathlib import Path
+import time
+
+import pytest
+
+from ari_sofar.acquisition import acquire_cycle
+from ari_sofar.catalogue import load_catalogue
+from ari_sofar.devices import Device, load_settings
+from ari_sofar.local_acquisition.config import load_local_acquisition_config
+from ari_sofar.local_acquisition.recorder import HISTORY_CONTRACT
+from ari_sofar.storage import Store
+from ari_sofar.transport.shared_snapshot import SharedSnapshotTransport
+
+# Reuse the deterministic offline fixtures from the shared acquisition suite.
+from test_shared_acquisition import (
+    FakeClock, FakeReadTransport, ROOT, _owner, _write_local_config,
+)
+
+ROOT_PATH = Path(__file__).parents[1]
+
+
+def _advance_cycle(owner, clock, seconds=1.0):
+    clock.advance(seconds)
+    return owner.run_cycle()
+
+
+def test_default_mode_is_ram_first_and_legacy_is_explicit_rollback(tmp_path):
+    path = _write_local_config(tmp_path)
+    config = load_local_acquisition_config(path)
+    assert config.recording.mode == "summaries"
+    public = config.public_dict()["recording"]
+    assert public["legacy_continuous"] is False
+    assert public["history_seconds"] == 900.0
+    assert public["additional_modbus_requests"] is False
+    # Explicit legacy rollback checkpoint still parses.
+    legacy = tmp_path / "legacy.toml"
+    legacy.write_text(path.read_text() + "\n[recording]\nlegacy_continuous = true\n")
+    configured = load_local_acquisition_config(legacy)
+    assert configured.recording.mode == "legacy"
+    assert configured.public_dict()["recording"]["legacy_continuous"] is True
+
+
+def test_ram_ring_energy_summaries_events_and_no_continuous_db(tmp_path):
+    clock = FakeClock()
+    transport = FakeReadTransport()
+    owner, _ = _owner(tmp_path, transport, clock)
+    try:
+        # No legacy continuous recorder file is created in the default mode.
+        assert owner.recorder is None
+        assert owner.runtime is not None
+        assert not (tmp_path / "state" / "measurements.sqlite3").exists()
+        owner.run_cycle()
+        # 1 Hz cycles integrate energy; the cycle at t=60s finalizes one minute.
+        for _ in range(60):
+            _advance_cycle(owner, clock, 1.0)
+        owner.runtime.flush(timeout=3.0)
+        history = owner.history(
+            start=clock.base.isoformat(),
+            end=(clock.base + timedelta(seconds=700)).isoformat(),
+            channels=["battery1_power", "integrated_battery_charge_wh",
+                      "battery1_soc"],
+            limit=100)
+        assert history["contract"] == HISTORY_CONTRACT
+        assert history["read_only"] is True
+        # Energy was integrated continuously in RAM and persisted as minute summary.
+        assert owner.runtime.energy.counters["integrated_battery_charge_wh"]["value_wh"] > 0
+        status = owner.status()["recording"]
+        assert status["mode"] == "summaries"
+        assert status["ram_history"]["measurement_rows"] > 0
+        assert (tmp_path / "state" / "summaries.sqlite3").is_file()
+        # Compact summary storage exists, while no cycles/measurement history was
+        # written to the legacy recorder.
+        assert status["summaries"]["counts"]["minute"] > 0
+        assert status["summaries"]["counts"]["hour"] > 0
+        assert status["summaries"]["counts"]["day"] > 0
+        assert not (tmp_path / "state" / "measurements.sqlite3").exists()
+        # Protection/control raw state is persisted only on change/observation.
+        assert (tmp_path / "state" / "protection_state.json").is_file()
+        # Change-based events: same cycle produces no state_or_protection event;
+        # a real operating-mode word change produces one.
+        event_count = len(owner.events(limit=200)["events"])
+        _advance_cycle(owner, clock, 1.0)
+        owner.runtime.flush(timeout=2.0)
+        assert len(owner.events(limit=200)["events"]) == event_count
+        transport.words[0x1110] = 4
+        _advance_cycle(owner, clock, 6.0)
+        owner.runtime.flush(timeout=2.0)
+        events = owner.events(limit=200)["events"]
+        assert any(item["event"] == "state_or_protection_changed" and
+                   item["details"].get("block") == "energy_storage_mode"
+                   for item in events)
+    finally:
+        owner.close()
+
+
+def test_energy_integration_breaks_on_gap_and_summary_has_coverage(tmp_path):
+    clock = FakeClock()
+    transport = FakeReadTransport()
+    owner, _ = _owner(tmp_path, transport, clock)
+    try:
+        owner.run_cycle()
+        _advance_cycle(owner, clock, 10.0)  # > 5s gap: must not bridge
+        after_gap = owner.runtime.energy.counters["integrated_battery_charge_wh"]["value_wh"]
+        assert after_gap == pytest.approx(0.0)
+        # Advance into the next minute so the observed minute is finalized.
+        _advance_cycle(owner, clock, 50.0)
+        owner.runtime.flush(timeout=2.0)
+        status = owner.runtime.store.status()
+        assert status["counts"]["minute"] > 0
+        summary = owner.runtime.store.query(
+            start=clock.base, end=clock.base + timedelta(seconds=60),
+            channels=["integrated_battery_charge_wh"], limit=10, after=None)
+        assert summary["samples"]
+        sample = summary["samples"][0]
+        assert sample["quality"].startswith("summary_")
+        assert sample["gap_count"] >= 1
+        assert sample["covered_seconds"] >= 0
+    finally:
+        owner.close()
+
+
+def test_operator_session_is_channel_selective_bounded_and_authenticated(tmp_path):
+    from ari_sofar.local_acquisition.api import LocalAcquisitionApi
+    import urllib.error
+    import urllib.request
+
+    clock = FakeClock()
+    transport = FakeReadTransport()
+    owner, _ = _owner(tmp_path, transport, clock)
+    api = LocalAcquisitionApi(replace(owner.config.api, port=0), owner).start()
+    token = (tmp_path / "api.token").read_text()
+    base = f"http://127.0.0.1:{api.port}"
+
+    def call(path, method="GET", body=None, auth=True):
+        data = None if body is None else json.dumps(body).encode()
+        req = urllib.request.Request(
+            base + path, data=data, method=method,
+            headers={"Content-Type": "application/json"})
+        if auth:
+            req.add_header("Authorization", f"Bearer {token}")
+        try:
+            with urllib.request.urlopen(req, timeout=4) as response:
+                return response.status, json.loads(response.read())
+        except urllib.error.HTTPError as exc:
+            return exc.code, json.loads(exc.read())
+
+    try:
+        owner.run_cycle()
+        status, _ = call("/v1/sessions", auth=False)
+        assert status == 401
+        status, sessions = call("/v1/sessions")
+        assert status == 200 and sessions["recording"] is False
+        available = sessions["available_channels"]
+        assert "battery1_power" in available and "bms_soc" in available
+        # Invalid channel and over-limit duration are rejected.
+        status, error = call("/v1/sessions/start", "POST", {
+            "channels": ["not_a_channel"], "duration_s": 10}, auth=True)
+        assert status == 400
+        status, error = call("/v1/sessions/start", "POST", {
+            "channels": ["battery1_power"], "duration_s": 999999}, auth=True)
+        assert status == 400
+        calls_before = len(transport.calls)
+        status, started = call("/v1/sessions/start", "POST", {
+            "channels": ["battery1_power", "integrated_battery_charge_wh"],
+            "duration_s": 5, "quota_bytes": 1048576,
+            "label": "battery investigation"}, auth=True)
+        assert status == 200 and started["status"] == "active"
+        assert started["channels"] == ["battery1_power",
+                                       "integrated_battery_charge_wh"]
+        # No extra Modbus requests; capture consumes existing snapshots only.
+        assert len(transport.calls) == calls_before
+        assert call("/v1/sessions/start", "POST", {
+            "channels": ["battery1_power"]}, auth=True)[0] == 400
+        _advance_cycle(owner, clock, 1.0)
+        owner.runtime.flush(timeout=3.0)
+        session_id = started["session_id"]
+        history = owner.recording_session_history(
+            session_id, start=clock.base.isoformat(),
+            end=(clock.base + timedelta(seconds=10)).isoformat(), limit=100)
+        names = {item["name"] for item in history["samples"]}
+        assert names <= {"battery1_power", "integrated_battery_charge_wh"}
+        assert "battery1_power" in names
+        assert "battery1_soc" not in names
+        status, stopped = call("/v1/sessions/stop", "POST",
+                               {"session_id": session_id}, auth=True)
+        assert status == 200 and stopped["status"] == "stopped"
+        # Time-limit enforcement: a new session expires after its duration.
+        status, second = call("/v1/sessions/start", "POST", {
+            "channels": ["battery1_soc"], "duration_s": 1,
+            "quota_bytes": 1048576}, auth=True)
+        assert status == 200
+        clock.advance(2.0)
+        owner.runtime.sessions.check_expiry()
+        assert owner.runtime.sessions_status()["recording"] is False
+        assert owner.runtime.sessions_status()["recent"][-1]["stop_reason"] == "expired"
+    finally:
+        api.stop()
+        owner.close()
+
+
+def test_workstation_shared_snapshot_disables_cycle_history_by_default(tmp_path):
+    clock = FakeClock()
+    transport = FakeReadTransport()
+    owner, _ = _owner(tmp_path, transport, clock)
+    snapshot = owner.run_cycle()
+    fake = type("FakeClient", (), {
+        "fetch_snapshot": lambda self: snapshot,
+        "request_read": lambda self, *a, **k: {
+            "request_status": "failure", "error_category": "not_requested"},
+        "close": lambda self: None,
+    })()
+    shared = SharedSnapshotTransport(
+        "127.0.0.1", port=18082, client=fake,
+        expected_device_id="inverter_home", clock=clock.monotonic,
+        wall_clock=clock.wall, snapshot_cache_ttl_s=0.0)
+    device = Device(
+        id="inverter_home", name="ARI", transport="shared_snapshot",
+        address="127.0.0.1", port=18082, token_file=str(tmp_path / "api.token"),
+        use_tls=False, enabled=True, catalogue="sofar_hyd_g3_v06",
+        model="HYD 10KTL-3PH", firmware="V120005", protocol_version="01.36",
+        poll_interval=1.0)
+    catalogue = load_catalogue(ROOT_PATH / "registers/sofar_hyd_g3_v06.toml")
+    store = Store(tmp_path / "workstation.sqlite", history_enabled=False)
+    try:
+        cycle_id, blocks, overrun = acquire_cycle(device, shared, catalogue, store)
+        assert blocks and not overrun
+        assert all(block.outcome == "success" for block in blocks)
+        counts = {
+            table: store.db.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+            for table in ("cycles", "blocks", "measurements")
+        }
+        assert counts == {"cycles": 0, "blocks": 0, "measurements": 0}
+        # No ARI continuous history was mirrored; auxiliary tables remain usable.
+        store.begin_auxiliary("s1", "inverter_home", "physical_command_verified_readback",
+                              clock.base.isoformat(), catalogue.id,
+                              catalogue.version, "test")
+        store.finish_auxiliary("s1", clock.base.isoformat(), status="completed")
+        assert store.db.execute(
+            "SELECT COUNT(*) FROM auxiliary_snapshots").fetchone()[0] == 1
+    finally:
+        store.close()
+        shared.disconnect()
+        owner.close()
+
+
+def test_viewer_latest_energy_and_session_routes_use_omarchy_api(tmp_path):
+    import asyncio
+    from aiohttp.test_utils import TestClient, TestServer
+    from ari_sofar.devices import CommunicationInterface, Settings
+    from ari_sofar.local_acquisition.api import LocalAcquisitionApi
+    from ari_sofar.web.application import create_app
+
+    clock = FakeClock()
+    transport = FakeReadTransport()
+    owner, _ = _owner(tmp_path, transport, clock)
+    api = LocalAcquisitionApi(replace(owner.config.api, port=0), owner).start()
+    token_path = tmp_path / "api.token"
+    device = Device(
+        id="inverter_home", name="ARI", transport="shared_snapshot",
+        address="127.0.0.1", port=api.port, token_file=str(token_path),
+        use_tls=False, enabled=True, catalogue="sofar_hyd_g3_v06",
+        model="HYD 10KTL-3PH", firmware="V120005", protocol_version="01.36",
+        active_interface="local_snapshot",
+        interfaces=(CommunicationInterface(
+            id="local_snapshot", name="Omarchy local snapshot",
+            transport="shared_snapshot", enabled=True, address="127.0.0.1",
+            port=api.port, token_file=str(token_path), use_tls=False,
+            network_timeout_s=4.0),))
+    database = tmp_path / "viewer.sqlite"
+    Store(database).close()
+    catalogue = load_catalogue(ROOT_PATH / "registers/sofar_hyd_g3_v06.toml")
+    settings = Settings(database=str(database),
+                        catalogue_path=str(ROOT_PATH / "registers/sofar_hyd_g3.toml"),
+                        devices=(device,), retention_hours=6)
+    try:
+        owner.run_cycle()
+        for _ in range(60):
+            _advance_cycle(owner, clock, 1.0)
+        owner.runtime.flush(timeout=3.0)
+
+        async def check():
+            app = create_app(settings, {"inverter_home": catalogue}, str(database),
+                             start_workers=False)
+            async with TestClient(TestServer(app)) as client:
+                response = await client.get("/api/v1/devices/inverter_home/latest")
+                assert response.status == 200
+                latest = await response.json()
+                by_name = {item["name"]: item
+                           for item in latest["measurements"]}
+                assert by_name["battery1_power"]["value"] == 100.0
+                assert latest["snapshot"]["persistence"] == "ram_only"
+                # No ARI cycle/measurement rows were mirrored on the Workstation.
+                connection = Store(database).db
+                try:
+                    assert connection.execute(
+                        "SELECT COUNT(*) FROM measurements").fetchone()[0] == 0
+                finally:
+                    connection.close()
+                query = urllib_parse.urlencode({
+                    "start": clock.base.isoformat(),
+                    "end": (clock.base + timedelta(seconds=600)).isoformat(),
+                    "channel": "battery1_power",
+                })
+                response = await client.get(
+                    f"/api/v1/devices/inverter_home/energy?{query}")
+                assert response.status == 200
+                energy = await response.json()
+                assert energy["status"] == "calculated"
+                assert energy["positive_kwh"] > 0
+                sessions = await client.get(
+                    "/api/v1/devices/inverter_home/recording-sessions")
+                assert sessions.status == 200
+                payload = await sessions.json()
+                assert payload["online"] is True
+                assert "battery1_power" in payload["available_channels"]
+                started = await client.post(
+                    "/api/v1/devices/inverter_home/recording-sessions/start",
+                    json={"channels": ["battery1_power"], "duration_s": 5,
+                          "quota_bytes": 1048576})
+                assert started.status == 200
+                started_payload = await started.json()
+                assert started_payload["status"] == "active"
+                stopped = await client.post(
+                    "/api/v1/devices/inverter_home/recording-sessions/stop",
+                    json={"session_id": started_payload["session_id"]})
+                assert stopped.status == 200
+        import urllib.parse as urllib_parse
+        asyncio.run(check())
+    finally:
+        api.stop()
+        owner.close()
+
+
+def test_workstation_settings_rollback_flag_and_snapshot_projection(tmp_path):
+    token = tmp_path / "api.token"
+    token.write_text("token")
+    token.chmod(0o600)
+    config = tmp_path / "config.toml"
+    config.write_text(f'''database = "{tmp_path / 'db.sqlite'}"
+catalogue = "{ROOT_PATH / 'registers/sofar_hyd_g3.toml'}"
+shared_snapshot_persist_history = false
+''' + (f'''[[devices]]
+id = "inverter_home"
+name = "ARI"
+transport = "shared_snapshot"
+address = "127.0.0.1"
+port = 18082
+token_file = "{token}"
+use_tls = false
+enabled = false
+'''))
+    settings = load_settings(config)
+    assert settings.shared_snapshot_persist_history is False
+    config.write_text(config.read_text().replace(
+        "shared_snapshot_persist_history = false",
+        "shared_snapshot_persist_history = true"))
+    assert load_settings(config).shared_snapshot_persist_history is True
+
+    from ari_sofar.web.snapshot_views import snapshot_to_latest
+    clock = FakeClock()
+    transport = FakeReadTransport()
+    owner, _ = _owner(tmp_path, transport, clock)
+    try:
+        snapshot = owner.run_cycle()
+        catalogue = load_catalogue(ROOT_PATH / "registers/sofar_hyd_g3_v06.toml")
+        device = Device(
+            id="inverter_home", name="ARI", transport="shared_snapshot",
+            address="127.0.0.1", port=18082, token_file=str(token),
+            use_tls=False, enabled=True, catalogue="sofar_hyd_g3_v06",
+            model="HYD 10KTL-3PH", firmware="V120005",
+            protocol_version="01.36", poll_interval=1.0)
+        latest = snapshot_to_latest(snapshot, device, catalogue)
+        by_name = {item["name"]: item for item in latest["measurements"]}
+        assert by_name["battery1_power"]["value"] == 100.0
+        assert by_name["battery1_soc"]["value"] == 70.0
+        assert latest["cycle"]["cycle_id"].startswith("omarchy:")
+        assert latest["derived"]
+        assert latest["snapshot"]["persistence"] == "ram_only"
+    finally:
+        owner.close()
+
+
+def test_local_history_degrades_without_snapshot_interface_instead_of_404(tmp_path):
+    """ARI pages may request local-history before a shared snapshot exists."""
+    import asyncio
+    from aiohttp.test_utils import TestClient, TestServer
+    from ari_sofar.devices import Settings
+    from ari_sofar.web.application import create_app
+
+    device = Device(
+        id="inverter_home", name="ARI", transport="solarman_v5",
+        address="127.0.0.1", port=8899, token_file=None,
+        use_tls=False, enabled=True, catalogue="sofar_hyd_g3_v06",
+        model="HYD 10KTL-3PH", firmware="V120005", protocol_version="01.36",
+        poll_interval=1.0)
+    database = tmp_path / "viewer.sqlite"
+    Store(database).close()
+    catalogue = load_catalogue(ROOT_PATH / "registers/sofar_hyd_g3_v06.toml")
+    settings = Settings(
+        database=str(database),
+        catalogue_path=str(ROOT_PATH / "registers/sofar_hyd_g3.toml"),
+        devices=(device,), retention_hours=6)
+
+    async def check():
+        app = create_app(settings, {"inverter_home": catalogue}, str(database),
+                         start_workers=False)
+        async with TestClient(TestServer(app)) as client:
+            response = await client.get(
+                "/api/v1/devices/inverter_home/local-history")
+            assert response.status == 200
+            payload = await response.json()
+            assert payload["online"] is False
+            assert payload["read_only"] is True
+            assert payload["physical_write_capability"] is False
+            assert payload["error_category"] == "local_snapshot_not_configured"
+            assert payload["samples"] == []
+            sessions = await client.get(
+                "/api/v1/devices/inverter_home/recording-sessions")
+            assert sessions.status == 503
+            session_payload = await sessions.json()
+            assert session_payload["online"] is False
+            assert session_payload["recording"] is False
+            assert session_payload["error_category"] == "local_snapshot_not_configured"
+
+    asyncio.run(check())

@@ -95,6 +95,13 @@ in [README.md](README.md).
 
 ## Storage, retention, backup and API/UI
 
+- The ARI shared-acquisition path is RAM-first: Omarchy holds the authoritative
+  live snapshot, bounded 15-minute RAM history, continuous RAM energy
+  integration, compact minute/hour/day summaries, change-based events and
+  explicit operator captures; Workstation shared-snapshot workers do not mirror
+  ARI cycle/measurement history by default. See
+  [ram-first-storage](ram-first-storage.md). Legacy schema-v9 continuous
+  retention remains for Labor and the explicit rollback path.
 - `Store` enables WAL/foreign keys, serialized migration ownership and
   rollback-safe additive migrations; newer schema versions are refused.
   `backup.py` uses SQLite online backup to new private files with verification

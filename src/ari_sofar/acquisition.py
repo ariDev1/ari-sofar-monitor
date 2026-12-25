@@ -271,6 +271,7 @@ def acquire_cycle(device, transport, catalogue, store, *, state_scheduler=None,
     cycle_id = str(uuid.uuid4())
     started = datetime.now(timezone.utc)
     started_mono = time.monotonic()
+    history_enabled = bool(getattr(store, "history_enabled", True))
 
     if optional_schedulers is None and state_scheduler is not None:
         optional_schedulers = [state_scheduler]
@@ -280,6 +281,10 @@ def acquire_cycle(device, transport, catalogue, store, *, state_scheduler=None,
         plan = BLOCKS
 
     def persist_cycle_and_raw(entries):
+        if not history_enabled:
+            for index, entry in enumerate(entries, start=1):
+                entry["block_id"] = -index
+            return
         with store.transaction():
             store.begin_cycle(cycle_id, device.id, _iso(started), catalogue.id,
                               catalogue.version, DECODER_VERSION,
@@ -292,6 +297,27 @@ def acquire_cycle(device, transport, catalogue, store, *, state_scheduler=None,
 
     def decode_and_persist(entries):
         if not entries:
+            return
+        if not history_enabled:
+            for entry in entries:
+                block = entry["block"]
+                if block.outcome != "success":
+                    entry["result"] = replace(
+                        block, decoding_outcome="not_run",
+                        storage_outcome="not_persisted")
+                    continue
+                try:
+                    decode_block(catalogue, block.address, block.raw or ())
+                except Exception as exc:
+                    error = f"{type(exc).__name__}: {exc}"
+                    entry["result"] = replace(
+                        block, decoding_outcome="error", decoding_error=error,
+                        storage_outcome="not_persisted")
+                else:
+                    entry["result"] = replace(
+                        block, decoding_outcome="success",
+                        storage_outcome="not_persisted")
+            entries[:] = [{"block": item["result"]} for item in entries]
             return
         prepared = []
         for entry in entries:
@@ -411,13 +437,14 @@ def acquire_cycle(device, transport, catalogue, store, *, state_scheduler=None,
                                 break
     except ChannelLockError:
         # Preserve any raw blocks already read, then record coordination_failure.
-        try:
-            persist_cycle_and_raw(pending)
-        except Exception as exc:
-            _LOGGER.error("event=cycle_raw_persist_failure device=%s error_class=%s",
-                          device.id, type(exc).__name__)
-        store.finish_cycle(cycle_id, _iso(datetime.now(timezone.utc)), False,
-                           "coordination_error")
+        if history_enabled:
+            try:
+                persist_cycle_and_raw(pending)
+            except Exception as exc:
+                _LOGGER.error("event=cycle_raw_persist_failure device=%s error_class=%s",
+                              device.id, type(exc).__name__)
+            store.finish_cycle(cycle_id, _iso(datetime.now(timezone.utc)), False,
+                               "coordination_error")
         raise
 
     # Stage 1 durability boundary: cycle row + raw words committed before decode.
@@ -430,9 +457,10 @@ def acquire_cycle(device, transport, catalogue, store, *, state_scheduler=None,
         communication = _read_block(device, transport, name, address, count)
         if communication is None:
             return None
-        block_id = store.add_block(cycle_id, device.id, communication,
-                                   catalogue.id, catalogue.version,
-                                   DECODER_VERSION)
+        block_id = (store.add_block(cycle_id, device.id, communication,
+                                    catalogue.id, catalogue.version,
+                                    DECODER_VERSION)
+                    if history_enabled else -len(results) - 1)
         entry = [{"block": communication, "block_id": block_id}]
         decode_and_persist(entry)
         result = entry[0]["block"]
@@ -492,7 +520,8 @@ def acquire_cycle(device, transport, catalogue, store, *, state_scheduler=None,
     else:
         communication_outcome = ("success" if all(b.outcome == "success" for b in results)
                                  else "partial_failure")
-    store.finish_cycle(cycle_id, _iso(completed), overrun, communication_outcome)
+    if history_enabled:
+        store.finish_cycle(cycle_id, _iso(completed), overrun, communication_outcome)
     return cycle_id, tuple(results), overrun
 
 

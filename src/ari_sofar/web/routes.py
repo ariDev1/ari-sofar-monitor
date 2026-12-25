@@ -558,8 +558,54 @@ async def devices(request):
                               "workers": list(runtime.workers)})
 
 
+async def _ari_snapshot_latest(request, device):
+    from .snapshot_views import fetch_snapshot_for_device, snapshot_to_latest
+    snapshot = await fetch_snapshot_for_device(device)
+    catalogue = _runtime(request).catalogues.get(device.id)
+    payload = snapshot_to_latest(snapshot, device, catalogue)
+    by_name = payload.pop("blocks_by_name", {})
+    ac_block = by_name.get("ac")
+    payload["ac_capability"] = ac_capability(
+        ac_block, catalogue.definitions if catalogue else ())
+    load_block = by_name.get("load_mask")
+    if load_block is not None and load_block.get("outcome") != "success":
+        load_block = None
+    payload["load_capability"] = load_capability(
+        load_block, catalogue.definitions if catalogue else ())
+    latest_state = next((item for item in payload["measurements"]
+                         if item["name"] == "inverter_operating_state"), None)
+    latest_bus = next((item for item in payload["measurements"]
+                       if item["name"] == "dc_bus_voltage"), None)
+    state_target = (device.state_interval_s
+                    if device.state_interval_s is not None else
+                    1.0 if device.state_policy in ("adaptive", "catalogue",
+                                                   "every_cycle") else None)
+    payload["internal"] = internal_status(
+        payload, None, latest_state=latest_state, latest_bus=latest_bus,
+        state_block=by_name.get("state"), bus_block=by_name.get("dc_bus_voltage"),
+        bus_target_interval_s=device.dc_bus_interval_s,
+        state_target_interval_s=state_target)
+    return payload
+
+
 async def latest(request):
     device = _device(request)
+    if getattr(device, "transport", None) == "shared_snapshot":
+        try:
+            snapshot = await _ari_snapshot_latest(request, device)
+        except Exception as exc:
+            return web.json_response({
+                "device_id": device.id,
+                "online": False,
+                "source": "omarchy_ram_snapshot",
+                "error": str(exc),
+            }, status=503)
+        compact = (request.query.get("compact", "").lower() in ("1", "true", "yes")
+                   or request.headers.get("X-ARI-SOFAR-View", "").lower() == "compact")
+        if compact:
+            from ari_sofar.web.queries import compact_latest_response
+            snapshot = compact_latest_response(snapshot)
+        return web.json_response(snapshot)
     snapshot = await _query(request, "latest", device.id)
     catalogue = _runtime(request).catalogues.get(device.id)
     ac_block = next((block for block in snapshot["blocks"]
@@ -607,6 +653,16 @@ async def history(request):
         raise web.HTTPBadRequest(text="History window must be no longer than 60 minutes")
     limit = _bounded_int(request.query.get("limit", 300), "limit", 1000, 1)
     cursor = _bounded_int(request.query.get("cursor", 0), "cursor", 2**63 - 1)
+    if getattr(device, "transport", None) == "shared_snapshot":
+        result = await _fetch_local_history(
+            device, start=start, end=end, channels=[channel], limit=limit,
+            after=cursor or None, include_raw=False)
+        return web.json_response({
+            "device_id": device.id, "channel": channel,
+            "samples": result["samples"],
+            "next_cursor": result.get("next_after"),
+            "limit": limit,
+        })
     return web.json_response(await _query(request, "history", device.id, channel,
                                            start, end, limit, cursor))
 
@@ -636,10 +692,31 @@ async def series(request):
                               catalogue.version, compact)
         if compact:
             result["response_contract"] = "calculated_series_compact_v1"
+    elif getattr(device, "transport", None) == "shared_snapshot":
+        local = await _fetch_local_history(
+            device, start=start, end=end, channels=[channel], limit=limit,
+            after=cursor if after else None, include_raw=False)
+        samples = local["samples"]
+        if before is not None:
+            samples = samples[-limit:]
+        result = {
+            "device_id": device.id, "channel": channel, "samples": samples,
+            "has_more": bool(local.get("has_more")) and not before,
+            "limit": limit,
+            "oldest_id": samples[0]["measurement_id"] if samples else None,
+            "newest_id": samples[-1]["measurement_id"] if samples else None,
+            "resolution": local.get("resolution"),
+            "storage": local.get("storage"),
+        }
     else:
         result = await _query(request, "series", device.id, channel, start, end, limit,
                               cursor if before else None, cursor if after else None)
-    result["failures"] = await _query(request, "series_failures", device.id, channel, start, end)
+    if getattr(device, "transport", None) == "shared_snapshot" and not calculated:
+        result["failures"] = {"markers": [], "truncated": False,
+                              "source": "omarchy_ram_first"}
+    else:
+        result["failures"] = await _query(
+            request, "series_failures", device.id, channel, start, end)
     # Historical definitions are not reconstructed from the current catalogue.
     for measurement in result["samples"]:
         if calculated:
@@ -843,6 +920,281 @@ async def diagnostic_history(request):
                                            device.id, kind, field, start, end))
 
 
+def _local_snapshot_interface(device):
+    if device.id != "inverter_home":
+        raise web.HTTPBadRequest(
+            text="Local acquisition history is ARI-only; Labor is unchanged")
+    interfaces = configured_interfaces(device)
+    active = active_communication_interface(device)
+    candidates = []
+    if active is not None and active.enabled and active.transport == "shared_snapshot":
+        candidates.append(active)
+    for interface in interfaces:
+        if interface.enabled and interface.transport == "shared_snapshot" \
+                and interface not in candidates:
+            candidates.append(interface)
+    if not candidates:
+        raise web.HTTPNotFound(
+            text="No enabled local acquisition snapshot interface configured")
+    return candidates[0]
+
+
+async def _fetch_local_history(device, *, start=None, end=None,
+                               channels=None, limit=1000, after=None,
+                               include_raw=False):
+    from ari_sofar.local_acquisition.client import SnapshotClient, SnapshotClientError
+    interfaces = configured_interfaces(device)
+    active = active_communication_interface(device)
+    interface = (active if active is not None and
+                 active.transport == "shared_snapshot" else
+                 next((item for item in interfaces
+                       if item.enabled and item.transport == "shared_snapshot"),
+                      None))
+    if interface is None or not getattr(interface, "token_file", None):
+        raise SnapshotClientError(
+            "local snapshot interface has no owner-only token configured",
+            category="configuration_error")
+    client = SnapshotClient(
+        interface.address or "127.0.0.1",
+        port=int(interface.port or 18082),
+        token_file=interface.token_file,
+        use_tls=bool(interface.use_tls),
+        ca_file=interface.ca_file,
+        network_timeout_s=float(interface.network_timeout_s or 4.0))
+    try:
+        return await asyncio.to_thread(
+            client.fetch_history, start=start, end=end,
+            channels=channels or None, limit=limit, after=after,
+            include_raw=include_raw)
+    finally:
+        client.close()
+
+
+async def local_history(request):
+    """Read-only Viewer retrieval of Omarchy RAM/summary history.
+
+    Uses the existing authenticated snapshot endpoint; never requests a device
+    read and never modifies acquisition/control/ownership state.
+    """
+    from ari_sofar.local_acquisition.client import SnapshotClientError
+    from ari_sofar.local_acquisition.recorder import HISTORY_CONTRACT
+    device = _device(request)
+    try:
+        interface = _local_snapshot_interface(device)
+    except web.HTTPException as exc:
+        # ARI devices without an Omarchy snapshot interface keep their existing
+        # local database panels; the persistent-history panel degrades to an
+        # explicit unavailable state without a console/network error.
+        return web.json_response({
+            "contract": HISTORY_CONTRACT, "read_only": True,
+            "physical_write_capability": False, "online": False,
+            "error_category": "local_snapshot_not_configured",
+            "error": exc.text, "samples": [],
+        })
+    if not getattr(interface, "token_file", None):
+        return web.json_response({
+            "contract": HISTORY_CONTRACT, "read_only": True,
+            "physical_write_capability": False, "online": False,
+            "error_category": "configuration_error",
+            "error": "Local snapshot interface has no owner-only token configured",
+            "samples": [],
+        })
+    start, end = _range(request)
+    limit = _bounded_int(request.query.get("limit", "1000"), "limit", 5000, 1)
+    after = (_bounded_int(request.query.get("after"), "after", 2**63 - 1, 0)
+             if "after" in request.query else None)
+    include_raw = request.query.get("include_raw", "").strip().lower() in (
+        "1", "true", "yes")
+    channels = []
+    for value in request.query.getall("channel", []):
+        for part in value.split(","):
+            if part.strip() and part.strip() not in channels:
+                channels.append(part.strip())
+    for value in request.query.getall("channels", []):
+        for part in value.split(","):
+            if part.strip() and part.strip() not in channels:
+                channels.append(part.strip())
+    try:
+        result = await _fetch_local_history(
+            device, start=start, end=end, channels=channels or None,
+            limit=limit, after=after, include_raw=include_raw)
+        result["viewer_source"] = "local_acquisition_history"
+        result["online"] = True
+        return web.json_response(result)
+    except SnapshotClientError as exc:
+        return web.json_response({
+            "contract": HISTORY_CONTRACT, "read_only": True,
+            "physical_write_capability": False, "online": False,
+            "error_category": exc.category, "error": str(exc), "samples": [],
+        }, status=503)
+    except ValueError as exc:
+        raise web.HTTPBadRequest(text=str(exc)) from exc
+
+
+def _recording_owner_client(device):
+    from ari_sofar.local_acquisition.client import SnapshotClient
+    interface = _local_snapshot_interface(device)
+    if not getattr(interface, "token_file", None):
+        raise web.HTTPServiceUnavailable(
+            text="Local snapshot interface has no owner-only token configured")
+    return SnapshotClient(
+        interface.address or "127.0.0.1",
+        port=int(interface.port or 18082),
+        token_file=interface.token_file,
+        use_tls=bool(interface.use_tls),
+        ca_file=interface.ca_file,
+        network_timeout_s=float(interface.network_timeout_s or 4.0))
+
+
+async def recording_sessions(request):
+    device = _device(request)
+    from ari_sofar.local_acquisition.client import SnapshotClientError
+    try:
+        client = _recording_owner_client(device)
+    except web.HTTPException as exc:
+        return web.json_response({"contract": "ari_sofar_operator_recording_sessions_v1",
+                                  "online": False, "error": exc.text,
+                                  "error_category": "local_snapshot_not_configured",
+                                  "recording": False, "active": None},
+                                 status=503)
+    except SnapshotClientError as exc:
+        return web.json_response({"contract": "ari_sofar_operator_recording_sessions_v1",
+                                  "online": False, "error": str(exc),
+                                  "recording": False, "active": None},
+                                 status=503)
+    try:
+        result = await asyncio.to_thread(client.sessions)
+        result["online"] = True
+        result["viewer_source"] = "omarchy_local_owner"
+        return web.json_response(result)
+    except SnapshotClientError as exc:
+        return web.json_response({"contract": "ari_sofar_operator_recording_sessions_v1",
+                                  "online": False, "error": str(exc),
+                                  "recording": False, "active": None},
+                                 status=503)
+    finally:
+        client.close()
+
+
+async def recording_session_start(request):
+    device = _device(request)
+    from ari_sofar.local_acquisition.client import SnapshotClientError
+    try:
+        payload = await request.json()
+    except (ValueError, TypeError) as exc:
+        raise web.HTTPBadRequest(text="JSON body required") from exc
+    if not isinstance(payload, dict) or set(payload) - {
+            "channels", "duration_s", "quota_bytes", "label"}:
+        raise web.HTTPBadRequest(text="Unsupported recording session fields")
+    client = None
+    try:
+        client = _recording_owner_client(device)
+        result = await asyncio.to_thread(
+            client.start_session,
+            channels=payload.get("channels"),
+            duration_s=payload.get("duration_s"),
+            quota_bytes=payload.get("quota_bytes"),
+            label=payload.get("label"))
+        result["online"] = True
+        return web.json_response(result)
+    except web.HTTPException as exc:
+        return web.json_response({"request_status": "failure",
+                                  "online": False, "error": exc.text,
+                                  "error_category": "local_snapshot_not_configured"},
+                                 status=503)
+    except SnapshotClientError as exc:
+        status = 400 if exc.category in ("invalid_session", "session_failed",
+                                         "configuration_error") else 503
+        return web.json_response({"request_status": "failure",
+                                  "online": False, "error": str(exc),
+                                  "error_category": exc.category}, status=status)
+    except (TypeError, ValueError) as exc:
+        raise web.HTTPBadRequest(text=str(exc)) from exc
+    finally:
+        if client is not None:
+            try:
+                client.close()
+            except Exception:
+                pass
+
+
+async def recording_session_stop(request):
+    device = _device(request)
+    from ari_sofar.local_acquisition.client import SnapshotClientError
+    try:
+        payload = await request.json()
+    except (ValueError, TypeError) as exc:
+        raise web.HTTPBadRequest(text="JSON body required") from exc
+    if not isinstance(payload, dict) or set(payload) - {"session_id"}:
+        raise web.HTTPBadRequest(text="Unsupported recording session stop fields")
+    client = None
+    try:
+        client = _recording_owner_client(device)
+        result = await asyncio.to_thread(
+            client.stop_session, payload.get("session_id"))
+        result["online"] = True
+        return web.json_response(result)
+    except web.HTTPException as exc:
+        return web.json_response({"request_status": "failure",
+                                  "online": False, "error": exc.text,
+                                  "error_category": "local_snapshot_not_configured"},
+                                 status=503)
+    except SnapshotClientError as exc:
+        status = 409 if exc.category == "session_not_active" else 503
+        return web.json_response({"request_status": "failure",
+                                  "online": False, "error": str(exc),
+                                  "error_category": exc.category}, status=status)
+    finally:
+        if client is not None:
+            client.close()
+
+
+async def recording_session_history(request):
+    device = _device(request)
+    from ari_sofar.local_acquisition.client import SnapshotClientError
+    session_id = request.match_info.get("session_id", "")
+    start, end = _range(request)
+    limit = _bounded_int(request.query.get("limit", "1000"), "limit", 5000, 1)
+    after = (_bounded_int(request.query.get("after"), "after", 2**63 - 1, 0)
+             if "after" in request.query else None)
+    include_raw = request.query.get("include_raw", "").strip().lower() in (
+        "1", "true", "yes")
+    channels = []
+    for key in ("channel", "channels"):
+        for value in request.query.getall(key, []):
+            for part in value.split(","):
+                if part.strip() and part.strip() not in channels:
+                    channels.append(part.strip())
+    client = None
+    try:
+        client = _recording_owner_client(device)
+        result = await asyncio.to_thread(
+            client.fetch_session_history, session_id,
+            start=start, end=end, channels=channels or None, limit=limit,
+            after=after, include_raw=include_raw)
+        result["online"] = True
+        return web.json_response(result)
+    except web.HTTPException as exc:
+        from ari_sofar.local_acquisition.recorder import HISTORY_CONTRACT
+        return web.json_response({
+            "contract": HISTORY_CONTRACT, "read_only": True,
+            "physical_write_capability": False, "online": False,
+            "error": exc.text,
+            "error_category": "local_snapshot_not_configured",
+            "samples": []}, status=503)
+    except SnapshotClientError as exc:
+        status = 400 if exc.category in ("invalid_session_query",
+                                         "configuration_error") else 503
+        return web.json_response({"online": False, "error": str(exc),
+                                  "error_category": exc.category,
+                                  "samples": []}, status=status)
+    except ValueError as exc:
+        raise web.HTTPBadRequest(text=str(exc)) from exc
+    finally:
+        if client is not None:
+            client.close()
+
+
 async def acquisition(request):
     device = _device(request)
     return web.json_response(_runtime(request).acquisition_status(device.id))
@@ -869,7 +1221,10 @@ async def set_acquisition(request):
 
 async def derived(request):
     device = _device(request)
-    latest = await _query(request, "latest", device.id)
+    if getattr(device, "transport", None) == "shared_snapshot":
+        latest = await _ari_snapshot_latest(request, device)
+    else:
+        latest = await _query(request, "latest", device.id)
     return web.json_response({"device_id": device.id, "cycle_id":
         latest["cycle"]["cycle_id"] if latest["cycle"] else None,
         "quantities": latest["derived"]})
@@ -887,6 +1242,80 @@ async def energy(request):
     start, end = _range(request)
     if start == end:
         raise web.HTTPBadRequest(text="Energy interval must have positive duration")
+    if getattr(device, "transport", None) == "shared_snapshot":
+        counter_map = {
+            "battery1_power": {
+                "positive": "integrated_battery_charge_wh",
+                "negative": "integrated_battery_discharge_wh",
+                "net": "integrated_battery_net_wh",
+            },
+            "pcc_active_power_total": {
+                "positive": "integrated_pcc_export_wh",
+                "negative": "integrated_pcc_import_wh",
+                "net": None,
+            },
+            "inverter_active_power_total": {
+                "positive": "integrated_inverter_ac_wh",
+                "negative": None, "net": "integrated_inverter_ac_wh",
+            },
+            "pv1_power": {"positive": "integrated_pv_wh", "negative": None,
+                          "net": "integrated_pv_wh"},
+            "pv2_power": {"positive": "integrated_pv_wh", "negative": None,
+                          "net": "integrated_pv_wh"},
+            "load_active_power_total": {
+                "positive": "integrated_load_wh", "negative": None,
+                "net": "integrated_load_wh",
+            },
+        }
+        mapping = counter_map.get(channel) or {}
+        names = [name for name in mapping.values() if name]
+        totals = {name: 0.0 for name in names}
+        sample_count = 0
+        covered_seconds = 0.0
+        gaps = 0
+        if names:
+            result = await _fetch_local_history(
+                device, start=start, end=end, channels=names,
+                limit=5000, after=None, include_raw=False)
+            for sample in result.get("samples", []):
+                name = sample.get("name")
+                if name not in totals:
+                    continue
+                delta = sample.get("delta_wh")
+                if delta is None:
+                    first = sample.get("first")
+                    last = sample.get("last")
+                    delta = (float(last) - float(first)) if (
+                        first is not None and last is not None) else 0.0
+                totals[name] += float(delta or 0.0)
+                sample_count += int(sample.get("sample_count") or 0)
+                covered_seconds += float(sample.get("covered_seconds") or 0.0)
+                gaps += int(sample.get("gap_count") or 0)
+        positive = totals.get(mapping.get("positive"), 0.0) / 1000.0
+        negative = totals.get(mapping.get("negative"), 0.0) / 1000.0
+        net_name = mapping.get("net")
+        net = (totals.get(net_name) / 1000.0 if net_name and net_name in totals
+               else positive - negative)
+        total_seconds = max(0.0, (
+            datetime.fromisoformat(end) - datetime.fromisoformat(start)
+        ).total_seconds())
+        return web.json_response({
+            "device_id": device.id, "channel": channel,
+            "status": "calculated" if sample_count else "no_coverage",
+            "positive_kwh": positive if sample_count else None,
+            "negative_kwh": negative if sample_count else None,
+            "net_kwh": net if sample_count else None,
+            "requested_start": start, "requested_end": end,
+            "coverage_seconds": covered_seconds,
+            "total_seconds": total_seconds,
+            "coverage_fraction": (covered_seconds / total_seconds
+                                  if total_seconds else None),
+            "sample_count": sample_count,
+            "gap_count": gaps,
+            "assumption": ("RAM-integrated Wh from 1 Hz acquisition, persisted as "
+                           "compact minute/hour/day summaries without bridging gaps"),
+            "source": "omarchy_compact_summaries",
+        })
     maximum_gap = float(device.poll_interval) * 2
     return web.json_response(await _query(request, "energy", device.id, channel,
                                            start, end, maximum_gap))
@@ -1335,6 +1764,19 @@ def register_routes(app):
     app.router.add_get("/api/v1/devices/{device_id}/catalogue", catalogue)
     app.router.add_get("/api/v1/devices/{device_id}/diagnostics", diagnostics)
     app.router.add_get("/api/v1/devices/{device_id}/acquisition", acquisition)
+    app.router.add_get("/api/v1/devices/{device_id}/local-history",
+                       local_history)
+    app.router.add_get("/api/v1/devices/{device_id}/omarchy-history",
+                       local_history)
+    app.router.add_get("/api/v1/devices/{device_id}/recording-sessions",
+                       recording_sessions)
+    app.router.add_post("/api/v1/devices/{device_id}/recording-sessions/start",
+                        recording_session_start)
+    app.router.add_post("/api/v1/devices/{device_id}/recording-sessions/stop",
+                        recording_session_stop)
+    app.router.add_get(
+        "/api/v1/devices/{device_id}/recording-sessions/{session_id}/history",
+        recording_session_history)
     app.router.add_put("/api/v1/devices/{device_id}/acquisition", set_acquisition)
     app.router.add_get("/api/v1/devices/{device_id}/extended-diagnostics",
                        extended_diagnostics)

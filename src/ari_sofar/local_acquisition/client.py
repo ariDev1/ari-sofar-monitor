@@ -8,12 +8,14 @@ import socket
 import ssl
 import threading
 import uuid
-from typing import Any
+from typing import Any, Iterable
+from urllib.parse import urlencode
 
 from ..gateway.security import TokenFileError, load_owner_only_token
 from ..transport.channel import is_loopback_host
+from .recorder import HISTORY_CONTRACT
 
-MAX_RESPONSE_BYTES = 1024 * 1024
+MAX_RESPONSE_BYTES = 4 * 1024 * 1024
 
 
 class SnapshotClientError(RuntimeError):
@@ -172,9 +174,14 @@ class SnapshotClient:
                     category=str(parsed.get("error_category") or
                                  "ownership_conflict"))
             if status != 200:
+                category = str(parsed.get("error_category") or "")
+                if not category:
+                    category = ("snapshot_invalid_request" if 400 <= status < 500
+                                else "snapshot_unavailable")
                 raise SnapshotClientError(
-                    str(parsed.get("error") or f"snapshot HTTP {status}"),
-                    category="snapshot_unavailable")
+                    str(parsed.get("error") or parsed.get("message") or
+                        f"snapshot HTTP {status}"),
+                    category=category)
             return parsed
 
     def fetch_snapshot(self) -> dict[str, Any]:
@@ -193,6 +200,9 @@ class SnapshotClient:
                 "snapshot does not declare read-only/no-write capability",
                 category="snapshot_invalid_response")
         return parsed
+
+    def status(self) -> dict[str, Any]:
+        return self._request("GET", "/v1/status")
 
     def ownership(self) -> dict[str, Any]:
         return self._request("GET", "/v1/ownership")
@@ -226,6 +236,98 @@ class SnapshotClient:
                 str(parsed.get("error") or "ownership release failed"),
                 category=str(parsed.get("error_category") or
                              "ownership_release_failed"))
+        return parsed
+
+    def fetch_history(self, *, start: str | None = None,
+                      end: str | None = None,
+                      channels: Iterable[str] | str | None = None,
+                      limit: int = 1000, after: int | None = None,
+                      include_raw: bool = False) -> dict[str, Any]:
+        params: list[tuple[str, str]] = [("limit", str(int(limit)))]
+        if start is not None:
+            params.append(("start", str(start)))
+        if end is not None:
+            params.append(("end", str(end)))
+        if channels is not None:
+            if isinstance(channels, str):
+                channels = [channels]
+            for channel in channels:
+                params.append(("channel", str(channel)))
+        if after is not None:
+            params.append(("after", str(int(after))))
+        if include_raw:
+            params.append(("include_raw", "1"))
+        path = "/v1/history"
+        if params:
+            path += "?" + urlencode(params)
+        parsed = self._request("GET", path)
+        if parsed.get("contract") != HISTORY_CONTRACT:
+            raise SnapshotClientError(
+                "history response contract mismatch",
+                category="snapshot_invalid_response")
+        if not isinstance(parsed.get("samples"), list):
+            raise SnapshotClientError(
+                "history response missing samples",
+                category="snapshot_invalid_response")
+        if parsed.get("read_only") is not True or \
+                parsed.get("physical_write_capability") is not False:
+            raise SnapshotClientError(
+                "history response does not declare read-only/no-write capability",
+                category="snapshot_invalid_response")
+        return parsed
+
+    def sessions(self) -> dict[str, Any]:
+        return self._request("GET", "/v1/sessions")
+
+    def start_session(self, *, channels: Iterable[str] | None = None,
+                      duration_s: float | None = None,
+                      quota_bytes: int | None = None,
+                      label: str | None = None) -> dict[str, Any]:
+        payload: dict[str, Any] = {}
+        if channels is not None:
+            payload["channels"] = list(channels)
+        if duration_s is not None:
+            payload["duration_s"] = float(duration_s)
+        if quota_bytes is not None:
+            payload["quota_bytes"] = int(quota_bytes)
+        if label is not None:
+            payload["label"] = str(label)
+        parsed = self._request("POST", "/v1/sessions/start", payload)
+        if parsed.get("request_status") != "success":
+            raise SnapshotClientError(
+                str(parsed.get("error") or "session start failed"),
+                category=str(parsed.get("error_category") or "session_failed"))
+        return parsed
+
+    def stop_session(self, session_id: str | None = None) -> dict[str, Any]:
+        payload = {"session_id": session_id} if session_id is not None else {}
+        parsed = self._request("POST", "/v1/sessions/stop", payload)
+        if parsed.get("request_status") != "success":
+            raise SnapshotClientError(
+                str(parsed.get("error") or "session stop failed"),
+                category=str(parsed.get("error_category") or "session_failed"))
+        return parsed
+
+    def fetch_session_history(self, session_id: str, **kwargs: Any) -> dict[str, Any]:
+        params: list[tuple[str, str]] = []
+        for key in ("start", "end", "limit", "after", "include_raw"):
+            value = kwargs.get(key)
+            if value is not None:
+                params.append((key, "1" if value is True else
+                               "0" if value is False else str(value)))
+        channels = kwargs.get("channels")
+        if channels is not None:
+            if isinstance(channels, str):
+                channels = [channels]
+            for channel in channels:
+                params.append(("channel", str(channel)))
+        path = f"/v1/sessions/{session_id}/history"
+        if params:
+            path += "?" + urlencode(params)
+        parsed = self._request("GET", path)
+        if parsed.get("contract") != HISTORY_CONTRACT:
+            raise SnapshotClientError("session history contract mismatch",
+                                      category="snapshot_invalid_response")
         return parsed
 
     def request_read(self, address: int, quantity: int, *,

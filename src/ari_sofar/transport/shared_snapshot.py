@@ -228,6 +228,19 @@ class SharedSnapshotTransport(RegisterTransport):
             self.statistics["on_demand_reads"] += 1
             return list(raw)
 
+    def fetch_history(self, **kwargs: Any) -> dict[str, Any]:
+        """Read bounded history from the same authenticated local owner."""
+        fetch = getattr(self.client, "fetch_history", None)
+        if not callable(fetch):
+            raise SharedSnapshotTransportError(
+                "local snapshot client does not expose history",
+                category="snapshot_invalid_response")
+        try:
+            return fetch(**kwargs)
+        except SnapshotClientError as exc:
+            raise SharedSnapshotTransportError(
+                str(exc), category=exc.category) from exc
+
     def snapshot_provenance(self, address: int,
                             count: int) -> dict[str, Any] | None:
         with self._lock:

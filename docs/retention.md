@@ -1,5 +1,12 @@
 # Rolling measurement retention
 
+This contract describes the legacy continuous measurement store (used by Labor
+and the explicit rollback path). The default ARI shared-acquisition path is
+RAM-first: 15-minute detailed history stays in RAM and only compact
+minute/hour/day summaries are retained; see
+[ram-first-storage](ram-first-storage.md). The rolling behavior below remains
+unchanged for existing and legacy stores.
+
 This release adds a rolling measurement recording window to the local
 acquisition service. Measurement resolution is unchanged: every stored original
 sample inside the window is retained. Retention removes expired history; it does

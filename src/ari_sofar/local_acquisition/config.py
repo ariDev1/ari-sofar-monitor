@@ -120,6 +120,48 @@ class LocalEventLogConfig:
 
 
 @dataclass(frozen=True)
+class LocalRecordingConfig:
+    enabled: bool = True
+    # summaries (default): RAM ring + compact minute/hour/day summaries.
+    # legacy: previous continuous SQLite recorder (explicit rollback only).
+    # off: RAM live state only; explicit operator sessions remain available.
+    mode: str = "summaries"
+    history_seconds: float = 900.0
+    minute_retention_days: int = 7
+    hour_retention_days: int = 730
+    day_retention_days: int = 3650
+    energy_checkpoint_interval_s: float = 60.0
+    session_max_duration_s: float = 3600.0
+    session_max_bytes: int = 64 * 1024 * 1024
+    retention_hours: float = 48.0
+    max_rows: int = 4_000_000
+    prune_interval_s: float = 60.0
+
+    def public_dict(self) -> dict[str, Any]:
+        return {
+            "enabled": self.enabled,
+            "mode": self.mode,
+            "history_seconds": self.history_seconds,
+            "minute_retention_days": self.minute_retention_days,
+            "hour_retention_days": self.hour_retention_days,
+            "day_retention_days": self.day_retention_days,
+            "energy_checkpoint_interval_s": self.energy_checkpoint_interval_s,
+            "session_max_duration_s": self.session_max_duration_s,
+            "session_max_bytes": self.session_max_bytes,
+            "legacy_continuous": self.mode == "legacy",
+            "retention_hours": self.retention_hours,
+            "max_rows": self.max_rows,
+            "prune_interval_s": self.prune_interval_s,
+            "storage": ("ram_ring_and_compact_sqlite_summaries"
+                        if self.mode == "summaries" else
+                        "owner_only_sqlite" if self.mode == "legacy" else
+                        "ram_only"),
+            "source": "existing_local_acquisition_snapshots",
+            "additional_modbus_requests": False,
+        }
+
+
+@dataclass(frozen=True)
 class LocalAcquisitionConfig:
     enabled: bool
     device_id: str
@@ -142,12 +184,17 @@ class LocalAcquisitionConfig:
     snapshot_max_age_s: float = 3.0
     ownership_ttl_s: float = 30.0
     event_log: LocalEventLogConfig = field(default_factory=LocalEventLogConfig)
+    recording: LocalRecordingConfig = field(default_factory=LocalRecordingConfig)
     config_path: str | None = None
     config_digest: str | None = None
 
     @property
     def state_path(self) -> Path:
         return Path(self.state_dir).expanduser() / "state.json"
+
+    @property
+    def history_path(self) -> Path:
+        return Path(self.state_dir).expanduser() / "measurements.sqlite3"
 
     @property
     def ownership_path(self) -> Path:
@@ -188,6 +235,7 @@ class LocalAcquisitionConfig:
                 "max_files": self.event_log.max_files,
                 "fsync": self.event_log.fsync,
             },
+            "recording": self.recording.public_dict(),
             "read_only": True,
             "physical_write_capability": False,
             "command_credentials_configured": False,
@@ -259,6 +307,66 @@ def _load_event_log(data: Mapping[str, Any]) -> LocalEventLogConfig:
         fsync=_boolean(raw.get("fsync", True), "event_log.fsync"))
 
 
+def _load_recording(data: Mapping[str, Any]) -> LocalRecordingConfig:
+    raw = _table(data, "recording")
+    _reject_unknown(raw, {
+        "enabled", "mode", "legacy_continuous", "history_seconds",
+        "minute_retention_days", "hour_retention_days",
+        "day_retention_days", "energy_checkpoint_interval_s",
+        "session_max_duration_s", "session_max_bytes",
+        "retention_hours", "max_rows", "prune_interval_s"}, "recording")
+    mode = raw.get("mode", "summaries")
+    if not isinstance(mode, str) or mode not in ("summaries", "legacy", "off"):
+        raise ValueError("recording.mode must be summaries, legacy or off")
+    if "legacy_continuous" in raw:
+        legacy = _boolean(raw["legacy_continuous"], "recording.legacy_continuous")
+        if "mode" in raw and legacy != (mode == "legacy"):
+            raise ValueError("recording.mode conflicts with legacy_continuous")
+        if "mode" not in raw:
+            mode = "legacy" if legacy else "summaries"
+    history_seconds = _finite(
+        raw.get("history_seconds", 900.0), "recording.history_seconds",
+        minimum=60.0, maximum=3600.0)
+    minute_days = _integer(
+        raw.get("minute_retention_days", 7), "recording.minute_retention_days",
+        minimum=1, maximum=90)
+    hour_days = _integer(
+        raw.get("hour_retention_days", 730), "recording.hour_retention_days",
+        minimum=minute_days, maximum=3650)
+    day_days = _integer(
+        raw.get("day_retention_days", 3650), "recording.day_retention_days",
+        minimum=hour_days, maximum=36500)
+    session_duration = _finite(
+        raw.get("session_max_duration_s", 3600.0),
+        "recording.session_max_duration_s", minimum=1.0, maximum=86400.0)
+    session_bytes = _integer(
+        raw.get("session_max_bytes", 64 * 1024 * 1024),
+        "recording.session_max_bytes", minimum=64 * 1024,
+        maximum=1024 * 1024 * 1024)
+    return LocalRecordingConfig(
+        enabled=_boolean(raw.get("enabled", True), "recording.enabled"),
+        mode=mode,
+        history_seconds=history_seconds,
+        minute_retention_days=minute_days,
+        hour_retention_days=hour_days,
+        day_retention_days=day_days,
+        energy_checkpoint_interval_s=_finite(
+            raw.get("energy_checkpoint_interval_s", 60.0),
+            "recording.energy_checkpoint_interval_s", minimum=1.0,
+            maximum=3600.0),
+        session_max_duration_s=session_duration,
+        session_max_bytes=session_bytes,
+        retention_hours=_finite(
+            raw.get("retention_hours", 48.0), "recording.retention_hours",
+            minimum=1.0, maximum=720.0),
+        max_rows=_integer(raw.get("max_rows", 4_000_000),
+                          "recording.max_rows", minimum=100,
+                          maximum=50_000_000),
+        prune_interval_s=_finite(
+            raw.get("prune_interval_s", 60.0),
+            "recording.prune_interval_s", minimum=1.0, maximum=3600.0))
+
+
 def load_local_acquisition_config(path: str | Path) -> LocalAcquisitionConfig:
     config_path = Path(path)
     try:
@@ -279,7 +387,7 @@ def load_local_acquisition_config(path: str | Path) -> LocalAcquisitionConfig:
         "dc_bus_interval_s", "mode_interval_s", "battery_limits_interval_s",
         "passive_fault_bms_interval_s", "mask_refresh_s", "cycle_budget_s",
         "on_demand_margin_s", "max_control_blocks_per_cycle",
-        "snapshot_max_age_s", "ownership_ttl_s", "event_log"},
+        "snapshot_max_age_s", "ownership_ttl_s", "event_log", "recording"},
         "local acquisition configuration")
     enabled = _boolean(data.get("enabled", False), "enabled")
     device_id = _string(data.get("device_id", LOCAL_DEVICE_ID), "device_id")
@@ -326,6 +434,7 @@ def load_local_acquisition_config(path: str | Path) -> LocalAcquisitionConfig:
     ownership_ttl = _finite(data.get("ownership_ttl_s", 30.0),
                             "ownership_ttl_s", minimum=2.0, maximum=3600.0)
     event_log = _load_event_log(data)
+    recording = _load_recording(data)
     return LocalAcquisitionConfig(
         enabled=enabled, device_id=device_id, owner_id=owner_id,
         catalogue_id=catalogue_id, catalogue_version=catalogue_version,
@@ -338,5 +447,6 @@ def load_local_acquisition_config(path: str | Path) -> LocalAcquisitionConfig:
         on_demand_margin_s=margin,
         max_control_blocks_per_cycle=max_control,
         snapshot_max_age_s=snapshot_age, ownership_ttl_s=ownership_ttl,
-        event_log=event_log, config_path=str(config_path),
+        event_log=event_log, recording=recording,
+        config_path=str(config_path),
         config_digest=hashlib.sha256(raw_bytes).hexdigest())

@@ -46,6 +46,7 @@ def main(argv=None) -> int:
                 "device_id": config.device_id,
                 "gateway": config.gateway.public_dict(),
                 "api": config.api.public_dict(),
+                "recording": config.recording.public_dict(),
                 "scheduling": {
                     "poll_interval_s": config.poll_interval_s,
                     "cycle_budget_s": config.cycle_budget_s,

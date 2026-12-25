@@ -1,6 +1,7 @@
 // Local measurement-storage settings. The acquisition service owns retention;
 // this module only reads statistics and applies a validated local policy.
-import {storageStatus, updateRetention} from "./api.js";
+import {storageStatus, updateRetention, startRecordingSession,
+  stopRecordingSession} from "./api.js";
 
 const ROOT_ID = "storage-settings";
 const SUMMARY_ID = "settings-summary";
@@ -82,6 +83,144 @@ function renderConfirmation(show, hours) {
   pending = hours;
 }
 
+function ramFirstPanel(info) {
+  const panel = el("section", "storage-ram-first");
+  panel.id = "ram-first-storage";
+  const recording = info.recording || {};
+  const summaries = recording.summaries || {};
+  const ring = recording.ram_history || {};
+  const sessions = recording.sessions || info.sessions || {};
+  const active = sessions.active || null;
+  const grid = el("div", "storage-grid");
+  grid.append(
+    row("ARI live/history", info.online ? "RAM-first" : "Offline",
+      "Omarchy is authoritative for ARI live state, energy integration and compact summaries."),
+    row("RAM history", ring.history_seconds != null ?
+      `${Math.round(ring.history_seconds / 60)} min · ${Number(ring.measurement_rows || 0).toLocaleString("en-GB")} samples` : "—"),
+    row("Summaries", `${Number((summaries.counts || {}).minute || 0).toLocaleString("en-GB")} min · ` +
+      `${Number((summaries.counts || {}).hour || 0).toLocaleString("en-GB")} h · ` +
+      `${Number((summaries.counts || {}).day || 0).toLocaleString("en-GB")} d`,
+      `${bytes(summaries.db_bytes)} bounded summary store`),
+    row("Operator capture", active ? `Active · ${(active.channels || []).length} channels` :
+      "Idle · minute summaries only"));
+  panel.append(grid);
+  const usage = el("p", "storage-note",
+    "Normal operation keeps only a 15-minute detailed ring in RAM, integrates energy continuously " +
+    "and writes compact minute/hour/day summaries in the background. Detailed Research/Diagnostics " +
+    "capture is explicit, channel-selective, time-limited and quota-bounded.");
+  panel.append(usage);
+  if (!info.online) {
+    const unavailable = el("p", "storage-status error",
+      `ARI Omarchy storage unavailable: ${info.error || "not configured"}`);
+    unavailable.id = "recording-session-status";
+    panel.append(unavailable);
+    return panel;
+  }
+  const controls = el("div", "storage-session");
+  const channels = document.createElement("select");
+  channels.id = "recording-session-channels";
+  channels.multiple = true;
+  channels.size = 4;
+  channels.setAttribute("aria-label", "Recording session channels");
+  const available = sessions.available_channels || [];
+  const defaults = new Set(["battery1_power", "battery1_soc", "bms_soc",
+    "bms_total_voltage", "bms_total_current", "integrated_battery_charge_wh",
+    "integrated_battery_discharge_wh"]);
+  for (const channel of available) {
+    const option = document.createElement("option");
+    option.value = channel;
+    option.textContent = channel;
+    option.selected = defaults.has(channel);
+    channels.append(option);
+  }
+  const labelInput = document.createElement("input");
+  labelInput.id = "recording-session-label";
+  labelInput.type = "text";
+  labelInput.maxLength = 120;
+  labelInput.placeholder = "Purpose (battery investigation)";
+  labelInput.value = "battery investigation";
+  const durationInput = document.createElement("input");
+  durationInput.id = "recording-session-duration";
+  durationInput.type = "number";
+  durationInput.min = "1";
+  durationInput.max = String(sessions.max_duration_s || 3600);
+  durationInput.value = "600";
+  const quotaInput = document.createElement("input");
+  quotaInput.id = "recording-session-quota";
+  quotaInput.type = "number";
+  quotaInput.min = "1";
+  quotaInput.max = String(Math.floor((sessions.max_bytes || 67108864) / 1048576));
+  quotaInput.value = "64";
+  const fields = el("div", "storage-grid");
+  for (const [caption, node] of [
+    ["Channels", channels], ["Purpose", labelInput],
+    ["Duration (s)", durationInput], ["Quota (MiB)", quotaInput],
+  ]) {
+    const control = el("label", "storage-control");
+    control.append(el("span", "storage-label", caption), node);
+    fields.append(control);
+  }
+  controls.append(fields);
+  const actions = el("div", "storage-actions");
+  const start = el("button", "storage-apply", "Start capture");
+  start.type = "button"; start.id = "recording-session-start";
+  start.disabled = Boolean(active);
+  const stop = el("button", "", "Stop capture");
+  stop.type = "button"; stop.id = "recording-session-stop";
+  stop.disabled = !active;
+  const status = el("span", "storage-status", active ?
+    `Active until ${timestamp(active.expires_at)}` : "No operator capture active");
+  status.id = "recording-session-status";
+  actions.append(start, stop, status);
+  controls.append(actions);
+  panel.append(controls);
+  const setSessionStatus = (message, kind = "") => {
+    status.textContent = message;
+    status.className = `storage-status ${kind}`.trim();
+  };
+  start.addEventListener("click", async () => {
+    const selected = [...channels.selectedOptions].map(option => option.value);
+    if (!selected.length) {
+      setSessionStatus("Select at least one channel.", "error");
+      return;
+    }
+    const duration = Number(durationInput.value);
+    const quotaMb = Number(quotaInput.value);
+    if (!Number.isFinite(duration) || duration < 1 ||
+        !Number.isFinite(quotaMb) || quotaMb < 1) {
+      setSessionStatus("Duration and quota must be positive.", "error");
+      return;
+    }
+    start.disabled = true;
+    setSessionStatus("Starting bounded capture…");
+    try {
+      await startRecordingSession({
+        channels: selected, duration_s: duration,
+        quota_bytes: Math.round(quotaMb * 1048576),
+        label: labelInput.value || "operator",
+      });
+      setSessionStatus("Capture started. It stops automatically at its duration/quota.", "ok");
+      await loadStorageSettings(true);
+    } catch (error) {
+      setSessionStatus(error.message, "error");
+      start.disabled = false;
+    }
+  });
+  stop.addEventListener("click", async () => {
+    stop.disabled = true;
+    setSessionStatus("Stopping capture…");
+    try {
+      await stopRecordingSession(active?.session_id || null);
+      setSessionStatus("Capture stopped.", "ok");
+      await loadStorageSettings(true);
+    } catch (error) {
+      setSessionStatus(error.message, "error");
+      stop.disabled = false;
+    }
+  });
+  return panel;
+}
+
 function render(data) {
   const root = document.getElementById(ROOT_ID);
   if (!root) return;
@@ -93,7 +232,10 @@ function render(data) {
   const card = el("section", "storage-card");
   const head = el("div", "storage-head");
   head.append(el("h3", "", "Measurement storage"));
-  head.append(el("span", "storage-recording", "Recording · Continuous"));
+  const ramFirst = data.ram_first;
+  head.append(el("span", "storage-recording",
+    ramFirst ? (ramFirst.online ? "ARI RAM-first · summaries" :
+      "ARI RAM-first · unavailable") : "Recording · Continuous"));
   card.append(head);
 
   const grid = el("div", "storage-grid");
@@ -125,6 +267,7 @@ function render(data) {
     "Latest device identity, capability and metadata observations are retained as current " +
     "device knowledge regardless of the recording window.");
   card.append(note);
+  if (ramFirst) card.append(ramFirstPanel(ramFirst));
 
   const actions = el("div", "storage-actions");
   const apply = el("button", "storage-apply", "Apply retention");

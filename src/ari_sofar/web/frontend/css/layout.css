@@ -103,6 +103,10 @@
 .storage-details dt, .storage-details dd { margin: 0; }
 .storage-details dd { color: var(--text); text-align: right; overflow-wrap: anywhere; }
 .storage-cleanup { margin-top: 3px; color: var(--muted); }
+.storage-ram-first { margin-top: 8px; border-top: 1px solid var(--border); padding-top: 7px; }
+.storage-session { margin-top: 7px; }
+.storage-session input, .storage-session select { width: 128px; max-width: 48%; min-height: 24px; padding: 2px 5px; font-size: .60rem; }
+.storage-session select[multiple] { min-height: 64px; }
 @media (max-width: 560px) { .storage-grid { grid-template-columns: minmax(0, 1fr); } }
 .drawer-controls { display: flex; align-items: center; gap: 6px; padding: 8px; font: .61rem var(--mono); }
 .drawer-controls select { flex: 1; padding: 5px; }

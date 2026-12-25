@@ -34,6 +34,16 @@ export function seriesColor(group, field, phase, channel = "") {
   // directional red/green for channels.
   if (group === "ac" || group === "pv" || group === "load")
     return COLORS[phase] || COLORS.total;
+  if (group === "omarchy") {
+    if (channel.startsWith("bms_") ||
+        channel === "derived_bms_power_candidate")
+      return token("--phase-l2") || COLORS.total;
+    if (channel === "derived_soc_difference")
+      return token("--phase-l3") || COLORS.total;
+    if (channel.startsWith("integrated_"))
+      return token("--quantity-soc") || COLORS.total;
+    return token("--phase-total") || COLORS.total;
+  }
   if (group === "counters") return token("--phase-total");
   const quantity = FIELD_QUANTITY[field];
   // Single-channel active power keeps one stable neutral channel identity
@@ -49,6 +59,7 @@ export const GROUPS = Object.freeze({
   ac: "Inverter AC / Grid (PCC)",
   pv: "DC input",
   battery: "Battery (inverter-reported)",
+  omarchy: "Persistent Omarchy history (ARI)",
   load: "Signed AC LOAD",
   internal: "Internal (live)",
   bms: "Battery / BMS diagnostics",
@@ -66,6 +77,8 @@ export const FIELDS = Object.freeze({
   ac: ["P", "Q", "Q_EST", "U", "I", "S", "N", "PF", "f"],
   pv: ["P", "U", "I"],
   battery: ["P", "U", "I", "SOC", "SOH", "TEMP"],
+  omarchy: ["SOC", "DSOC", "U", "I", "P", "TEMP", "SOH", "CAP",
+    "ECHG", "EDIS", "ENET"],
   load: ["P"],
   internal: ["STATE", "BUS"],
   bms: ["SOC", "SOH", "U", "I", "CAP", "TEMP", "CLIMIT", "DLIMIT"],
@@ -170,6 +183,126 @@ export const DIAGNOSTIC_FIELDS = Object.freeze({
       label: "Battery discharge lifetime", unit: "kWh", counter: true},
   },
 });
+export const PERSISTENT_FIELD_LABELS = Object.freeze({
+  SOC: "SOC · inverter vs BMS",
+  DSOC: "Δ SOC · BMS − inverter",
+  U: "Voltage · inverter vs BMS",
+  I: "Current · inverter vs BMS",
+  P: "Power · inverter vs BMS candidate",
+  TEMP: "Temperature · inverter vs BMS",
+  SOH: "SOH · inverter vs BMS",
+  CAP: "BMS capacity · raw unresolved",
+  ECHG: "Locally integrated charge",
+  EDIS: "Locally integrated discharge",
+  ENET: "Locally integrated net",
+});
+
+// Persistent Omarchy history is read from the ARI local recorder only. Inverter
+// battery values are the inverter battery interface (0x0604/6); BMS values are
+// the unverified BMS pack telemetry block (0x900E/8). No BMS power register is
+// recorded, so the BMS power overlay is an explicitly marked V×I candidate.
+// Integrated energy is the recorder's own integration, separate from device
+// energy counters in the "counters" group.
+export const PERSISTENT_FIELDS = Object.freeze({
+  SOC: [
+    {phase: "total", channel: "battery1_soc", label: "Inverter SOC",
+      unit: "%", boundary: "Inverter battery interface 0x0604/6",
+      kind: "inverter"},
+    {phase: "l2", channel: "bms_soc", label: "BMS SOC", unit: "%",
+      dashed: true, marker: "square", kind: "bms",
+      boundary: "BMS pack telemetry 0x900E/8 · decoding unverified"},
+  ],
+  DSOC: [
+    {phase: "l3", channel: "derived_soc_difference",
+      label: "BMS − inverter SOC", unit: "pp", marker: "diamond",
+      derived: true, dependencies: ["battery1_soc", "bms_soc"],
+      boundary: "Calculated only from paired same-snapshot inverter and BMS SOC; definitions not calibrated"},
+  ],
+  U: [
+    {phase: "total", channel: "battery1_voltage", label: "Inverter voltage",
+      unit: "V", boundary: "Inverter battery interface 0x0604/6",
+      kind: "inverter"},
+    {phase: "l2", channel: "bms_total_voltage", label: "BMS voltage",
+      unit: "V", dashed: true, marker: "square", kind: "bms",
+      boundary: "BMS pack total voltage 0x900F · decoding unverified"},
+  ],
+  I: [
+    {phase: "total", channel: "battery1_current", label: "Inverter current",
+      unit: "A", boundary: "Inverter battery interface 0x0605/1; charge positive",
+      kind: "inverter"},
+    {phase: "l2", channel: "bms_total_current", label: "BMS current",
+      unit: "A", dashed: true, marker: "square", kind: "bms",
+      boundary: "BMS pack current 0x9010/1 · sign, scale and measurement point unresolved"},
+  ],
+  P: [
+    {phase: "total", channel: "battery1_power", label: "Inverter power",
+      unit: "W", boundary: "Inverter battery interface 0x0606/1; charge positive",
+      kind: "inverter"},
+    {phase: "l2", channel: "derived_bms_power_candidate",
+      label: "BMS V×I candidate", unit: "W", dashed: true,
+      marker: "square", derived: true,
+      dependencies: ["bms_total_voltage", "bms_total_current"],
+      boundary: "Display candidate from unverified BMS voltage and current; not a BMS power measurement"},
+  ],
+  TEMP: [
+    {phase: "total", channel: "battery1_temperature", label: "Inverter temperature",
+      unit: "°C", boundary: "Inverter battery interface temperature 0x0607/1",
+      kind: "inverter"},
+    {phase: "l2", channel: "bms_cell_average_temperature",
+      label: "BMS cell avg. temperature", unit: "°C", dashed: true,
+      marker: "square", kind: "bms",
+      boundary: "BMS cell average temperature 0x9011/1 · decoding unverified"},
+  ],
+  SOH: [
+    {phase: "total", channel: "battery1_soh", label: "Inverter SOH",
+      unit: "%", boundary: "Inverter battery interface 0x0609/1",
+      kind: "inverter"},
+    {phase: "l2", channel: "bms_soh", label: "BMS SOH", unit: "%",
+      dashed: true, marker: "square", kind: "bms",
+      boundary: "BMS pack realtime SOH 0x9013/1 · decoding unverified"},
+  ],
+  CAP: [
+    {phase: "l2", channel: "bms_realtime_capacity",
+      label: "BMS capacity (raw unit unresolved)", unit: "raw",
+      marker: "square", kind: "bms",
+      boundary: "BMS realtime capacity 0x900E/1 · documented unit not established; raw value preserved"},
+  ],
+  ECHG: [
+    {phase: "total", channel: "integrated_battery_charge_wh",
+      label: "Locally integrated charge", unit: "Wh",
+      derived: true, kind: "integrated_energy",
+      boundary: "Locally integrated from inverter battery power samples; not a device energy counter"},
+  ],
+  EDIS: [
+    {phase: "total", channel: "integrated_battery_discharge_wh",
+      label: "Locally integrated discharge", unit: "Wh",
+      derived: true, kind: "integrated_energy",
+      boundary: "Locally integrated from inverter battery power samples; not a device energy counter"},
+  ],
+  ENET: [
+    {phase: "total", channel: "integrated_battery_net_wh",
+      label: "Locally integrated net", unit: "Wh",
+      derived: true, kind: "integrated_energy",
+      boundary: "Locally integrated net battery power; not a device energy counter"},
+  ],
+});
+
+export function isPersistentHistoryGroup(group) {
+  return group === "omarchy";
+}
+export function persistentSeries(field) {
+  return (PERSISTENT_FIELDS[field] || []).map(item => ({...item}));
+}
+export function persistentLocalChannels(field) {
+  const channels = new Set();
+  for (const series of PERSISTENT_FIELDS[field] || []) {
+    for (const channel of series.dependencies || [series.channel]) {
+      if (!channel.startsWith("derived_")) channels.add(channel);
+    }
+  }
+  return [...channels];
+}
+
 export function isDiagnosticGroup(group) {
   return Boolean(DIAGNOSTIC_FIELDS[group]);
 }
@@ -264,6 +397,7 @@ export function isEstimatedHistoryChannel(channel) {
   return ESTIMATED_CHANNELS.has(channel);
 }
 export function seriesFor(group, location, field, available) {
+  if (isPersistentHistoryGroup(group)) return persistentSeries(field);
   if (isDiagnosticGroup(group)) {
     const spec = diagnosticField(group, field);
     if (!spec) return [];

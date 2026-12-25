@@ -24,6 +24,10 @@ from ..transport.remote_rtu import RemoteRtuTransport
 from . import SERVICE_NAME, SNAPSHOT_CONTRACT, VERSION
 from .config import LocalAcquisitionConfig
 from .ownership import AcquisitionOwnership
+from .recorder import (
+    DEFAULT_HISTORY_LIMIT, LocalAcquisitionRecorder, MAX_HISTORY_LIMIT,
+)
+from .ram_first import RamFirstRuntime
 from .plan import (
     ALL_SPECS, DC_BUS_SPEC, ESSENTIAL_SPECS, MASK_SPECS_ORDER,
     CONTROL_SPECS_ORDER, SPEC_BY_NAME, STATE_SPEC, LocalBlockSpec,
@@ -100,6 +104,30 @@ class LocalAcquisitionOwner:
         self.state_store = StateStore(config.state_path, wall_clock=self.wall_clock)
         self.ownership = AcquisitionOwnership(config.ownership_path,
                                               wall_clock=self.wall_clock)
+        self.recorder: LocalAcquisitionRecorder | None = None
+        self.runtime: RamFirstRuntime | None = None
+        self._last_recording_error: str | None = None
+        if config.recording.enabled and config.recording.mode == "legacy":
+            try:
+                self.recorder = LocalAcquisitionRecorder(
+                    config.history_path, device_id=config.device_id,
+                    catalogue_id=config.catalogue_id,
+                    catalogue_version=config.catalogue_version,
+                    retention_hours=config.recording.retention_hours,
+                    max_rows=config.recording.max_rows,
+                    prune_interval_s=config.recording.prune_interval_s,
+                    clock=self.clock, wall_clock=self.wall_clock)
+            except Exception as exc:  # recording failure must not stop acquisition
+                self._last_recording_error = f"{type(exc).__name__}: {exc}"
+        elif config.recording.mode != "legacy":
+            try:
+                self.runtime = RamFirstRuntime(
+                    config, event_log=self.event_log,
+                    wall_clock=self.wall_clock,
+                    summaries_enabled=(config.recording.enabled and
+                                       config.recording.mode == "summaries"))
+            except Exception as exc:  # RAM history must still not block acquisition
+                self._last_recording_error = f"{type(exc).__name__}: {exc}"
         previous = self.state_store.load()
         self.restart_count = int(previous.get("restart_count", 0)) + 1
         self.restart_recovered = bool(previous)
@@ -523,11 +551,48 @@ class LocalAcquisitionOwner:
         self._maybe_persist()
         return self.snapshot()
 
+    def _record_snapshot(self, snapshot: Mapping[str, Any]) -> None:
+        if self.runtime is not None:
+            try:
+                # RAM updates are pure memory/arithmetic; disk work is queued.
+                self.runtime.ingest(snapshot)
+                self._last_recording_error = None
+            except Exception as exc:  # local acquisition/EMS must continue regardless
+                self._last_recording_error = f"{type(exc).__name__}: {exc}"
+            return
+        if self.recorder is None:
+            return
+        try:
+            self.recorder.record_snapshot(snapshot)
+            self._last_recording_error = None
+        except Exception as exc:  # local acquisition/EMS must continue regardless
+            self._last_recording_error = f"{type(exc).__name__}: {exc}"
+
+    def _record_on_demand_result(self, payload: Mapping[str, Any]) -> None:
+        if payload.get("request_status") != "success":
+            return
+        if self.runtime is not None:
+            try:
+                self.runtime.record_on_demand_result(payload)
+                self._last_recording_error = None
+            except Exception as exc:
+                self._last_recording_error = f"{type(exc).__name__}: {exc}"
+            return
+        if self.recorder is None:
+            return
+        try:
+            self.recorder.record_on_demand_result(payload)
+            self._last_recording_error = None
+        except Exception as exc:
+            self._last_recording_error = f"{type(exc).__name__}: {exc}"
+
     def run_cycle(self) -> dict[str, Any]:
         with self._lock:
             if self._closed:
                 raise RuntimeError("local acquisition owner is closed")
-            return self._run_scheduled_cycle()
+            snapshot = self._run_scheduled_cycle()
+            self._record_snapshot(snapshot)
+            return snapshot
 
     # -- manual/autonomous control ownership handover ---------------------------
     def acquire_control_ownership(self, mode: str, owner_id: str, *,
@@ -768,6 +833,7 @@ class LocalAcquisitionOwner:
                     "snapshot_sequence": self.sequence,
                     "provenance": self._provenance(),
                 }
+            self._record_on_demand_result(payload)
             pending.result = payload
             pending.event.set()
             return True
@@ -833,7 +899,13 @@ class LocalAcquisitionOwner:
         now = self.clock()
         if self._last_persist_mono is None or \
                 now - self._last_persist_mono >= STATE_SAVE_INTERVAL_S:
-            self._persist()
+            if self.runtime is not None:
+                # Routine counter state is written by the background writer;
+                # startup/shutdown still persist synchronously.
+                self.runtime.queue_state(self._state_document())
+                self._last_persist_mono = now
+            else:
+                self._persist()
 
     def events(self, *, limit: int = 200) -> dict[str, Any]:
         rows = self.event_log.read(limit=limit)
@@ -844,6 +916,91 @@ class LocalAcquisitionOwner:
             "events": rows,
             "storage_bytes": self.event_log.storage_bytes(),
         }
+
+    def recording_status(self) -> dict[str, Any]:
+        if self.runtime is not None:
+            result = self.runtime.status()
+            result["last_error"] = result.get("last_error") or self._last_recording_error
+            return result
+        if self.recorder is None:
+            return {
+                "enabled": False,
+                "mode": self.config.recording.mode,
+                "path_name": None,
+                "retention_hours": self.config.recording.retention_hours,
+                "max_rows": self.config.recording.max_rows,
+                "source": "existing_local_acquisition_snapshots",
+                "additional_modbus_requests": False,
+                "last_error": self._last_recording_error,
+                "read_only_source": True,
+                "physical_write_capability": False,
+            }
+        result = self.recorder.status()
+        result["mode"] = "legacy"
+        result["last_error"] = result.get("last_error") or self._last_recording_error
+        result["source"] = "existing_local_acquisition_snapshots"
+        result["additional_modbus_requests"] = False
+        return result
+
+    def start_recording_session(self, **kwargs: Any) -> dict[str, Any]:
+        if self.runtime is None:
+            raise ValueError("operator recording sessions require RAM-first mode")
+        return self.runtime.start_session(**kwargs)
+
+    def stop_recording_session(self, session_id: str | None = None) -> dict[str, Any]:
+        if self.runtime is None:
+            raise ValueError("operator recording sessions require RAM-first mode")
+        return self.runtime.stop_session(session_id)
+
+    def recording_sessions(self) -> dict[str, Any]:
+        if self.runtime is not None:
+            return self.runtime.sessions_status()
+        return {
+            "contract": "ari_sofar_operator_recording_sessions_v1",
+            "enabled": False, "recording": False, "active": None,
+            "recent": [], "source": "existing_local_acquisition_snapshots",
+            "additional_modbus_requests": False,
+            "physical_write_capability": False,
+        }
+
+    def recording_session_history(self, session_id: str, **kwargs: Any
+                                  ) -> dict[str, Any]:
+        if self.runtime is None:
+            raise ValueError("operator recording sessions require RAM-first mode")
+        return self.runtime.session_history(session_id, **kwargs)
+
+    def history(self, *, start: Any = None, end: Any = None,
+                channels: Any = None, limit: int = DEFAULT_HISTORY_LIMIT,
+                after: int | None = None,
+                include_raw: bool = False) -> dict[str, Any]:
+        if self.runtime is not None and self.recorder is None:
+            return self.runtime.history(
+                start=start, end=end, channels=channels, limit=limit,
+                after=after, include_raw=include_raw)
+        if self.recorder is None:
+            if limit < 1 or limit > MAX_HISTORY_LIMIT:
+                raise ValueError(f"limit must be 1..{MAX_HISTORY_LIMIT}")
+            return {
+                "contract": "ari_sofar_local_acquisition_history_v1",
+                "read_only": True,
+                "physical_write_capability": False,
+                "device_id": self.config.device_id,
+                "enabled": False,
+                "start": start,
+                "end": end,
+                "channels": channels,
+                "limit": limit,
+                "after": after,
+                "next_after": None,
+                "has_more": False,
+                "count": 0,
+                "samples": [],
+                "error": self._last_recording_error,
+                "retention": self.config.recording.public_dict(),
+            }
+        return self.recorder.query_history(
+            start=start, end=end, channels=channels, limit=limit,
+            after=after, include_raw=include_raw)
 
     def status(self) -> dict[str, Any]:
         snap = self.snapshot()
@@ -869,6 +1026,7 @@ class LocalAcquisitionOwner:
             "last_cycle_duration_s": self._last_cycle_duration_s,
             "last_cycle_estimated_s": self._last_cycle_est_s,
             "scheduling": snap["scheduling"],
+            "recording": self.recording_status(),
         }
 
     def close(self) -> None:
@@ -886,6 +1044,16 @@ class LocalAcquisitionOwner:
                 self.ownership.release(self.config.owner_id)
             except Exception:
                 pass
+            if self.runtime is not None:
+                try:
+                    self.runtime.close()
+                except Exception:
+                    pass
+            if self.recorder is not None:
+                try:
+                    self.recorder.close()
+                except Exception:
+                    pass
             disconnect = getattr(self.transport, "disconnect", None)
             if callable(disconnect):
                 try:

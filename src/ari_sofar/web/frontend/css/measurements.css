@@ -134,6 +134,36 @@
 .battery-diagnostics { margin: 6px 0 0 14px; font: .58rem var(--mono); }
 .battery-diagnostics summary { color: var(--accent); cursor: pointer; }
 .battery-diagnostics div { margin-top: 3px; overflow-wrap: anywhere; }
+.battery-comparison { grid-column: 1 / -1; margin-top: 5px; border-top: 1px solid var(--border); padding: 6px 0 2px; min-width: 0; font-family: var(--mono); }
+.battery-comparison[hidden] { display: none; }
+.battery-comparison > header { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 3px 8px; margin-bottom: 4px; }
+.battery-comparison h3 { color: var(--accent); font-size: .62rem; letter-spacing: .05em; text-transform: uppercase; }
+.battery-comparison-meta { color: var(--muted); font-size: .54rem; overflow-wrap: anywhere; }
+.battery-comparison-table { width: 100%; border-collapse: collapse; table-layout: fixed; font-size: .58rem; font-variant-numeric: tabular-nums; }
+.battery-comparison-table th, .battery-comparison-table td { padding: 2px 4px; border-bottom: 1px solid var(--row-divider); line-height: 1.25; vertical-align: baseline; }
+.battery-comparison-table thead th { color: var(--muted); font-size: .52rem; font-weight: 500; text-transform: uppercase; letter-spacing: .04em; text-align: right; }
+.battery-comparison-table thead th:first-child { width: 28%; text-align: left; }
+.battery-comparison-table thead th small { display: block; color: var(--muted); font-size: .48rem; font-weight: 400; text-transform: none; letter-spacing: 0; }
+.battery-comparison-table tbody th { color: var(--muted); font-size: .56rem; font-weight: 500; text-align: left; white-space: normal; }
+.battery-comparison-table td { text-align: right; white-space: nowrap; }
+.battery-comparison-table td strong { color: var(--text); font-size: .62rem; font-weight: 700; }
+.battery-comparison-table td .unit { display: inline-block; min-width: 22px; margin-left: 3px; color: var(--muted); font-size: .52rem; text-align: left; }
+.battery-comparison-table td[data-battery-side=bms] strong { color: var(--phase-l2); }
+.battery-comparison-table td[data-value-available=false] strong { color: var(--electrical-unavailable); }
+.battery-comparison .measurement-indicator { margin-left: 2px; }
+.battery-energy { margin-top: 5px; border-top: 1px solid var(--border); padding-top: 4px; }
+.battery-energy h4 { display: inline; color: var(--accent); font-size: .58rem; letter-spacing: .04em; text-transform: uppercase; }
+.battery-energy > span { margin-left: 6px; color: var(--muted); font-size: .52rem; }
+.battery-energy-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 4px; margin-top: 3px; }
+.battery-energy-item { display: grid; grid-template-columns: minmax(0, 1fr) auto auto auto; align-items: baseline; gap: 2px; padding: 2px 4px; border-left: 2px solid var(--quantity-soc); background: var(--inset); }
+.battery-energy-item span { color: var(--muted); font-size: .52rem; }
+.battery-energy-item strong { color: var(--text); font-size: .60rem; font-weight: 700; font-variant-numeric: tabular-nums; }
+.battery-energy-item .unit { min-width: 16px; text-align: left; }
+.battery-comparison-note { margin: 5px 0 0; color: var(--muted); font-size: .52rem; line-height: 1.45; }
+@media (max-width: 760px) {
+  .battery-energy-grid { grid-template-columns: 1fr; }
+  .battery-comparison-table thead th:first-child { width: 34%; }
+}
 .evidence-card { margin-bottom: 7px; border: 1px solid var(--border); border-radius: var(--radius-panel); background: var(--inset); padding: 7px; }
 .evidence-card h3 { margin-bottom: 6px; color: var(--accent); font: 800 .66rem var(--mono); }
 .evidence-card dl, #sample-details { display: grid; grid-template-columns: minmax(125px, 1fr) minmax(0, 2fr); gap: 1px; margin: 0; background: var(--border); }
