@@ -7,13 +7,24 @@ import {formatValue} from "./formatting.js";
 import {electricalPresentation} from "./color-semantics.js";
 
 export const PANEL_IDS = Object.freeze([
-  "ac-inverter", "ac-pcc", "ac-load", "dc-input", "battery", "internal", "quadrant", "history",
+  "ac-inverter", "ac-pcc", "ac-load", "dc-input", "battery", "battery-pcu",
+  "internal", "quadrant", "history",
 ]);
 const TITLES = Object.freeze({
   "ac-inverter": "Inverter AC", "ac-pcc": "Grid (PCC)", "ac-load": "AC LOAD / EPS",
-  "dc-input": "DC input", battery: "Battery", internal: "Internal measurements",
+  "dc-input": "DC input", battery: "Battery", "battery-pcu": "Battery PCU",
+  internal: "Internal measurements",
   quadrant: "Four-quadrant power diagram", history: "Measurement history",
 });
+const PCU_STATE_LABELS = Object.freeze({
+  0: "Update", 1: "Check", 2: "Normal", 3: "Active",
+  4: "Fault", 5: "Permanent fault",
+});
+export function pcuStateLabel(value) {
+  const code = Number(value);
+  if (!Number.isInteger(code)) return null;
+  return PCU_STATE_LABELS[code] || `Code ${code}`;
+}
 export const FOCUSABLE_PANELS = Object.freeze(["quadrant", "history"]);
 const STORAGE_KEY = "ari-sofar.workspace.panels.v1";
 const expandHandlers = new Map();
@@ -109,7 +120,9 @@ function applyPanel(id) {
 }
 function updateLayout() {
   for (const grid of document.querySelectorAll(".ac-matrices, .dc-grid, .science-grid")) {
-    const panels = [...grid.querySelectorAll(":scope > [data-workspace-panel]")];
+    // The DC grid groups its panels in left/right columns so Battery PCU can
+    // sit directly below DC input while Battery remains in the right column.
+    const panels = [...grid.querySelectorAll("[data-workspace-panel]")];
     if (!panels.length) continue;
     const expanded = panels.filter(panel => panel.dataset.collapsed !== "true").length;
     grid.dataset.expandedCount = String(expanded);
@@ -470,6 +483,23 @@ export function updateSummaries({snapshot, status, quadrant} = {}) {
     setPanelSummaryParts("battery", [
       "SOC ", valuePart(soc, "battery1_soc", {stale}), " · ",
       valuePart(power, "battery1_power", {stale}), statusText(power || soc, status)]);
+  if (!isPanelHiddenByFocus("battery-pcu")) {
+    const pcuSelector = find(snapshot, "pcu_selector");
+    const pcuState = find(snapshot, "pcu_selected_state_code");
+    const pcuPower = find(snapshot, "pcu_selected_lv_power_w");
+    const selectorValue = pcuSelector && Number.isFinite(Number(pcuSelector.value)) ?
+      Math.trunc(Number(pcuSelector.value)) : null;
+    const stateLabel = pcuState ? pcuStateLabel(pcuState.value) : null;
+    if (!pcuSelector && !pcuState && !pcuPower) {
+      setPanelSummary("battery-pcu", `PCU telemetry not acquired${stale ? " · stale" : ""}`);
+    } else {
+      setPanelSummaryParts("battery-pcu", [
+        selectorValue != null ? `PCU ${selectorValue}` : "PCU —",
+        stateLabel ? ` · ${stateLabel}` : "",
+        " · LV ", valuePart(pcuPower, "pcu_selected_lv_power_w", {stale}),
+        statusText(pcuPower || pcuSelector, status)]);
+    }
+  }
   const bus = snapshot?.internal?.dc_bus;
   const state = snapshot?.internal?.state;
   const stateText = state?.measurement ?

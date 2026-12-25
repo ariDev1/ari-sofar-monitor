@@ -81,8 +81,11 @@ def snapshot_to_latest(snapshot: Mapping[str, Any], device, catalogue) -> dict[s
             "catalogue_version": getattr(catalogue, "version", None),
             "decoder_version": DECODER_VERSION,
             "snapshot_sequence": sequence,
+            "fresh": bool(block.get("fresh")),
             "source": "omarchy_snapshot",
         }
+        if block.get("selector_check") is not None:
+            item["selector_check"] = block["selector_check"]
         blocks.append(item)
         block_bytes[name] = item
         if name == "ac" and raw is not None and len(raw) >= 4:
@@ -131,6 +134,7 @@ def snapshot_to_latest(snapshot: Mapping[str, Any], device, catalogue) -> dict[s
                 "catalogue_compatibility_status": compatibility,
                 "capability_status": capability,
                 "snapshot_sequence": sequence,
+                "fresh": bool(block.get("fresh")),
                 "source": "omarchy_snapshot",
             })
     reference = completed or started

@@ -79,3 +79,141 @@ documentation_source = "SOFAR G3 2021 PDF AC LOAD/EPS 0x051C; V1.22 sheet 3; V1.
 accessibility = "read_verified"
 semantic_status = "provisional"
 sign_status = "unvalidated_preserved"
+
+# Battery PCU selected-module telemetry (manufacturer-documented FC03 reads).
+# Selector 0x6044 is read-only acquisition evidence and is never written.
+[[register]]
+id = "pcu_selector"
+address = 0x6044
+function_code = 3
+count = 1
+data_type = "U16"
+byte_order = "big"
+word_order = "high_first"
+scale = 1
+unit = "code"
+location = "Battery PCU selector"
+description = "Selected PCU module selector readback; read-only acquisition, never written"
+documentation_source = "SOFAR G3 V1.39 §5.8.2 and V1.22 row 787 PCU_Inquire 0x6044/1"
+accessibility = "read_verified"
+semantic_status = "documented_unverified"
+sign_status = "not_applicable"
+
+[[register]]
+id = "pcu_selected_state_code"
+address = 0x6020
+function_code = 3
+count = 1
+data_type = "U16"
+byte_order = "big"
+word_order = "high_first"
+scale = 1
+unit = "code"
+location = "Battery PCU selected module"
+description = "Selected PCU module state enum (0 Update, 1 Check, 2 Normal, 3 Active, 4 Fault, 5 Permanent Fault)"
+documentation_source = "SOFAR G3 V1.39 §5.8.1 and V1.22 row 771 PCU_Work_State 0x6020"
+accessibility = "read_verified"
+semantic_status = "documented_unverified"
+sign_status = "not_applicable"
+
+[[register]]
+id = "pcu_selected_internal_temperature_c"
+address = 0x6021
+function_code = 3
+count = 1
+data_type = "U16"
+byte_order = "big"
+word_order = "high_first"
+scale = 1
+unit = "°C"
+location = "Battery PCU selected module"
+description = "Selected PCU chassis internal temperature; U16 x1 °C"
+documentation_source = "SOFAR G3 V1.39 §5.8.1 and V1.22 row 772 PCU_Internal_Temperature 0x6021"
+accessibility = "read_verified"
+semantic_status = "documented_unverified"
+sign_status = "not_applicable"
+
+[[register]]
+id = "pcu_selected_radiator1_temperature_c"
+address = 0x6022
+function_code = 3
+count = 1
+data_type = "I16"
+byte_order = "big"
+word_order = "high_first"
+scale = 1
+unit = "°C"
+location = "Battery PCU selected module"
+description = "Selected PCU radiator 1 temperature; S16 x1 °C"
+documentation_source = "SOFAR G3 V1.39 §5.8.1 and V1.22 row 773 PCU_Radiator_Temperature1 0x6022"
+accessibility = "read_verified"
+semantic_status = "documented_unverified"
+sign_status = "unvalidated_preserved"
+
+[[register]]
+id = "pcu_selected_hv_voltage_v"
+address = 0x602C
+function_code = 3
+count = 1
+data_type = "U16"
+byte_order = "big"
+word_order = "high_first"
+scale = 0.1
+unit = "V"
+location = "Battery PCU selected module"
+description = "Selected PCU DC high-voltage side voltage; U16 x0.1 V; no high-side current/power register documented"
+documentation_source = "SOFAR G3 V1.39 §5.8.1 and V1.22 row 777 PCU_DC_High_Voltage 0x602C"
+accessibility = "read_verified"
+semantic_status = "documented_unverified"
+sign_status = "not_applicable"
+
+[[register]]
+id = "pcu_selected_lv_voltage_v"
+address = 0x602D
+function_code = 3
+count = 1
+data_type = "U16"
+byte_order = "big"
+word_order = "high_first"
+scale = 0.1
+unit = "V"
+location = "Battery PCU selected module"
+description = "Selected PCU DC low-voltage side voltage; U16 x0.1 V"
+documentation_source = "SOFAR G3 V1.39 §5.8.1 and V1.22 row 778 PCU_DC_Low_Voltage 0x602D"
+accessibility = "read_verified"
+semantic_status = "documented_unverified"
+sign_status = "not_applicable"
+
+[[register]]
+id = "pcu_selected_lv_current_a"
+address = 0x602E
+function_code = 3
+count = 1
+data_type = "I16"
+byte_order = "big"
+word_order = "high_first"
+scale = 0.1
+unit = "A"
+location = "Battery PCU selected module"
+description = "Selected PCU DC low-voltage side current; S16 x0.1 A; charging positive, discharging negative"
+documentation_source = "SOFAR G3 V1.39 §5.8.1 and V1.22 row 779 PCU_Low_Current 0x602E"
+accessibility = "read_verified"
+semantic_status = "documented_unverified"
+sign_status = "unvalidated_preserved"
+
+[[register]]
+id = "pcu_selected_lv_power_w"
+address = 0x602F
+function_code = 3
+count = 1
+data_type = "I16"
+byte_order = "big"
+word_order = "high_first"
+scale = 10
+unit = "W"
+location = "Battery PCU selected module"
+description = "Selected PCU DC low-voltage side power; S16 x0.01 kW = 10 W/LSB; charging positive, discharging negative; selected-module low-side only, not aggregate battery charging power"
+documentation_source = "SOFAR G3 V1.39 §5.8.1 and V1.22 row 780 PCU_Low_Power 0x602F"
+accessibility = "read_verified"
+semantic_status = "documented_unverified"
+sign_status = "unvalidated_preserved"

@@ -23,7 +23,8 @@ from typing import Any, Callable, Iterable, Mapping
 from .recorder import (
     ALL_CHANNELS, BLOCK_FIELDS, DEFAULT_HISTORY_LIMIT, DERIVED_ENERGY_COUNTERS,
     HISTORY_CONTRACT, MAX_HISTORY_LIMIT, LocalAcquisitionRecorder,
-    decode_block_fields, null_block_fields,
+    PCU_ENERGY_KINDS, decode_block_fields, is_known_channel,
+    null_block_fields, pcu_energy_channel, pcu_energy_module_id,
 )
 
 SUMMARY_CONTRACT = "ari_sofar_compact_summaries_v1"
@@ -48,8 +49,14 @@ SUMMARY_CHANNELS = (
     "inverter_reactive_power_total", "load_active_power_total",
     "ac_frequency", "dc_bus_voltage", "inverter_operating_state",
 )
-SUMMARY_CHANNELS = SUMMARY_CHANNELS = tuple(dict.fromkeys(
+SUMMARY_CHANNELS = tuple(dict.fromkeys(
     SUMMARY_CHANNELS + tuple(item[0] for item in DERIVED_ENERGY_COUNTERS)))
+PCU_ENERGY_MAX_GAP_S = 65.0
+PCU_ENERGY_TRANSFORMS = {
+    "charge": lambda v: max(v, 0.0),
+    "discharge": lambda v: max(-v, 0.0),
+    "net": lambda v: v,
+}
 
 _CHANNEL_BLOCK = {
     field[0]: (block_name, field[4])
@@ -128,7 +135,7 @@ def _validate_history_args(*, start: Any = None, end: Any = None,
                 name = part.strip()
                 if not name:
                     continue
-                if name not in ALL_CHANNELS:
+                if not is_known_channel(name):
                     raise ValueError(f"unknown channel: {name}")
                 if name not in channel_list:
                     channel_list.append(name)
@@ -357,6 +364,7 @@ class EnergyIntegrator:
         self.checkpoint_interval_s = float(checkpoint_interval_s)
         self.counters: dict[str, dict[str, Any]] = {}
         self.channel_state: dict[str, dict[str, Any]] = {}
+        self.pcu_modules: set[int] = set()
         for name, _source, _transform in DERIVED_ENERGY_COUNTERS:
             self.counters[name] = {
                 "value_wh": 0.0, "last_sample_at": None,
@@ -376,11 +384,55 @@ class EnergyIntegrator:
                         "last_bucket_value": float(
                             item.get("last_bucket_value") or item.get("value_wh") or 0.0),
                     }
+            for name, item in previous.items():
+                module = pcu_energy_module_id(name)
+                if module is None or name in self.counters or \
+                        not isinstance(item, Mapping):
+                    continue
+                self.pcu_modules.add(module)
+                self.counters[name] = {
+                    "value_wh": float(item.get("value_wh") or 0.0),
+                    "last_sample_at": item.get("last_sample_at"),
+                    "last_source_value": (
+                        float(item["last_source_value"])
+                        if _finite(item.get("last_source_value")) else None),
+                    "last_bucket_value": float(
+                        item.get("last_bucket_value") or item.get("value_wh") or 0.0),
+                }
         self.bucket_start: datetime | None = None
         self.bucket_stats: dict[str, dict[str, Any]] = {}
         self.bucket_failed = False
         self.bucket_observed = False
         self._last_checkpoint_at: datetime | None = None
+
+    def _counter_specs(self):
+        yield from DERIVED_ENERGY_COUNTERS
+        for module in sorted(self.pcu_modules):
+            for kind in PCU_ENERGY_KINDS:
+                name = pcu_energy_channel(module, kind)
+                yield name, f"pcu_module_{module}_lv_power_w", \
+                    PCU_ENERGY_TRANSFORMS[kind]
+
+    def _ensure_pcu_module(self, module: int) -> None:
+        if module in self.pcu_modules:
+            return
+        self.pcu_modules.add(module)
+        for kind in PCU_ENERGY_KINDS:
+            name = pcu_energy_channel(module, kind)
+            self.counters[name] = {
+                "value_wh": 0.0, "last_sample_at": None,
+                "last_source_value": None, "last_bucket_value": 0.0,
+            }
+            if self.bucket_start is not None:
+                self.counters[name]["last_bucket_value"] = 0.0
+
+    def _summary_channels(self) -> tuple[str, ...]:
+        dynamic = tuple(
+            pcu_energy_channel(module, kind)
+            for module in sorted(self.pcu_modules)
+            for kind in PCU_ENERGY_KINDS)
+        return SUMMARY_CHANNELS + tuple(
+            name for name in dynamic if name not in SUMMARY_CHANNELS)
 
     def _reset_bucket(self, start: datetime) -> None:
         self.bucket_start = start
@@ -415,15 +467,19 @@ class EnergyIntegrator:
         blocks = snapshot.get("blocks") or {}
         by_name = {name: block for name, block in blocks.items()
                    if isinstance(block, Mapping)}
-        source_values = self._energy_sources(by_name)
-        for name, source_name, transform in DERIVED_ENERGY_COUNTERS:
+        source_values, pcu_module = self._energy_sources(by_name)
+        if pcu_module is not None:
+            self._ensure_pcu_module(pcu_module)
+        for name, source_name, transform in self._counter_specs():
             state = self.counters[name]
             current = source_values.get(source_name)
             last_at = _maybe_ts(state.get("last_sample_at"))
             last_source = state.get("last_source_value")
+            max_gap = (PCU_ENERGY_MAX_GAP_S
+                       if pcu_energy_module_id(name) is not None else 5.0)
             if current is not None and last_at is not None and last_source is not None:
                 dt = (generated - last_at).total_seconds()
-                if 0 < dt <= 5.0:
+                if 0 < dt <= max_gap:
                     state["value_wh"] += 0.5 * (
                         float(transform(last_source)) + float(transform(current))
                     ) * dt / 3600.0
@@ -445,7 +501,7 @@ class EnergyIntegrator:
                  if item.get("outcome") == "success" and item.get("fresh")
                  and item.get("value") is not None
                  and _finite(item.get("value"))}
-        for name in SUMMARY_CHANNELS:
+        for name in self._summary_channels():
             if name in self.counters:
                 stat = self._stat(name)
                 counter = self.counters[name]
@@ -462,9 +518,11 @@ class EnergyIntegrator:
                 previous_at = stat.get("_previous_sample_at")
                 if previous_at is not None:
                     dt = (generated - previous_at).total_seconds()
-                    if 0 < dt <= 5.0:
+                    max_gap = (PCU_ENERGY_MAX_GAP_S
+                               if pcu_energy_module_id(name) is not None else 5.0)
+                    if 0 < dt <= max_gap:
                         stat["covered"] += dt
-                    elif dt > 5.0:
+                    elif dt > max_gap:
                         stat["gaps"] += 1
                 stat["_previous_sample_at"] = generated
                 continue
@@ -504,7 +562,9 @@ class EnergyIntegrator:
             self._last_checkpoint_at = generated
         return completed, checkpoint_due
 
-    def _energy_sources(self, blocks: Mapping[str, Any]) -> dict[str, float | None]:
+    def _energy_sources(
+            self, blocks: Mapping[str, Any]
+    ) -> tuple[dict[str, float | None], int | None]:
         def values(block_name: str) -> dict[str, float] | None:
             block = blocks.get(block_name)
             if not isinstance(block, Mapping):
@@ -526,7 +586,25 @@ class EnergyIntegrator:
         pv = values("pv")
         ac = values("ac")
         load = values("load_total")
-        return {
+        selector_block = blocks.get("pcu_selector")
+        selector_check = (selector_block.get("selector_check")
+                          if isinstance(selector_block, Mapping) else None)
+        selector_consistent = (not isinstance(selector_check, Mapping) or
+                               selector_check.get("consistent") is True)
+        pcu_selector = values("pcu_selector") if selector_consistent else None
+        pcu = values("pcu_electrical")
+        pcu_module = None
+        pcu_power = None
+        if pcu_selector and pcu:
+            raw_module = pcu_selector.get("pcu_selector")
+            if _finite(raw_module) and float(raw_module).is_integer():
+                candidate = int(raw_module)
+                if 1 <= candidate <= 32:
+                    power = pcu.get("pcu_selected_lv_power_w")
+                    if power is not None:
+                        pcu_module = candidate
+                        pcu_power = power
+        sources = {
             "battery1_power": battery.get("battery1_power") if battery else None,
             "pv_total": (pv.get("pv1_power", 0.0) + pv.get("pv2_power", 0.0))
             if pv else None,
@@ -537,6 +615,9 @@ class EnergyIntegrator:
             "load_active_power_total": load.get("load_active_power_total")
             if load else None,
         }
+        if pcu_module is not None:
+            sources[f"pcu_module_{pcu_module}_lv_power_w"] = pcu_power
+        return sources, pcu_module
 
     def _finalize_bucket(self) -> list[dict[str, Any]]:
         if self.bucket_start is None:
@@ -544,7 +625,7 @@ class EnergyIntegrator:
         bucket_start = self.bucket_start
         expected = 60.0
         rows = []
-        for name in SUMMARY_CHANNELS:
+        for name in self._summary_channels():
             stat = self.bucket_stats.get(name)
             if name in self.counters:
                 unit = "Wh"
@@ -1020,7 +1101,7 @@ class SessionManager:
                 "integrated_battery_charge_wh", "integrated_battery_discharge_wh"]
         selected = []
         for channel in channels:
-            if not isinstance(channel, str) or channel not in ALL_CHANNELS:
+            if not isinstance(channel, str) or not is_known_channel(channel):
                 raise ValueError(f"unknown channel: {channel!r}")
             if channel not in selected:
                 selected.append(channel)

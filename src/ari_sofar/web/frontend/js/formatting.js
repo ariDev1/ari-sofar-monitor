@@ -6,7 +6,7 @@ export function signedQuantity(name, unit) {
   return unit === "var" || unit === "kWh" || unit === "W" ||
     name?.includes("reactive_power") || name?.includes("difference") ||
     name?.includes("power_factor") || name?.includes("calculated_pf") ||
-    name === "battery1_current";
+    name === "battery1_current" || name?.includes("pcu_selected_lv_current");
 }
 export function formatValue(value, name = "", unit = "", signed = signedQuantity(name, unit)) {
   if (value === null || value === undefined) return "—";

@@ -167,6 +167,40 @@ policy is disabled by default and no bus request is included in the current
 operational configuration; historical v0.5.0 acceptance is available from the
 `v0.5.0` Git tag.
 
+## PCU selected-module telemetry
+
+The local acquisition owner includes three optional slow FC03 blocks for the
+manufacturer-documented selected PCU module:
+
+| Block | Address/count | Decode |
+|---|---|---|
+| `pcu_selector` | `0x6044/1` | Selected module readback only; never written |
+| `pcu_state_temperature` | `0x6020/3` | State enum `U16`; internal temperature `U16 ×1 °C`; radiator 1 `S16 ×1 °C` |
+| `pcu_electrical` | `0x602C/4` | HV voltage `U16 ×0.1 V`; LV voltage `U16 ×0.1 V`; LV current `S16 ×0.1 A`; LV power `S16 ×0.01 kW` (stored as W, 10 W/LSB) |
+
+They use `pcu_interval_s` (default 30 s), run only in optional cycle slack
+after the essential 1 s plan, and never add a second poller, service or
+persistence store. Each PCU group reads selector before
+(`0x6044/1 -> 0x6020/3 -> 0x602C/4`) and selector again after; the
+`pcu_selector` block preserves the before/after raw words in
+`selector_check` and records whether they match. The group requires all four
+reads to fit in cycle slack and is deferred otherwise. The RAM-first runtime
+decodes the blocks from snapshots and derives module-scoped
+`integrated_pcu_<module>_lv_charge_wh`,
+`integrated_pcu_<module>_lv_discharge_wh` and
+`integrated_pcu_<module>_lv_net_wh` from the selected module's low-side power
+with the existing gap-safe integrator and compact summaries (only observed
+modules are activated; PCU integration accepts the 30 s acquisition cadence
+with a bounded 65 s gap threshold and never bridges failed/stale/missing PCU
+samples). The Viewer shows a collapsible **Battery PCU** panel below DC input
+in the left column while preserving the existing **Battery** panel in the right
+column. It identifies the selected module, freshness and selected-module
+scope, computes the PCU-internal minus battery temperature difference only when
+both inputs are fresh, and does not fabricate module 2 values, high-side
+current/power or conversion-efficiency estimates. See
+[research/ari-pcu-population-identity-acquisition-plan-20261225](research/ari-pcu-population-identity-acquisition-plan-20261225.md)
+and [research/ari-pcu-candidate-registers-readonly-20261225](research/ari-pcu-candidate-registers-readonly-20261225.md).
+
 ## Extended diagnostics (opt-in, disabled by default)
 
 The opt-in `diagnostics_policy = "adaptive"` path uses candidate6 and the fixed

@@ -160,9 +160,30 @@
 .battery-energy-item strong { color: var(--text); font-size: .60rem; font-weight: 700; font-variant-numeric: tabular-nums; }
 .battery-energy-item .unit { min-width: 16px; text-align: left; }
 .battery-comparison-note { margin: 5px 0 0; color: var(--muted); font-size: .52rem; line-height: 1.45; }
+.pcu-table { align-items: start; gap: 6px 12px; }
+.pcu-table > .pcu-meta, .pcu-table > .pcu-energy-group,
+.pcu-table > .pcu-scope-note { grid-column: 1 / -1; }
+.pcu-meta { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 10px; padding: 4px 7px; border: 1px solid var(--border); background: var(--inset); color: var(--muted); font: .56rem/1.4 var(--mono); }
+.pcu-meta [data-pcu-selected] { color: var(--accent); font-weight: 700; }
+.pcu-meta [data-pcu-scope] { margin-left: auto; }
+.pcu-table .phase-group { min-width: 0; }
+.pcu-table .phase-group .measurement-row { grid-template-columns: minmax(0, 1fr) auto 32px auto; }
+.pcu-table .phase-group .measurement-row .label { white-space: normal; }
+.pcu-table .phase-group .measurement-row .unit { text-align: left; min-width: 0; }
+.pcu-table [data-pcu-temp-delta] .label { color: var(--accent); }
+.pcu-energy-group { padding: 5px 7px 4px; border: 1px solid var(--border); background: var(--inset); }
+.pcu-energy-source { color: var(--muted); font: .52rem/1.4 var(--mono); }
+.pcu-energy-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 4px; margin-top: 4px; }
+.pcu-scope-note { margin: 0; padding: 3px 7px 0; color: var(--muted); font: .53rem/1.45 var(--mono); }
 @media (max-width: 760px) {
-  .battery-energy-grid { grid-template-columns: 1fr; }
+  .battery-energy-grid, .pcu-energy-grid { grid-template-columns: 1fr; }
   .battery-comparison-table thead th:first-child { width: 34%; }
+}
+@media (max-width: 600px) {
+  .pcu-table { grid-template-columns: 1fr; }
+  .pcu-table > .pcu-meta, .pcu-table > .pcu-energy-group,
+  .pcu-table > .pcu-scope-note { grid-column: 1; }
+  .pcu-meta [data-pcu-scope] { margin-left: 0; }
 }
 .evidence-card { margin-bottom: 7px; border: 1px solid var(--border); border-radius: var(--radius-panel); background: var(--inset); padding: 7px; }
 .evidence-card h3 { margin-bottom: 6px; color: var(--accent); font: 800 .66rem var(--mono); }

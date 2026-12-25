@@ -58,6 +58,7 @@
 .strip-state { margin-left: auto; }
 .strip-state:empty { display: none; }
 .dc-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; align-items: start; }
+.dc-column { display: grid; gap: 6px; align-content: start; min-width: 0; }
 .science-grid { display: grid; grid-template-columns: minmax(490px, 38%) minmax(0, 1fr); gap: 6px; align-items: start; min-width: 0; }
 .science-panel { min-width: 0; padding: 6px 8px; }
 .section-title { margin-bottom: 5px; }

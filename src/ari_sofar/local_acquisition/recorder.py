@@ -13,6 +13,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import sqlite3
 import threading
 from typing import Any, Callable, Iterable, Mapping
@@ -133,6 +134,32 @@ BLOCK_FIELDS: dict[str, dict[str, Any]] = {
         "fields": [("inverter_operating_state", 0, "U16", 1.0, "code", "provisional", "not_applicable")],
         "decoder_version": DECODER_VERSION, "catalogue_local": True,
     },
+    "pcu_selector": {
+        "address": 0x6044, "count": 1,
+        "fields": [
+            ("pcu_selector", 0, "U16", 1.0, "code", "documented_unverified", "not_applicable"),
+        ],
+        "decoder_version": DECODER_VERSION, "catalogue_local": True,
+    },
+    "pcu_state_temperature": {
+        "address": 0x6020, "count": 3,
+        "fields": [
+            ("pcu_selected_state_code", 0, "U16", 1.0, "code", "documented_unverified", "not_applicable"),
+            ("pcu_selected_internal_temperature_c", 1, "U16", 1.0, "°C", "documented_unverified", "not_applicable"),
+            ("pcu_selected_radiator1_temperature_c", 2, "I16", 1.0, "°C", "documented_unverified", "unvalidated_preserved"),
+        ],
+        "decoder_version": DECODER_VERSION, "catalogue_local": True,
+    },
+    "pcu_electrical": {
+        "address": 0x602C, "count": 4,
+        "fields": [
+            ("pcu_selected_hv_voltage_v", 0, "U16", 0.1, "V", "documented_unverified", "not_applicable"),
+            ("pcu_selected_lv_voltage_v", 1, "U16", 0.1, "V", "documented_unverified", "not_applicable"),
+            ("pcu_selected_lv_current_a", 2, "I16", 0.1, "A", "documented_unverified", "unvalidated_preserved"),
+            ("pcu_selected_lv_power_w", 3, "I16", 10.0, "W", "documented_unverified", "unvalidated_preserved"),
+        ],
+        "decoder_version": DECODER_VERSION, "catalogue_local": True,
+    },
     "dc_bus_voltage": {
         "address": 0x06CC, "count": 1,
         "fields": [("dc_bus_voltage", 0, "U16", 0.1, "V", "provisional", "not_applicable")],
@@ -197,6 +224,30 @@ DERIVED_MAX_GAP_S = 5.0
 ALL_CHANNELS = tuple(
     field[0] for definition in BLOCK_FIELDS.values() for field in definition["fields"]
 ) + DERIVED_COUNTER_NAMES
+
+# PCU integrated energy is module-scoped so selector changes never blend
+# accumulators across modules. Only observed modules are activated and
+# emitted to summaries/history.
+PCU_ENERGY_KINDS = ("charge", "discharge", "net")
+_PCU_ENERGY_CHANNEL_RE = re.compile(
+    r"^integrated_pcu_(?P<module>[1-9][0-9]?)_lv_(?:charge|discharge|net)_wh$")
+
+
+def pcu_energy_channel(module_id: int, kind: str) -> str:
+    if kind not in PCU_ENERGY_KINDS:
+        raise ValueError(f"unknown PCU energy kind: {kind!r}")
+    return f"integrated_pcu_{int(module_id)}_lv_{kind}_wh"
+
+
+def pcu_energy_module_id(channel: str) -> int | None:
+    if not isinstance(channel, str):
+        return None
+    match = _PCU_ENERGY_CHANNEL_RE.match(channel)
+    return int(match.group("module")) if match else None
+
+
+def is_known_channel(channel: str) -> bool:
+    return channel in ALL_CHANNELS or _PCU_ENERGY_CHANNEL_RE.match(channel) is not None
 
 
 class RecorderError(RuntimeError):
@@ -271,7 +322,7 @@ class LocalAcquisitionRecorder:
         if channels is not None:
             selected = []
             for channel in channels:
-                if not isinstance(channel, str) or channel not in ALL_CHANNELS:
+                if not isinstance(channel, str) or not is_known_channel(channel):
                     raise ValueError(f"unknown recording channel: {channel!r}")
                 if channel not in selected:
                     selected.append(channel)
@@ -904,7 +955,7 @@ class LocalAcquisitionRecorder:
                     name = part.strip()
                     if not name:
                         continue
-                    if name not in ALL_CHANNELS:
+                    if not is_known_channel(name):
                         raise ValueError(f"unknown channel: {name}")
                     if name not in channel_list:
                         channel_list.append(name)

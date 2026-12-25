@@ -30,8 +30,8 @@ from .recorder import (
 from .ram_first import RamFirstRuntime
 from .plan import (
     ALL_SPECS, DC_BUS_SPEC, ESSENTIAL_SPECS, MASK_SPECS_ORDER,
-    CONTROL_SPECS_ORDER, SPEC_BY_NAME, STATE_SPEC, LocalBlockSpec,
-    TimingEstimator, spec_for_range,
+    CONTROL_SPECS_ORDER, PCU_SPECS_ORDER, SPEC_BY_NAME, STATE_SPEC,
+    LocalBlockSpec, TimingEstimator, spec_for_range,
 )
 
 STATE_SCHEMA = "ari_sofar_local_acquisition_state_v1"
@@ -214,6 +214,9 @@ class LocalAcquisitionOwner:
             # older configuration still selects a slower protection cadence.
             return max(10.0, min(
                 15.0, self.config.passive_fault_bms_interval_s * 2.5))
+        if spec.interval_group == "pcu":
+            return max(self.config.snapshot_max_age_s,
+                       self.config.pcu_interval_s * 2 + self.config.poll_interval_s)
         return max(10.0, min(
             15.0, self.config.passive_fault_bms_interval_s * 2.5))
 
@@ -230,6 +233,8 @@ class LocalAcquisitionOwner:
             return self.config.battery_limits_interval_s
         if spec.interval_group == "bms_protection":
             return self.config.passive_fault_bms_interval_s
+        if spec.interval_group == "pcu":
+            return self.config.pcu_interval_s
         return self.config.poll_interval_s
 
     def _internal_success_entry(self, spec: LocalBlockSpec, result: BlockResult,
@@ -283,6 +288,114 @@ class LocalAcquisitionOwner:
                 "provenance": self._provenance(sequence=sequence),
                 "_observed_mono": now_mono,
             }
+
+    def _run_pcu_group(self, sequence: int, now_mono: float):
+        """Read selector -> state/temp -> electrical -> selector verification.
+
+        The group is only scheduled when all four serial reads fit in the
+        cycle budget. Both selector reads bracket the group and are preserved
+        in the selector block's ``selector_check`` evidence; no selector write
+        is ever performed.
+        """
+        selector_spec, state_spec, electrical_spec = PCU_SPECS_ORDER
+        reads = 0
+        errors = 0
+        connection_lost = False
+        yielded = False
+        if not self.ownership.allows_local_acquisition(self.config.owner_id):
+            return reads, errors, connection_lost, True
+        pre = self._read_spec(selector_spec, sequence, self.clock())
+        reads += 1
+        if pre.outcome != "success":
+            errors += 1
+        if pre.error_category == "connection_lost":
+            connection_lost = True
+        results = {selector_spec.name: pre}
+        selector_check = {
+            "before_raw": list(pre.raw) if pre.raw is not None else None,
+            "after_raw": None,
+            "consistent": False,
+            "before_outcome": pre.outcome,
+            "after_outcome": None,
+            "before_response_received_at": _iso(pre.response_received_at)
+            if pre.response_received_at else None,
+            "after_response_received_at": None,
+        }
+        if pre.outcome != "success" or pre.raw is None:
+            state_result = electrical_result = post = None
+        elif not self.ownership.allows_local_acquisition(self.config.owner_id):
+            yielded = True
+            state_result = electrical_result = post = None
+        else:
+            state_result = self._read_spec(state_spec, sequence, self.clock())
+            results[state_spec.name] = state_result
+            reads += 1
+            if state_result.outcome != "success":
+                errors += 1
+            if state_result.error_category == "connection_lost":
+                connection_lost = True
+            if not self.ownership.allows_local_acquisition(self.config.owner_id):
+                yielded = True
+                electrical_result = post = None
+            else:
+                electrical_result = self._read_spec(
+                    electrical_spec, sequence, self.clock())
+                results[electrical_spec.name] = electrical_result
+                reads += 1
+                if electrical_result.outcome != "success":
+                    errors += 1
+                if electrical_result.error_category == "connection_lost":
+                    connection_lost = True
+                if not self.ownership.allows_local_acquisition(
+                        self.config.owner_id):
+                    yielded = True
+                    post = None
+                else:
+                    started = _utc(self.wall_clock)
+                    try:
+                        post = _read_block(
+                            self._device, self.transport,
+                            "pcu_selector_verify",
+                            selector_spec.address, selector_spec.count)
+                    except Exception as exc:
+                        at = _utc(self.wall_clock)
+                        post = BlockResult(
+                            "pcu_selector_verify", selector_spec.address,
+                            selector_spec.count, at, at, None, None,
+                            "communication_error", f"{type(exc).__name__}: {exc}",
+                            error_category=("coordination_error"
+                                            if isinstance(exc, ChannelLockError)
+                                            else "communication_error"))
+                    reads += 1
+                    if post.outcome != "success":
+                        errors += 1
+                    if post.error_category == "connection_lost":
+                        connection_lost = True
+                    selector_check["after_outcome"] = post.outcome
+                    selector_check["after_raw"] = (
+                        list(post.raw) if post.raw is not None else None)
+                    selector_check["after_response_received_at"] = (
+                        _iso(post.response_received_at)
+                        if post.response_received_at else None)
+                    selector_check["consistent"] = bool(
+                        pre.raw == post.raw and
+                        post.outcome == "success")
+                    if not selector_check["consistent"]:
+                        errors += 1
+                        self._emit("pcu_selector_inconsistent", "warning", {
+                            "request_id": None,
+                            "before_raw": selector_check["before_raw"],
+                            "after_raw": selector_check["after_raw"],
+                            "before_outcome": selector_check["before_outcome"],
+                            "after_outcome": selector_check["after_outcome"],
+                            "action": "PCU group preserved; selector consistency recorded false; no write performed",
+                        })
+        for spec in PCU_SPECS_ORDER:
+            self._last_attempt_mono[spec.name] = now_mono
+            self._blocks.setdefault(spec.name, {
+                "latest": None, "last_success": None})
+            self._blocks[spec.name]["selector_check"] = selector_check
+        return reads, errors, connection_lost, yielded
 
     def _read_spec(self, spec: LocalBlockSpec, sequence: int,
                    now_mono: float) -> BlockResult:
@@ -340,7 +453,7 @@ class LocalAcquisitionOwner:
             last_success_public["age_s"] = success_age
             last_success_public["stale"] = (
                 success_age > self._block_max_age_s(spec))
-        return {
+        block = {
             "name": spec.name, "address": spec.address,
             "count": spec.count, "kind": spec.kind,
             "description": spec.description,
@@ -357,6 +470,9 @@ class LocalAcquisitionOwner:
             "provenance": latest.get("provenance") or base_prov,
             "last_success": last_success_public,
         }
+        if internal.get("selector_check") is not None:
+            block["selector_check"] = internal["selector_check"]
+        return block
 
     def snapshot(self) -> dict[str, Any]:
         with self._lock:
@@ -488,23 +604,59 @@ class LocalAcquisitionOwner:
 
             # Optional state/DC bus and control blocks in measured budget slack.
             now = self.clock()
-            candidates: list[tuple[float, LocalBlockSpec]] = []
+            candidates: list[tuple[float, int, LocalBlockSpec | None]] = []
             if not yielded:
-                for spec in (STATE_SPEC, DC_BUS_SPEC) + MASK_SPECS_ORDER + CONTROL_SPECS_ORDER:
+                for spec in (STATE_SPEC, DC_BUS_SPEC) + MASK_SPECS_ORDER + \
+                        CONTROL_SPECS_ORDER:
                     last = self._last_attempt_mono.get(spec.name)
                     interval = self._interval_for(spec)
                     due_at = (last + interval) if last is not None else 0.0
                     if now >= due_at:
-                        candidates.append((due_at, spec))
-                candidates.sort(key=lambda item: (item[0], ALL_SPECS.index(item[1])))
+                        candidates.append((due_at, ALL_SPECS.index(spec), spec))
+                pcu_attempts = [self._last_attempt_mono[spec.name]
+                                for spec in PCU_SPECS_ORDER
+                                if spec.name in self._last_attempt_mono]
+                pcu_last = max(pcu_attempts) if pcu_attempts else None
+                pcu_due = (pcu_last + self.config.pcu_interval_s
+                           if pcu_last is not None else 0.0)
+                if now >= pcu_due:
+                    candidates.append((pcu_due,
+                                       ALL_SPECS.index(PCU_SPECS_ORDER[0]), None))
+                candidates.sort(key=lambda item: (item[0], item[1]))
             max_control = self.config.max_control_blocks_per_cycle
-            for _due_at, spec in candidates:
+            for _due_at, _order, spec in candidates:
                 if connection_lost or control_reads >= max_control or yielded:
                     break
                 if not self.ownership.allows_local_acquisition(
                         self.config.owner_id):
                     yielded = True
                     break
+                if spec is None:
+                    if control_reads + len(PCU_SPECS_ORDER) > max_control:
+                        continue
+                    estimate = (sum(self._timing.estimate(item, self.clock())
+                                    for item in PCU_SPECS_ORDER) +
+                                self._timing.estimate(
+                                    LocalBlockSpec(
+                                        "pcu_selector_verify", 0x6044, 1,
+                                        "pcu", "pcu",
+                                        "PCU selector after check"),
+                                    self.clock()))
+                    elapsed = self.clock() - now_mono
+                    if elapsed + estimate + self.config.on_demand_margin_s > \
+                            self.config.cycle_budget_s:
+                        continue
+                    estimated_total += estimate
+                    group_reads, group_errors, group_lost, group_yielded = \
+                        self._run_pcu_group(sequence, self.clock())
+                    reads += group_reads
+                    errors += group_errors
+                    control_reads += len(PCU_SPECS_ORDER)
+                    if group_lost:
+                        connection_lost = True
+                    if group_yielded:
+                        yielded = True
+                    continue
                 estimate = self._timing.estimate(spec, self.clock())
                 elapsed = self.clock() - now_mono
                 if elapsed + estimate + self.config.on_demand_margin_s > \

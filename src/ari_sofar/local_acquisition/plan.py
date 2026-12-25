@@ -40,6 +40,9 @@ PHASE3A_MEASURED_LATENCY_S = {
     "bms_system_mask": 0.042,
     "remote_control_mask": 0.042,
     "remote3_mask": 0.042,
+    "pcu_selector": 0.040,
+    "pcu_state_temperature": 0.050,
+    "pcu_electrical": 0.055,
 }
 
 
@@ -103,9 +106,21 @@ CONTROL_SPECS_ORDER = tuple(
     for spec in (EMS_BLOCK_SPECS[name] for name in CONTROL_NAMES)
 )
 
+# Selected-module PCU telemetry (manufacturer-documented FC03 reads only;
+# selector 0x6044 is read for provenance and never written). Optional/slow:
+# these blocks are scheduled only in cycle slack and never enter the essential
+# 1 s acquisition sequence.
+PCU_SPECS_ORDER = (
+    LocalBlockSpec("pcu_selector", 0x6044, 1, "pcu", "pcu",
+                   "PCU selector readback 0x6044/1; selected module only"),
+    LocalBlockSpec("pcu_state_temperature", 0x6020, 3, "pcu", "pcu",
+                   "PCU state and internal/radiator temperatures 0x6020/3"),
+    LocalBlockSpec("pcu_electrical", 0x602C, 4, "pcu", "pcu",
+                   "PCU high/low-side voltage, low-side current/power 0x602C/4"),
+)
 
 ALL_SPECS = ESSENTIAL_SPECS + (STATE_SPEC, DC_BUS_SPEC) + \
-    MASK_SPECS_ORDER + CONTROL_SPECS_ORDER
+    MASK_SPECS_ORDER + CONTROL_SPECS_ORDER + PCU_SPECS_ORDER
 SPEC_BY_NAME = {spec.name: spec for spec in ALL_SPECS}
 SPEC_BY_RANGE = {(spec.address, spec.count): spec for spec in ALL_SPECS}
 

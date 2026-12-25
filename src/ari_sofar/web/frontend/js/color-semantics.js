@@ -98,6 +98,17 @@ const ACTIVE_POWER_BOUNDARIES = Object.freeze({
       "power (0x0605/0x0606); observationally consistent with stored SOC and " +
       "lifetime counters; not independently meter-validated",
   }),
+  pcu_lv: Object.freeze({
+    name: "PCU low-voltage side",
+    colorDirection: true,
+    forwardSign: -1,
+    forwardLabel: "discharging from PCU low-voltage side",
+    reverseLabel: "charging into PCU low-voltage side",
+    qualification: "SOFAR documents PCU low-side current/power " +
+      "charge-positive/discharge-negative (0x602E/0x602F); selected-module " +
+      "scope is not reconciled with aggregate battery charging power and is " +
+      "not independently meter-validated",
+  }),
   pv_dc: Object.freeze({
     name: "PV/DC input",
     colorDirection: true,
@@ -147,6 +158,8 @@ export function activePowerBoundary(name = "") {
     return "load_eps";
   if (/^battery1_power$|^battery_power_w$|^battery_charge_power_w$|^battery_discharge_power_w$/.test(n))
     return "battery";
+  if (/^pcu_selected_lv_power_w$/.test(n))
+    return "pcu_lv";
   if (/^pv[12]_power$|^pv_interface_combined_power$|^pv_power_w$/.test(n))
     return "pv_dc";
   return "unknown";

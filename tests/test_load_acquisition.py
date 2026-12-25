@@ -64,7 +64,7 @@ def test_v06_catalogue_is_additive_and_defines_signed_load_registers():
     v05 = load_catalogue(ROOT / "registers/sofar_hyd_g3_v05.toml")
     assert V06.id == "sofar_hyd_g3_v06"
     assert V06.version == "0.6.0"
-    assert len(V06.definitions) == len(v05.definitions) + 4
+    assert len(V06.definitions) == len(v05.definitions) + 12
     assert V06.definitions[:len(v05.definitions)] == v05.definitions
     for name, address in (
             ("load_active_power_total", 0x0504),
@@ -76,6 +76,19 @@ def test_v06_catalogue_is_additive_and_defines_signed_load_registers():
         assert (definition.address, definition.count, definition.data_type,
                 definition.scale, definition.unit, definition.sign_status) == (
                     address, 1, "I16", 10, "W", "unvalidated_preserved")
+    for name, address, scale, unit in (
+            ("pcu_selector", 0x6044, 1, "code"),
+            ("pcu_selected_state_code", 0x6020, 1, "code"),
+            ("pcu_selected_internal_temperature_c", 0x6021, 1, "°C"),
+            ("pcu_selected_radiator1_temperature_c", 0x6022, 1, "°C"),
+            ("pcu_selected_hv_voltage_v", 0x602C, 0.1, "V"),
+            ("pcu_selected_lv_voltage_v", 0x602D, 0.1, "V"),
+            ("pcu_selected_lv_current_a", 0x602E, 0.1, "A"),
+            ("pcu_selected_lv_power_w", 0x602F, 10, "W")):
+        definition = V06.at(address)
+        assert definition.id == name
+        assert (definition.count, definition.scale, definition.unit) == (
+            1, scale, unit)
 
 
 def test_load_mask_gates_requests_preserves_signed_values_and_raw_words(tmp_path):

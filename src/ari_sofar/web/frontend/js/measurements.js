@@ -1,9 +1,11 @@
 // SOFAR labels map to stable catalogue IDs, never to inferred flow directions.
 import {formatValue} from "./formatting.js";
-import {localHistory as queryLocalHistory} from "./api.js";
+import {latest as queryLatest, localHistory as queryLocalHistory,
+  series as querySeries, auxiliarySnapshots, auxiliarySnapshot}
+  from "./api.js";
 import {quantityOf, electricalPresentation, applyElectricalValue,
   activePowerDirection} from "./color-semantics.js";
-import {attachPanel} from "./workspace.js";
+import {attachPanel, pcuStateLabel} from "./workspace.js";
 import {AcPersistence} from "./ac-persistence.js";
 import {applyMeasurementIndicator, measurementIndicator}
   from "./measurement-presentation.js";
@@ -138,6 +140,10 @@ const BATTERY_COMPARISON_CHANNELS = [
   "bms_realtime_capacity", "integrated_battery_charge_wh",
   "integrated_battery_discharge_wh", "integrated_battery_net_wh",
 ];
+const BATTERY_COMPARISON_RAW_CHANNELS = Object.freeze(
+  BATTERY_COMPARISON_CHANNELS.filter(name => !name.startsWith("integrated_")));
+const BATTERY_COMPARISON_ENERGY_CHANNELS = Object.freeze(
+  BATTERY_COMPARISON_CHANNELS.filter(name => name.startsWith("integrated_")));
 const BATTERY_COMPARISON_WINDOW_MS = 75000;
 let batteryComparisonDeviceId = null;
 let batteryComparisonFetchedAt = 0;
@@ -152,6 +158,20 @@ const BATTERY_COMPARISON_ROWS = [
   ["SOH", "soh", "Inverter battery SOH (0x0609) vs BMS pack realtime SOH (0x9013)"],
   ["BMS capacity", "capacity", "BMS realtime capacity (0x900E) raw value; documented unit is not established"],
 ];
+const BATTERY_COMPARISON_INVERTER_CHANNELS = Object.freeze([
+  "battery1_soc", "battery1_voltage", "battery1_current", "battery1_power",
+  "battery1_temperature", "battery1_soh",
+]);
+const BATTERY_COMPARISON_BMS_FIELDS = Object.freeze([
+  "bms_soc", "bms_soh", "bms_total_voltage", "bms_total_current",
+  "bms_cell_average_temperature", "bms_realtime_capacity",
+]);
+const LABOR_BATTERY_PAIR_WINDOW_MS = 5000;
+const laborBatteryComparisonCache = {key: null, payload: null};
+const BATTERY_COMPARISON_NOTE_OMARCHY =
+  "Inverter values are the inverter battery interface; BMS values are unverified pack telemetry (†). BMS power is a V×I display candidate only. Integrated energy is locally integrated by the Omarchy recorder; device-reported energy counters remain in Battery information and History › Device energy counters.";
+const BATTERY_COMPARISON_NOTE_VIEWER =
+  "Inverter values are the inverter battery interface; BMS values are unverified pack telemetry (†) from the latest completed diagnostics_bms snapshot. BMS decoding, capacity/temperature scales and current sign remain unresolved and firmware-dependent. BMS power is a V×I display candidate only. Locally integrated energy is an Omarchy-recorder feature and is not available for Labor; device-reported energy counters remain in Battery information and History › Device energy counters.";
 function comparisonCell() {
   const cell = document.createElement("td");
   const strong = document.createElement("strong");
@@ -219,6 +239,7 @@ function buildBatteryComparison(battery) {
   const energyHeading = document.createElement("h4");
   energyHeading.textContent = "Locally integrated battery energy";
   const energySource = document.createElement("span");
+  energySource.dataset.batteryEnergySource = "";
   energySource.textContent = "Omarchy recorder · not device counters";
   energy.append(energyHeading, energySource);
   const energyGrid = document.createElement("div");
@@ -242,9 +263,125 @@ function buildBatteryComparison(battery) {
   energy.append(energyGrid);
   const note = document.createElement("p");
   note.className = "battery-comparison-note";
-  note.textContent = "Inverter values are the inverter battery interface; BMS values are unverified pack telemetry (†). BMS power is a V×I display candidate only. Integrated energy is locally integrated by the Omarchy recorder; device-reported energy counters remain in Battery information and History › Device energy counters.";
+  note.textContent = BATTERY_COMPARISON_NOTE_OMARCHY;
   section.append(header, table, energy, note);
   battery.append(section);
+}
+function inverterComparisonSample(sample, pairedSequence = null) {
+  if (!sample || sample.value == null ||
+      !Number.isFinite(Number(sample.value))) return null;
+  const at = sample.response_received_at || sample.recorded_at;
+  return {
+    ...sample,
+    name: sample.name,
+    value: Number(sample.value),
+    recorded_at: sample.recorded_at || at,
+    response_received_at: at,
+    fresh: true,
+    outcome: "success",
+    quality: sample.quality || "fresh_success",
+    sequence: pairedSequence ?? sample.cycle_id ?? sample.sequence ?? null,
+  };
+}
+async function laborInverterSamples(deviceId, centerIso) {
+  if (!centerIso) return [];
+  const center = Date.parse(centerIso);
+  if (!Number.isFinite(center)) return [];
+  const start = new Date(center - LABOR_BATTERY_PAIR_WINDOW_MS).toISOString();
+  const end = new Date(center + LABOR_BATTERY_PAIR_WINDOW_MS).toISOString();
+  const pages = await Promise.all(BATTERY_COMPARISON_INVERTER_CHANNELS.map(
+    channel => querySeries(deviceId, channel, start, end, 200).catch(() => null)));
+  const pairedSequence = center;
+  const paired = [];
+  for (const page of pages) {
+    let best = null;
+    let bestDelta = Infinity;
+    for (const sample of page?.samples || []) {
+      const at = Date.parse(sample.response_received_at || sample.recorded_at || "");
+      if (!Number.isFinite(at)) continue;
+      const delta = Math.abs(at - center);
+      if (delta <= LABOR_BATTERY_PAIR_WINDOW_MS && delta < bestDelta) {
+        best = sample;
+        bestDelta = delta;
+      }
+    }
+    const normalized = inverterComparisonSample(best, pairedSequence);
+    if (normalized) paired.push(normalized);
+  }
+  if (paired.length) return paired;
+  const latest = await queryLatest(deviceId);
+  return (latest?.measurements || [])
+    .filter(m => BATTERY_COMPARISON_INVERTER_CHANNELS.includes(m.name))
+    .map(m => inverterComparisonSample(m))
+    .filter(Boolean);
+}
+async function loadLaborBatteryComparison(deviceId) {
+  const listing = await auxiliarySnapshots(deviceId, 100);
+  const snapshot = (listing?.snapshots || []).find(
+    item => item.kind === "diagnostics_bms" &&
+      item.discovery_status === "completed");
+  if (!snapshot) {
+    const latest = await queryLatest(deviceId);
+    return {
+      source: "viewer_sqlite_diagnostics",
+      samples: (latest?.measurements || [])
+        .filter(m => BATTERY_COMPARISON_INVERTER_CHANNELS.includes(m.name))
+        .map(m => inverterComparisonSample(m)).filter(Boolean),
+      bms_snapshot_present: false,
+    };
+  }
+  const cacheKey = `${deviceId}:${snapshot.snapshot_id}`;
+  if (laborBatteryComparisonCache.key === cacheKey &&
+      laborBatteryComparisonCache.payload)
+    return laborBatteryComparisonCache.payload;
+  const detail = await auxiliarySnapshot(deviceId, snapshot.snapshot_id);
+  const block = (detail?.blocks || []).find(item =>
+    item.parameter_id === "bms_realtime" &&
+    item.outcome === "success" && item.decode_outcome === "success");
+  const fields = block?.value?.fields || {};
+  const bmsAt = block?.response_received_at || snapshot.completed_at;
+  const samples = await laborInverterSamples(deviceId, bmsAt);
+  const parsed = bmsAt ? Date.parse(bmsAt) : NaN;
+  const bmsSequence = Number.isFinite(parsed) ? parsed : snapshot.snapshot_id;
+  for (const name of BATTERY_COMPARISON_BMS_FIELDS) {
+    const entry = fields[name];
+    if (!entry || entry.value == null ||
+        !Number.isFinite(Number(entry.value))) continue;
+    samples.push({
+      name,
+      value: Number(entry.value),
+      unit: entry.unit,
+      raw_words: entry.raw_words,
+      address: entry.address,
+      recorded_at: bmsAt,
+      response_received_at: bmsAt,
+      fresh: true,
+      outcome: "success",
+      quality: "diagnostics_bms_snapshot",
+      sequence: bmsSequence,
+      block_name: block.parameter_id,
+      snapshot_id: snapshot.snapshot_id,
+      semantic_status: entry.semantic_status || block.semantic_status ||
+        snapshot.compatibility_status || "documented_unverified",
+      sign_status: entry.sign_status || "unresolved",
+      catalogue_id: snapshot.catalogue_id,
+      catalogue_version: snapshot.catalogue_version,
+      decoder_version: entry.decoder_version || block.decoder_version,
+      boundary: "BMS pack telemetry 0x900E/8 · unverified firmware-dependent scaling/current sign",
+      assumption: "Same diagnostics_bms snapshot block; decoding and scales are unverified",
+    });
+  }
+  const payload = {
+    source: "viewer_sqlite_diagnostics",
+    samples,
+    bms_snapshot_present: Boolean(block),
+    bms_snapshot_id: snapshot.snapshot_id,
+    bms_snapshot_completed_at: snapshot.completed_at,
+    paired_window_s: LABOR_BATTERY_PAIR_WINDOW_MS / 1000,
+  };
+  laborBatteryComparisonCache.key = cacheKey;
+  laborBatteryComparisonCache.payload = payload;
+  return payload;
 }
 function comparisonMeasurement(sample, extra = {}) {
   if (!sample || sample.value == null || !Number.isFinite(Number(sample.value)))
@@ -326,6 +463,7 @@ function latestUsableComparisons(samples, {derived = false} = {}) {
 }
 function renderBatteryComparison(block, payload) {
   if (!block) return;
+  const viewerLocal = payload?.source === "viewer_sqlite_diagnostics";
   const samples = Array.isArray(payload?.samples) ? payload.samples : [];
   const raw = latestUsableComparisons(samples);
   const derived = latestUsableComparisons(samples, {derived: true});
@@ -333,6 +471,13 @@ function renderBatteryComparison(block, payload) {
   const integrated = name => derived.latest.get(name) || null;
   const measurement = name => comparisonMeasurement(latest(name));
   const row = key => block.querySelector(`[data-battery-pair=${key}]`);
+  const note = block.querySelector(".battery-comparison-note");
+  if (note) note.textContent = viewerLocal ?
+    BATTERY_COMPARISON_NOTE_VIEWER : BATTERY_COMPARISON_NOTE_OMARCHY;
+  const energySource = block.querySelector("[data-battery-energy-source]");
+  if (energySource) energySource.textContent = viewerLocal ?
+    "Not available on Labor Viewer path · see device counters" :
+    "Omarchy recorder · not device counters";
   setComparisonCell(row("soc")?.querySelector('[data-battery-side="inverter"]'),
     measurement("battery1_soc"));
   setComparisonCell(row("soc")?.querySelector('[data-battery-side="bms"]'),
@@ -347,9 +492,15 @@ function renderBatteryComparison(block, payload) {
       value: Number(bms.value) - Number(inverter.value), unit: "pp",
       calculated: true, semantic_status: "calculated",
       formula: "bms_soc − battery1_soc",
-      assumption: "Same Omarchy recording snapshot; inverter and BMS SOC definitions/scales are not independently validated",
-      source_location: "Same snapshot inverter battery SOC 0x0608 and BMS pack SOC 0x9012",
-      boundary: "Boundary-crossing calculated difference; not a calibrated SOC agreement",
+      assumption: viewerLocal ?
+        `Paired nearest Viewer SQLite inverter cycle within ±${payload?.paired_window_s ?? 5} s of the diagnostics_bms snapshot; not a same-block acquisition; inverter and BMS SOC definitions/scales are not independently validated` :
+        "Same Omarchy recording snapshot; inverter and BMS SOC definitions/scales are not independently validated",
+      source_location: viewerLocal ?
+        "Time-paired Viewer SQLite inverter battery SOC 0x0608 and diagnostics_bms BMS pack SOC 0x9012" :
+        "Same snapshot inverter battery SOC 0x0608 and BMS pack SOC 0x9012",
+      boundary: viewerLocal ?
+        "Cross-source time-paired calculated difference; not a calibrated SOC agreement" :
+        "Boundary-crossing calculated difference; not a calibrated SOC agreement",
       sources: [
         {name: "battery1_soc", value: inverter.value, unit: inverter.unit,
          measurement_id: inverter.measurement_id, recorded_at: inverter.recorded_at},
@@ -358,11 +509,18 @@ function renderBatteryComparison(block, payload) {
       ],
     };
   }
-  setComparisonCell(row("dsoc")?.querySelector('[data-battery-side="inverter"]'),
+  const dsocRow = row("dsoc");
+  const dsocHeading = dsocRow?.querySelector("th");
+  if (dsocHeading) dsocHeading.title = viewerLocal ?
+    "Calculated only from time-paired inverter and BMS SOC within ±5 s; not a calibrated agreement" :
+    "Calculated only from paired same-snapshot SOC values; not a calibrated agreement";
+  setComparisonCell(dsocRow?.querySelector('[data-battery-side="inverter"]'),
     null, "Calculated from paired inverter and BMS SOC; see BMS column");
-  setComparisonCell(row("dsoc")?.querySelector('[data-battery-side="bms"]'),
+  setComparisonCell(dsocRow?.querySelector('[data-battery-side="bms"]'),
     comparisonMeasurement(difference),
-    "BMS − inverter SOC; same-snapshot calculated difference");
+    viewerLocal ?
+      "BMS − inverter SOC; time-paired calculated difference" :
+      "BMS − inverter SOC; same-snapshot calculated difference");
   for (const [key, inverterName, bmsName] of [
     ["voltage", "battery1_voltage", "bms_total_voltage"],
     ["current", "battery1_current", "bms_total_current"],
@@ -416,10 +574,13 @@ function renderBatteryComparison(block, payload) {
     const item = block.querySelector(`[data-battery-energy=${key}]`);
     if (!item) continue;
     setComparisonCell(item, comparisonMeasurement(integrated(channel)),
-      "Locally integrated by the Omarchy recorder from inverter battery power; not a device energy counter");
+      viewerLocal ?
+        "Locally integrated battery energy is not available for Labor on the Viewer SQLite path; see device energy counters in Battery information" :
+        "Locally integrated by the Omarchy recorder from inverter battery power; not a device energy counter");
   }
   const usableSamples = samples.filter(s => s.fresh === true &&
-    s.outcome === "success" && s.value != null);
+    s.outcome === "success" && s.value != null &&
+    !String(s.name || "").startsWith("integrated_"));
   const times = usableSamples.map(s => s.recorded_at).filter(Boolean).sort();
   const meta = block.querySelector("[data-battery-comparison-meta]");
   if (meta) {
@@ -427,10 +588,19 @@ function renderBatteryComparison(block, payload) {
     const retention = payload?.retention || {};
     const retentionText = retention.retention_hours != null ?
       `retention ${retention.retention_hours} h / ${Number(retention.max_rows || 0).toLocaleString("en-GB")} rows` : "";
-    meta.textContent = times.length ?
-      `Recorded ${times[0]} – ${times.at(-1)} · ${new Set(sourceSamples.map(s => s.sequence)).size} fresh snapshots · Omarchy SQLite + RAM-first summaries${retentionText ? ` · ${retentionText}` : ""}` :
-      "No fresh persistent Omarchy records in the last 75 s";
-    meta.title = "Persistent Omarchy local acquisition recorder; recording continues while Workstation/Viewer is offline. Battery/BMS values share snapshot sequence for calculated differences.";
+    if (viewerLocal) {
+      const inverterAt = latest("battery1_soc")?.recorded_at;
+      const bmsAt = latest("bms_soc")?.recorded_at;
+      meta.textContent = times.length ?
+        `Inverter paired cycle ${inverterAt || "—"} · BMS diagnostics snapshot ${bmsAt || "—"} · Viewer SQLite + diagnostics_bms (0x900E/8) · BMS decoding unverified` :
+        "No paired Viewer battery / diagnostics_bms samples available";
+      meta.title = "Inverter values are paired from the nearest stored Viewer SQLite cycle within ±5 s of the latest completed diagnostics_bms auxiliary snapshot; observation sources and times remain independent. BMS decoding, scales and current sign are unverified and firmware-dependent.";
+    } else {
+      meta.textContent = times.length ?
+        `Recorded ${times[0]} – ${times.at(-1)} · ${new Set(sourceSamples.map(s => s.sequence)).size} fresh snapshots · Omarchy SQLite + RAM-first summaries${retentionText ? ` · ${retentionText}` : ""}` :
+        "No fresh persistent Omarchy records in the last 75 s";
+      meta.title = "Persistent Omarchy local acquisition recorder; recording continues while Workstation/Viewer is offline. Battery/BMS values share snapshot sequence for calculated differences.";
+    }
   }
   block.dataset.recordingCoverage = timesText(times);
 }
@@ -441,16 +611,16 @@ function renderBatteryComparisonUnavailable(block, error) {
   if (!block) return;
   const meta = block.querySelector("[data-battery-comparison-meta]");
   if (meta) {
-    meta.textContent = `Persistent Omarchy history unavailable · ${(error?.message || "offline").slice(0, 160)}`;
+    meta.textContent = `Battery comparison unavailable · ${(error?.message || "offline").slice(0, 160)}`;
     meta.title = "Existing live battery measurements remain displayed; no additional device request was made";
   }
   for (const cell of block.querySelectorAll("td, .battery-energy-item"))
-    setComparisonCell(cell, null, (error?.message || "Persistent Omarchy history unavailable").slice(0, 160));
+    setComparisonCell(cell, null, (error?.message || "Battery comparison unavailable").slice(0, 160));
 }
 function scheduleBatteryComparison(deviceId) {
   const block = document.querySelector("#battery-measurements [data-battery-comparison]");
   if (!block) return;
-  if (deviceId !== "inverter_home") {
+  if (deviceId !== "inverter_home" && deviceId !== "inverter_lab") {
     block.hidden = true;
     return;
   }
@@ -461,12 +631,33 @@ function scheduleBatteryComparison(deviceId) {
   batteryComparisonDeviceId = deviceId;
   batteryComparisonFetchedAt = now;
   const requestSeq = ++batteryComparisonSeq;
-  const end = new Date();
-  const start = new Date(end.getTime() - BATTERY_COMPARISON_WINDOW_MS);
-  queryLocalHistory(deviceId, {
-    start: start.toISOString(), end: end.toISOString(),
-    channels: BATTERY_COMPARISON_CHANNELS, limit: 2500,
-  }).then(payload => {
+  let request;
+  if (deviceId === "inverter_home") {
+    const end = new Date();
+    const start = new Date(end.getTime() - BATTERY_COMPARISON_WINDOW_MS);
+    const energyStart = new Date(end.getTime() - 6 * 60 * 60 * 1000);
+    // Integrated counters live in compact minute summaries, while live
+    // inverter/BMS samples live in the RAM ring. Request each from its own
+    // existing history path and merge; the previous mixed-channel query
+    // resolved to the raw ring and silently dropped the integrated fields.
+    request = Promise.all([
+      queryLocalHistory(deviceId, {
+        start: start.toISOString(), end: end.toISOString(),
+        channels: BATTERY_COMPARISON_RAW_CHANNELS, limit: 2500,
+      }),
+      queryLocalHistory(deviceId, {
+        start: energyStart.toISOString(), end: end.toISOString(),
+        channels: BATTERY_COMPARISON_ENERGY_CHANNELS, limit: 2000,
+      }).catch(() => ({samples: []})),
+    ]).then(([raw, energy]) => ({
+      ...raw,
+      samples: [...(raw?.samples || []), ...(energy?.samples || [])],
+      retention: raw?.retention || energy?.retention || null,
+    }));
+  } else {
+    request = loadLaborBatteryComparison(deviceId);
+  }
+  request.then(payload => {
     if (requestSeq !== batteryComparisonSeq ||
         batteryComparisonDeviceId !== deviceId) return;
     renderBatteryComparison(block, payload);
@@ -474,6 +665,422 @@ function scheduleBatteryComparison(deviceId) {
     if (requestSeq !== batteryComparisonSeq ||
         batteryComparisonDeviceId !== deviceId) return;
     renderBatteryComparisonUnavailable(block, error);
+  });
+}
+
+// Battery PCU panel: selected-module FC03 telemetry only. It reuses the
+// existing measurement rows, indicator/qualification helpers and local
+// history endpoint; it never requests a device read or writes the selector.
+const PCU_TELEMETRY_CHANNELS = Object.freeze([
+  "pcu_selector", "pcu_selected_state_code",
+  "pcu_selected_internal_temperature_c", "pcu_selected_radiator1_temperature_c",
+  "pcu_selected_hv_voltage_v", "pcu_selected_lv_voltage_v",
+  "pcu_selected_lv_current_a", "pcu_selected_lv_power_w",
+]);
+const PCU_ENERGY_KINDS = Object.freeze([
+  ["echg", "charge"], ["edis", "discharge"], ["enet", "net"],
+]);
+function pcuEnergyChannels(moduleId) {
+  if (!Number.isInteger(moduleId) || moduleId < 1 || moduleId > 32) return [];
+  return PCU_ENERGY_KINDS.map(([, kind]) =>
+    `integrated_pcu_${moduleId}_lv_${kind}_wh`);
+}
+const PCU_TEMPERATURE_DELTA_CHANNEL = "pcu_temperature_delta";
+let pcuPanelBuilt = false;
+const pcuPanel = {};
+let pcuEnergyDeviceId = null;
+let pcuEnergyModule = null;
+let pcuEnergyFetchedAt = 0;
+let pcuEnergySeq = 0;
+
+function pcuMeasurementFresh(measurement, stale = false) {
+  if (!measurement || stale || measurement.value == null ||
+      !Number.isFinite(Number(measurement.value))) return false;
+  if (measurement.fresh === false) return false;
+  if (measurement.communication_outcome != null &&
+      measurement.communication_outcome !== "success") return false;
+  if (measurement.decode_outcome != null &&
+      measurement.decode_outcome !== "success") return false;
+  return true;
+}
+function pcuShortTime(value) {
+  if (!value) return null;
+  const parsed = new Date(value);
+  if (!Number.isFinite(parsed.getTime())) return String(value);
+  return `${parsed.toISOString().slice(11, 19)}Z`;
+}
+function pcuSection(title, key) {
+  const section = document.createElement("section");
+  section.className = "phase-group";
+  section.dataset.pcuGroup = key;
+  const heading = document.createElement("h3");
+  heading.textContent = title;
+  section.append(heading);
+  return section;
+}
+function pcuEnergyItem(label, key) {
+  const item = document.createElement("div");
+  item.className = "battery-energy-item pcu-energy-item";
+  item.dataset.pcuEnergy = key;
+  const name = document.createElement("span");
+  name.textContent = label;
+  const strong = document.createElement("strong");
+  strong.textContent = "—";
+  const unit = document.createElement("span");
+  unit.className = "unit";
+  const indicator = document.createElement("sup");
+  indicator.className = "measurement-indicator is-empty";
+  indicator.setAttribute("aria-hidden", "true");
+  item.append(name, strong, unit, indicator);
+  return item;
+}
+function buildPcuPanel(host) {
+  host.replaceChildren();
+  const meta = document.createElement("div");
+  meta.className = "pcu-meta";
+  meta.dataset.pcuMeta = "";
+  const selected = document.createElement("span");
+  selected.dataset.pcuSelected = "";
+  selected.textContent = "Selected module: not acquired";
+  const freshness = document.createElement("span");
+  freshness.dataset.pcuFreshness = "";
+  freshness.textContent = "Freshness: not acquired";
+  const scope = document.createElement("span");
+  scope.dataset.pcuScope = "";
+  scope.textContent = "Scope: selected module only";
+  meta.append(selected, freshness, scope);
+
+  const identity = pcuSection("Module identity / state", "identity");
+  const selectedRow = createRow("Selected module", "pcu_selector");
+  const stateRow = createRow("Module state", "pcu_selected_state_code");
+  identity.append(selectedRow, stateRow);
+
+  const hv = pcuSection("High-voltage side", "hv");
+  const hvVoltageRow = createRow("DC high-voltage side", "pcu_selected_hv_voltage_v");
+  hv.append(hvVoltageRow);
+
+  const lv = pcuSection("Low-voltage side", "lv");
+  const lvVoltageRow = createRow("DC low-voltage side", "pcu_selected_lv_voltage_v");
+  const lvCurrentRow = createRow("Low-side current", "pcu_selected_lv_current_a");
+  const lvPowerRow = createRow("Low-side power", "pcu_selected_lv_power_w");
+  lv.append(lvVoltageRow, lvCurrentRow, lvPowerRow);
+
+  const thermal = pcuSection("Thermal measurements", "thermal");
+  const internalRow = createRow("PCU internal", "pcu_selected_internal_temperature_c");
+  const radiatorRow = createRow("PCU radiator 1", "pcu_selected_radiator1_temperature_c");
+  const batteryTempRow = createRow("Battery temperature", "battery1_temperature");
+  const deltaRow = createRow("Δ PCU internal − battery", PCU_TEMPERATURE_DELTA_CHANNEL);
+  deltaRow.classList.add("derived");
+  deltaRow.dataset.pcuTempDelta = "";
+  thermal.append(internalRow, radiatorRow, batteryTempRow, deltaRow);
+
+  const energy = pcuSection("Integrated low-side energy", "energy");
+  energy.classList.add("pcu-energy-group");
+  const energyMeta = document.createElement("span");
+  energyMeta.className = "pcu-energy-source";
+  energyMeta.dataset.pcuEnergyMeta = "";
+  energyMeta.textContent = "RAM-first local integration · not device counter";
+  const energyGrid = document.createElement("div");
+  energyGrid.className = "pcu-energy-grid";
+  energyGrid.dataset.pcuEnergyGrid = "";
+  for (const [label, key] of [["Charge", "echg"], ["Discharge", "edis"], ["Net", "enet"]])
+    energyGrid.append(pcuEnergyItem(label, key));
+  energy.append(energyMeta, energyGrid);
+
+  const note = document.createElement("p");
+  note.className = "pcu-scope-note";
+  note.textContent = "Selected PCU module only (0x6044 read-only) · module 2 not acquired · no high-side current/power or conversion-efficiency estimate.";
+
+  host.append(meta, identity, hv, lv, thermal, energy, note);
+  Object.assign(pcuPanel, {
+    host, selected, freshness, scope, selectedRow, stateRow, hvVoltageRow,
+    lvVoltageRow, lvCurrentRow, lvPowerRow, internalRow, radiatorRow,
+    batteryTempRow, deltaRow, energyMeta, energyGrid,
+  });
+  pcuPanelBuilt = true;
+}
+function setPcuDisplayRow(row, text, measurement, title, {stale = false, unit = ""} = {}) {
+  if (!row) return;
+  const strong = row.querySelector("strong");
+  const unitEl = row.querySelector(".unit");
+  const indicator = row.querySelector(".measurement-indicator");
+  const available = Boolean(text && measurement &&
+    pcuMeasurementFresh(measurement, stale) && !(measurement.fresh === false));
+  strong.textContent = text || "—";
+  if (unitEl) unitEl.textContent = available ? unit : "";
+  const info = measurementIndicator(available ? measurement : null, {valueText: strong.textContent});
+  const rawTitle = available ?
+    `${measurement.semantic_status}; ${measurement.response_received_at || "calculation"}; ${title}` :
+    `${title}; no usable fresh measurement in the current snapshot`;
+  strong.title = `${rawTitle}${info.description ? `; ${info.description}` : ""}`;
+  applyMeasurementIndicator(row, available ? measurement : null, {
+    indicator, info, prefix: rawTitle,
+  });
+  row.dataset.stale = stale ? "true" : "false";
+  row.dataset.valueAvailable = available ? "true" : "false";
+  row.dataset.origin = info.origin;
+  row.dataset.qualification = info.qualification || "";
+  row.dataset.indicator = info.symbols;
+  row.classList.toggle("unavailable", !available);
+  row.classList.toggle("provisional", Boolean(available && measurement &&
+    ["candidate", "documented_unverified", "provisional", "unvalidated"].includes(
+      measurement.semantic_status)));
+}
+function setPcuMeasurementRow(row, measurement, title, stale) {
+  if (!row) return;
+  const rowStale = Boolean(stale || (measurement && measurement.fresh === false));
+  setRow(row, measurement, {stale: rowStale});
+  const label = row.querySelector(".label");
+  if (label) label.title = title;
+  const strong = row.querySelector("strong");
+  if (strong) {
+    const prefix = strong.title || "";
+    const suffix = rowStale && measurement ? "; stale or outside current freshness" : "";
+    strong.title = `${prefix}${prefix ? "; " : ""}${title}${suffix}`;
+  }
+  row.dataset.pcuScope = "selected-module";
+}
+function setPcuDeltaRow(row, delta, title, calculation, stale) {
+  if (!row) return;
+  const strong = row.querySelector("strong");
+  const unitEl = row.querySelector(".unit");
+  const indicator = row.querySelector(".measurement-indicator");
+  const available = delta !== null && delta !== undefined && Number.isFinite(Number(delta));
+  const value = available ? Number(delta) : null;
+  const valueText = available ? `${value > 0 ? "+" : ""}${value.toFixed(1)}` : "—";
+  strong.textContent = valueText;
+  if (unitEl) unitEl.textContent = "°C";
+  const measurement = available ? calculation : null;
+  const info = measurementIndicator(measurement, {valueText});
+  strong.title = [title, info.description].filter(Boolean).join(" · ");
+  applyMeasurementIndicator(row, measurement, {indicator, info, prefix: title});
+  row.dataset.channel = PCU_TEMPERATURE_DELTA_CHANNEL;
+  row.dataset.quantity = "neutral";
+  row.dataset.stale = stale ? "true" : "false";
+  row.dataset.valueAvailable = available ? "true" : "false";
+  row.dataset.numeric = available ? String(value) : "";
+  row.dataset.pcuDeltaAvailable = available ? "true" : "false";
+  row.classList.toggle("unavailable", !available);
+  row.classList.toggle("provisional", available);
+  row.dataset.origin = info.origin;
+  row.dataset.qualification = info.qualification || "";
+  row.dataset.indicator = info.symbols;
+}
+function renderPcuPanel(snapshot, map, deviceId, status, stale) {
+  const host = document.getElementById("pcu-measurements");
+  if (!host) return;
+  if (!pcuPanelBuilt || !host.childElementCount) buildPcuPanel(host);
+  const get = name => map.get(name) || null;
+  const selector = get("pcu_selector");
+  const state = get("pcu_selected_state_code");
+  const internal = get("pcu_selected_internal_temperature_c");
+  const radiator = get("pcu_selected_radiator1_temperature_c");
+  const electrode = {
+    hv: get("pcu_selected_hv_voltage_v"),
+    lvVoltage: get("pcu_selected_lv_voltage_v"),
+    lvCurrent: get("pcu_selected_lv_current_a"),
+    lvPower: get("pcu_selected_lv_power_w"),
+  };
+  const batteryTemp = get("battery1_temperature");
+  const measurements = PCU_TELEMETRY_CHANNELS.map(get);
+  const available = measurements.filter(Boolean);
+  const freshCount = measurements.filter(m => pcuMeasurementFresh(m, stale)).length;
+  const selectorValue = selector && Number.isFinite(Number(selector.value)) ?
+    Math.trunc(Number(selector.value)) : null;
+  const selectorBlock = (snapshot?.blocks || []).find(
+    item => item.name === "pcu_selector") || null;
+  const selectorConsistent = selectorBlock?.selector_check?.consistent;
+  const latestTimestamp = available.map(m => m.response_received_at || m.recorded_at)
+    .filter(Boolean).sort().at(-1) || null;
+  const timeText = pcuShortTime(latestTimestamp);
+  pcuPanel.selected.textContent = selectorConsistent === false ?
+    "Selected module: selector inconsistent" :
+    selectorValue != null ? `Selected module: PCU ${selectorValue}` :
+      "Selected module: not acquired";
+  pcuPanel.selected.title = selectorConsistent === false ?
+    "PCU selector readback before and after the measurement group did not match; module attribution is withheld and no selector write was performed" :
+    selectorValue != null ?
+      `Selected PCU module from read-only selector 0x6044${selectorConsistent === true ? " (before/after match)" : ""}; module 2 telemetry is not acquired without a selector write` :
+      "Selected PCU module selector not present in the current snapshot";
+  host.dataset.pcuSelectorConsistent = selectorConsistent === false ? "false" :
+    selectorConsistent === true ? "true" : "unknown";
+  let freshnessText = "Freshness: not acquired";
+  if (available.length) {
+    if (stale) freshnessText = `Freshness: stale${timeText ? ` · last ${timeText}` : ""}`;
+    else if (freshCount === measurements.length)
+      freshnessText = `Freshness: fresh${timeText ? ` · ${timeText}` : ""}`;
+    else if (freshCount > 0)
+      freshnessText = `Freshness: partial${timeText ? ` · ${timeText}` : ""}`;
+    else freshnessText = `Freshness: stale${timeText ? ` · last ${timeText}` : ""}`;
+  } else if (stale) {
+    freshnessText = "Freshness: stale · PCU telemetry not acquired";
+  }
+  if (selectorConsistent === false)
+    freshnessText = "Freshness: selector inconsistent";
+  pcuPanel.freshness.textContent = freshnessText;
+  pcuPanel.freshness.title = "Freshness reflects the current non-stale snapshot plus successful communication/decode outcomes; PCU rows also show their own acquisition timestamps. PCU blocks are optional slow reads (selected module only), bracketed by selector readbacks.";
+  pcuPanel.scope.textContent = "Scope: selected module only";
+  pcuPanel.scope.title = "Selected PCU module telemetry only; selector 0x6044 is read-only and never written. Module 2 values are not acquired or fabricated. High-side current/power and conversion efficiency are not documented or estimated.";
+  host.dataset.pcuModule = selectorValue != null ? String(selectorValue) : "";
+  host.dataset.pcuFreshness = freshnessText.includes("selector inconsistent") ?
+    "selector_inconsistent" :
+    freshnessText.includes("partial") ? "partial" :
+    freshnessText.includes("not acquired") ? "not_acquired" :
+    freshnessText.includes("stale") ? "stale" : "fresh";
+  host.dataset.pcuScope = "selected-module";
+
+  const stateLabel = state ? pcuStateLabel(state.value) : null;
+  const stateCode = state && state.value != null ? Number(state.value) : null;
+  setPcuDisplayRow(pcuPanel.selectedRow,
+    selectorValue != null ? `PCU ${selectorValue}` : null, selector,
+    "Selected PCU module from read-only selector 0x6044; selected-module scope only; module 2 not acquired without a selector write",
+    {stale});
+  setPcuDisplayRow(pcuPanel.stateRow, stateLabel, state,
+    `Selected PCU module state 0x6020 (enum: 0 Update, 1 Check, 2 Normal, 3 Active, 4 Fault, 5 Permanent fault; raw code ${stateCode ?? "—"}); selected-module scope only`,
+    {stale, unit: stateCode != null ? `code ${stateCode}` : ""});
+
+  setPcuMeasurementRow(pcuPanel.hvVoltageRow, electrode.hv,
+    "Selected PCU DC high-voltage side voltage 0x602C (documented U16 ×0.1 V); no high-side current/power register documented", stale);
+  setPcuMeasurementRow(pcuPanel.lvVoltageRow, electrode.lvVoltage,
+    "Selected PCU DC low-voltage side voltage 0x602D (documented U16 ×0.1 V); selected-module scope", stale);
+  setPcuMeasurementRow(pcuPanel.lvCurrentRow, electrode.lvCurrent,
+    "Selected PCU DC low-side current 0x602E (documented S16 ×0.1 A; charging positive, discharging negative); selected-module scope", stale);
+  setPcuMeasurementRow(pcuPanel.lvPowerRow, electrode.lvPower,
+    "Selected PCU DC low-side power 0x602F (documented S16 ×0.01 kW = 10 W/LSB; charging positive, discharging negative); selected-module low-side only; not aggregate battery charging power or a conversion-efficiency estimate", stale);
+
+  setPcuMeasurementRow(pcuPanel.internalRow, internal,
+    "Selected PCU chassis internal temperature 0x6021 (documented U16 ×1 °C)", stale);
+  setPcuMeasurementRow(pcuPanel.radiatorRow, radiator,
+    "Selected PCU radiator 1 temperature 0x6022 (documented S16 ×1 °C)", stale);
+  setPcuMeasurementRow(pcuPanel.batteryTempRow, batteryTemp,
+    "Inverter battery interface temperature 0x0607; comparison reference only; existing Battery panel remains independent", stale);
+
+  const deltaFresh = selectorConsistent !== false &&
+    pcuMeasurementFresh(internal, stale) &&
+    pcuMeasurementFresh(batteryTemp, stale);
+  if (deltaFresh) {
+    const pcuTemp = Number(internal.value);
+    const batteryValue = Number(batteryTemp.value);
+    const delta = pcuTemp - batteryValue;
+    const calculation = {
+      name: PCU_TEMPERATURE_DELTA_CHANNEL,
+      channel: PCU_TEMPERATURE_DELTA_CHANNEL,
+      value: delta, unit: "°C", calculated: true,
+      semantic_status: "calculated",
+      formula: "pcu_selected_internal_temperature_c − battery1_temperature",
+      assumption: "Same current non-stale snapshot; selected PCU chassis internal temperature minus inverter battery temperature; not a thermal model, limit or calibrated agreement",
+      source_location: "Selected PCU internal temperature 0x6021 and inverter battery temperature 0x0607",
+      boundary: "Selected PCU module thermal reading vs inverter battery interface; module 2 not acquired",
+      sources: [
+        {name: "pcu_selected_internal_temperature_c", value: internal.value,
+         unit: internal.unit, measurement_id: internal.measurement_id,
+         response_received_at: internal.response_received_at},
+        {name: "battery1_temperature", value: batteryTemp.value,
+         unit: batteryTemp.unit, measurement_id: batteryTemp.measurement_id,
+         response_received_at: batteryTemp.response_received_at},
+      ],
+    };
+    setPcuDeltaRow(pcuPanel.deltaRow, delta,
+      `Calculated from fresh selected PCU internal ${pcuTemp.toFixed(1)} °C and battery ${batteryValue.toFixed(1)} °C; selected-module scope; not a thermal model or limit`,
+      calculation, stale);
+  } else {
+    const reason = stale ?
+      "Requires fresh PCU internal temperature and battery temperature; current snapshot is stale" :
+      (!internal || !batteryTemp) ?
+        "Requires fresh selected PCU internal temperature and inverter battery temperature; measurement missing in current snapshot" :
+        "Requires fresh PCU internal temperature and battery temperature; one or both measurements are not fresh";
+    setPcuDeltaRow(pcuPanel.deltaRow, null, reason, null, stale);
+  }
+  const hasPcu = measurements.some(Boolean);
+  schedulePcuEnergy(deviceId, hasPcu && selectorConsistent !== false,
+    selectorValue);
+}
+function resetPcuEnergy(message = "RAM-first local integration · not device counter") {
+  const grid = document.querySelector("#pcu-measurements [data-pcu-energy-grid]");
+  if (!grid) return;
+  const meta = document.querySelector("#pcu-measurements [data-pcu-energy-meta]");
+  grid.dataset.pcuEnergyModule = "";
+  if (meta) {
+    meta.textContent = message;
+    meta.title = "Locally integrated by the Omarchy RAM-first runtime from selected PCU low-side power, separated by module identity; not a device counter; gaps are not bridged";
+  }
+  for (const [key] of PCU_ENERGY_KINDS) {
+    const item = grid.querySelector(`[data-pcu-energy="${key}"]`);
+    setComparisonCell(item, null, "No fresh locally integrated PCU low-side energy sample yet");
+  }
+}
+function renderPcuEnergy(payload, error = null, moduleId = pcuEnergyModule) {
+  const grid = document.querySelector("#pcu-measurements [data-pcu-energy-grid]");
+  if (!grid) return;
+  const meta = document.querySelector("#pcu-measurements [data-pcu-energy-meta]");
+  grid.dataset.pcuEnergyModule = moduleId != null ? String(moduleId) : "";
+  if (error) {
+    if (meta) {
+      meta.textContent = `Local integration unavailable · ${(error?.message || "offline").slice(0, 120)}`;
+      meta.title = "Existing live PCU measurements remain displayed; no additional device request was made";
+    }
+    for (const [key] of PCU_ENERGY_KINDS)
+      setComparisonCell(grid.querySelector(`[data-pcu-energy="${key}"]`), null,
+        "Local PCU low-side energy integration unavailable or not yet recorded");
+    return;
+  }
+  const samples = [...(Array.isArray(payload?.samples) ? payload.samples : [])]
+    .sort((a, b) => String(a.recorded_at || a.response_received_at || "")
+      .localeCompare(String(b.recorded_at || b.response_received_at || "")));
+  const usable = latestUsableComparisons(samples);
+  let latestTime = null;
+  for (let index = 0; index < PCU_ENERGY_KINDS.length; index += 1) {
+    const [key] = PCU_ENERGY_KINDS[index];
+    const channel = pcuEnergyChannels(moduleId)[index];
+    const sample = channel ? usable.latest.get(channel) : null;
+    const measurement = comparisonMeasurement(sample);
+    if (measurement?.recorded_at) latestTime = latestTime && latestTime > measurement.recorded_at ?
+      latestTime : measurement.recorded_at;
+    setComparisonCell(grid.querySelector(`[data-pcu-energy="${key}"]`), measurement,
+      `Locally integrated by the Omarchy RAM-first runtime from selected PCU module ${moduleId ?? "—"} low-side power; not a device counter; gaps are not bridged; module-scoped only`);
+  }
+  if (meta) {
+    meta.textContent = latestTime ?
+      `PCU module ${moduleId ?? "—"} · RAM-first local integration · latest ${pcuShortTime(latestTime)} · not device counter` :
+      `PCU module ${moduleId ?? "—"} · no fresh locally integrated low-side energy sample yet`;
+    meta.title = "Locally integrated by the Omarchy RAM-first runtime from selected PCU low-side power; accumulators are separated by module identity and gaps are not bridged; not a device counter";
+  }
+}
+function schedulePcuEnergy(deviceId, hasPcu, moduleId) {
+  if (!deviceId || !hasPcu || !Number.isInteger(moduleId) || moduleId < 1 || moduleId > 32) {
+    if (pcuEnergyDeviceId !== deviceId || pcuEnergyModule !== moduleId ||
+        pcuEnergyFetchedAt !== 0) {
+      pcuEnergyDeviceId = deviceId;
+      pcuEnergyModule = moduleId;
+      pcuEnergyFetchedAt = 0;
+      pcuEnergySeq += 1;
+      resetPcuEnergy(moduleId != null ?
+        `PCU module ${moduleId} · RAM-first local integration · not device counter` :
+        "Select a known PCU module to view module-scoped energy integration");
+    }
+    return;
+  }
+  const now = Date.now();
+  if (pcuEnergyDeviceId === deviceId && pcuEnergyModule === moduleId &&
+      now - pcuEnergyFetchedAt < 10000) return;
+  pcuEnergyDeviceId = deviceId;
+  pcuEnergyModule = moduleId;
+  pcuEnergyFetchedAt = now;
+  const requestSeq = ++pcuEnergySeq;
+  const end = new Date();
+  const start = new Date(end.getTime() - 6 * 60 * 60 * 1000);
+  const channels = pcuEnergyChannels(moduleId);
+  queryLocalHistory(deviceId, {
+    start: start.toISOString(), end: end.toISOString(),
+    channels, limit: 2000,
+  }).then(payload => {
+    if (requestSeq !== pcuEnergySeq || pcuEnergyDeviceId !== deviceId ||
+        pcuEnergyModule !== moduleId) return;
+    renderPcuEnergy(payload, null, moduleId);
+  }).catch(error => {
+    if (requestSeq !== pcuEnergySeq || pcuEnergyDeviceId !== deviceId ||
+        pcuEnergyModule !== moduleId) return;
+    renderPcuEnergy(null, error, moduleId);
   });
 }
 export function signed(value) { return formatValue(value, "active_power", "W"); }
@@ -1532,6 +2139,7 @@ export function renderMeasurements(snapshot, device = null, status = null) {
   socIndicator.title = socValue == null ? "SOC unavailable" :
     `${socValue} % · inverter-reported · ${socMeasurement.response_received_at}`;
   renderBatteryInfo(battery.querySelector(".battery-info"), device);
+  renderPcuPanel(snapshot, map, deviceId, status, stale);
   const derived = snapshot?.derived || {};
   const sums = document.getElementById("phase-sums");
   sums.replaceChildren();

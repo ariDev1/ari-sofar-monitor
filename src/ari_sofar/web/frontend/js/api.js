@@ -71,7 +71,8 @@ export const stopRecordingSession = (sessionId, id = "inverter_home") =>
     sessionId ? {session_id: sessionId} : {});
 export const diagnosticHistory = (id, kind, field, start, end, signal) => get(
   `${path(id)}/diagnostic-history?${new URLSearchParams({kind, field, start, end})}`, signal);
-export const auxiliarySnapshots = id => get(`${path(id)}/auxiliary/snapshots`);
+export const auxiliarySnapshots = (id, limit = null) => get(
+  `${path(id)}/auxiliary/snapshots${limit ? `?limit=${encodeURIComponent(limit)}` : ""}`);
 export const auxiliarySnapshot = (id, snapshotId) => get(
   `${path(id)}/auxiliary/snapshots/${encodeURIComponent(snapshotId)}`);
 export const auxiliaryComparison = () => get("/api/v1/auxiliary/comparison");

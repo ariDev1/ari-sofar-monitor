@@ -24,6 +24,9 @@ battery_limits_interval_s = 5.0
 # bounded to 10..15 s by the owner; cycle_budget_s and the per-cycle control
 # cap still bound RS-485 load.
 passive_fault_bms_interval_s = 5.0
+# Selected PCU module telemetry 0x6044/1, 0x6020/3, 0x602C/4: optional slow
+# FC03 reads scheduled only in cycle slack; selector is read, never written.
+pcu_interval_s = 30.0
 mask_refresh_s = 300.0
 max_control_blocks_per_cycle = 3
 snapshot_max_age_s = 3.0
