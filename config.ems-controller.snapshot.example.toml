@@ -1,6 +1,7 @@
 # Sanitized example: read-only shadow controller consuming Option D shared
 # acquisition snapshots instead of polling the gateway directly. No command
 # credential or write capability. Keep source="gateway" for rollback.
+# Paths support ~, $HOME/${HOME} and config-file-relative values.
 enabled = false
 device_id = "inverter_home"
 profile = "fixed_passive"
@@ -13,7 +14,7 @@ mask_refresh_s = 300.0
 mask_max_age_s = 360.0
 comm_backoff_s = [1.0, 2.0, 5.0, 10.0, 30.0]
 state_persist_interval_s = 60.0
-state_dir = "/var/lib/ari-sofar-ems-controller"
+state_dir = "~/.local/state/ari-sofar-ems-controller"
 
 [desired]
 mode = 3
@@ -27,7 +28,7 @@ timeout_action = 0
 # Loopback local owner API or existing SSH tunnel forward to Omarchy:18082.
 address = "127.0.0.1"
 port = 18082
-token_file = "/etc/ari-sofar-ems-controller/snapshot.token"
+token_file = "~/.config/ari-sofar-ems-controller/snapshot.token"
 use_tls = false
 network_timeout_s = 4.0
 
@@ -35,8 +36,8 @@ network_timeout_s = 4.0
 enabled = false
 bind_address = "127.0.0.1"
 port = 18090
-token_file = "/etc/ari-sofar-ems-controller/api.token"
-configuration_token_file = "/etc/ari-sofar-ems-controller/configuration.token"
+token_file = "~/.config/ari-sofar-ems-controller/api.token"
+configuration_token_file = "~/.config/ari-sofar-ems-controller/configuration.token"
 
 [event_log]
 max_bytes = 8388608

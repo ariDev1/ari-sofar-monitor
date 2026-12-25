@@ -12,7 +12,7 @@ from pathlib import Path
 import tomllib
 from typing import Any
 
-from ..devices import resolve_config_path
+from ..devices import expand_portable_path, resolve_config_path
 from .regulation import SupervisedRegulationConfig
 
 EMS_STRATEGY_IDS = frozenset({
@@ -345,7 +345,7 @@ def _parse_strategy_config(strategy_id: str, raw: Any) -> dict[str, Any]:
 
 def load_ems_config(path: str | Path) -> EmsConfig:
     """Load strict separate EMS research configuration from TOML."""
-    path = Path(path).expanduser().resolve()
+    path = expand_portable_path(path).resolve()
     with path.open("rb") as stream:
         data = tomllib.load(stream)
     if set(data) - {"ems"}:

@@ -1,6 +1,7 @@
 # Sanitized example configuration for the dedicated ARI RS485 gateway.
 # Copy to a local ignored file, replace placeholder paths/endpoints, create a
 # token file with owner-only permissions (chmod 600), and keep it out of Git.
+# Paths support ~, $HOME/${HOME} and config-file-relative values.
 #
 # Mode A (private LAN HTTPS): bind a private interface address, configure TLS
 # certificate/key, and restrict allowed_clients to the main acquisition host.

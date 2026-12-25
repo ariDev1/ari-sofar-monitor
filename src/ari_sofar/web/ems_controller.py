@@ -26,6 +26,7 @@ from urllib.parse import quote, urlparse
 from aiohttp import web
 
 from ..ems_controller.desired import DesiredConfigError, validate_desired_payload
+from ..devices import resolve_config_path
 from ..gateway.security import load_owner_only_token
 from ..transport.channel import is_loopback_host
 from .keys import RUNTIME
@@ -123,10 +124,7 @@ def load_ems_controller_view_config(config_path: str | Path | None
             return None
         if not isinstance(value, str) or not value.strip():
             raise ValueError(f"ems_controller.{name} must be a path")
-        path_value = Path(value).expanduser()
-        if not path_value.is_absolute():
-            path_value = (path.parent / path_value).resolve()
-        return str(path_value)
+        return str(resolve_config_path(path, value))
 
     status_token = optional_path("status_token_file")
     config_token = optional_path("config_token_file")

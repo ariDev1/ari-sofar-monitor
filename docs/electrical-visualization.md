@@ -1,7 +1,7 @@
 # SOFAR electrical visualization implementation
 
 Status: presentation implementation on `research/external-energy-management`,
-application version **v0.10.0**.
+application version **v0.11.0**.
 
 Authoritative reference: **ARI Emonio Viewer v0.4.33** —
 [ariDev1/ari-emonio-viewer](https://github.com/ariDev1/ari-emonio-viewer),

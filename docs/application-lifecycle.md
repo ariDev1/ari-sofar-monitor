@@ -10,16 +10,30 @@ commands.
 
 | Command | Effect |
 |---|---|
-| `./start-sofar-monitor.sh` | Start the viewer/acquisition service (systemd user service when available, otherwise a verified standalone process). If already running, report the existing PID and viewer URL without reinstalling, starting a duplicate or failing. |
+| `./install-sofar-monitor.sh` | Fresh/install helper: creates `.venv`/dependencies when needed, initializes missing private config files from sanitized examples without overwriting existing files, validates dependencies/config, and optionally sets up Viewer-only SSH tunnel units (`--viewer-only`, `--ssh-host`, ...). |
+| `./start-sofar-monitor.sh` | Validate dependencies, configuration, credentials and active transport requirements first, then start the viewer/acquisition service (systemd user service when available, otherwise a verified standalone process). Missing private config files (including a configured `config.ems.toml`) are initialized from examples only when absent; existing files are never overwritten. If already running, report the existing PID and viewer URL without reinstalling, starting a duplicate or failing. |
 | `./stop-sofar-monitor.sh` | Gracefully stop the actual local application instance, verify local acquisition ownership was released and confirm shutdown. |
 | `./restart-sofar-monitor.sh` | Safely stop then start; refuses to interrupt active or unresolved physical control sessions. |
 | `./status-sofar-monitor.sh` | Concise operational overview (`--json` for machine-readable status). |
 | `./update-sofar-monitor.sh` | Safely fetch, validate, prepare, activate and verify the configured branch. Supports `--branch NAME`, `--install`, `--rollback`, `--no-fetch`. |
 
-`./update-sofar-monitor.sh --install` is the explicit dependency/runtime
-installation step for a workstation whose `.venv` is missing. Routine
-`start` never installs packages; if the runtime is missing it exits with the
-install instruction instead.
+`./update-sofar-monitor.sh --install` (or `./install-sofar-monitor.sh`) is the
+explicit dependency/runtime installation step for a workstation whose `.venv`
+is missing or whose configuration examples are absent. It also initializes
+missing configuration files safely and validates them. Routine `start` never
+installs packages; if the runtime is missing or a required module/configuration
+is invalid it exits before starting with actionable remediation instead.
+
+Configuration paths support portable user-relative syntax (`~`, `$HOME`,
+`${HOME}`) and relative paths beside the configuration file, so copied
+configurations no longer require machine-specific absolute home paths.
+Startup preflight validates the main TOML, optional EMS/controller config,
+owner-only active transport/controller token files, TLS CA files and required
+Python dependencies (for example SOLARMAN `pysolarmanv5` or native RTU
+`pyserial`) before starting systemd or a standalone process. The
+`provision-token` and `setup-tunnel` lifecycle subcommands support secure
+Viewer-only token provisioning and authenticated loopback SSH tunnel units;
+see [installation and migration](installation.md).
 
 ## Configuration
 

@@ -1,6 +1,7 @@
 """Shared gateway credential-file handling (owner-only token files)."""
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 
@@ -14,7 +15,7 @@ def load_owner_only_token(token_file: str | Path) -> str:
     """Load a non-empty bearer token from an owner-only credential file."""
     if not isinstance(token_file, (str, Path)) or not str(token_file).strip():
         raise TokenFileError("Gateway token_file path is required")
-    path = Path(token_file)
+    path = Path(os.path.expandvars(str(token_file))).expanduser()
     try:
         info = path.stat()
     except FileNotFoundError as exc:

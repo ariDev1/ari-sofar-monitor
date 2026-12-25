@@ -1226,21 +1226,47 @@ def main(argv=None):
     token = os.environ.get("ARI_SOFAR_WEB_TOKEN")
     if args.host not in local_hosts and not token:
         parser.error("private-network binding requires ARI_SOFAR_WEB_TOKEN (HTTP Basic password)")
-    config_path = Path(args.config).expanduser().resolve()
+    config_path = Path(os.path.expandvars(args.config)).expanduser().resolve()
+    from ari_sofar.config_files import (ConfigInitializationError,
+                                        initialize_config_file)
+    search_dirs = (config_path.parent, Path.cwd(),
+                   Path(__file__).resolve().parents[3])
+    try:
+        initialize_config_file(config_path, default_example="config.example.toml",
+                               search_dirs=search_dirs)
+    except ConfigInitializationError as exc:
+        print("ARI SOFAR Monitor: cannot start.", file=sys.stderr)
+        print(f"  {exc}", file=sys.stderr)
+        return 2
     try:
         settings = load_settings(config_path)
     except (OSError, ValueError) as exc:
         print("ARI SOFAR Monitor: cannot start.", file=sys.stderr)
-        print(f"  {exc}", file=sys.stderr)
+        print(f"  Invalid configuration {config_path}: {exc}", file=sys.stderr)
+        print("  Fix the TOML syntax/values (compare with config.example.toml); "
+              "existing configuration files are never overwritten.", file=sys.stderr)
         return 2
     ems_config = None
     if args.ems_config:
         from ari_sofar.ems.config import load_ems_config
+        ems_path = Path(os.path.expandvars(args.ems_config)).expanduser()
+        if not ems_path.is_absolute():
+            ems_path = (Path.cwd() / ems_path).resolve()
         try:
-            ems_config = load_ems_config(args.ems_config)
-        except (OSError, ValueError) as exc:
+            initialize_config_file(
+                ems_path, default_example="config.ems.example.toml",
+                search_dirs=(ems_path.parent, *search_dirs))
+        except ConfigInitializationError as exc:
             print("ARI SOFAR Monitor: EMS configuration error.", file=sys.stderr)
             print(f"  {exc}", file=sys.stderr)
+            return 2
+        try:
+            ems_config = load_ems_config(ems_path)
+        except (OSError, ValueError) as exc:
+            print("ARI SOFAR Monitor: EMS configuration error.", file=sys.stderr)
+            print(f"  Invalid EMS configuration {ems_path}: {exc}", file=sys.stderr)
+            print("  Fix the TOML or copy config.ems.example.toml; existing "
+                  "files are never overwritten.", file=sys.stderr)
             return 2
     store = Store(settings.database)
     store.close()
@@ -1268,7 +1294,12 @@ def main(argv=None):
             except (OSError, ValueError, KeyError) as exc:
                 print(f"{device.id}: configuration error: {exc}", flush=True)
     if not catalogues:
-        parser.error("no valid enabled and configured devices")
+        parser.error(
+            f"no valid enabled and configured devices in {config_path}. Enable "
+            "at least one [[devices]] entry with a real endpoint (for a "
+            "Viewer-only installation use transport = 'shared_snapshot', "
+            "address = '127.0.0.1', port = 18082 and an owner-only token_file "
+            "provisioned from the Omarchy local acquisition API token).")
 
     def resolved(value):
         return resolve_config_path(config_path, value)

@@ -86,11 +86,13 @@ Example placeholder (values are workstation-specific and illustrative only):
   "gateway_address": "127.0.0.1",
   "gateway_port": 18080,
   "expected_serial_path": "/dev/serial/by-id/usb-REPLACE-ME-if00-port0",
-  "command_token_file": "/home/REPLACE-USER/.config/ari-sofar-monitor/command.token"
+  "command_token_file": "~/.config/ari-sofar-monitor/command.token"
 }
 ```
 
 The template contains only a path to the credential, never a credential value.
+Paths support portable `~`, `$HOME`/`${HOME}` and config-relative resolution
+for the service user; prefer user-relative paths over `/home/<user>/...`.
 The gateway read token and command write token remain separate; this procedure
 does not change gateway permission rules, allowlists, token files or the
 gateway service.
@@ -141,10 +143,10 @@ prints token contents.
   --gateway-address 127.0.0.1 \
   --gateway-port 18080 \
   --expected-serial-path /dev/serial/by-id/usb-REPLACE-ME-if00-port0 \
-  --command-token-file /home/REPLACE-USER/.config/ari-sofar-monitor/command.token
+  --command-token-file ~/.config/ari-sofar-monitor/command.token
 ```
 
-   Add `--template-dir /home/REPLACE-USER/.config/ari-sofar-monitor` if
+   Add `--template-dir ~/.config/ari-sofar-monitor` if
    overriding `ARI_SOFAR_PHYSICAL_AUTHORIZATION_TEMPLATE_DIR`.
 4. After review, create the owner-only template (`0600`) with `--write`
    (and `--replace` only when intentionally rotating an existing local

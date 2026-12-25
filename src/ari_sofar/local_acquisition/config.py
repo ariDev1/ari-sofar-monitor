@@ -12,6 +12,7 @@ from pathlib import Path
 import tomllib
 from typing import Any, Mapping
 
+from ..devices import expand_portable_path, resolve_config_path
 from ..transport.channel import is_loopback_host
 
 LOCAL_DEVICE_ID = "inverter_home"
@@ -190,23 +191,23 @@ class LocalAcquisitionConfig:
 
     @property
     def state_path(self) -> Path:
-        return Path(self.state_dir).expanduser() / "state.json"
+        return expand_portable_path(self.state_dir) / "state.json"
 
     @property
     def history_path(self) -> Path:
-        return Path(self.state_dir).expanduser() / "measurements.sqlite3"
+        return expand_portable_path(self.state_dir) / "measurements.sqlite3"
 
     @property
     def ownership_path(self) -> Path:
-        return Path(self.state_dir).expanduser() / "ownership.json"
+        return expand_portable_path(self.state_dir) / "ownership.json"
 
     @property
     def events_dir(self) -> Path:
-        return Path(self.state_dir).expanduser() / "events"
+        return expand_portable_path(self.state_dir) / "events"
 
     @property
     def resolved_api_token_file(self) -> str:
-        return str(Path(self.api.token_file).expanduser())
+        return str(expand_portable_path(self.api.token_file))
 
     def public_dict(self) -> dict[str, Any]:
         return {
@@ -227,7 +228,7 @@ class LocalAcquisitionConfig:
             "max_control_blocks_per_cycle": self.max_control_blocks_per_cycle,
             "snapshot_max_age_s": self.snapshot_max_age_s,
             "ownership_ttl_s": self.ownership_ttl_s,
-            "state_dir": str(Path(self.state_dir).expanduser()),
+            "state_dir": str(expand_portable_path(self.state_dir)),
             "gateway": self.gateway.public_dict(),
             "api": self.api.public_dict(),
             "event_log": {
@@ -242,7 +243,7 @@ class LocalAcquisitionConfig:
         }
 
 
-def _load_gateway(data: Mapping[str, Any]) -> LocalGatewayConfig:
+def _load_gateway(data: Mapping[str, Any], config_path: Path) -> LocalGatewayConfig:
     raw = _table(data, "gateway")
     _reject_unknown(raw, {
         "address", "port", "channel", "slave_id", "token_file",
@@ -259,6 +260,9 @@ def _load_gateway(data: Mapping[str, Any]) -> LocalGatewayConfig:
     ca_file = raw.get("ca_file")
     if ca_file is not None:
         ca_file = _string(ca_file, "gateway.ca_file")
+    token_file = str(resolve_config_path(config_path, token_file))
+    if ca_file is not None:
+        ca_file = str(resolve_config_path(config_path, ca_file))
     if use_tls and not ca_file:
         raise ValueError("gateway.ca_file is required when gateway.use_tls is true")
     if not use_tls and not is_loopback_host(address):
@@ -273,7 +277,7 @@ def _load_gateway(data: Mapping[str, Any]) -> LocalGatewayConfig:
         network_timeout_s=timeout_s)
 
 
-def _load_api(data: Mapping[str, Any]) -> LocalApiConfig:
+def _load_api(data: Mapping[str, Any], config_path: Path) -> LocalApiConfig:
     raw = _table(data, "api")
     _reject_unknown(raw, {"enabled", "bind_address", "port", "token_file",
                           "request_timeout_s"}, "api")
@@ -290,6 +294,7 @@ def _load_api(data: Mapping[str, Any]) -> LocalApiConfig:
     request_timeout_s = _finite(raw.get("request_timeout_s", 4.0),
                                 "api.request_timeout_s", minimum=0.1,
                                 maximum=30.0)
+    token_file = str(resolve_config_path(config_path, token_file))
     return LocalApiConfig(enabled=enabled, bind_address=bind_address, port=port,
                           token_file=token_file,
                           request_timeout_s=request_timeout_s)
@@ -368,7 +373,7 @@ def _load_recording(data: Mapping[str, Any]) -> LocalRecordingConfig:
 
 
 def load_local_acquisition_config(path: str | Path) -> LocalAcquisitionConfig:
-    config_path = Path(path)
+    config_path = expand_portable_path(path).resolve()
     try:
         raw_bytes = config_path.read_bytes()
     except OSError as exc:
@@ -401,11 +406,13 @@ def load_local_acquisition_config(path: str | Path) -> LocalAcquisitionConfig:
                            "catalogue_id")
     catalogue_version = _string(data.get("catalogue_version", "0.6.0"),
                                 "catalogue_version")
-    gateway = _load_gateway(data)
-    api = _load_api(data)
-    state_dir = _string(data.get("state_dir",
-                                 "~/.local/state/ari-sofar-local-acquisition"),
-                        "state_dir")
+    gateway = _load_gateway(data, config_path)
+    api = _load_api(data, config_path)
+    state_dir = str(resolve_config_path(
+        config_path,
+        _string(data.get("state_dir",
+                         "~/.local/state/ari-sofar-local-acquisition"),
+                "state_dir")))
     poll = _finite(data.get("poll_interval_s", 1.0), "poll_interval_s",
                    minimum=0.5, maximum=60.0)
     state_interval = _finite(data.get("state_interval_s", 3.0),

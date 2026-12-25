@@ -2,6 +2,7 @@
 # Read-only FC03 through the existing local gateway; NO command credential, NO
 # register writes and NO automatic inverter correction exist in this service.
 # Copy to an owner-only ignored local path and replace placeholder paths.
+# Paths support ~, $HOME/${HOME} and config-file-relative values.
 
 enabled = false
 device_id = "inverter_home"          # ARI only; Labor remains unchanged
@@ -27,7 +28,7 @@ mask_refresh_s = 300.0
 max_control_blocks_per_cycle = 3
 snapshot_max_age_s = 3.0
 ownership_ttl_s = 30.0
-state_dir = "/var/lib/ari-sofar-local-acquisition"
+state_dir = "~/.local/state/ari-sofar-local-acquisition"
 
 # Default RAM-first storage: 15-minute decoded history in RAM, continuous
 # energy integration in RAM and compact minute/hour/day summaries written by a
@@ -54,7 +55,7 @@ address = "127.0.0.1"
 port = 8080
 channel = "inverter_1"
 slave_id = 1
-token_file = "/etc/ari-sofar-gateway/token"
+token_file = "~/.config/ari-sofar-gateway/token"
 use_tls = false
 network_timeout_s = 4.0
 
@@ -64,7 +65,7 @@ network_timeout_s = 4.0
 enabled = true
 bind_address = "127.0.0.1"
 port = 18082
-token_file = "/etc/ari-sofar-local-acquisition/api.token"
+token_file = "~/.config/ari-sofar-local-acquisition/api.token"
 request_timeout_s = 4.0
 
 [event_log]

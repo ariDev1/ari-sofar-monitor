@@ -1,0 +1,20 @@
+# Sanitized example only. Do not install during development.
+# Dedicated authenticated SSH tunnel from a Viewer-only workstation to the
+# Omarchy local acquisition snapshot API (loopback only). The Viewer uses a
+# read-only owner-only bearer token; no gateway command credential is needed.
+# Replace REPLACE_USER and OMARCHY_HOST; pin the host key in ~/.ssh/known_hosts
+# first (for example with ssh-keyscan) so StrictHostKeyChecking=yes succeeds.
+# %h expands to the service user's home directory in a systemd user unit.
+[Unit]
+Description=ARI SOFAR authenticated SSH tunnel to local acquisition snapshot API
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/ssh -N -i %h/.ssh/id_ed25519 -L 127.0.0.1:18082:127.0.0.1:18082 -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -o ServerAliveCountMax=3 -o ConnectTimeout=10 -o BatchMode=yes -o StrictHostKeyChecking=yes REPLACE_USER@OMARCHY_HOST
+Restart=always
+RestartSec=5
+TimeoutStopSec=10
+
+[Install]
+WantedBy=default.target

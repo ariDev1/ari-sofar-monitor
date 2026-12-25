@@ -37,6 +37,9 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 import uuid
 
+from .config_files import (ConfigInitializationError, STANDARD_CONFIG_FILES,
+                           initialize_config_file, provision_owner_only_token)
+
 SERVICE_NAME = "ari-sofar-monitor.service"
 TUNNEL_UNIT_DEFAULT = "ari-sofar-tunnel.service"
 MANAGED_MARKER = "# Managed by ari-sofar-monitor lifecycle"
@@ -199,14 +202,14 @@ class Lifecycle:
     def __init__(self, root, *, config_path=None, state_dir=None,
                  systemctl_bin=None, python_bin=None, env=None,
                  sleep=time.sleep):
-        self.root = Path(root).expanduser().resolve()
+        self.root = Path(os.path.expandvars(str(root))).expanduser().resolve()
         self.env = dict(os.environ if env is None else env)
         self.env.setdefault("PATH", os.environ.get("PATH", ""))
         configured = config_path or self.env.get("ARI_SOFAR_CONFIG")
-        self.config_path = (Path(configured).expanduser().resolve()
+        self.config_path = (Path(os.path.expandvars(str(configured))).expanduser().resolve()
                             if configured else self.root / "config.toml")
         state_override = state_dir or self.env.get("ARI_SOFAR_STATE_DIR")
-        self.state_dir = (Path(state_override).expanduser().resolve()
+        self.state_dir = (Path(os.path.expandvars(str(state_override))).expanduser().resolve()
                           if state_override else self.root / ".ari-sofar-runtime")
         self.systemctl_bin = (systemctl_bin
                               or self.env.get("ARI_SOFAR_SYSTEMCTL")
@@ -312,13 +315,354 @@ class Lifecycle:
     def _raw_config(self) -> dict:
         if not self.config_path.is_file():
             raise LifecycleError(
-                f"Missing private configuration {self.config_path}. "
-                "Copy config.example.toml and configure locally.")
+                f"Missing private configuration {self.config_path}. Run "
+                "./install-sofar-monitor.sh (or ./update-sofar-monitor.sh --install) "
+                "to initialize missing configuration files from the sanitized example, "
+                "then edit the local addresses/paths. Existing files are never overwritten.")
         try:
             data = tomllib.loads(self.config_path.read_text(encoding="utf-8"))
         except (OSError, ValueError) as exc:
-            raise LifecycleError(f"Cannot read configuration: {exc}") from exc
+            raise LifecycleError(
+                f"Cannot read configuration {self.config_path}: {exc}. Fix the "
+                "TOML syntax/values (compare with config.example.toml); existing "
+                "configuration files are never overwritten.") from exc
         return data if isinstance(data, dict) else {}
+
+    def _template_search_dirs(self, config_path: Path | None = None) -> list[str]:
+        candidates = [self.root, self.config_path.parent]
+        if config_path is not None:
+            candidates.insert(0, config_path.parent)
+        candidates.append(Path(__file__).resolve().parents[2])
+        result = []
+        seen = set()
+        for item in candidates:
+            key = str(Path(item).expanduser().resolve())
+            if key not in seen:
+                seen.add(key)
+                result.append(key)
+        return result
+
+    def initialize_config_files(self, *, config_path=None, viewer_only=False,
+                                include_standard=False) -> list[dict]:
+        """Initialize missing private configs from examples without overwriting."""
+        target_config = (Path(config_path).expanduser()
+                         if config_path is not None else self.config_path)
+        search = self._template_search_dirs(target_config)
+        results = []
+        try:
+            main = initialize_config_file(
+                target_config,
+                example=("config.viewer.example.toml"
+                         if viewer_only else None),
+                default_example="config.example.toml",
+                search_dirs=search)
+        except ConfigInitializationError as exc:
+            raise LifecycleError(str(exc)) from exc
+        results.append(main)
+        if include_standard:
+            for name in STANDARD_CONFIG_FILES:
+                if name == "config.toml":
+                    continue
+                try:
+                    item = initialize_config_file(
+                        target_config.parent / name,
+                        search_dirs=search, missing_ok=True)
+                except ConfigInitializationError as exc:
+                    raise LifecycleError(str(exc)) from exc
+                results.append(item)
+        # A configured service EMS file (commonly config.ems.toml) is
+        # initialized from the sanitized disabled EMS example when missing.
+        if target_config.is_file():
+            try:
+                raw = tomllib.loads(target_config.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                raw = {}
+            service = raw.get("service") if isinstance(raw, dict) else None
+            ems_raw = service.get("ems_config") if isinstance(service, dict) else None
+            if isinstance(ems_raw, str) and ems_raw.strip():
+                ems_path = Path(os.path.expandvars(ems_raw.strip())).expanduser()
+                if not ems_path.is_absolute():
+                    ems_path = target_config.parent / ems_path
+                ems_path = ems_path.resolve(strict=False)
+                known_paths = {Path(item["path"]).resolve(strict=False)
+                               for item in results if item.get("created") is not None}
+                if ems_path not in known_paths:
+                    try:
+                        item = initialize_config_file(
+                            ems_path,
+                            default_example="config.ems.example.toml",
+                            search_dirs=search)
+                    except ConfigInitializationError as exc:
+                        raise LifecycleError(str(exc)) from exc
+                    results.append(item)
+        return results
+
+    def provision_token(self, output, *, token_text=None,
+                        replace: bool = False) -> dict:
+        """Provision an owner-only bearer token file without exposing it."""
+        try:
+            return provision_owner_only_token(
+                output, token_text=token_text, replace=replace)
+        except ConfigInitializationError as exc:
+            raise LifecycleError(str(exc)) from exc
+
+    def _validate_tunnel_target(self, value: str, label: str) -> str:
+        import re as _re
+        if not isinstance(value, str) or not value.strip():
+            raise LifecycleError(f"{label} must be a non-empty value")
+        value = value.strip()
+        if not _re.match(r"^[A-Za-z0-9._:@%\-\[\]]+$", value):
+            raise LifecycleError(
+                f"{label} contains unsupported characters: {value!r}")
+        return value
+
+    def ensure_tunnel_unit(self, unit_name: str, *, ssh_host: str,
+                           ssh_user: str | None = None,
+                           ssh_identity: str | None = None,
+                           local_port: int = 18082,
+                           remote_port: int | None = None,
+                           remote_address: str = "127.0.0.1",
+                           enable: bool = False) -> dict:
+        """Create/reconcile a hardened authenticated SSH tunnel user unit."""
+        if not isinstance(unit_name, str) or not unit_name.endswith(".service") \
+                or "/" in unit_name or not unit_name.strip():
+            raise LifecycleError("Tunnel unit name must be a basename ending in .service")
+        host = self._validate_tunnel_target(ssh_host, "ssh_host")
+        user = (self._validate_tunnel_target(ssh_user, "ssh_user")
+                if ssh_user else None)
+        remote_address = self._validate_tunnel_target(
+            remote_address, "remote_address")
+        for label, port in (("local_port", local_port),
+                            ("remote_port", remote_port if remote_port is not None
+                             else local_port)):
+            if isinstance(port, bool) or not isinstance(port, int) or \
+                    not 1 <= port <= 65535:
+                raise LifecycleError(f"{label} must be an integer 1..65535")
+        remote_port = local_port if remote_port is None else remote_port
+        identity_path = None
+        if ssh_identity:
+            identity_path = Path(os.path.expandvars(str(ssh_identity))).expanduser()
+            if not identity_path.is_file():
+                raise LifecycleError(
+                    f"SSH identity file does not exist: {identity_path}. "
+                    "Create a dedicated key (ssh-keygen -t ed25519) or omit "
+                    "--ssh-identity to use the SSH agent/config.")
+            identity_path = identity_path.resolve()
+        target = f"{user}@{host}" if user else host
+        ssh_command = ["/usr/bin/ssh", "-N"]
+        if identity_path is not None:
+            ssh_command.extend(["-i", str(identity_path)])
+        ssh_command.extend([
+            "-L", f"127.0.0.1:{local_port}:{remote_address}:{remote_port}",
+            "-o", "ExitOnForwardFailure=yes",
+            "-o", "ServerAliveInterval=30",
+            "-o", "ServerAliveCountMax=3",
+            "-o", "ConnectTimeout=10",
+            "-o", "BatchMode=yes",
+            "-o", "StrictHostKeyChecking=yes",
+            target,
+        ])
+        executable = " ".join(shlex.quote(item) for item in ssh_command)
+        lines = [
+            MANAGED_MARKER + " (SSH tunnel)",
+            "[Unit]",
+            f"Description=ARI SOFAR authenticated SSH tunnel ({unit_name})",
+            "StartLimitIntervalSec=0",
+            "",
+            "[Service]",
+            "Type=simple",
+            f"ExecStart={executable}",
+            "Restart=always",
+            "RestartSec=5",
+            "TimeoutStopSec=10",
+            "",
+            "[Install]",
+            "WantedBy=default.target",
+            "",
+        ]
+        unit_path = self._unit_path().parent / unit_name
+        desired = "\n".join(lines)
+        existing = (unit_path.read_text(encoding="utf-8")
+                    if unit_path.is_file() else None)
+        changed = existing != desired
+        if changed:
+            if existing is not None and MANAGED_MARKER not in existing:
+                backup_dir = self.state_dir / "backups"
+                backup_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+                backup = backup_dir / (
+                    f"{unit_name}."
+                    f"{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}.bak")
+                _atomic_text(backup, existing, 0o600)
+            _atomic_text(unit_path, desired, 0o644)
+            if self.systemd_available():
+                self._systemctl("daemon-reload", timeout=10)
+        if enable and self.systemd_available():
+            self._systemctl("enable", unit_name, timeout=10)
+        return {
+            "unit": unit_name,
+            "path": str(unit_path),
+            "created": existing is None,
+            "changed": changed,
+            "local_port": local_port,
+            "remote": f"{remote_address}:{remote_port}",
+            "enabled": bool(enable),
+        }
+
+    def setup_viewer_tunnels(self, ssh_host: str, *, ssh_user: str | None = None,
+                             ssh_identity: str | None = None,
+                             snapshot_local_port: int = 18082,
+                             snapshot_remote_port: int = 18082,
+                             controller_tunnel: bool = False,
+                             controller_local_port: int = 18090,
+                             controller_remote_port: int = 18090,
+                             enable: bool = False) -> list[dict]:
+        units = [self.ensure_tunnel_unit(
+            "ari-sofar-snapshot-tunnel.service",
+            ssh_host=ssh_host, ssh_user=ssh_user, ssh_identity=ssh_identity,
+            local_port=snapshot_local_port,
+            remote_port=snapshot_remote_port, enable=enable)]
+        if controller_tunnel:
+            units.append(self.ensure_tunnel_unit(
+                "ari-sofar-controller-tunnel.service",
+                ssh_host=ssh_host, ssh_user=ssh_user, ssh_identity=ssh_identity,
+                local_port=controller_local_port,
+                remote_port=controller_remote_port, enable=enable))
+        return units
+
+    def _configured_ready_devices(self, settings):
+        from ari_sofar.devices import (active_communication_interface,
+                                       device_has_active_interface)
+        result = []
+        for device in settings.devices:
+            if not device.enabled or not device_has_active_interface(device):
+                continue
+            interface = active_communication_interface(device)
+            if interface is None:
+                continue
+            if not interface.address or interface.address == "SET_LOCALLY":
+                continue
+            result.append((device, interface))
+        return result
+
+    def validate_configuration(self, options: ServiceOptions | None = None, *,
+                               require_ready: bool = True) -> dict:
+        """Validate configuration and static credentials before starting."""
+        try:
+            from ari_sofar.devices import load_settings
+        except Exception as exc:  # pragma: no cover - import environment failure
+            raise LifecycleError(
+                f"Cannot import configuration support: {exc}") from exc
+        try:
+            settings = load_settings(self.config_path)
+        except (OSError, ValueError) as exc:
+            raise LifecycleError(
+                f"Invalid configuration {self.config_path}: {exc}. Fix the TOML "
+                "syntax/values (compare with config.example.toml); existing "
+                "configuration files are never overwritten.") from exc
+        if options is None:
+            try:
+                options = self.service_options()
+            except LifecycleError as exc:
+                raise LifecycleError(
+                    f"Invalid configuration {self.config_path}: {exc}. Fix the "
+                    "TOML syntax/values (compare with config.example.toml); "
+                    "existing configuration files are never overwritten.") from exc
+        if settings.invalid_devices:
+            details = "; ".join(
+                f"{name}: {reason}" for name, reason in settings.invalid_devices)
+            raise LifecycleError(
+                f"Invalid device configuration in {self.config_path}: {details}. "
+                "Fix the referenced [[devices]] entry; see config.example.toml.")
+        configured = self._configured_ready_devices(settings)
+        if require_ready and not configured:
+            raise LifecycleError(
+                f"No enabled device with a configured endpoint in {self.config_path}. "
+                "Edit an enabled [[devices]] entry (Viewer-only: transport = "
+                "'shared_snapshot', address = '127.0.0.1', port = 18082 and an "
+                "owner-only token_file), or pass --config with a prepared file.")
+        if options.ems_config:
+            ems_path = Path(options.ems_config)
+            if not ems_path.is_file():
+                raise LifecycleError(
+                    f"Missing EMS configuration {ems_path}. Run "
+                    "./install-sofar-monitor.sh or ./update-sofar-monitor.sh --install "
+                    "to initialize config.ems.toml, copy config.ems.example.toml, "
+                    "or remove [service].ems_config; existing files are never overwritten.")
+            try:
+                from ari_sofar.ems.config import (load_ems_config,
+                                                  validate_ems_database_separation,
+                                                  validate_ems_devices)
+                ems_config = load_ems_config(ems_path)
+                validate_ems_database_separation(ems_config, settings.database)
+                if ems_config.enabled:
+                    validate_ems_devices(ems_config,
+                                         [device.id for device in settings.devices])
+            except (OSError, ValueError) as exc:
+                raise LifecycleError(
+                    f"Invalid EMS configuration {ems_path}: {exc}. Fix the TOML "
+                    "or copy config.ems.example.toml; existing files are never "
+                    "overwritten.") from exc
+        try:
+            from ari_sofar.web.ems_controller import (
+                load_ems_controller_view_config)
+            view_config = load_ems_controller_view_config(self.config_path)
+        except (OSError, ValueError) as exc:
+            raise LifecycleError(
+                f"Invalid [ems_controller] configuration in {self.config_path}: "
+                f"{exc}") from exc
+        if require_ready:
+            from ari_sofar.gateway.security import (TokenFileError,
+                                                    load_owner_only_token)
+            if view_config.enabled:
+                for label, token_file in (
+                        ("status_token_file", view_config.status_token_file),
+                        ("config_token_file", view_config.config_token_file)):
+                    if not token_file:
+                        continue
+                    try:
+                        load_owner_only_token(token_file)
+                    except TokenFileError as exc:
+                        raise LifecycleError(
+                            f"Invalid [ems_controller].{label}: {exc}. Provision "
+                            "an owner-only token file with .venv/bin/python -m "
+                            "ari_sofar.lifecycle provision-token --output "
+                            f"{token_file}, or copy the controller token over an "
+                            "authenticated SSH channel without printing it.") from exc
+            for device, interface in configured:
+                if interface.transport == "shared_snapshot" and \
+                        device.id != "inverter_home":
+                    raise LifecycleError(
+                        f"shared_snapshot is ARI-only; device {device.id!r} "
+                        "cannot use it (Labor uses its existing path).")
+                if interface.transport in ("remote_rtu", "shared_snapshot"):
+                    try:
+                        load_owner_only_token(interface.token_file)
+                    except TokenFileError as exc:
+                        raise LifecycleError(
+                            f"Credential for device {device.id} interface "
+                            f"{interface.id} ({interface.transport}) is invalid: "
+                            f"{exc}. Provision a mode-0600 token file at "
+                            f"{interface.token_file} (for Viewer-only use: "
+                            "ssh REMOTE 'cat TOKEN' | .venv/bin/python -m "
+                            "ari_sofar.lifecycle provision-token --stdin --output "
+                            f"{interface.token_file}); never print or commit tokens.") from exc
+                if interface.use_tls and interface.ca_file and \
+                        not Path(interface.ca_file).is_file():
+                    raise LifecycleError(
+                        f"TLS CA file for device {device.id} interface "
+                        f"{interface.id} does not exist: {interface.ca_file}")
+            self._check_runtime_ready(settings)
+        return {
+            "configuration": str(self.config_path),
+            "devices": [device.id for device, _interface in configured],
+            "ems_config": options.ems_config,
+            "ems_controller_enabled": bool(view_config.enabled),
+            "validated": True,
+        }
+
+    def preflight(self, options: ServiceOptions | None = None) -> dict:
+        """Validate dependencies/configuration and fail with actionable text."""
+        return self.validate_configuration(options, require_ready=True)
 
     def _unit_exec_options(self) -> dict:
         path = self.unit_path if hasattr(self, "unit_path") else self._unit_path()
@@ -386,7 +730,7 @@ class Lifecycle:
         ems_raw = merged.get("ems_config")
         ems_config = None
         if ems_raw:
-            ems_path = Path(str(ems_raw)).expanduser()
+            ems_path = Path(os.path.expandvars(str(ems_raw))).expanduser()
             if not ems_path.is_absolute():
                 ems_path = self.config_path.parent / ems_path
             ems_config = str(ems_path.resolve())
@@ -407,7 +751,7 @@ class Lifecycle:
     def _config_database_path(self) -> Path:
         data = self._raw_config()
         raw = data.get("database", "ari-sofar.sqlite")
-        path = Path(str(raw)).expanduser()
+        path = Path(os.path.expandvars(str(raw))).expanduser()
         if not path.is_absolute():
             path = self.config_path.parent / path
         return path.resolve()
@@ -421,7 +765,7 @@ class Lifecycle:
                 ems = tomllib.loads(Path(options.ems_config).read_text(encoding="utf-8"))
                 ems_db = (ems.get("ems") or {}).get("database")
                 if ems_db:
-                    candidate = Path(str(ems_db)).expanduser()
+                    candidate = Path(os.path.expandvars(str(ems_db))).expanduser()
                     if not candidate.is_absolute():
                         candidate = Path(options.ems_config).parent / candidate
                     audit_base = candidate.resolve()
@@ -986,20 +1330,80 @@ class Lifecycle:
         })
         return True
 
-    def _check_runtime_ready(self) -> None:
+    def _required_dependencies(self, settings=None) -> list[tuple[str, str]]:
+        required = [("aiohttp", "core web runtime")]
+        if settings is None:
+            return required
+        try:
+            from ari_sofar.devices import (active_communication_interface,
+                                           device_has_active_interface)
+        except Exception:  # pragma: no cover - import environment failure
+            return required
+        for device in settings.devices:
+            if not device.enabled or not device_has_active_interface(device):
+                continue
+            interface = active_communication_interface(device)
+            if interface is None:
+                continue
+            if interface.transport == "solarman_v5":
+                required.append(("pysolarmanv5",
+                                 f"SOLARMAN v5 support for {device.id}"))
+            elif interface.transport == "modbus_rtu":
+                required.append(("serial",
+                                 f"native Modbus RTU support for {device.id}"))
+        dedup = {}
+        for module, label in required:
+            dedup.setdefault(module, label)
+        return list(dedup.items())
+
+    def _check_runtime_ready(self, settings=None) -> None:
         if not self.python_bin.is_file():
             raise LifecycleError(
                 "The local .venv runtime is missing. Dependency installation is "
-                "separate from routine startup; run ./update-sofar-monitor.sh --install "
-                "or follow the README install instructions.")
+                "separate from routine startup; run ./install-sofar-monitor.sh "
+                "(or ./update-sofar-monitor.sh --install) or follow the README "
+                "install instructions.")
+        required = self._required_dependencies(settings)
+        modules = [module for module, _label in required]
+        script = (
+            "import importlib.util, json, sys\n"
+            "missing = []\n"
+            "for name in sys.argv[1:]:\n"
+            "    try:\n"
+            "        found = importlib.util.find_spec(name) is not None\n"
+            "    except Exception:\n"
+            "        found = False\n"
+            "    if not found:\n"
+            "        missing.append(name)\n"
+            "print(json.dumps(missing))\n"
+        )
         result = _run_command(
-            [str(self.python_bin), "-c", "import aiohttp"],
-            env=self._base_env(), timeout=15)
+            [str(self.python_bin), "-c", script, *modules],
+            env=self._base_env(), timeout=20)
         if result.returncode != 0:
+            detail = (result.stderr.strip() or result.stdout.strip())[-500:]
             raise LifecycleError(
                 "Runtime dependencies are not installed in .venv. Run "
-                "./update-sofar-monitor.sh --install (dependencies are never "
-                "installed by routine start).")
+                "./install-sofar-monitor.sh or ./update-sofar-monitor.sh --install "
+                "(dependencies are never installed by routine start)."
+                + (f"\n  {detail}" if detail else ""))
+        try:
+            missing = json.loads(result.stdout.strip().splitlines()[-1])
+        except (ValueError, IndexError):
+            missing = []
+        if missing:
+            labels = dict(required)
+            details = "; ".join(
+                f"{module} ({labels.get(module, 'runtime dependency')})"
+                for module in missing)
+            hint = (".venv/bin/python -m pip install -e "
+                    "'.[solarman,rtu,gateway]'")
+            raise LifecycleError(
+                f"Missing Python dependency: {details}. Run "
+                "./install-sofar-monitor.sh or ./update-sofar-monitor.sh --install "
+                f"to install the repository runtime, or run {hint} from {self.root} "
+                "in the local virtual environment. Dependencies are never installed "
+                "by routine start.")
 
     # ---------------------------------------------------------- process control
     def _inspect_running(self, options: ServiceOptions | None = None) -> dict:
@@ -1416,7 +1820,7 @@ class Lifecycle:
             raise LifecycleError(
                 f"Cannot start deployment supporting schema v{target_schema}: "
                 f"configured database is schema v{current_db_schema}")
-        self._check_runtime_ready()
+        self.preflight(options)
         if self.systemd_available():
             self.ensure_systemd_unit(options)
             result = self._systemctl("start", SERVICE_NAME, timeout=30)
@@ -1466,6 +1870,7 @@ class Lifecycle:
     # --------------------------------------------------------------- commands
     def start(self) -> dict:
         with self.operation_lock():
+            self.initialize_config_files()
             options = self.service_options()
             instance = self._inspect_running(options)
             if instance["running"]:
@@ -1485,6 +1890,7 @@ class Lifecycle:
 
     def restart(self) -> dict:
         with self.operation_lock():
+            self.initialize_config_files()
             options = self.service_options()
             instance = self._inspect_running(options)
             if instance["running"]:
@@ -1825,16 +2231,56 @@ class Lifecycle:
                 "Fast-forward update failed: "
                 + (result.stderr.strip() or result.stdout.strip()))
 
+    def install(self, *, viewer_only: bool = False,
+                ssh_host: str | None = None, ssh_user: str | None = None,
+                ssh_identity: str | None = None,
+                controller_tunnel: bool = False,
+                enable_tunnel: bool = False) -> dict:
+        with self.operation_lock():
+            return self._install_locked(
+                viewer_only=viewer_only, ssh_host=ssh_host,
+                ssh_user=ssh_user, ssh_identity=ssh_identity,
+                controller_tunnel=controller_tunnel,
+                enable_tunnel=enable_tunnel)
+
+    def _install_locked(self, *, viewer_only: bool = False,
+                        ssh_host: str | None = None,
+                        ssh_user: str | None = None,
+                        ssh_identity: str | None = None,
+                        controller_tunnel: bool = False,
+                        enable_tunnel: bool = False) -> dict:
+        config_files = self.initialize_config_files(
+            viewer_only=viewer_only, include_standard=True)
+        self.ensure_venv()
+        pyproject = self.root / "pyproject.toml"
+        installed = self.install_dependencies(pyproject)
+        self._check_runtime_ready()
+        validation = None
+        if self.config_path.is_file():
+            validation = self.validate_configuration(require_ready=False)
+        tunnels = []
+        if viewer_only and ssh_host:
+            tunnels = self.setup_viewer_tunnels(
+                ssh_host, ssh_user=ssh_user, ssh_identity=ssh_identity,
+                controller_tunnel=controller_tunnel,
+                enable=enable_tunnel)
+        return {
+            "install": True,
+            "viewer_only": bool(viewer_only),
+            "dependencies_installed": installed,
+            "python": str(self.python_bin),
+            "config_files": config_files,
+            "config_validation": validation,
+            "tunnels": tunnels,
+        }
+
     def update(self, *, branch: str | None = None, fetch: bool = True,
-               install: bool = False, rollback: bool = False) -> dict:
+               install: bool = False, rollback: bool = False,
+               viewer_only: bool = False) -> dict:
         with self.operation_lock():
             if install:
-                self.ensure_venv()
-                pyproject = self.root / "pyproject.toml"
-                installed = self.install_dependencies(pyproject)
-                self._check_runtime_ready()
-                return {"install": True, "dependencies_installed": installed,
-                        "python": str(self.python_bin)}
+                return self._install_locked(viewer_only=viewer_only)
+            self.initialize_config_files()
             options = self.service_options()
             selected_branch = branch or options.branch
             current_branch = self._git_branch()
@@ -1867,6 +2313,7 @@ class Lifecycle:
                 if disk["unresolved_restorations"]:
                     raise LifecycleError(
                         "Update refused: unresolved physical restoration is outstanding.")
+            self.preflight(options)
             active_before = self._load_active()
             older_previous = active_before.get("previous")
             installed_revision = (active_before.get("current") or {}).get("revision")
@@ -1998,6 +2445,7 @@ class Lifecycle:
 
     # --------------------------------------------------------------- run entry
     def run(self) -> None:
+        self.initialize_config_files()
         options = self.service_options()
         active = self._load_active()
         manifest = active.get("current")
@@ -2040,7 +2488,29 @@ def _parser():
     update_parser.add_argument("--branch")
     update_parser.add_argument("--no-fetch", action="store_true")
     update_parser.add_argument("--install", action="store_true")
+    update_parser.add_argument("--viewer-only", action="store_true")
     update_parser.add_argument("--rollback", action="store_true")
+    install_parser = sub.add_parser("install")
+    install_parser.add_argument("--viewer-only", action="store_true")
+    install_parser.add_argument("--ssh-host")
+    install_parser.add_argument("--ssh-user")
+    install_parser.add_argument("--ssh-identity")
+    install_parser.add_argument("--controller-tunnel", action="store_true")
+    install_parser.add_argument("--enable-tunnel", action="store_true")
+    token_parser = sub.add_parser("provision-token")
+    token_parser.add_argument("--output", required=True)
+    token_source = token_parser.add_mutually_exclusive_group()
+    token_source.add_argument("--from-file")
+    token_source.add_argument("--stdin", action="store_true")
+    token_parser.add_argument("--replace", action="store_true")
+    tunnel_parser = sub.add_parser("setup-tunnel")
+    tunnel_parser.add_argument("--unit", default="ari-sofar-snapshot-tunnel.service")
+    tunnel_parser.add_argument("--ssh-host", required=True)
+    tunnel_parser.add_argument("--ssh-user")
+    tunnel_parser.add_argument("--ssh-identity")
+    tunnel_parser.add_argument("--local-port", type=int, default=18082)
+    tunnel_parser.add_argument("--remote-port", type=int, default=18082)
+    tunnel_parser.add_argument("--enable", action="store_true")
     run_parser = sub.add_parser("run")
     run_parser.add_argument("--config")
     return parser
@@ -2065,10 +2535,39 @@ def _print_result(command: str, result: dict) -> None:
             print("SOFAR Monitor is not running.")
     elif command == "restart":
         print(f"SOFAR Monitor restarted (PID {result.get('pid')}): {result.get('url')}")
+    elif command == "install":
+        mode = "Viewer-only installation" if result.get("viewer_only") else "Installation"
+        print(f"{mode} complete; dependencies "
+              + ("installed." if result.get("dependencies_installed")
+                 else "already current."))
+        for item in result.get("config_files") or []:
+            if item.get("created"):
+                print(f"  Initialized {item.get('path')} from {item.get('example')}")
+            elif item.get("status") == "existing":
+                print(f"  Preserved existing {item.get('path')}")
+        for tunnel in result.get("tunnels") or []:
+            state = "created" if tunnel.get("created") else (
+                "updated" if tunnel.get("changed") else "unchanged")
+            print(f"  Tunnel {tunnel.get('unit')}: {state} ({tunnel.get('path')})")
+        if result.get("viewer_only"):
+            print("  Next: edit config.toml if needed, provision the owner-only "
+                  "snapshot token, then run ./start-sofar-monitor.sh.")
+    elif command == "provision-token":
+        print(f"Token file {result.get('status')}: {result.get('path')} (owner-only; "
+              "value not displayed)")
+    elif command == "setup-tunnel":
+        state = "created" if result.get("created") else (
+            "updated" if result.get("changed") else "unchanged")
+        print(f"Tunnel unit {result.get('unit')}: {state} ({result.get('path')})")
     elif command == "update":
         if result.get("install"):
             print("Dependencies " + ("installed." if result.get("dependencies_installed")
                                     else "already current."))
+            for item in result.get("config_files") or []:
+                if item.get("created"):
+                    print(f"  Initialized {item.get('path')} from {item.get('example')}")
+                elif item.get("status") == "existing":
+                    print(f"  Preserved existing {item.get('path')}")
         elif result.get("up_to_date"):
             print(f"Already up to date at {result.get('available_revision')} "
                   f"({result.get('branch')}).")
@@ -2110,9 +2609,35 @@ def main(argv=None) -> int:
             else:
                 print(lifecycle.print_status(payload))
         elif command == "update":
+            if args.viewer_only and not args.install:
+                raise LifecycleError("--viewer-only is only valid with --install")
             result = lifecycle.update(
                 branch=args.branch, fetch=not args.no_fetch,
-                install=args.install, rollback=args.rollback)
+                install=args.install, rollback=args.rollback,
+                viewer_only=args.viewer_only)
+            _print_result(command, result)
+        elif command == "install":
+            result = lifecycle.install(
+                viewer_only=args.viewer_only, ssh_host=args.ssh_host,
+                ssh_user=args.ssh_user, ssh_identity=args.ssh_identity,
+                controller_tunnel=args.controller_tunnel,
+                enable_tunnel=args.enable_tunnel)
+            _print_result(command, result)
+        elif command == "provision-token":
+            token_text = None
+            if args.stdin:
+                token_text = sys.stdin.read()
+            elif args.from_file:
+                token_text = Path(args.from_file).expanduser().read_text(
+                    encoding="utf-8")
+            result = lifecycle.provision_token(
+                args.output, token_text=token_text, replace=args.replace)
+            _print_result(command, result)
+        elif command == "setup-tunnel":
+            result = lifecycle.ensure_tunnel_unit(
+                args.unit, ssh_host=args.ssh_host, ssh_user=args.ssh_user,
+                ssh_identity=args.ssh_identity, local_port=args.local_port,
+                remote_port=args.remote_port, enable=args.enable)
             _print_result(command, result)
         elif command == "run":
             if args.config:

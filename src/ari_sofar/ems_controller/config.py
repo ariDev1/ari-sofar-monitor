@@ -14,6 +14,7 @@ from pathlib import Path
 import tomllib
 from typing import Any, Mapping
 
+from ..devices import expand_portable_path, resolve_config_path
 from ..transport.channel import is_loopback_host
 
 FIXED_PASSIVE_PROFILE = "fixed_passive"
@@ -238,39 +239,39 @@ class EmsControllerConfig:
 
     @property
     def state_path(self) -> Path:
-        return Path(self.state_dir).expanduser() / "state.json"
+        return expand_portable_path(self.state_dir) / "state.json"
 
     @property
     def events_dir(self) -> Path:
-        return Path(self.state_dir).expanduser() / "events"
+        return expand_portable_path(self.state_dir) / "events"
 
     @property
     def resolved_api_token_file(self) -> str:
-        return str(Path(self.api.token_file).expanduser())
+        return str(expand_portable_path(self.api.token_file))
 
     @property
     def resolved_configuration_token_file(self) -> str | None:
         if self.api.configuration_token_file is None:
             return None
-        return str(Path(self.api.configuration_token_file).expanduser())
+        return str(expand_portable_path(self.api.configuration_token_file))
 
     @property
     def resolved_authorization_file(self) -> str | None:
         if self.execution.authorization_file is None:
             return None
-        return str(Path(self.execution.authorization_file).expanduser())
+        return str(expand_portable_path(self.execution.authorization_file))
 
     @property
     def resolved_write_token_file(self) -> str | None:
         if self.execution.write_token_file is None:
             return None
-        return str(Path(self.execution.write_token_file).expanduser())
+        return str(expand_portable_path(self.execution.write_token_file))
 
     @property
     def resolved_ownership_token_file(self) -> str | None:
         if self.execution.ownership_token_file is None:
             return None
-        return str(Path(self.execution.ownership_token_file).expanduser())
+        return str(expand_portable_path(self.execution.ownership_token_file))
 
     def public_dict(self) -> dict[str, Any]:
         write_configured = bool(self.execution.configured)
@@ -285,7 +286,7 @@ class EmsControllerConfig:
             "mask_max_age_s": self.mask_max_age_s,
             "comm_backoff_s": list(self.comm_backoff_s),
             "state_persist_interval_s": self.state_persist_interval_s,
-            "state_dir": str(Path(self.state_dir).expanduser()),
+            "state_dir": str(expand_portable_path(self.state_dir)),
             "source": self.source,
             "gateway": self.gateway.public_dict(),
             "snapshot": (self.snapshot.public_dict()
@@ -337,7 +338,7 @@ def _load_desired(data: Mapping[str, Any]) -> dict[str, int]:
     return values
 
 
-def _load_gateway(data: Mapping[str, Any]) -> GatewayEndpointConfig:
+def _load_gateway(data: Mapping[str, Any], config_path: Path) -> GatewayEndpointConfig:
     raw = _table(data, "gateway")
     _reject_unknown(raw, {
         "address", "port", "channel", "slave_id", "token_file",
@@ -355,6 +356,9 @@ def _load_gateway(data: Mapping[str, Any]) -> GatewayEndpointConfig:
     ca_file = raw.get("ca_file")
     if ca_file is not None:
         ca_file = _string(ca_file, "gateway.ca_file")
+    token_file = str(resolve_config_path(config_path, token_file))
+    if ca_file is not None:
+        ca_file = str(resolve_config_path(config_path, ca_file))
     if use_tls and not ca_file:
         raise ControllerConfigError(
             "gateway.ca_file is required when gateway.use_tls is true")
@@ -370,7 +374,7 @@ def _load_gateway(data: Mapping[str, Any]) -> GatewayEndpointConfig:
         network_timeout_s=timeout)
 
 
-def _load_snapshot_source(data: Mapping[str, Any]) -> SnapshotSourceConfig:
+def _load_snapshot_source(data: Mapping[str, Any], config_path: Path) -> SnapshotSourceConfig:
     raw = _table(data, "snapshot")
     _reject_unknown(raw, {
         "address", "port", "token_file", "use_tls", "ca_file",
@@ -385,6 +389,9 @@ def _load_snapshot_source(data: Mapping[str, Any]) -> SnapshotSourceConfig:
     ca_file = raw.get("ca_file")
     if ca_file is not None:
         ca_file = _string(ca_file, "snapshot.ca_file")
+    token_file = str(resolve_config_path(config_path, token_file))
+    if ca_file is not None:
+        ca_file = str(resolve_config_path(config_path, ca_file))
     if use_tls and not ca_file:
         raise ControllerConfigError(
             "snapshot.ca_file is required when snapshot.use_tls is true")
@@ -399,7 +406,7 @@ def _load_snapshot_source(data: Mapping[str, Any]) -> SnapshotSourceConfig:
         ca_file=ca_file, network_timeout_s=timeout)
 
 
-def _load_api(data: Mapping[str, Any]) -> ApiConfig:
+def _load_api(data: Mapping[str, Any], config_path: Path) -> ApiConfig:
     raw = _table(data, "api")
     _reject_unknown(raw, {"enabled", "bind_address", "port", "token_file",
                           "configuration_token_file"}, "api")
@@ -419,6 +426,10 @@ def _load_api(data: Mapping[str, Any]) -> ApiConfig:
     if config_token_file is not None:
         config_token_file = _string(config_token_file,
                                     "api.configuration_token_file")
+    token_file = str(resolve_config_path(config_path, token_file))
+    if config_token_file is not None:
+        config_token_file = str(resolve_config_path(config_path,
+                                                    config_token_file))
     return ApiConfig(enabled=enabled, bind_address=bind_address, port=port,
                      token_file=token_file,
                      configuration_token_file=config_token_file)
@@ -448,7 +459,7 @@ def _load_backoff(value: Any) -> tuple[float, ...]:
     return result
 
 
-def _load_execution(data: Mapping[str, Any]) -> ExecutionConfig:
+def _load_execution(data: Mapping[str, Any], config_path: Path) -> ExecutionConfig:
     raw = _table(data, "execution")
     _reject_unknown(raw, {
         "enabled", "mode", "authorization_file", "write_token_file",
@@ -466,11 +477,17 @@ def _load_execution(data: Mapping[str, Any]) -> ExecutionConfig:
     authorization_file = raw.get("authorization_file")
     write_token_file = raw.get("write_token_file")
     ownership_token_file = raw.get("ownership_token_file")
+    resolved_execution = {}
     for key, value in (("authorization_file", authorization_file),
                        ("write_token_file", write_token_file),
                        ("ownership_token_file", ownership_token_file)):
         if value is not None:
             _string(value, f"execution.{key}")
+            resolved_execution[key] = str(resolve_config_path(config_path,
+                                                              value))
+    authorization_file = resolved_execution.get("authorization_file")
+    write_token_file = resolved_execution.get("write_token_file")
+    ownership_token_file = resolved_execution.get("ownership_token_file")
     ownership_address = _string(
         raw.get("ownership_address", "127.0.0.1"),
         "execution.ownership_address")
@@ -517,7 +534,7 @@ def _load_execution(data: Mapping[str, Any]) -> ExecutionConfig:
 
 def load_controller_config(path: str | Path) -> EmsControllerConfig:
     """Load and validate a shadow controller TOML configuration."""
-    config_path = Path(path)
+    config_path = expand_portable_path(path).resolve()
     try:
         raw_bytes = config_path.read_bytes()
     except OSError as exc:
@@ -553,18 +570,24 @@ def load_controller_config(path: str | Path) -> EmsControllerConfig:
         raise ControllerConfigError(
             f"Unsupported profile {profile!r}; only fixed_passive is supported")
     desired = _load_desired(data)
-    gateway = _load_gateway(data)
-    snapshot = _load_snapshot_source(data) if "snapshot" in data else None
+    gateway = _load_gateway(data, config_path)
+    snapshot = (_load_snapshot_source(data, config_path)
+                if "snapshot" in data else None)
     if source == "snapshot" and snapshot is None:
-        snapshot = SnapshotSourceConfig()
+        token_file = str(resolve_config_path(
+            config_path,
+            "~/.config/ari-sofar-local-acquisition/api.token"))
+        snapshot = SnapshotSourceConfig(token_file=token_file)
     if source == "gateway" and snapshot is not None:
         raise ControllerConfigError(
             "Remove [snapshot] or set source='snapshot'; direct gateway "
             "rollback keeps source='gateway' explicitly")
-    api = _load_api(data)
-    state_dir = _string(data.get("state_dir",
-                                 "~/.local/state/ari-sofar-ems-controller"),
-                        "state_dir")
+    api = _load_api(data, config_path)
+    state_dir = str(resolve_config_path(
+        config_path,
+        _string(data.get("state_dir",
+                         "~/.local/state/ari-sofar-ems-controller"),
+                "state_dir")))
     poll = _finite(data.get("poll_interval_s", 5.0), "poll_interval_s",
                    minimum=1.0, maximum=3600.0)
     freshness = _finite(data.get("freshness_max_age_s", 15.0),
@@ -581,7 +604,7 @@ def load_controller_config(path: str | Path) -> EmsControllerConfig:
                       "state_persist_interval_s", minimum=1.0,
                       maximum=86400.0)
     backoff = _load_backoff(data.get("comm_backoff_s"))
-    execution = _load_execution(data)
+    execution = _load_execution(data, config_path)
     event_log = _load_event_log(data)
     digest = hashlib.sha256(raw_bytes).hexdigest()
     if source == "snapshot":

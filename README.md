@@ -1,21 +1,27 @@
 # ARI SOFAR Monitor
 
-**Version 0.10.0 — Research consolidation and release hardening** is the
-current release. It consolidates all work on
-`research/external-energy-management` since v0.9.2.1, including the external
-EMS research foundation, the read-only control-readiness phases, the
-independently authorized physical-control workflow (restricted command gateway,
-owner-only authorization, fresh preflight, immediate readback,
-restoration/recovery and hash-chained audit), ARI/Labor commissioning and
-operating-mode support, the ARI Electrical Visualization Standard, permanent
-Activity/System Log tooling and compact Viewer navigation, and the Phase 2A–2E
-safety, query-performance and source-organization hardening. The intermediate
-v0.9.2.2–v0.9.2.5 release records remain documented below in
+**Version 0.11.0 — RAM-first shared acquisition and portable installation**
+is the current stable release (`v0.11.0`). It packages the validated RAM-first
+architecture that was developed after v0.10.0: the Omarchy local acquisition
+owner, authenticated `shared_snapshot` Viewer transport, bounded RAM history,
+continuous RAM energy integration, compact minute/hour/day summaries,
+change-based events, explicit bounded research sessions, the shadow EMS
+controller and the Viewer EMS Controller proxy/panel, plus the previously
+validated external EMS research foundation, independently authorized physical
+control (restricted command gateway, owner-only authorization, fresh preflight,
+immediate readback, restoration/recovery and hash-chained audit), ARI/Labor
+commissioning/operating-mode support, the ARI Electrical Visualization
+Standard, Activity/System Log tooling and compact Viewer navigation.
+Installation and lifecycle management now initialize missing configuration
+files safely without overwriting existing configurations, support portable
+`~`/`$HOME`/config-relative paths, validate dependencies/configurations before
+startup, and include a Viewer-only token/tunnel procedure. The intermediate
+v0.9.2.2–v0.10.0 release records remain documented in
 [CHANGELOG.md](CHANGELOG.md). Existing SOLARMAN v5, native local Modbus RTU
-(FC03), and authenticated `remote_rtu` gateway interfaces remain supported with
-explicit per-device active-interface selection; no automatic fallback or
-runtime switching is introduced. Application version is 0.10.0 and schema
-remains **v9**.
+(FC03), authenticated `remote_rtu` gateway interfaces and the opt-in
+`shared_snapshot` monitor source remain supported with explicit per-device
+active-interface selection; no automatic fallback or runtime switching is
+introduced. Application version is 0.11.0 and schema remains **v9**.
 Current features include local-first **read-only** SOFAR HYD acquisition,
 raw-before-decode SQLite evidence storage with schema **v9**,
 bounded indexed history/calculated queries, compact/full API projections,
@@ -32,8 +38,8 @@ preflight, immediate readback, restoration/recovery and hash-chained audit. No
 autonomous EMS write path, generic register writer or SOLARMAN write transport
 exists. No cloud service, external frontend assets or Node build is required.
 Existing schema-v8 deployments remain on v8 until a separately
-operator-authorized migration; v0.10.0 introduces no schema-change requirement
-beyond additive schema-v9 indexes.
+operator-authorized migration; v0.11.0 introduces no schema-change requirement
+beyond the existing additive schema-v9 indexes.
 See [interactive physical control](docs/interactive-physical-control.md),
 [control commissioning baseline](docs/control-commissioning-baseline.md),
 [remote RS485 gateway](docs/remote-rs485-gateway.md),
@@ -57,7 +63,26 @@ requirements depend on the actual database, filesystem and workload.
 
 ## Install
 
-Requires Python 3.12+. From the repository root:
+Stable release: checkout the `v0.11.0` tag (v0.10.0 does not include
+`shared_snapshot`). Requires Python 3.12+. From the repository root:
+
+```bash
+./install-sofar-monitor.sh          # creates .venv/deps and missing private configs safely
+# Equivalent existing entry point:
+./update-sofar-monitor.sh --install
+# Edit config.toml with locally reachable logger addresses/serials, a local
+# persistent serial device path for modbus_rtu, or a Viewer-only shared_snapshot
+# interface. Existing configuration files are never overwritten.
+```
+
+`install` (and `update --install`) initializes missing private configuration
+files from the tracked/bundled sanitized examples, owner-only, without
+overwriting existing files. A missing configured `config.ems.toml` is created
+from `config.ems.example.toml`, so optional EMS startup no longer fails merely
+because that file was absent. It validates TOML syntax and installed
+dependencies before any service starts.
+
+Manual dependency installation remains available for specialized deployments:
 
 ```bash
 python -m venv .venv
@@ -68,12 +93,15 @@ python -m pip install -e '.[test,solarman]'
 python -m pip install -e '.[test,solarman,rtu,gateway]'
 # On a remote RS485 host running only the dedicated gateway:
 python -m pip install -e '.[gateway]'
-cp config.example.toml config.toml
-# Edit config.toml with locally reachable logger addresses/serials or a local
-# persistent serial device path for modbus_rtu. Keep private paths out of Git.
 ```
 
-An installed wheel also includes the register catalogues and example
+Configuration paths are portable: `~`, `$HOME`/`${HOME}` and relative paths
+(beside the configuration file) resolve consistently for the service user, so
+copied configurations do not need `/home/<user>/...` paths. Credentials stay in
+separate owner-only (`0600`) token files. See
+[Fresh installation, Viewer-only setup and workstation migration](docs/installation.md)
+for the complete fresh-install, Viewer-only token/SSH-tunnel and
+cross-workstation migration procedure. An installed wheel also includes the register catalogues and example
 configurations under its share directory
 (`python -c "import sysconfig; print(sysconfig.get_path('data') + '/share/ari-sofar-monitor')"`),
 and runtime catalogue resolution falls back there when a relative `registers/`
@@ -105,13 +133,20 @@ routine `kill`, `pgrep` or `systemctl` commands. See
 operational procedure.
 
 ```bash
-./start-sofar-monitor.sh      # start (or report already-running PID/URL)
+./install-sofar-monitor.sh    # fresh install: .venv/deps + missing configs from examples
+./install-sofar-monitor.sh --viewer-only [--ssh-host HOST ...]  # Viewer-only install + SSH tunnel unit
+./start-sofar-monitor.sh      # validate dependencies/config, then start
 ./stop-sofar-monitor.sh       # graceful stop + ownership release check
-./restart-sofar-monitor.sh    # safe stop/start; refuses active sessions/restoration
+./restart-sofar-monitor.sh    # validate, safe stop/start; refuses active sessions/restoration
 ./status-sofar-monitor.sh     # application, devices, interfaces, gateway/tunnel, control
 ./update-sofar-monitor.sh     # fetch/prepare/validate/activate/verify; preserves previous build
-./update-sofar-monitor.sh --install   # explicit dependency/runtime installation if .venv is missing
+./update-sofar-monitor.sh --install   # dependency/runtime install + safe config initialization
 ```
+
+Startup/restart/update run configuration and dependency preflight first and
+report actionable remediation for invalid TOML, missing/unsafe credentials,
+unconfigured device endpoints or missing Python modules. See
+[Fresh installation and migration](docs/installation.md).
 
 Open `http://127.0.0.1:8788/` (configure `[service] host/port/auto_start` in
 private `config.toml`; manual startup is the default for new installations and

@@ -1,0 +1,47 @@
+# Viewer-only workstation configuration for the ARI SOFAR Monitor.
+# Copy to a private ignored config.toml (installation does this safely when
+# config.toml is missing; existing files are never overwritten). This profile
+# only consumes the authenticated Omarchy shared-acquisition snapshot through a
+# loopback SSH tunnel. It does not open a serial port, poll the inverter or
+# require gateway command credentials. Paths support ~, $HOME/${HOME} and
+# config-file-relative values.
+
+database = "ari-sofar.sqlite"
+catalogue = "registers/sofar_hyd_g3.toml"
+retention_hours = 24
+system_log_max_size_mb = 50
+shared_snapshot_persist_history = false
+
+[service]
+host = "127.0.0.1"
+port = 8788
+auto_start = false
+tunnel_unit = "ari-sofar-snapshot-tunnel.service"
+# ems_config = "config.ems.toml"
+
+# Optional authenticated Omarchy EMS Controller proxy (disabled by default).
+# Provision separate owner-only status and configuration token files copied
+# from the controller host over SSH; never paste token values into config.
+# [ems_controller]
+# enabled = false
+# address = "127.0.0.1"
+# port = 18090
+# status_token_file = "~/.config/ari-sofar-monitor/controller-api.token"
+# config_token_file = "~/.config/ari-sofar-monitor/controller-config.token"
+# use_tls = false
+# network_timeout_s = 4.0
+
+[[devices]]
+id = "inverter_home"
+name = "Home installation (Viewer-only shared snapshot)"
+model = "HYD 10KTL-3PH"
+transport = "shared_snapshot"
+address = "127.0.0.1"
+port = 18082
+slave_id = 1
+poll_interval = 1.0
+enabled = true
+catalogue = "sofar_hyd_g3"
+token_file = "~/.config/ari-sofar-monitor/snapshot.token"
+use_tls = false
+network_timeout_s = 4.0

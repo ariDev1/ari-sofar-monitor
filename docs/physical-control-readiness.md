@@ -11,7 +11,7 @@
 > not the later opt-in command-gateway mode.
 
 Status: 2026-12-16. Branch `research/external-energy-management`. Application
-version is `0.10.0`; production database schema remains v9; EMS research
+version is `0.11.0`; production database schema remains v9; EMS research
 schema remains v1. This phase implemented readiness, restricted command
 preparation, ownership/state-machine/watchdog/reconciliation/restoration/audit
 simulation and a read-only readiness view. Follow-up live read-only commissioning
@@ -40,7 +40,7 @@ Inspection was read-only and did not interrupt production acquisition:
 | Item | Observed state |
 |---|---|
 | Branch / worktree | `research/external-energy-management`, clean at `1ee4223` before Phase 4 edits |
-| Application version | `v0.10.0` |
+| Application version | `v0.11.0` |
 | Production database | Local SQLite schema v9, ~3.4 GB, `PRAGMA quick_check` = `ok` |
 | EMS research database | Separate schema v1 SQLite, ~267 MB, `PRAGMA quick_check` = `ok`, annotation preserved |
 | Monitoring service | `ari-sofar-monitor.service` active/running; one Python process with both acquisition workers and one EMS shadow runner (`--ems-config config.ems.toml`) |

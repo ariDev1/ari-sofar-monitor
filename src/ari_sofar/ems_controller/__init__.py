@@ -5,8 +5,10 @@ protocol.  It has no serial access, no command credential, no write transport
 and no dependency on the Viewer, monitor database or Emonio.
 """
 
+from .. import __version__
+
 CONTROLLER_CONTRACT = "ari_sofar_ems_controller_shadow_v1"
 SERVICE_NAME = "ari-sofar-ems-controller"
-VERSION = "0.1.0"
+VERSION = __version__
 
 __all__ = ["CONTROLLER_CONTRACT", "SERVICE_NAME", "VERSION"]

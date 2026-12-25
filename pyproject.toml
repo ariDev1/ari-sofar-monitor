@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ari-sofar-monitor"
-version = "0.10.0"
+version = "0.11.0"
 description = "Local-first electrical research acquisition for SOFAR hybrid inverters"
 readme = "README.md"
 requires-python = ">=3.12"
@@ -37,6 +37,7 @@ where = ["src"]
 "share/ari-sofar-monitor/registers" = ["registers/*.toml"]
 "share/ari-sofar-monitor" = [
     "config.example.toml",
+    "config.viewer.example.toml",
     "config.gateway.example.toml",
     "config.ems.example.toml",
     "config.ems-controller.example.toml",
@@ -48,6 +49,7 @@ where = ["src"]
     "docs/ari-sofar-ems-controller.service.example",
     "docs/ari-sofar-local-acquisition.service.example",
     "docs/ari-sofar-controller-tunnel.service.example",
+    "docs/ari-sofar-snapshot-tunnel.service.example",
 ]
 
 [tool.pytest.ini_options]

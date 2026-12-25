@@ -1,8 +1,9 @@
 # Phase 3B shared acquisition (Option D implementation)
 
-Status: implementation and focused synthetic validation only, 2026-12-24,
-branch `feature/autonomous-ems-controller`. **No live deployment, service
-restart, gateway change, inverter write or Labor modification was performed.**
+Status: implementation and focused synthetic validation, released in stable
+`v0.11.0` (2026-12-25); originally documented 2026-12-24 on branch
+`feature/autonomous-ems-controller`. **No gateway change, inverter write or
+Labor modification is part of this release.**
 This implements the accepted
 [ownership decision](ems-controller-ownership-decision.md).
 

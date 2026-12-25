@@ -56,7 +56,10 @@ operator Stop & Restore remains the documented emergency restoration path.
 
 Add a dedicated SSH tunnel on the workstation forwarding local loopback port
 `18090` to Omarchy `127.0.0.1:18090` (see
-`docs/ari-sofar-controller-tunnel.service.example`). Controller status/events/
+`docs/ari-sofar-controller-tunnel.service.example`, or create it with
+`./install-sofar-monitor.sh --viewer-only --ssh-host HOST --ssh-user USER
+--controller-tunnel`). Token paths shown here use portable `~` expansion; the
+provisioning procedure is documented in [installation](installation.md). Controller status/events/
 configuration reads use the existing owner-only status token; configuration
 edits use a **separate owner-only configuration token file** configured in
 both the controller (`api.configuration_token_file`) and monitor
@@ -69,8 +72,8 @@ Monitor configuration:
 enabled = true
 address = "127.0.0.1"
 port = 18090
-status_token_file = "/home/rene1/.config/ari-sofar-monitor/controller-api.token"
-config_token_file = "/home/rene1/.config/ari-sofar-monitor/controller-config.token"
+status_token_file = "~/.config/ari-sofar-monitor/controller-api.token"
+config_token_file = "~/.config/ari-sofar-monitor/controller-config.token"
 use_tls = false
 network_timeout_s = 4.0
 ```

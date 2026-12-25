@@ -48,15 +48,29 @@ LEGACY_TRANSPORT_FIELDS = frozenset({
     "ca_file", "token_file", "network_timeout_s"})
 
 
+def expand_portable_path(value: str | Path) -> Path:
+    """Expand portable ``~``/``$HOME`` syntax without touching the filesystem.
+
+    Relative values are intentionally left relative; callers resolve them
+    against the owning configuration file directory so copied configurations
+    remain independent of the process working directory and user name.
+    """
+    return Path(os.path.expandvars(str(value))).expanduser()
+
+
 def resolve_config_path(config_path: str | Path, value: str | Path) -> Path:
     """Resolve one configuration-owned path against the config file directory.
+
+    ``~`` and environment variables such as ``$HOME``/``${HOME}`` are expanded
+    first.  Absolute user-relative paths are therefore portable across copied
+    configurations.  Relative values resolve beside the configuration file.
 
     When the lifecycle manager starts a versioned deployment snapshot, tracked
     ``registers/`` assets resolve from that same immutable snapshot so backend
     code, frontend assets and reviewed catalogues belong to one revision even
     if the working tree is updated while the service is running.
     """
-    path = Path(value)
+    path = expand_portable_path(value)
     if path.is_absolute():
         return path
     deployment_root = os.environ.get("ARI_SOFAR_DEPLOYMENT_ROOT")
@@ -84,7 +98,7 @@ def _same_file(left: Path, right: Path) -> bool:
 
 def _reject_legacy_working_directory_database(
         config_path: Path, field: str, configured: str, resolved: Path) -> None:
-    raw = Path(configured)
+    raw = expand_portable_path(configured)
     if raw.is_absolute():
         return
     legacy = Path.cwd() / raw

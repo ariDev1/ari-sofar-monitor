@@ -10,6 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 import tomllib
+from ari_sofar.devices import expand_portable_path
 from ari_sofar.gateway.config import GatewayConfig
 from ari_sofar.gateway.security import TokenFileError, load_owner_only_token
 
@@ -34,7 +35,7 @@ class PhysicalCommissioningConfig:
 
 
 def _resolve(config_path: Path, value: str) -> str:
-    path = Path(value).expanduser()
+    path = expand_portable_path(value)
     if not path.is_absolute():
         path = (config_path.parent / path).resolve()
     return str(path)
@@ -46,7 +47,7 @@ def load_physical_commissioning_config(
     if not isinstance(gateway_config, GatewayConfig):
         raise PhysicalCommissioningError(
             "An existing read-only GatewayConfig is required for channel/serial binding")
-    config_path = Path(path).expanduser().resolve()
+    config_path = expand_portable_path(path).resolve()
     with config_path.open("rb") as stream:
         data = tomllib.load(stream)
     unknown_top = sorted(set(data) - {"physical"})

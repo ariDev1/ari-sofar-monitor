@@ -12,6 +12,7 @@ from pathlib import Path
 import tomllib
 
 from ..control.operating_modes import peak_shaving_mode4_identity_supported
+from ..devices import expand_portable_path, resolve_config_path
 from ..transport.channel import is_loopback_host
 from ..transport.errors import TransportConfigurationError
 from ..transport.modbus_rtu import (RECOVERY_WINDOW_S,
@@ -367,10 +368,7 @@ class GatewayConfig:
 
 
 def _path(config_path: Path, value):
-    path = Path(value)
-    if path.is_absolute():
-        return str(path)
-    return str(Path(config_path).expanduser().resolve().parent / path)
+    return str(resolve_config_path(config_path, value))
 
 
 def _positive_finite(value, name: str, *, maximum: float | None = None) -> float:
@@ -868,7 +866,7 @@ def _parse_command(raw, *, config_path: Path, server, channels) -> GatewayComman
 
 
 def load_gateway_config(path: str | Path) -> GatewayConfig:
-    config_path = Path(path).expanduser().resolve()
+    config_path = expand_portable_path(path).resolve()
     with config_path.open("rb") as stream:
         data = tomllib.load(stream)
     unknown_top = sorted(set(data) - {"server", "channels", "command"})

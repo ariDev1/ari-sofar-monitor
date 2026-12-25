@@ -153,6 +153,7 @@ TOP_LEVEL_SOURCE = {
     "catalogue.py": t("test_catalogue.py", "test_decoder.py", "test_capability_mask.py",
                       "test_auxiliary.py", "test_metadata_discovery.py",
                       "test_firmware_semantics.py"),
+    "config_files.py": t("test_lifecycle.py", "test_devices.py"),
     "cli.py": t("test_cli.py", "test_v092_architecture.py"),
     "counters.py": t("test_calculations.py", "test_electrical_reconstruction.py",
                      "test_consistency_analysis.py", "test_v092_measurement_integrity.py"),

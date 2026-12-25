@@ -1,7 +1,8 @@
 # RAM-first storage architecture
 
-Status: implemented on the ARI shared-acquisition path; Labor remains on its
-existing Workstation path and is not migrated by this contract.
+Status: implemented on the ARI shared-acquisition path and included in the
+stable `v0.11.0` release; Labor remains on its existing Workstation path and is
+not migrated by this contract.
 
 ## Runtime split
 

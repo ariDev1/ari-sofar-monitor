@@ -1,5 +1,39 @@
 # Changelog
 
+## 0.11.0 — RAM-first shared acquisition, portable installation and stable release
+- Establish the stable `v0.11.0` release containing the validated RAM-first
+  architecture developed after v0.10.0: Omarchy local acquisition owner,
+  authenticated `shared_snapshot` monitor transport, bounded 15-minute RAM
+  ring, continuous RAM energy integration, compact minute/hour/day summaries,
+  change-based events, explicit bounded research/diagnostics sessions,
+  shadow EMS controller and Viewer EMS Controller proxy/panel, ownership
+  handover and autonomous gateway command-ownership safeguards. Application
+  version is 0.11.0; database schema remains **v9** without destructive
+  migration.
+- Fix fresh-machine installation and configuration portability permanently:
+  `./install-sofar-monitor.sh` and `./update-sofar-monitor.sh --install`
+  initialize missing private configs (including a configured missing
+  `config.ems.toml`) from sanitized examples owner-only without ever
+  overwriting existing files; `start`/`restart`/`update` initialize only
+  missing defaults and run dependency/configuration/token/TLS preflight before
+  starting services with actionable remediation. Missing `config.ems.toml`
+  no longer fails startup after safe initialization.
+- Support portable user-relative paths (`~`, `$HOME`/`${HOME}`) and
+  config-file-relative paths across monitor devices/catalogues/databases,
+  EMS, gateway, local acquisition, EMS controller and Viewer-proxy configs;
+  replace machine-specific `/home/...` examples/templates with portable paths
+  and add `config.viewer.example.toml`.
+- Add the Viewer-only installation procedure with secure owner-only token
+  provisioning (`provision-token`, `--stdin`, CSPRNG generation, no overwrite
+  without `--replace`, never prints values), hardened authenticated loopback
+  SSH tunnel setup (`setup-tunnel`/`install --viewer-only --ssh-host ...`,
+  new `ari-sofar-snapshot-tunnel.service.example`), and documentation for
+  fresh installation and migration from another workstation.
+- Preserve read-only FC03 acquisition boundaries, physical-control
+  authorization/preflight/readback/restoration/audit safeguards, legacy
+  evidence and rollback checkpoints, existing gateway/Omarchy/Labor behavior,
+  and all prior release history.
+
 ## 0.10.0 — Research consolidation, independent physical control and release hardening
 - Consolidates the complete `main..research/external-energy-management`
   difference since v0.9.2.1 (207 commits), including the external EMS and
