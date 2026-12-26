@@ -1,11 +1,13 @@
 # Phase 8.2C WIP Handover — ARI Workstation to Labor Workstation
 
-Status: **WIP checkpoint, offline/synthetic development only; not independently
-reviewed, not end-to-end validated, not deployed, not production verified**,
-2026-12-26. This document preserves in-progress Phase 8.2C work on the existing
-development branch so development can continue at the Labor Workstation through
-Git alone. Private evidence, databases, configurations and credentials are
-**not** part of this commit and must not be transferred through Git.
+Status: **historical WIP checkpoint, superseded by the [Phase 8.2C validation
+record](phase8-2c-validation.md); offline/synthetic development only; not
+deployed, not production verified**, 2026-12-26. This document preserves the
+original ARI-to-Labor Phase 8.2C WIP state for provenance; later Labor fixes,
+benchmarks, independent review disposition and validation results are recorded
+in the validation record. Private evidence, databases, configurations and
+credentials are **not** part of this commit and must not be transferred through
+Git.
 
 Branch: `feature/autonomous-ems-controller`
 
