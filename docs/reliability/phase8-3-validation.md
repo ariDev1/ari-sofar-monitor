@@ -10,6 +10,7 @@ not part of Git.
 Branch: `feature/autonomous-ems-controller`
 Base before Phase 8.3: `f5b61a0` (Phase 8.2E documentation/register commit)
 Phase 8.3 implementation commit: `a10ff9b`
+Follow-up independent-review fix commit: `edd3d41`
 
 Related documents:
 
@@ -55,12 +56,15 @@ as `python -m ari_sofar.acceptance ...` and `ari-sofar acceptance ...`
   `not_attempted` successful blocks, storage errors, decode errors and
   overruns; cursor identity anchors detect SQLite rowid reuse/table retention
   resets without skipping evidence or producing stale false gaps. Detects
-  untracked cycle gaps, classifies gaps bounded by recorded communication
-  failures, requires full-containment non-overlapping operator outage
-  annotations, and fails unexplained gaps/errors. Also checks `/latest`
-  projection provenance/raw presence and successful cycles without
+  untracked inter-cycle gaps and trailing acquisition silence from each
+  device's last observed cycle to observation end, classifies gaps bounded by
+  recorded communication failures, requires full-containment non-overlapping
+  operator outage annotations, and fails unexplained gaps/errors. Also checks
+  `/latest` projection provenance/raw presence and successful cycles without
   measurements, enabled-device/latest/endpoint coverage and acceptance-profile
-  liveness (new cycles/measurements).
+  liveness (new cycles/measurements). Filesystem, database and configured
+  retention metrics must be present in every sample (missing samples fail,
+  not masked by an earlier good sample).
 - **Recovery validation:** start/end read-only SQLite integrity/schema/FK
   checks via `backup.check_database` and optional WP-09 backup-manifest
   validation/rehearsal-backed profile evidence via `recovery.validate_backup_set`;
@@ -83,12 +87,13 @@ fake transports, loopback HTTP fixtures and a synthetic child process only:
   sampling, measurement/projection checks, recovery start/end validation,
   unexplained HTTP 5xx failure, collector-exception/tampered-threshold
   fail-closed summaries, unexplained gap failure vs full-containment explicit
-  external-outage classification, immutable thresholds/configuration on resume
-  with idempotent completed-run resume, shared run-directory rejection,
-  overlapping annotation rejection, cursor identity anchors across rowid reuse/
-  retention, acceptance-profile liveness and 7-day manifest requirement,
-  accelerated virtual-clock 72 h and 7 d observation profiles, CLI
-  `validate`/`recovery`.
+  external-outage classification, trailing acquisition-silence failure,
+  mid-run filesystem/database/retention metric disappearance failure, immutable
+  thresholds/configuration on resume with idempotent completed-run resume,
+  shared run-directory rejection, overlapping annotation rejection, cursor
+  identity anchors across rowid reuse/retention, acceptance-profile liveness
+  and 7-day manifest requirement, accelerated virtual-clock 72 h and 7 d
+  observation profiles (cycles inserted throughout), CLI `validate`/`recovery`.
 - **Communication loss:** synthetic transport failure records failed blocks and
   explicit failure cycle with no fabricated measurements/decode success; a
   subsequent healthy cycle writes raw-before-decode measurements; analyzer
@@ -134,13 +139,15 @@ All validation used isolated temporary databases, repositories, synthetic
 transports/fake loopback services and temp files only; no production
 data/service/device/hardware was accessed and no full release suite was run.
 
-- `scripts/test.sh focused tests/test_phase8_3_acceptance.py -q`: **17 passed**
-  (final suite after independent-review fixes and regression tests).
-- Final combined focused run after review fixes
+- `scripts/test.sh focused tests/test_phase8_3_acceptance.py -q`: **19 passed**
+  (final suite after independent-review fixes, trailing/monitoring regressions
+  and follow-up review fixes).
+- Final combined focused run after all review fixes
   (`tests/test_phase8_3_acceptance.py`, `tests/test_storage.py`,
   `tests/test_phase8_2d_storage.py`, `tests/test_acquisition_control.py`,
-  `tests/test_v092_backup_recovery.py`, `tests/test_pcu_phase8_2a.py` and
-  unaffected `tests/test_browser.py` selection): **112 passed**.
+  `tests/test_v092_backup_recovery.py`, `tests/test_pcu_phase8_2a.py`):
+  **86 passed**; plus focused `tests/test_browser.py` version/header checks
+  **2 passed**.
 - Viewer browser/header checks: focused `tests/test_browser.py`
   version/header tests (**2 passed**), focused geometry checks (**10 passed**)
   and `tests/test_frontend_modules.py` (**30 passed**); no external GitHub
@@ -199,10 +206,26 @@ focused regression tests:
 - **Viewer header** — independently verified compliant; added a string-type
   guard for `/api/v1/version` version values.
 
-A focused follow-up verification of these fixes was requested from the same
-independent reviewer; all initial blocking/high-priority findings above are
-fixed with focused regression coverage, and no production/live acceptance is
-claimed.
+A focused follow-up verification by the same independent reviewer confirmed
+the fixes above and identified two remaining fail-open issues, both fixed in
+follow-up commit `edd3d41` with regression tests:
+
+- **Trailing acquisition silence** — liveness previously checked only total
+  new cycles; a device could acquire once and then stall for the rest of a
+  72 h/7 d run. Evaluation now compares each device's last observed cycle to
+  observation end and fails unexplained trailing gaps (classification/
+  annotation aware); accelerated profiles insert cycles throughout and a
+  dedicated trailing-silence regression test exists.
+- **Mid-run monitoring metric disappearance** — filesystem/database metrics
+  and configured retention state previously passed if present in any one
+  sample. Evaluation now requires required metrics in every sample and fails
+  missing sample counts; a regression test makes filesystem metrics and
+  retention state disappear after the first sample.
+
+Follow-up review also noted non-blocking bookkeeping edge cases (stage-2
+multiple auto-rollback prior-marking was narrowed to the lost transaction
+batch; resume evidence is expected to remain inside an owner-only run
+directory). No production/live acceptance is claimed.
 
 ## 5a. Residual/pre-existing observations
 
