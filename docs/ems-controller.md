@@ -86,7 +86,14 @@ using the current clock; they perform no network I/O, readiness evaluation,
 ownership queries or controller-cycle lock waits. Cached evidence still ages
 honestly: blocks past `freshness_max_age_s` become `stale`, and the overall
 publication becomes `fresh=false` past its own max age rather than pretending
-to be current. Consumers must gate controls on `status_publication.fresh` and
+to be current. For `source="snapshot"` the background loop interleaves a
+lightweight loopback snapshot publication refresh (`source="snapshot_refresh"`,
+default max(0.5 s, min(2 s, freshness_max_age_s/8))) between full poll cycles.
+This refreshes local-acquisition snapshot evidence without serial/gateway reads
+or state/event writes, so locally fresh evidence does not transiently age past
+`freshness_max_age_s` solely because a full cycle is 10 s away; genuine
+stale/unavailable snapshot evidence is still reported normally and thresholds
+are unchanged. Consumers must gate controls on `status_publication.fresh` and
 on live action validation; `Stop & Restore` remains the explicit emergency
 restoration path even when the displayed status is stale because the
 controller revalidates authorization, ownership and the captured restoration

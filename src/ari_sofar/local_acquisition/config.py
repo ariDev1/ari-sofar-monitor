@@ -288,6 +288,11 @@ class LocalAcquisitionConfig:
         return expand_portable_path(self.state_dir) / "events"
 
     @property
+    def pcu_last_verified_path(self) -> Path:
+        return (expand_portable_path(self.state_dir) /
+                "pcu-investigation-last-verified.json")
+
+    @property
     def resolved_api_token_file(self) -> str:
         return str(expand_portable_path(self.api.token_file))
 

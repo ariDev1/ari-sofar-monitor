@@ -36,6 +36,10 @@ from .plan import (
 from .pcu_investigation import (
     PcuInvestigationError, PcuInvestigationTransaction,
 )
+from .pcu_persistence import (
+    PcuLastVerifiedStore, PcuPersistenceError,
+    normalize_verified_pcu_investigation,
+)
 from .pcu_dual import (
     PCU_DUAL_CONTRACT, PCU_DUAL_SELECTOR_WRITE_ESTIMATE_S, PcuDualScheduler,
 )
@@ -113,6 +117,10 @@ class LocalAcquisitionOwner:
             max_files=config.event_log.max_files, fsync=config.event_log.fsync,
             wall_clock=self.wall_clock, monotonic_clock=self.clock)
         self.state_store = StateStore(config.state_path, wall_clock=self.wall_clock)
+        self.pcu_last_verified_store = PcuLastVerifiedStore(
+            config.pcu_last_verified_path, device_id=config.device_id,
+            gateway_channel=config.gateway.channel,
+            slave_id=config.gateway.slave_id, wall_clock=self.wall_clock)
         self.ownership = AcquisitionOwnership(config.ownership_path,
                                               wall_clock=self.wall_clock)
         self.recorder: LocalAcquisitionRecorder | None = None
@@ -166,6 +174,14 @@ class LocalAcquisitionOwner:
         self._pcu_investigation: PcuInvestigationTransaction | None = None
         self._pcu_investigation_result: dict[str, Any] | None = None
         self._pcu_investigation_last_verified_result: dict[str, Any] | None = None
+        self._pcu_last_verified_load_error: str | None = None
+        try:
+            loaded_capture = self.pcu_last_verified_store.load()
+        except PcuPersistenceError as exc:
+            loaded_capture = None
+            self._pcu_last_verified_load_error = str(exc)
+        if loaded_capture is not None:
+            self._pcu_investigation_last_verified_result = loaded_capture
         self._pcu_dual: PcuDualScheduler | None = None
         if config.pcu_dual.enabled:
             self._pcu_dual = PcuDualScheduler(
@@ -185,6 +201,21 @@ class LocalAcquisitionOwner:
             "restart_count": self.restart_count,
             "config_digest": config.config_digest,
         })
+        if self._pcu_last_verified_load_error is not None:
+            self._emit("pcu_investigation_last_verified_rejected", "warning", {
+                "reason": self._pcu_last_verified_load_error,
+                "file_name": self.config.pcu_last_verified_path.name,
+                "action": "kept previous capture absent; no fabrication",
+            })
+        elif self._pcu_investigation_last_verified_result is not None:
+            capture = self._pcu_investigation_last_verified_result
+            self._emit("pcu_investigation_last_verified_loaded", "info", {
+                "contract": capture.get("contract"),
+                "transaction_id": capture.get("transaction_id"),
+                "completed_at": capture.get("completed_at"),
+                "modules": sorted((capture.get("modules") or {}).keys()),
+                "freshness": "last_verified",
+            })
         self._persist()
 
     # -- provenance / snapshots -------------------------------------------------
@@ -1134,7 +1165,27 @@ class LocalAcquisitionOwner:
         if isinstance(result, Mapping) and result.get("ok") is True and \
                 result.get("outcome") == "success" and \
                 result.get("restoration_verified") is True:
-            self._pcu_investigation_last_verified_result = result
+            try:
+                compact = self.pcu_last_verified_store.save_result(result)
+                self._pcu_investigation_last_verified_result = compact
+                self._emit("pcu_investigation_last_verified_persisted", "info", {
+                    "contract": compact.get("contract"),
+                    "transaction_id": compact.get("transaction_id"),
+                    "completed_at": compact.get("completed_at"),
+                    "modules": sorted((compact.get("modules") or {}).keys()),
+                    "file_name": self.config.pcu_last_verified_path.name,
+                })
+            except (PcuPersistenceError, OSError) as exc:
+                try:
+                    self._pcu_investigation_last_verified_result = \
+                        normalize_verified_pcu_investigation(result)
+                except PcuPersistenceError:
+                    pass
+                self._emit("pcu_investigation_persistence_failed", "warning", {
+                    "error": f"{type(exc).__name__}: {exc}",
+                    "file_name": self.config.pcu_last_verified_path.name,
+                    "action": "kept valid in-memory capture only; no fabrication",
+                })
         self._pcu_investigation = None
         if result is not None:
             if result.get("ok"):

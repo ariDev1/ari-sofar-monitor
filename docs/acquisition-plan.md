@@ -219,6 +219,21 @@ slack; no second client/poller or production write path is added. The example
 gateway configuration contains only the prepared read-only allowlist additions
 `0x6004/1` and `0x6010/11`; live selector writes remain unauthorized.
 
+The last successfully verified dual-PCU capture is persisted compactly once on
+verified completion in the owner-only atomic JSON file
+`~/.local/state/ari-sofar-local-acquisition/pcu-investigation-last-verified.json`
+(schema `ari_sofar_pcu_last_verified_v1`, mode `0600`, directory `0700`). It
+retains both module identities, raw measurement words, original request/response
+and capture timestamps, selector write metadata and verification flags, while
+omitting large commissioning/step payloads; no continuous database writes are
+added. Acquisition startup reloads and validates the checksum, schema, device
+identity (`device_id`, `gateway_channel`, `slave_id`) and module identities,
+rejecting corrupt, incompatible or mismatched records without fabricating a
+capture; failed/interrupted investigations never replace the last verified
+record. The restored historical capture keeps `fresh=false` /
+`freshness="last_verified"` with its original timestamps and is never integrated
+as live PCU energy.
+
 When a successful verified one-shot result is present, `snapshot_to_latest`
 projects separate historical `pcu_module_1_*` / `pcu_module_2_*` measurements
 with `fresh=false`, `freshness="last_verified"` and their actual capture

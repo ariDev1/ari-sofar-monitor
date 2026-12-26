@@ -386,7 +386,8 @@ def test_pcu_investigation_owner_priority_snapshot_projection_and_module_energy(
         _write_local_config(tmp_path, pcu_interval_s=30.0))
     clock = FakeClock()
     owner = LocalAcquisitionOwner(
-        config, transport=transport, clock=clock.monotonic)
+        config, transport=transport, clock=clock.monotonic,
+        wall_clock=clock.wall)
     transport.advance_clock = lambda seconds: clock.advance(seconds)
     try:
         tx = PcuInvestigationTransaction(transport=transport, offline=True)
@@ -694,3 +695,269 @@ def test_pcu_dual_module_viewer_separates_live_last_verified_and_history_browser
         assert not errors, errors
         page.close()
         browser.close()
+
+
+def _pcu_persisted_store(tmp_path, **kwargs):
+    from ari_sofar.local_acquisition.pcu_persistence import PcuLastVerifiedStore
+    path = tmp_path / "pcu-investigation-last-verified.json"
+    options = dict(device_id="inverter_home", gateway_channel="inverter_1",
+                   slave_id=1)
+    options.update(kwargs)
+    return PcuLastVerifiedStore(path, **options), path
+
+
+def test_pcu_last_verified_persistence_survives_restart_and_not_live_energy(tmp_path):
+    import hashlib
+    import stat
+    from ari_sofar.local_acquisition.pcu_persistence import (
+        PCU_LAST_VERIFIED_SCHEMA,
+    )
+
+    transport = PcuFakeTransport()
+    config = load_local_acquisition_config(
+        _write_local_config(tmp_path, pcu_interval_s=30.0))
+    clock = FakeClock()
+    owner = LocalAcquisitionOwner(
+        config, transport=transport, clock=clock.monotonic)
+    transport.advance_clock = lambda seconds: clock.advance(seconds)
+    try:
+        tx = PcuInvestigationTransaction(transport=transport, offline=True)
+        owner.queue_pcu_investigation(tx)
+        cycles = 0
+        while owner._pcu_investigation is not None and cycles < 64:
+            owner.run_cycle()
+            cycles += 1
+        assert tx.result["ok"] is True
+        assert tx.result["restoration_verified"] is True
+        persisted_path = config.pcu_last_verified_path
+        assert persisted_path.is_file()
+        assert stat.S_IMODE(persisted_path.stat().st_mode) == 0o600
+        assert stat.S_IMODE(persisted_path.parent.stat().st_mode) == 0o700
+        raw_document = json.loads(persisted_path.read_text())
+        assert raw_document["schema"] == PCU_LAST_VERIFIED_SCHEMA
+        assert raw_document["device_id"] == "inverter_home"
+        assert raw_document["device_identity"] == {
+            "device_id": "inverter_home", "gateway_channel": "inverter_1",
+            "slave_id": 1,
+        }
+        compact = raw_document["result"]
+        assert len(persisted_path.read_bytes()) < 20000
+        for omitted in ("steps", "adjacent_telemetry", "commissioning",
+                        "energy_balance"):
+            assert omitted not in compact
+        original_modules = tx.result["modules"]
+        for module_key in ("1", "2"):
+            assert compact["modules"][module_key]["identity"] == \
+                original_modules[module_key]["identity"]
+            assert compact["modules"][module_key]["state_temperature"] == \
+                original_modules[module_key]["state_temperature"]
+            assert compact["modules"][module_key]["electrical"] == \
+                original_modules[module_key]["electrical"]
+            assert compact["modules"][module_key]["captured_at"] == \
+                original_modules[module_key]["captured_at"]
+        original_file_sha = hashlib.sha256(persisted_path.read_bytes()).hexdigest()
+        assert owner.snapshot()["pcu_investigation_last_verified"] == compact
+    finally:
+        owner.close()
+
+    # Restart with the same state directory: the compact capture is reloaded
+    # before any new cycle, retains original timestamps, and stays historical.
+    restarted_transport = PcuFakeTransport()
+    # Make live selected-module power 10 W, distinct from the persisted
+    # historical PCU 1 capture (100 W) so historical energy reuse is detectable.
+    restarted_transport.modules[1]["electrical"] = [3990, 533, 1, 1]
+    restarted = LocalAcquisitionOwner(
+        config, transport=restarted_transport, clock=clock.monotonic,
+        wall_clock=clock.wall)
+    try:
+        snapshot_before = restarted.snapshot()
+        assert snapshot_before["pcu_investigation_last_verified"] == compact
+        assert hashlib.sha256(persisted_path.read_bytes()).hexdigest() == \
+            original_file_sha
+        assert any(event["event"] == "pcu_investigation_last_verified_loaded"
+                   for event in restarted.events(limit=20)["events"])
+        restarted.run_cycle()
+        clock.advance(30.0)
+        snapshot_after = restarted.run_cycle()
+        loaded = snapshot_after["pcu_investigation_last_verified"]
+        for module_key in ("1", "2"):
+            for block_name in ("identity", "state_temperature", "electrical"):
+                assert loaded["modules"][module_key][block_name][
+                    "request_started_at"] == original_modules[module_key][
+                        block_name]["request_started_at"]
+                assert loaded["modules"][module_key][block_name][
+                    "response_received_at"] == original_modules[module_key][
+                        block_name]["response_received_at"]
+                assert loaded["modules"][module_key][block_name][
+                    "raw_words"] == original_modules[module_key][
+                        block_name]["raw_words"]
+        # Projection keeps historical PCU 2 exact, stale and not live.
+        catalogue = load_catalogue(ROOT / "registers/sofar_hyd_g3_v06.toml")
+        device = Device(
+            id="inverter_home", name="ARI", transport="shared_snapshot",
+            address="127.0.0.1", port=18082,
+            token_file=str(tmp_path / "api.token"), use_tls=False,
+            enabled=True, catalogue="sofar_hyd_g3_v06",
+            model="HYD 10KTL-3PH", firmware="V120005",
+            protocol_version="01.36", poll_interval=1.0)
+        latest = snapshot_to_latest(snapshot_after, device, catalogue)
+        by_name = {item["name"]: item for item in latest["measurements"]}
+        assert by_name["pcu_module_1_serial"]["value"] == "ARI-PCU-0001"
+        assert by_name["pcu_module_2_serial"]["value"] == "ARI-PCU-0002"
+        assert by_name["pcu_module_2_lv_power_w"]["value"] == pytest.approx(200.0)
+        for name in ("pcu_module_1_lv_power_w", "pcu_module_2_lv_power_w"):
+            assert by_name[name]["fresh"] is False
+            assert by_name[name]["freshness"] == "last_verified"
+            assert by_name[name]["source"] == "omarchy_pcu_investigation"
+        assert by_name["pcu_selector"]["fresh"] is True
+        assert by_name["pcu_selected_lv_power_w"]["fresh"] is True
+        assert latest["pcu_investigation"]["freshness"] == "last_verified"
+        # Historical captures do not feed continuous energy integration.
+        counters = restarted.runtime.energy.counters
+        assert "integrated_pcu_2_lv_charge_wh" not in counters
+        assert "integrated_pcu_2_lv_discharge_wh" not in counters
+        assert "integrated_pcu_2_lv_net_wh" not in counters
+        assert counters["integrated_pcu_1_lv_charge_wh"]["value_wh"] == \
+            pytest.approx(10.0 * 30.0 / 3600.0)
+    finally:
+        restarted.close()
+
+
+def test_pcu_persistence_rejects_corrupt_incompatible_and_identity_records(tmp_path):
+    from ari_sofar.local_acquisition.pcu_persistence import (
+        PCU_COMMISSIONING_RESULT_CONTRACT, PcuPersistenceError,
+        normalize_verified_pcu_investigation,
+    )
+
+    valid = PcuInvestigationTransaction(
+        transport=PcuFakeTransport(), offline=True).run()
+    store, path = _pcu_persisted_store(tmp_path)
+    compact = store.save_result(valid)
+    assert store.write_count == 1
+    assert store.load() == compact
+    assert path.stat().st_mode & 0o077 == 0
+    # Offline/commissioning result contract is accepted and huge unrelated
+    # commissioning payloads are omitted from the compact persisted record.
+    legacy = json.loads(json.dumps(valid))
+    legacy["contract"] = PCU_COMMISSIONING_RESULT_CONTRACT
+    legacy["request_status"] = "success"
+    legacy["adjacent_telemetry"] = [{"raw": "x" * 1000}] * 50
+    legacy["commissioning"] = {"payload": "y" * 50000}
+    store2, path2 = _pcu_persisted_store(
+        tmp_path / "legacy", firmware="V120005", protocol_version="01.36")
+    compact_legacy = store2.save_result(legacy)
+    assert compact_legacy["contract"] == PCU_COMMISSIONING_RESULT_CONTRACT
+    assert path2.stat().st_size < 20000
+    assert store2.load() == compact_legacy
+    assert "adjacent_telemetry" not in compact_legacy
+    assert "commissioning" not in compact_legacy
+
+    # Invalid/failed/identity-mismatched results are never persisted.
+    invalid_results = []
+    for mutate, category in (
+            (lambda item: item.update({"outcome": "interrupted",
+                                       "ok": False}),
+             "incompatible_evidence"),
+            (lambda item: item.update({"restoration_verified": False}),
+             "incompatible_evidence"),
+            (lambda item: item.update({"contract": "other_contract"}),
+             "incompatible_contract"),
+            (lambda item: item["modules"]["1"]["identity"].update(
+                {"raw_words": item["modules"]["2"]["identity"]["raw_words"],
+                 "module_id": 1}),
+             "identity_mismatch"),
+            (lambda item: item["modules"]["2"].update(
+                {"selector": 1, "module_key": 1}),
+             "identity_mismatch")):
+        candidate = json.loads(json.dumps(valid))
+        mutate(candidate)
+        invalid_results.append((candidate, category))
+    for candidate, category in invalid_results:
+        with pytest.raises(PcuPersistenceError) as exc:
+            normalize_verified_pcu_investigation(candidate)
+        assert exc.value.category == category
+        with pytest.raises(PcuPersistenceError):
+            store.save_result(candidate)
+    # Persisted file remains the original valid compact record.
+    assert store.load() == compact
+
+    # Corruption, checksum tamper, schema mismatch, permissions and device
+    # identity mismatch are rejected on load.
+    path.write_text("{not json", encoding="utf-8")
+    with pytest.raises(PcuPersistenceError) as exc:
+        store.load()
+    assert exc.value.category == "corrupt_file"
+    store.save_result(valid)
+    tampered = json.loads(path.read_text())
+    tampered["result"]["modules"]["2"]["electrical"]["lv_power_w"] = 9999.0
+    path.write_text(json.dumps(tampered), encoding="utf-8")
+    with pytest.raises(PcuPersistenceError) as exc:
+        store.load()
+    assert exc.value.category == "integrity_mismatch"
+    store.save_result(valid)
+    wrong_schema = json.loads(path.read_text())
+    wrong_schema["schema"] = "wrong_schema"
+    path.write_text(json.dumps(wrong_schema), encoding="utf-8")
+    with pytest.raises(PcuPersistenceError) as exc:
+        store.load()
+    assert exc.value.category == "incompatible_schema"
+    store.save_result(valid)
+    path.chmod(0o644)
+    with pytest.raises(PcuPersistenceError) as exc:
+        store.load()
+    assert exc.value.category == "permissions"
+    path.chmod(0o600)
+    other_device, other_path = _pcu_persisted_store(
+        tmp_path / "other_device", device_id="inverter_lab")
+    other_device.save_result(valid)
+    moved = tmp_path / "moved.json"
+    moved.write_bytes(other_path.read_bytes())
+    moved.chmod(0o600)
+    production_store = type(store)(moved, device_id="inverter_home",
+                                   gateway_channel="inverter_1", slave_id=1)
+    with pytest.raises(PcuPersistenceError) as exc:
+        production_store.load()
+    assert exc.value.category == "identity_mismatch"
+
+
+def test_pcu_persistence_owner_rejects_bad_file_and_only_persists_success(tmp_path):
+    from ari_sofar.local_acquisition.pcu_persistence import PcuPersistenceError
+
+    config = load_local_acquisition_config(
+        _write_local_config(tmp_path, pcu_interval_s=30.0))
+    transport = PcuFakeTransport()
+    clock = FakeClock()
+    owner = LocalAcquisitionOwner(
+        config, transport=transport, clock=clock.monotonic)
+    transport.advance_clock = lambda seconds: clock.advance(seconds)
+    try:
+        transport.population = 1
+        failed_tx = PcuInvestigationTransaction(
+            transport=transport, offline=True)
+        owner.run_pcu_investigation(failed_tx, max_cycles=32)
+        assert not config.pcu_last_verified_path.exists()
+        assert owner.snapshot().get("pcu_investigation_last_verified") is None
+        assert failed_tx.result["ok"] is False
+    finally:
+        owner.close()
+    # Corrupt persisted file at startup is rejected fail-closed without
+    # crashing acquisition and leaves no fabricated historical capture.
+    config.pcu_last_verified_path.parent.mkdir(parents=True, exist_ok=True)
+    config.pcu_last_verified_path.write_text('{"schema": "broken"}\n',
+                                             encoding="utf-8")
+    config.pcu_last_verified_path.chmod(0o600)
+    clock2 = FakeClock()
+    restarted = LocalAcquisitionOwner(
+        config, transport=PcuFakeTransport(), clock=clock2.monotonic)
+    try:
+        snapshot = restarted.snapshot()
+        assert snapshot.get("pcu_investigation_last_verified") is None
+        assert snapshot.get("pcu_investigation") is None
+        events = restarted.events(limit=50)["events"]
+        rejected = [event for event in events
+                    if event["event"] ==
+                    "pcu_investigation_last_verified_rejected"]
+        assert rejected
+        assert rejected[0]["severity"] == "warning"
+    finally:
+        restarted.close()

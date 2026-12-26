@@ -48,6 +48,10 @@ def _iso(wall_clock: Callable[[], datetime]) -> str:
     return value.astimezone(timezone.utc).isoformat()
 
 
+SNAPSHOT_PUBLICATION_REFRESH_MIN_S = 0.5
+SNAPSHOT_PUBLICATION_REFRESH_MAX_S = 2.0
+
+
 class ShadowController:
     def __init__(self, config: EmsControllerConfig, *,
                  client: GatewayReadClient | None = None,
@@ -737,6 +741,47 @@ class ShadowController:
             if self._published_context is None:
                 return None
             return copy.deepcopy(self._published_context)
+
+    def snapshot_publication_refresh_interval_s(self) -> float | None:
+        """Return the lightweight snapshot publication refresh cadence."""
+        if self.config.source != "snapshot" or self.config.snapshot is None:
+            return None
+        freshness = self.config.freshness_max_age_s
+        return max(SNAPSHOT_PUBLICATION_REFRESH_MIN_S,
+                   min(SNAPSHOT_PUBLICATION_REFRESH_MAX_S,
+                       float(freshness) / 8.0))
+
+    def refresh_snapshot_publication(self) -> dict[str, Any] | None:
+        """Refresh snapshot-backed evidence and atomically republish status.
+
+        The production controller uses a 10 s full shadow cycle while its
+        protection freshness threshold is 15 s.  A snapshot block can already
+        be several seconds old when sampled, so waiting a full poll interval
+        before refreshing cached evidence lets it age past 15 s for one or two
+        seconds even though local acquisition remains fresh.  This lightweight
+        loopback-only refresh reads the already-collected local snapshot (no
+        gateway or serial request) and re-evaluates the same freshness rules
+        without touching execution supervision, state persistence or events.
+        Genuine stale/failed snapshot evidence is recorded and reported
+        normally.
+        """
+        if self.config.source != "snapshot" or self.config.snapshot is None:
+            return None
+        with self._lock:
+            if self._closed:
+                return None
+            now_mono = self.clock()
+            now_dt = _iso(self.wall_clock)
+            for name in BLOCK_ORDER:
+                self._read_block(BLOCK_SPECS[name], now_mono, now_dt)
+            previous = self._published_snapshot()
+            execution_status = None
+            if isinstance(previous, Mapping):
+                execution_status = copy.deepcopy(
+                    previous.get("execution_status"))
+            return self._evaluate_and_publish(
+                now_mono, now_dt, source="snapshot_refresh",
+                execution_status=execution_status)
 
     @staticmethod
     def _poll_interval_for_failures(config_context: Mapping[str, Any],
@@ -1532,6 +1577,7 @@ class ShadowController:
     def run_forever(self, *, stop_event: threading.Event | None = None,
                     max_cycles: int | None = None) -> None:
         cycles = 0
+        refresh_interval = self.snapshot_publication_refresh_interval_s()
         while not (stop_event is not None and stop_event.is_set()):
             if not self.config.enabled:
                 return
@@ -1540,11 +1586,31 @@ class ShadowController:
             if max_cycles is not None and cycles >= max_cycles:
                 return
             delay = self.next_poll_interval()
+            if refresh_interval is None or refresh_interval >= delay:
+                if stop_event is not None:
+                    if stop_event.wait(delay):
+                        return
+                else:
+                    self._sleeper(delay)
+                continue
             if stop_event is not None:
-                if stop_event.wait(delay):
-                    return
+                deadline = self.clock() + delay
+                while not stop_event.is_set():
+                    remaining = deadline - self.clock()
+                    if remaining <= 0:
+                        break
+                    if stop_event.wait(min(remaining, refresh_interval)):
+                        return
+                    if self.clock() < deadline and not stop_event.is_set():
+                        self.refresh_snapshot_publication()
             else:
-                self._sleeper(delay)
+                elapsed = 0.0
+                while elapsed < delay:
+                    chunk = min(refresh_interval, delay - elapsed)
+                    self._sleeper(chunk)
+                    elapsed += chunk
+                    if elapsed < delay:
+                        self.refresh_snapshot_publication()
 
     def close(self) -> None:
         with self._lock:

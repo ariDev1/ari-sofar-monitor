@@ -678,3 +678,185 @@ def test_loopback_gateway_authenticated_fc03_e2e_zero_writes(tmp_path):
             assert not any(request[1] in (0x06, 0x10) for request in serial.writes)
         finally:
             controller.close()
+
+
+class FakeSnapshotEvidenceClient:
+    """Synthetic snapshot-source client with configurable local block age."""
+
+    def __init__(self, clock, *, age_s=6.0):
+        self.clock = clock
+        self.age_s = age_s
+        self.fail = False
+        self.calls = []
+
+    def read(self, address, count):
+        from ari_sofar.ems_controller.client import ReadOutcome
+        self.calls.append((address, count))
+        if self.fail:
+            return ReadOutcome(
+                False, None, "snapshot_unavailable",
+                "synthetic local snapshot unavailable",
+                retryable_communication_error=True,
+                source="local_acquisition_snapshot")
+        response_at = (self.clock.wall() - timedelta(seconds=self.age_s)).isoformat()
+        return ReadOutcome(
+            True, [DEFAULT_WORDS.get(address + offset, 0)
+                   for offset in range(count)],
+            source="local_acquisition_snapshot",
+            request_started_at=response_at,
+            response_received_at=response_at,
+            latency_ms=40.0, snapshot_sequence=1, age_s=self.age_s,
+            provenance={"source": "local_acquisition",
+                        "device_id": "inverter_home"})
+
+    def close(self):
+        pass
+
+
+def _snapshot_controller(tmp_path, *, poll_interval_s=10.0,
+                         freshness_max_age_s=15.0, age_s=6.0):
+    token = tmp_path / "snapshot.token"
+    token.write_text("snapshot-token")
+    token.chmod(0o600)
+    state = tmp_path / "state"
+    path = tmp_path / "snapshot-controller.toml"
+    path.write_text(f'''enabled = true
+device_id = "inverter_home"
+profile = "fixed_passive"
+source = "snapshot"
+poll_interval_s = {poll_interval_s}
+freshness_max_age_s = {freshness_max_age_s}
+mask_refresh_s = 300.0
+mask_max_age_s = 360.0
+comm_backoff_s = [1.0, 2.0, 5.0, 10.0, 30.0]
+state_persist_interval_s = 60.0
+state_dir = "{state}"
+
+[desired]
+mode = 3
+gdes_w = 0
+blo_w = 100
+bup_w = 400
+timeout_s = 0
+timeout_action = 0
+
+[gateway]
+address = "127.0.0.1"
+port = 8080
+channel = "inverter_1"
+slave_id = 1
+token_file = "{tmp_path / 'gateway.token'}"
+use_tls = false
+network_timeout_s = 4.0
+
+[snapshot]
+address = "127.0.0.1"
+port = 18082
+token_file = "{token}"
+use_tls = false
+network_timeout_s = 4.0
+
+[api]
+enabled = false
+bind_address = "127.0.0.1"
+port = 18090
+token_file = "{tmp_path / 'api.token'}"
+
+[event_log]
+max_bytes = 1048576
+max_files = 4
+fsync = false
+''', encoding="utf-8")
+    clock = FakeClock()
+    client = FakeSnapshotEvidenceClient(clock, age_s=age_s)
+    controller = ShadowController(
+        load_controller_config(path), client=client, clock=clock.monotonic,
+        wall_clock=clock.wall)
+    return controller, client, clock
+
+
+def test_snapshot_publication_refresh_prevents_cached_age_transient(tmp_path):
+    controller, client, clock = _snapshot_controller(
+        tmp_path, poll_interval_s=10.0, freshness_max_age_s=15.0, age_s=6.0)
+    try:
+        report = controller.run_cycle()
+        assert report["overall_status"] == "matches"
+        assert report["status_publication"]["source"] == "background_cycle"
+        assert controller.snapshot_publication_refresh_interval_s() == \
+            pytest.approx(1.875)
+        # Across more than a full 10 s poll interval, lightweight snapshot
+        # refreshes keep evidence age well below the unchanged 15 s threshold.
+        sequences = {report["status_publication"]["sequence"]}
+        for _ in range(12):
+            clock.advance(1.0)
+            refreshed = controller.refresh_snapshot_publication()
+            assert refreshed["overall_status"] == "matches"
+            assert refreshed["blockers"] == []
+            assert refreshed["freshness"]["stale_or_unusable_blocks"] == []
+            assert refreshed["status_publication"]["fresh"] is True
+            assert refreshed["status_publication"]["source"] == "snapshot_refresh"
+            sequences.add(refreshed["status_publication"]["sequence"])
+            assert controller.status()["overall_status"] == "matches"
+        assert len(sequences) == 13
+        # Genuine old/failed snapshot evidence is still reported, never hidden.
+        client.age_s = 16.0
+        clock.advance(1.0)
+        stale = controller.refresh_snapshot_publication()
+        assert stale["overall_status"] == "cannot_verify"
+        assert "energy_storage_mode_stale" in stale["blockers"]
+        assert "energy_storage_mode" in \
+            stale["freshness"]["stale_or_unusable_blocks"]
+        assert stale["status_publication"]["fresh"] is True
+        client.fail = True
+        clock.advance(1.0)
+        unavailable = controller.refresh_snapshot_publication()
+        assert unavailable["overall_status"] == "cannot_verify"
+        assert any("snapshot_unavailable" in blocker
+                   for blocker in unavailable["blockers"])
+        client.fail = False
+        client.age_s = 6.0
+        clock.advance(1.0)
+        recovered = controller.refresh_snapshot_publication()
+        assert recovered["overall_status"] == "matches"
+        assert recovered["blockers"] == []
+    finally:
+        controller.close()
+
+
+def test_run_forever_refreshes_snapshot_publication_between_cycles(tmp_path):
+    controller, client, clock = _snapshot_controller(
+        tmp_path, poll_interval_s=10.0, freshness_max_age_s=15.0, age_s=6.0)
+    calls = []
+
+    class AdvancingStopEvent:
+        def __init__(self, stop_at):
+            self.stop_at = stop_at
+
+        def is_set(self):
+            return clock.monotonic() >= self.stop_at
+
+        def wait(self, timeout):
+            remaining = max(0.0, self.stop_at - clock.monotonic())
+            clock.advance(min(timeout, remaining))
+            return self.is_set()
+
+    original_refresh = controller.refresh_snapshot_publication
+
+    def counted_refresh():
+        calls.append(clock.monotonic())
+        return original_refresh()
+
+    controller.refresh_snapshot_publication = counted_refresh
+    try:
+        controller.run_forever(stop_event=AdvancingStopEvent(12.0))
+        assert len(calls) >= 5
+        status = controller.status()
+        assert status["overall_status"] == "matches"
+        assert status["freshness"]["stale_or_unusable_blocks"] == []
+        assert status["status_publication"]["fresh"] is True
+        # Full background cycles and lightweight publication refreshes both
+        # advanced the publication sequence.
+        assert status["status_publication"]["sequence"] >= 7
+        assert status["status_publication"]["source"] == "snapshot_refresh"
+    finally:
+        controller.close()
