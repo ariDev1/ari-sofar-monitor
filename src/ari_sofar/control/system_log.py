@@ -1619,10 +1619,6 @@ def _map_activity_event(event: Mapping[str, Any]) -> dict[str, Any]:
     )
 
 
-_AUDIT_MAP_CACHE: OrderedDict[tuple[Any, ...], list[dict[str, Any]]] = OrderedDict()
-_AUDIT_MAP_CACHE_LOCK = threading.Lock()
-
-
 def _load_audit_events(runtime, devices: list[dict[str, str]],
                        start: str | None, end: str | None) -> list[dict[str, Any]]:
     from ari_sofar.control import activity as activity_module
@@ -1630,18 +1626,6 @@ def _load_audit_events(runtime, devices: list[dict[str, str]],
     path = _audit_path(runtime)
     if not path.is_file() or not devices:
         return []
-    try:
-        stat = path.stat()
-    except OSError:
-        return []
-    cache_key = (str(path), int(stat.st_mtime_ns), int(stat.st_size),
-                 tuple(sorted(str(item["id"]) for item in devices)),
-                 start, end)
-    with _AUDIT_MAP_CACHE_LOCK:
-        cached = _AUDIT_MAP_CACHE.get(cache_key)
-        if cached is not None:
-            _AUDIT_MAP_CACHE.move_to_end(cache_key)
-            return [dict(item) for item in cached]
     snapshot = {"sessions": [], "control_events": [], "physical_events": [],
                 "physical_commands": []}
     try:
@@ -1655,12 +1639,7 @@ def _load_audit_events(runtime, devices: list[dict[str, str]],
             snapshot, {item["id"]: item for item in devices})
     except (sqlite3.Error, OSError, ValueError):
         return []
-    mapped = [_map_activity_event(item) for item in activity_events]
-    with _AUDIT_MAP_CACHE_LOCK:
-        _AUDIT_MAP_CACHE[cache_key] = mapped
-        while len(_AUDIT_MAP_CACHE) > 8:
-            _AUDIT_MAP_CACHE.popitem(last=False)
-    return [dict(item) for item in mapped]
+    return [_map_activity_event(item) for item in activity_events]
 
 
 def _state_event(device_id: str, device_name: str, row: Mapping[str, Any]) -> dict[str, Any]:
@@ -4474,6 +4453,10 @@ class SystemLogService:
         measurement log is created.  The browser's bounded HTTP catch-up also
         retrieves everything that occurred while the workstation was offline.
         """
+        if not force and not getattr(runtime, "system_log_subscribers", None):
+            # On-demand queries still retrieve full retained remote history;
+            # avoid continuous remote polling while no live client is attached.
+            return []
         now_mono = time.monotonic()
         with self._lock:
             last = self._remote_last_poll_mono
