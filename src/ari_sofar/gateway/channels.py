@@ -327,7 +327,8 @@ class GatewayChannel:
             return "register_not_allowed", "Command register/width is outside the exact allowlist"
         if credential_mode is not None:
             is_selector = rule.kind == "pcu_selector"
-            if credential_mode == "commissioning_control":
+            if credential_mode in ("commissioning_control",
+                                   "pcu_telemetry_control"):
                 allowed = is_selector
             elif credential_mode in ("manual_control", "autonomous_control"):
                 allowed = not is_selector

@@ -120,6 +120,13 @@ quantity = 11
 # FC16 rule allowed_values [1,2]; at most two selector writes are permitted per
 # commissioning lease and the autonomous credential can never use this rule.
 # commissioning_token_file = "/etc/ari-sofar-gateway/pcu_commissioning.token"
+# Optional dedicated automatic PCU telemetry selector authority token (owner-only,
+# distinct from all other tokens). Offline implementation only; disabled by
+# default and requires the exact 0x6044/1 FC16 [1,2] selector rule below. It is
+# only valid while an autonomous_control lease is active, permits at most two
+# selector writes per selector-authority lease, and never acquires the primary
+# manual/autonomous/commissioning ownership lease.
+# pcu_telemetry_token_file = "/etc/ari-sofar-gateway/pcu_telemetry.token"
 # channel = "inverter_1"
 # slave_id = 1
 # device_id = "inverter_home"

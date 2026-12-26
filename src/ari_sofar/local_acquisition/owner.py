@@ -36,6 +36,7 @@ from .plan import (
 from .pcu_investigation import (
     PcuInvestigationError, PcuInvestigationTransaction,
 )
+from .pcu_dual import PCU_DUAL_CONTRACT, PcuDualScheduler
 
 STATE_SCHEMA = "ari_sofar_local_acquisition_state_v1"
 MAX_PENDING_READS = 32
@@ -81,8 +82,13 @@ class LocalAcquisitionOwner:
                  transport: Any | None = None,
                  clock: Callable[[], float] = time.monotonic,
                  wall_clock: Callable[[], datetime] | None = None,
-                 sleeper: Callable[[float], None] = time.sleep):
+                 sleeper: Callable[[float], None] = time.sleep,
+                 pcu_selector_authority: Any | None = None):
         self.config = config
+        if config.pcu_dual.enabled and pcu_selector_authority is None:
+            raise ValueError(
+                "pcu_dual.enabled requires an explicit dedicated selector authority")
+        self.pcu_selector_authority = pcu_selector_authority
         self.clock = clock
         self.wall_clock = wall_clock or (lambda: datetime.now(timezone.utc))
         self._sleeper = sleeper
@@ -157,6 +163,16 @@ class LocalAcquisitionOwner:
         self._last_persist_mono: float | None = None
         self._pcu_investigation: PcuInvestigationTransaction | None = None
         self._pcu_investigation_result: dict[str, Any] | None = None
+        self._pcu_investigation_last_verified_result: dict[str, Any] | None = None
+        self._pcu_dual: PcuDualScheduler | None = None
+        if config.pcu_dual.enabled:
+            self._pcu_dual = PcuDualScheduler(
+                config.pcu_dual, clock=self.clock,
+                wall_clock=self.wall_clock,
+                poll_interval_s=config.poll_interval_s)
+            # Drain the startup continuity-reset events before any persisted
+            # energy counter can be extended after a process restart.
+            self._drain_pcu_dual_energy_events()
         self._closed = False
         self.started_at = _iso(_utc(self.wall_clock))
         self._emit("local_acquisition_started", "info", {
@@ -538,6 +554,30 @@ class LocalAcquisitionOwner:
                 }
             if self._pcu_investigation_result is not None:
                 snapshot["pcu_investigation"] = self._pcu_investigation_result
+            if self._pcu_investigation_last_verified_result is not None:
+                snapshot["pcu_investigation_last_verified"] = (
+                    self._pcu_investigation_last_verified_result)
+            if self._pcu_dual is not None:
+                dual = self._pcu_dual.snapshot(now_mono)
+                if self.runtime is not None:
+                    energy = {}
+                    for module in (1, 2):
+                        prefix = f"integrated_pcu_{module}_lv_"
+                        counters = {}
+                        for kind in ("charge", "discharge", "net"):
+                            name = f"{prefix}{kind}_wh"
+                            counter = self.runtime.energy.counters.get(name)
+                            if counter is not None:
+                                counters[kind] = {
+                                    "name": name,
+                                    "value_wh": counter.get("value_wh"),
+                                    "last_sample_at": counter.get("last_sample_at"),
+                                    "last_source_value": counter.get(
+                                        "last_source_value"),
+                                }
+                        energy[str(module)] = counters
+                    dual["energy"] = energy
+                snapshot["pcu_dual"] = dual
             return snapshot
 
     # -- scheduled cycle --------------------------------------------------------
@@ -633,7 +673,8 @@ class LocalAcquisitionOwner:
                 pcu_last = max(pcu_attempts) if pcu_attempts else None
                 pcu_due = (pcu_last + self.config.pcu_interval_s
                            if pcu_last is not None else 0.0)
-                if now >= pcu_due and self._pcu_investigation is None:
+                if now >= pcu_due and self._pcu_investigation is None and \
+                        self._pcu_dual is None:
                     candidates.append((pcu_due,
                                        ALL_SPECS.index(PCU_SPECS_ORDER[0]), None))
                 candidates.sort(key=lambda item: (item[0], item[1]))
@@ -684,6 +725,31 @@ class LocalAcquisitionOwner:
                     errors += 1
                 if result.error_category == "connection_lost":
                     connection_lost = True
+
+            # Optional automatic dual-PCU scheduler advances at most one action
+            # per cycle after essential + due protection/control reads, only
+            # in cycle slack and only with the exclusive owner transport and a
+            # dedicated injected selector authority.  Disabled by default.
+            if not connection_lost and not yielded and \
+                    self._pcu_dual is not None and \
+                    self._pcu_investigation is None:
+                action = self._pcu_dual.next_action(self.clock())
+                if action is not None:
+                    if action["operation"] == "fc03_read":
+                        step_estimate = self._timing.estimate_range(
+                            action["address"], action["quantity"], self.clock())
+                    else:
+                        step_estimate = 0.080
+                    elapsed = self.clock() - now_mono
+                    if control_reads < max_control and \
+                            elapsed + step_estimate + \
+                            self.config.on_demand_margin_s <= \
+                            self.config.cycle_budget_s:
+                        estimated_total += step_estimate
+                        control_reads += 1
+                        self._execute_pcu_dual_action(action, sequence)
+                        reads += 1
+                        self._drain_pcu_dual_energy_events()
 
             # An offline one-shot PCU investigation is advanced by at most one
             # step per cycle, only after essential + due protection/control
@@ -740,6 +806,90 @@ class LocalAcquisitionOwner:
             self.failed_cycles += 1
         self._maybe_persist()
         return self.snapshot()
+
+    def _execute_pcu_dual_action(self, action: dict[str, Any],
+                                 sequence: int) -> None:
+        scheduler = self._pcu_dual
+        if scheduler is None:
+            return
+        request_at = _utc(self.wall_clock)
+        started = self.clock()
+        result: Any = None
+        error: BaseException | None = None
+        try:
+            scheduler.prepare_action(action)
+        except Exception as exc:
+            scheduler.mark_blocked(
+                f"selector_journal_prepare_failed:{type(exc).__name__}: {exc}")
+            error = exc
+        if error is None:
+            try:
+                if action["operation"] == "fc03_read":
+                    block = _read_block(
+                        self._device, self.transport,
+                        f"pcu_dual_{action['name']}",
+                        int(action["address"]), int(action["quantity"]))
+                    read_response_at = _utc(self.wall_clock)
+                    result = {
+                        "outcome": block.outcome,
+                        "raw_words": (list(block.raw)
+                                      if block.raw is not None else None),
+                        "error": block.error,
+                        "error_category": block.error_category,
+                        "request_started_at": request_at,
+                        "response_received_at": read_response_at,
+                        "latency_ms": block.latency_ms,
+                    }
+                else:
+                    if self.pcu_selector_authority is None:
+                        raise RuntimeError(
+                            "dedicated PCU selector authority is unavailable")
+                    value = int(action["words"][0])
+                    result = self.pcu_selector_authority.write_selector(
+                        value, request_id=action["request_id"])
+            except Exception as exc:
+                error = exc
+        response_at = _utc(self.wall_clock)
+        latency_ms = round(max(0.0, self.clock() - started) * 1000.0, 3)
+        if action["operation"] == "fc03_read" and error is not None:
+            result = BlockResult(
+                f"pcu_dual_{action['name']}", int(action["address"]),
+                int(action["quantity"]), request_at, response_at,
+                latency_ms, None, "communication_error",
+                f"{type(error).__name__}: {error}",
+                error_category=("coordination_error"
+                                if isinstance(error, ChannelLockError)
+                                else "communication_error"))
+        try:
+            scheduler.apply_result(
+                action, result=result, error=error,
+                request_started_at=request_at,
+                response_received_at=response_at, latency_ms=latency_ms)
+        except Exception as exc:
+            # Journal/state failure must fail closed without stopping essential
+            # acquisition or the owner cycle.
+            scheduler.mark_blocked(
+                f"scheduler_apply_failed:{type(exc).__name__}: {exc}")
+            self._emit("pcu_dual_scheduler_blocked", "error", {
+                "reason": scheduler.blocked_reason,
+                "action": action.get("name"),
+            })
+
+    def _drain_pcu_dual_energy_events(self) -> None:
+        if self._pcu_dual is None or self.runtime is None:
+            return
+        for event in self._pcu_dual.drain_energy_events():
+            module = int(event["module"])
+            captured = _parse_ts(event.get("captured_at")) or \
+                _utc(self.wall_clock)
+            try:
+                self.runtime.energy.record_pcu_module_sample(
+                    module, event.get("power_w"),
+                    captured_at=captured, valid=bool(event.get("valid")),
+                    max_gap_s=float(event.get("max_gap_s") or
+                                    self.config.pcu_dual.energy_max_gap_s))
+            except Exception as exc:
+                self._last_recording_error = f"{type(exc).__name__}: {exc}"
 
     def _record_snapshot(self, snapshot: Mapping[str, Any]) -> None:
         if self.runtime is not None:
@@ -933,6 +1083,10 @@ class LocalAcquisitionOwner:
             return
         result = tx.result
         self._pcu_investigation_result = result
+        if isinstance(result, Mapping) and result.get("ok") is True and \
+                result.get("outcome") == "success" and \
+                result.get("restoration_verified") is True:
+            self._pcu_investigation_last_verified_result = result
         self._pcu_investigation = None
         if result is not None:
             if result.get("ok"):

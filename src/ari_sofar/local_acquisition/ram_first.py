@@ -426,6 +426,44 @@ class EnergyIntegrator:
             if self.bucket_start is not None:
                 self.counters[name]["last_bucket_value"] = 0.0
 
+    def record_pcu_module_sample(self, module: int, power_w: Any, *,
+                                 captured_at: datetime,
+                                 valid: bool,
+                                 max_gap_s: float = PCU_ENERGY_MAX_GAP_S) -> None:
+        """Integrate one actual per-module PCU capture (never a cached snapshot).
+
+        Consecutive valid samples integrate trapezoidally only when their actual
+        capture timestamps are within ``max_gap_s``.  Invalid/missing captures
+        clear continuity for that module so no interval is bridged.
+        """
+        module = int(module)
+        if not 1 <= module <= 32:
+            raise ValueError("PCU module must be 1..32")
+        self._ensure_pcu_module(module)
+        sample_at = _utc(captured_at)
+        gap_limit = float(max_gap_s)
+        for kind in PCU_ENERGY_KINDS:
+            name = pcu_energy_channel(module, kind)
+            state = self.counters[name]
+            if not valid or power_w is None or not _finite(power_w):
+                state["last_sample_at"] = None
+                state["last_source_value"] = None
+                continue
+            current = float(power_w)
+            last_at = _maybe_ts(state.get("last_sample_at"))
+            last_source = state.get("last_source_value")
+            if last_at is not None and last_source is not None:
+                dt = (sample_at - last_at).total_seconds()
+                if 0 < dt <= gap_limit:
+                    transform = PCU_ENERGY_TRANSFORMS[kind]
+                    state["value_wh"] += 0.5 * (
+                        float(transform(last_source)) + float(transform(current))
+                    ) * dt / 3600.0
+                elif dt > gap_limit:
+                    self._stat(name)["gaps"] += 1
+            state["last_sample_at"] = _iso(sample_at)
+            state["last_source_value"] = current
+
     def _summary_channels(self) -> tuple[str, ...]:
         dynamic = tuple(
             pcu_energy_channel(module, kind)
@@ -467,10 +505,27 @@ class EnergyIntegrator:
         blocks = snapshot.get("blocks") or {}
         by_name = {name: block for name, block in blocks.items()
                    if isinstance(block, Mapping)}
+        dual = snapshot.get("pcu_dual")
+        dual_enabled = isinstance(dual, Mapping) and dual.get("enabled") is True
         source_values, pcu_module = self._energy_sources(by_name)
-        if pcu_module is not None:
+        if dual_enabled:
+            pcu_module = None
+            source_values = {
+                key: value for key, value in source_values.items()
+                if pcu_energy_module_id(key) is None}
+            modules = dual.get("modules") if isinstance(dual, Mapping) else None
+            if isinstance(modules, Mapping):
+                for key in ("1", "2"):
+                    if isinstance(modules.get(key), Mapping):
+                        self._ensure_pcu_module(int(key))
+        elif pcu_module is not None:
             self._ensure_pcu_module(pcu_module)
         for name, source_name, transform in self._counter_specs():
+            if dual_enabled and pcu_energy_module_id(name) is not None:
+                # Explicit per-module capture samples feed these counters via
+                # record_pcu_module_sample(); never refresh them from cached
+                # selected-block snapshots.
+                continue
             state = self.counters[name]
             current = source_values.get(source_name)
             last_at = _maybe_ts(state.get("last_sample_at"))

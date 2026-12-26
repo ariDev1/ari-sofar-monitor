@@ -92,3 +92,19 @@ fsync = true
 # controller_port = 18090
 # controller_config_token_file = "~/.config/ari-sofar-ems-controller/configuration.token"
 # controller_status_token_file = "~/.config/ari-sofar-ems-controller/api.token"
+
+
+# Optional automatic dual-PCU telemetry (OFFLINE IMPLEMENTATION; disabled by
+# default and not deployed/enabled). Requires a dedicated owner-only
+# pcu_telemetry_control gateway token and the exact 0x6044/1 FC16 [1,2] rule;
+# the gateway requires an active autonomous_control lease and caps each
+# selector-authority lease at two writes. No EMS manual handover occurs.
+# [pcu_dual]
+# enabled = false
+# pcu1_interval_s = 30.0
+# pcu2_interval_s = 60.0
+# energy_max_gap_s = 90.0
+# max_consecutive_failures = 3
+# max_backoff_s = 300.0
+# journal_file = "~/.local/state/ari-sofar-local-acquisition/pcu-dual-restoration.json"
+# command_token_file = "~/.config/ari-sofar-gateway/pcu_telemetry.token"

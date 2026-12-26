@@ -52,6 +52,14 @@ def main(argv=None) -> int:
                             ).expanduser().is_file():
                     raise ValueError(
                         "pcu_commissioning.controller_config_token_file is missing")
+            if config.pcu_dual.enabled:
+                auto_select_token = load_local_api_token(
+                    str(Path(config.pcu_dual.command_token_file).expanduser()))
+                if read_api_token is not None and \
+                        auto_select_token == read_api_token:
+                    raise ValueError(
+                        "pcu_dual.command_token_file must be distinct from "
+                        "api.token_file")
             state = Path(config.state_dir).expanduser()
             if state.exists() and not state.is_dir():
                 raise ValueError(f"state_dir is not a directory: {state}")
@@ -77,7 +85,21 @@ def main(argv=None) -> int:
                 },
             }, sort_keys=True, indent=2))
             return 0
-        owner = LocalAcquisitionOwner(config)
+        selector_authority = None
+        if config.pcu_dual.enabled:
+            from .pcu_dual import PcuAutomaticSelectorClient
+            selector_authority = PcuAutomaticSelectorClient(
+                address=config.gateway.address, port=config.gateway.port,
+                gateway_channel=config.gateway.channel,
+                slave_id=config.gateway.slave_id,
+                device_id=config.device_id,
+                firmware="V120005", protocol_version="01.36",
+                token_file=config.pcu_dual.command_token_file,
+                use_tls=config.gateway.use_tls, ca_file=config.gateway.ca_file,
+                network_timeout_s=config.gateway.network_timeout_s,
+                owner_id=f"pcu-dual:{config.owner_id}")
+        owner = LocalAcquisitionOwner(
+            config, pcu_selector_authority=selector_authority)
         if args.once:
             try:
                 print(json.dumps(owner.run_cycle(), sort_keys=True, indent=2))

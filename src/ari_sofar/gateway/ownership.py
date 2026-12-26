@@ -120,6 +120,7 @@ class CommandOwnershipStore:
         self.max_tombstones = max(1, int(max_tombstones))
         self._lock = threading.RLock()
         self._active: dict[str, CommandOwnershipLease] = {}
+        self._pcu_telemetry_leases: dict[str, CommandOwnershipLease] = {}
         self._tombstones: OrderedDict[str, dict[str, Any]] = OrderedDict()
         self.statistics = {
             "leases_acquired": 0,
@@ -131,6 +132,12 @@ class CommandOwnershipStore:
             "commands_rejected": 0,
             "commissioning_selector_writes": 0,
             "commissioning_write_limit_rejections": 0,
+            "pcu_telemetry_leases_acquired": 0,
+            "pcu_telemetry_leases_renewed": 0,
+            "pcu_telemetry_leases_released": 0,
+            "pcu_telemetry_leases_expired": 0,
+            "pcu_telemetry_selector_writes": 0,
+            "pcu_telemetry_write_limit_rejections": 0,
         }
 
     def _tombstone(self, lease: CommandOwnershipLease, *, status: str,
@@ -158,6 +165,68 @@ class CommandOwnershipStore:
                 self._tombstone(lease, status="expired",
                                 detail="lease TTL elapsed before validation")
 
+    def _prune_pcu_telemetry_locked(self, now: float) -> None:
+        for channel, lease in list(self._pcu_telemetry_leases.items()):
+            if now >= lease.expires_mono:
+                self._pcu_telemetry_leases.pop(channel, None)
+                self.statistics["pcu_telemetry_leases_expired"] += 1
+                self._tombstone(lease, status="expired",
+                                detail="PCU telemetry lease TTL elapsed")
+
+    def _pcu_telemetry_primary_active_locked(
+            self, channel: str, now: float) -> CommandOwnershipLease | None:
+        primary = self._active.get(channel)
+        if primary is None or now >= primary.expires_mono or \
+                primary.mode != "autonomous_control":
+            return None
+        return primary
+
+    def _acquire_pcu_telemetry_locked(
+            self, *, channel: str, slave_id: int, device_id: str,
+            firmware: str, protocol_version: str, owner_id: str,
+            ttl_s: float, reason: str | None) -> tuple[dict[str, Any], bool]:
+        now = self.clock()
+        self._prune_locked(now)
+        self._prune_pcu_telemetry_locked(now)
+        if self._pcu_telemetry_primary_active_locked(channel, now) is None:
+            raise CommandOwnershipError(
+                "PCU telemetry selector authority requires an active "
+                "autonomous_control lease on the same channel",
+                category="pcu_telemetry_requires_autonomous_control")
+        existing = self._pcu_telemetry_leases.get(channel)
+        if existing is not None:
+            same = (
+                existing.owner_id == owner_id and
+                existing.mode == "pcu_telemetry_control" and
+                existing.matches_identity(
+                    channel=channel, slave_id=slave_id,
+                    device_id=device_id, firmware=firmware,
+                    protocol_version=protocol_version)
+            )
+            if not same:
+                raise CommandOwnershipError(
+                    f"Channel {channel} PCU telemetry selector authority is already "
+                    f"held by {existing.owner_id}",
+                    category="command_ownership_conflict")
+            existing.ttl_s = float(ttl_s)
+            existing.expires_mono = now + float(ttl_s)
+            existing.renewed_at = _iso_now(self.wall_clock)
+            if reason:
+                existing.reason = reason
+            self.statistics["pcu_telemetry_leases_renewed"] += 1
+            return existing.to_public_dict(now), True
+        lease = CommandOwnershipLease(
+            lease_id=uuid.uuid4().hex,
+            channel=channel, slave_id=slave_id, device_id=device_id,
+            firmware=firmware, protocol_version=protocol_version,
+            mode="pcu_telemetry_control", owner_id=owner_id, ttl_s=float(ttl_s),
+            acquired_mono=now, expires_mono=now + float(ttl_s),
+            acquired_at=_iso_now(self.wall_clock),
+            renewed_at=_iso_now(self.wall_clock), reason=reason)
+        self._pcu_telemetry_leases[channel] = lease
+        self.statistics["pcu_telemetry_leases_acquired"] += 1
+        return lease.to_public_dict(now), False
+
     def acquire(self, *, channel: str, slave_id: int, device_id: str,
                 firmware: str, protocol_version: str, mode: str,
                 owner_id: str, ttl_s: float = COMMAND_OWNERSHIP_DEFAULT_TTL_S,
@@ -173,6 +242,12 @@ class CommandOwnershipStore:
                 "Command ownership ttl_s is outside the bounded range",
                 category="command_ownership_invalid")
         with self._lock:
+            if mode == "pcu_telemetry_control":
+                return self._acquire_pcu_telemetry_locked(
+                    channel=channel, slave_id=slave_id,
+                    device_id=device_id, firmware=firmware,
+                    protocol_version=protocol_version, owner_id=owner_id,
+                    ttl_s=ttl, reason=reason)
             now = self.clock()
             self._prune_locked(now)
             existing = self._active.get(channel)
@@ -216,6 +291,7 @@ class CommandOwnershipStore:
         with self._lock:
             now = self.clock()
             self._prune_locked(now)
+            self._prune_pcu_telemetry_locked(now)
             if not isinstance(ownership, Mapping):
                 self.statistics["commands_rejected"] += 1
                 return ("command_ownership_required",
@@ -228,6 +304,45 @@ class CommandOwnershipStore:
                 self.statistics["commands_rejected"] += 1
                 return ("command_ownership_required",
                         "Command ownership lease identity is incomplete")
+            if mode == "pcu_telemetry_control":
+                if self._pcu_telemetry_primary_active_locked(channel, now) is None:
+                    self.statistics["commands_rejected"] += 1
+                    return ("pcu_telemetry_requires_autonomous_control",
+                            "PCU telemetry selector authority requires an active "
+                            "autonomous_control lease on the same channel")
+                active = self._pcu_telemetry_leases.get(channel)
+                if active is None:
+                    tomb = self._tombstones.get(lease_id)
+                    self.statistics["commands_rejected"] += 1
+                    if tomb is not None:
+                        if tomb.get("status") == "expired":
+                            return ("command_ownership_expired",
+                                    "PCU telemetry selector lease has expired")
+                        return ("command_ownership_revoked",
+                                "PCU telemetry selector lease was released or revoked")
+                    return ("command_ownership_missing",
+                            "No active PCU telemetry selector lease for channel")
+                if active.lease_id != lease_id:
+                    self.statistics["commands_rejected"] += 1
+                    return ("command_ownership_mismatch",
+                            "PCU telemetry selector lease_id does not match")
+                if active.owner_id != owner_id or active.mode != mode:
+                    self.statistics["commands_rejected"] += 1
+                    return ("command_ownership_mismatch",
+                            "PCU telemetry selector lease owner/mode mismatch")
+                if not active.matches_identity(
+                        channel=channel, slave_id=slave_id, device_id=device_id,
+                        firmware=firmware, protocol_version=protocol_version):
+                    self.statistics["commands_rejected"] += 1
+                    return ("command_ownership_mismatch",
+                            "PCU telemetry selector lease identity mismatch")
+                if now >= active.expires_mono:
+                    self._prune_pcu_telemetry_locked(now)
+                    self.statistics["commands_rejected"] += 1
+                    return ("command_ownership_expired",
+                            "PCU telemetry selector lease has expired")
+                self.statistics["commands_validated"] += 1
+                return None
             active = self._active.get(channel)
             if active is None:
                 tomb = self._tombstones.get(lease_id)
@@ -313,11 +428,75 @@ class CommandOwnershipStore:
             self.statistics["commands_validated"] += 1
             return None
 
+    def consume_pcu_telemetry_selector_write(
+            self, *, channel: str, lease_id: str, owner_id: str,
+            mode: str, max_writes: int = 2) -> tuple[str, str] | None:
+        """Consume one bounded selector write under dedicated telemetry authority."""
+        with self._lock:
+            now = self.clock()
+            self._prune_locked(now)
+            self._prune_pcu_telemetry_locked(now)
+            if self._pcu_telemetry_primary_active_locked(channel, now) is None:
+                self.statistics["commands_rejected"] += 1
+                return ("pcu_telemetry_requires_autonomous_control",
+                        "PCU telemetry selector authority requires an active "
+                        "autonomous_control lease on the same channel")
+            active = self._pcu_telemetry_leases.get(channel)
+            if active is None or active.lease_id != lease_id or \
+                    active.owner_id != owner_id or active.mode != mode or \
+                    mode != "pcu_telemetry_control":
+                self.statistics["commands_rejected"] += 1
+                return ("command_ownership_mismatch",
+                        "PCU telemetry selector lease does not match for write")
+            if now >= active.expires_mono:
+                self._prune_pcu_telemetry_locked(now)
+                self.statistics["commands_rejected"] += 1
+                return ("command_ownership_expired",
+                        "PCU telemetry selector lease has expired")
+            if active.commissioning_selector_write_count >= int(max_writes):
+                self.statistics["pcu_telemetry_write_limit_rejections"] += 1
+                self.statistics["commands_rejected"] += 1
+                return ("pcu_telemetry_write_limit_exceeded",
+                        "At most two selector writes are permitted per "
+                        "PCU telemetry authority lease")
+            active.commissioning_selector_write_count += 1
+            self.statistics["pcu_telemetry_selector_writes"] += 1
+            self.statistics["commands_validated"] += 1
+            return None
+
     def release(self, *, channel: str, lease_id: str, owner_id: str,
                 mode: str, reason: str | None = None) -> dict[str, Any]:
         with self._lock:
             now = self.clock()
             self._prune_locked(now)
+            self._prune_pcu_telemetry_locked(now)
+            if mode == "pcu_telemetry_control":
+                active = self._pcu_telemetry_leases.get(channel)
+                if active is None:
+                    tomb = self._tombstones.get(lease_id)
+                    if tomb is not None and tomb.get("owner_id") == owner_id and \
+                            tomb.get("mode") == mode:
+                        return {
+                            "lease_id": lease_id, "channel": channel,
+                            "mode": mode, "owner_id": owner_id,
+                            "released": True, "already_inactive": True,
+                            "active": False, "remaining_s": 0.0,
+                        }
+                    raise CommandOwnershipError(
+                        "No active PCU telemetry selector lease to release",
+                        category="command_ownership_missing")
+                if active.lease_id != lease_id or active.owner_id != owner_id:
+                    raise CommandOwnershipError(
+                        "PCU telemetry selector release does not match the active lease",
+                        category="command_ownership_mismatch")
+                self._pcu_telemetry_leases.pop(channel, None)
+                self.statistics["pcu_telemetry_leases_released"] += 1
+                self._tombstone(active, status="released", detail=reason)
+                return {
+                    **active.to_public_dict(now),
+                    "released": True, "revoked": False, "active": False,
+                    "remaining_s": 0.0,
+                }
             active = self._active.get(channel)
             if active is None:
                 tomb = self._tombstones.get(lease_id)
@@ -390,8 +569,11 @@ class CommandOwnershipStore:
         with self._lock:
             current = self.clock() if now is None else float(now)
             self._prune_locked(current)
+            self._prune_pcu_telemetry_locked(current)
             active = [lease.to_public_dict(current)
                       for lease in self._active.values()]
+            pcu_telemetry = [lease.to_public_dict(current)
+                             for lease in self._pcu_telemetry_leases.values()]
             return {
                 "ownership_enforced": True,
                 "normal_reads_require_ownership": False,
@@ -399,6 +581,10 @@ class CommandOwnershipStore:
                 "active_leases": active,
                 "active": {lease.channel: lease.to_public_dict(current)
                            for lease in self._active.values()},
+                "pcu_telemetry_leases": pcu_telemetry,
+                "pcu_telemetry_active": {
+                    lease.channel: lease.to_public_dict(current)
+                    for lease in self._pcu_telemetry_leases.values()},
                 "statistics": dict(self.statistics),
                 "tombstone_count": len(self._tombstones),
                 "physical_transmission": False,

@@ -184,6 +184,7 @@ def create_gateway_app(config: GatewayConfig, *, token: str | None = None,
                        command_token: str | None = None,
                        autonomous_command_token: str | None = None,
                        commissioning_command_token: str | None = None,
+                       pcu_telemetry_command_token: str | None = None,
                        channel_manager: GatewayChannelManager | None = None,
                        serial_factories: dict | None = None,
                        ownership_store: CommandOwnershipStore | None = None
@@ -197,6 +198,7 @@ def create_gateway_app(config: GatewayConfig, *, token: str | None = None,
     resolved_command_token = None
     resolved_autonomous_token = None
     resolved_commissioning_token = None
+    resolved_pcu_telemetry_token = None
     if command_config is not None:
         resolved_command_token = (command_token if command_token is not None
                                   else load_gateway_token(command_config.token_file))
@@ -251,7 +253,34 @@ def create_gateway_app(config: GatewayConfig, *, token: str | None = None,
             raise GatewayConfigurationError(
                 "commissioning_command_token requires "
                 "command.commissioning_token_file configuration")
-    elif autonomous_command_token is not None or commissioning_command_token is not None:
+        pcu_telemetry_file = getattr(
+            command_config, "pcu_telemetry_token_file", None)
+        if pcu_telemetry_file is not None:
+            resolved_pcu_telemetry_token = (
+                pcu_telemetry_command_token
+                if pcu_telemetry_command_token is not None
+                else load_gateway_token(pcu_telemetry_file))
+            if not isinstance(resolved_pcu_telemetry_token, str) or \
+                    not resolved_pcu_telemetry_token:
+                raise GatewayConfigurationError(
+                    "Gateway PCU telemetry command token must be non-empty")
+            for label, other in (
+                    ("read", auth_token),
+                    ("manual command", resolved_command_token),
+                    ("autonomous command", resolved_autonomous_token),
+                    ("commissioning command", resolved_commissioning_token)):
+                if other is not None and hmac.compare_digest(
+                        resolved_pcu_telemetry_token, other):
+                    raise GatewayConfigurationError(
+                        "Gateway PCU telemetry command token must be distinct "
+                        f"from the {label} token")
+        elif pcu_telemetry_command_token is not None:
+            raise GatewayConfigurationError(
+                "pcu_telemetry_command_token requires "
+                "command.pcu_telemetry_token_file configuration")
+    elif (autonomous_command_token is not None or
+          commissioning_command_token is not None or
+          pcu_telemetry_command_token is not None):
         raise GatewayConfigurationError(
             "command token requires gateway command configuration")
     gateway_session_id = __import__("uuid").uuid4().hex
@@ -357,6 +386,12 @@ def create_gateway_app(config: GatewayConfig, *, token: str | None = None,
                 matched = None
             else:
                 matched = "commissioning_control"
+        if resolved_pcu_telemetry_token and hmac.compare_digest(
+                supplied, resolved_pcu_telemetry_token):
+            if matched is not None:
+                matched = None
+            else:
+                matched = "pcu_telemetry_control"
         if matched is None:
             _LOGGER.warning(
                 "event=gateway_command_auth_failure remote=%s", request.remote)
@@ -580,6 +615,13 @@ def create_gateway_app(config: GatewayConfig, *, token: str | None = None,
                             return rejected
                         if rule is not None and rule.kind == "pcu_selector":
                             ownership = request_payload["ownership"]
+                            if credential_mode == "pcu_telemetry_control":
+                                return command_ownership.consume_pcu_telemetry_selector_write(
+                                    channel=request_payload["channel"],
+                                    lease_id=ownership["lease_id"],
+                                    owner_id=ownership["owner_id"],
+                                    mode=credential_mode,
+                                    max_writes=2)
                             return command_ownership.consume_commissioning_selector_write(
                                 channel=request_payload["channel"],
                                 lease_id=ownership["lease_id"],
@@ -1266,6 +1308,17 @@ def create_gateway_app(config: GatewayConfig, *, token: str | None = None,
                                for rule in command_config.rules_for_credential(
                                    "commissioning_control")]
                               if resolved_commissioning_token is not None else []),
+                    "max_selector_writes_per_lease": 2,
+                },
+                "pcu_telemetry": {
+                    "configured": resolved_pcu_telemetry_token is not None,
+                    "mode": ("pcu_telemetry_control"
+                             if resolved_pcu_telemetry_token is not None else None),
+                    "rules": ([rule.to_public_dict()
+                               for rule in command_config.rules_for_credential(
+                                   "pcu_telemetry_control")]
+                              if resolved_pcu_telemetry_token is not None else []),
+                    "requires_active_autonomous_control_lease": True,
                     "max_selector_writes_per_lease": 2,
                 },
                 "registry": command_registry.snapshot(),

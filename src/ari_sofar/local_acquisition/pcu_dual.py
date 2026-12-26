@@ -1,0 +1,1407 @@
+"""Optional automatic dual-PCU telemetry scheduler (disabled by default).
+
+This module prepares, but does not deploy or enable, periodic PCU 1 / PCU 2
+selection inside the existing exclusive local acquisition owner.  It performs
+no I/O by itself: the owner supplies reads through its existing transport and
+an explicitly injected dedicated selector authority performs the exact FC16
+writes.  The scheduler advances at most one action per owner cycle so
+essential acquisition, protection reads and autonomous EMS control retain
+priority.
+
+The selector journal is durable and written before every target/restoration
+write.  Any uncertain/failed restoration leaves the obligation pending and
+blocks further automatic selector writes until selector 1 and the original
+PCU 1 serial identity are verified.
+"""
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import threading
+import time
+from typing import Any, Mapping
+
+from ..measurements import BlockResult
+from .pcu_investigation import (
+    PCU_ELECTRICAL_ADDRESS, PCU_ELECTRICAL_COUNT,
+    PCU_IDENTITY_ADDRESS, PCU_IDENTITY_COUNT,
+    PCU_POPULATION_ADDRESS, PCU_POPULATION_COUNT,
+    PCU_SELECTOR_ADDRESS, PCU_SELECTOR_COUNT,
+    PCU_STATE_TEMPERATURE_ADDRESS, PCU_STATE_TEMPERATURE_COUNT,
+    decode_pcu_electrical, decode_pcu_identity,
+    decode_pcu_state_temperature,
+)
+
+PCU_DUAL_CONTRACT = "ari_sofar_pcu_dual_acquisition_v1"
+PCU_DUAL_JOURNAL_CONTRACT = "ari_sofar_pcu_dual_restoration_journal_v1"
+DEFAULT_PCU1_INTERVAL_S = 30.0
+DEFAULT_PCU2_INTERVAL_S = 60.0
+DEFAULT_ENERGY_MAX_GAP_S = 65.0
+DEFAULT_MAX_CONSECUTIVE_FAILURES = 3
+DEFAULT_MAX_BACKOFF_S = 300.0
+DEFAULT_MAX_RESTORE_ATTEMPTS = 1
+
+
+def _utc(value: datetime) -> datetime:
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc)
+
+
+def _iso(value: datetime) -> str:
+    return _utc(value).isoformat()
+
+
+def _parse_ts(value: Any) -> datetime | None:
+    if value in (None, ""):
+        return None
+    if isinstance(value, datetime):
+        return _utc(value)
+    try:
+        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return _utc(parsed)
+
+
+def _read_payload(result: Any, error: BaseException | None,
+                  request_started_at: datetime,
+                  response_received_at: datetime,
+                  latency_ms: float | None) -> dict[str, Any]:
+    if error is not None:
+        return {
+            "outcome": "communication_error",
+            "raw_words": None,
+            "error": f"{type(error).__name__}: {error}",
+            "error_category": getattr(error, "category", None) or
+            "communication_error",
+            "request_started_at": request_started_at,
+            "response_received_at": response_received_at,
+            "latency_ms": latency_ms,
+        }
+    if isinstance(result, BlockResult):
+        return {
+            "outcome": result.outcome,
+            "raw_words": list(result.raw) if result.raw is not None else None,
+            "error": result.error,
+            "error_category": result.error_category,
+            "request_started_at": _utc(result.request_started_at)
+            if result.request_started_at else request_started_at,
+            "response_received_at": _utc(result.response_received_at)
+            if result.response_received_at else response_received_at,
+            "latency_ms": result.latency_ms,
+        }
+    if isinstance(result, Mapping):
+        raw = result.get("raw_words", result.get("raw"))
+        outcome = result.get("outcome") or (
+            "success" if raw is not None and
+            result.get("request_status") in (None, "success") else
+            "communication_error")
+        return {
+            "outcome": outcome,
+            "raw_words": list(raw) if isinstance(raw, (list, tuple)) else None,
+            "error": result.get("error", result.get("error_message")),
+            "error_category": result.get("error_category"),
+            "request_started_at": _parse_ts(result.get("request_started_at")) or
+            request_started_at,
+            "response_received_at": _parse_ts(result.get("response_received_at")) or
+            response_received_at,
+            "latency_ms": result.get("latency_ms", latency_ms),
+        }
+    if isinstance(result, (list, tuple)):
+        return {
+            "outcome": "success",
+            "raw_words": [int(word) for word in result],
+            "error": None, "error_category": None,
+            "request_started_at": request_started_at,
+            "response_received_at": response_received_at,
+            "latency_ms": latency_ms,
+        }
+    return {
+        "outcome": "invalid_response",
+        "raw_words": None,
+        "error": f"unsupported read result {type(result).__name__}",
+        "error_category": "invalid_response",
+        "request_started_at": request_started_at,
+        "response_received_at": response_received_at,
+        "latency_ms": latency_ms,
+    }
+
+
+def _write_payload(result: Any, error: BaseException | None,
+                   request_started_at: datetime,
+                   response_received_at: datetime,
+                   latency_ms: float | None) -> dict[str, Any]:
+    if error is not None:
+        serial_attempted = getattr(error, "serial_write_attempted", None)
+        category = (getattr(error, "category", None) or
+                    getattr(error, "gateway_error_category", None) or
+                    ("communication_error" if isinstance(error, TimeoutError)
+                     else "write_error"))
+        definitely_not = bool(serial_attempted is False)
+        return {
+            "success": False,
+            "outcome": "write_failed",
+            "write_acknowledged": False,
+            "outcome_unknown": not definitely_not,
+            "serial_write_attempted": serial_attempted,
+            "error": f"{type(error).__name__}: {error}",
+            "error_category": category,
+            "request_started_at": request_started_at,
+            "response_received_at": response_received_at,
+            "latency_ms": latency_ms,
+        }
+    if isinstance(result, Mapping):
+        success = (result.get("request_status") in (None, "success") and
+                   result.get("write_acknowledged") is not False and
+                   result.get("outcome") not in (
+                       "write_failed", "not_transmitted",
+                       "unknown_execution_outcome", "readback_failed"))
+        return {
+            "success": bool(success),
+            "outcome": result.get("outcome") or (
+                "write_acknowledged" if success else "write_failed"),
+            "write_acknowledged": bool(result.get("write_acknowledged", success)),
+            "outcome_unknown": bool(result.get(
+                "outcome_unknown", not success)),
+            "serial_write_attempted": result.get(
+                "serial_transmission", result.get("physical_transmission")),
+            "readback_raw_words": result.get("readback_raw_words"),
+            "readback_match": result.get("readback_match"),
+            "error": result.get("error_message", result.get("error")),
+            "error_category": result.get("error_category"),
+            "request_started_at": _parse_ts(result.get("request_started_at")) or
+            request_started_at,
+            "response_received_at": _parse_ts(result.get("response_received_at")) or
+            response_received_at,
+            "latency_ms": result.get("latency_ms", latency_ms),
+        }
+    return {
+        "success": True,
+        "outcome": "write_acknowledged",
+        "write_acknowledged": True,
+        "outcome_unknown": False,
+        "serial_write_attempted": True,
+        "readback_raw_words": None,
+        "readback_match": None,
+        "error": None,
+        "error_category": None,
+        "request_started_at": request_started_at,
+        "response_received_at": response_received_at,
+        "latency_ms": latency_ms,
+    }
+
+
+class PcuDualRestorationJournal:
+    """Atomic checksummed durable selector-restoration obligation journal."""
+
+    def __init__(self, path: str | Path,
+                 wall_clock=lambda: datetime.now(timezone.utc)):
+        self.path = Path(path).expanduser()
+        self.wall_clock = wall_clock
+        self._lock = threading.RLock()
+
+    @staticmethod
+    def _checksum(record: Mapping[str, Any]) -> str:
+        payload = {key: value for key, value in record.items() if key != "sha256"}
+        encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+    def load(self) -> dict[str, Any] | None:
+        with self._lock:
+            if not self.path.exists():
+                return None
+            try:
+                raw = self.path.read_text(encoding="utf-8")
+                record = json.loads(raw)
+            except (OSError, UnicodeDecodeError, ValueError) as exc:
+                raise ValueError(f"PCU dual restoration journal unreadable: {exc}") from exc
+            if not isinstance(record, dict) or \
+                    record.get("contract") != PCU_DUAL_JOURNAL_CONTRACT or \
+                    record.get("sha256") != self._checksum(record):
+                raise ValueError("PCU dual restoration journal checksum/integrity failed")
+            return record
+
+    def _save(self, record: dict[str, Any]) -> dict[str, Any]:
+        with self._lock:
+            self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            body = dict(record)
+            body["contract"] = PCU_DUAL_JOURNAL_CONTRACT
+            body["updated_at"] = _iso(_utc(self.wall_clock()))
+            body["sha256"] = self._checksum(body)
+            data = json.dumps(body, indent=2, sort_keys=True) + "\n"
+            tmp = self.path.with_name(self.path.name + f".tmp-{os.getpid()}")
+            fd = os.open(tmp, os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o600)
+            try:
+                os.write(fd, data.encode("utf-8"))
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            os.replace(tmp, self.path)
+            try:
+                os.chmod(self.path, 0o600)
+                dir_fd = os.open(self.path.parent, os.O_RDONLY)
+                try:
+                    os.fsync(dir_fd)
+                finally:
+                    os.close(dir_fd)
+            except OSError:
+                pass
+            return body
+
+    def begin(self, *, transaction_id: str,
+              original_identity_raw_words: list[int]) -> dict[str, Any]:
+        now = _iso(_utc(self.wall_clock()))
+        record = {
+            "transaction_id": transaction_id,
+            "status": "target_reserved",
+            "restoration_required": True,
+            "restoration_verified": False,
+            "target_selector": 2,
+            "original_selector": 1,
+            "original_pcu1_identity_raw_words":
+                [int(word) for word in original_identity_raw_words],
+            "restore_attempts": 0,
+            "max_restore_attempts": DEFAULT_MAX_RESTORE_ATTEMPTS,
+            "started_at": now,
+            "completed_at": None,
+            "last_error": None,
+        }
+        return self._save(record)
+
+    def reserve_restore(self, transaction_id: str) -> dict[str, Any]:
+        with self._lock:
+            record = self.load()
+            if record is None or record.get("transaction_id") != transaction_id:
+                raise ValueError("PCU dual journal transaction mismatch")
+            attempts = int(record.get("restore_attempts") or 0)
+            if attempts >= int(record.get("max_restore_attempts") or
+                               DEFAULT_MAX_RESTORE_ATTEMPTS):
+                raise ValueError("PCU dual journal restore attempt budget exhausted")
+            record["restore_attempts"] = attempts + 1
+            record["status"] = "restore_reserved"
+            return self._save(record)
+
+    def refund_restore(self, transaction_id: str,
+                       reason: str | None = None) -> dict[str, Any]:
+        """Refund a restore-attempt reservation proven not transmitted.
+
+        Only a definite pre-transmission refusal may call this; uncertain or
+        serial-attempted write outcomes retain the consumed attempt and follow
+        the normal verification/failure path.
+        """
+        with self._lock:
+            record = self.load()
+            if record is None or record.get("transaction_id") != transaction_id:
+                raise ValueError("PCU dual journal transaction mismatch")
+            attempts = int(record.get("restore_attempts") or 0)
+            if attempts > 0:
+                record["restore_attempts"] = attempts - 1
+            record["status"] = "restore_deferred"
+            record["restoration_required"] = True
+            record["restoration_verified"] = False
+            record["last_error"] = reason
+            return self._save(record)
+
+    def complete(self, transaction_id: str, *,
+                 restoration_verified: bool,
+                 last_error: str | None = None) -> dict[str, Any]:
+        with self._lock:
+            record = self.load()
+            if record is None or record.get("transaction_id") != transaction_id:
+                raise ValueError("PCU dual journal transaction mismatch")
+            record["status"] = ("completed" if restoration_verified
+                                else "restoration_failed")
+            record["restoration_required"] = not restoration_verified
+            record["restoration_verified"] = bool(restoration_verified)
+            record["last_error"] = last_error
+            record["completed_at"] = _iso(_utc(self.wall_clock()))
+            return self._save(record)
+
+    def mark_failure(self, transaction_id: str,
+                     reason: str) -> dict[str, Any]:
+        with self._lock:
+            record = self.load()
+            if record is None or record.get("transaction_id") != transaction_id:
+                raise ValueError("PCU dual journal transaction mismatch")
+            record["status"] = "restoration_failed"
+            record["restoration_required"] = True
+            record["restoration_verified"] = False
+            record["last_error"] = reason
+            return self._save(record)
+
+
+class PcuDualScheduler:
+    """One-action-per-cycle automatic PCU 1 / PCU 2 state machine."""
+
+    def __init__(self, config, *, journal: PcuDualRestorationJournal | None = None,
+                 clock=time.monotonic,
+                 wall_clock=lambda: datetime.now(timezone.utc),
+                 poll_interval_s: float = 1.0):
+        if not config.enabled:
+            raise ValueError("PcuDualScheduler requires pcu_dual.enabled=true")
+        self.config = config
+        self.clock = clock
+        self.wall_clock = wall_clock
+        self.poll_interval_s = float(poll_interval_s)
+        self.journal = journal or PcuDualRestorationJournal(
+            config.journal_file, wall_clock=wall_clock)
+        self._lock = threading.RLock()
+        self._started_mono = float(clock())
+        self._next_pcu1_due = 0.0
+        self._next_pcu2_due = 0.0
+        self._phase = "idle"
+        self._step = 0
+        self._step_index = 0
+        self._transaction_id: str | None = None
+        self._capture: dict[str, Any] = {}
+        self._recovery_origin: str | None = None
+        self._blocked_reason: str | None = None
+        self._journal_record: dict[str, Any] | None = None
+        self._restoration_required = False
+        self._restoration_verified = False
+        self._selector_writes_attempted = 0
+        self._selector_writes_acknowledged = 0
+        self._pcu1_capture_count = 0
+        self._pcu2_capture_count = 0
+        self._pcu1_failures_consecutive = 0
+        self._pcu2_failures_consecutive = 0
+        self._pcu1_failures_total = 0
+        self._pcu2_failures_total = 0
+        self._pcu1_identity_raw: list[int] | None = None
+        self._pcu1_serial: str | None = None
+        self._pcu2_identity_raw: list[int] | None = None
+        self._pcu2_serial: str | None = None
+        self.modules: dict[str, dict[str, Any]] = {
+            "1": {
+                "module": 1, "status": "unavailable", "fresh": False,
+                "serial_ascii": None, "identity_raw_words": None,
+                "captured_at": None, "last_success_mono": None,
+                "data": None, "raw_blocks": {},
+                "consecutive_failures": 0, "last_error": None,
+                "capture_count": 0,
+            },
+            "2": {
+                "module": 2, "status": "unavailable", "fresh": False,
+                "serial_ascii": None, "identity_raw_words": None,
+                "captured_at": None, "last_success_mono": None,
+                "data": None, "raw_blocks": {},
+                "consecutive_failures": 0, "last_error": None,
+                "capture_count": 0,
+            },
+        }
+        # A process/scheduler restart is a missing-sample boundary: break
+        # persisted per-module energy continuity instead of integrating across
+        # downtime.  The owner drains these invalid events at startup.
+        self._energy_events: list[dict[str, Any]] = [
+            {
+                "module": module, "valid": False,
+                "power_w": None,
+                "captured_at": _iso(_utc(self.wall_clock())),
+                "max_gap_s": self.config.energy_max_gap_s,
+                "reason": "scheduler_start_continuity_reset",
+            }
+            for module in (1, 2)
+        ]
+        self._last_actions: list[dict[str, Any]] = []
+        self._next_recover_due_mono = 0.0
+        self._recover_read_failures = 0
+        self._recover_write_failures = 0
+        self._load_initial_journal()
+
+    def _load_initial_journal(self) -> None:
+        try:
+            record = self.journal.load()
+        except ValueError as exc:
+            self._blocked_reason = "restoration_journal_invalid"
+            self._restoration_required = True
+            self._journal_error = str(exc)
+            return
+        self._journal_record = record
+        if not record:
+            return
+        self._restoration_required = bool(record.get("restoration_required"))
+        self._restoration_verified = bool(record.get("restoration_verified"))
+        if self._restoration_required:
+            self._transaction_id = record.get("transaction_id")
+            self._phase = "recover"
+            self._recovery_origin = "restart"
+            self._step = 0
+            original = record.get("original_pcu1_identity_raw_words")
+            if isinstance(original, list):
+                self._pcu1_identity_raw = [int(word) for word in original]
+                decoded = decode_pcu_identity(self._pcu1_identity_raw)
+                self._pcu1_serial = decoded.get("serial_ascii")
+        elif record.get("status") not in (None, "completed"):
+            self._blocked_reason = "restoration_journal_unexpected_state"
+
+    # -- fresh/backoff helpers ------------------------------------------------
+    def _fresh_window_s(self, interval_s: float) -> float:
+        # Same conservative 2x cadence + one poll margin used by existing PCU
+        # block freshness, applied independently per module.
+        return float(interval_s) * 2.0 + self.poll_interval_s
+
+    def _backoff_delay(self, interval_s: float, failures: int) -> float:
+        if failures <= 1:
+            return float(interval_s)
+        max_exponent = max(0, int(self.config.max_consecutive_failures) - 1)
+        exponent = min(int(failures) - 1, max_exponent)
+        return min(float(interval_s) * (2 ** exponent),
+                   float(self.config.max_backoff_s))
+
+    def _schedule_after_failure(self, module: int, now_mono: float) -> None:
+        if module == 1:
+            self._pcu1_failures_consecutive += 1
+            self._pcu1_failures_total += 1
+            delay = self._backoff_delay(
+                self.config.pcu1_interval_s, self._pcu1_failures_consecutive)
+            self._next_pcu1_due = now_mono + delay
+        else:
+            self._pcu2_failures_consecutive += 1
+            self._pcu2_failures_total += 1
+            delay = self._backoff_delay(
+                self.config.pcu2_interval_s, self._pcu2_failures_consecutive)
+            self._next_pcu2_due = now_mono + delay
+
+    def _schedule_after_success(self, module: int, now_mono: float) -> None:
+        # Cadence is anchored at capture start (set when capture begins), not
+        # at completion, so a multi-cycle transaction does not stretch the
+        # effective interval beyond the configured 30 s / 60 s cadence.
+        if module == 1:
+            self._pcu1_failures_consecutive = 0
+        else:
+            self._pcu2_failures_consecutive = 0
+
+    def _record_module_failure(self, module: int, reason: str,
+                               captured_at: datetime | None = None) -> None:
+        key = str(module)
+        state = self.modules[key]
+        state["consecutive_failures"] = int(state["consecutive_failures"]) + 1
+        state["last_error"] = reason
+        state["status"] = "stale"
+        state["fresh"] = False
+        self._energy_events.append({
+            "module": module, "valid": False, "power_w": None,
+            "captured_at": _iso(captured_at or _utc(self.wall_clock())),
+            "max_gap_s": self.config.energy_max_gap_s,
+            "reason": reason,
+        })
+
+    def _record_module_success(self, module: int, *, identity_raw: list[int],
+                               identity: Mapping[str, Any],
+                               state_temperature_raw: list[int],
+                               state_temperature: Mapping[str, Any],
+                               electrical_raw: list[int],
+                               electrical: Mapping[str, Any],
+                               captured_at: datetime,
+                               raw_blocks: Mapping[str, Any]) -> None:
+        key = str(module)
+        state = self.modules[key]
+        state.update({
+            "status": "live",
+            "fresh": True,
+            "serial_ascii": identity.get("serial_ascii"),
+            "identity_raw_words": list(identity_raw),
+            "captured_at": _iso(captured_at),
+            "last_success_mono": float(self.clock()),
+            "raw_blocks": dict(raw_blocks),
+            "data": {
+                "identity": dict(identity),
+                "state_temperature": dict(state_temperature),
+                "electrical": dict(electrical),
+                "calculated_lv_vi_w": (
+                    round(float(electrical["lv_voltage_v"]) *
+                          float(electrical["lv_current_a"]), 4)
+                    if electrical.get("lv_voltage_v") is not None and
+                    electrical.get("lv_current_a") is not None else None),
+            },
+            "consecutive_failures": 0,
+            "last_error": None,
+            "capture_count": int(state["capture_count"]) + 1,
+        })
+        if module == 1:
+            self._pcu1_identity_raw = list(identity_raw)
+            self._pcu1_serial = identity.get("serial_ascii")
+            self._pcu1_capture_count += 1
+        else:
+            self._pcu2_identity_raw = list(identity_raw)
+            self._pcu2_serial = identity.get("serial_ascii")
+            self._pcu2_capture_count += 1
+        self._energy_events.append({
+            "module": module, "valid": True,
+            "power_w": electrical.get("lv_power_w"),
+            "captured_at": _iso(captured_at),
+            "max_gap_s": self.config.energy_max_gap_s,
+            "reason": None,
+        })
+
+    # -- journal helpers ------------------------------------------------------
+    def _begin_restoration_obligation(self, transaction_id: str) -> None:
+        if not self._pcu1_identity_raw:
+            raise ValueError("PCU 1 identity is required before selector write")
+        record = self.journal.begin(
+            transaction_id=transaction_id,
+            original_identity_raw_words=self._pcu1_identity_raw)
+        self._journal_record = record
+        self._transaction_id = transaction_id
+        self._restoration_required = True
+        self._restoration_verified = False
+
+    def _reserve_restore(self) -> None:
+        record = self.journal.reserve_restore(self._transaction_id or "")
+        self._journal_record = record
+        self._restoration_required = True
+        self._restoration_verified = False
+
+    def _complete_restoration(self, *, verified: bool,
+                              reason: str | None = None) -> None:
+        if not self._transaction_id:
+            return
+        record = self.journal.complete(
+            self._transaction_id, restoration_verified=verified,
+            last_error=reason)
+        self._journal_record = record
+        self._restoration_required = not verified
+        self._restoration_verified = verified
+        if not verified:
+            self._blocked_reason = "restoration_failed"
+
+    # -- action construction --------------------------------------------------
+    def _action(self, name: str, operation: str, *,
+                address: int | None = None, quantity: int | None = None,
+                value: int | None = None) -> dict[str, Any]:
+        self._step_index += 1
+        action = {
+            "step_index": self._step_index,
+            "name": name,
+            "operation": operation,
+            "request_id": f"{self._transaction_id or 'pcu-dual'}-{name}-{self._step_index}",
+        }
+        if operation == "fc03_read":
+            action["address"] = int(address or 0)
+            action["quantity"] = int(quantity or 0)
+        else:
+            action["address"] = PCU_SELECTOR_ADDRESS
+            action["quantity"] = 1
+            action["function_code"] = 16
+            action["words"] = [int(value if value is not None else 0)]
+        return action
+
+    def next_action(self, now_mono: float | None = None) -> dict[str, Any] | None:
+        with self._lock:
+            now = float(self.clock() if now_mono is None else now_mono)
+            self._refresh_freshness(now)
+            if self._blocked_reason is not None:
+                return None
+            if self._phase == "recover":
+                if now < self._next_recover_due_mono:
+                    return None
+                return self._next_recover_action()
+            if self._phase == "pcu1":
+                return self._next_pcu1_action()
+            if self._phase == "pcu2":
+                return self._next_pcu2_action()
+            pcu1_due = now >= self._next_pcu1_due
+            pcu2_due = now >= self._next_pcu2_due
+            if pcu2_due and not self._pcu1_identity_raw:
+                pcu1_due = True
+                pcu2_due = False
+            if pcu1_due and pcu2_due:
+                if self._next_pcu1_due <= self._next_pcu2_due:
+                    pcu2_due = False
+                else:
+                    pcu1_due = False
+            if pcu1_due:
+                self._transaction_id = (
+                    f"pcu-dual-{int(time.time() * 1000)}-{id(self) & 0xffff:x}")
+                self._next_pcu1_due = now + self.config.pcu1_interval_s
+                self._phase = "pcu1"
+                self._step = 0
+                self._capture = {
+                    "started_mono": now,
+                    "started_at": _utc(self.wall_clock()),
+                    "blocks": {},
+                    "values": {},
+                    "errors": [],
+                }
+                return self._next_pcu1_action()
+            if pcu2_due:
+                self._transaction_id = (
+                    f"pcu-dual-{int(time.time() * 1000)}-{id(self) & 0xffff:x}")
+                self._next_pcu2_due = now + self.config.pcu2_interval_s
+                self._phase = "pcu2"
+                self._step = 0
+                self._capture = {
+                    "started_mono": now,
+                    "started_at": _utc(self.wall_clock()),
+                    "blocks": {},
+                    "values": {},
+                    "errors": [],
+                    "target_write_attempted": False,
+                    "target_write_ok": False,
+                    "restoration_path": False,
+                }
+                return self._next_pcu2_action()
+            return None
+
+    def _next_pcu1_action(self) -> dict[str, Any]:
+        if self._step == 0:
+            return self._action("selector_before", "fc03_read",
+                                address=PCU_SELECTOR_ADDRESS,
+                                quantity=PCU_SELECTOR_COUNT)
+        if self._step == 1:
+            return self._action("population", "fc03_read",
+                                address=PCU_POPULATION_ADDRESS,
+                                quantity=PCU_POPULATION_COUNT)
+        if self._step == 2:
+            return self._action("identity", "fc03_read",
+                                address=PCU_IDENTITY_ADDRESS,
+                                quantity=PCU_IDENTITY_COUNT)
+        if self._step == 3:
+            return self._action("state_temperature", "fc03_read",
+                                address=PCU_STATE_TEMPERATURE_ADDRESS,
+                                quantity=PCU_STATE_TEMPERATURE_COUNT)
+        if self._step == 4:
+            return self._action("electrical", "fc03_read",
+                                address=PCU_ELECTRICAL_ADDRESS,
+                                quantity=PCU_ELECTRICAL_COUNT)
+        if self._step == 5:
+            return self._action("selector_after", "fc03_read",
+                                address=PCU_SELECTOR_ADDRESS,
+                                quantity=PCU_SELECTOR_COUNT)
+        self._finish_pcu1_failure("pcu1_action_exhausted")
+        return None
+
+    def _next_pcu2_action(self) -> dict[str, Any]:
+        if self._step == 0:
+            return self._action("selector_before", "fc03_read",
+                                address=PCU_SELECTOR_ADDRESS,
+                                quantity=PCU_SELECTOR_COUNT)
+        if self._step == 1:
+            return self._action("population", "fc03_read",
+                                address=PCU_POPULATION_ADDRESS,
+                                quantity=PCU_POPULATION_COUNT)
+        if self._step == 2:
+            return self._action("identity_original", "fc03_read",
+                                address=PCU_IDENTITY_ADDRESS,
+                                quantity=PCU_IDENTITY_COUNT)
+        if self._step == 3:
+            return self._action("selector_before_write", "fc03_read",
+                                address=PCU_SELECTOR_ADDRESS,
+                                quantity=PCU_SELECTOR_COUNT)
+        if self._step == 4:
+            return self._action("select_pcu2", "fc16_write", value=2)
+        if self._step == 5:
+            return self._action("selector_after_select", "fc03_read",
+                                address=PCU_SELECTOR_ADDRESS,
+                                quantity=PCU_SELECTOR_COUNT)
+        if self._step == 6:
+            return self._action("identity_pcu2", "fc03_read",
+                                address=PCU_IDENTITY_ADDRESS,
+                                quantity=PCU_IDENTITY_COUNT)
+        if self._step == 7:
+            return self._action("state_temperature_pcu2", "fc03_read",
+                                address=PCU_STATE_TEMPERATURE_ADDRESS,
+                                quantity=PCU_STATE_TEMPERATURE_COUNT)
+        if self._step == 8:
+            return self._action("electrical_pcu2", "fc03_read",
+                                address=PCU_ELECTRICAL_ADDRESS,
+                                quantity=PCU_ELECTRICAL_COUNT)
+        if self._step == 9:
+            return self._action("selector_before_restore", "fc03_read",
+                                address=PCU_SELECTOR_ADDRESS,
+                                quantity=PCU_SELECTOR_COUNT)
+        if self._step == 10:
+            return self._action("restore_pcu1", "fc16_write", value=1)
+        if self._step == 11:
+            return self._action("selector_after_restore", "fc03_read",
+                                address=PCU_SELECTOR_ADDRESS,
+                                quantity=PCU_SELECTOR_COUNT)
+        if self._step == 12:
+            return self._action("identity_after_restore", "fc03_read",
+                                address=PCU_IDENTITY_ADDRESS,
+                                quantity=PCU_IDENTITY_COUNT)
+        self._fail_pcu2_and_restore("pcu2_action_exhausted")
+        return None
+
+    def _next_recover_action(self) -> dict[str, Any]:
+        if self._step == 0:
+            return self._action("recover_selector", "fc03_read",
+                                address=PCU_SELECTOR_ADDRESS,
+                                quantity=PCU_SELECTOR_COUNT)
+        if self._step == 1:
+            return self._action("recover_restore_write", "fc16_write", value=1)
+        if self._step == 2:
+            return self._action("recover_selector_after_restore", "fc03_read",
+                                address=PCU_SELECTOR_ADDRESS,
+                                quantity=PCU_SELECTOR_COUNT)
+        if self._step == 3:
+            return self._action("recover_identity_after_restore", "fc03_read",
+                                address=PCU_IDENTITY_ADDRESS,
+                                quantity=PCU_IDENTITY_COUNT)
+        if self._step == 4:
+            return self._action("recover_identity", "fc03_read",
+                                address=PCU_IDENTITY_ADDRESS,
+                                quantity=PCU_IDENTITY_COUNT)
+        self._blocked_reason = "restoration_failed"
+        self._restoration_required = True
+        return None
+
+    def prepare_action(self, action: Mapping[str, Any]) -> None:
+        """Persist the durable obligation immediately before selector writes."""
+        with self._lock:
+            if action.get("operation") != "fc16_write":
+                return
+            words = list(action.get("words") or [])
+            if len(words) != 1 or words[0] not in (1, 2):
+                raise ValueError("automatic PCU selector write must be 1 or 2")
+            name = action.get("name")
+            if name == "select_pcu2":
+                self._begin_restoration_obligation(str(self._transaction_id))
+            elif name in ("restore_pcu1", "recover_restore_write"):
+                self._reserve_restore()
+            else:
+                raise ValueError(f"unexpected automatic selector action {name!r}")
+
+    # -- result application ---------------------------------------------------
+    def apply_result(self, action: Mapping[str, Any], *, result: Any = None,
+                     error: BaseException | None = None,
+                     request_started_at: datetime | None = None,
+                     response_received_at: datetime | None = None,
+                     latency_ms: float | None = None) -> None:
+        with self._lock:
+            now_mono = float(self.clock())
+            wall = _utc(self.wall_clock())
+            req_at = _utc(request_started_at or wall)
+            resp_at = _utc(response_received_at or wall)
+            if action.get("operation") == "fc03_read":
+                payload = _read_payload(result, error, req_at, resp_at, latency_ms)
+                self._apply_read(action, payload, now_mono)
+            else:
+                payload = _write_payload(result, error, req_at, resp_at, latency_ms)
+                self._apply_write(action, payload, now_mono)
+            self._last_actions.append({
+                "name": action.get("name"),
+                "operation": action.get("operation"),
+                "request_id": action.get("request_id"),
+                "request_started_at": _iso(req_at),
+                "response_received_at": _iso(resp_at),
+                "outcome": payload.get("outcome"),
+                "error": payload.get("error"),
+                "raw_words": payload.get("raw_words"),
+            })
+            self._last_actions = self._last_actions[-40:]
+            self._refresh_freshness(now_mono)
+
+    def _read_ok(self, payload: Mapping[str, Any], quantity: int) -> tuple[bool, str | None]:
+        raw = payload.get("raw_words")
+        if payload.get("outcome") != "success":
+            return False, str(payload.get("error_category") or
+                              payload.get("error") or "communication_error")
+        if not isinstance(raw, list) or len(raw) != quantity:
+            return False, "invalid_response_length"
+        return True, None
+
+    def _apply_read(self, action: Mapping[str, Any], payload: dict[str, Any],
+                    now_mono: float) -> None:
+        name = action.get("name")
+        if self._phase == "pcu1":
+            if not self._apply_pcu1_read(name, payload, now_mono):
+                return
+            return
+        if self._phase == "pcu2":
+            if not self._apply_pcu2_read(name, payload, now_mono):
+                return
+            return
+        if self._phase == "recover":
+            self._apply_recover_read(name, payload, now_mono)
+
+    def _apply_pcu1_read(self, name: str, payload: dict[str, Any],
+                         now_mono: float) -> bool:
+        quantity = {
+            "selector_before": PCU_SELECTOR_COUNT,
+            "population": PCU_POPULATION_COUNT,
+            "identity": PCU_IDENTITY_COUNT,
+            "state_temperature": PCU_STATE_TEMPERATURE_COUNT,
+            "electrical": PCU_ELECTRICAL_COUNT,
+            "selector_after": PCU_SELECTOR_COUNT,
+        }.get(name)
+        okay, reason = self._read_ok(payload, int(quantity or 0))
+        if not okay:
+            self._finish_pcu1_failure(f"{name}:{reason}", payload)
+            return False
+        raw = list(payload["raw_words"])
+        self._capture["blocks"][name] = {
+            "raw_words": raw,
+            "request_started_at": _iso(payload["request_started_at"]),
+            "response_received_at": _iso(payload["response_received_at"]),
+            "latency_ms": payload.get("latency_ms"),
+            "outcome": "success",
+        }
+        if name == "selector_before":
+            if raw != [1]:
+                self._finish_pcu1_failure("selector_mismatch", payload)
+                return False
+        elif name == "population":
+            if raw[0] < 2:
+                self._finish_pcu1_failure("population_insufficient", payload)
+                return False
+        elif name == "identity":
+            identity = decode_pcu_identity(raw)
+            serial = identity.get("serial_ascii")
+            if identity.get("module_id") != 1 or not serial:
+                self._finish_pcu1_failure("identity_mismatch", payload)
+                return False
+            if self._pcu1_identity_raw is not None and \
+                    raw != self._pcu1_identity_raw and raw[1:] != self._pcu1_identity_raw[1:]:
+                self._finish_pcu1_failure("pcu1_serial_changed", payload)
+                return False
+            self._capture["values"]["identity"] = identity
+        elif name == "state_temperature":
+            self._capture["values"]["state_temperature"] = \
+                decode_pcu_state_temperature(raw)
+        elif name == "electrical":
+            self._capture["values"]["electrical"] = decode_pcu_electrical(raw)
+        self._step += 1
+        if name != "selector_after":
+            return True
+        if self._capture["blocks"]["selector_before"]["raw_words"] != raw:
+            self._finish_pcu1_failure("selector_mismatch", payload)
+            return False
+        captured_at = _parse_ts(
+            self._capture["blocks"]["electrical"]["response_received_at"]) or \
+            _utc(self.wall_clock())
+        self._record_module_success(
+            1,
+            identity_raw=self._capture["blocks"]["identity"]["raw_words"],
+            identity=self._capture["values"]["identity"],
+            state_temperature_raw=self._capture["blocks"]["state_temperature"]["raw_words"],
+            state_temperature=self._capture["values"]["state_temperature"],
+            electrical_raw=self._capture["blocks"]["electrical"]["raw_words"],
+            electrical=self._capture["values"]["electrical"],
+            captured_at=captured_at,
+            raw_blocks=self._capture["blocks"])
+        self._schedule_after_success(1, now_mono)
+        self._phase = "idle"
+        self._step = 0
+        self._capture = {}
+        return True
+
+    def _finish_pcu1_failure(self, reason: str,
+                             payload: Mapping[str, Any] | None = None) -> None:
+        captured = None
+        if payload:
+            captured = _parse_ts(payload.get("response_received_at"))
+        self._record_module_failure(1, reason, captured)
+        self._schedule_after_failure(1, float(self.clock()))
+        self._phase = "idle"
+        self._step = 0
+        self._capture = {}
+
+    def _apply_pcu2_read(self, name: str, payload: dict[str, Any],
+                         now_mono: float) -> bool:
+        quantity = {
+            "selector_before": PCU_SELECTOR_COUNT,
+            "population": PCU_POPULATION_COUNT,
+            "identity_original": PCU_IDENTITY_COUNT,
+            "selector_before_write": PCU_SELECTOR_COUNT,
+            "selector_after_select": PCU_SELECTOR_COUNT,
+            "identity_pcu2": PCU_IDENTITY_COUNT,
+            "state_temperature_pcu2": PCU_STATE_TEMPERATURE_COUNT,
+            "electrical_pcu2": PCU_ELECTRICAL_COUNT,
+            "selector_before_restore": PCU_SELECTOR_COUNT,
+            "selector_after_restore": PCU_SELECTOR_COUNT,
+            "identity_after_restore": PCU_IDENTITY_COUNT,
+        }.get(name)
+        okay, reason = self._read_ok(payload, int(quantity or 0))
+        if not okay:
+            self._pcu2_read_failure(name, str(reason), payload)
+            return False
+        raw = list(payload["raw_words"])
+        self._capture["blocks"][name] = {
+            "raw_words": raw,
+            "request_started_at": _iso(payload["request_started_at"]),
+            "response_received_at": _iso(payload["response_received_at"]),
+            "latency_ms": payload.get("latency_ms"),
+            "outcome": "success",
+        }
+        if name in ("selector_before", "selector_before_write"):
+            if raw != [1]:
+                self._pcu2_read_failure(name, "selector_mismatch", payload)
+                return False
+        elif name == "selector_after_select":
+            if raw != [2]:
+                self._enter_capture_restore_failure("selector_mismatch")
+                return False
+        elif name == "selector_before_restore":
+            if raw != [2]:
+                self._enter_capture_restore_failure("selector_mismatch")
+                return False
+        elif name == "population":
+            if raw[0] < 2:
+                self._pcu2_read_failure(name, "population_insufficient", payload)
+                return False
+        elif name in ("identity_original", "identity_after_restore"):
+            identity = decode_pcu_identity(raw)
+            serial = identity.get("serial_ascii")
+            if identity.get("module_id") != 1 or not serial:
+                if name == "identity_after_restore":
+                    self._restore_verification_failed("pcu1_identity_mismatch")
+                else:
+                    self._pcu2_read_failure(name, "identity_mismatch", payload)
+                return False
+            expected = self._capture.get("original_identity_raw") or \
+                self._pcu1_identity_raw
+            if expected is not None and raw[1:] != expected[1:]:
+                if name == "identity_after_restore":
+                    self._restore_verification_failed("pcu1_serial_changed")
+                else:
+                    self._pcu2_read_failure(name, "pcu1_serial_changed", payload)
+                return False
+            if name == "identity_original":
+                self._capture["original_identity_raw"] = raw
+                self._capture["values"]["identity_original"] = identity
+            else:
+                self._complete_pcu2_restore(payload)
+                return True
+        elif name == "selector_after_restore":
+            if raw != [1]:
+                self._restore_verification_failed("selector_mismatch")
+                return False
+        elif name == "identity_pcu2":
+            identity = decode_pcu_identity(raw)
+            serial = identity.get("serial_ascii")
+            if self._capture.get("original_identity_raw") is not None and \
+                    raw == self._capture["original_identity_raw"]:
+                self._enter_capture_restore_failure("pcu2_identity_stale_buffer")
+                return False
+            if identity.get("module_id") != 2 or not serial:
+                self._enter_capture_restore_failure("pcu2_identity_mismatch")
+                return False
+            if serial == self._pcu1_serial:
+                self._enter_capture_restore_failure("pcu2_serial_matches_pcu1")
+                return False
+            if self._pcu2_identity_raw is not None and \
+                    raw[1:] != self._pcu2_identity_raw[1:]:
+                self._enter_capture_restore_failure("pcu2_serial_changed")
+                return False
+            self._capture["values"]["identity_pcu2"] = identity
+        elif name == "state_temperature_pcu2":
+            self._capture["values"]["state_temperature_pcu2"] = \
+                decode_pcu_state_temperature(raw)
+        elif name == "electrical_pcu2":
+            self._capture["values"]["electrical_pcu2"] = decode_pcu_electrical(raw)
+        self._step += 1
+        return True
+
+    def _pcu2_read_failure(self, name: str, reason: str,
+                           payload: Mapping[str, Any]) -> None:
+        if self._capture.get("target_write_attempted"):
+            self._enter_capture_restore_failure(f"{name}:{reason}")
+            return
+        self._record_module_failure(
+            2, f"{name}:{reason}", _parse_ts(payload.get("response_received_at")))
+        self._schedule_after_failure(2, float(self.clock()))
+        self._phase = "idle"
+        self._step = 0
+        self._capture = {}
+
+    def _apply_write(self, action: Mapping[str, Any], payload: dict[str, Any],
+                     now_mono: float) -> None:
+        name = action.get("name")
+        self._selector_writes_attempted += 1
+        if payload.get("success"):
+            self._selector_writes_acknowledged += 1
+        if self._phase == "pcu2":
+            if name == "select_pcu2":
+                self._capture["target_write_attempted"] = True
+                self._capture["target_write_ok"] = bool(payload.get("success"))
+                self._capture["target_write"] = payload
+                if not payload.get("success"):
+                    # Verify selector/identity before any restore write; a
+                    # pre-transmission failure may leave selector at 1.
+                    self._enter_capture_restore_failure(
+                        f"target_write:{payload.get('error_category') or payload.get('outcome')}",
+                        allow_restore=False)
+                    return
+                self._step += 1
+                return
+            if name == "restore_pcu1":
+                self._capture["restore_write"] = payload
+                if not payload.get("success") and \
+                        payload.get("serial_write_attempted") is False:
+                    self._defer_pre_transmission_restore(
+                        payload, now_mono,
+                        origin="capture_failure")
+                    return
+                self._step += 1
+                return
+        if self._phase == "recover" and name == "recover_restore_write":
+            self._capture["restore_write"] = payload
+            if not payload.get("success") and \
+                    payload.get("serial_write_attempted") is False:
+                self._defer_pre_transmission_restore(
+                    payload, now_mono,
+                    origin=self._recovery_origin or "restart")
+                return
+            self._step += 1
+            return
+
+    def _defer_pre_transmission_restore(
+            self, payload: Mapping[str, Any], now_mono: float, *,
+            origin: str) -> None:
+        """Keep restoration pending and retry later after a pre-TX refusal.
+
+        No serial write was attempted (ownership/lease/connection refusal), so
+        the reserved restore attempt is refunded; the durable journal stays
+        pending and no ownership bypass is attempted.
+        """
+        reason = (f"restore_pre_transmission_refused:"
+                  f"{payload.get('error_category') or payload.get('outcome')}")
+        try:
+            record = self.journal.refund_restore(
+                self._transaction_id or "", reason=reason)
+            self._journal_record = record
+        except Exception:
+            self._blocked_reason = "restoration_journal_refund_failed"
+            self._restoration_required = True
+            return
+        self._restoration_required = True
+        self._restoration_verified = False
+        self._recover_write_failures += 1
+        max_failures = max(1, int(self.config.max_consecutive_failures))
+        exponent = min(self._recover_write_failures - 1, max_failures - 1)
+        # Restoration is higher priority than the normal PCU 2 cadence: a
+        # pre-transmission refusal retries quickly with bounded exponential
+        # backoff so selector 1 is restored promptly after ownership returns.
+        base_delay = min(5.0, float(self.config.pcu2_interval_s))
+        delay = min(base_delay * (2 ** exponent),
+                    float(self.config.max_backoff_s))
+        self._next_recover_due_mono = now_mono + delay
+        self._recovery_origin = origin
+        self._phase = "recover"
+        self._step = 0
+
+    def _enter_capture_restore_failure(self, reason: str,
+                                       allow_restore: bool = True) -> None:
+        self._capture.setdefault("errors", []).append(reason)
+        self._capture["restoration_path"] = True
+        self._capture["restore_allowed"] = bool(allow_restore)
+        self._capture["fail_reason"] = reason
+        # If target write was not acknowledged/uncertain, verify selector first
+        # instead of writing unnecessarily; recover phase handles read-only
+        # verification and clears if selector 1 + original identity match.
+        self._recovery_origin = "capture_failure"
+        self._phase = "recover"
+        self._step = 0
+        self._next_recover_due_mono = 0.0
+        self._recover_read_failures = 0
+        self._recover_write_failures = 0
+        self._transaction_id = self._transaction_id
+
+    def _restore_verification_failed(self, reason: str) -> None:
+        self._capture.setdefault("errors", []).append(reason)
+        self._complete_restoration(verified=False, reason=reason)
+        self._record_module_failure(2, reason)
+        self._schedule_after_failure(2, float(self.clock()))
+        self._phase = "idle"
+        self._step = 0
+        self._capture = {}
+
+    def _complete_pcu2_restore(self, payload: Mapping[str, Any]) -> None:
+        captured_at = _parse_ts(
+            self._capture.get("blocks", {}).get(
+                "electrical_pcu2", {}).get("response_received_at")) or \
+            _utc(self.wall_clock())
+        forward_ok = (
+            not self._capture.get("restoration_path") and
+            self._capture.get("values", {}).get("identity_pcu2") is not None and
+            self._capture["values"].get("state_temperature_pcu2") is not None and
+            self._capture["values"].get("electrical_pcu2") is not None)
+        self._complete_restoration(verified=True)
+        if forward_ok:
+            blocks = self._capture["blocks"]
+            self._record_module_success(
+                2,
+                identity_raw=blocks["identity_pcu2"]["raw_words"],
+                identity=self._capture["values"]["identity_pcu2"],
+                state_temperature_raw=blocks["state_temperature_pcu2"]["raw_words"],
+                state_temperature=self._capture["values"]["state_temperature_pcu2"],
+                electrical_raw=blocks["electrical_pcu2"]["raw_words"],
+                electrical=self._capture["values"]["electrical_pcu2"],
+                captured_at=captured_at,
+                raw_blocks={
+                    "identity": blocks["identity_pcu2"],
+                    "state_temperature": blocks["state_temperature_pcu2"],
+                    "electrical": blocks["electrical_pcu2"],
+                    "selector_before": blocks.get("selector_before"),
+                    "selector_after_select": blocks.get("selector_after_select"),
+                    "selector_after_restore": blocks.get("selector_after_restore"),
+                    "identity_after_restore": blocks.get("identity_after_restore"),
+                    "target_write": self._capture.get("target_write"),
+                    "restore_write": self._capture.get("restore_write"),
+                })
+            self._schedule_after_success(2, float(self.clock()))
+            self._phase = "idle"
+            self._step = 0
+            self._capture = {}
+            return
+        reason = self._capture.get("fail_reason") or "pcu2_capture_failed"
+        self._record_module_failure(2, reason)
+        self._schedule_after_failure(2, float(self.clock()))
+        self._phase = "idle"
+        self._step = 0
+        self._capture = {}
+
+    def _apply_recover_read(self, name: str, payload: dict[str, Any],
+                            now_mono: float) -> None:
+        quantity = {
+            "recover_selector": PCU_SELECTOR_COUNT,
+            "recover_selector_after_restore": PCU_SELECTOR_COUNT,
+            "recover_identity": PCU_IDENTITY_COUNT,
+            "recover_identity_after_restore": PCU_IDENTITY_COUNT,
+        }.get(name)
+        okay, reason = self._read_ok(payload, int(quantity or 0))
+        if not okay:
+            self._recover_read_failures += 1
+            delay = self._backoff_delay(
+                max(1.0, min(self.config.pcu1_interval_s,
+                             self.config.pcu2_interval_s)),
+                self._recover_read_failures)
+            self._next_recover_due_mono = now_mono + delay
+            return
+        self._recover_read_failures = 0
+        self._next_recover_due_mono = 0.0
+        raw = list(payload["raw_words"])
+        expected_identity = (self._journal_record or {}).get(
+            "original_pcu1_identity_raw_words") or self._pcu1_identity_raw
+        if name == "recover_selector":
+            if raw == [1]:
+                self._step = 4
+            else:
+                attempts = int((self._journal_record or {}).get(
+                    "restore_attempts") or 0)
+                max_attempts = int((self._journal_record or {}).get(
+                    "max_restore_attempts") or DEFAULT_MAX_RESTORE_ATTEMPTS)
+                if self._recovery_origin == "capture_failure" and \
+                        self._capture.get("restore_allowed") is False and \
+                        self._capture.get("target_write_ok") is not True:
+                    # Pre-transmission target failure with selector != 1 is an
+                    # unexpected external selector change; fail closed rather
+                    # than blindly writing.
+                    self._blocked_reason = "selector_mismatch_requires_operator"
+                    self._restoration_required = True
+                    return
+                if attempts >= max_attempts:
+                    self._blocked_reason = "restore_attempt_budget_exhausted"
+                    self._restoration_required = True
+                    return
+                self._step = 1
+            return
+        if name == "recover_selector_after_restore":
+            if raw == [1]:
+                self._step = 3
+            else:
+                self._blocked_reason = "restoration_selector_mismatch"
+                self._restoration_required = True
+            return
+        if name in ("recover_identity", "recover_identity_after_restore"):
+            identity = decode_pcu_identity(raw)
+            if not expected_identity or raw[1:] != list(expected_identity)[1:]:
+                self._blocked_reason = "restoration_identity_mismatch"
+                self._restoration_required = True
+                return
+            self._complete_restoration(verified=True)
+            self._pcu1_identity_raw = list(raw)
+            self._pcu1_serial = identity.get("serial_ascii")
+            origin = self._recovery_origin
+            self._recovery_origin = None
+            if origin == "capture_failure":
+                reason = self._capture.get("fail_reason") or "pcu2_capture_failed"
+                self._record_module_failure(2, reason)
+                self._schedule_after_failure(2, float(self.clock()))
+            else:
+                self._next_pcu1_due = now_mono
+                self._next_pcu2_due = now_mono + self.config.pcu2_interval_s
+            self._phase = "idle"
+            self._step = 0
+            self._next_recover_due_mono = 0.0
+            self._recover_read_failures = 0
+            self._recover_write_failures = 0
+            self._capture = {}
+            return
+
+    # -- freshness/snapshot ---------------------------------------------------
+    def _refresh_freshness(self, now_mono: float) -> None:
+        for module, interval in ((1, self.config.pcu1_interval_s),
+                                 (2, self.config.pcu2_interval_s)):
+            state = self.modules[str(module)]
+            last_mono = state.get("last_success_mono")
+            fresh = (
+                last_mono is not None and
+                (now_mono - float(last_mono)) <=
+                self._fresh_window_s(interval) and
+                self._blocked_reason is None)
+            state["fresh"] = bool(fresh)
+            if last_mono is None:
+                state["status"] = "unavailable"
+            elif fresh:
+                state["status"] = "live"
+            else:
+                state["status"] = "stale"
+
+    def drain_energy_events(self) -> list[dict[str, Any]]:
+        with self._lock:
+            events = list(self._energy_events)
+            self._energy_events.clear()
+            return events
+
+    @property
+    def blocked_reason(self) -> str | None:
+        return self._blocked_reason
+
+    def mark_blocked(self, reason: str, *,
+                     restoration_required: bool = True) -> None:
+        with self._lock:
+            self._blocked_reason = str(reason)
+            if restoration_required:
+                self._restoration_required = True
+            self._phase = "idle"
+            self._step = 0
+            self._capture = {}
+
+    def snapshot(self, now_mono: float | None = None) -> dict[str, Any]:
+        with self._lock:
+            now = float(self.clock() if now_mono is None else now_mono)
+            self._refresh_freshness(now)
+            modules = {}
+            for key, state in self.modules.items():
+                captured = _parse_ts(state.get("captured_at"))
+                age_s = None
+                if captured is not None:
+                    age_s = round(max(0.0, (
+                        _utc(self.wall_clock()) - captured).total_seconds()), 3)
+                modules[key] = {
+                    "module": int(key),
+                    "status": state["status"],
+                    "fresh": state["fresh"],
+                    "serial_ascii": state["serial_ascii"],
+                    "identity_raw_words": state["identity_raw_words"],
+                    "captured_at": state["captured_at"],
+                    "age_s": age_s,
+                    "data": state["data"],
+                    "raw_blocks": state["raw_blocks"],
+                    "consecutive_failures": state["consecutive_failures"],
+                    "last_error": state["last_error"],
+                    "capture_count": state["capture_count"],
+                }
+            record = self._journal_record or {}
+            return {
+                "contract": PCU_DUAL_CONTRACT,
+                "enabled": True,
+                "cadence": {
+                    "pcu1_interval_s": self.config.pcu1_interval_s,
+                    "pcu2_interval_s": self.config.pcu2_interval_s,
+                    "energy_max_gap_s": self.config.energy_max_gap_s,
+                },
+                "modules": modules,
+                "restoration": {
+                    "required": bool(self._restoration_required),
+                    "verified": bool(self._restoration_verified),
+                    "status": record.get("status"),
+                    "transaction_id": record.get("transaction_id"),
+                    "restore_attempts": record.get("restore_attempts", 0),
+                    "blocked_reason": self._blocked_reason,
+                    "journal_file_name": self.journal.path.name,
+                },
+                "selector_writes": {
+                    "attempted": self._selector_writes_attempted,
+                    "acknowledged": self._selector_writes_acknowledged,
+                },
+                "captures": {
+                    "pcu1_success": self._pcu1_capture_count,
+                    "pcu2_success": self._pcu2_capture_count,
+                    "pcu1_failures": self._pcu1_failures_total,
+                    "pcu2_failures": self._pcu2_failures_total,
+                    "pcu1_consecutive_failures": self._pcu1_failures_consecutive,
+                    "pcu2_consecutive_failures": self._pcu2_failures_consecutive,
+                },
+                "blocked_reason": self._blocked_reason,
+                "last_actions": list(self._last_actions),
+                "physical_write_capability": True,
+                "activation_state": "offline_scheduler_active",
+            }
+
+
+class PcuAutomaticSelectorAuthorization:
+    """Narrow offline authority guard for tests/future dedicated gateway client.
+
+    A live implementation must use the dedicated ``pcu_telemetry_control``
+    gateway credential and exact ``0x6044/1 FC16 [1,2]`` rule while an
+    autonomous EMS lease is active.  This guard refuses any other value/scope.
+    """
+
+    def __init__(self, writer, *, allowed_values=(1, 2)):
+        if not callable(writer):
+            raise ValueError("automatic selector authority requires a writer callable")
+        self._writer = writer
+        self.allowed_values = tuple(int(value) for value in allowed_values)
+        if self.allowed_values != (1, 2):
+            raise ValueError("automatic selector authority is restricted to [1, 2]")
+        self.write_count = 0
+
+    def write_selector(self, value: int, *, request_id: str | None = None):
+        if isinstance(value, bool) or not isinstance(value, int) or \
+                value not in self.allowed_values:
+            raise ValueError("automatic selector write value must be 1 or 2")
+        self.write_count += 1
+        return self._writer(value, request_id=request_id)
+
+
+class PcuAutomaticSelectorClient:
+    """Dedicated single-write-at-a-time gateway selector authority adapter.
+
+    Each call acquires a short-lived ``pcu_telemetry_control`` lease, performs
+    exactly one exact ``0x6044/1 FC16`` write with immediate readback, and
+    releases the lease.  The gateway independently requires an active
+    autonomous_control lease; no EMS handover is performed.
+    """
+
+    def __init__(self, *, address: str = "127.0.0.1", port: int = 8080,
+                 gateway_channel: str = "inverter_1", slave_id: int = 1,
+                 device_id: str = "inverter_home", firmware: str = "V120005",
+                 protocol_version: str = "01.36",
+                 token_file: str | Path,
+                 use_tls: bool = False, ca_file: str | None = None,
+                 network_timeout_s: float = 5.0,
+                 owner_id: str = "pcu-dual-acquisition"):
+        from .pcu_commissioning import PcuSelectorCommandClient
+        self._client = PcuSelectorCommandClient(
+            address=address, port=port, gateway_channel=gateway_channel,
+            slave_id=slave_id, device_id=device_id, firmware=firmware,
+            protocol_version=protocol_version, token_file=token_file,
+            mode="pcu_telemetry_control", use_tls=use_tls, ca_file=ca_file,
+            network_timeout_s=network_timeout_s)
+        self.owner_id = str(owner_id)
+        self.write_count = 0
+
+    def write_selector(self, value: int, *, request_id: str | None = None):
+        if isinstance(value, bool) or not isinstance(value, int) or value not in (1, 2):
+            raise ValueError("automatic selector write value must be 1 or 2")
+        self._client.acquire_ownership(
+            owner_id=self.owner_id, ttl_s=30.0,
+            reason="automatic dual-PCU telemetry exact selector transaction")
+        try:
+            result = self._client.write_selector(value, request_id=request_id)
+        finally:
+            try:
+                self._client.release_ownership(
+                    reason="automatic dual-PCU selector transaction complete")
+            except Exception:
+                pass
+        self.write_count += 1
+        return result

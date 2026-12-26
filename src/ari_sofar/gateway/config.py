@@ -330,6 +330,7 @@ class GatewayCommandConfig:
     rules: tuple[GatewayCommandRule, ...]
     autonomous_token_file: str | None = None
     commissioning_token_file: str | None = None
+    pcu_telemetry_token_file: str | None = None
 
     @property
     def rule(self) -> GatewayCommandRule:
@@ -343,7 +344,7 @@ class GatewayCommandConfig:
         return None
 
     def rules_for_credential(self, credential_mode: str) -> tuple[GatewayCommandRule, ...]:
-        if credential_mode == "commissioning_control":
+        if credential_mode in ("commissioning_control", "pcu_telemetry_control"):
             return tuple(rule for rule in self.rules
                          if rule.kind == "pcu_selector")
         if credential_mode == "manual_control":
@@ -367,6 +368,11 @@ class GatewayCommandConfig:
                     rule.width == width:
                 return rule
         return None
+
+    def pcu_telemetry_rule_for(self, register_address: int, width: int):
+        if self.pcu_telemetry_token_file is None:
+            return None
+        return self.commissioning_rule_for(register_address, width)
 
     def autonomous_rule_for(self, register_address: int, width: int):
         """Return the narrower autonomous credential rule derived from existing rules."""
@@ -789,6 +795,7 @@ def _parse_command(raw, *, config_path: Path, server, channels) -> GatewayComman
         raise GatewayConfigurationError("gateway command configuration must be a table")
     allowed = {
         "token_file", "autonomous_token_file", "commissioning_token_file",
+        "pcu_telemetry_token_file",
         "channel", "slave_id", "device_id", "firmware", "protocol_version",
         "expected_serial_path", "register_address", "width",
         "function_code", "allowed_values", "rules",
@@ -835,6 +842,24 @@ def _parse_command(raw, *, config_path: Path, server, channels) -> GatewayComman
             raise GatewayConfigurationError(
                 "command.commissioning_token_file must be distinct from read, "
                 "manual command and autonomous command token files")
+    pcu_telemetry_token_raw = raw.get("pcu_telemetry_token_file")
+    pcu_telemetry_token_file = None
+    if pcu_telemetry_token_raw is not None:
+        if not isinstance(pcu_telemetry_token_raw, str) or \
+                not pcu_telemetry_token_raw.strip():
+            raise GatewayConfigurationError(
+                "command.pcu_telemetry_token_file must be a non-empty path")
+        pcu_telemetry_token_file = _path(config_path, pcu_telemetry_token_raw)
+        reserved_tokens = {Path(server.token_file).resolve(),
+                           Path(token_file).resolve()}
+        if autonomous_token_file is not None:
+            reserved_tokens.add(Path(autonomous_token_file).resolve())
+        if commissioning_token_file is not None:
+            reserved_tokens.add(Path(commissioning_token_file).resolve())
+        if Path(pcu_telemetry_token_file).resolve() in reserved_tokens:
+            raise GatewayConfigurationError(
+                "command.pcu_telemetry_token_file must be distinct from read, "
+                "manual command, autonomous command and commissioning token files")
     channel_id = raw.get("channel")
     if not isinstance(channel_id, str) or channel_id not in channels:
         raise GatewayConfigurationError("command.channel must name an existing read channel")
@@ -905,6 +930,10 @@ def _parse_command(raw, *, config_path: Path, server, channels) -> GatewayComman
         raise GatewayConfigurationError(
             "command.commissioning_token_file requires the exact 0x6044/1 "
             "selector rule")
+    if pcu_telemetry_token_file is not None and not selector_rules:
+        raise GatewayConfigurationError(
+            "command.pcu_telemetry_token_file requires the exact 0x6044/1 "
+            "selector rule")
     mode4_rules = [
         rule for rule in rules
         if rule.register_address == 0x1110 and rule.width == 1 and
@@ -944,7 +973,8 @@ def _parse_command(raw, *, config_path: Path, server, channels) -> GatewayComman
         expected_serial_path=expected_serial_path,
         rules=tuple(sorted(rules, key=lambda rule: rule.register_address)),
         autonomous_token_file=autonomous_token_file,
-        commissioning_token_file=commissioning_token_file)
+        commissioning_token_file=commissioning_token_file,
+        pcu_telemetry_token_file=pcu_telemetry_token_file)
 
 
 def load_gateway_config(path: str | Path) -> GatewayConfig:

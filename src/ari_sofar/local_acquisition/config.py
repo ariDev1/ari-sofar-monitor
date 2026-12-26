@@ -152,6 +152,44 @@ class LocalPcuCommissioningConfig:
 
 
 @dataclass(frozen=True)
+class LocalPcuDualConfig:
+    """Optional automatic PCU 1 / PCU 2 scheduling (disabled by default).
+
+    Requires a dedicated narrowly restricted selector authority and durable
+    restoration journal.  Offline validation never opens a serial or network
+    connection; no selector writes are enabled unless this section is
+    explicitly enabled and wired to the dedicated authority.
+    """
+    enabled: bool = False
+    pcu1_interval_s: float = 30.0
+    pcu2_interval_s: float = 60.0
+    energy_max_gap_s: float = 90.0
+    max_consecutive_failures: int = 3
+    max_backoff_s: float = 300.0
+    journal_file: str = (
+        "~/.local/state/ari-sofar-local-acquisition/"
+        "pcu-dual-restoration.json")
+    command_token_file: str = (
+        "~/.config/ari-sofar-gateway/pcu_telemetry.token")
+
+    def public_dict(self) -> dict[str, Any]:
+        return {
+            "enabled": self.enabled,
+            "pcu1_interval_s": self.pcu1_interval_s,
+            "pcu2_interval_s": self.pcu2_interval_s,
+            "energy_max_gap_s": self.energy_max_gap_s,
+            "max_consecutive_failures": self.max_consecutive_failures,
+            "max_backoff_s": self.max_backoff_s,
+            "journal_file_name": Path(self.journal_file).name,
+            "selector_authority": (
+                "dedicated_pcu_telemetry_control_exact_0x6044_fc16_1_2"),
+            "requires_active_autonomous_control_lease": True,
+            "max_selector_writes_per_transaction": 2,
+            "physical_write_capability": False,
+        }
+
+
+@dataclass(frozen=True)
 class LocalEventLogConfig:
     max_bytes: int = 8 * 1024 * 1024
     max_files: int = 8
@@ -227,6 +265,7 @@ class LocalAcquisitionConfig:
     recording: LocalRecordingConfig = field(default_factory=LocalRecordingConfig)
     pcu_commissioning: LocalPcuCommissioningConfig = field(
         default_factory=LocalPcuCommissioningConfig)
+    pcu_dual: LocalPcuDualConfig = field(default_factory=LocalPcuDualConfig)
     config_path: str | None = None
     config_digest: str | None = None
 
@@ -280,6 +319,7 @@ class LocalAcquisitionConfig:
             },
             "recording": self.recording.public_dict(),
             "pcu_commissioning": self.pcu_commissioning.public_dict(),
+            "pcu_dual": self.pcu_dual.public_dict(),
             "read_only": True,
             "physical_write_capability": False,
             "command_credentials_configured": False,
@@ -460,6 +500,49 @@ def _load_pcu_commissioning(data: Mapping[str, Any],
         controller_status_token_file=controller_status_token_file)
 
 
+def _load_pcu_dual(data: Mapping[str, Any],
+                   config_path: Path) -> LocalPcuDualConfig:
+    if "pcu_dual" not in data:
+        return LocalPcuDualConfig()
+    raw = _table(data, "pcu_dual")
+    _reject_unknown(raw, {
+        "enabled", "pcu1_interval_s", "pcu2_interval_s",
+        "energy_max_gap_s", "max_consecutive_failures", "max_backoff_s",
+        "journal_file", "command_token_file"}, "pcu_dual")
+    enabled = _boolean(raw.get("enabled", False), "pcu_dual.enabled")
+    pcu1 = _finite(raw.get("pcu1_interval_s", 30.0),
+                   "pcu_dual.pcu1_interval_s", minimum=1.0, maximum=3600.0)
+    pcu2 = _finite(raw.get("pcu2_interval_s", 60.0),
+                   "pcu_dual.pcu2_interval_s", minimum=1.0, maximum=3600.0)
+    if pcu2 < pcu1:
+        raise ValueError("pcu_dual.pcu2_interval_s must be >= pcu1_interval_s")
+    energy_gap = _finite(raw.get("energy_max_gap_s", 90.0),
+                         "pcu_dual.energy_max_gap_s",
+                         minimum=1.0, maximum=3600.0)
+    failures = _integer(raw.get("max_consecutive_failures", 3),
+                        "pcu_dual.max_consecutive_failures",
+                        minimum=1, maximum=20)
+    backoff = _finite(raw.get("max_backoff_s", 300.0),
+                      "pcu_dual.max_backoff_s",
+                      minimum=pcu2, maximum=3600.0)
+    journal_file = str(resolve_config_path(
+        config_path,
+        _string(raw.get("journal_file",
+                        "~/.local/state/ari-sofar-local-acquisition/"
+                        "pcu-dual-restoration.json"),
+                "pcu_dual.journal_file")))
+    token_file = str(resolve_config_path(
+        config_path,
+        _string(raw.get("command_token_file",
+                        "~/.config/ari-sofar-gateway/pcu_telemetry.token"),
+                "pcu_dual.command_token_file")))
+    return LocalPcuDualConfig(
+        enabled=enabled, pcu1_interval_s=pcu1, pcu2_interval_s=pcu2,
+        energy_max_gap_s=energy_gap,
+        max_consecutive_failures=failures, max_backoff_s=backoff,
+        journal_file=journal_file, command_token_file=token_file)
+
+
 def load_local_acquisition_config(path: str | Path) -> LocalAcquisitionConfig:
     config_path = expand_portable_path(path).resolve()
     try:
@@ -482,7 +565,7 @@ def load_local_acquisition_config(path: str | Path) -> LocalAcquisitionConfig:
         "mask_refresh_s", "cycle_budget_s",
         "on_demand_margin_s", "max_control_blocks_per_cycle",
         "snapshot_max_age_s", "ownership_ttl_s", "event_log", "recording",
-        "pcu_commissioning"},
+        "pcu_commissioning", "pcu_dual"},
         "local acquisition configuration")
     enabled = _boolean(data.get("enabled", False), "enabled")
     device_id = _string(data.get("device_id", LOCAL_DEVICE_ID), "device_id")
@@ -535,6 +618,7 @@ def load_local_acquisition_config(path: str | Path) -> LocalAcquisitionConfig:
     event_log = _load_event_log(data)
     recording = _load_recording(data)
     pcu_commissioning = _load_pcu_commissioning(data, config_path)
+    pcu_dual = _load_pcu_dual(data, config_path)
     return LocalAcquisitionConfig(
         enabled=enabled, device_id=device_id, owner_id=owner_id,
         catalogue_id=catalogue_id, catalogue_version=catalogue_version,
@@ -549,6 +633,6 @@ def load_local_acquisition_config(path: str | Path) -> LocalAcquisitionConfig:
         max_control_blocks_per_cycle=max_control,
         snapshot_max_age_s=snapshot_age, ownership_ttl_s=ownership_ttl,
         event_log=event_log, recording=recording,
-        pcu_commissioning=pcu_commissioning,
+        pcu_commissioning=pcu_commissioning, pcu_dual=pcu_dual,
         config_path=str(config_path),
         config_digest=hashlib.sha256(raw_bytes).hexdigest())

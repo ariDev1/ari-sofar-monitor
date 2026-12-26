@@ -663,8 +663,13 @@ class PcuSelectorCommandClient:
                  protocol_version: str = "01.36",
                  token_file: str | Path | None = None,
                  token: str | None = None,
+                 mode: str = PCU_COMMISSIONING_MODE,
                  use_tls: bool = False, ca_file: str | None = None,
                  network_timeout_s: float = 5.0):
+        if mode not in (PCU_COMMISSIONING_MODE, "pcu_telemetry_control"):
+            raise PcuCommissioningError(
+                "unsupported PCU selector command credential mode",
+                category="configuration_error")
         if not isinstance(address, str) or not address.strip():
             raise PcuCommissioningError(
                 "commissioning gateway address is required",
@@ -688,6 +693,7 @@ class PcuSelectorCommandClient:
             raise PcuCommissioningError(
                 "commissioning command token must be non-empty",
                 category="configuration_error")
+        self.mode = mode
         self.address = address.strip()
         self.port = int(port)
         self.gateway_channel = gateway_channel
@@ -736,11 +742,11 @@ class PcuSelectorCommandClient:
                           reason: str | None = None) -> dict[str, Any]:
         if self._ownership is not None:
             raise PcuCommissioningError(
-                "commissioning ownership lease already active on this client",
+                "selector ownership lease already active on this client",
                 category="command_ownership_invalid")
         try:
             envelope = self._ownership_client.acquire(
-                mode=PCU_COMMISSIONING_MODE, owner_id=owner_id,
+                mode=self.mode, owner_id=owner_id,
                 ttl_s=ttl_s, reason=reason)
         except CommandOwnershipClientError as exc:
             raise PcuSelectorCommandClientError(
@@ -748,9 +754,9 @@ class PcuSelectorCommandClient:
                 envelope=exc.envelope, outcome_unknown=exc.outcome_unknown,
                 serial_write_attempted=False) from exc
         lease = dict(envelope["ownership"])
-        if lease.get("mode") != PCU_COMMISSIONING_MODE:
+        if lease.get("mode") != self.mode:
             raise PcuCommissioningError(
-                "gateway returned unexpected commissioning ownership mode",
+                "gateway returned unexpected selector ownership mode",
                 category="invalid_response")
         self._ownership = lease
         return envelope
@@ -759,12 +765,12 @@ class PcuSelectorCommandClient:
                         reason: str | None = None) -> dict[str, Any]:
         if self._ownership is None:
             raise PcuCommissioningError(
-                "commissioning ownership lease is not active",
+                "selector ownership lease is not active",
                 category="command_ownership_required")
         lease = self._ownership
         try:
             envelope = self._ownership_client.acquire(
-                mode=PCU_COMMISSIONING_MODE,
+                mode=self.mode,
                 owner_id=lease["owner_id"], ttl_s=ttl_s, reason=reason)
         except CommandOwnershipClientError as exc:
             raise PcuSelectorCommandClientError(
@@ -781,7 +787,7 @@ class PcuSelectorCommandClient:
         try:
             envelope = self._ownership_client.release(
                 lease_id=lease["lease_id"], owner_id=lease["owner_id"],
-                mode=PCU_COMMISSIONING_MODE, reason=reason)
+                mode=self.mode, reason=reason)
         except CommandOwnershipClientError as exc:
             raise PcuSelectorCommandClientError(
                 str(exc), category=exc.category, status=exc.status,
@@ -805,7 +811,7 @@ class PcuSelectorCommandClient:
     def _ownership_block(self) -> dict[str, str]:
         if self._ownership is None:
             raise PcuCommissioningError(
-                "commissioning ownership lease is required before command dispatch",
+                "selector ownership lease is required before command dispatch",
                 category="command_ownership_required")
         return {
             "lease_id": str(self._ownership["lease_id"]),

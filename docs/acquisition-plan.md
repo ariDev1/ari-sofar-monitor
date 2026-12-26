@@ -219,12 +219,54 @@ gateway configuration contains only the prepared read-only allowlist additions
 `0x6004/1` and `0x6010/11`; live selector writes remain unauthorized.
 
 When a successful verified one-shot result is present, `snapshot_to_latest`
-projects separate `pcu_module_1_*` / `pcu_module_2_*` measurements and the
-existing Battery PCU panel renders two module cards labelled **sequential
-one-shot · not simultaneous** (each with its own capture timestamp). Continuous
-module-scoped energy integration remains unchanged and never blends modules or
-integrates sequential one-shot captures. See
+projects separate historical `pcu_module_1_*` / `pcu_module_2_*` measurements
+with `fresh=false`, `freshness="last_verified"` and their actual capture
+timestamps/ages. The Viewer Battery PCU panel now distinguishes:
+
+* **PCU 1 LIVE** — current scheduled `pcu_selected_*` telemetry (selector
+  `0x6044` read-only bracketing and serial from the last verified identity);
+* **PCU 2 LAST VERIFIED** — the last verified one-shot investigation capture;
+* **STALE** — independently when current scheduled PCU 1 is stale/inconsistent
+  or no verified PCU 2 capture is available;
+* a separate **Historical sequential comparison** section preserving the
+  original PCU 1/PCU 2 one-shot values, order, timestamps, ages and
+  `not simultaneous` qualification.
+
+Each module card shows voltage, current, power, calculated V×I, temperatures,
+serial and measurement age independently. Continuous module-scoped energy
+integration remains unchanged and never blends modules or integrates one-shot
+captures. See
 [research/ari-pcu-offline-investigation-and-commissioning-proposal-20261226](research/ari-pcu-offline-investigation-and-commissioning-proposal-20261226.md).
+
+### Optional automatic dual-PCU scheduler (offline implementation only; disabled by default)
+
+`local_acquisition/pcu_dual.py` prepares optional periodic PCU 1 (30 s) and
+PCU 2 (60 s) scheduling inside the existing exclusive acquisition owner. It
+is disabled by default and requires an explicitly injected dedicated selector
+authority. The proposed gateway authority (`pcu_telemetry_control`) is a
+separate offline token/scope restricted to exact `0x6044/1 FC16 [1,2]`, valid
+only while an autonomous EMS lease is active, with at most two writes per
+short-lived selector-authority lease; existing manual/autonomous/commissioning
+ownership is unchanged and no EMS manual handover occurs. No live gateway or
+acquisition deployment enables it.
+
+The scheduler verifies module population and serial identity for both
+modules, advances at most one action per owner cycle only after essential and
+protection/control work in cycle slack, and persists a checksummed durable
+restoration journal before every selector write. Failed/uncertain restoration
+is blocked after a bounded one-restore-attempt budget and requires fresh
+selector 1 + original PCU 1 identity verification. Per-module energy counters
+are updated only on actual valid capture timestamps; cached snapshots never
+refresh them and invalid/missing captures or process restarts break continuity.
+The production-latency review found 60 s PCU 2 capture spacing jitter reaching
+69.953 s under max-3/production scheduling, so the automatic-mode default gap
+was raised from 65 s to **90 s** (still below 120 s for one missed capture);
+communication-delay intervals exceeding the gap are explicitly skipped, not
+bridged.
+See
+[research/ari-pcu-selector-firmware-memory-analysis-20261226](research/ari-pcu-selector-firmware-memory-analysis-20261226.md)
+and
+[research/ari-pcu-dual-acquisition-offline-20261226](research/ari-pcu-dual-acquisition-offline-20261226.md).
 
 ## Extended diagnostics (opt-in, disabled by default)
 
