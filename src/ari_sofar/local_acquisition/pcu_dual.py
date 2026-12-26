@@ -511,6 +511,7 @@ class PcuDualScheduler:
         self._runtime_prerequisite_loss_reason: str | None = None
         self.trial: dict[str, Any] | None = None
         self.trial_ledger: PcuDualTrialLedger | None = None
+        self._trial_persist_error: str | None = None
         self._load_initial_journal()
         self._init_trial()
 
@@ -568,6 +569,11 @@ class PcuDualScheduler:
     def _trial_update(self, mutate) -> dict[str, Any] | None:
         if self.trial_ledger is None or self.trial is None:
             return None
+        if self._trial_persist_error is not None:
+            # Once ledger persistence has failed, keep the last durable record
+            # intact and stop new trial accounting/transactions.  Mandatory
+            # selector restoration/recovery is journal-driven and continues.
+            return None
         if self.trial.get("status") == "pending_readiness" and \
                 self.trial.get("started_at") is None:
             return None
@@ -576,8 +582,8 @@ class PcuDualScheduler:
         try:
             saved = self.trial_ledger.save(record)
         except OSError as exc:
-            self._blocked_reason = "trial_state_persist_failed"
-            self.trial["last_error"] = str(exc)
+            self._trial_persist_error = f"{type(exc).__name__}: {exc}"
+            self.trial["last_error"] = self._trial_persist_error
             return None
         self.trial = saved
         return saved
@@ -598,6 +604,8 @@ class PcuDualScheduler:
         return self.trial.get("status") != "active"
 
     def _trial_can_start_new(self) -> bool:
+        if self._trial_persist_error is not None:
+            return False
         if self.trial is None:
             return True
         if self._trial_stop_if_expired():
@@ -622,6 +630,8 @@ class PcuDualScheduler:
         return True
 
     def _trial_active_for_existing(self) -> bool:
+        if self._trial_persist_error is not None:
+            return False
         if self.trial is None:
             return True
         if self._trial_stop_if_expired():
@@ -629,6 +639,8 @@ class PcuDualScheduler:
         return self.trial.get("status") == "active"
 
     def _trial_can_write_target(self) -> bool:
+        if self._trial_persist_error is not None:
+            return False
         if self.trial is None:
             return True
         if self._trial_stop_if_expired():
@@ -644,6 +656,8 @@ class PcuDualScheduler:
         return True
 
     def _trial_start_transaction(self) -> bool:
+        if self._trial_persist_error is not None:
+            return False
         if self.trial is None:
             return True
         if not self._trial_can_start_new():
@@ -700,7 +714,11 @@ class PcuDualScheduler:
 
     def _trial_snapshot(self) -> dict[str, Any]:
         if self.trial is None:
-            return {"bounded": False}
+            return {
+                "bounded": False,
+                "continuous_mode": bool(self.config.continuous_mode),
+                "persistence_error": self._trial_persist_error,
+            }
         record = dict(self.trial)
         return {
             "bounded": True,
@@ -720,6 +738,8 @@ class PcuDualScheduler:
             "restoration_reserved": bool(record.get("restoration_reserved")),
             "stopped_reason": record.get("stopped_reason"),
             "last_error": record.get("last_error"),
+            "continuous_mode": bool(self.config.continuous_mode),
+            "persistence_error": self._trial_persist_error,
         }
 
     # -- automatic startup gating ---------------------------------------------
@@ -836,8 +856,10 @@ class PcuDualScheduler:
                 try:
                     saved = self.trial_ledger.save(record)
                 except OSError as exc:
-                    self._blocked_reason = "trial_state_persist_failed"
-                    self.trial = {"status": "invalid", "error": str(exc)}
+                    self._trial_persist_error = f"{type(exc).__name__}: {exc}"
+                    self.trial["last_error"] = self._trial_persist_error
+                    self._startup_reason = "trial_state_persist_failed"
+                    self._startup_blockers = ["trial_state_persist_failed"]
                     return False
                 self.trial = saved
         self._startup_ready = True
@@ -1156,6 +1178,9 @@ class PcuDualScheduler:
                 if not self._startup_ready:
                     return None
             if self._phase == "pcu1":
+                if self._trial_persist_error is not None:
+                    self._finish_pcu1_failure("trial_state_persist_failed")
+                    return None
                 if self.trial is not None and self._trial_stop_if_expired():
                     self._finish_pcu1_failure("trial_expired")
                     return None
@@ -1170,11 +1195,20 @@ class PcuDualScheduler:
                         self.trial.get("stopped_reason") or "trial_expired",
                         {"response_received_at": _iso(_utc(self.wall_clock()))})
                     return None
+                if self._step == 4 and \
+                        not self._owner_prerequisites_ready:
+                    reason = "runtime_prerequisite_lost:" + ",".join(
+                        self._owner_prerequisite_blockers or
+                        ["prerequisites_lost"])
+                    self._fail_closed_for_prerequisites(reason)
+                    return None
                 if self._step == 4 and not self._trial_can_write_target():
                     self._pcu2_read_failure(
                         "select_pcu2",
-                        self.trial.get("stopped_reason")
-                        if self.trial else "trial_limit",
+                        (self._trial_persist_error and
+                         "trial_state_persist_failed") or
+                        (self.trial.get("stopped_reason")
+                         if self.trial else "trial_limit"),
                         {"response_received_at": _iso(_utc(self.wall_clock()))})
                     return None
                 return self._next_pcu2_action()
@@ -1338,6 +1372,14 @@ class PcuDualScheduler:
                 raise ValueError("automatic PCU selector write must be 1 or 2")
             name = action.get("name")
             if name == "select_pcu2":
+                if not self._owner_prerequisites_ready:
+                    raise ValueError(
+                        "owner/EMS prerequisites not confirmed immediately "
+                        "before selector target write")
+                if self._trial_persist_error is not None:
+                    raise ValueError(
+                        "trial state persistence failed; new selector "
+                        "transactions are stopped")
                 if not self._trial_can_write_target():
                     raise ValueError(
                         "bounded trial cannot reserve target+restoration writes")
@@ -1607,12 +1649,24 @@ class PcuDualScheduler:
                 self._capture["target_write_ok"] = bool(payload.get("success"))
                 self._capture["target_write"] = payload
                 if not payload.get("success"):
-                    # Verify selector/identity before any restore write; a
-                    # pre-transmission failure may leave selector at 1.
+                    # Distinguish a definite pre-transmission refusal from an
+                    # attempted/uncertain write after possible transmission.
+                    # Recovery always fresh-reads selector: [1] verifies the
+                    # original identity read-only; [2] permits the single
+                    # reserved bounded restore write.  Target select is never
+                    # retried.
+                    definite_pre_tx = bool(
+                        payload.get("serial_write_attempted") is False and
+                        payload.get("outcome_unknown") is False)
+                    self._capture["target_write_definite_pre_transmission_refusal"] = \
+                        definite_pre_tx
+                    self._capture["target_write_uncertain"] = not definite_pre_tx
                     self._enter_capture_restore_failure(
                         f"target_write:{payload.get('error_category') or payload.get('outcome')}",
-                        allow_restore=False)
+                        allow_restore=not definite_pre_tx)
                     return
+                self._capture["target_write_definite_pre_transmission_refusal"] = False
+                self._capture["target_write_uncertain"] = False
                 self._step += 1
                 return
             if name == "restore_pcu1":
@@ -1841,12 +1895,19 @@ class PcuDualScheduler:
                     "restore_attempts") or 0)
                 max_attempts = int((self._journal_record or {}).get(
                     "max_restore_attempts") or DEFAULT_MAX_RESTORE_ATTEMPTS)
+                if raw != [2]:
+                    # Unexpected selector state (not original 1, not the
+                    # bounded target 2) requires operator review.
+                    self._blocked_reason = "selector_mismatch_requires_operator"
+                    self._restoration_required = True
+                    return
                 if self._recovery_origin == "capture_failure" and \
                         self._capture.get("restore_allowed") is False and \
                         self._capture.get("target_write_ok") is not True:
-                    # Pre-transmission target failure with selector != 1 is an
-                    # unexpected external selector change; fail closed rather
-                    # than blindly writing.
+                    # Definite pre-transmission target refusal followed by an
+                    # unexpected selector 2 state: fail closed rather than
+                    # writing; only an attempted/uncertain target write may
+                    # consume the reserved restoration write.
                     self._blocked_reason = "selector_mismatch_requires_operator"
                     self._restoration_required = True
                     return
@@ -1923,6 +1984,11 @@ class PcuDualScheduler:
     @property
     def blocked_reason(self) -> str | None:
         return self._blocked_reason
+
+    @property
+    def trial_persist_error(self) -> str | None:
+        with self._lock:
+            return self._trial_persist_error
 
     @property
     def selector_transaction_active(self) -> bool:
@@ -2004,6 +2070,27 @@ class PcuDualScheduler:
                     "pcu2_consecutive_failures": self._pcu2_failures_consecutive,
                 },
                 "blocked_reason": self._blocked_reason,
+                "continuous_mode": bool(self.config.continuous_mode),
+                "activation_mode": (
+                    "bounded_trial" if self._trial_bounded() else
+                    "continuous_unbounded"),
+                "activation_authorization": {
+                    "mode": (
+                        "bounded_trial" if self._trial_bounded() else
+                        "continuous_unbounded"),
+                    "continuous_mode": bool(self.config.continuous_mode),
+                    "bounded_trial": self._trial_bounded(),
+                    "trial_duration_s": float(
+                        self.config.trial_duration_s or 0.0),
+                    "max_selector_transactions": int(
+                        self.config.max_selector_transactions or 0),
+                    "max_selector_writes": int(
+                        self.config.max_selector_writes or 0),
+                    "explicit_continuous_mode_acknowledged": bool(
+                        self.config.continuous_mode),
+                },
+                "trial_persistence_error": self._trial_persist_error,
+                "trial_persist_error": self._trial_persist_error,
                 "trial": self._trial_snapshot(),
                 "startup_gate": {
                     "ready": bool(self._startup_ready),

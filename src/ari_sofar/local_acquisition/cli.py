@@ -60,6 +60,22 @@ def main(argv=None) -> int:
                     raise ValueError(
                         "pcu_dual.command_token_file must be distinct from "
                         "api.token_file")
+                from .ems_readiness import (
+                    EmsExecutionReadinessClient, EmsReadinessError,
+                )
+                try:
+                    EmsExecutionReadinessClient(
+                        address=config.pcu_dual.controller_address,
+                        port=config.pcu_dual.controller_port,
+                        token_file=config.pcu_dual.controller_status_token_file,
+                        use_tls=config.pcu_dual.controller_use_tls,
+                        ca_file=config.pcu_dual.controller_ca_file,
+                        network_timeout_s=config.pcu_dual.readiness_timeout_s,
+                        max_age_s=config.pcu_dual.readiness_max_age_s)
+                except EmsReadinessError as exc:
+                    raise ValueError(
+                        "pcu_dual execution readiness configuration invalid: "
+                        f"{exc}") from exc
             state = Path(config.state_dir).expanduser()
             if state.exists() and not state.is_dir():
                 raise ValueError(f"state_dir is not a directory: {state}")
@@ -73,6 +89,7 @@ def main(argv=None) -> int:
                 "api": config.api.public_dict(),
                 "recording": config.recording.public_dict(),
                 "pcu_commissioning": config.pcu_commissioning.public_dict(),
+                "pcu_dual": config.pcu_dual.public_dict(),
                 "scheduling": {
                     "poll_interval_s": config.poll_interval_s,
                     "cycle_budget_s": config.cycle_budget_s,
@@ -86,6 +103,7 @@ def main(argv=None) -> int:
             }, sort_keys=True, indent=2))
             return 0
         selector_authority = None
+        ems_readiness_client = None
         if config.pcu_dual.enabled:
             from .pcu_dual import PcuAutomaticSelectorClient
             selector_authority = PcuAutomaticSelectorClient(
@@ -98,8 +116,18 @@ def main(argv=None) -> int:
                 use_tls=config.gateway.use_tls, ca_file=config.gateway.ca_file,
                 network_timeout_s=config.gateway.network_timeout_s,
                 owner_id=f"pcu-dual:{config.owner_id}")
+            from .ems_readiness import EmsExecutionReadinessClient
+            ems_readiness_client = EmsExecutionReadinessClient(
+                address=config.pcu_dual.controller_address,
+                port=config.pcu_dual.controller_port,
+                token_file=config.pcu_dual.controller_status_token_file,
+                use_tls=config.pcu_dual.controller_use_tls,
+                ca_file=config.pcu_dual.controller_ca_file,
+                network_timeout_s=config.pcu_dual.readiness_timeout_s,
+                max_age_s=config.pcu_dual.readiness_max_age_s)
         owner = LocalAcquisitionOwner(
-            config, pcu_selector_authority=selector_authority)
+            config, pcu_selector_authority=selector_authority,
+            ems_readiness_client=ems_readiness_client)
         if args.once:
             try:
                 print(json.dumps(owner.run_cycle(), sort_keys=True, indent=2))

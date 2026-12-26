@@ -17,6 +17,7 @@ Safety boundary:
 """
 from __future__ import annotations
 
+import copy
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import hashlib
@@ -52,7 +53,11 @@ from ..control.firmware_semantics import (
     interpret_bms_low_temperature_indication,
 )
 
-EXECUTION_SCHEMA = "ari_sofar_ems_controller_execution_v1"
+EXECUTION_SCHEMA_V1 = "ari_sofar_ems_controller_execution_v1"
+# Legacy v1 schema remains accepted for migration/compatibility; new state is
+# written as checksummed v2.
+EXECUTION_SCHEMA = EXECUTION_SCHEMA_V1
+EXECUTION_SCHEMA_V2 = "ari_sofar_ems_controller_execution_v2"
 ORIGINAL_SNAPSHOT_SCHEMA = "ari_sofar_ems_controller_original_v1"
 AUTONOMOUS_AUTHORIZATION_SCHEMA = (
     "ari_sofar_ems_controller_autonomous_authorization_v1"
@@ -221,14 +226,13 @@ def _parse_iso(value: Any) -> datetime | None:
 
 
 def _fsync_directory(path: Path) -> None:
+    """Fsync a directory; failures propagate so callers fail closed."""
     if os.name != "posix":
         return
     fd = None
     try:
         fd = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
         os.fsync(fd)
-    except OSError:
-        pass
     finally:
         if fd is not None:
             try:
@@ -265,6 +269,12 @@ def _canonical_digest(payload: Mapping[str, Any]) -> str:
     return hashlib.sha256(json.dumps(
         dict(payload), sort_keys=True, separators=(",", ":"),
         ensure_ascii=True).encode("utf-8")).hexdigest()
+
+
+def _state_checksum(payload: Mapping[str, Any]) -> str:
+    checksum_payload = {key: value for key, value in payload.items()
+                        if key != "state_checksum"}
+    return _canonical_digest(checksum_payload)
 
 
 def encode_i32(value: int) -> list[int]:
@@ -1313,12 +1323,15 @@ class AutonomousExecutionManager:
         self.original_store = OriginalSnapshotStore(
             state_dir / "original-snapshot.json",
             device_id=config.device_id)
+        self._persist_failed = False
+        self._persistence_failure: dict[str, Any] | None = None
+        self._state_corrupt = False
+        self._state_corruption: dict[str, Any] | None = None
+        self._state_loaded_existing = False
+        self._state_migrated_legacy = False
+        self._corrupt_persist_event_emitted = False
+        self._inflight_write: dict[str, Any] | None = None
         self._state = self._load_state()
-        if not self._state.get("execution_mode"):
-            self._state["execution_mode"] = self.execution_config.mode
-        if self._state.get("state") in (STATE_MONITORING, STATE_PAUSED) and \
-                not self._state.get("supervised_attempt"):
-            self._state["execution_mode"] = self.execution_config.mode
         self._write_count_boot = int(self._state.get("write_count_boot", 0))
         self._restart_write_count = int(
             self._state.get("restart_recovery_writes", 0))
@@ -1332,6 +1345,18 @@ class AutonomousExecutionManager:
                 "operating_state"))
         self._comm_failures = 0
         self._unresolved_write = self._state.get("unresolved_write")
+        self._last_successful_supervision_at: str | None = \
+            self._state.get("last_successful_supervision_at")
+        self._last_execution_verified_at: str | None = \
+            self._state.get("last_execution_verified_at")
+        self._last_ownership_renewal_at: str | None = \
+            self._state.get("last_ownership_renewal_at")
+        self._last_communication_failure_at: str | None = \
+            self._state.get("last_communication_failure_at")
+        self._last_successful_supervision_mono: float | None = None
+        self._last_execution_verified_mono: float | None = None
+        self._last_ownership_renewal_mono: float | None = None
+        self._last_communication_failure_mono: float | None = None
         self._original = self.original_store.load()
         self._original_error: str | None = None
         if self._original is not None:
@@ -1339,36 +1364,249 @@ class AutonomousExecutionManager:
             if not self._validate_original_snapshot_dict(original):
                 self._original_error = "restoration_snapshot_invalid"
                 self._original = None
-        if self._state.get("original_snapshot_digest") and \
-                self._original is None:
-            self._original_error = "restoration_snapshot_corrupt"
-        if self._original is not None and \
-                self._state.get("original_snapshot_digest") != \
-                self._original.get("capture_sha256"):
-            self._original_error = "restoration_snapshot_digest_mismatch"
-            self._original = None
-        if self._state.get("state") in (STATE_ACTIVE, STATE_COMMUNICATION_LOST,
-                                        STATE_RECOVERING, STATE_ACTIVATING):
-            if self._state.get("execution_mode") == \
-                    EXECUTION_MODE_SUPERVISED or \
-                    self.execution_config.mode == EXECUTION_MODE_SUPERVISED:
+        orphan_original_snapshot = False
+        if not self._state_corrupt:
+            stored_original_digest = self._state.get("original_snapshot_digest")
+            if stored_original_digest and self._original is None:
+                self._original_error = "restoration_snapshot_corrupt"
+            elif stored_original_digest and self._original is not None and \
+                    stored_original_digest != \
+                    self._original.get("capture_sha256"):
+                self._original_error = "restoration_snapshot_digest_mismatch"
+                self._original = None
+            elif self._original is not None and not stored_original_digest:
+                # A valid captured original snapshot exists without a matching
+                # execution-state digest (for example after removal of a
+                # corrupt execution.json).  Never silently discard it or
+                # overwrite it; adopt it as a fail-closed restoration
+                # obligation that requires explicit read-only reconciliation.
+                orphan_original_snapshot = True
+
+        changed = False
+        if not self._state_corrupt and orphan_original_snapshot:
+            self._state = self._default_state()
+            self._state.update({
+                "state": STATE_RECOVERY_REQUIRED,
+                "reason": "orphan_original_snapshot_requires_reconciliation",
+                "execution_mode": self.execution_config.mode,
+                "last_preflight_blockers": [
+                    "orphan_original_snapshot", "recovery_required",
+                    "restoration_failed"],
+                "ownership_held": False,
+                "gateway_ownership": None,
+                "restoration_required": True,
+                "restoration_verified": False,
+                "restoration_failed": True,
+                "restoration_failure": {
+                    "category": "orphan_original_snapshot",
+                    "message": (
+                        "Valid original restoration snapshot exists without "
+                        "execution-state provenance; explicit read-only "
+                        "reconciliation or fresh-preflight restoration is "
+                        "required"),
+                    "recorded_at": _utc_iso(self.wall_clock),
+                    "no_automatic_retry": True,
+                    "evidence_preserved": True,
+                },
+                "original_snapshot_digest":
+                    self._original.get("capture_sha256"),
+            })
+            self._unresolved_write = None
+            changed = True
+            self._emit("execution_orphan_original_snapshot_detected", "error", {
+                "state": STATE_RECOVERY_REQUIRED,
+                "original_snapshot_digest":
+                    self._original.get("capture_sha256"),
+                "restoration_required": True,
+                "restoration_failed": True,
+                "fail_closed": True,
+                "physical_transmission": False,
+                "no_automatic_retry": True,
+            })
+        if self._state_corrupt:
+            # Never trust or overwrite corrupted state: keep the corrupt file
+            # as evidence, enter a visible fail-closed recovery state and block
+            # every new physical operation.
+            self._state = self._default_state()
+            self._state.update({
+                "state": STATE_RECOVERY_REQUIRED,
+                "reason": "execution_state_corrupt",
+                "execution_mode": self.execution_config.mode,
+                "last_preflight_blockers": [
+                    "execution_state_corrupt", "recovery_required"],
+                "state_corruption": dict(self._state_corruption or {}),
+                "ownership_held": False,
+                "gateway_ownership": None,
+            })
+            if self._original is not None:
+                self._state["restoration_required"] = True
+                self._state["restoration_verified"] = False
+                self._state["original_snapshot_digest"] = \
+                    self._original.get("capture_sha256")
+            self._unresolved_write = None
+            self._write_count_boot = 0
+            self._restart_write_count = 0
+            self._last_verified_actual = None
+            self._last_verified_at = None
+            self._last_verified_operating_state = None
+            self._emit("execution_state_corrupt", "error", {
+                **dict(self._state_corruption or {}),
+                "fail_closed": True,
+                "physical_operations_blocked": True,
+                "state": STATE_RECOVERY_REQUIRED,
+            })
+        else:
+            if not self._state.get("execution_mode"):
+                self._state["execution_mode"] = self.execution_config.mode
+            if self._state.get("state") in (STATE_MONITORING, STATE_PAUSED) \
+                    and not self._state.get("supervised_attempt"):
+                self._state["execution_mode"] = self.execution_config.mode
+            previous_state = self._state.get("state")
+            previous_ownership = bool(self._state.get("ownership_held"))
+            previous_gateway = self._state.get("gateway_ownership")
+            previous_reason = self._state.get("reason")
+            # A process restart never retains live local/gateway leases.
+            self._state["ownership_held"] = False
+            self._state["gateway_ownership"] = None
+            if previous_ownership or previous_gateway is not None:
+                changed = True
+            supervised = (
+                self._state.get("execution_mode") ==
+                EXECUTION_MODE_SUPERVISED or
+                self.execution_config.mode == EXECUTION_MODE_SUPERVISED)
+            if previous_state == STATE_RESTORING:
+                self._record_restoration_failure_state(
+                    "controller_restarted_during_restoration",
+                    "Controller restarted while restoration was in progress; "
+                    "restoration is unverified and no automatic retry occurs",
+                    crash_during_restoring=True)
+                self._state["state"] = STATE_RECOVERY_REQUIRED
+                self._state["reason"] = \
+                    "controller_restarted_during_restoration"
+                self._state["last_preflight_blockers"] = [
+                    "recovery_required", "restoration_failed"]
+                changed = True
+            elif supervised and previous_state in (
+                    STATE_ACTIVE, STATE_COMMUNICATION_LOST, STATE_RECOVERING,
+                    STATE_ACTIVATING, STATE_STARTING):
                 # Supervised commissioning never auto-recovers or reactivates:
                 # an operator must inspect and explicitly Stop & Restore or
                 # issue a fresh authorization/attempt.
                 self._state["state"] = STATE_FAULT
                 self._state["reason"] = (
                     "supervised_session_interrupted_no_automatic_reactivation")
-                self._state["ownership_held"] = False
-                self._state["gateway_ownership"] = None
-            else:
-                # Ordinary service restart/crash: do not restore or replay writes
-                # blindly; recover via fresh preflight on next supervision tick.
+                changed = changed or (
+                    previous_state != STATE_FAULT or
+                    previous_reason != self._state["reason"])
+            elif previous_state == STATE_STARTING:
+                self._state["state"] = STATE_RECOVERY_REQUIRED
+                self._state["reason"] = "controller_restarted_during_start"
+                self._state["last_preflight_blockers"] = [
+                    "recovery_required", "controller_restarted_during_start"]
+                changed = True
+            elif previous_state == STATE_ACTIVATING:
+                # Activation may have completed verified writes before the
+                # crash; recover only through fresh preflight/change-only.
                 self._state["state"] = STATE_RECOVERING
                 self._state["reason"] = "controller_restarted_recovery_pending"
-                self._state["ownership_held"] = False
-        if self._unresolved_write:
-            self._state["state"] = STATE_RECOVERY_REQUIRED
-            self._state["reason"] = "unresolved_physical_write_requires_reconciliation"
+                changed = True
+            elif previous_state in (
+                    STATE_ACTIVE, STATE_COMMUNICATION_LOST, STATE_RECOVERING):
+                # Ordinary service restart/crash: do not restore or replay
+                # writes blindly; recover via fresh preflight on next tick.
+                self._state["state"] = STATE_RECOVERING
+                self._state["reason"] = "controller_restarted_recovery_pending"
+                changed = True
+            elif previous_state in (
+                    STATE_MONITORING, STATE_PAUSED, STATE_MANUAL_OWNERSHIP,
+                    STATE_FAULT, STATE_RECOVERY_REQUIRED):
+                pass
+            else:
+                self._state["state"] = STATE_FAULT
+                self._state["reason"] = "unknown_persisted_execution_state"
+                self._state["last_preflight_blockers"] = [
+                    "unknown_persisted_execution_state"]
+                changed = True
+            marker = self._state.get("inflight_write")
+            if marker is not None:
+                converted = self._unresolved_from_inflight_marker(marker)
+                if converted is None:
+                    self._state_corrupt = True
+                    self._state_corruption = {
+                        "category": "inflight_write_marker_invalid",
+                        "reason": "inflight_write_marker_invalid",
+                        "path_name": self.state_path.name,
+                        "detected_at": _utc_iso(self.wall_clock),
+                        "error_class": "StateIntegrityError",
+                        "message": "Persisted inflight write marker is invalid",
+                        "fail_closed": True,
+                        "physical_operations_blocked": True,
+                        "evidence_preserved": True,
+                    }
+                    self._state = self._default_state()
+                    self._state.update({
+                        "state": STATE_RECOVERY_REQUIRED,
+                        "reason": "inflight_write_marker_invalid",
+                        "execution_mode": self.execution_config.mode,
+                        "last_preflight_blockers": [
+                            "execution_state_corrupt", "recovery_required"],
+                        "state_corruption": dict(self._state_corruption),
+                        "ownership_held": False,
+                        "gateway_ownership": None,
+                    })
+                    if self._original is not None:
+                        self._state["restoration_required"] = True
+                        self._state["original_snapshot_digest"] = \
+                            self._original.get("capture_sha256")
+                    self._unresolved_write = None
+                    self._emit("execution_state_corrupt", "error", {
+                        **dict(self._state_corruption),
+                        "fail_closed": True,
+                        "physical_operations_blocked": True,
+                        "state": STATE_RECOVERY_REQUIRED,
+                    })
+                else:
+                    self._unresolved_write = converted
+                    self._state["inflight_write"] = None
+                    self._state["state"] = STATE_RECOVERY_REQUIRED
+                    self._state["reason"] = (
+                        "inflight_physical_write_requires_reconciliation")
+                    self._state["last_preflight_blockers"] = [
+                        "recovery_required"]
+                    self._inflight_write = None
+                    changed = True
+                    self._emit("autonomous_inflight_write_requires_reconciliation",
+                               "error", {
+                        **converted,
+                        "restoration_obligation_preserved": True,
+                        "no_automatic_retry": True,
+                        "physical_transmission": False,
+                    })
+            if self._unresolved_write and not self._state_corrupt:
+                self._state["state"] = STATE_RECOVERY_REQUIRED
+                self._state["reason"] = (
+                    "unresolved_physical_write_requires_reconciliation")
+                self._state["last_preflight_blockers"] = [
+                    "recovery_required"]
+                changed = True
+            if self._state_migrated_legacy:
+                changed = True
+            if changed and previous_state != self._state.get("state") and \
+                    not self._state_corrupt:
+                self._emit("execution_state_restart_normalized", "warning", {
+                    "previous_state": previous_state,
+                    "state": self._state.get("state"),
+                    "reason": self._state.get("reason"),
+                    "ownership_cleared": True,
+                    "restoration_required": bool(
+                        self._state.get("restoration_required")),
+                    "restoration_failed": bool(
+                        self._state.get("restoration_failed")),
+                    "no_automatic_retry": True,
+                    "physical_transmission": False,
+                })
+            if changed and not self._state_corrupt:
+                self._persist()
 
     def _emit(self, event: str, severity: str = "info",
               details: Mapping[str, Any] | None = None) -> None:
@@ -1377,9 +1615,65 @@ class AutonomousExecutionManager:
         except Exception:
             pass
 
+    def _record_restoration_failure_state(
+            self, category: str, message: str, **extra: Any
+    ) -> dict[str, Any]:
+        failure = {
+            "category": category,
+            "message": message,
+            "recorded_at": _utc_iso(self.wall_clock),
+            "no_automatic_retry": True,
+            **extra,
+        }
+        self._state["restoration_failed"] = True
+        self._state["restoration_failure"] = failure
+        self._state["restoration_required"] = True
+        self._state["restoration_verified"] = False
+        return failure
+
+    def _unresolved_from_inflight_marker(
+            self, marker: Any) -> dict[str, Any] | None:
+        if not isinstance(marker, Mapping):
+            return None
+        address = marker.get("register_address")
+        words = marker.get("expected_words")
+        if isinstance(address, bool) or not isinstance(address, int) or \
+                not isinstance(words, list) or not words or any(
+                    isinstance(word, bool) or not isinstance(word, int) or
+                    not 0 <= word <= 0xFFFF for word in words):
+            return None
+        pre_words = marker.get("pre_write_words")
+        if pre_words is not None and (
+                not isinstance(pre_words, list) or any(
+                    isinstance(word, bool) or not isinstance(word, int) or
+                    not 0 <= word <= 0xFFFF for word in pre_words)):
+            return None
+        return {
+            "register_address": address,
+            "register_hex": f"0x{address:04X}",
+            "register_width": len(words),
+            "expected_words": list(words),
+            "pre_write_words": list(pre_words) if pre_words is not None else None,
+            "request_id": str(marker.get("request_id") or ""),
+            "error_category": "inflight_write_interrupted_on_restart",
+            "message": (
+                "Controller restarted with a durable pre-dispatch inflight "
+                "write marker; physical outcome requires read-only "
+                "reconciliation and no automatic retry is permitted"),
+            "recorded_at": _utc_iso(self.wall_clock),
+            "transmission": {
+                "source": "durable_inflight_write_marker",
+                "interrupted_phase": marker.get("phase"),
+                "marker_created_at": marker.get("created_at"),
+                "authorization_sha256": marker.get("authorization_sha256"),
+            },
+            "source": "inflight_write_marker_on_restart",
+            "no_automatic_retry": True,
+        }
+
     def _default_state(self) -> dict[str, Any]:
         return {
-            "schema": EXECUTION_SCHEMA,
+            "schema": EXECUTION_SCHEMA_V2,
             "device_id": self.config.device_id,
             "profile": "fixed_passive",
             "execution_mode": self.execution_config.mode,
@@ -1393,10 +1687,17 @@ class AutonomousExecutionManager:
             "original_snapshot_digest": None,
             "restoration_required": False,
             "restoration_verified": False,
+            "restoration_failed": False,
+            "restoration_failure": None,
             "last_restoration_verified_at": None,
             "unresolved_write": None,
+            "inflight_write": None,
             "last_verified_actual": None,
             "last_verified_at": None,
+            "last_successful_supervision_at": None,
+            "last_execution_verified_at": None,
+            "last_ownership_renewal_at": None,
+            "last_communication_failure_at": None,
             "last_preflight_blockers": [],
             "write_count_boot": 0,
             "restart_recovery_writes": 0,
@@ -1419,35 +1720,385 @@ class AutonomousExecutionManager:
             },
         }
 
+    def _mark_state_corrupt(self, category: str, message: str,
+                            *, error_class: str = "StateIntegrityError",
+                            raw: bytes | None = None) -> dict[str, Any]:
+        self._state_corrupt = True
+        info = {
+            "category": category,
+            "reason": category,
+            "path_name": self.state_path.name,
+            "detected_at": _utc_iso(self.wall_clock),
+            "error_class": error_class,
+            "message": message,
+            "fail_closed": True,
+            "physical_operations_blocked": True,
+            "evidence_preserved": bool(raw is not None),
+            "evidence_path_name": self.state_path.name,
+            "byte_length": len(raw) if raw is not None else None,
+        }
+        self._state_corruption = info
+        return info
+
     def _load_state(self) -> dict[str, Any]:
-        if not self.state_path.is_file():
-            return self._default_state()
         try:
-            data = json.loads(self.state_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+            exists = self.state_path.exists()
+        except OSError as exc:
+            info = self._mark_state_corrupt(
+                "execution_state_stat_failed",
+                f"{type(exc).__name__}: {exc}"[:300],
+                error_class=type(exc).__name__)
+            return {"state": STATE_RECOVERY_REQUIRED,
+                    "state_corruption": info}
+        if not exists:
+            self._state_loaded_existing = False
             return self._default_state()
-        if not isinstance(data, dict) or \
-                data.get("schema") != EXECUTION_SCHEMA or \
-                data.get("device_id") != self.config.device_id:
-            return self._default_state()
+        self._state_loaded_existing = True
+        raw: bytes | None = None
+        try:
+            if not self.state_path.is_file():
+                raise OSError("execution state path is not a regular file")
+            raw = self.state_path.read_bytes()
+        except OSError as exc:
+            info = self._mark_state_corrupt(
+                "execution_state_unreadable",
+                f"{type(exc).__name__}: {exc}"[:300],
+                error_class=type(exc).__name__, raw=raw)
+            return {"state": STATE_RECOVERY_REQUIRED,
+                    "state_corruption": info}
+        if not raw or not raw.strip():
+            info = self._mark_state_corrupt(
+                "execution_state_empty",
+                "Execution state file exists but is empty", raw=raw)
+            return {"state": STATE_RECOVERY_REQUIRED,
+                    "state_corruption": info}
+        try:
+            data = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError) as exc:
+            category = ("execution_state_truncated"
+                        if not raw.rstrip().endswith(
+                            (b"}", b"]", b"\"", b"0", b"1", b"2", b"3",
+                             b"4", b"5", b"6", b"7", b"8", b"9"))
+                        else "execution_state_invalid_json")
+            info = self._mark_state_corrupt(
+                category, f"{type(exc).__name__}: {exc}"[:300],
+                error_class=type(exc).__name__, raw=raw)
+            return {"state": STATE_RECOVERY_REQUIRED,
+                    "state_corruption": info}
+        if not isinstance(data, dict):
+            info = self._mark_state_corrupt(
+                "execution_state_invalid_schema",
+                "Execution state root must be a JSON object", raw=raw)
+            return {"state": STATE_RECOVERY_REQUIRED,
+                    "state_corruption": info}
+        schema = data.get("schema")
+        if schema == EXECUTION_SCHEMA_V2:
+            checksum = data.get("state_checksum")
+            if not isinstance(checksum, str) or \
+                    checksum != _state_checksum(data):
+                info = self._mark_state_corrupt(
+                    "execution_state_checksum_mismatch",
+                    "Execution state checksum is missing or does not match",
+                    raw=raw)
+                return {"state": STATE_RECOVERY_REQUIRED,
+                        "state_corruption": info}
+        elif schema == EXECUTION_SCHEMA_V1:
+            # Legacy v1 state without checksum is accepted for migration.
+            if "state_checksum" in data and data.get("state_checksum") != \
+                    _state_checksum(data):
+                info = self._mark_state_corrupt(
+                    "execution_state_checksum_mismatch",
+                    "Legacy execution state checksum does not match", raw=raw)
+                return {"state": STATE_RECOVERY_REQUIRED,
+                        "state_corruption": info}
+            self._state_migrated_legacy = True
+        else:
+            info = self._mark_state_corrupt(
+                "execution_state_unsupported_schema",
+                f"Unsupported execution state schema: {schema!r}", raw=raw)
+            return {"state": STATE_RECOVERY_REQUIRED,
+                    "state_corruption": info}
+        if data.get("device_id") != self.config.device_id:
+            info = self._mark_state_corrupt(
+                "execution_state_device_mismatch",
+                "Execution state device_id does not match this controller",
+                raw=raw)
+            return {"state": STATE_RECOVERY_REQUIRED,
+                    "state_corruption": info}
         base = self._default_state()
         base.update(data)
         return base
 
-    def _persist(self) -> None:
+    def _persist(self) -> bool:
+        if self._state_corrupt:
+            # Keep corrupt evidence intact; fail closed without overwriting.
+            if not self._corrupt_persist_event_emitted:
+                self._corrupt_persist_event_emitted = True
+                self._emit("execution_state_persist_blocked_corrupt", "error", {
+                    **dict(self._state_corruption or {}),
+                    "fail_closed": True,
+                    "physical_operations_blocked": True,
+                })
+            return False
+        self._state["schema"] = EXECUTION_SCHEMA_V2
         self._state["write_count_boot"] = self._write_count_boot
         self._state["restart_recovery_writes"] = self._restart_write_count
         self._state["unresolved_write"] = self._unresolved_write
+        self._state["inflight_write"] = self._inflight_write
         self._state["last_verified_actual"] = self._last_verified_actual
         self._state["last_verified_at"] = self._last_verified_at
+        self._state["last_successful_supervision_at"] = \
+            self._last_successful_supervision_at
+        self._state["last_execution_verified_at"] = \
+            self._last_execution_verified_at
+        self._state["last_ownership_renewal_at"] = \
+            self._last_ownership_renewal_at
+        self._state["last_communication_failure_at"] = \
+            self._last_communication_failure_at
         if self._original is not None:
             self._state["original_snapshot_digest"] = \
                 self._original.get("capture_sha256")
         self._state["updated_at"] = _utc_iso(self.wall_clock)
+        self._state["state_checksum"] = _state_checksum(self._state)
         try:
             _atomic_json(self.state_path, self._state)
-        except OSError:
-            pass
+        except Exception as exc:
+            self._record_persist_failure(exc)
+            return False
+        # In-process persistence failure latch stays fail-closed for the
+        # lifetime of this process even if a later write succeeds; no state is
+        # promoted to active/verified while latched.
+        return True
+
+    def _record_persist_failure(self, exc: BaseException) -> None:
+        previous = self._persistence_failure
+        failure = {
+            "error_class": type(exc).__name__,
+            "category": "execution_state_persist_failed",
+            "message": f"{type(exc).__name__}: {exc}"[:300],
+            "path_name": self.state_path.name,
+            "failed_at": _utc_iso(self.wall_clock),
+            "fail_closed": True,
+            "physical_operations_blocked": True,
+        }
+        self._persist_failed = True
+        self._persistence_failure = failure
+        # Safety-critical persistence failure is fail-closed regardless of the
+        # current state (including recovering/communication_lost), so a later
+        # supervision tick cannot promote ACTIVE while latched.
+        self._state["state"] = STATE_FAULT
+        self._state["reason"] = "state_persistence_failed"
+        self._state["last_preflight_blockers"] = ["state_persistence_failed"]
+        if self._state.get("ownership_held"):
+            try:
+                self._ownership_release(
+                    "state_persistence_failed", best_effort=True)
+            except Exception:
+                self._state["ownership_held"] = False
+                self._state["gateway_ownership"] = None
+        if previous is None or previous.get("error_class") != \
+                failure["error_class"]:
+            self._emit("execution_state_persist_failed", "error", {
+                **failure,
+                "safety_critical": True,
+                "state": self._state.get("state"),
+                "physical_transmission": False,
+            })
+
+    def _supervision_max_age_s(self) -> float:
+        """Maximum accepted supervision/verification evidence age.
+
+        Documented contract: supervision evidence may be at most two verify
+        intervals old or the configured acquisition freshness window,
+        whichever is longer, to tolerate one bounded delayed supervision cycle
+        without accepting stale active readiness.
+        """
+        return max(
+            2.0 * float(self.execution_config.verify_interval_s),
+            float(self.config.freshness_max_age_s))
+
+    def _mark_supervision_success(self, *, execution_verified: bool = True
+                                  ) -> None:
+        now_iso = _utc_iso(self.wall_clock)
+        now_mono = self.clock()
+        self._last_successful_supervision_at = now_iso
+        self._last_successful_supervision_mono = now_mono
+        self._state["last_successful_supervision_at"] = now_iso
+        if execution_verified:
+            self._last_execution_verified_at = now_iso
+            self._last_execution_verified_mono = now_mono
+            self._state["last_execution_verified_at"] = now_iso
+
+    def _mark_execution_verified(self) -> None:
+        now_iso = _utc_iso(self.wall_clock)
+        self._last_execution_verified_at = now_iso
+        self._last_execution_verified_mono = self.clock()
+        self._state["last_execution_verified_at"] = now_iso
+
+    def _mark_ownership_renewal(self) -> None:
+        now_iso = _utc_iso(self.wall_clock)
+        self._last_ownership_renewal_at = now_iso
+        self._last_ownership_renewal_mono = self.clock()
+        self._state["last_ownership_renewal_at"] = now_iso
+
+    def _mark_communication_failure(self) -> None:
+        now_iso = _utc_iso(self.wall_clock)
+        self._last_communication_failure_at = now_iso
+        self._last_communication_failure_mono = self.clock()
+        self._state["last_communication_failure_at"] = now_iso
+
+    def _restoration_obligation_valid(self) -> bool:
+        """True only when a validated original snapshot is the active obligation."""
+        return bool(
+            self._original is not None and
+            self._state.get("restoration_required") is True and
+            not self._original_error and
+            self._state.get("original_snapshot_digest") ==
+            self._original.get("capture_sha256"))
+
+    def _supervision_status(
+            self, authorization: Mapping[str, Any] | None = None
+    ) -> dict[str, Any]:
+        state = self._state.get("state", STATE_MONITORING)
+        max_age = self._supervision_max_age_s()
+        age_s = None
+        if self._last_successful_supervision_mono is not None:
+            age_s = round(max(
+                0.0, self.clock() - self._last_successful_supervision_mono), 3)
+        fresh = bool(age_s is not None and age_s <= max_age)
+        auth_valid = bool(
+            authorization.get("valid")
+            if isinstance(authorization, Mapping) else False)
+        ownership_held = bool(self._state.get("ownership_held"))
+        unresolved = bool(self._unresolved_write)
+        restoration_failed = bool(self._state.get("restoration_failed"))
+        blockers: list[str] = []
+        if state != STATE_ACTIVE:
+            blockers.append("state_not_active")
+        if not fresh:
+            blockers.append("supervision_stale" if age_s is not None
+                            else "supervision_unavailable")
+        if not auth_valid:
+            blockers.append("authorization_invalid")
+        if not ownership_held:
+            blockers.append("ownership_not_held")
+        if unresolved:
+            blockers.append("unresolved_write")
+        if restoration_failed:
+            blockers.append("restoration_failed")
+        if state == STATE_ACTIVE and not self._restoration_obligation_valid():
+            blockers.append("restoration_obligation_missing")
+        if self._state_corrupt:
+            blockers.append("execution_state_corrupt")
+        if self._persist_failed:
+            blockers.append("state_persistence_failed")
+        if self._state.get("restoration_failure") is not None:
+            if not restoration_failed:
+                blockers.append("restoration_failed")
+        healthy = bool(not blockers)
+        return {
+            "healthy": healthy,
+            "fresh": fresh,
+            "age_s": age_s,
+            "max_age_s": max_age,
+            "last_successful_at": self._last_successful_supervision_at,
+            "last_execution_verified_at": self._last_execution_verified_at,
+            "last_ownership_renewal_at": self._last_ownership_renewal_at,
+            "last_communication_failure_at":
+                self._last_communication_failure_at,
+            "blockers": blockers,
+        }
+
+    def _optional_operation_readiness(
+            self, authorization: Mapping[str, Any] | None,
+            supervision: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        state = self._state.get("state", STATE_MONITORING)
+        authorization = authorization or {}
+        supervision = dict(supervision or self._supervision_status(
+            authorization))
+        auth_valid = bool(authorization.get("valid"))
+        ownership_held = bool(self._state.get("ownership_held"))
+        unresolved = bool(self._unresolved_write)
+        restoration_failed = bool(self._state.get("restoration_failed"))
+        restoration_obligation_valid = self._restoration_obligation_valid()
+        active_regulation = state == STATE_ACTIVE and not self._state_corrupt
+        regulation_confirmed = bool(
+            active_regulation and supervision.get("fresh") and auth_valid and
+            ownership_held and not unresolved and not restoration_failed and
+            restoration_obligation_valid and
+            not self._state_corrupt and not self._persist_failed)
+        blockers: list[str] = []
+
+        def add(blocker: str) -> None:
+            if blocker not in blockers:
+                blockers.append(blocker)
+
+        if not active_regulation:
+            add("state_not_active")
+        if not supervision.get("fresh"):
+            add("supervision_stale"
+                if supervision.get("age_s") is not None
+                else "supervision_unavailable")
+        if not auth_valid:
+            add("authorization_invalid")
+        if not ownership_held:
+            add("ownership_not_held")
+        if unresolved:
+            add("unresolved_write")
+        if restoration_failed:
+            add("restoration_failed")
+        if not restoration_obligation_valid:
+            add("restoration_obligation_missing")
+        if self._state_corrupt:
+            add("execution_state_corrupt")
+        if self._persist_failed:
+            add("state_persistence_failed")
+        recovery_obligation_present = bool(
+            unresolved or restoration_failed or self._state_corrupt or
+            state in (STATE_RECOVERY_REQUIRED, STATE_RECOVERING,
+                      STATE_RESTORING))
+        return {
+            "contract": "ems_optional_operation_readiness_v1",
+            "evaluated_at": _utc_iso(self.wall_clock),
+            "ready": bool(regulation_confirmed and not blockers),
+            "blockers": blockers,
+            "state": state,
+            "active_regulation": active_regulation,
+            "regulation_confirmed": regulation_confirmed,
+            "authorization_valid": auth_valid,
+            "ownership_held": ownership_held,
+            "ownership_mode": (
+                AUTONOMOUS_OWNERSHIP_MODE if ownership_held else None),
+            "owner_id": self._state.get("owner_id"),
+            "generation": int(self._state.get("generation", 0)),
+            "supervision": dict(supervision),
+            "last_successful_supervision_at":
+                self._last_successful_supervision_at,
+            "supervision_max_age_s": self._supervision_max_age_s(),
+            # A normal outstanding restoration obligation is expected while
+            # active regulation is verified and is deliberately allowed here.
+            "normal_restoration_obligation_present": bool(
+                restoration_obligation_valid),
+            "recovery_obligation_present": recovery_obligation_present,
+            "unresolved_write": unresolved,
+            "restoration_failed": restoration_failed,
+        }
+
+    def _persistence_blocked_result(self) -> dict[str, Any] | None:
+        if self._state_corrupt:
+            return self._blocked_result(
+                "execution_state_corrupt",
+                "Persisted execution state is corrupt/invalid; fail-closed "
+                "recovery is required and no physical operation is permitted",
+                ["execution_state_corrupt", "recovery_required"])
+        if self._persist_failed:
+            return self._blocked_result(
+                "state_persistence_failed",
+                "Safety-critical execution state persistence failed; new "
+                "physical operations/activation are blocked",
+                ["state_persistence_failed"])
+        return None
 
     def _ensure_authorization(self) -> dict[str, Any]:
         return load_execution_authorization(
@@ -2202,6 +2853,7 @@ class AutonomousExecutionManager:
         self._state["ownership_acquired_at"] = _utc_iso(self.wall_clock)
         self._state["gateway_ownership"] = gateway_lease
         self._state["ownership_last_error"] = None
+        self._mark_ownership_renewal()
         self._emit("autonomous_ownership_acquired", "info", {
             "owner_id": owner_id, "mode": AUTONOMOUS_OWNERSHIP_MODE,
             "reason": reason, "lease": result,
@@ -2239,7 +2891,19 @@ class AutonomousExecutionManager:
                 gateway_envelope.get("ownership"))
         self._state["ownership_held"] = True
         self._state["ownership_last_error"] = None
+        self._mark_ownership_renewal()
         return result
+
+    def _ownership_lease_valid_for_active(self) -> tuple[bool, str | None]:
+        owner_id = self._state.get("owner_id")
+        if not owner_id or not self._state.get("ownership_held"):
+            return False, "ownership_not_held"
+        if self._gateway_ownership_supported():
+            lease = self._state.get("gateway_ownership")
+            if not isinstance(lease, Mapping) or not lease.get("lease_id") or \
+                    lease.get("owner_id") != owner_id:
+                return False, "gateway_command_ownership_missing"
+        return True, None
 
     def _ownership_release(self, reason: str, *, best_effort: bool = False
                            ) -> bool:
@@ -2337,6 +3001,17 @@ class AutonomousExecutionManager:
             desired: Mapping[str, Any] | None,
             restoration_target: Mapping[str, Any] | None
     ) -> dict[str, Any]:
+        if self._state_corrupt:
+            raise CommandTransactionError(
+                "Persisted execution state is corrupt; physical operations are blocked",
+                category="execution_state_corrupt",
+                blockers=["execution_state_corrupt", "recovery_required"])
+        if self._persist_failed:
+            raise CommandTransactionError(
+                "Safety-critical execution state persistence failed; command "
+                "dispatch is blocked",
+                category="state_persistence_failed",
+                blockers=["state_persistence_failed"])
         owner_id = self._state.get("owner_id")
         if not self._state.get("ownership_held") or not owner_id:
             raise CommandTransactionError(
@@ -2369,6 +3044,7 @@ class AutonomousExecutionManager:
                     blockers=[category]) from exc
             paused = True
             transaction["paused"] = True
+            self._mark_ownership_renewal()
             ownership_status = (status.get("ownership")
                                 if isinstance(status, Mapping) else None)
             handover = (ownership_status.get("handover")
@@ -2425,6 +3101,7 @@ class AutonomousExecutionManager:
                          if isinstance(envelope, Mapping) else None)
                 self._state["gateway_ownership"] = \
                     self._gateway_lease_summary(lease)
+                self._mark_ownership_renewal()
             effective_authorization = self._revalidate_command_authorization(
                 authorization, restoration=restoration_target is not None)
             scope = self._authorization_scope(
@@ -2486,6 +3163,7 @@ class AutonomousExecutionManager:
                     owner_id,
                     ttl_s=float(self.execution_config.ownership_ttl_s),
                     reason=f"Resume acquisition after {reason}")
+                self._mark_ownership_renewal()
             except Exception as exc:
                 resumed = False
                 error_category = str(
@@ -2512,6 +3190,30 @@ class AutonomousExecutionManager:
                      restoration_target: Mapping[str, Any] | None = None,
                      request_id: str | None = None,
                      enforce_cooldown: bool = False) -> dict[str, Any]:
+        if self._state_corrupt:
+            return {
+                "request_status": "failure",
+                "error_category": "execution_state_corrupt",
+                "message": "Persisted execution state is corrupt; no write sent",
+                "physical_transmission": False,
+                "outcome_unknown": False,
+            }
+        if self._persist_failed:
+            return {
+                "request_status": "failure",
+                "error_category": "state_persistence_failed",
+                "message": "Safety-critical state persistence failed; no write sent",
+                "physical_transmission": False,
+                "outcome_unknown": False,
+            }
+        if self._inflight_write is not None:
+            return {
+                "request_status": "failure",
+                "error_category": "inflight_write_present",
+                "message": "A durable inflight write marker is already present; no new write sent",
+                "physical_transmission": False,
+                "outcome_unknown": False,
+            }
         scope = self._authorization_scope(authorization, register_address)
         if scope is None or not _scope_words_valid(scope, list(words)):
             return {
@@ -2594,6 +3296,37 @@ class AutonomousExecutionManager:
             self, authorization: Mapping[str, Any], register_address: int,
             words: list[int], *, pre_write_words: list[int] | None,
             request_id: str, nonce: str) -> dict[str, Any]:
+        marker = {
+            "register_address": register_address,
+            "register_hex": f"0x{register_address:04X}",
+            "register_width": len(words),
+            "expected_words": list(words),
+            "pre_write_words": (list(pre_write_words)
+                                if pre_write_words is not None else None),
+            "request_id": request_id,
+            "nonce": nonce,
+            "phase": "pre_dispatch",
+            "created_at": _utc_iso(self.wall_clock),
+            "authorization_sha256": authorization.get("authorization_sha256"),
+            "no_automatic_retry": True,
+        }
+        # Durable pre-dispatch marker: a crash before/after dispatch or before
+        # final verified state persistence always recovers conservatively into
+        # unresolved_write/recovery_required (never blind retry).
+        self._inflight_write = marker
+        if not self._persist():
+            self._inflight_write = None
+            return {
+                "request_status": "failure",
+                "error_category": "state_persistence_failed",
+                "message": (
+                    "Could not durably persist the pre-dispatch inflight write "
+                    "marker; no command was sent"),
+                "physical_transmission": False,
+                "outcome_unknown": False,
+                "no_automatic_retry": True,
+                "persistence_failed": True,
+            }
         try:
             result = self._writer.write_words(
                 register_address, list(words), request_id=request_id,
@@ -2607,11 +3340,12 @@ class AutonomousExecutionManager:
                 "outcome_unknown": True,
                 "write_acknowledged": True,
             }
+        if isinstance(result, Mapping):
+            self._inflight_write["phase"] = "writer_result_received"
         self._write_count_boot += 1
         self._state["authorization_write_count"] = (
             int(self._state.get("authorization_write_count", 0)) + 1)
         self._last_write_mono = self.clock()
-        self._persist()
         if not isinstance(result, Mapping):
             result = {
                 "request_status": "failure",
@@ -2660,6 +3394,7 @@ class AutonomousExecutionManager:
                     "message": "Fresh readback after command failed; no retry",
                     "physical_transmission": True,
                 }
+            self._mark_execution_verified()
             self._emit("autonomous_command_verified", "info", {
                 "register_address": register_address,
                 "register_hex": f"0x{register_address:04X}",
@@ -2671,6 +3406,41 @@ class AutonomousExecutionManager:
                 "physical_transmission": True,
                 "no_automatic_retry": True,
             })
+            # Clear the durable inflight marker only together with the
+            # verified command result being durably persisted.
+            self._inflight_write = None
+            if not self._persist():
+                record = self._unresolved_from_inflight_marker(marker) or {
+                    "register_address": register_address,
+                    "register_hex": f"0x{register_address:04X}",
+                    "register_width": len(words),
+                    "expected_words": list(words),
+                    "pre_write_words": (
+                        list(pre_write_words)
+                        if pre_write_words is not None else None),
+                    "request_id": request_id,
+                    "transmission": {},
+                    "no_automatic_retry": True,
+                }
+                record["error_category"] = \
+                    "state_persistence_failed_after_verified_write"
+                record["message"] = (
+                    "Verified write result could not be durably persisted; "
+                    "fail-closed reconciliation required")
+                self._unresolved_write = record
+                self._state["state"] = STATE_RECOVERY_REQUIRED
+                self._state["reason"] = "state_persistence_failed"
+                self._state["last_preflight_blockers"] = [
+                    "recovery_required", "state_persistence_failed"]
+                return {
+                    "request_status": "failure",
+                    "error_category": "state_persistence_failed",
+                    "message": record["message"],
+                    "physical_transmission": True,
+                    "outcome_unknown": False,
+                    "no_automatic_retry": True,
+                    "persistence_failed": True,
+                }
             return result
         category = str(result.get("error_category") or "command_failed")
         message = str(result.get("error_message") or category)
@@ -2679,6 +3449,8 @@ class AutonomousExecutionManager:
                 register_address, words, pre_write_words, request_id,
                 category, message, transmission=dict(result))
         else:
+            self._inflight_write = None
+            persisted = self._persist()
             self._emit("autonomous_command_refused", "warning", {
                 "register_address": register_address,
                 "register_hex": f"0x{register_address:04X}",
@@ -2687,7 +3459,21 @@ class AutonomousExecutionManager:
                 "error_message": message,
                 "physical_transmission": False,
                 "no_automatic_retry": True,
+                "persistence_failed": not persisted,
             })
+            if not persisted:
+                return {
+                    "request_status": "failure",
+                    "error_category": "state_persistence_failed",
+                    "message": (
+                        f"Command {category} but state persistence failed; "
+                        "fail-closed blocking applied"),
+                    "original_error_category": category,
+                    "physical_transmission": False,
+                    "outcome_unknown": False,
+                    "no_automatic_retry": True,
+                    "persistence_failed": True,
+                }
         return {
             "request_status": "failure",
             "error_category": category,
@@ -2703,6 +3489,13 @@ class AutonomousExecutionManager:
                                    message: str,
                                    transmission: Mapping[str, Any] | None = None
                                    ) -> None:
+        marker = dict(self._inflight_write or {})
+        if marker:
+            marker.setdefault("phase", "unverified")
+            transmission = {
+                **dict(transmission or {}),
+                "inflight_marker": marker,
+            }
         self._unresolved_write = {
             "register_address": register_address,
             "register_hex": f"0x{register_address:04X}",
@@ -2717,6 +3510,7 @@ class AutonomousExecutionManager:
             "transmission": dict(transmission or {}),
             "no_automatic_retry": True,
         }
+        self._inflight_write = None
         self._state["state"] = STATE_RECOVERY_REQUIRED
         self._state["reason"] = "physical_write_outcome_unknown_or_unverified"
         self._state["last_preflight_blockers"] = ["recovery_required"]
@@ -2941,6 +3735,9 @@ class AutonomousExecutionManager:
                 "execution_disabled",
                 "Autonomous execution is disabled by configuration",
                 ["execution_disabled"])
+        persistence_blocked = self._persistence_blocked_result()
+        if persistence_blocked is not None:
+            return None, persistence_blocked
         try:
             authorization = self._ensure_authorization()
         except AutonomousAuthorizationError as exc:
@@ -2950,6 +3747,17 @@ class AutonomousExecutionManager:
             return None, self._blocked_result(
                 "recovery_required",
                 "An unresolved physical write must be reconciled before new writes",
+                ["recovery_required"])
+        if self._state.get("restoration_failed"):
+            return None, self._blocked_result(
+                "recovery_required",
+                "A restoration failure requires read-only reconciliation or "
+                "explicit fresh-preflight restoration before new writes",
+                ["recovery_required", "restoration_failed"])
+        if self._state.get("state") == STATE_RECOVERY_REQUIRED:
+            return None, self._blocked_result(
+                "recovery_required",
+                "Recovery is required before new activation/transfer",
                 ["recovery_required"])
         if self._original_error:
             return None, self._blocked_result(
@@ -2965,6 +3773,9 @@ class AutonomousExecutionManager:
                 "execution_disabled",
                 "Execution is disabled by configuration",
                 ["execution_disabled"])
+        persistence_blocked = self._persistence_blocked_result()
+        if persistence_blocked is not None:
+            return None, persistence_blocked
         try:
             authorization = self._ensure_authorization()
         except AutonomousAuthorizationError as exc:
@@ -3016,6 +3827,15 @@ class AutonomousExecutionManager:
                 return self._result(
                     "success", message="EMS is already active; no change needed",
                     no_change=True)
+            if self._state.get("state") in (
+                    STATE_STARTING, STATE_ACTIVATING, STATE_RESTORING,
+                    STATE_RECOVERING, STATE_COMMUNICATION_LOST):
+                current_state = self._state.get("state")
+                return self._blocked_result(
+                    "execution_state_invalid",
+                    f"Start EMS is refused from non-terminal state "
+                    f"{current_state!r}; no write was sent",
+                    [f"state_{current_state}"])
             try:
                 desired = (validate_desired_payload(payload["desired"])
                            if "desired" in payload else self._current_desired())
@@ -3092,7 +3912,16 @@ class AutonomousExecutionManager:
                     "unattended_reactivation_allowed": False,
                     "physical_transmission": False,
                 })
-            self._persist()
+            if not self._persist():
+                self._state["state"] = STATE_FAULT
+                self._state["reason"] = "state_persistence_failed"
+                self._state["last_preflight_blockers"] = [
+                    "state_persistence_failed"]
+                return self._blocked_result(
+                    "state_persistence_failed",
+                    "Start request state could not be durably persisted; "
+                    "ownership was not acquired and no write was sent",
+                    ["state_persistence_failed"])
             acquired = False
             try:
                 self._ensure_clients(authorization)
@@ -3125,12 +3954,23 @@ class AutonomousExecutionManager:
                     "Could not acquire autonomous ownership; existing ownership "
                     "was left intact and no write was sent",
                     [category])
-            snapshot, read_blockers, comm_failure = self._read_fresh_snapshot()
+            snapshot, read_blockers, comm_failure = self._read_fresh_snapshot(
+                read_client=self._readiness_read_client())
+            if comm_failure:
+                self._mark_communication_failure()
             blockers = self._preflight(
                 snapshot, read_blockers, authorization, desired)
             if blockers:
-                if comm_failure:
+                if comm_failure and supervised:
+                    # Supervised commissioning never auto-recovers/reactivates.
                     self._state["state"] = STATE_COMMUNICATION_LOST
+                    self._state["reason"] = "start_preflight_communication_failed"
+                elif comm_failure:
+                    # Autonomous start preflight failed before any original
+                    # snapshot/obligation exists.  Do not enter auto-recoverable
+                    # communication_lost (which could later declare ACTIVE
+                    # without a restoration obligation); fail closed to FAULT.
+                    self._state["state"] = STATE_FAULT
                     self._state["reason"] = "start_preflight_communication_failed"
                 else:
                     self._state["state"] = STATE_FAULT
@@ -3175,10 +4015,36 @@ class AutonomousExecutionManager:
                     self._persist()
                     return self._blocked_result(
                         "original_snapshot_invalid", str(exc))
-                self._persist_original(original, source="start_ems_before_write")
+                try:
+                    self._persist_original(
+                        original, source="start_ems_before_write")
+                except OSError as exc:
+                    self._record_persist_failure(exc)
+                    self._state["state"] = STATE_FAULT
+                    self._state["reason"] = "state_persistence_failed"
+                    self._state["last_preflight_blockers"] = [
+                        "state_persistence_failed"]
+                    self._ownership_release(
+                        "original_snapshot_persist_failed", best_effort=True)
+                    return self._blocked_result(
+                        "state_persistence_failed",
+                        "Could not durably persist the original restoration "
+                        "snapshot; activation blocked and no write was sent",
+                        ["state_persistence_failed"])
             self._state["state"] = STATE_ACTIVATING
             self._state["reason"] = "activating_fixed_passive"
-            self._persist()
+            if not self._persist():
+                self._state["state"] = STATE_FAULT
+                self._state["reason"] = "state_persistence_failed"
+                self._state["last_preflight_blockers"] = [
+                    "state_persistence_failed"]
+                self._ownership_release(
+                    "activation_state_persist_failed", best_effort=True)
+                return self._blocked_result(
+                    "state_persistence_failed",
+                    "Activating state could not be durably persisted; "
+                    "no write was sent",
+                    ["state_persistence_failed"])
             profile_was_matching = self._profile_matches(snapshot, desired)
             ok, current, apply_result = self._apply_desired_profile(
                 authorization, desired, snapshot)
@@ -3225,6 +4091,7 @@ class AutonomousExecutionManager:
             self._last_verified_actual = self._public_actual(current)
             self._last_verified_at = _utc_iso(self.wall_clock)
             self._last_verified_operating_state = current.get("operating_state")
+            self._mark_supervision_success()
             if supervised:
                 monitor = self._supervised_monitor_snapshot(snapshot)
                 monitor["checks"] = 1
@@ -3240,7 +4107,22 @@ class AutonomousExecutionManager:
                     changed=not profile_was_matching,
                     physical_transmission=bool(
                         apply_result.get("physical_transmission")))
-            self._persist()
+            if not self._persist():
+                # Activation was verified but durable state persistence failed:
+                # fail closed and do not claim healthy active regulation.
+                self._state["state"] = STATE_FAULT
+                self._state["reason"] = "state_persistence_failed"
+                self._state["last_preflight_blockers"] = [
+                    "state_persistence_failed"]
+                self._ownership_release(
+                    "activation_state_persist_failed", best_effort=True)
+                return self._blocked_result(
+                    "state_persistence_failed",
+                    "Activation state could not be durably persisted; "
+                    "fail-closed blocking applied",
+                    ["state_persistence_failed"],
+                    physical_transmission=bool(
+                        apply_result.get("physical_transmission")))
             self._emit("autonomous_ems_activated", "info", {
                 "state": STATE_ACTIVE,
                 "execution_mode": authorization.get(
@@ -3302,6 +4184,15 @@ class AutonomousExecutionManager:
                     "Supervised commissioning mode supports only Start EMS "
                     "and Stop & Restore; Transfer & Activate is not available",
                     ["supervised_commissioning_only_supports_start"])
+            if self._state.get("state") in (
+                    STATE_STARTING, STATE_ACTIVATING, STATE_RESTORING,
+                    STATE_RECOVERING, STATE_COMMUNICATION_LOST):
+                current_state = self._state.get("state")
+                return self._blocked_result(
+                    "execution_state_invalid",
+                    f"Transfer & Activate is refused from non-terminal state "
+                    f"{current_state!r}; no write was sent",
+                    [f"state_{current_state}"])
             try:
                 desired = (validate_desired_payload(payload["desired"])
                            if "desired" in payload else self._current_desired())
@@ -3338,7 +4229,16 @@ class AutonomousExecutionManager:
             self._state["generation"] = generation
             self._state["last_authorization_sha256"] = \
                 authorization["authorization_sha256"]
-            self._persist()
+            if not self._persist():
+                self._state["state"] = STATE_FAULT
+                self._state["reason"] = "state_persistence_failed"
+                self._state["last_preflight_blockers"] = [
+                    "state_persistence_failed"]
+                return self._blocked_result(
+                    "state_persistence_failed",
+                    "Transfer request state could not be durably persisted; "
+                    "ownership was not acquired and no write was sent",
+                    ["state_persistence_failed"])
             try:
                 self._ensure_clients(authorization)
                 self._ownership_acquire(
@@ -3364,12 +4264,17 @@ class AutonomousExecutionManager:
                     "Could not hand over ownership for Transfer & Activate; "
                     "existing ownership was left intact and no write was sent",
                     [category])
-            snapshot, read_blockers, comm_failure = self._read_fresh_snapshot()
+            snapshot, read_blockers, comm_failure = self._read_fresh_snapshot(
+                read_client=self._readiness_read_client())
+            if comm_failure:
+                self._mark_communication_failure()
             blockers = self._preflight(
                 snapshot, read_blockers, authorization, desired)
             if blockers:
-                self._state["state"] = (
-                    STATE_COMMUNICATION_LOST if comm_failure else STATE_FAULT)
+                # Pre-activation preflight failure has no verified active
+                # regulation/original snapshot yet; never use auto-recoverable
+                # communication_lost here.
+                self._state["state"] = STATE_FAULT
                 self._state["reason"] = "transfer_preflight_blocked"
                 self._state["last_preflight_blockers"] = blockers
                 self._ownership_release("transfer_preflight_blocked",
@@ -3402,8 +4307,22 @@ class AutonomousExecutionManager:
                         self._persist()
                         return self._blocked_result(
                             "original_snapshot_invalid", str(exc))
-                    self._persist_original(
-                        original, source="transferred_manual_restoration_snapshot")
+                    try:
+                        self._persist_original(
+                            original,
+                            source="transferred_manual_restoration_snapshot")
+                    except OSError as exc:
+                        self._record_persist_failure(exc)
+                        self._state["state"] = STATE_FAULT
+                        self._state["reason"] = "state_persistence_failed"
+                        self._ownership_release(
+                            "transfer_original_persist_failed",
+                            best_effort=True)
+                        return self._blocked_result(
+                            "state_persistence_failed",
+                            "Could not durably persist the transferred original "
+                            "restoration snapshot; no write was sent",
+                            ["state_persistence_failed"])
                 else:
                     try:
                         original = self._snapshot_original_from_read(snapshot)
@@ -3414,11 +4333,36 @@ class AutonomousExecutionManager:
                         self._persist()
                         return self._blocked_result(
                             "original_snapshot_invalid", str(exc))
-                    self._persist_original(
-                        original, source="transfer_and_activate_pre_write_readback")
+                    try:
+                        self._persist_original(
+                            original,
+                            source="transfer_and_activate_pre_write_readback")
+                    except OSError as exc:
+                        self._record_persist_failure(exc)
+                        self._state["state"] = STATE_FAULT
+                        self._state["reason"] = "state_persistence_failed"
+                        self._ownership_release(
+                            "transfer_original_persist_failed",
+                            best_effort=True)
+                        return self._blocked_result(
+                            "state_persistence_failed",
+                            "Could not durably persist the original restoration "
+                            "snapshot; no write was sent",
+                            ["state_persistence_failed"])
             self._state["state"] = STATE_ACTIVATING
             self._state["reason"] = "transfer_and_activate_fixed_passive"
-            self._persist()
+            if not self._persist():
+                self._state["state"] = STATE_FAULT
+                self._state["reason"] = "state_persistence_failed"
+                self._state["last_preflight_blockers"] = [
+                    "state_persistence_failed"]
+                self._ownership_release(
+                    "transfer_state_persist_failed", best_effort=True)
+                return self._blocked_result(
+                    "state_persistence_failed",
+                    "Transfer activating state could not be durably persisted; "
+                    "no write was sent",
+                    ["state_persistence_failed"])
             no_change = self._profile_matches(snapshot, desired)
             ok, current, apply_result = self._apply_desired_profile(
                 authorization, desired, snapshot)
@@ -3446,7 +4390,21 @@ class AutonomousExecutionManager:
             self._last_verified_actual = self._public_actual(current)
             self._last_verified_at = _utc_iso(self.wall_clock)
             self._last_verified_operating_state = current.get("operating_state")
-            self._persist()
+            self._mark_supervision_success()
+            if not self._persist():
+                self._state["state"] = STATE_FAULT
+                self._state["reason"] = "state_persistence_failed"
+                self._state["last_preflight_blockers"] = [
+                    "state_persistence_failed"]
+                self._ownership_release(
+                    "transfer_state_persist_failed", best_effort=True)
+                return self._blocked_result(
+                    "state_persistence_failed",
+                    "Transfer & Activate state could not be durably persisted; "
+                    "fail-closed blocking applied",
+                    ["state_persistence_failed"],
+                    physical_transmission=bool(
+                        apply_result.get("physical_transmission")))
             self._emit("autonomous_manual_transfer_activated", "info", {
                 "state": STATE_ACTIVE,
                 "desired": dict(desired),
@@ -3475,13 +4433,25 @@ class AutonomousExecutionManager:
 
     def pause_ems(self) -> dict[str, Any]:
         with self._lock:
+            persistence_blocked = self._persistence_blocked_result()
+            if persistence_blocked is not None:
+                return persistence_blocked
             state = self._state.get("state")
-            if state == STATE_RECOVERY_REQUIRED:
+            if state == STATE_RECOVERY_REQUIRED or self._unresolved_write or \
+                    self._state.get("restoration_failed"):
+                blockers = ["recovery_required"]
+                if self._state.get("restoration_failed"):
+                    blockers.append("restoration_failed")
                 return self._blocked_result(
                     "recovery_required",
-                    "Pause refused while unresolved recovery requires operator "
-                    "reconciliation",
-                    ["recovery_required"])
+                    "Pause refused while unresolved recovery/restoration "
+                    "failure requires reconciliation",
+                    blockers)
+            if state in (STATE_STARTING, STATE_ACTIVATING, STATE_RESTORING):
+                return self._blocked_result(
+                    "execution_state_invalid",
+                    f"Pause refused during transitional state {state!r}",
+                    [f"state_{state}"])
             if state in (STATE_PAUSED, STATE_MONITORING):
                 return self._result(
                     "success", message="EMS is already paused/monitoring",
@@ -3516,12 +4486,26 @@ class AutonomousExecutionManager:
 
     def manual_control(self) -> dict[str, Any]:
         with self._lock:
+            persistence_blocked = self._persistence_blocked_result()
+            if persistence_blocked is not None:
+                return persistence_blocked
             state = self._state.get("state")
-            if state == STATE_RECOVERY_REQUIRED:
+            if state == STATE_RECOVERY_REQUIRED or self._unresolved_write or \
+                    self._state.get("restoration_failed"):
+                blockers = ["recovery_required"]
+                if self._state.get("restoration_failed"):
+                    blockers.append("restoration_failed")
                 return self._blocked_result(
                     "recovery_required",
-                    "Manual handover requires recovery reconciliation first",
-                    ["recovery_required"])
+                    "Manual handover requires recovery/restoration "
+                    "reconciliation first",
+                    blockers)
+            if state in (STATE_STARTING, STATE_ACTIVATING, STATE_RESTORING):
+                return self._blocked_result(
+                    "execution_state_invalid",
+                    f"Manual handover refused during transitional state "
+                    f"{state!r}",
+                    [f"state_{state}"])
             if self._state.get("ownership_held"):
                 if not self._ownership_release("manual_control_handover",
                                                best_effort=False):
@@ -3595,12 +4579,19 @@ class AutonomousExecutionManager:
             authorization, blocked = self._restoration_authorization()
             if blocked is not None:
                 return blocked
-            if self._unresolved_write or self._state.get("state") == \
-                    STATE_RECOVERY_REQUIRED:
+            if self._unresolved_write:
                 return self._blocked_result(
                     "recovery_required",
                     "Stop & Restore refused while an unresolved write requires "
                     "operator reconciliation; no automatic retry",
+                    ["recovery_required"])
+            state = self._state.get("state")
+            restoration_failed = bool(self._state.get("restoration_failed"))
+            if state == STATE_RECOVERY_REQUIRED and not restoration_failed:
+                return self._blocked_result(
+                    "recovery_required",
+                    "Stop & Restore refused while recovery requires operator "
+                    "reconciliation",
                     ["recovery_required"])
             if self._original is None or not self._state.get("restoration_required"):
                 return self._blocked_result(
@@ -3613,9 +4604,12 @@ class AutonomousExecutionManager:
                     "restoration_snapshot_invalid",
                     "Captured original restoration snapshot is invalid",
                     ["restoration_snapshot_invalid"])
-            state = self._state.get("state")
-            if state not in (STATE_ACTIVE, STATE_PAUSED, STATE_MANUAL_OWNERSHIP,
-                             STATE_COMMUNICATION_LOST, STATE_FAULT):
+            allowed_states = (
+                STATE_ACTIVE, STATE_PAUSED, STATE_MANUAL_OWNERSHIP,
+                STATE_COMMUNICATION_LOST, STATE_FAULT)
+            if restoration_failed:
+                allowed_states = allowed_states + (STATE_RECOVERY_REQUIRED,)
+            if state not in allowed_states:
                 return self._blocked_result(
                     "restoration_state_invalid",
                     f"Stop & Restore is not available from state {state!r}",
@@ -3667,13 +4661,84 @@ class AutonomousExecutionManager:
                         [category])
             try:
                 snapshot, read_blockers, comm_failure = \
-                    self._read_fresh_snapshot()
+                    self._read_fresh_snapshot(
+                        read_client=self._readiness_read_client())
+                if comm_failure:
+                    self._mark_communication_failure()
                 blockers = self._preflight(
                     snapshot, read_blockers, authorization,
                     {"mode": 3, "gdes_w": original["gdes_w"],
                      "blo_w": original["blo_w"], "bup_w": original["bup_w"],
                      "timeout_s": 0, "timeout_action": 0},
                     restoration_target=original)
+                read_failure = bool(
+                    comm_failure or
+                    any(str(item).startswith((
+                        "communication_unavailable", "evidence_read_failed",
+                        "stale_evidence", "invalid_evidence",
+                        "required_configuration_evidence_missing"))
+                        for item in read_blockers))
+                timeout_values_present = (
+                    isinstance(snapshot.get("timeout_s"), int) and
+                    not isinstance(snapshot.get("timeout_s"), bool) and
+                    isinstance(snapshot.get("timeout_action"), int) and
+                    not isinstance(snapshot.get("timeout_action"), bool))
+                timeout_action_mismatch = bool(
+                    not read_failure and timeout_values_present and
+                    (snapshot.get("timeout_s") != original["timeout_s"] or
+                     snapshot.get("timeout_action") !=
+                     original["timeout_action"]))
+                if read_failure or not timeout_values_present:
+                    # Transient communication/read failure is not a stored
+                    # timeout/action mismatch.  Do not create a durable
+                    # restoration_failed record; report preflight/read block.
+                    self._state["last_preflight_blockers"] = blockers or [
+                        "restoration_preflight_read_failed"]
+                    self._state["reason"] = "restoration_preflight_blocked"
+                    if acquired_here:
+                        self._ownership_release(
+                            "restoration_preflight_blocked",
+                            best_effort=True)
+                    self._persist()
+                    return self._blocked_result(
+                        "restoration_preflight_blocked",
+                        "Stop & Restore blocked by current communication/read "
+                        "failure; no restoration_failed classification was "
+                        "recorded and no write was sent",
+                        blockers or ["restoration_preflight_read_failed"])
+                if timeout_action_mismatch:
+                    self._record_restoration_failure_state(
+                        "restoration_timeout_action_mismatch",
+                        "Stored timeout/action differs from captured original; "
+                        "this scope is never written",
+                        observed_timeout_s=snapshot.get("timeout_s"),
+                        observed_timeout_action=snapshot.get("timeout_action"),
+                        expected_timeout_s=original["timeout_s"],
+                        expected_timeout_action=original["timeout_action"])
+                    self._state["state"] = STATE_RECOVERY_REQUIRED
+                    self._state["reason"] = "restoration_timeout_action_mismatch"
+                    self._state["last_preflight_blockers"] = [
+                        "restoration_timeout_action_mismatch",
+                        "restoration_failed"]
+                    if self._state.get("ownership_held"):
+                        self._ownership_release(
+                            "restoration_timeout_action_mismatch",
+                            best_effort=True)
+                    self._persist()
+                    self._emit("autonomous_restoration_failed", "error", {
+                        "error_category":
+                            "restoration_timeout_action_mismatch",
+                        "restoration_failure": dict(
+                            self._state.get("restoration_failure") or {}),
+                        "no_automatic_retry": True,
+                        "physical_transmission": False,
+                    })
+                    return self._blocked_result(
+                        "restoration_timeout_action_mismatch",
+                        "Stored timeout/action differs from captured original; "
+                        "this scope is never written and requires operator recovery",
+                        ["restoration_timeout_action_mismatch",
+                         "restoration_failed"])
                 if blockers:
                     self._state["last_preflight_blockers"] = blockers
                     self._state["reason"] = "restoration_preflight_blocked"
@@ -3689,23 +4754,21 @@ class AutonomousExecutionManager:
                         blockers)
                 current = dict(snapshot)
                 steps = self._restoration_steps(current, original)
-                if current.get("timeout_s") != original["timeout_s"] or \
-                        current.get("timeout_action") != original["timeout_action"]:
-                    if acquired_here:
-                        self._ownership_release(
-                            "restoration_timeout_action_mismatch",
-                            best_effort=True)
-                    self._state["state"] = STATE_RECOVERY_REQUIRED
-                    self._state["reason"] = "restoration_timeout_action_mismatch"
-                    self._persist()
-                    return self._blocked_result(
-                        "restoration_timeout_action_mismatch",
-                        "Stored timeout/action differs from captured original; "
-                        "this scope is never written and requires operator recovery",
-                        ["restoration_timeout_action_mismatch"])
                 self._state["state"] = STATE_RESTORING
                 self._state["reason"] = "ordered_restoration_in_progress"
-                self._persist()
+                if not self._persist():
+                    self._state["state"] = STATE_FAULT
+                    self._state["reason"] = "state_persistence_failed"
+                    self._state["last_preflight_blockers"] = [
+                        "state_persistence_failed"]
+                    self._ownership_release(
+                        "restoration_state_persist_failed",
+                        best_effort=True)
+                    return self._blocked_result(
+                        "state_persistence_failed",
+                        "Restoring state could not be durably persisted; "
+                        "no write was sent",
+                        ["state_persistence_failed"])
                 restoration_desired = {
                     "mode": 3, "gdes_w": original["gdes_w"],
                     "blo_w": original["blo_w"], "bup_w": original["bup_w"],
@@ -3783,13 +4846,35 @@ class AutonomousExecutionManager:
                     final_timeout.raw_words == [original["timeout_s"],
                                                 original["timeout_action"]])
                 if not final_ok:
+                    self._record_restoration_failure_state(
+                        "restoration_final_readback_failed",
+                        "Final restoration verification failed after writes",
+                        completed_steps=list(completed_steps),
+                        final_mode_verified=bool(
+                            final.ok and final.raw_words == [original["mode"]]),
+                        final_schedule_verified=bool(
+                            final_schedule.ok and
+                            final_schedule.raw_words ==
+                            encode_schedule(original)),
+                        final_timeout_verified=bool(
+                            final_timeout.ok and
+                            final_timeout.raw_words == [
+                                original["timeout_s"],
+                                original["timeout_action"]]))
                     self._state["state"] = STATE_RECOVERY_REQUIRED
                     self._state["reason"] = "restoration_final_readback_failed"
                     self._state["last_preflight_blockers"] = [
-                        "restoration_final_readback_failed"]
+                        "restoration_final_readback_failed",
+                        "restoration_failed"]
+                    if self._state.get("ownership_held"):
+                        self._ownership_release(
+                            "restoration_final_readback_failed",
+                            best_effort=True)
                     self._persist()
                     self._emit("autonomous_restoration_failed", "error", {
                         "error_category": "restoration_final_readback_failed",
+                        "restoration_failure": dict(
+                            self._state.get("restoration_failure") or {}),
                         "completed_steps": completed_steps,
                         "no_automatic_retry": True,
                     })
@@ -3802,6 +4887,8 @@ class AutonomousExecutionManager:
                 self._state["reason"] = "restored_and_stopped"
                 self._state["restoration_required"] = False
                 self._state["restoration_verified"] = True
+                self._state["restoration_failed"] = False
+                self._state["restoration_failure"] = None
                 self._state["last_restoration_verified_at"] = \
                     _utc_iso(self.wall_clock)
                 self._state["last_preflight_blockers"] = []
@@ -3809,6 +4896,7 @@ class AutonomousExecutionManager:
                 self._last_verified_at = _utc_iso(self.wall_clock)
                 self._last_verified_operating_state = current.get(
                     "operating_state")
+                self._mark_execution_verified()
                 if isinstance(self._state.get("supervised_attempt"), Mapping):
                     self._update_supervised_attempt(
                         state="restored",
@@ -3822,7 +4910,18 @@ class AutonomousExecutionManager:
                                 "timeout_s", "timeout_action")})
                 self._ownership_release("stop_and_restore_complete",
                                         best_effort=True)
-                self._persist()
+                if not self._persist():
+                    self._state["state"] = STATE_RECOVERY_REQUIRED
+                    self._state["reason"] = "state_persistence_failed"
+                    self._state["last_preflight_blockers"] = [
+                        "state_persistence_failed"]
+                    return self._blocked_result(
+                        "state_persistence_failed",
+                        "Restoration was verified but its state could not be "
+                        "durably persisted; fail-closed blocking applied",
+                        ["state_persistence_failed"],
+                        completed_steps=completed_steps,
+                        physical_transmission=bool(completed_steps))
                 self._emit("autonomous_restoration_verified", "info", {
                     "steps": completed_steps,
                     "final_readback_verified": True,
@@ -3843,23 +4942,30 @@ class AutonomousExecutionManager:
                     no_automatic_retry=True,
                     physical_transmission=bool(completed_steps))
             except Exception as exc:
-                if acquired_here or self._state.get("ownership_held"):
+                self._record_restoration_failure_state(
+                    "restoration_exception",
+                    f"{type(exc).__name__}: {exc}"[:300],
+                    exception_class=type(exc).__name__)
+                if self._state.get("ownership_held"):
                     self._ownership_release("restoration_exception",
                                             best_effort=True)
                 self._state["state"] = STATE_RECOVERY_REQUIRED
                 self._state["reason"] = "restoration_exception"
                 self._state["last_preflight_blockers"] = [
-                    f"{type(exc).__name__}"]
+                    "restoration_exception", f"{type(exc).__name__}"]
                 self._persist()
                 self._emit("autonomous_restoration_failed", "error", {
-                    "error_category": type(exc).__name__,
+                    "error_category": "restoration_exception",
+                    "exception_class": type(exc).__name__,
+                    "restoration_failure": dict(
+                        self._state.get("restoration_failure") or {}),
                     "message": str(exc)[:300],
                     "no_automatic_retry": True,
                 })
                 return self._blocked_result(
                     "restoration_exception",
                     "Restoration raised an unexpected error; no automatic retry",
-                    [type(exc).__name__])
+                    ["restoration_exception", type(exc).__name__])
 
     def _public_actual(self, snapshot: Mapping[str, Any]) -> dict[str, Any]:
         return {
@@ -3880,6 +4986,8 @@ class AutonomousExecutionManager:
         writes, releases ownership and preserves the restoration obligation for
         explicit operator Stop & Restore.
         """
+        if self._persist_failed:
+            return self.status()
         state = self._state.get("state")
         if state != STATE_ACTIVE:
             return self.status()
@@ -3947,6 +5055,8 @@ class AutonomousExecutionManager:
         # while regulation is active.
         snapshot, read_blockers, comm_failure = self._read_fresh_snapshot(
             read_client=self._readiness_read_client())
+        if comm_failure:
+            self._mark_communication_failure()
         desired = self._current_desired()
         blockers = self._preflight(
             snapshot, read_blockers, authorization, desired)
@@ -4036,13 +5146,58 @@ class AutonomousExecutionManager:
         self._state["state"] = STATE_ACTIVE
         self._state["reason"] = "supervised_fixed_passive_verified_unchanged"
         self._state["last_preflight_blockers"] = []
+        self._mark_supervision_success()
         self._persist()
         return self.status()
+
+    def record_supervision_failure(
+            self, error_class: str, *,
+            error_category: str | None = None,
+            message: str | None = None) -> dict[str, Any]:
+        """Fail closed when the controller cannot complete supervision.
+
+        Called by the controller when execution.supervise() raises.  It never
+        writes to the inverter and releases autonomous ownership so a failed
+        supervision loop cannot appear active.
+        """
+        with self._lock:
+            category = str(error_category or error_class or
+                           "supervision_exception")
+            now_iso = _utc_iso(self.wall_clock)
+            self._state["state"] = STATE_FAULT
+            self._state["reason"] = "supervision_exception"
+            self._state["last_preflight_blockers"] = [category]
+            self._state["last_supervision_exception"] = {
+                "error_class": error_class,
+                "error_category": category,
+                "message": (message or "")[:300],
+                "recorded_at": now_iso,
+                "fail_closed": True,
+                "no_automatic_retry": True,
+            }
+            if self._state.get("ownership_held"):
+                self._ownership_release(
+                    "supervision_exception", best_effort=True)
+            self._persist()
+            self._emit("autonomous_supervision_failed", "error", {
+                "error_class": error_class,
+                "error_category": category,
+                "message": (message or "")[:300],
+                "state": STATE_FAULT,
+                "fail_closed": True,
+                "ownership_released": not bool(
+                    self._state.get("ownership_held")),
+                "physical_transmission": False,
+                "no_automatic_retry": True,
+            })
+            return self.status()
 
     def supervise(self) -> dict[str, Any]:
         """One autonomous supervision cycle; no write when unchanged/safe."""
         with self._lock:
             if self._closed or not self.execution_config.enabled:
+                return self.status()
+            if self._persist_failed:
                 return self.status()
             if self._is_supervised_session():
                 return self._supervise_supervised()
@@ -4115,6 +5270,7 @@ class AutonomousExecutionManager:
             snapshot, read_blockers, comm_failure = self._read_fresh_snapshot(
                 read_client=self._readiness_read_client())
             if comm_failure:
+                self._mark_communication_failure()
                 self._comm_failures += 1
                 self._state["last_preflight_blockers"] = read_blockers
                 if self._comm_failures >= \
@@ -4205,6 +5361,7 @@ class AutonomousExecutionManager:
             self._state["state"] = STATE_ACTIVE
             self._state["reason"] = "active_fixed_passive_verified_unchanged"
             self._state["last_preflight_blockers"] = []
+            self._mark_supervision_success()
             self._persist()
             return self.status()
 
@@ -4212,6 +5369,24 @@ class AutonomousExecutionManager:
                             snapshot: Mapping[str, Any] | None = None,
                             read_blockers: list[str] | None = None
                             ) -> dict[str, Any]:
+        if self._persist_failed:
+            return self.status()
+        if not self._restoration_obligation_valid():
+            self._state["state"] = STATE_FAULT
+            self._state["reason"] = "restoration_obligation_missing"
+            self._state["last_preflight_blockers"] = [
+                "restoration_obligation_missing"]
+            if self._state.get("ownership_held"):
+                self._ownership_release("restoration_obligation_missing",
+                                        best_effort=True)
+            self._persist()
+            self._emit("autonomous_recovery_blocked", "error", {
+                "error_category": "restoration_obligation_missing",
+                "state": STATE_FAULT,
+                "physical_transmission": False,
+                "no_automatic_retry": True,
+            })
+            return self.status()
         desired = self._current_desired()
         if snapshot is None:
             try:
@@ -4234,8 +5409,10 @@ class AutonomousExecutionManager:
                 self._state["last_preflight_blockers"] = [category]
                 self._persist()
                 return self.status()
-            snapshot, read_blockers, comm_failure = self._read_fresh_snapshot()
+            snapshot, read_blockers, comm_failure = self._read_fresh_snapshot(
+                read_client=self._readiness_read_client())
             if comm_failure:
+                self._mark_communication_failure()
                 self._state["state"] = STATE_COMMUNICATION_LOST
                 self._state["reason"] = "recovery_communication_lost"
                 self._state["last_preflight_blockers"] = read_blockers
@@ -4291,6 +5468,7 @@ class AutonomousExecutionManager:
         self._last_verified_actual = self._public_actual(current)
         self._last_verified_at = _utc_iso(self.wall_clock)
         self._last_verified_operating_state = current.get("operating_state")
+        self._mark_supervision_success()
         self._persist()
         self._emit("autonomous_recovery_verified", "info", {
             "state": STATE_ACTIVE,
@@ -4301,10 +5479,103 @@ class AutonomousExecutionManager:
         })
         return self.status()
 
+    @staticmethod
+    def _is_ownership_conflict(exc: BaseException, category: str) -> bool:
+        return bool(
+            category == "ownership_conflict" or
+            "conflict" in category.lower() or
+            "held by" in str(exc).lower() or
+            (isinstance(exc, SnapshotClientError) and
+             exc.category == "ownership_conflict"))
+
+    def _yield_to_manual_on_ownership_conflict(
+            self, category: str, message: str, *, reason: str) -> dict[str, Any]:
+        self._state["state"] = STATE_MANUAL_OWNERSHIP
+        self._state["reason"] = reason
+        self._state["ownership_held"] = False
+        self._state["gateway_ownership"] = None
+        self._state["last_preflight_blockers"] = [category]
+        try:
+            if self._ownership is not None:
+                self._ownership.release(str(self._state.get("owner_id")))
+        except Exception:
+            pass
+        self._persist()
+        self._emit("autonomous_yielded_to_manual_ownership", "warning", {
+            "category": category, "message": message, "reason": reason,
+            "physical_transmission": False,
+        })
+        return self.status()
+
+    def _renew_communication_recovery_ownership(
+            self, authorization: Mapping[str, Any], reason: str
+    ) -> dict[str, Any] | None:
+        try:
+            if not self._state.get("ownership_held"):
+                self._ensure_clients(authorization)
+                generation = int(self._state.get("generation", 0)) + 1
+                self._state["generation"] = generation
+                self._ownership_acquire(
+                    generation=generation,
+                    reason=f"{reason} fresh lease acquire")
+            else:
+                self._ownership_renew(f"{reason} lease renewal")
+        except Exception as exc:
+            category = str(getattr(exc, "category", None) or
+                           "ownership_conflict")
+            if isinstance(exc, SnapshotClientError):
+                category = exc.category
+            if self._is_ownership_conflict(exc, category):
+                return self._yield_to_manual_on_ownership_conflict(
+                    category, str(exc),
+                    reason=("ownership_conflict_or_manual_takeover_during_"
+                            "communication_loss"))
+            self._state["state"] = STATE_FAULT
+            self._state["reason"] = (
+                "communication_recovery_ownership_renewal_failed")
+            self._state["last_preflight_blockers"] = [category]
+            self._ownership_release(
+                "communication_recovery_ownership_failed", best_effort=True)
+            self._persist()
+            self._emit("autonomous_ownership_renewal_failed", "error", {
+                "category": category, "message": str(exc),
+                "state": STATE_FAULT, "physical_transmission": False,
+                "no_automatic_retry": True,
+            })
+            return self.status()
+        return None
+
     def _supervise_communication_recovery(self, authorization: Mapping[str, Any]
                                           ) -> dict[str, Any]:
-        snapshot, read_blockers, comm_failure = self._read_fresh_snapshot()
+        if self._persist_failed:
+            return self.status()
+        if not self._restoration_obligation_valid():
+            self._state["state"] = STATE_FAULT
+            self._state["reason"] = "restoration_obligation_missing"
+            self._state["last_preflight_blockers"] = [
+                "restoration_obligation_missing"]
+            if self._state.get("ownership_held"):
+                self._ownership_release("restoration_obligation_missing",
+                                        best_effort=True)
+            self._persist()
+            self._emit("autonomous_communication_recovery_blocked", "error", {
+                "error_category": "restoration_obligation_missing",
+                "state": STATE_FAULT,
+                "physical_transmission": False,
+                "no_automatic_retry": True,
+            })
+            return self.status()
+        # EMS-12: every communication-loss recovery attempt renews/verifies
+        # local + gateway ownership before reading, and never reports ACTIVE
+        # without valid leases.
+        failed = self._renew_communication_recovery_ownership(
+            authorization, "communication_loss_recovery")
+        if failed is not None:
+            return failed
+        snapshot, read_blockers, comm_failure = self._read_fresh_snapshot(
+            read_client=self._readiness_read_client())
         if comm_failure:
+            self._mark_communication_failure()
             self._comm_failures += 1
             self._state["last_preflight_blockers"] = read_blockers
             if self._comm_failures >= \
@@ -4313,6 +5584,9 @@ class AutonomousExecutionManager:
                 self._state["reason"] = "communication_lost_limit_exceeded"
                 self._ownership_release("communication_lost_limit",
                                         best_effort=True)
+            else:
+                self._state["state"] = STATE_COMMUNICATION_LOST
+                self._state["reason"] = "communication_lost"
             self._persist()
             return self.status()
         self._comm_failures = 0
@@ -4350,15 +5624,54 @@ class AutonomousExecutionManager:
                 "physical_transmission": False,
             })
             return self.status()
+        if not self._restoration_obligation_valid():
+            self._state["state"] = STATE_FAULT
+            self._state["reason"] = "restoration_obligation_missing"
+            self._state["last_preflight_blockers"] = [
+                "restoration_obligation_missing"]
+            if self._state.get("ownership_held"):
+                self._ownership_release("restoration_obligation_missing",
+                                        best_effort=True)
+            self._persist()
+            self._emit("autonomous_communication_recovery_blocked", "error", {
+                "error_category": "restoration_obligation_missing",
+                "state": STATE_FAULT,
+                "physical_transmission": False,
+                "no_automatic_retry": True,
+            })
+            return self.status()
+        # Final ownership validation immediately before reporting ACTIVE.
+        failed = self._renew_communication_recovery_ownership(
+            authorization, "communication_loss_recovery_final_verify")
+        if failed is not None:
+            return failed
+        lease_ok, lease_reason = self._ownership_lease_valid_for_active()
+        if not lease_ok:
+            self._state["state"] = STATE_FAULT
+            self._state["reason"] = lease_reason or "ownership_invalid"
+            self._state["last_preflight_blockers"] = [
+                lease_reason or "ownership_invalid"]
+            self._ownership_release("communication_recovery_lease_invalid",
+                                    best_effort=True)
+            self._persist()
+            self._emit("autonomous_communication_recovery_blocked", "error", {
+                "error_category": lease_reason or "ownership_invalid",
+                "state": STATE_FAULT,
+                "physical_transmission": False,
+                "no_automatic_retry": True,
+            })
+            return self.status()
         self._state["state"] = STATE_ACTIVE
         self._state["reason"] = "communication_recovered_verified_unchanged"
         self._state["last_preflight_blockers"] = []
         self._last_verified_actual = self._public_actual(snapshot)
         self._last_verified_at = _utc_iso(self.wall_clock)
         self._last_verified_operating_state = actual_op_state
+        self._mark_supervision_success()
         self._persist()
         self._emit("autonomous_communication_recovered", "info", {
             "state": STATE_ACTIVE, "writes_sent": 0,
+            "ownership_reverified": True,
             "physical_transmission": False,
         })
         return self.status()
@@ -4367,6 +5680,8 @@ class AutonomousExecutionManager:
         """Explicit startup recovery check; no blind write/replay."""
         with self._lock:
             if not self.execution_config.enabled:
+                return self.status()
+            if self._persist_failed:
                 return self.status()
             if self._is_supervised_session():
                 # Supervised commissioning never automatically recovers or
@@ -4384,64 +5699,469 @@ class AutonomousExecutionManager:
                     return self._supervise_recovery(authorization)
             return self.status()
 
+    def _preserve_corrupt_state_evidence(self) -> str:
+        """Copy corrupt execution.json bytes to a new owner-only evidence file."""
+        if not self.state_path.is_file():
+            raise OSError("corrupt execution state file is no longer present")
+        raw = self.state_path.read_bytes()
+        stamp = _utc_iso(self.wall_clock).replace("+00:00", "Z")
+        safe_stamp = "".join(ch if ch.isalnum() else "" for ch in stamp)
+        evidence = self.state_path.with_name(
+            f"{self.state_path.name}.corrupt-{safe_stamp}-{os.getpid()}")
+        descriptor = os.open(
+            evidence, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        try:
+            os.write(descriptor, raw)
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+        _fsync_directory(evidence.parent)
+        return evidence.name
+
+    def _recover_corrupt_state(self, payload: Mapping[str, Any]
+                               ) -> dict[str, Any]:
+        """Explicit operator-gated recovery from corrupt execution state.
+
+        The corrupt file is preserved as new owner-only evidence before the
+        clean fail-closed state is written.  If a valid original restoration
+        snapshot exists it becomes an explicit restoration obligation requiring
+        read-only reconciliation/fresh-preflight restoration; otherwise the
+        controller remains paused/monitoring with no active physical writes.
+        """
+        info = dict(self._state_corruption or {})
+        if payload.get("corruption_recovery") is not True:
+            return self._blocked_result(
+                "corruption_recovery_acknowledgement_required",
+                "Corrupt execution state requires explicit "
+                "{'corruption_recovery': true, 'confirm': true}; corrupt "
+                "evidence is preserved and no physical operation is permitted",
+                ["corruption_recovery_acknowledgement_required"],
+                state_corruption=info,
+                evidence_preserved=True)
+        if payload.get("confirm") is not True:
+            return self._blocked_result(
+                "corruption_recovery_confirmation_required",
+                "Corrupt execution state recovery requires explicit confirm=true",
+                ["corruption_recovery_confirmation_required"],
+                state_corruption=info,
+                evidence_preserved=True)
+        try:
+            evidence_name = self._preserve_corrupt_state_evidence()
+        except OSError as exc:
+            return self._blocked_result(
+                "corruption_evidence_preservation_failed",
+                f"Could not preserve corrupt execution state evidence: {exc}; "
+                "state remains fail-closed",
+                ["corruption_evidence_preservation_failed"],
+                state_corruption=info)
+        previous_state = self._state
+        previous_corrupt = self._state_corrupt
+        previous_corruption = self._state_corruption
+        previous_unresolved = self._unresolved_write
+        previous_inflight = self._inflight_write
+        new_state = self._default_state()
+        new_state["execution_mode"] = self.execution_config.mode
+        new_state["ownership_held"] = False
+        new_state["gateway_ownership"] = None
+        new_state["state_corruption_recovery"] = {
+            "recovered_at": _utc_iso(self.wall_clock),
+            "evidence_file_name": evidence_name,
+            "prior_category": info.get("category"),
+            "prior_reason": info.get("reason"),
+        }
+        original_present = bool(self._original is not None and
+                                not self._original_error)
+        if original_present:
+            digest = self._original.get("capture_sha256")
+            new_state.update({
+                "state": STATE_RECOVERY_REQUIRED,
+                "reason": "corruption_recovery_requires_restoration_verification",
+                "last_preflight_blockers": [
+                    "recovery_required", "restoration_failed"],
+                "restoration_required": True,
+                "restoration_verified": False,
+                "restoration_failed": True,
+                "restoration_failure": {
+                    "category":
+                        "corruption_recovery_requires_restoration_verification",
+                    "message": (
+                        "Execution state was corrupt; the preserved original "
+                        "snapshot is now an explicit restoration obligation "
+                        "requiring read-only reconciliation or fresh-preflight "
+                        "Stop & Restore"),
+                    "recorded_at": _utc_iso(self.wall_clock),
+                    "no_automatic_retry": True,
+                    "corruption_evidence_file": evidence_name,
+                },
+                "original_snapshot_digest": digest,
+            })
+        else:
+            new_state.update({
+                "state": STATE_PAUSED,
+                "reason": "corruption_recovered_no_original_snapshot",
+                "last_preflight_blockers": [],
+                "restoration_required": False,
+                "restoration_verified": False,
+                "restoration_failed": False,
+            })
+        self._state = new_state
+        self._unresolved_write = None
+        self._inflight_write = None
+        self._write_count_boot = 0
+        self._restart_write_count = 0
+        self._last_verified_actual = None
+        self._last_verified_at = None
+        self._last_successful_supervision_at = None
+        self._last_successful_supervision_mono = None
+        self._last_execution_verified_at = None
+        self._last_execution_verified_mono = None
+        self._last_ownership_renewal_at = None
+        self._last_ownership_renewal_mono = None
+        self._last_communication_failure_at = None
+        self._last_communication_failure_mono = None
+        self._state_corrupt = False
+        self._state_corruption = None
+        if not self._persist():
+            self._state = previous_state
+            self._state_corrupt = previous_corrupt
+            self._state_corruption = previous_corruption
+            self._unresolved_write = previous_unresolved
+            self._inflight_write = previous_inflight
+            return self._blocked_result(
+                "state_persistence_failed",
+                "Corruption recovery state could not be durably persisted; "
+                "corrupt evidence remains and state stays fail-closed",
+                ["state_persistence_failed"],
+                corruption_evidence_file=evidence_name)
+        self._emit("execution_state_corruption_recovered", "warning", {
+            "corruption_evidence_file": evidence_name,
+            "prior_category": info.get("category"),
+            "prior_reason": info.get("reason"),
+            "restoration_obligation_created": original_present,
+            "state": self._state.get("state"),
+            "reason": self._state.get("reason"),
+            "physical_transmission": False,
+            "no_automatic_retry": True,
+            "next_step": (
+                "read_only_restoration_reconciliation_or_stop_restore"
+                if original_present else "operator_review_before_new_start"),
+        })
+        return self._result(
+            "success",
+            message=(
+                "Corrupt execution state preserved and recovered into an "
+                "explicit read-only restoration obligation; no physical "
+                "write was sent"
+                if original_present else
+                "Corrupt execution state preserved and recovered to paused "
+                "monitoring with no original restoration snapshot; no "
+                "physical write was sent"),
+            corruption_evidence_file=evidence_name,
+            restoration_required=original_present,
+            restoration_failed=original_present,
+            state_corruption_recovery=dict(
+                new_state.get("state_corruption_recovery") or {}),
+            physical_transmission=False,
+            no_automatic_retry=True)
+
     def reconcile(self, payload: Mapping[str, Any] | None = None) -> dict[str, Any]:
-        """Read-only reconciliation of an uncertain write; never writes."""
+        """Read-only reconciliation of an uncertain write/restoration failure.
+
+        Never writes to the inverter.  A restoration failure without an
+        unresolved write is verified against the captured original snapshot;
+        only an explicit confirmation that fresh read-only evidence matches
+        the original clears the obligation.
+        """
         with self._lock:
             payload = dict(payload or {})
-            if not self._unresolved_write:
+            if self._state_corrupt:
+                return self._recover_corrupt_state(payload)
+            persistence_blocked = self._persistence_blocked_result()
+            if persistence_blocked is not None:
+                return persistence_blocked
+            restoration_failed = bool(self._state.get("restoration_failed"))
+            if not self._unresolved_write and not restoration_failed:
+                if self._state.get("state") == STATE_RECOVERY_REQUIRED:
+                    if payload.get("confirm") is not True:
+                        return self._blocked_result(
+                            "reconciliation_confirmation_required",
+                            "Restart recovery state has no unresolved write or "
+                            "restoration failure; confirm read-only "
+                            "reconciliation to clear it without any write",
+                            ["reconciliation_confirmation_required"],
+                            state=self._state.get("state"),
+                            reason=self._state.get("reason"),
+                            restoration_required=bool(self._state.get(
+                                "restoration_required")))
+                    previous_state = self._state.get("state")
+                    previous_reason = self._state.get("reason")
+                    self._state["state"] = STATE_PAUSED
+                    self._state["reason"] = \
+                        "restart_recovery_reconciled_read_only"
+                    self._state["last_preflight_blockers"] = []
+                    if self._state.get("ownership_held"):
+                        self._ownership_release(
+                            "restart_recovery_reconciled", best_effort=True)
+                    if not self._persist():
+                        self._state["state"] = previous_state
+                        self._state["reason"] = previous_reason
+                        return self._blocked_result(
+                            "state_persistence_failed",
+                            "Restart recovery reconciliation could not be "
+                            "durably persisted; no physical write permitted",
+                            ["state_persistence_failed"])
+                    self._emit(
+                        "autonomous_restart_recovery_reconciled_read_only",
+                        "info", {
+                            "previous_state": previous_state,
+                            "previous_reason": previous_reason,
+                            "state": STATE_PAUSED,
+                            "physical_transmission": False,
+                            "no_automatic_retry": True,
+                        })
+                    return self._result(
+                        "success",
+                        message="Restart recovery reconciled read-only; EMS "
+                                "paused and no automatic retry/write performed",
+                        restoration_required=bool(self._state.get(
+                            "restoration_required")),
+                        no_automatic_retry=True,
+                        physical_transmission=False)
                 return self._result(
-                    "success", message="No unresolved physical write to reconcile",
+                    "success",
+                    message="No unresolved physical write or restoration "
+                            "failure to reconcile",
                     no_change=True)
-            record = dict(self._unresolved_write)
-            outcome = self._read_single(
-                int(record["register_address"]), int(record["register_width"]))
-            if not outcome.ok:
+            if self._unresolved_write:
+                record = dict(self._unresolved_write)
+                outcome = self._read_single(
+                    int(record["register_address"]),
+                    int(record["register_width"]))
+                if not outcome.ok:
+                    return self._blocked_result(
+                        "reconciliation_read_failed",
+                        "Fresh read-only reconciliation failed; unresolved "
+                        "write remains",
+                        ["reconciliation_read_failed"])
+                words = list(outcome.raw_words or [])
+                expected = list(record.get("expected_words") or [])
+                matched = words == expected
+                if payload.get("confirm") is not True:
+                    return self._blocked_result(
+                        "reconciliation_confirmation_required",
+                        "Read-only reconciliation completed; confirm after "
+                        "review to clear the unresolved write state",
+                        ["reconciliation_confirmation_required"],
+                        observed_words=words, expected_words=expected,
+                        matched_expected=matched)
+                previous_state = self._state.get("state")
+                previous_reason = self._state.get("reason")
+                previous_blockers = list(
+                    self._state.get("last_preflight_blockers") or [])
+                self._emit("autonomous_write_reconciled_read_only", "info", {
+                    **record,
+                    "observed_words": words,
+                    "matched_expected": matched,
+                    "physical_transmission": False,
+                    "no_automatic_retry": True,
+                })
+                self._unresolved_write = None
+                self._state["unresolved_write"] = None
+                if restoration_failed:
+                    self._state["state"] = STATE_RECOVERY_REQUIRED
+                    self._state["reason"] = (
+                        "restoration_failure_requires_reconciliation")
+                    self._state["last_preflight_blockers"] = [
+                        "recovery_required", "restoration_failed"]
+                else:
+                    self._state["state"] = STATE_PAUSED
+                    self._state["reason"] = \
+                        "unresolved_write_reconciled_read_only"
+                    self._state["last_preflight_blockers"] = []
+                self._last_verified_actual = self._public_actual({
+                    "mode": None, "gdes_w": None, "blo_w": None,
+                    "bup_w": None, "timeout_s": None, "timeout_action": None,
+                    "operating_state": None,
+                    "observed_at": _utc_iso(self.wall_clock),
+                    "mode_raw": None, "schedule_raw": None,
+                    "timeout_raw": None,
+                })
+                if self._state.get("ownership_held"):
+                    self._ownership_release("reconciled", best_effort=True)
+                if not self._persist():
+                    self._unresolved_write = record
+                    self._state["unresolved_write"] = record
+                    self._state["state"] = previous_state
+                    self._state["reason"] = previous_reason
+                    self._state["last_preflight_blockers"] = previous_blockers
+                    return self._blocked_result(
+                        "state_persistence_failed",
+                        "Reconciliation state could not be durably persisted; "
+                        "unresolved write remains and no physical write is permitted",
+                        ["state_persistence_failed"])
+                return self._result(
+                    "success",
+                    message=(
+                        "Unresolved write reconciled read-only; restoration "
+                        "failure reconciliation remains required"
+                        if restoration_failed else
+                        "Unresolved write reconciled read-only; EMS paused "
+                        "and no automatic retry performed"),
+                    observed_words=words, expected_words=expected,
+                    matched_expected=matched, no_automatic_retry=True,
+                    physical_transmission=False)
+            # No unresolved write: read-only fresh verification against the
+            # captured original restoration snapshot.
+            if self._original is None or \
+                    not self._state.get("restoration_required"):
+                return self._blocked_result(
+                    "restoration_snapshot_unavailable",
+                    "No captured original restoration obligation is available "
+                    "for read-only reconciliation",
+                    ["restoration_snapshot_unavailable"])
+            original = dict(self._original.get("original") or {})
+            if not self._validate_original_snapshot_dict(original):
+                return self._blocked_result(
+                    "restoration_snapshot_invalid",
+                    "Captured original restoration snapshot is invalid",
+                    ["restoration_snapshot_invalid"])
+            if self._state.get("ownership_held"):
+                self._ownership_release(
+                    "restoration_reconciliation_read_only",
+                    best_effort=True)
+            snapshot, read_blockers, comm_failure = self._read_fresh_snapshot(
+                read_client=self._readiness_read_client())
+            if comm_failure:
+                self._mark_communication_failure()
+            fields = ("mode", "gdes_w", "blo_w", "bup_w", "timeout_s",
+                      "timeout_action")
+            observed = {key: snapshot.get(key) for key in fields}
+            expected_original = {key: original.get(key) for key in fields}
+            read_error_prefixes = (
+                "communication_unavailable", "evidence_read_failed",
+                "stale_evidence", "invalid_evidence",
+                "required_configuration_evidence_missing",
+                "fault_coverage_mask_unavailable",
+                "fault_evidence_unavailable")
+            read_failed = bool(
+                comm_failure or
+                any(observed[key] is None for key in fields) or
+                any(str(blocker).startswith(read_error_prefixes)
+                    for blocker in read_blockers))
+            if read_failed:
+                self._persist()
                 return self._blocked_result(
                     "reconciliation_read_failed",
-                    "Fresh read-only reconciliation failed; unresolved write remains",
-                    ["reconciliation_read_failed"])
-            words = list(outcome.raw_words or [])
-            expected = list(record.get("expected_words") or [])
-            matched = words == expected
+                    "Fresh read-only restoration verification failed; "
+                    "restoration failure obligation remains",
+                    ["reconciliation_read_failed"],
+                    observed_fields=observed,
+                    original_fields=expected_original,
+                    read_blockers=list(read_blockers),
+                    obligation_preserved=True)
+            matched_original = all(
+                observed[key] == expected_original[key] for key in fields)
             if payload.get("confirm") is not True:
                 return self._blocked_result(
                     "reconciliation_confirmation_required",
-                    "Read-only reconciliation completed; confirm after review "
-                    "to clear the unresolved write state",
+                    "Read-only restoration verification completed; confirm "
+                    "after review to clear the restoration failure state",
                     ["reconciliation_confirmation_required"],
-                    observed_words=words, expected_words=expected,
-                    matched_expected=matched, physical_transmission=False)
-            self._emit("autonomous_write_reconciled_read_only", "info", {
-                **record,
-                "observed_words": words,
-                "matched_expected": matched,
+                    observed_fields=observed,
+                    original_fields=expected_original,
+                    matched_original=matched_original,
+                    restoration_failed=True,
+                    obligation_preserved=True)
+            if not matched_original:
+                self._persist()
+                return self._blocked_result(
+                    "restoration_reconciliation_mismatch",
+                    "Fresh read-only values do not match the captured original "
+                    "snapshot; restoration failure obligation preserved and "
+                    "no write was sent. Explicit fresh-preflight Stop & Restore "
+                    "remains available.",
+                    ["restoration_reconciliation_mismatch",
+                     "restoration_failed"],
+                    observed_fields=observed,
+                    original_fields=expected_original,
+                    matched_original=False,
+                    restoration_failed=True,
+                    obligation_preserved=True,
+                    next_step="stop-restore")
+            previous = {
+                key: copy.copy(self._state.get(key)) for key in (
+                    "state", "reason", "restoration_failed",
+                    "restoration_failure", "restoration_required",
+                    "restoration_verified", "last_restoration_verified_at",
+                    "last_preflight_blockers")
+            }
+            previous_actual = self._last_verified_actual
+            previous_verified_at = self._last_verified_at
+            previous_verified_op = self._last_verified_operating_state
+            now_iso = _utc_iso(self.wall_clock)
+            self._state["restoration_failed"] = False
+            self._state["restoration_failure"] = None
+            self._state["restoration_required"] = False
+            self._state["restoration_verified"] = True
+            self._state["last_restoration_verified_at"] = now_iso
+            self._state["state"] = STATE_MONITORING
+            self._state["reason"] = \
+                "restoration_failure_reconciled_read_only"
+            self._state["last_preflight_blockers"] = []
+            self._last_verified_actual = self._public_actual(snapshot)
+            self._last_verified_at = now_iso
+            self._last_verified_operating_state = snapshot.get(
+                "operating_state")
+            if isinstance(self._state.get("supervised_attempt"), Mapping):
+                self._update_supervised_attempt(
+                    state="restored",
+                    restored_at=now_iso,
+                    restoration_verified=True,
+                    restoration_required=False,
+                    restoration_failure_reconciled_read_only=True)
+            if not self._persist():
+                for key, value in previous.items():
+                    self._state[key] = value
+                self._last_verified_actual = previous_actual
+                self._last_verified_at = previous_verified_at
+                self._last_verified_operating_state = previous_verified_op
+                return self._blocked_result(
+                    "state_persistence_failed",
+                    "Restoration reconciliation state could not be durably "
+                    "persisted; restoration failure obligation remains",
+                    ["state_persistence_failed"],
+                    obligation_preserved=True)
+            self._emit("autonomous_restoration_reconciled_read_only", "info", {
+                "observed_fields": observed,
+                "original_fields": expected_original,
+                "matched_original": True,
+                "restoration_verified": True,
+                "restoration_required": False,
+                "original_snapshot_digest": (
+                    self._original or {}).get("capture_sha256"),
                 "physical_transmission": False,
                 "no_automatic_retry": True,
             })
-            self._unresolved_write = None
-            self._state["unresolved_write"] = None
-            self._state["state"] = STATE_PAUSED
-            self._state["reason"] = "unresolved_write_reconciled_read_only"
-            self._state["last_preflight_blockers"] = []
-            self._last_verified_actual = self._public_actual({
-                "mode": None, "gdes_w": None, "blo_w": None, "bup_w": None,
-                "timeout_s": None, "timeout_action": None,
-                "operating_state": None, "observed_at": _utc_iso(self.wall_clock),
-                "mode_raw": None, "schedule_raw": None, "timeout_raw": None,
-            })
-            if self._state.get("ownership_held"):
-                self._ownership_release("reconciled", best_effort=True)
-            self._persist()
             return self._result(
                 "success",
-                message="Unresolved write reconciled read-only; EMS paused "
-                        "and no automatic retry performed",
-                observed_words=words, expected_words=expected,
-                matched_expected=matched, no_automatic_retry=True,
+                message="Restoration failure reconciled read-only: fresh "
+                        "readback matches the captured original snapshot; "
+                        "restoration obligation cleared and EMS monitoring",
+                observed_fields=observed,
+                original_fields=expected_original,
+                matched_original=True,
+                restoration_verified=True,
+                no_automatic_retry=True,
                 physical_transmission=False)
 
     def execute_action(self, action: str, payload: Mapping[str, Any] | None = None
                        ) -> dict[str, Any]:
+        with self._lock:
+            if self._persist_failed and not self._state_corrupt:
+                return self._persistence_blocked_result() or self._blocked_result(
+                    "state_persistence_failed",
+                    "Safety-critical state persistence failed; no action allowed",
+                    ["state_persistence_failed"])
         if action == "start":
             return self.start_ems(payload)
         if action == "transfer-activate":
@@ -4629,6 +6349,14 @@ class AutonomousExecutionManager:
                 state_blockers.append("single_activation_attempt_consumed")
         if self._unresolved_write:
             state_blockers.append("recovery_required")
+        if self._state.get("restoration_failed"):
+            state_blockers.append("recovery_required")
+            state_blockers.append("restoration_failed")
+        if self._state_corrupt:
+            state_blockers.append("execution_state_corrupt")
+            state_blockers.append("recovery_required")
+        if self._persist_failed:
+            state_blockers.append("state_persistence_failed")
         if self._original_error:
             state_blockers.append(self._original_error)
         state = self._state.get("state")
@@ -4636,6 +6364,9 @@ class AutonomousExecutionManager:
             state_blockers.append("already_active")
         elif state == STATE_RECOVERY_REQUIRED:
             state_blockers.append("recovery_required")
+        elif state in (STATE_STARTING, STATE_ACTIVATING, STATE_RESTORING,
+                       STATE_RECOVERING, STATE_COMMUNICATION_LOST):
+            state_blockers.append("execution_state_invalid")
         local_blockers, local_ownership = \
             self._readiness_local_ownership_blockers()
         gateway_blockers, gateway_ownership = \
@@ -4744,15 +6475,30 @@ class AutonomousExecutionManager:
             if blockers is not None:
                 payload["blockers"] = list(dict.fromkeys(blockers))
             return payload
+        restoration_failed = bool(self._state.get("restoration_failed"))
+        persistence_blocked = bool(self._persist_failed or self._state_corrupt)
+        start_blocked_states = (
+            STATE_ACTIVE, STATE_RECOVERY_REQUIRED, STATE_STARTING,
+            STATE_ACTIVATING, STATE_RESTORING, STATE_RECOVERING,
+            STATE_COMMUNICATION_LOST)
         if configured and supervised and attempt_consumed and \
                 state not in (STATE_ACTIVE, STATE_RECOVERY_REQUIRED):
             reason = "single_activation_attempt_consumed"
             base_blockers.append("single_activation_attempt_consumed")
-        elif configured and state in (STATE_ACTIVE, STATE_RECOVERY_REQUIRED):
+        elif configured and state in start_blocked_states:
             reason = "already_active_or_recovery_required"
             base_blockers.append(
                 "already_active" if state == STATE_ACTIVE
                 else "recovery_required")
+        if restoration_failed:
+            base_blockers.append("restoration_failed")
+            reason = reason or "recovery_required"
+        if self._state_corrupt:
+            base_blockers.append("execution_state_corrupt")
+            reason = reason or "execution_state_corrupt"
+        if self._persist_failed:
+            base_blockers.append("state_persistence_failed")
+            reason = reason or "state_persistence_failed"
         readiness_blockers = list(
             (readiness or {}).get("blockers") or [])
         start_blockers: list[str] = []
@@ -4763,39 +6509,53 @@ class AutonomousExecutionManager:
             readiness and readiness.get("evaluated") and
             readiness.get("ready"))
         start_available = (
-            configured and state not in (
-                STATE_ACTIVE, STATE_RECOVERY_REQUIRED) and
+            configured and state not in start_blocked_states and
+            not restoration_failed and not persistence_blocked and
             not (supervised and attempt_consumed) and
             readiness_ready)
         start_reason = reason or (
             "preflight_blocked" if readiness_blockers
             else "already_active_or_recovery_required")
+        stop_restore_states = (
+            STATE_ACTIVE, STATE_PAUSED, STATE_MANUAL_OWNERSHIP,
+            STATE_COMMUNICATION_LOST, STATE_FAULT)
+        if restoration_failed and not self._unresolved_write:
+            stop_restore_states = stop_restore_states + (
+                STATE_RECOVERY_REQUIRED,)
         return {
             "start": action(
                 start_available, start_reason, start_blockers or None),
             "transfer-activate": action(
-                (not supervised) and configured and state not in (
-                    STATE_ACTIVE, STATE_RECOVERY_REQUIRED),
+                (not supervised) and configured and
+                state not in start_blocked_states and
+                not restoration_failed and not persistence_blocked,
                 "supervised_commissioning_only_supports_start"
                 if supervised else
                 (reason or "already_active_or_recovery_required")),
             "pause": action(
                 configured and state in (
-                    STATE_ACTIVE, STATE_COMMUNICATION_LOST, STATE_RECOVERING),
+                    STATE_ACTIVE, STATE_COMMUNICATION_LOST, STATE_RECOVERING)
+                and state != STATE_RECOVERY_REQUIRED and
+                not restoration_failed and not persistence_blocked,
                 reason or "not_active"),
             "manual-control": action(
                 configured and state in (
                     STATE_ACTIVE, STATE_PAUSED, STATE_RECOVERING,
-                    STATE_COMMUNICATION_LOST),
+                    STATE_COMMUNICATION_LOST) and
+                not restoration_failed and not persistence_blocked,
                 reason or "not_active"),
             "stop-restore": action(
                 configured and bool(self._original) and
                 self._state.get("restoration_required") and
-                state in (STATE_ACTIVE, STATE_PAUSED, STATE_MANUAL_OWNERSHIP,
-                          STATE_COMMUNICATION_LOST, STATE_FAULT),
+                not self._unresolved_write and
+                not persistence_blocked and
+                state in stop_restore_states,
                 reason or "restoration_not_available"),
             "reconcile": action(
-                bool(self._unresolved_write or state == STATE_RECOVERY_REQUIRED),
+                bool(not persistence_blocked and (
+                    self._unresolved_write or
+                    state == STATE_RECOVERY_REQUIRED or
+                    restoration_failed)),
                 "no_unresolved_write"),
         }
 
@@ -4885,6 +6645,14 @@ class AutonomousExecutionManager:
         monitor_historical = bool(current_status.get("historical_only")) or \
             state not in (STATE_ACTIVE, STATE_STARTING, STATE_ACTIVATING,
                           STATE_RESTORING)
+        supervision = self._supervision_status(authorization)
+        optional_operation_readiness = self._optional_operation_readiness(
+            authorization, supervision)
+        active_regulation = bool(
+            state == STATE_ACTIVE and not self._state_corrupt)
+        regulation_confirmed = bool(
+            optional_operation_readiness.get("regulation_confirmed"))
+        restoration_failure = self._state.get("restoration_failure")
         return {
             "contract": "ems_controller_execution_v1",
             "enabled": bool(self.execution_config.enabled),
@@ -4919,9 +6687,19 @@ class AutonomousExecutionManager:
             "desired": dict(desired),
             "shadow_monitoring": current_state in (
                 STATE_MONITORING, STATE_PAUSED, STATE_MANUAL_OWNERSHIP),
-            "active_regulation": current_state in (
-                STATE_ACTIVE, STATE_ACTIVATING, STATE_STARTING,
-                STATE_RESTORING),
+            # EMS-04: truthful active flag.  Transitional/restoring states are
+            # never reported as active regulation.
+            "active_regulation": active_regulation,
+            "regulation_confirmed": regulation_confirmed,
+            "supervision": supervision,
+            "supervision_max_age_s": self._supervision_max_age_s(),
+            "last_successful_supervision_at":
+                self._last_successful_supervision_at,
+            "last_execution_verified_at": self._last_execution_verified_at,
+            "last_ownership_renewal_at": self._last_ownership_renewal_at,
+            "last_communication_failure_at":
+                self._last_communication_failure_at,
+            "optional_operation_readiness": optional_operation_readiness,
             "paused": current_state == STATE_PAUSED,
             "manual_ownership": current_state == STATE_MANUAL_OWNERSHIP,
             "recovery_required": current_state in (
@@ -4930,6 +6708,27 @@ class AutonomousExecutionManager:
             "persisted_recovery_required": state in (
                 STATE_RECOVERY_REQUIRED, STATE_FAULT,
                 STATE_COMMUNICATION_LOST, STATE_RECOVERING),
+            "restoration_failed": bool(
+                self._state.get("restoration_failed")),
+            "restoration_failure": (
+                dict(restoration_failure)
+                if isinstance(restoration_failure, Mapping) else None),
+            "inflight_write": (
+                dict(self._inflight_write)
+                if isinstance(self._inflight_write, Mapping) else None),
+            "state_persistence": {
+                "ok": not self._persist_failed,
+                "failed": bool(self._persist_failed),
+                "failure": (
+                    dict(self._persistence_failure)
+                    if isinstance(self._persistence_failure, Mapping)
+                    else None),
+            },
+            "state_persistence_failed": bool(self._persist_failed),
+            "execution_state_corrupt": bool(self._state_corrupt),
+            "state_corruption": (
+                dict(self._state_corruption)
+                if isinstance(self._state_corruption, Mapping) else None),
             "ownership": {
                 "held": bool(self._state.get("ownership_held")),
                 "mode": AUTONOMOUS_OWNERSHIP_MODE,

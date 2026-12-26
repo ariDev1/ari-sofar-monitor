@@ -11,6 +11,7 @@ from collections import deque
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 import json
+from pathlib import Path
 import threading
 import time
 from types import SimpleNamespace
@@ -18,7 +19,11 @@ from typing import Any, Callable, Mapping
 import uuid
 
 from ..acquisition import ChannelLockError, _read_block
+from ..control.bms import evaluate_charging_eligibility
 from ..ems_controller.events import EventLog
+from ..ems_controller.plan import (
+    BLOCK_SPECS as EMS_BLOCK_SPECS, decode_block,
+)
 from ..ems_controller.state import StateStore
 from ..measurements import BlockResult
 from ..transport.remote_rtu import RemoteRtuTransport
@@ -100,12 +105,26 @@ class LocalAcquisitionOwner:
                  clock: Callable[[], float] = time.monotonic,
                  wall_clock: Callable[[], datetime] | None = None,
                  sleeper: Callable[[float], None] = time.sleep,
-                 pcu_selector_authority: Any | None = None):
+                 pcu_selector_authority: Any | None = None,
+                 ems_readiness_client: Any | None = None,
+                 ems_readiness_provider: Any | None = None):
         self.config = config
         if config.pcu_dual.enabled and pcu_selector_authority is None:
             raise ValueError(
                 "pcu_dual.enabled requires an explicit dedicated selector authority")
+        if ems_readiness_client is None and ems_readiness_provider is not None:
+            ems_readiness_client = ems_readiness_provider
+        elif ems_readiness_client is not None and \
+                ems_readiness_provider is not None and \
+                ems_readiness_provider is not ems_readiness_client:
+            raise ValueError(
+                "provide only one EMS execution readiness client/provider")
+        if config.pcu_dual.enabled and ems_readiness_client is None:
+            raise ValueError(
+                "pcu_dual.enabled requires an EMS execution readiness "
+                "client/provider")
         self.pcu_selector_authority = pcu_selector_authority
+        self.ems_readiness_client = ems_readiness_client
         self.clock = clock
         self.wall_clock = wall_clock or (lambda: datetime.now(timezone.utc))
         self._sleeper = sleeper
@@ -203,7 +222,21 @@ class LocalAcquisitionOwner:
         self._pcu_dual_last_verified_load_error: str | None = None
         self._pcu_dual_persistence_error_emitted: str | None = None
         self._pcu_dual_publication_error_emitted: str | None = None
+        self._pcu_dual_trial_persistence_error_emitted: str | None = None
         self._pcu_dual_startup_last: tuple[Any, ...] | None = None
+        self._ems_readiness_cache_lock = threading.RLock()
+        self._ems_readiness_cache: dict[str, Any] | None = None
+        self._ems_readiness_cache_checked_mono: float | None = None
+        self._ems_readiness_cache_owner: tuple[str | None, int | None] = (
+            None, None)
+        self._ems_readiness_stop = threading.Event()
+        self._ems_readiness_thread: threading.Thread | None = None
+        self._ems_readiness_mode = (
+            "background"
+            if config.pcu_dual.enabled and ems_readiness_client is not None
+            and getattr(ems_readiness_client, "supports_background_refresh",
+                        False)
+            else "on_demand")
         try:
             loaded_dual_capture = self.pcu_dual_capture_store.load()
         except PcuPersistenceError as exc:
@@ -231,6 +264,29 @@ class LocalAcquisitionOwner:
             "restart_count": self.restart_count,
             "config_digest": config.config_digest,
         })
+        if self._pcu_dual is not None:
+            activation_mode = config.pcu_dual.activation_mode()
+            event_name = (
+                "pcu_dual_continuous_mode_authorized"
+                if activation_mode == "continuous_unbounded"
+                else "pcu_dual_bounded_trial_authorized")
+            self._emit(event_name, "info", {
+                "activation_mode": activation_mode,
+                "continuous_mode": bool(config.pcu_dual.continuous_mode),
+                "bounded_trial": activation_mode == "bounded_trial",
+                "trial_duration_s": float(
+                    config.pcu_dual.trial_duration_s or 0.0),
+                "max_selector_transactions": int(
+                    config.pcu_dual.max_selector_transactions or 0),
+                "max_selector_writes": int(
+                    config.pcu_dual.max_selector_writes or 0),
+                "ems_execution_readiness_required": True,
+                "execution_readiness_endpoint": "/v1/execution",
+                "selector_authority": (
+                    "dedicated_pcu_telemetry_control_exact_0x6044_fc16_1_2"),
+                "config_digest": config.config_digest,
+                "explicit_configuration_authorization": True,
+            })
         if self._pcu_last_verified_load_error is not None:
             self._emit("pcu_investigation_last_verified_rejected", "warning", {
                 "reason": self._pcu_last_verified_load_error,
@@ -263,6 +319,79 @@ class LocalAcquisitionOwner:
                 "file_name": self.pcu_dual_capture_store.path.name,
             })
         self._persist()
+        if self._ems_readiness_mode == "background":
+            self._ems_readiness_thread = threading.Thread(
+                target=self._ems_readiness_refresh_loop,
+                name="local-acquisition-ems-readiness", daemon=True)
+            self._ems_readiness_thread.start()
+
+    # -- background EMS execution readiness cache -------------------------------
+    def _ems_readiness_refresh_loop(self) -> None:
+        interval = max(
+            0.05, float(self.config.pcu_dual.readiness_refresh_interval_s))
+        first = True
+        while not self._ems_readiness_stop.is_set():
+            try:
+                status = self.ownership.status()
+                lease = (status.get("lease")
+                         if isinstance(status, Mapping) else None)
+                lease = lease if isinstance(lease, Mapping) else None
+                owner_id = str((lease or {}).get("owner_id") or "") or None
+                generation: int | None = None
+                if owner_id and owner_id.startswith("ems-autonomous:"):
+                    suffix = owner_id.rsplit(":", 1)[-1]
+                    if suffix.isdigit():
+                        generation = int(suffix)
+                if lease is None or lease.get("mode") != "autonomous_control" \
+                        or owner_id is None or generation is None:
+                    blocker = (
+                        "ems_execution_readiness_not_confirmed:"
+                        "autonomous_ownership_not_active")
+                    result = {
+                        "ready": False,
+                        "blockers": [blocker],
+                        "details": {
+                            "ready": False,
+                            "blockers": [blocker],
+                            "evaluated": False,
+                            "write_capability": False,
+                        },
+                    }
+                else:
+                    result = self._invoke_ems_readiness_provider(
+                        owner_id, generation)
+                with self._ems_readiness_cache_lock:
+                    self._ems_readiness_cache = result
+                    self._ems_readiness_cache_owner = (owner_id, generation)
+                    self._ems_readiness_cache_checked_mono = self.clock()
+            except Exception as exc:
+                blocker = (
+                    "ems_execution_readiness_unavailable:"
+                    f"{type(exc).__name__}")
+                with self._ems_readiness_cache_lock:
+                    self._ems_readiness_cache = {
+                        "ready": False,
+                        "blockers": [blocker],
+                        "details": {
+                            "ready": False,
+                            "blockers": [blocker],
+                            "error": f"{type(exc).__name__}: {exc}"[:300],
+                            "write_capability": False,
+                        },
+                    }
+                    self._ems_readiness_cache_checked_mono = self.clock()
+            if first:
+                first = False
+            if self._ems_readiness_stop.wait(interval):
+                break
+
+    def _stop_ems_readiness_refresher(self) -> None:
+        self._ems_readiness_stop.set()
+        thread = self._ems_readiness_thread
+        self._ems_readiness_thread = None
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=max(
+                2.5, float(self.config.pcu_dual.readiness_timeout_s) + 1.0))
 
     # -- provenance / snapshots -------------------------------------------------
     def _gateway_session(self) -> str | None:
@@ -853,6 +982,7 @@ class LocalAcquisitionOwner:
                             "action": "next_action",
                         })
                         break
+                    self._observe_pcu_dual_trial_persistence()
                     if action is None:
                         break
                     if action["operation"] == "fc03_read":
@@ -1057,6 +1187,28 @@ class LocalAcquisitionOwner:
         scheduler = self._pcu_dual
         if scheduler is None:
             return
+        if action.get("operation") == "fc16_write" and \
+                action.get("name") == "select_pcu2":
+            # Re-check every prerequisite, including fresh controller-confirmed
+            # EMS active regulation and decoded safety values, immediately
+            # before a NEW optional selector target write.  Loss here refuses
+            # dispatch before journal reservation/transmission (zero writes);
+            # outstanding restoration/recovery phases remain runnable.
+            pre_dispatch = self._pcu_dual_prerequisites(self.clock())
+            scheduler.update_owner_prerequisites(
+                pre_dispatch["ready"], pre_dispatch["blockers"],
+                pre_dispatch["details"])
+            self._track_pcu_dual_startup()
+            self._observe_pcu_dual_trial_persistence()
+            if not pre_dispatch["ready"]:
+                self._emit("pcu_dual_target_write_refused", "warning", {
+                    "blockers": pre_dispatch["blockers"],
+                    "details": pre_dispatch["details"],
+                    "action": (
+                        "select_pcu2 refused before serial transmission; "
+                        "no selector write attempted"),
+                })
+                return
         request_at = _utc(self.wall_clock)
         started = self.clock()
         result: Any = None
@@ -1137,7 +1289,325 @@ class LocalAcquisitionOwner:
                 self._pcu_dual_persistence_error_emitted = None
         except Exception:
             pass
+        self._observe_pcu_dual_trial_persistence()
         self._track_pcu_dual_startup()
+
+    def _observe_pcu_dual_trial_persistence(self) -> None:
+        scheduler = self._pcu_dual
+        if scheduler is None:
+            return
+        try:
+            error = scheduler.trial_persist_error
+        except Exception:
+            return
+        if error is None:
+            self._pcu_dual_trial_persistence_error_emitted = None
+            return
+        if error == self._pcu_dual_trial_persistence_error_emitted:
+            return
+        self._pcu_dual_trial_persistence_error_emitted = error
+        self._emit("pcu_dual_trial_persistence_failed", "error", {
+            "error": error,
+            "file_name": Path(
+                self.config.pcu_dual.trial_state_file).name,
+            "action": (
+                "stopped new selector transactions; active selector-2 "
+                "restoration/recovery/verification remains enabled and "
+                "authoritative"),
+        })
+
+    def _invoke_ems_readiness_provider(
+            self, owner_id: str, generation: int | None) -> dict[str, Any]:
+        provider = self.ems_readiness_client
+        if provider is None:
+            return {
+                "ready": False,
+                "blockers": ["ems_execution_readiness_not_evaluated"],
+                "details": {
+                    "ready": False,
+                    "blockers": ["ems_execution_readiness_not_evaluated"],
+                    "write_capability": False,
+                },
+            }
+        method = None
+        for name in ("check", "evaluate", "readiness",
+                     "fetch_execution_readiness", "get_readiness"):
+            candidate = getattr(provider, name, None)
+            if callable(candidate):
+                method = candidate
+                break
+        if method is None and callable(provider):
+            method = provider
+        if method is None:
+            blocker = "ems_execution_readiness_unavailable:invalid_provider"
+            return {
+                "ready": False,
+                "blockers": [blocker],
+                "details": {"ready": False, "blockers": [blocker]},
+            }
+        try:
+            try:
+                result = method(
+                    expected_owner_id=owner_id,
+                    expected_generation=generation)
+            except TypeError as kwargs_error:
+                try:
+                    result = method(owner_id, generation)
+                except TypeError:
+                    raise kwargs_error
+        except Exception as exc:
+            blocker = (
+                "ems_execution_readiness_unavailable:"
+                f"{type(exc).__name__}")
+            return {
+                "ready": False,
+                "blockers": [blocker],
+                "details": {
+                    "ready": False,
+                    "blockers": [blocker],
+                    "error": f"{type(exc).__name__}: {exc}",
+                },
+            }
+        if not isinstance(result, Mapping):
+            blocker = (
+                "ems_execution_readiness_not_confirmed:invalid_result")
+            return {
+                "ready": False,
+                "blockers": [blocker],
+                "details": {"ready": False, "blockers": [blocker]},
+            }
+        raw_blockers = result.get("blockers")
+        blockers: list[str] = []
+        if isinstance(raw_blockers, (list, tuple)):
+            for item in raw_blockers:
+                text = str(item)
+                if not text.startswith("ems_execution_readiness_"):
+                    text = (
+                        "ems_execution_readiness_not_confirmed:" + text)
+                if text not in blockers:
+                    blockers.append(text)
+        elif result.get("ready") is not True:
+            blockers.append(
+                "ems_execution_readiness_not_confirmed:not_ready")
+        raw_details = result.get("details")
+        details = dict(raw_details) if isinstance(raw_details, Mapping) \
+            else {}
+        ready = bool(result.get("ready") is True and not blockers)
+        if not ready and not blockers:
+            blockers.append(
+                "ems_execution_readiness_not_confirmed:not_ready")
+        details["ready"] = ready
+        details["blockers"] = list(blockers)
+        details["expected_owner_id"] = owner_id
+        details["expected_generation"] = generation
+        details["write_capability"] = False
+        return {"ready": ready, "blockers": blockers, "details": details}
+
+    def _evaluate_ems_execution_readiness(
+            self, owner_id: str, generation: int | None) -> dict[str, Any]:
+        if self._ems_readiness_mode != "background":
+            return self._invoke_ems_readiness_provider(owner_id, generation)
+        with self._ems_readiness_cache_lock:
+            result = self._ems_readiness_cache
+            checked = self._ems_readiness_cache_checked_mono
+            cached_owner = self._ems_readiness_cache_owner
+        max_age = float(self.config.pcu_dual.readiness_cache_max_age_s)
+        age_s = (None if checked is None else
+                 round(max(0.0, self.clock() - checked), 3))
+        stale_reason = None
+        if result is None or age_s is None:
+            stale_reason = "cache_unavailable"
+        elif cached_owner != (owner_id, generation):
+            stale_reason = "owner_generation_mismatch"
+        elif age_s > max_age:
+            stale_reason = "cache_stale"
+        if stale_reason is not None:
+            blocker = (
+                "ems_execution_readiness_unavailable:"
+                f"{stale_reason}")
+            return {
+                "ready": False,
+                "blockers": [blocker],
+                "details": {
+                    "ready": False,
+                    "blockers": [blocker],
+                    "cache_age_s": age_s,
+                    "cache_max_age_s": max_age,
+                    "expected_owner_id": owner_id,
+                    "expected_generation": generation,
+                    "read_only": True,
+                    "write_capability": False,
+                },
+            }
+        details = dict(result.get("details") or {})
+        details["cache_age_s"] = age_s
+        details["cache_max_age_s"] = max_age
+        details["cache_source"] = "background_readiness_refresh"
+        return {
+            "ready": bool(result.get("ready")),
+            "blockers": list(result.get("blockers") or []),
+            "details": details,
+        }
+
+    def _pcu_dual_safety_evaluation(
+            self, now_mono: float) -> tuple[dict[str, Any], list[str]]:
+        blockers: list[str] = []
+        details: dict[str, Any] = {
+            "blocks": {},
+            "inverter_faults": {},
+        }
+
+        def decode_fresh(name: str, ems_name: str | None = None):
+            spec = SPEC_BY_NAME.get(name)
+            block = self._public_block(spec, now_mono) if spec else {}
+            info = {
+                "outcome": block.get("outcome"),
+                "fresh": block.get("fresh"),
+                "age_s": block.get("age_s"),
+                "max_age_s": block.get("max_age_s"),
+            }
+            if not (block.get("outcome") == "success" and
+                    block.get("fresh") is True):
+                return None, "not_fresh", info, None
+            raw = block.get("raw_words")
+            ems_spec = EMS_BLOCK_SPECS.get(ems_name or name)
+            if ems_spec is None:
+                return None, "unconfigured", info, None
+            try:
+                decoded = decode_block(ems_spec, raw)
+            except Exception as exc:
+                return (None,
+                        f"decode_failed:{type(exc).__name__}: {exc}",
+                        info, None)
+            return decoded, None, info, raw
+
+        for name in ("fault_words_1_18", "fault_words_19_30"):
+            decoded, error, info, _raw = decode_fresh(name)
+            entry = dict(info)
+            if error is not None:
+                blockers.append(
+                    f"pcu_safety_decode_failed:{name}:{error}")
+            else:
+                active = decoded.get("active_faults") or []
+                unknown = decoded.get("unknown_active") or []
+                entry["active_count"] = int(
+                    decoded.get("active_count") or len(active))
+                entry["unknown_active_count"] = int(
+                    decoded.get("unknown_active_count") or len(unknown))
+                entry["active_faults"] = [
+                    {
+                        "fault_number": item.get("fault_number"),
+                        "name": item.get("name"),
+                    }
+                    for item in active[:32]
+                    if isinstance(item, Mapping)
+                ]
+                if active:
+                    blockers.append(f"inverter_fault_active:{name}")
+                if unknown:
+                    blockers.append(
+                        f"inverter_fault_bits_unknown:{name}")
+            details["inverter_faults"][name] = entry
+
+        battery, battery_error, battery_info, _ = decode_fresh(
+            "battery", "battery_status")
+        bms, bms_error, bms_info, bms_raw = decode_fresh("bms_realtime")
+        alarms, alarms_error, alarms_info, alarms_raw = decode_fresh(
+            "bms_alarms")
+        version, version_error, version_info, _ = decode_fresh(
+            "bms_version")
+        limits, limits_error, limits_info, _ = decode_fresh(
+            "battery_current_limits")
+        for name, error, info in (
+                ("battery", battery_error, battery_info),
+                ("bms_realtime", bms_error, bms_info),
+                ("bms_alarms", alarms_error, alarms_info),
+                ("bms_version", version_error, version_info),
+                ("battery_current_limits", limits_error, limits_info)):
+            details["blocks"][name] = info
+            if error is not None:
+                blocker = f"pcu_safety_decode_failed:{name}:{error}"
+                if blocker not in blockers:
+                    blockers.append(blocker)
+
+        bms_parts = (battery, bms, alarms, version, limits)
+        if all(part is not None for part in bms_parts):
+            eligibility = evaluate_charging_eligibility(
+                protection_0_raw=bms.get("protection_0_raw"),
+                protection_1_raw=bms.get("protection_1_raw"),
+                alarm_raw=alarms.get("alarms_raw"),
+                alarm_words=alarms_raw,
+                bms_version_raw=version.get("raw_version_code"),
+                battery_temperature_c=battery.get("temperature_c"),
+                cell_temperature_c=bms.get(
+                    "cell_average_temperature_c"),
+                battery_voltage_v=battery.get("voltage_v"),
+                dynamic_charge_current_limit_a=limits.get(
+                    "charge_current_limit_a"),
+                configured_charge_current_limit_a=None,
+                proposed_charge_power_w=max(
+                    0.0,
+                    float(PCU_DUAL_EXPECTED_PROFILE["schedule_raw"][3]),
+                    float(PCU_DUAL_EXPECTED_PROFILE["schedule_raw"][5])),
+            )
+            eligibility_blockers = list(
+                eligibility.get("blockers") or [])
+            if not eligibility.get("firmware_identified") and \
+                    "bms_firmware_identification_missing" not in \
+                    eligibility_blockers:
+                # Missing BMS firmware fails closed for PCU switching in
+                # addition to the shared eligibility policy (where it is
+                # specifically required when the bit-28 indication is set).
+                eligibility_blockers.append(
+                    "bms_firmware_identification_missing")
+            if eligibility.get("eligible") is not True or \
+                    eligibility_blockers:
+                for item in eligibility_blockers or ["not_eligible"]:
+                    blocker = f"bms_charging_eligibility_blocked:{item}"
+                    if blocker not in blockers:
+                        blockers.append(blocker)
+            details["bms_charging_eligibility"] = {
+                "contract": eligibility.get("contract"),
+                "eligible": eligibility.get("eligible"),
+                "verified_bms_charging_permission": eligibility.get(
+                    "verified_bms_charging_permission"),
+                "status": eligibility.get("status"),
+                "blockers": eligibility_blockers,
+                "warnings": list(eligibility.get("warnings") or []),
+                "firmware_identified": eligibility.get(
+                    "firmware_identified"),
+                "firmware": eligibility.get("firmware"),
+                "alarm_unknown_bits": eligibility.get(
+                    "alarm_unknown_bits"),
+                "low_temperature_indication": eligibility.get(
+                    "low_temperature_indication", {}).get("flag_set")
+                if isinstance(eligibility.get(
+                    "low_temperature_indication"), Mapping) else None,
+                "low_temperature_indication_only": eligibility.get(
+                    "low_temperature_indication_only"),
+                "low_temperature_charging_indication_active": eligibility.get(
+                    "low_temperature_charging_indication_active"),
+                "minimum_cell_temperature_c": eligibility.get(
+                    "minimum_cell_temperature_c"),
+                "cell_temperature_c": eligibility.get(
+                    "cell_temperature_c"),
+                "battery_temperature_c": eligibility.get(
+                    "battery_temperature_c"),
+                "battery_voltage_v": eligibility.get(
+                    "battery_voltage_v"),
+                "dynamic_charge_current_limit_a": eligibility.get(
+                    "dynamic_charge_current_limit_a"),
+                "proposed_charge_power_w": eligibility.get(
+                    "proposed_charge_power_w"),
+                "approximate_charge_current_a": eligibility.get(
+                    "approximate_charge_current_a"),
+                "permission_basis": eligibility.get("permission_basis"),
+            }
+        else:
+            blocker = "pcu_safety_bms_evidence_incomplete"
+            if blocker not in blockers:
+                blockers.append(blocker)
+        return details, blockers
 
     def _pcu_dual_prerequisites(self, now_mono: float) -> dict[str, Any]:
         """Evaluate startup/runtime prerequisites from fresh local evidence.
@@ -1175,21 +1645,64 @@ class LocalAcquisitionOwner:
         lease = ownership_status.get("lease")
         lease = lease if isinstance(lease, Mapping) else None
         owner_id = str((lease or {}).get("owner_id") or "")
+        lease_generation: int | None = None
+        if owner_id.startswith("ems-autonomous:"):
+            suffix = owner_id.rsplit(":", 1)[-1]
+            if suffix.isdigit():
+                lease_generation = int(suffix)
         ownership_ok = bool(
             ownership_status.get("active") is True and
             lease is not None and
             lease.get("mode") == "autonomous_control" and
-            owner_id.startswith("ems-autonomous:"))
+            owner_id.startswith("ems-autonomous:") and
+            lease_generation is not None)
         details["ownership"] = {
             "active": ownership_status.get("active"),
             "mode": (lease or {}).get("mode"),
             "owner_id": owner_id or None,
+            "generation": lease_generation,
             "lease_id": (lease or {}).get("lease_id"),
             "expires_at": (lease or {}).get("expires_at"),
             "verified_active_autonomous_ems": ownership_ok,
         }
         if not ownership_ok:
             blockers.append("autonomous_ems_ownership_not_active")
+            if owner_id.startswith("ems-autonomous:") and \
+                    lease_generation is None:
+                blockers.append(
+                    "autonomous_ems_ownership_generation_invalid")
+
+        safety_details, safety_blockers = \
+            self._pcu_dual_safety_evaluation(now_mono)
+        details["safety"] = safety_details
+        blockers.extend(safety_blockers)
+
+        if ownership_ok:
+            readiness = self._evaluate_ems_execution_readiness(
+                owner_id, lease_generation)
+        else:
+            readiness_blocker = (
+                "ems_execution_readiness_not_confirmed:"
+                "autonomous_ownership_not_active")
+            readiness = {
+                "ready": False,
+                "blockers": [readiness_blocker],
+                "details": {
+                    "ready": False,
+                    "blockers": [readiness_blocker],
+                    "evaluated": False,
+                    "write_capability": False,
+                },
+            }
+        readiness_details = dict(readiness.get("details") or {})
+        readiness_details["ready"] = bool(readiness.get("ready"))
+        readiness_details["blockers"] = list(
+            readiness.get("blockers") or [])
+        details["ems_execution_readiness"] = readiness_details
+        for blocker in readiness.get("blockers") or []:
+            text = str(blocker)
+            if text not in blockers:
+                blockers.append(text)
 
         profile_raw: dict[str, Any] = {}
         for block_name, key in (
@@ -2007,6 +2520,7 @@ class LocalAcquisitionOwner:
         }
 
     def close(self) -> None:
+        self._stop_ems_readiness_refresher()
         with self._condition:
             if self._closed:
                 return

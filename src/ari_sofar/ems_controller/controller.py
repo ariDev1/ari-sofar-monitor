@@ -480,8 +480,40 @@ class ShadowController:
             if self.config.execution.enabled:
                 try:
                     self.execution.supervise()
-                except Exception:
-                    pass
+                except Exception as exc:
+                    error_class = type(exc).__name__
+                    error_category = str(
+                        getattr(exc, "category", None) or
+                        "supervision_exception")
+                    message = str(exc)[:300]
+                    self._emit("execution_supervision_failed", "error", {
+                        "error_class": error_class,
+                        "error_category": error_category,
+                        "message": message,
+                        "fail_closed": True,
+                        "physical_transmission": False,
+                        "no_automatic_retry": True,
+                    })
+                    fail_closed = getattr(
+                        self.execution, "record_supervision_failure", None)
+                    if callable(fail_closed):
+                        try:
+                            fail_closed(
+                                error_class,
+                                error_category=error_category,
+                                message=message)
+                        except Exception as record_exc:
+                            self._emit(
+                                "execution_supervision_fail_closed_error",
+                                "error", {
+                                    "error_class": type(record_exc).__name__,
+                                    "error_category": str(
+                                        getattr(record_exc, "category", None)
+                                        or "supervision_fail_closed_error"),
+                                    "message": str(record_exc)[:300],
+                                    "fail_closed": True,
+                                    "physical_transmission": False,
+                                })
             # Evaluate and atomically publish authoritative status only after
             # this cycle's acquisition/supervision mutations are complete.
             report = self._evaluate_and_publish(
@@ -692,6 +724,23 @@ class ShadowController:
                         self._status_publication_max_age_for(
                             context.get("config") or {}))
         fresh = bool(age_s is not None and age_s <= max_age)
+        execution_eval_mono = context.get("execution_status_evaluated_mono")
+        execution_eval_at = context.get("execution_status_evaluated_at")
+        execution_age_s = (
+            None if execution_eval_mono is None else
+            round(max(0.0, now_mono - float(execution_eval_mono)), 3))
+        execution_max_age = max(
+            2.0 * float(self.config.execution.verify_interval_s),
+            float(self.config.freshness_max_age_s))
+        execution_fresh = bool(
+            execution_age_s is not None and
+            execution_age_s <= execution_max_age)
+        if execution_fresh:
+            execution_stale_reason = None
+        elif execution_age_s is None:
+            execution_stale_reason = "execution_status_not_evaluated"
+        else:
+            execution_stale_reason = "execution_status_age_exceeded"
         return {
             "contract": "ems_controller_status_publication_v1",
             "authoritative": True,
@@ -706,26 +755,53 @@ class ShadowController:
             "stale": not fresh,
             "stale_reason": (None if fresh else
                              "status_publication_age_exceeded"),
-            "execution_status_evaluated_at": context.get("evaluated_at"),
+            "execution_status_evaluated_at": execution_eval_at,
+            "execution_status_evaluated_age_s": execution_age_s,
+            "execution_status_max_age_s": execution_max_age,
+            "execution_status_fresh": execution_fresh,
+            "execution_status_stale": not execution_fresh,
+            "execution_status_stale_reason": execution_stale_reason,
+            "execution_status_source": context.get(
+                "execution_status_source"),
         }
 
     def _evaluate_and_publish(self, now_mono: float, now_dt: str, *,
                               source: str,
-                              execution_status: Any | None = None
+                              execution_status: Any | None = None,
+                              execution_status_evaluated_at: str | None = None,
+                              execution_status_evaluated_mono: float | None =
+                              None,
+                              execution_status_source: str | None = None
                               ) -> dict[str, Any]:
         """Evaluate full status once and atomically publish the immutable view.
 
         This is called by the background cycle/startup/actions.  GET status
         handlers only read the published context and never perform network I/O
-        or readiness evaluation.
+        or readiness evaluation.  Publication freshness (config/evidence) is
+        tracked separately from true execution-status evaluation freshness.
         """
         with self._lock:
+            if execution_status is None:
+                execution_status = self.execution.status()
+                execution_status_evaluated_at = now_dt
+                execution_status_evaluated_mono = now_mono
+                execution_status_source = source
+            elif execution_status_evaluated_mono is None:
+                # An explicitly supplied action result was just evaluated.
+                execution_status_evaluated_at = now_dt
+                execution_status_evaluated_mono = now_mono
+                execution_status_source = source
             context = self._live_report_context(
                 execution_status=execution_status)
             context["publication_source"] = source
             context["evaluated_at"] = now_dt
             context["published_at"] = now_dt
             context["published_mono"] = now_mono
+            context["execution_status_evaluated_at"] = \
+                execution_status_evaluated_at
+            context["execution_status_evaluated_mono"] = \
+                execution_status_evaluated_mono
+            context["execution_status_source"] = execution_status_source
             context["status_publication_max_age_s"] = \
                 self._status_publication_max_age_for(context["config"])
             self._publication_sequence += 1
@@ -776,12 +852,27 @@ class ShadowController:
                 self._read_block(BLOCK_SPECS[name], now_mono, now_dt)
             previous = self._published_snapshot()
             execution_status = None
+            execution_evaluated_at = None
+            execution_evaluated_mono = None
+            execution_source = None
             if isinstance(previous, Mapping):
                 execution_status = copy.deepcopy(
                     previous.get("execution_status"))
+                execution_evaluated_at = previous.get(
+                    "execution_status_evaluated_at",
+                    previous.get("evaluated_at"))
+                execution_evaluated_mono = previous.get(
+                    "execution_status_evaluated_mono",
+                    previous.get("published_mono"))
+                execution_source = previous.get(
+                    "execution_status_source",
+                    previous.get("publication_source"))
             return self._evaluate_and_publish(
                 now_mono, now_dt, source="snapshot_refresh",
-                execution_status=execution_status)
+                execution_status=execution_status,
+                execution_status_evaluated_at=execution_evaluated_at,
+                execution_status_evaluated_mono=execution_evaluated_mono,
+                execution_status_source=execution_source)
 
     @staticmethod
     def _poll_interval_for_failures(config_context: Mapping[str, Any],

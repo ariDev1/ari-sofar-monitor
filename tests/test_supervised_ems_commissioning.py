@@ -1560,7 +1560,7 @@ class _ContentionHarness:
         owner_dir.mkdir()
         self.owner, _ = _owner(
             owner_dir, self.acquisition_transport, self.clock,
-            poll_interval_s=0.5, cycle_budget_s=0.1,
+            poll_interval_s=0.5, cycle_budget_s=0.5,
             max_control_blocks_per_cycle=20,
             state_interval_s=0.5, dc_bus_interval_s=0.5,
             mode_interval_s=0.5, battery_limits_interval_s=0.5,
@@ -1572,7 +1572,22 @@ class _ContentionHarness:
             target=self.owner.run_forever,
             kwargs={"stop_event": self.stop_event}, daemon=True)
         self.owner_thread.start()
-        self._wait(lambda: self.owner.snapshot()["sequence"] >= 1)
+        required_blocks = (
+            "energy_storage_mode", "passive_schedule",
+            "passive_timeout_action", "operating_state",
+            "fault_words_1_18", "fault_words_19_30", "bms_realtime",
+            "bms_alarms", "bms_version", "battery_current_limits",
+            "realtime_sysinfo_mask", "battery_totals_mask",
+            "bms_system_mask", "remote_control_mask", "remote3_mask")
+
+        def snapshot_ready():
+            snapshot = self.owner.snapshot()
+            blocks = snapshot.get("blocks") or {}
+            return snapshot["sequence"] >= 1 and all(
+                (blocks.get(name) or {}).get("fresh")
+                for name in required_blocks)
+
+        self._wait(snapshot_ready)
         controller_dir = tmp_path / "controller"
         controller_dir.mkdir()
         config = load_controller_config(_write_supervised_config(
@@ -1839,7 +1854,11 @@ def test_supervised_execution_reads_use_local_acquisition_proxy(
     )
 
     class StaticSnapshotClient:
+        def __init__(self):
+            self.fetch_count = 0
+
         def fetch_snapshot(self):
+            self.fetch_count += 1
             now = clock.wall().isoformat()
             blocks = {}
             for name, address, count in (
@@ -1866,8 +1885,9 @@ def test_supervised_execution_reads_use_local_acquisition_proxy(
         def close(self):
             pass
 
+    static_snapshot = StaticSnapshotClient()
     snapshot_adapter = SnapshotReadClient(
-        config.snapshot, client=StaticSnapshotClient(),
+        config.snapshot, client=static_snapshot,
         clock=clock.monotonic, wall_clock=clock.wall)
     ownership = FakeOwnership()
     controller = ShadowController(
@@ -1880,11 +1900,14 @@ def test_supervised_execution_reads_use_local_acquisition_proxy(
         assert started["request_status"] == "success", started
         assert [(address, words) for address, words in sim.writes] == [
             (0x1110, [3]), (0x1187, encode_schedule(FIXED_PASSIVE))]
+        # EMS-03: preflight uses the coherent snapshot reader (not sequential
+        # on-demand reads); direct-read proxy is only post-write verification.
+        assert static_snapshot.fetch_count >= 1
         requested = set(proxy_requests)
         assert (0x1110, 1) in requested
         assert (0x1187, 6) in requested
-        assert (0x900B, 1) in requested
-        assert (0x0400, 4) in requested
+        assert (0x900B, 1) not in requested
+        assert (0x0400, 4) not in requested
         assert (0x1110, 1) in sim.reads
         assert (0x1187, 6) in sim.reads
         assert controller.execution_status()["state"] == STATE_ACTIVE
@@ -1892,7 +1915,7 @@ def test_supervised_execution_reads_use_local_acquisition_proxy(
         monitored = controller.execution.supervise()
         assert monitored["state"] == STATE_ACTIVE
         assert monitored["supervised_monitor"]["checks"] == 2
-        assert len(set(proxy_requests)) >= 16
+        assert static_snapshot.fetch_count >= 1
         assert sim._lease is not None
     finally:
         controller.close()

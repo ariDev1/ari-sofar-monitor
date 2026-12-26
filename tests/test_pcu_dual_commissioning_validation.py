@@ -38,8 +38,9 @@ from ari_sofar.web.energy_balance import (
 from ari_sofar.web.snapshot_views import snapshot_to_latest
 
 from test_pcu_dual_acquisition import (
-    DualPcuTransport, FakeSelectorAuthority, ObservedLatencyAuthority,
-    ObservedLatencyTransport, _advance, _dual_config,
+    DualPcuTransport, FakeEmsReadiness, FakeSelectorAuthority,
+    ObservedLatencyAuthority, ObservedLatencyTransport, _advance,
+    _dual_config,
 )
 from test_pcu_telemetry import PcuFakeTransport, _pcu_module
 from test_shared_acquisition import FakeClock
@@ -82,7 +83,8 @@ def _owner(config, clock, transport=None, authority=None):
     authority = authority or FakeSelectorAuthority(transport)
     owner = LocalAcquisitionOwner(
         config, transport=transport, clock=clock.monotonic,
-        wall_clock=clock.wall, pcu_selector_authority=authority)
+        wall_clock=clock.wall, pcu_selector_authority=authority,
+        ems_readiness_client=FakeEmsReadiness())
     owner.ownership.acquire(
         "autonomous_control", "ems-autonomous:inverter_home:1",
         ttl_s=3600.0, reason="synthetic autonomous EMS ownership")
@@ -328,7 +330,8 @@ def test_pcu_dual_trial_ledger_transaction_count_explains_aborted_attempt(
     authority.fail_before_apply_values.add(2)
     owner = LocalAcquisitionOwner(
         config, transport=transport, clock=clock.monotonic,
-        wall_clock=clock.wall, pcu_selector_authority=authority)
+        wall_clock=clock.wall, pcu_selector_authority=authority,
+        ems_readiness_client=FakeEmsReadiness())
     owner.ownership.acquire(
         "autonomous_control", "ems-autonomous:inverter_home:1",
         ttl_s=3600.0, reason="synthetic autonomous EMS ownership")
@@ -518,7 +521,8 @@ def test_accelerated_900s_production_paths_authenticated_http_viewer_browser(
     authority = ObservedLatencyAuthority(transport)
     owner = LocalAcquisitionOwner(
         config, transport=transport, clock=clock.monotonic,
-        wall_clock=clock.wall, pcu_selector_authority=authority)
+        wall_clock=clock.wall, pcu_selector_authority=authority,
+        ems_readiness_client=FakeEmsReadiness())
     owner.ownership.acquire(
         "autonomous_control", "ems-autonomous:inverter_home:1",
         ttl_s=3600.0, reason="synthetic autonomous EMS ownership")

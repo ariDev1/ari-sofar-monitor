@@ -155,6 +155,46 @@ class FakeSelectorAuthority:
         }
 
 
+class FakeEmsReadiness:
+    """Synthetic EMS execution readiness provider for automatic PCU tests."""
+
+    def __init__(self, ready: bool = True, reason: str = "synthetic_not_ready"):
+        self.ready = bool(ready)
+        self.reason = reason
+        self.calls: list[tuple[str | None, int | None]] = []
+        self.check_hook = None
+
+    def check(self, *, expected_owner_id=None, expected_generation=None):
+        self.calls.append((expected_owner_id, expected_generation))
+        if self.check_hook is not None:
+            override = self.check_hook(expected_owner_id, expected_generation)
+            if override is not None:
+                return override
+        if self.ready:
+            return {
+                "ready": True,
+                "blockers": [],
+                "details": {
+                    "state": "active_regulation",
+                    "active_regulation": True,
+                    "expected_owner_id": expected_owner_id,
+                    "expected_generation": expected_generation,
+                    "write_capability": False,
+                },
+            }
+        blocker = f"ems_execution_readiness_not_confirmed:{self.reason}"
+        return {
+            "ready": False,
+            "blockers": [blocker],
+            "details": {
+                "ready": False,
+                "blockers": [blocker],
+                "state": self.reason,
+                "write_capability": False,
+            },
+        }
+
+
 def _dual_config(tmp_path: Path, **overrides):
     tmp_path.mkdir(parents=True, exist_ok=True)
     pcu1 = overrides.pop("pcu1_interval_s", 30.0)
@@ -183,6 +223,7 @@ max_backoff_s = 300.0
 trial_duration_s = {trial_duration}
 max_selector_transactions = {max_transactions}
 max_selector_writes = {max_writes}
+continuous_mode = true
 {trial_line}journal_file = "{journal}"
 command_token_file = "{token}"
 """)
@@ -196,7 +237,8 @@ def _dual_owner(tmp_path: Path, clock: FakeClock | None = None, **overrides):
     authority = FakeSelectorAuthority(transport)
     owner = LocalAcquisitionOwner(
         config, transport=transport, clock=clock.monotonic,
-        wall_clock=clock.wall, pcu_selector_authority=authority)
+        wall_clock=clock.wall, pcu_selector_authority=authority,
+        ems_readiness_client=FakeEmsReadiness())
     owner.ownership.acquire(
         "autonomous_control", "ems-autonomous:inverter_home:1",
         ttl_s=3600.0, reason="synthetic autonomous EMS ownership")
@@ -326,7 +368,8 @@ def test_pcu_dual_corrupt_restoration_journal_fails_closed(tmp_path):
     authority = FakeSelectorAuthority(transport)
     owner = LocalAcquisitionOwner(
         config, transport=transport, clock=clock.monotonic,
-        wall_clock=clock.wall, pcu_selector_authority=authority)
+        wall_clock=clock.wall, pcu_selector_authority=authority,
+        ems_readiness_client=FakeEmsReadiness())
     owner.ownership.acquire(
         "autonomous_control", "ems-autonomous:inverter_home:1",
         ttl_s=3600.0, reason="synthetic autonomous EMS ownership")
@@ -354,7 +397,8 @@ def test_pcu_dual_restoration_journal_recovery_after_restart(tmp_path):
     authority = FakeSelectorAuthority(transport)
     owner = LocalAcquisitionOwner(
         config, transport=transport, clock=clock.monotonic,
-        wall_clock=clock.wall, pcu_selector_authority=authority)
+        wall_clock=clock.wall, pcu_selector_authority=authority,
+        ems_readiness_client=FakeEmsReadiness())
     owner.ownership.acquire(
         "autonomous_control", "ems-autonomous:inverter_home:1",
         ttl_s=3600.0, reason="synthetic autonomous EMS ownership")
@@ -487,7 +531,8 @@ def test_pcu_dual_restoration_failure_stays_durable_and_bounded(tmp_path):
     authority2 = FakeSelectorAuthority(transport)
     owner2 = LocalAcquisitionOwner(
         _dual_config(tmp_path), transport=transport, clock=clock.monotonic,
-        wall_clock=clock.wall, pcu_selector_authority=authority2)
+        wall_clock=clock.wall, pcu_selector_authority=authority2,
+        ems_readiness_client=FakeEmsReadiness())
     owner2.ownership.acquire(
         "autonomous_control", "ems-autonomous:inverter_home:1",
         ttl_s=3600.0, reason="synthetic autonomous EMS ownership")
@@ -594,7 +639,8 @@ def _ownership_store_authority_owner(tmp_path, scenario):
     authority = MutableAuthority(transport, holder["store"], identity)
     owner = LocalAcquisitionOwner(
         config, transport=transport, clock=clock.monotonic,
-        wall_clock=clock.wall, pcu_selector_authority=authority)
+        wall_clock=clock.wall, pcu_selector_authority=authority,
+        ems_readiness_client=FakeEmsReadiness())
     owner.ownership.acquire(
         "autonomous_control", "ems-autonomous:inverter_home:1",
         ttl_s=3600.0, reason="synthetic autonomous EMS ownership")
@@ -1013,7 +1059,8 @@ def test_pcu_dual_production_schedule_with_observed_latencies_keeps_priority(
     authority = ObservedLatencyAuthority(transport)
     owner = LocalAcquisitionOwner(
         config, transport=transport, clock=clock.monotonic,
-        wall_clock=clock.wall, pcu_selector_authority=authority)
+        wall_clock=clock.wall, pcu_selector_authority=authority,
+        ems_readiness_client=FakeEmsReadiness())
     owner.ownership.acquire(
         "autonomous_control", "ems-autonomous:inverter_home:1",
         ttl_s=3600.0, reason="synthetic autonomous EMS ownership")
@@ -1157,7 +1204,8 @@ def test_pcu_dual_bounded_trial_enforces_local_limits_and_does_not_repeat(tmp_pa
         restarted_authority = FakeSelectorAuthority(transport)
         restarted = LocalAcquisitionOwner(
             owner.config, transport=transport, clock=clock.monotonic,
-            wall_clock=clock.wall, pcu_selector_authority=restarted_authority)
+            wall_clock=clock.wall, pcu_selector_authority=restarted_authority,
+            ems_readiness_client=FakeEmsReadiness())
         try:
             restarted_snapshot = _advance(restarted, clock, 120.0)
             assert restarted_authority.calls == []

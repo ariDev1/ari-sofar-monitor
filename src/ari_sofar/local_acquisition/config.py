@@ -178,6 +178,38 @@ class LocalPcuDualConfig:
         "pcu-dual-restoration.json")
     command_token_file: str = (
         "~/.config/ari-sofar-gateway/pcu_telemetry.token")
+    continuous_mode: bool = False
+    controller_address: str = "127.0.0.1"
+    controller_port: int = 18090
+    controller_status_token_file: str = (
+        "~/.config/ari-sofar-ems-controller/api.token")
+    controller_use_tls: bool = False
+    controller_ca_file: str | None = None
+    readiness_timeout_s: float = 1.0
+    readiness_max_age_s: float = 30.0
+    readiness_refresh_interval_s: float = 0.20
+    readiness_cache_max_age_s: float = 0.50
+
+    def __post_init__(self) -> None:
+        bounded = self._bounded_trial_config()
+        if self.enabled and not bounded and not self.continuous_mode:
+            raise ValueError(
+                "pcu_dual.enabled with all zero trial caps requires explicit "
+                "pcu_dual.continuous_mode=true authorization (or positive "
+                "bounded trial caps)")
+
+    def _bounded_trial_config(self) -> bool:
+        return bool(
+            float(self.trial_duration_s or 0) > 0 or
+            int(self.max_selector_transactions or 0) > 0 or
+            int(self.max_selector_writes or 0) > 0)
+
+    def activation_mode(self) -> str:
+        if not self.enabled:
+            return "disabled"
+        if self._bounded_trial_config():
+            return "bounded_trial"
+        return "continuous_unbounded" if self.continuous_mode else "disabled"
 
     def public_dict(self) -> dict[str, Any]:
         return {
@@ -191,8 +223,24 @@ class LocalPcuDualConfig:
             "trial_duration_s": self.trial_duration_s,
             "max_selector_transactions": self.max_selector_transactions,
             "max_selector_writes": self.max_selector_writes,
+            "continuous_mode": self.continuous_mode,
+            "activation_mode": self.activation_mode(),
             "trial_state_file_name": Path(self.trial_state_file).name,
             "journal_file_name": Path(self.journal_file).name,
+            "controller_address": self.controller_address,
+            "controller_port": self.controller_port,
+            "controller_use_tls": self.controller_use_tls,
+            "controller_ca_file": self.controller_ca_file,
+            "controller_status_credential": (
+                "owner_only_controller_status_token_file"),
+            "readiness_timeout_s": self.readiness_timeout_s,
+            "readiness_max_age_s": self.readiness_max_age_s,
+            "readiness_refresh_interval_s":
+                self.readiness_refresh_interval_s,
+            "readiness_cache_max_age_s": self.readiness_cache_max_age_s,
+            "readiness_refresh_mode": "background_bounded_cache",
+            "ems_execution_readiness_required": True,
+            "execution_readiness_endpoint": "/v1/execution",
             "selector_authority": (
                 "dedicated_pcu_telemetry_control_exact_0x6044_fc16_1_2"),
             "requires_active_autonomous_control_lease": True,
@@ -532,9 +580,61 @@ def _load_pcu_dual(data: Mapping[str, Any],
         "energy_max_gap_s", "max_consecutive_failures", "max_backoff_s",
         "max_actions_per_cycle", "trial_duration_s",
         "max_selector_transactions", "max_selector_writes",
-        "trial_state_file", "journal_file", "command_token_file"},
+        "trial_state_file", "journal_file", "command_token_file",
+        "continuous_mode", "controller_address", "controller_port",
+        "controller_status_token_file", "controller_use_tls",
+        "controller_ca_file", "readiness_timeout_s",
+        "readiness_max_age_s", "readiness_refresh_interval_s",
+        "readiness_cache_max_age_s"},
         "pcu_dual")
     enabled = _boolean(raw.get("enabled", False), "pcu_dual.enabled")
+    continuous_mode = _boolean(
+        raw.get("continuous_mode", False),
+        "pcu_dual.continuous_mode")
+    controller_address = _string(
+        raw.get("controller_address", "127.0.0.1"),
+        "pcu_dual.controller_address")
+    if not is_loopback_host(controller_address):
+        raise ValueError("pcu_dual.controller_address must be loopback")
+    controller_port = _integer(
+        raw.get("controller_port", 18090),
+        "pcu_dual.controller_port", minimum=1, maximum=65535)
+    controller_status_token_file = str(resolve_config_path(
+        config_path,
+        _string(raw.get("controller_status_token_file",
+                        "~/.config/ari-sofar-ems-controller/api.token"),
+                "pcu_dual.controller_status_token_file")))
+    controller_use_tls = _boolean(
+        raw.get("controller_use_tls", False),
+        "pcu_dual.controller_use_tls")
+    controller_ca_raw = raw.get("controller_ca_file")
+    controller_ca_file = None
+    if controller_ca_raw is not None:
+        controller_ca_file = str(resolve_config_path(
+            config_path,
+            _string(controller_ca_raw, "pcu_dual.controller_ca_file")))
+    if controller_use_tls and not controller_ca_file:
+        raise ValueError(
+            "pcu_dual.controller_ca_file is required when "
+            "pcu_dual.controller_use_tls is true")
+    readiness_timeout_s = _finite(
+        raw.get("readiness_timeout_s", 1.0),
+        "pcu_dual.readiness_timeout_s", minimum=0.1, maximum=10.0)
+    readiness_max_age_s = _finite(
+        raw.get("readiness_max_age_s", 30.0),
+        "pcu_dual.readiness_max_age_s", minimum=1.0, maximum=300.0)
+    readiness_refresh_interval_s = _finite(
+        raw.get("readiness_refresh_interval_s", 0.20),
+        "pcu_dual.readiness_refresh_interval_s",
+        minimum=0.05, maximum=5.0)
+    readiness_cache_max_age_s = _finite(
+        raw.get("readiness_cache_max_age_s", 0.50),
+        "pcu_dual.readiness_cache_max_age_s",
+        minimum=0.1, maximum=30.0)
+    if readiness_cache_max_age_s < readiness_refresh_interval_s:
+        raise ValueError(
+            "pcu_dual.readiness_cache_max_age_s must be >= "
+            "readiness_refresh_interval_s")
     pcu1 = _finite(raw.get("pcu1_interval_s", 30.0),
                    "pcu_dual.pcu1_interval_s", minimum=1.0, maximum=3600.0)
     pcu2 = _finite(raw.get("pcu2_interval_s", 60.0),
@@ -589,6 +689,13 @@ def _load_pcu_dual(data: Mapping[str, Any],
         _string(raw.get("command_token_file",
                         "~/.config/ari-sofar-gateway/pcu_telemetry.token"),
                 "pcu_dual.command_token_file")))
+    bounded = bool(
+        trial_duration > 0 or max_transactions > 0 or max_writes > 0)
+    if enabled and not bounded and not continuous_mode:
+        raise ValueError(
+            "pcu_dual.enabled with all zero trial caps requires explicit "
+            "pcu_dual.continuous_mode=true authorization (or positive "
+            "bounded trial caps)")
     return LocalPcuDualConfig(
         enabled=enabled, pcu1_interval_s=pcu1, pcu2_interval_s=pcu2,
         energy_max_gap_s=energy_gap,
@@ -598,7 +705,17 @@ def _load_pcu_dual(data: Mapping[str, Any],
         max_selector_transactions=max_transactions,
         max_selector_writes=max_writes,
         trial_state_file=trial_state_file,
-        journal_file=journal_file, command_token_file=token_file)
+        journal_file=journal_file, command_token_file=token_file,
+        continuous_mode=continuous_mode,
+        controller_address=controller_address,
+        controller_port=controller_port,
+        controller_status_token_file=controller_status_token_file,
+        controller_use_tls=controller_use_tls,
+        controller_ca_file=controller_ca_file,
+        readiness_timeout_s=readiness_timeout_s,
+        readiness_max_age_s=readiness_max_age_s,
+        readiness_refresh_interval_s=readiness_refresh_interval_s,
+        readiness_cache_max_age_s=readiness_cache_max_age_s)
 
 
 def load_local_acquisition_config(path: str | Path) -> LocalAcquisitionConfig:

@@ -9,7 +9,8 @@ import pytest
 from ari_sofar.local_acquisition.owner import LocalAcquisitionOwner
 from ari_sofar.local_acquisition.pcu_dual import PcuDualRestorationJournal
 from test_pcu_dual_acquisition import (
-    DualPcuTransport, FakeSelectorAuthority, PCU_MODULES, _advance, _dual_config,
+    DualPcuTransport, FakeEmsReadiness, FakeSelectorAuthority, PCU_MODULES,
+    _advance, _dual_config,
 )
 from test_shared_acquisition import FakeClock
 
@@ -32,7 +33,8 @@ class GateTransport(DualPcuTransport):
         return super().read_holding_registers(address, quantity)
 
 
-def _gated_owner(tmp_path, *, clock=None, lease=True, **overrides):
+def _gated_owner(tmp_path, *, clock=None, lease=True, readiness=None,
+                 **overrides):
     clock = clock or FakeClock()
     settings = {
         "max_control_blocks_per_cycle": 3, "poll_interval_s": 1.0,
@@ -53,7 +55,8 @@ def _gated_owner(tmp_path, *, clock=None, lease=True, **overrides):
     authority = FakeSelectorAuthority(transport)
     owner = LocalAcquisitionOwner(
         config, transport=transport, clock=clock.monotonic,
-        wall_clock=clock.wall, pcu_selector_authority=authority)
+        wall_clock=clock.wall, pcu_selector_authority=authority,
+        ems_readiness_client=readiness or FakeEmsReadiness())
     if lease:
         owner.ownership.acquire(
             "autonomous_control", "ems-autonomous:inverter_home:1",
