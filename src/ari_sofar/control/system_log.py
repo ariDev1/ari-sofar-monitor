@@ -49,6 +49,7 @@ from .firmware_semantics import (
 
 SYSTEM_LOG_CONTRACT = "system_log_v1"
 SYSTEM_LOG_SCHEMA_VERSION = 1
+from ari_sofar.storage_support import open_sqlite_readonly
 from .storage_support import (
     DEFAULT_SYSTEM_LOG_MAX_SIZE_MB, MAX_SYSTEM_LOG_SIZE_MB,
     control_audit_path as _audit_path, file_bytes as _file_bytes,
@@ -76,6 +77,8 @@ DEFAULT_PAGE_SIZE = 200
 MAX_SCAN_EVENTS = 8000
 MAX_EXPORT_EVENTS = 5000
 AGGREGATION_WINDOW_S = 10.0
+STORE_OPEN_RETRY_BASE_S = 0.2
+STORE_OPEN_RETRY_MAX_S = 30.0
 RETENTION_DELETE_BATCH = 500
 RETENTION_SIZE_BATCH_MAX = 512
 RETENTION_MAX_BATCHES = 200
@@ -327,13 +330,9 @@ class SystemLogStore:
         self.read_only = bool(read_only)
         if read_only:
             database = Path(path)
-            uri = database.resolve().as_uri()
-            separator = "&" if "?" in uri else "?"
-            self.db = sqlite3.connect(f"{uri}{separator}mode=ro", uri=True,
-                                      timeout=15, check_same_thread=False)
-            self.db.row_factory = sqlite3.Row
-            self.db.execute("PRAGMA busy_timeout=15000")
-            self.db.execute("PRAGMA query_only=ON")
+            self.db = open_sqlite_readonly(
+                database, timeout=15, check_same_thread=False,
+                row_factory=sqlite3.Row, busy_timeout_ms=15000)
             return
         database = Path(path)
         database.parent.mkdir(parents=True, exist_ok=True)
@@ -869,7 +868,17 @@ class SystemLogRecorder:
         self._condition = threading.Condition(self._lock)
         self._pending = 0
         self._dropped = 0
+        self._dropped_storage = 0
+        self._last_dropped_reason: str | None = None
         self._storage_error: str | None = None
+        self._store_open = False
+        self._store_state = "initializing"
+        self._store_open_failures = 0
+        self._store_open_consecutive_failures = 0
+        self._store_open_retries = 0
+        self._store_next_retry_mono: float | None = None
+        self._store_recovery_count = 0
+        self._last_store_success_at: str | None = None
         self._retention_error: str | None = None
         self._pruned_removed = 0
         self._last_retention_check_monotonic = 0.0
@@ -903,29 +912,39 @@ class SystemLogRecorder:
             self._writer.start()
 
     def _drop_oldest_for_space(self) -> None:
+        dropped_event = False
         try:
-            self._queue.get_nowait()
+            oldest = self._queue.get_nowait()
             self._queue.task_done()
+            dropped_event = (
+                isinstance(oldest, tuple) and oldest and
+                oldest[0] in ("append", "update"))
         except queue.Empty:
             return
         with self._lock:
             self._pending = max(0, self._pending - 1)
-            self._dropped += 1
-        self._notify({"type": "overflow", "dropped": self._dropped,
-                      "message": "System Log writer queue overflow; oldest pending event dropped"})
+            if dropped_event:
+                self._dropped += 1
+                self._last_dropped_reason = "writer_queue_overflow"
+            elif self._last_dropped_reason is None:
+                self._last_dropped_reason = "writer_queue_overflow_control"
+            dropped = self._dropped
+        self._notify({"type": "overflow", "dropped": dropped,
+                      "message": "System Log writer queue overflow; oldest pending item dropped"})
 
     def _enqueue(self, operation: str, event: dict[str, Any]) -> None:
         self.start()
         item = (operation, dict(event))
         while True:
-            try:
-                self._queue.put_nowait(item)
-                with self._lock:
+            with self._lock:
+                try:
+                    self._queue.put_nowait(item)
                     self._pending += 1
                     self._condition.notify_all()
-                return
-            except queue.Full:
-                self._drop_oldest_for_space()
+                    return
+                except queue.Full:
+                    pass
+            self._drop_oldest_for_space()
 
     def _remember_id(self, event_id: str) -> bool:
         if event_id in self._seen_ids:
@@ -1051,12 +1070,22 @@ class SystemLogRecorder:
         with self._lock:
             pending = self._pending
             dropped = self._dropped
+            dropped_storage = self._dropped_storage
+            last_dropped_reason = self._last_dropped_reason
             storage_error = self._storage_error
             retention_error = self._retention_error
             pruned = self._pruned_removed
             last_result = self._last_retention_result
             last_check = self._last_retention_check_at
             last_size_check = self._last_size_check_at
+            store_open = self._store_open
+            store_state = self._store_state
+            open_failures = self._store_open_failures
+            open_consecutive = self._store_open_consecutive_failures
+            open_retries = self._store_open_retries
+            next_retry = self._store_next_retry_mono
+            recovery_count = self._store_recovery_count
+            last_success_at = self._last_store_success_at
         try:
             depth = self._queue.qsize()
         except Exception:
@@ -1064,6 +1093,9 @@ class SystemLogRecorder:
         usage = storage_file_usage(self.path)
         with self._lock:
             retention_hours = self.retention_hours
+        next_retry_in_s = (
+            None if store_open or next_retry is None
+            else round(max(0.0, float(next_retry) - time.monotonic()), 3))
         return {
             "retention_hours": retention_hours,
             "retention_inherits": "retention_hours",
@@ -1080,27 +1112,141 @@ class SystemLogRecorder:
             "queue_depth": depth,
             "pending": pending,
             "dropped_events": dropped,
+            "dropped_storage_events": dropped_storage,
+            "last_dropped_reason": last_dropped_reason,
             "storage_error": storage_error,
+            "store_available": bool(store_open and store_state == "available"),
+            "store_open": bool(store_open),
+            "store_state": store_state,
+            "store_open_failures": open_failures,
+            "store_open_consecutive_failures": open_consecutive,
+            "store_open_retries": open_retries,
+            "store_next_retry_in_s": next_retry_in_s,
+            "store_recovery_count": recovery_count,
+            "recovery_count": recovery_count,
+            "last_store_success_at": last_success_at,
             "retention_error": retention_error,
             "pruned_events": pruned,
             "writer_started": self._started,
         }
+
+    def _attempt_store_open(self, *, initial: bool) -> SystemLogStore | None:
+        with self._lock:
+            if not initial:
+                self._store_open_retries += 1
+            self._store_next_retry_mono = None
+        try:
+            store = SystemLogStore(self.path)
+        except Exception as exc:
+            error_text = redact_text(f"{type(exc).__name__}: {exc}")
+            with self._lock:
+                self._store_open_failures += 1
+                self._store_open_consecutive_failures += 1
+                self._storage_error = error_text
+                self._store_open = False
+                self._store_state = "open_failed"
+                failures = self._store_open_consecutive_failures
+                delay = min(
+                    STORE_OPEN_RETRY_MAX_S,
+                    STORE_OPEN_RETRY_BASE_S * (2 ** min(failures - 1, 16)))
+                self._store_next_retry_mono = time.monotonic() + delay
+            self._notify_health()
+            return None
+        with self._lock:
+            recovered = bool(
+                self._store_open_failures or self._storage_error is not None or
+                self._store_state in ("open_failed", "degraded", "unavailable"))
+            self._store_open = True
+            self._store_state = "available"
+            self._storage_error = None
+            self._store_open_consecutive_failures = 0
+            self._store_next_retry_mono = None
+            self._last_store_success_at = _now_iso()
+            if recovered:
+                self._store_recovery_count += 1
+        if recovered:
+            self._notify_health()
+        return store
+
+    def _mark_store_success(self) -> None:
+        notify = False
+        with self._lock:
+            previous_error = self._storage_error
+            recovered = bool(
+                previous_error is not None or self._store_state != "available")
+            self._store_open = True
+            self._store_state = "available"
+            self._storage_error = None
+            self._last_store_success_at = _now_iso()
+            if recovered:
+                self._store_recovery_count += 1
+                notify = True
+        if notify:
+            self._notify_health()
+
+    def _record_storage_event_failure(self, error_text: str) -> None:
+        detail = redact_text(error_text)
+        with self._lock:
+            self._storage_error = detail
+            self._dropped += 1
+            self._dropped_storage += 1
+            self._last_dropped_reason = detail
+            if self._store_open:
+                self._store_state = "degraded"
+        self._notify_health()
+
+    def _discard_failed_store(self, store: SystemLogStore) -> None:
+        try:
+            store.close()
+        except Exception:
+            pass
+        with self._lock:
+            self._store_open = False
+            self._store_state = "degraded"
+            self._store_next_retry_mono = time.monotonic() + (
+                STORE_OPEN_RETRY_BASE_S)
+
+    def _record_unavailable_drop(self) -> None:
+        with self._lock:
+            error_text = self._storage_error or "System Log store unavailable"
+            reason = redact_text(f"store_unavailable: {error_text}")
+            self._dropped += 1
+            self._dropped_storage += 1
+            self._last_dropped_reason = reason
+        self._notify_health()
 
     def _writer_loop(self) -> None:
         store: SystemLogStore | None = None
         appends_since_size_check = 0
         payload_bytes_since_check = 0
         try:
-            try:
-                store = SystemLogStore(self.path)
-            except Exception as exc:
-                with self._lock:
-                    self._storage_error = redact_text(f"{type(exc).__name__}: {exc}")
-                self._notify_health()
+            store = self._attempt_store_open(initial=True)
             while True:
+                if store is None:
+                    with self._lock:
+                        next_retry = self._store_next_retry_mono
+                    if next_retry is not None:
+                        remaining = float(next_retry) - time.monotonic()
+                        if remaining <= 0.0:
+                            store = self._attempt_store_open(initial=False)
+                            continue
+                        timeout = max(0.01, min(30.0, remaining))
+                    else:
+                        timeout = 30.0
+                else:
+                    timeout = 30.0
                 try:
-                    item = self._queue.get(timeout=30.0)
+                    item = self._queue.get(timeout=timeout)
                 except queue.Empty:
+                    if store is None:
+                        with self._lock:
+                            next_retry = self._store_next_retry_mono
+                        if next_retry is not None and \
+                                time.monotonic() >= float(next_retry):
+                            store = self._attempt_store_open(initial=False)
+                        continue
+                    # Idle timeout: let the worker perform its periodic
+                    # retention maintenance without blocking an item.
                     item = False
                 if item is None:
                     break
@@ -1123,17 +1269,34 @@ class SystemLogRecorder:
                     continue
                 try:
                     operation, payload = item
-                    if operation == "append" and store is not None:
+                    if store is None:
+                        with self._lock:
+                            next_retry = self._store_next_retry_mono
+                        if next_retry is not None and \
+                                time.monotonic() >= float(next_retry):
+                            store = self._attempt_store_open(initial=False)
+                    if operation in ("append", "update") and store is None:
+                        with self._lock:
+                            degraded = self._store_state == "degraded"
+                        if degraded:
+                            # An append/update failure may leave a broken
+                            # connection; attempt a bounded reopen before
+                            # deciding this event must be dropped.
+                            store = self._attempt_store_open(initial=False)
+                    if operation in ("append", "update") and store is None:
+                        self._record_unavailable_drop()
+                    elif operation == "append" and store is not None:
                         try:
                             store.append_event(payload)
                             appends_since_size_check += 1
                             payload_bytes_since_check += len(json.dumps(
                                 payload, default=str).encode("utf-8"))
                         except Exception as exc:
-                            with self._lock:
-                                self._storage_error = redact_text(
-                                    f"{type(exc).__name__}: {exc}")
-                            self._notify_health()
+                            self._record_storage_event_failure(
+                                f"{type(exc).__name__}: {exc}")
+                            store = self._discard_failed_store(store)
+                        else:
+                            self._mark_store_success()
                     elif operation == "update" and store is not None:
                         try:
                             updated = store.update_aggregate(
@@ -1143,10 +1306,11 @@ class SystemLogRecorder:
                             if not updated:
                                 store.append_event(payload)
                         except Exception as exc:
-                            with self._lock:
-                                self._storage_error = redact_text(
-                                    f"{type(exc).__name__}: {exc}")
-                            self._notify_health()
+                            self._record_storage_event_failure(
+                                f"{type(exc).__name__}: {exc}")
+                            store = self._discard_failed_store(store)
+                        else:
+                            self._mark_store_success()
                     elif operation == "retention" and store is not None:
                         now = parse_timestamp(payload.get("now")) or \
                             datetime.now(timezone.utc)
@@ -1224,6 +1388,10 @@ class SystemLogRecorder:
         finally:
             if store is not None:
                 store.close()
+            with self._lock:
+                self._store_open = False
+                if self._store_state not in ("open_failed", "degraded"):
+                    self._store_state = "closed"
 
     def _notify_health(self) -> None:
         try:
@@ -1619,13 +1787,15 @@ def _map_activity_event(event: Mapping[str, Any]) -> dict[str, Any]:
     )
 
 
-def _load_audit_events(runtime, devices: list[dict[str, str]],
-                       start: str | None, end: str | None) -> list[dict[str, Any]]:
+def _load_audit_events_with_status(
+        runtime, devices: list[dict[str, str]],
+        start: str | None, end: str | None
+) -> tuple[list[dict[str, Any]], str | None]:
     from ari_sofar.control import activity as activity_module
     from ari_sofar.control.audit import ControlAuditStore
     path = _audit_path(runtime)
     if not path.is_file() or not devices:
-        return []
+        return [], None
     snapshot = {"sessions": [], "control_events": [], "physical_events": [],
                 "physical_commands": []}
     try:
@@ -1637,9 +1807,16 @@ def _load_audit_events(runtime, devices: list[dict[str, str]],
             store.close()
         activity_events = activity_module.build_audit_events(
             snapshot, {item["id"]: item for item in devices})
-    except (sqlite3.Error, OSError, ValueError):
-        return []
-    return [_map_activity_event(item) for item in activity_events]
+    except (sqlite3.Error, OSError, ValueError) as exc:
+        return [], redact_text(f"{type(exc).__name__}: {exc}")
+    return ([_map_activity_event(item) for item in activity_events], None)
+
+
+def _load_audit_events(runtime, devices: list[dict[str, str]],
+                       start: str | None, end: str | None) -> list[dict[str, Any]]:
+    events, _error = _load_audit_events_with_status(
+        runtime, devices, start, end)
+    return events
 
 
 def _state_event(device_id: str, device_name: str, row: Mapping[str, Any]) -> dict[str, Any]:
@@ -1814,11 +1991,9 @@ def _fault_rows(queries_path: str | Path | None,
     ids = [item["id"] for item in devices]
     placeholders = ",".join("?" for _ in ids)
     try:
-        uri = Path(queries_path).resolve().as_uri()
-        separator = "&" if "?" in uri else "?"
-        db = sqlite3.connect(f"{uri}{separator}mode=ro", uri=True,
-                             timeout=10, check_same_thread=False)
-        db.row_factory = sqlite3.Row
+        db = open_sqlite_readonly(
+            Path(queries_path), timeout=10, check_same_thread=False,
+            row_factory=sqlite3.Row, busy_timeout_ms=10000)
     except (OSError, sqlite3.Error):
         return [], False
     try:
@@ -2104,11 +2279,9 @@ def _derive_config_events(queries_path, devices, start, end,
     params = list(CONFIG_PARAMETER_SPECS)
     param_placeholders = ",".join("?" for _ in params)
     try:
-        uri = Path(queries_path).resolve().as_uri()
-        separator = "&" if "?" in uri else "?"
-        db = sqlite3.connect(f"{uri}{separator}mode=ro", uri=True,
-                             timeout=10, check_same_thread=False)
-        db.row_factory = sqlite3.Row
+        db = open_sqlite_readonly(
+            Path(queries_path), timeout=10, check_same_thread=False,
+            row_factory=sqlite3.Row, busy_timeout_ms=10000)
     except (OSError, sqlite3.Error):
         return ([], False) if with_status else []
     events: list[dict[str, Any]] = []
@@ -2479,11 +2652,9 @@ def _derive_bms_events(queries_path, devices, start, end,
     placeholders = ",".join("?" for _ in ids)
     params = ",".join("?" for _ in BMS_BLOCK_PARAMETERS)
     try:
-        uri = Path(queries_path).resolve().as_uri()
-        separator = "&" if "?" in uri else "?"
-        db = sqlite3.connect(f"{uri}{separator}mode=ro", uri=True,
-                             timeout=10, check_same_thread=False)
-        db.row_factory = sqlite3.Row
+        db = open_sqlite_readonly(
+            Path(queries_path), timeout=10, check_same_thread=False,
+            row_factory=sqlite3.Row, busy_timeout_ms=10000)
     except (OSError, sqlite3.Error):
         return ([], False) if with_status else []
     truncated = False
@@ -2942,6 +3113,9 @@ REMOTE_EVENT_FAILURE_CACHE_TTL_S = 5.0
 REMOTE_EVENT_CACHE_MAX_ITEMS = 20000
 REMOTE_DELTA_LIMIT = 500
 REMOTE_DELTA_MAX_PAGES = 12
+REMOTE_ONDEMAND_PAGE_LIMIT = 1000
+REMOTE_ONDEMAND_MAX_PAGES = 12
+REMOTE_ONDEMAND_MAX_EVENTS = 10000
 REMOTE_STREAM_STATE_MAX_SOURCES = 32
 REMOTE_STREAM_MAX_GAPS = 100
 
@@ -3297,7 +3471,10 @@ def _project_local_acquisition_events(
             "remote_service_version": raw.get("service_version"),
             "remote_event": name,
             "remote_details": dict(details),
+            "reception_metadata_persistence":
+                "ram_only_between_viewer_restarts",
         }
+        projected_details: dict[str, Any] = {"remote_details": dict(details)}
         previous_value = None
         observed_value = None
         register_address = None
@@ -3352,6 +3529,57 @@ def _project_local_acquisition_events(
                 message += f" · {details.get('error_category')}"
             if details.get("blockers"):
                 message += f" · blockers={len(details.get('blockers') or [])}"
+        elif name == "pcu_selector_audit":
+            category = "pcu"
+            source = "PCU selector audit"
+            audit_event = str(details.get("audit_event") or "selector_audit")
+            event_type = f"pcu_selector_audit_{audit_event}"
+            audit_sequence = details.get("audit_sequence")
+            audit_hash = details.get("audit_hash")
+            audit_prev_hash = details.get("audit_prev_hash")
+            parts = [f"PCU selector audit {audit_event}",
+                     f"source={details.get('audit_source') or '—'}"]
+            if details.get("transaction_id"):
+                parts.append(f"transaction={details.get('transaction_id')}")
+            if details.get("action"):
+                parts.append(f"action={details.get('action')}")
+            if details.get("selector") is not None:
+                parts.append(f"selector={details.get('selector')}")
+            if details.get("outcome"):
+                parts.append(f"outcome={details.get('outcome')}")
+            if details.get("stage"):
+                parts.append(f"stage={details.get('stage')}")
+            if details.get("write_acknowledged") is not None:
+                parts.append(
+                    f"acknowledged={details.get('write_acknowledged')}")
+            if details.get("outcome_unknown") is not None:
+                parts.append(f"outcome_unknown={details.get('outcome_unknown')}")
+            if details.get("restoration_verified") is not None:
+                parts.append(
+                    f"restoration_verified={details.get('restoration_verified')}")
+            if details.get("error_category"):
+                parts.append(f"error_category={details.get('error_category')}")
+            message = " · ".join(parts)
+            observed_value = details.get("outcome") or details.get("stage")
+            for key in (
+                    "audit_contract", "audit_event", "audit_sequence",
+                    "audit_hash", "audit_prev_hash", "audit_source",
+                    "transaction_id", "action", "selector", "outcome",
+                    "write_acknowledged", "outcome_unknown",
+                    "definitely_not_transmitted", "serial_write_attempted",
+                    "readback_raw_words", "readback_match", "stage",
+                    "selector_raw_words", "selector_matches_original",
+                    "identity_matches_original", "restoration_required",
+                    "restoration_verified", "error_category", "error"):
+                if key in details:
+                    projected_details[key] = details.get(key)
+            metadata.update({
+                "audit_sequence": audit_sequence,
+                "audit_hash": audit_hash,
+                "audit_prev_hash": audit_prev_hash,
+                "audit_event": audit_event,
+                "audit_source": details.get("audit_source"),
+            })
         elif name.startswith("pcu_"):
             category = "pcu"
             source = ("PCU commissioning" if "restoration" in name else
@@ -3525,7 +3753,7 @@ def _project_local_acquisition_events(
                 f"omarchy_local_acquisition:events:{sequence or 'na'}:"
                 f"{chain_hash[:16] or 'nohash'}"),
             metadata=metadata,
-            details={"remote_details": dict(details)},
+            details=projected_details,
             aggregation_key=aggregation_key,
         ))
     return events
@@ -3612,6 +3840,8 @@ def _project_ems_controller_events(
             "remote_service_version": raw.get("service_version"),
             "remote_event": name,
             "remote_details": dict(details),
+            "reception_metadata_persistence":
+                "ram_only_between_viewer_restarts",
         }
         previous_value = None
         observed_value = None
@@ -3928,7 +4158,8 @@ def collect_events(runtime, *, device_ids: list[str] | None = None,
         except (sqlite3.Error, OSError) as exc:
             truncated = True
             store_error = redact_text(f"{type(exc).__name__}: {exc}")
-    audit_events = _load_audit_events(runtime, selected_devices, start, end)
+    audit_events, audit_error = _load_audit_events_with_status(
+        runtime, selected_devices, start, end)
     for event in audit_events:
         if event["event_id"] not in persisted_ids:
             events_by_id.setdefault(event["event_id"], event)
@@ -3966,24 +4197,29 @@ def collect_events(runtime, *, device_ids: list[str] | None = None,
         "error": store_error,
         "note": "Bounded retained Viewer operational events; no measurement logging.",
     })
+    audit_configured = audit_path.is_file()
+    audit_available = audit_configured and audit_error is None
+    audit_status = (
+        "not_configured" if not audit_configured else
+        "available" if audit_available else "unavailable")
     source_statuses.append({
         "source": "audit_chains",
         "label": "Hash-chained control / physical command audit",
-        "status": "available" if audit_path.is_file() else "not_configured",
-        "available": audit_path.is_file(),
+        "status": audit_status,
+        "available": audit_available,
         "event_count": len(audit_events),
         "last_attempt_utc": _now_iso(),
-        "error": None,
+        "error": audit_error,
         "note": "Immutable command/physical audit projected read-only at query time.",
     })
     source_statuses.append({
         "source": "gateway_command_audit",
         "label": "Gateway communication / command audit",
-        "status": "available" if audit_path.is_file() else "not_configured",
-        "available": audit_path.is_file(),
+        "status": audit_status,
+        "available": audit_available,
         "event_count": len(audit_events),
         "last_attempt_utc": _now_iso(),
-        "error": None,
+        "error": audit_error,
         "note": ("Hash-chained control/physical command audit and Viewer-observed "
                  "gateway/serial/SSH communication events are integrated; separate "
                  "gateway process internal logs are not streamed."),
@@ -4051,8 +4287,9 @@ def collect_events(runtime, *, device_ids: list[str] | None = None,
                 classification=("retention_boundary" if available else
                                 "acquisition_failure"),
                 retention_only=available, acquisition_failure=not available,
-                message=(f"Remote history window is bounded to the newest "
-                         f"{status.get('bounded_limit')} retained events; "
+                message=(f"Remote history retrieval is bounded "
+                         f"({status.get('truncated_reason') or 'bounded cap'}; "
+                         f"limit {status.get('bounded_limit')} retained events); "
                          "this is a retention/retrieval window boundary, not a "
                          "live acquisition failure. Older retained events "
                          "require narrower retrieval or pagination."))
@@ -4196,7 +4433,9 @@ def collect_events(runtime, *, device_ids: list[str] | None = None,
         "note": ("System Log combines existing persisted audit/measurement "
                  "evidence with retained operational events. Observed changes "
                  "are not exact physical transition times; no device request "
-                 "is made by opening, filtering or exporting this view."),
+                 "is made by opening, filtering or exporting this view. "
+                 "Viewer remote reception metadata and projection cache are "
+                 "RAM-only between Viewer restarts."),
     }
 
 
@@ -4334,6 +4573,8 @@ class SystemLogService:
                     "catch_up_pending": False,
                     "pages_last_poll": 0,
                     "rows_last_poll": 0,
+                    "reception_metadata_persistence":
+                        "ram_only_between_viewer_restarts",
                 }
                 self._remote_stream_states[key] = state
             self._remote_stream_states.move_to_end(key)
@@ -4377,6 +4618,10 @@ class SystemLogService:
         status["stream_cursor_sequence"] = state.get("last_sequence")
         status["stream_catch_up_pending"] = bool(state.get("catch_up_pending"))
         status["stream_last_poll_utc"] = state.get("last_poll_utc")
+        status["reception_metadata_persistence"] = (
+            "ram_only_between_viewer_restarts")
+        status["stream_state_persistence"] = (
+            "ram_only_between_viewer_restarts")
         if state.get("last_error"):
             status["stream_last_error"] = state.get("last_error")
         return status
@@ -4398,7 +4643,9 @@ class SystemLogService:
 
     def _fetch_local_delta_page(self, device: Any, *,
                                 after_sequence: int | None,
-                                limit: int) -> list[Mapping[str, Any]]:
+                                limit: int,
+                                before_sequence: int | None = None
+                                ) -> list[Mapping[str, Any]]:
         interface = _local_snapshot_interface_for_events(device)
         if interface is None:
             raise RuntimeError("no shared_snapshot interface with retained events")
@@ -4417,7 +4664,7 @@ class SystemLogService:
         try:
             payload = client.fetch_events(
                 limit=int(limit), after_sequence=after_sequence,
-                before_sequence=None, newest_first=False)
+                before_sequence=before_sequence, newest_first=False)
         finally:
             client.close()
         if not isinstance(payload, Mapping):
@@ -4427,7 +4674,9 @@ class SystemLogService:
 
     def _fetch_ems_delta_page(self, runtime, *,
                               after_sequence: int | None,
-                              limit: int) -> list[Mapping[str, Any]]:
+                              limit: int,
+                              before_sequence: int | None = None
+                              ) -> list[Mapping[str, Any]]:
         proxy = getattr(runtime, "ems_controller_proxy", None)
         config = getattr(proxy, "config", None) if proxy is not None else None
         if proxy is None or not getattr(config, "enabled", False) or \
@@ -4436,6 +4685,8 @@ class SystemLogService:
         kwargs: dict[str, Any] = {"limit": int(limit)}
         if after_sequence is not None:
             kwargs["after_sequence"] = int(after_sequence)
+        if before_sequence is not None:
+            kwargs["before_sequence"] = int(before_sequence)
         payload = proxy.events_payload(**kwargs)
         if not isinstance(payload, Mapping) or payload.get("online") is not True:
             error = None
@@ -4452,6 +4703,150 @@ class SystemLogService:
             live = self._remote_stream_state(key)
             live.clear()
             live.update(state)
+
+    def _collect_retained_pages(self, *, fetcher) -> tuple[
+            list[Mapping[str, Any]], dict[str, Any]]:
+        """Fetch all retained events with bounded cursor pagination.
+
+        The first call uses the existing unflagged newest-page semantics so
+        the common small-history path stays one request and existing callers
+        remain compatible.  When that page is full, earlier/forward pages are
+        recovered with the existing ``after_sequence`` cursor until the full
+        retained range is covered (a short/empty page or cursor reaching the
+        oldest sequence in the initial newest page), or an explicit
+        page/event cap is hit.  Any cap hit, no-progress/duplicate full page
+        or invalid full page is reported as a truncated boundary rather than
+        treated as complete; collected rows are returned in ascending sequence
+        order.  At the exact event cap a one-row confirmation probe
+        distinguishes a complete retained range from genuinely older omitted
+        rows.
+        """
+        collected_by_sequence: dict[int, Mapping[str, Any]] = {}
+        pages = 0
+        last_page_full = False
+        truncated_reason: str | None = None
+        initial_min: int | None = None
+        probe_fetched = False
+
+        def _valid_rows(rows: list[Any], *, after: int | None
+                        ) -> list[tuple[int, Mapping[str, Any]]]:
+            page_seen: set[int] = set()
+            valid: list[tuple[int, Mapping[str, Any]]] = []
+            for row in rows:
+                if not isinstance(row, Mapping):
+                    continue
+                sequence = row.get("sequence")
+                if isinstance(sequence, bool) or \
+                        not isinstance(sequence, int) or sequence < 0:
+                    continue
+                if after is not None and sequence <= after:
+                    continue
+                if sequence in page_seen:
+                    continue
+                page_seen.add(sequence)
+                valid.append((sequence, row))
+            valid.sort(key=lambda item: item[0])
+            return valid
+
+        if REMOTE_ONDEMAND_MAX_PAGES <= 0 or \
+                REMOTE_ONDEMAND_MAX_EVENTS <= 0:
+            return [], {
+                "page_limit": REMOTE_ONDEMAND_PAGE_LIMIT,
+                "pages_fetched": 0,
+                "max_pages": REMOTE_ONDEMAND_MAX_PAGES,
+                "max_events": REMOTE_ONDEMAND_MAX_EVENTS,
+                "cursor_field": "after_sequence",
+                "complete": False,
+                "truncated_reason": "event_cap",
+                "last_page_full": False,
+                "probe_fetched": False,
+            }
+        rows = list(fetcher(
+            after_sequence=None, before_sequence=None,
+            limit=REMOTE_ONDEMAND_PAGE_LIMIT))
+        pages = 1
+        last_page_full = len(rows) >= REMOTE_ONDEMAND_PAGE_LIMIT
+        valid = _valid_rows(rows, after=None)
+        for sequence, row in valid:
+            if len(collected_by_sequence) >= REMOTE_ONDEMAND_MAX_EVENTS:
+                truncated_reason = "event_cap"
+                break
+            collected_by_sequence[sequence] = row
+        if valid:
+            initial_min = min(sequence for sequence, _row in valid)
+        if last_page_full and not valid:
+            truncated_reason = "invalid_full_page"
+        elif truncated_reason is None and last_page_full:
+            forward_cursor = 0
+            while (pages < REMOTE_ONDEMAND_MAX_PAGES and
+                   len(collected_by_sequence) < REMOTE_ONDEMAND_MAX_EVENTS):
+                page_rows = list(fetcher(
+                    after_sequence=forward_cursor,
+                    before_sequence=None,
+                    limit=REMOTE_ONDEMAND_PAGE_LIMIT))
+                pages += 1
+                last_page_full = (
+                    len(page_rows) >= REMOTE_ONDEMAND_PAGE_LIMIT)
+                page_valid = _valid_rows(page_rows, after=forward_cursor)
+                if not page_valid:
+                    if last_page_full:
+                        truncated_reason = "no_progress_full_page"
+                    break
+                raw_max = max(sequence for sequence, _row in page_valid)
+                for sequence, row in page_valid:
+                    if sequence in collected_by_sequence:
+                        continue
+                    if len(collected_by_sequence) >= \
+                            REMOTE_ONDEMAND_MAX_EVENTS:
+                        truncated_reason = "event_cap"
+                        break
+                    collected_by_sequence[sequence] = row
+                if truncated_reason == "event_cap":
+                    break
+                if raw_max <= forward_cursor:
+                    if last_page_full:
+                        truncated_reason = "no_progress_full_page"
+                    break
+                forward_cursor = raw_max
+                if not last_page_full:
+                    break
+                if pages >= REMOTE_ONDEMAND_MAX_PAGES and (
+                        initial_min is None or
+                        forward_cursor < initial_min - 1):
+                    truncated_reason = "page_cap"
+                    break
+            if truncated_reason is None and \
+                    pages >= REMOTE_ONDEMAND_MAX_PAGES and last_page_full and \
+                    (initial_min is None or
+                     forward_cursor < initial_min - 1):
+                truncated_reason = "page_cap"
+            if truncated_reason is None and \
+                    len(collected_by_sequence) >= \
+                    REMOTE_ONDEMAND_MAX_EVENTS and last_page_full:
+                # The last page was full at the event cap; confirm whether
+                # any additional retained row exists after the highest
+                # collected sequence before declaring truncation/complete.
+                max_collected = max(collected_by_sequence)
+                probe = list(fetcher(
+                    after_sequence=max_collected,
+                    before_sequence=None, limit=1))
+                probe_fetched = True
+                if _valid_rows(probe, after=max_collected):
+                    truncated_reason = "event_cap"
+        collected = [collected_by_sequence[sequence]
+                     for sequence in sorted(collected_by_sequence)]
+        pagination = {
+            "page_limit": REMOTE_ONDEMAND_PAGE_LIMIT,
+            "pages_fetched": pages,
+            "max_pages": REMOTE_ONDEMAND_MAX_PAGES,
+            "max_events": REMOTE_ONDEMAND_MAX_EVENTS,
+            "cursor_field": "after_sequence",
+            "complete": truncated_reason is None,
+            "truncated_reason": truncated_reason,
+            "last_page_full": bool(last_page_full),
+            "probe_fetched": bool(probe_fetched),
+        }
+        return collected, pagination
 
     def _poll_delta_pages(self, key: str, *, fetcher,
                           projector: Callable[..., Any] | None = None
@@ -4632,32 +5027,34 @@ class SystemLogService:
             self._remote_cache_put(key, rows=[], status=status, failure=True)
             return [], status, device
         try:
-            from ari_sofar.local_acquisition.client import SnapshotClient
-            client = SnapshotClient(
-                getattr(interface, "address", None) or "127.0.0.1",
-                port=int(getattr(interface, "port", None) or 18082),
-                token_file=token_file,
-                use_tls=bool(getattr(interface, "use_tls", False)),
-                ca_file=getattr(interface, "ca_file", None),
-                network_timeout_s=float(getattr(interface, "network_timeout_s", 4.0) or 4.0))
-            try:
-                payload = client.fetch_events(limit=1000)
-            finally:
-                client.close()
-            rows = [row for row in (payload.get("events") or [])
-                    if isinstance(row, Mapping)]
+            rows, pagination = self._collect_retained_pages(
+                fetcher=lambda *, after_sequence, before_sequence, limit:
+                    self._fetch_local_delta_page(
+                        device, after_sequence=after_sequence,
+                        before_sequence=before_sequence, limit=limit))
+            truncated = not pagination["complete"]
             status = _remote_source_status(
                 "omarchy_local_acquisition",
                 "Omarchy local acquisition / PCU events",
                 status="available", available=True, rows=rows,
-                fetched_at=now, bounded_limit=1000,
+                fetched_at=now, bounded_limit=REMOTE_ONDEMAND_MAX_EVENTS,
                 note=("Retained Omarchy local-acquisition EventLog read through the "
-                      "authenticated loopback/SSH-tunnel endpoint; projected at query "
-                      "time without duplicating raw storage."),
+                      "authenticated loopback/SSH-tunnel endpoint with bounded "
+                      "multi-page sequence-cursor pagination; projected at query "
+                      "time without duplicating raw storage. Viewer reception "
+                      "metadata and projection cache are RAM-only between Viewer "
+                      "restarts."),
                 extra={"device_id": getattr(device, "id", None),
                        "transport_path": "ssh_forwarded_loopback",
                        "acquisition_failure": False,
-                       "history_window": "bounded_remote_event_read"})
+                       "history_window": "bounded_multi_page_remote_event_read",
+                       "pagination": pagination,
+                       "truncated_by_limit": truncated,
+                       "truncated_reason": pagination.get("truncated_reason"),
+                       "reception_metadata_persistence":
+                           "ram_only_between_viewer_restarts",
+                       "projection_cache_persistence":
+                           "ram_only_between_viewer_restarts"})
             self._remote_cache_put(key, rows=rows, status=status, failure=False)
             return rows, status, device
         except Exception as exc:
@@ -4665,9 +5062,17 @@ class SystemLogService:
                 "omarchy_local_acquisition",
                 "Omarchy local acquisition / PCU events",
                 status="unavailable", available=False, rows=[], error=str(exc),
-                fetched_at=now, note="Retained remote event history is currently unavailable; local persisted evidence remains complete.",
+                fetched_at=now,
+                note=("Retained remote event history is currently unavailable; "
+                      "local persisted evidence remains complete. Viewer "
+                      "reception metadata and projection cache are RAM-only "
+                      "between Viewer restarts."),
                 extra={"device_id": getattr(device, "id", None),
-                       "transport_path": "ssh_forwarded_loopback"})
+                       "transport_path": "ssh_forwarded_loopback",
+                       "reception_metadata_persistence":
+                           "ram_only_between_viewer_restarts",
+                       "projection_cache_persistence":
+                           "ram_only_between_viewer_restarts"})
             self._remote_cache_put(key, rows=[], status=status, failure=True)
             return [], status, device
 
@@ -4689,31 +5094,29 @@ class SystemLogService:
                 fetched_at=now)
             return [], status
         try:
-            payload = proxy.events_payload(limit=1000)
-            if not isinstance(payload, Mapping) or payload.get("online") is not True:
-                error = None
-                if isinstance(payload, Mapping):
-                    err = payload.get("error")
-                    error = (err.get("message") if isinstance(err, Mapping)
-                             else str(err or payload.get("error_category") or
-                                      "EMS controller event history unavailable"))
-                status = _remote_source_status(
-                    "ems_controller", "Autonomous EMS controller events",
-                    status="unavailable", available=False, rows=[],
-                    error=error or "EMS controller event history unavailable",
-                    fetched_at=now,
-                    note="Retained controller event history is unavailable while the controller is offline; other sources remain available.")
-                self._remote_cache_put(key, rows=[], status=status, failure=True)
-                return [], status
-            rows = [row for row in (payload.get("events") or [])
-                    if isinstance(row, Mapping)]
+            rows, pagination = self._collect_retained_pages(
+                fetcher=lambda *, after_sequence, before_sequence, limit:
+                    self._fetch_ems_delta_page(
+                        runtime, after_sequence=after_sequence,
+                        before_sequence=before_sequence, limit=limit))
+            truncated = not pagination["complete"]
             status = _remote_source_status(
                 "ems_controller", "Autonomous EMS controller events",
                 status="available", available=True, rows=rows,
-                fetched_at=now, bounded_limit=1000,
+                fetched_at=now, bounded_limit=REMOTE_ONDEMAND_MAX_EVENTS,
                 note=("Retained EMS controller EventLog read through the authenticated "
-                      "controller proxy; projected at query time without duplicating raw storage."),
-                extra={"transport_path": "ssh_forwarded_loopback"})
+                      "controller proxy with bounded multi-page sequence-cursor "
+                      "pagination; projected at query time without duplicating raw "
+                      "storage. Viewer reception metadata and projection cache are "
+                      "RAM-only between Viewer restarts."),
+                extra={"transport_path": "ssh_forwarded_loopback",
+                       "pagination": pagination,
+                       "truncated_by_limit": truncated,
+                       "truncated_reason": pagination.get("truncated_reason"),
+                       "reception_metadata_persistence":
+                           "ram_only_between_viewer_restarts",
+                       "projection_cache_persistence":
+                           "ram_only_between_viewer_restarts"})
             self._remote_cache_put(key, rows=rows, status=status, failure=False)
             return rows, status
         except Exception as exc:
@@ -4721,7 +5124,14 @@ class SystemLogService:
                 "ems_controller", "Autonomous EMS controller events",
                 status="unavailable", available=False, rows=[], error=str(exc),
                 fetched_at=now,
-                note="Retained controller event history is currently unavailable; other sources remain available.")
+                note=("Retained controller event history is currently unavailable; "
+                      "other sources remain available. Viewer reception metadata "
+                      "and projection cache are RAM-only between Viewer restarts."),
+                extra={"transport_path": "ssh_forwarded_loopback",
+                       "reception_metadata_persistence":
+                           "ram_only_between_viewer_restarts",
+                       "projection_cache_persistence":
+                           "ram_only_between_viewer_restarts"})
             self._remote_cache_put(key, rows=[], status=status, failure=True)
             return [], status
 
@@ -4774,8 +5184,17 @@ class SystemLogService:
         pcu_status["gap_owner"] = "omarchy_local_acquisition"
         pcu_status["acquisition_failure"] = False
         pcu_status["event_count"] = pcu_count
-        pcu_status["note"] = ("Projected from retained Omarchy local-acquisition "
-                              "events; routine successful PCU selections are not logged.")
+        pcu_status["note"] = (
+            "Projected from retained Omarchy local-acquisition EventLog events "
+            "including PCU selector audit entries (sequence/hash/prev_hash "
+            "preserved in details). Authoritative selector audit journals remain "
+            "local durable hash chains and require separate verification; "
+            "projection is bounded by the retained EventLog window and Viewer "
+            "reception metadata is RAM-only between Viewer restarts.")
+        pcu_status["selector_audit_authoritative_source"] = (
+            "local_acquisition_selector_audit_journal")
+        pcu_status["selector_audit_projection_limit"] = (
+            "retained_local_acquisition_event_log_window")
         statuses.append(pcu_status)
         return _aggregate_projected_events(projected), statuses
 
@@ -4940,12 +5359,9 @@ class SystemLogService:
         if not path or not Path(path).is_file():
             return None
         try:
-            uri = Path(path).resolve().as_uri()
-            separator = "&" if "?" in uri else "?"
-            db = sqlite3.connect(f"{uri}{separator}mode=ro", uri=True,
-                                 timeout=10, check_same_thread=False)
-            db.row_factory = sqlite3.Row
-            return db
+            return open_sqlite_readonly(
+                Path(path), timeout=10, check_same_thread=False,
+                row_factory=sqlite3.Row, busy_timeout_ms=10000)
         except (OSError, sqlite3.Error):
             return None
 

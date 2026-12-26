@@ -33,6 +33,55 @@ from ari_sofar.evidence import (
     MEASUREMENT_COLUMNS, _block, _measurement,
     _operating_state_at_or_before, calculation_inputs,
     operating_state_timeline)
+from ari_sofar.storage_support import (
+    ReadOnlySqliteUnavailable, open_sqlite_readonly,
+)
+
+
+class _UnavailableSqliteCursor:
+    """Cursor-shaped empty result for an unavailable read-only database."""
+
+    rowcount = 0
+    lastrowid = None
+
+    def fetchone(self):
+        return None
+
+    def fetchall(self):
+        return []
+
+    def fetchmany(self, size=None):
+        return []
+
+    def __iter__(self):
+        return iter(())
+
+
+class _UnavailableSqliteConnection:
+    """Empty read-only connection used when sidecars are missing.
+
+    Public query methods keep their empty/unavailable response shape without
+    crashing Viewer routes or creating SQLite sidecars.
+    """
+
+    def __init__(self, reason: str):
+        self.unavailable_reason = reason
+
+    def execute(self, *args, **kwargs):
+        return _UnavailableSqliteCursor()
+
+    def executemany(self, *args, **kwargs):
+        return _UnavailableSqliteCursor()
+
+    def close(self):
+        return None
+
+
+def _unavailable_extra(db) -> dict[str, Any]:
+    reason = getattr(db, "unavailable_reason", None)
+    if not reason:
+        return {}
+    return {"available": False, "unavailable_reason": reason}
 
 def _calculated_selection(name: str):
     block_name = "pv" if name == "pv_interface_combined_power" else "ac"
@@ -319,11 +368,23 @@ def compact_latest_response(snapshot: dict[str, Any]) -> dict[str, Any]:
 class EvidenceQueries:
     def __init__(self, path):
         self.path = Path(path).resolve()
+        self.last_read_unavailable_reason: str | None = None
 
     @contextmanager
     def connect(self):
-        db = sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True, timeout=5)
-        db.row_factory = sqlite3.Row
+        try:
+            db = open_sqlite_readonly(
+                self.path, timeout=5, row_factory=sqlite3.Row,
+                busy_timeout_ms=5000)
+        except ReadOnlySqliteUnavailable as exc:
+            self.last_read_unavailable_reason = exc.reason
+            unavailable = _UnavailableSqliteConnection(exc.reason)
+            try:
+                yield unavailable
+            finally:
+                unavailable.close()
+            return
+        self.last_read_unavailable_reason = None
         try:
             yield db
         finally:
@@ -423,7 +484,8 @@ class EvidenceQueries:
                                         if attempt else None),
                     "attempt": dict(attempt) if attempt else None,
                     "serial_observed": serial_observed,
-                    "serial_matches_config": serial_matches}
+                    "serial_matches_config": serial_matches,
+                    **_unavailable_extra(db)}
 
     @staticmethod
     def _metadata_value(row):
@@ -534,7 +596,8 @@ class EvidenceQueries:
                         latest_completed["snapshot_id"] if latest_completed else None,
                     "latest_completed_at":
                         latest_completed["completed_at"] if latest_completed else None,
-                    "methods": methods}
+                    "methods": methods,
+                    **_unavailable_extra(db)}
 
     PACK_VALUES = ("bms_served_pack", "bms_pack_remaining_ah",
                    "bms_pack_full_ah", "bms_pack_cycles")
@@ -582,7 +645,8 @@ class EvidenceQueries:
                     "served_pack": {"raw": raw[0], "before": raw[0],
                                     "after": raw[-1],
                                     "identical": len(set(raw)) == 1},
-                    "values": values}
+                    "values": values,
+                    **_unavailable_extra(db)}
 
     PCC_SOURCE_VALUES = ("pcc_measurement_source_mode", "ct_ratio")
 
@@ -617,7 +681,8 @@ class EvidenceQueries:
                     "started_at": snapshot["started_at"],
                     "completed_at": snapshot["completed_at"],
                     "discovery_status": snapshot["discovery_status"],
-                    "values": values}
+                    "values": values,
+                    **_unavailable_extra(db)}
 
     BMS_STATUS_PARAMETERS = ("bms_version", "bms_alarms", "bms_realtime",
                              "battery_current_limits",
@@ -1232,9 +1297,10 @@ class EvidenceQueries:
                         "completed_at": attempt["completed_at"],
                         "status": attempt["discovery_status"],
                         "in_progress": attempt_in_progress,
-                        "blocks_recorded": db.execute(
-                            "SELECT COUNT(*) FROM auxiliary_blocks WHERE snapshot_id=?",
-                            (attempt["snapshot_id"],)).fetchone()[0],
+                        "blocks_recorded": (
+                            (db.execute(
+                                "SELECT COUNT(*) FROM auxiliary_blocks WHERE snapshot_id=?",
+                                (attempt["snapshot_id"],)).fetchone() or (0,))[0]),
                     },
                     "in_progress": attempt_in_progress,
                     "last_success_at": success[0] if success else None,
@@ -1348,7 +1414,8 @@ class EvidenceQueries:
                     "unit": points[0]["unit"] if points else None,
                     "semantic_status": (points[0]["semantic_status"]
                                         if points else None),
-                    "counter_interpretation": counter_interpretation}
+                    "counter_interpretation": counter_interpretation,
+                    **_unavailable_extra(db)}
 
     def auxiliary_snapshot(self, device_id, snapshot_id):
         with self.connect() as db:
@@ -1411,7 +1478,9 @@ class EvidenceQueries:
                     break
             previous = row
         return {"device_id": device_id, "transitions": events,
-                "truncated": truncated, "observation_interval": {"start": start, "end": end}}
+                "truncated": truncated,
+                "observation_interval": {"start": start, "end": end},
+                **_unavailable_extra(db)}
 
     def auxiliary_counter_increments(self, device_id, start_id, end_id):
         """Backend-only calculated layer, separate from persisted counters/words."""
@@ -1555,7 +1624,7 @@ class EvidenceQueries:
                                   cycle_id DESC LIMIT 1""", (device_id,)).fetchone()
             if cycle is None:
                 return {"device_id": device_id, "cycle": None, "measurements": [],
-                        "blocks": [], "derived": {}}
+                        "blocks": [], "derived": {}, **_unavailable_extra(db)}
             measurements = [_measurement(r) for r in db.execute(
                 f"""SELECT {MEASUREMENT_COLUMNS}
                     FROM measurements m INDEXED BY measurements_cycle
@@ -1609,7 +1678,7 @@ class EvidenceQueries:
             annotate_load_measurements(db, page)
             return {"device_id": device_id, "channel": name, "samples": page,
                     "next_cursor": page[-1]["measurement_id"] if len(rows) > limit else None,
-                    "limit": limit}
+                    "limit": limit, **_unavailable_extra(db)}
 
     def series(self, device_id, name, start, end, limit, before=None, after=None):
         """Chronological page/tail for one exact stored channel.
@@ -1654,7 +1723,8 @@ class EvidenceQueries:
             return {"device_id": device_id, "channel": name, "samples": items,
                     "has_more": len(rows) > limit, "limit": limit,
                     "oldest_id": items[0]["measurement_id"] if items else None,
-                    "newest_id": items[-1]["measurement_id"] if items else None}
+                    "newest_id": items[-1]["measurement_id"] if items else None,
+                    **_unavailable_extra(db)}
 
     def series_failures(self, device_id, name, start, end):
         """Bounded explicit missing-evidence markers, never synthetic measurements."""
@@ -1677,7 +1747,8 @@ class EvidenceQueries:
                 ORDER BY request_started_at LIMIT 2001""",
                 (device_id, block_name, start, end)).fetchall()
             return {"markers": [{"at": r[0], "reason": "/".join(r[1:])}
-                                for r in blocks[:2000]], "truncated": len(blocks) > 2000}
+                                for r in blocks[:2000]], "truncated": len(blocks) > 2000,
+                    **_unavailable_extra(db)}
 
     def calculated_series(self, device_id, name, start, end, limit,
                           before=None, after=None, catalogue_id=None,
@@ -1735,6 +1806,7 @@ class EvidenceQueries:
                     "response_contract": ("calculated_series_compact_v1"
                                           if compact else
                                           "calculated_series_full_v1"),
+                    **_unavailable_extra(db),
                 }
             ordered = sorted(
                 selected, key=lambda row: (row["response_received_at"], row["block_id"]))
@@ -1754,6 +1826,7 @@ class EvidenceQueries:
                                       if compact else
                                       "calculated_series_full_v1"),
                 **meta,
+                **_unavailable_extra(db),
             }
 
     def calculated_sample(self, device_id, block_id, name):
@@ -1815,7 +1888,8 @@ class EvidenceQueries:
                 calculation_rows.append(state)
             return {"cycle": dict(cycle), "blocks": blocks, "measurements": measurements,
                     "derived": derived(calculation_inputs(db, calculation_rows),
-                                       reference_time=reference_time)}
+                                       reference_time=reference_time),
+                    **_unavailable_extra(db)}
 
     def raw(self, device_id, cycle_id=None):
         with self.connect() as db:
@@ -1825,14 +1899,16 @@ class EvidenceQueries:
                   ORDER BY started_at DESC,cycle_id DESC LIMIT 1""", (device_id,)).fetchone()
                 cycle_id = row[0] if row else None
             if cycle_id is None:
-                return {"device_id": device_id, "cycle_id": None, "blocks": []}
+                return {"device_id": device_id, "cycle_id": None, "blocks": [],
+                        **_unavailable_extra(db)}
             if not db.execute("SELECT 1 FROM cycles WHERE cycle_id=? AND device_id=?",
                               (cycle_id, device_id)).fetchone():
                 return None
             return {"device_id": device_id, "cycle_id": cycle_id,
                     "blocks": [_block(row) for row in db.execute(
                         "SELECT * FROM blocks INDEXED BY blocks_cycle WHERE cycle_id=? AND device_id=? ORDER BY block_id",
-                        (cycle_id, device_id))]}
+                        (cycle_id, device_id))],
+                    **_unavailable_extra(db)}
 
     def diagnostics(self, device_id, max_age_seconds=10):
         with self.connect() as db:
@@ -1887,7 +1963,7 @@ class EvidenceQueries:
                     for r in recent),
                 "recent_min_latency_ms": min((r[3] for r in recent if r[3] is not None), default=None),
                 "recent_max_latency_ms": max((r[3] for r in recent if r[3] is not None), default=None),
-                "blocks": block_details}
+                "blocks": block_details, **_unavailable_extra(db)}
 
     def measurement_period_summary(self, device_id, name, start, end):
         """First/last usable stored values within an inclusive time window."""
@@ -1925,12 +2001,14 @@ class EvidenceQueries:
                   AND m.value IS NOT NULL
                   AND (b.outcome IS NULL OR b.outcome='success')
                   AND (b.decode_outcome IS NULL OR b.decode_outcome='success')""",
-                (device_id, name, start, end)).fetchone()[0]
+                (device_id, name, start, end)).fetchone()
+            count_value = count[0] if count is not None else 0
             return {
                 "device_id": device_id, "name": name,
                 "first": _measurement(first) if first is not None else None,
                 "last": _measurement(last) if last is not None else None,
-                "count": int(count or 0),
+                "count": int(count_value or 0),
+                **_unavailable_extra(db),
             }
 
     def energy(self, device_id, name, start, end, max_interval_seconds):
@@ -2038,4 +2116,5 @@ class EvidenceQueries:
                 "excluded_unsupported_samples": len(unsupported),
                 "historical_capability_basis": basis,
                 "assumption": "Linear interpolation between successful adjacent observations only; "
-                              "known failures, capability-unsupported samples and timestamp gaps exclude intervals"}
+                              "known failures, capability-unsupported samples and timestamp gaps exclude intervals",
+                **_unavailable_extra(db)}

@@ -46,6 +46,10 @@ from .ems_readiness import (
     OPTIONAL_OPERATION_READINESS_CONTRACT,
     evaluate_optional_readiness_consistency,
 )
+from .pcu_audit import (
+    PCU_SELECTOR_AUDIT_CONTRACT,
+    PcuSelectorAuditJournal,
+)
 from .pcu_investigation import (
     PCU_ELECTRICAL_ADDRESS,
     PCU_ELECTRICAL_COUNT,
@@ -374,8 +378,106 @@ class SelectorRestorationJournal:
     performed here.
     """
 
-    def __init__(self, path: str | Path = DEFAULT_PCU_SELECTOR_JOURNAL):
+    def __init__(self, path: str | Path = DEFAULT_PCU_SELECTOR_JOURNAL, *,
+                 audit_journal: PcuSelectorAuditJournal | None = None,
+                 audit_event_sink=None,
+                 wall_clock=None):
         self.path = Path(path).expanduser()
+        self._audit_event_sink = audit_event_sink
+        self._audit_error: str | None = None
+        self._audit_failure_count = 0
+        self._existing_audit_listener = None
+        self._audit_listener_installed = False
+        self.audit_journal = audit_journal or PcuSelectorAuditJournal(
+            self.path.parent / "pcu-commissioning-selector-audit.jsonl",
+            wall_clock=wall_clock)
+        self._install_audit_listener()
+
+    def _install_audit_listener(self) -> None:
+        existing = getattr(self.audit_journal, "on_entry", None)
+        if callable(existing):
+            self._existing_audit_listener = existing
+        if not callable(self._existing_audit_listener) and \
+                not callable(self._audit_event_sink):
+            return
+        journal = self.audit_journal
+        original = self._existing_audit_listener
+
+        def _listener(entry):
+            if callable(original):
+                try:
+                    original(entry)
+                except Exception:
+                    pass
+            sink = self._audit_event_sink
+            if callable(sink):
+                try:
+                    sink(entry)
+                except Exception:
+                    pass
+        journal.on_entry = _listener
+        self._audit_listener_installed = True
+
+    def set_audit_journal(self, audit_journal: PcuSelectorAuditJournal) -> None:
+        self.audit_journal = audit_journal
+        self._existing_audit_listener = None
+        self._audit_listener_installed = False
+        self._install_audit_listener()
+
+    def set_audit_event_sink(self, sink) -> None:
+        if not callable(sink):
+            return
+        # Preserve an already-installed dispatcher's existing listener.
+        current = getattr(self.audit_journal, "on_entry", None)
+        if callable(current) and not self._audit_listener_installed:
+            self._existing_audit_listener = current
+        self._audit_event_sink = sink
+        self._install_audit_listener()
+
+    def _record_audit_failure(self, event: Any, exc: BaseException) -> None:
+        self._audit_error = (
+            f"{event or 'selector_audit'}: {type(exc).__name__}: {exc}")
+        self._audit_failure_count += 1
+
+    @property
+    def audit_error(self) -> str | None:
+        return self._audit_error
+
+    @property
+    def audit_failure_count(self) -> int:
+        return self._audit_failure_count
+
+    def audit_status(self) -> dict[str, Any]:
+        """Expose selector-audit durability/recovery state for operators."""
+        try:
+            recovery = self.audit_journal.recovery_report
+        except Exception:
+            recovery = None
+        return {
+            "contract": PCU_SELECTOR_AUDIT_CONTRACT,
+            "journal_file_name": self.audit_journal.path.name,
+            "last_sequence": self.audit_journal.sequence,
+            "last_hash": self.audit_journal.last_hash,
+            "last_error": self._audit_error,
+            "failure_count": self._audit_failure_count,
+            "recovery_report": recovery,
+        }
+
+    def _audit_append(self, *, require: bool = False,
+                      **fields: Any) -> dict[str, Any] | None:
+        try:
+            return self.audit_journal.append(**fields)
+        except Exception as exc:
+            self._record_audit_failure(fields.get("event"), exc)
+            if require:
+                error = PcuCommissioningError(
+                    "durable selector audit reservation failed before "
+                    "transmission",
+                    category="selector_audit_unavailable")
+                error.serial_write_attempted = False
+                error.outcome_unknown = False
+                raise error from exc
+            return None
 
     def load(self) -> dict[str, Any] | None:
         if not self.path.is_file():
@@ -528,7 +630,39 @@ class SelectorRestorationJournal:
         record["restoration_required"] = True
         record["restoration_verified"] = False
         record["status"] = "selector_write_reserved_before_transmission"
-        return self._save(record)
+        saved = self._save(record)
+        is_target = int(value) == int(record.get("target_selector") or 2)
+        try:
+            self._audit_append(
+                require=is_target,
+                source="pcu_commissioning",
+                event="selector_write_reserved",
+                transaction_id=transaction_id,
+                action=action,
+                selector=value,
+                outcome="reserved_before_transmission",
+                restoration_required=True,
+                restoration_verified=False)
+        except Exception as exc:
+            if is_target:
+                # New target select must fail closed before transmission if
+                # its durable audit reservation cannot be written.  Record the
+                # definite pre-transmission refusal while keeping restoration
+                # verification/recovery runnable.
+                try:
+                    self.record_selector_write_outcome(
+                        transaction_id=transaction_id, value=value,
+                        action=action, outcome="selector_audit_unavailable",
+                        write_acknowledged=False, outcome_unknown=False,
+                        definitely_not_transmitted=True,
+                        serial_write_attempted=False,
+                        error=f"{type(exc).__name__}: {exc}",
+                        error_category="selector_audit_unavailable",
+                        now=now)
+                except Exception:
+                    pass
+                raise
+        return saved
 
     def record_selector_write_outcome(
             self, *, transaction_id: str, value: int, action: str,
@@ -537,6 +671,9 @@ class SelectorRestorationJournal:
             error: str | None = None, error_category: str | None = None,
             raw_request_hex: str | None = None,
             raw_response_hex: str | None = None,
+            readback_raw_words: list[int] | None = None,
+            readback_match: bool | None = None,
+            serial_write_attempted: bool | None = None,
             now: datetime | None = None) -> dict[str, Any]:
         record = self.load()
         if record is None or record.get("transaction_id") != transaction_id:
@@ -579,7 +716,32 @@ class SelectorRestorationJournal:
         record["status"] = ("restoration_attempted"
                             if entry["value"] == 1 else
                             "target_write_attempted")
-        return self._save(record)
+        saved = self._save(record)
+        if serial_write_attempted is None:
+            if write_acknowledged:
+                serial_write_attempted = True
+            elif definitely_not_transmitted:
+                serial_write_attempted = False
+        self._audit_append(
+            source="pcu_commissioning",
+            event="selector_write_result",
+            transaction_id=transaction_id,
+            action=action,
+            selector=value,
+            outcome=outcome,
+            write_acknowledged=bool(write_acknowledged),
+            outcome_unknown=bool(outcome_unknown),
+            definitely_not_transmitted=bool(definitely_not_transmitted),
+            serial_write_attempted=serial_write_attempted,
+            readback_raw_words=readback_raw_words,
+            readback_match=readback_match,
+            raw_request_hex=raw_request_hex,
+            raw_response_hex=raw_response_hex,
+            error=error,
+            error_category=error_category,
+            restoration_required=bool(record.get("restoration_required")),
+            restoration_verified=bool(record.get("restoration_verified")))
+        return saved
 
     def record_verification(
             self, *, transaction_id: str, stage: str,
@@ -616,7 +778,25 @@ class SelectorRestorationJournal:
             record["restoration_required"] = True
             record["restoration_verified"] = False
             record["status"] = "restoration_required"
-        return self._save(record)
+        saved = self._save(record)
+        self._audit_append(
+            source="pcu_commissioning",
+            event=("selector_restoration_verified" if verified
+                   else "selector_restoration_failed"),
+            transaction_id=transaction_id,
+            action="restoration_verification",
+            selector=int(record.get("original_selector") or 1),
+            outcome="verified" if verified else "restoration_required",
+            stage=stage,
+            selector_raw_words=selector_raw_words,
+            selector_matches_original=bool(selector_matches_original),
+            identity_matches_original=bool(identity_matches_original),
+            restoration_required=bool(record.get("restoration_required")),
+            restoration_verified=bool(record.get("restoration_verified")),
+            error=(None if verified else
+                   f"verification stage {stage} did not confirm restoration"),
+            error_category=(None if verified else "restoration_required"))
+        return saved
 
     def mark_interrupted(self, *, transaction_id: str, reason: str,
                          now: datetime | None = None) -> dict[str, Any]:
@@ -636,7 +816,20 @@ class SelectorRestorationJournal:
             record["restoration_required"] = True
             record["restoration_verified"] = False
         record["last_error"] = reason
-        return self._save(record)
+        saved = self._save(record)
+        if used > 0:
+            self._audit_append(
+                source="pcu_commissioning",
+                event="selector_restoration_failed",
+                transaction_id=transaction_id,
+                action="restoration_verification",
+                selector=int(record.get("original_selector") or 1),
+                outcome=str(reason),
+                stage="interrupted",
+                restoration_required=bool(record.get("restoration_required")),
+                restoration_verified=bool(record.get("restoration_verified")),
+                error=reason, error_category="restoration_required")
+        return saved
 
     def mark_aborted_no_selector_write(self, *, transaction_id: str,
                                        reason: str,
@@ -1450,7 +1643,9 @@ class PcuLiveCommissioningCoordinator:
                  wall_clock: Any | None = None,
                  clock: Any = time.monotonic,
                  max_cycles: int = 96,
-                 ttl_s: float = 120.0):
+                 ttl_s: float = 120.0,
+                 audit_journal: PcuSelectorAuditJournal | None = None,
+                 audit_event_sink=None):
         self.owner = owner
         self.authorization = authorization
         self.command_client = command_client
@@ -1460,6 +1655,13 @@ class PcuLiveCommissioningCoordinator:
         self.clock = clock
         self.max_cycles = int(max_cycles)
         self.ttl_s = float(ttl_s)
+        if audit_journal is not None:
+            self.journal.set_audit_journal(audit_journal)
+        if audit_event_sink is None:
+            audit_event_sink = getattr(
+                owner, "_emit_selector_audit_entry", None)
+        if callable(audit_event_sink):
+            self.journal.set_audit_event_sink(audit_event_sink)
 
     def _now(self) -> datetime:
         return _utc(self.wall_clock())
@@ -1740,6 +1942,7 @@ class PcuLiveCommissioningCoordinator:
                         action=action, outcome="ownership_not_valid",
                         write_acknowledged=False, outcome_unknown=False,
                         definitely_not_transmitted=True,
+                        serial_write_attempted=False,
                         error=str(exc),
                         error_category=getattr(exc, "category", "ownership_error"),
                         now=self._now())
@@ -1766,6 +1969,7 @@ class PcuLiveCommissioningCoordinator:
                         write_acknowledged=False,
                         outcome_unknown=outcome_unknown,
                         definitely_not_transmitted=definitely_not,
+                        serial_write_attempted=serial_attempted,
                         error=str(exc),
                         error_category=getattr(exc, "category", "write_failed"),
                         raw_request_hex=getattr(exc, "raw_request_hex", None),
@@ -1778,8 +1982,11 @@ class PcuLiveCommissioningCoordinator:
                     write_acknowledged=bool(envelope.get("write_acknowledged")),
                     outcome_unknown=bool(envelope.get("outcome_unknown")),
                     definitely_not_transmitted=False,
+                    serial_write_attempted=True,
                     raw_request_hex=envelope.get("raw_request_hex"),
                     raw_response_hex=envelope.get("raw_response_hex"),
+                    readback_raw_words=envelope.get("readback_raw_words"),
+                    readback_match=envelope.get("readback_match"),
                     now=self._now())
                 return envelope
 
@@ -1939,6 +2146,7 @@ class PcuLiveCommissioningCoordinator:
                             "pending_restoration": journal_pending,
                             "independent_of_ems_restoration_obligation": True,
                         },
+                        "selector_audit": self.journal.audit_status(),
                         "adjacent_telemetry": adjacent,
                         "energy_balance": energy_balance,
                         "blockers": list(dict.fromkeys(blockers)),
@@ -2058,8 +2266,12 @@ class PcuLiveCommissioningCoordinator:
                             outcome_unknown=bool(
                                 write_result.get("outcome_unknown")),
                             definitely_not_transmitted=False,
+                            serial_write_attempted=True,
                             raw_request_hex=write_result.get("raw_request_hex"),
                             raw_response_hex=write_result.get("raw_response_hex"),
+                            readback_raw_words=write_result.get(
+                                "readback_raw_words"),
+                            readback_match=write_result.get("readback_match"),
                             now=self._now())
                     except Exception as exc:
                         outcome_unknown = bool(getattr(exc, "outcome_unknown", True))
@@ -2084,6 +2296,7 @@ class PcuLiveCommissioningCoordinator:
                             write_acknowledged=False,
                             outcome_unknown=outcome_unknown,
                             definitely_not_transmitted=definitely_not,
+                            serial_write_attempted=serial_attempted,
                             error=str(exc),
                             error_category=getattr(exc, "category", "write_failed"),
                             raw_request_hex=getattr(exc, "raw_request_hex", None),
@@ -2146,6 +2359,7 @@ class PcuLiveCommissioningCoordinator:
             "ownership_release": release_info,
             "controller_handover": handover_info,
             "controller_resume": controller_resume,
+            "selector_audit": self.journal.audit_status(),
             "no_automatic_retry": True,
         }
 

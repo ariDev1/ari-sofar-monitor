@@ -142,6 +142,18 @@ def parser():
                                  help="Explicit NEW destination database path")
     restore_command.add_argument("--quick", action="store_true",
                                  help="Use quick_check instead of full integrity_check")
+    compact_command = commands.add_parser(
+        "compact", aliases=["compact-db"],
+        help="Operator-approved offline compaction to a NEW verified database")
+    compact_command.add_argument("--source", required=True,
+                                 help="Existing SQLite database path (never modified)")
+    compact_command.add_argument("--output", required=True,
+                                 help="Explicit NEW compacted destination path")
+    compact_command.add_argument("--full-check", action="store_true",
+                                 help="Run full integrity_check on the result")
+    compact_command.add_argument(
+        "--enable-incremental-auto-vacuum", action="store_true",
+        help="Rebuild the compacted copy with auto_vacuum=INCREMENTAL")
     return root
 
 
@@ -368,7 +380,8 @@ def _retention_command(settings, args):
     now = datetime.now(timezone.utc)
     cutoff = retention_cutoff(now, hours)
     if args.retention_command == "plan":
-        plan = plan_retention(settings.database, cutoff)
+        plan = plan_retention(
+            settings.database, cutoff, allow_clean_closed_immutable=True)
         plan["policy"] = policy_description(hours)
         print(json.dumps(plan, indent=2, sort_keys=True))
         return 0
@@ -390,8 +403,17 @@ def _retention_command(settings, args):
 
 def _backup_command(args):
     import json
-    from .backup import check_database, create_backup
+    from .backup import check_database, compact_database, create_backup
     try:
+        if args.command in ("compact", "compact-db"):
+            report = compact_database(
+                args.source, args.output,
+                full_check=args.full_check,
+                enable_incremental_auto_vacuum=args.enable_incremental_auto_vacuum)
+            _LOGGER.info("event=compaction_verified destination=%s schema=%s",
+                         args.output, report.get("schema_version"))
+            print(json.dumps(report, indent=2, sort_keys=True))
+            return 0
         if args.command == "restore":
             from .backup import restore_backup
             report = restore_backup(args.source, args.destination,
@@ -430,7 +452,7 @@ def main(argv=None):
             command.extend(["--ems-config", args.ems_config])
         return serve_main(command)
     configure_logging()
-    if args.command in ("backup", "check-db", "restore"):
+    if args.command in ("backup", "check-db", "restore", "compact", "compact-db"):
         return _backup_command(args)
     store = None
     try:

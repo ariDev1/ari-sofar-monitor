@@ -26,6 +26,11 @@ import time
 from typing import Any, Mapping
 
 from ..measurements import BlockResult
+from .pcu_audit import (
+    PCU_SELECTOR_AUDIT_CONTRACT,
+    PcuSelectorAuditError,
+    PcuSelectorAuditJournal,
+)
 from .pcu_investigation import (
     PCU_ELECTRICAL_ADDRESS, PCU_ELECTRICAL_COUNT,
     PCU_IDENTITY_ADDRESS, PCU_IDENTITY_COUNT,
@@ -154,7 +159,12 @@ def _write_payload(result: Any, error: BaseException | None,
             "outcome": "write_failed",
             "write_acknowledged": False,
             "outcome_unknown": not definitely_not,
+            "definitely_not_transmitted": definitely_not,
             "serial_write_attempted": serial_attempted,
+            "raw_request_hex": getattr(error, "raw_request_hex", None),
+            "raw_response_hex": getattr(error, "raw_response_hex", None),
+            "readback_raw_words": None,
+            "readback_match": None,
             "error": f"{type(error).__name__}: {error}",
             "error_category": category,
             "request_started_at": _iso(request_started_at),
@@ -171,15 +181,22 @@ def _write_payload(result: Any, error: BaseException | None,
             request_started_at
         received = _parse_ts(result.get("response_received_at")) or \
             response_received_at
+        serial_attempted = result.get(
+            "serial_transmission", result.get("physical_transmission"))
+        outcome_unknown = bool(result.get(
+            "outcome_unknown", not success))
+        definitely_not = bool(
+            not success and serial_attempted is False and not outcome_unknown)
         return {
             "success": bool(success),
             "outcome": result.get("outcome") or (
                 "write_acknowledged" if success else "write_failed"),
             "write_acknowledged": bool(result.get("write_acknowledged", success)),
-            "outcome_unknown": bool(result.get(
-                "outcome_unknown", not success)),
-            "serial_write_attempted": result.get(
-                "serial_transmission", result.get("physical_transmission")),
+            "outcome_unknown": outcome_unknown,
+            "definitely_not_transmitted": definitely_not,
+            "serial_write_attempted": serial_attempted,
+            "raw_request_hex": result.get("raw_request_hex"),
+            "raw_response_hex": result.get("raw_response_hex"),
             "readback_raw_words": result.get("readback_raw_words"),
             "readback_match": result.get("readback_match"),
             "error": result.get("error_message", result.get("error")),
@@ -193,7 +210,10 @@ def _write_payload(result: Any, error: BaseException | None,
         "outcome": "write_acknowledged",
         "write_acknowledged": True,
         "outcome_unknown": False,
+        "definitely_not_transmitted": False,
         "serial_write_attempted": True,
+        "raw_request_hex": None,
+        "raw_response_hex": None,
         "readback_raw_words": None,
         "readback_match": None,
         "error": None,
@@ -413,6 +433,8 @@ class PcuDualScheduler:
     """One-action-per-cycle automatic PCU 1 / PCU 2 state machine."""
 
     def __init__(self, config, *, journal: PcuDualRestorationJournal | None = None,
+                 audit_journal: PcuSelectorAuditJournal | None = None,
+                 audit_event_sink=None,
                  clock=time.monotonic,
                  wall_clock=lambda: datetime.now(timezone.utc),
                  poll_interval_s: float = 1.0,
@@ -428,6 +450,29 @@ class PcuDualScheduler:
         self.poll_interval_s = float(poll_interval_s)
         self.journal = journal or PcuDualRestorationJournal(
             config.journal_file, wall_clock=wall_clock)
+        self.audit_journal = audit_journal or PcuSelectorAuditJournal(
+            Path(self.journal.path).parent / "pcu-dual-selector-audit.jsonl",
+            wall_clock=wall_clock)
+        self._audit_event_sink = audit_event_sink
+        self._audit_error: str | None = None
+        self._audit_failure_count = 0
+        self._recover_verified_selector_raw: list[int] | None = None
+        existing_listener = getattr(self.audit_journal, "on_entry", None)
+        if callable(audit_event_sink) or callable(existing_listener):
+            sink = audit_event_sink
+
+            def _listener(entry):
+                if callable(existing_listener):
+                    try:
+                        existing_listener(entry)
+                    except Exception:
+                        pass
+                if callable(sink):
+                    try:
+                        sink(entry)
+                    except Exception:
+                        pass
+            self.audit_journal.on_entry = _listener
         self._lock = threading.RLock()
         self._started_mono = float(clock())
         self._next_pcu1_due = 0.0
@@ -1127,8 +1172,9 @@ class PcuDualScheduler:
         self._restoration_required = True
         self._restoration_verified = False
 
-    def _complete_restoration(self, *, verified: bool,
-                              reason: str | None = None) -> None:
+    def _complete_restoration(
+            self, *, verified: bool, reason: str | None = None,
+            selector_raw_words: list[int] | None = None) -> None:
         if not self._transaction_id:
             return
         record = self.journal.complete(
@@ -1139,6 +1185,105 @@ class PcuDualScheduler:
         self._restoration_verified = verified
         if not verified:
             self._blocked_reason = "restoration_failed"
+        if selector_raw_words is None:
+            blocks = self._capture.get("blocks") \
+                if isinstance(self._capture, Mapping) else {}
+            raw = (blocks.get("selector_after_restore") or {}).get(
+                "raw_words") if isinstance(blocks, Mapping) else None
+            if isinstance(raw, list):
+                selector_raw_words = [int(word) for word in raw]
+        self._audit_restoration_result(
+            verified=verified, reason=reason,
+            selector_raw_words=selector_raw_words,
+            stage="restoration")
+
+    def _record_audit_failure(self, event: str | None,
+                              exc: BaseException) -> None:
+        self._audit_error = (
+            f"{event or 'selector_audit'}: {type(exc).__name__}: {exc}")
+        self._audit_failure_count += 1
+
+    def _audit_append(self, *, require: bool = False, **fields: Any) -> dict[str, Any] | None:
+        try:
+            return self.audit_journal.append(**fields)
+        except Exception as exc:
+            self._record_audit_failure(fields.get("event"), exc)
+            if require:
+                error = PcuSelectorAuditError(
+                    f"selector audit reservation failed: "
+                    f"{type(exc).__name__}: {exc}",
+                    category="selector_audit_unavailable")
+                error.selector_audit_reservation_failed = True
+                raise error from exc
+            return None
+
+    def _audit_restoration_result(
+            self, *, verified: bool, reason: str | None = None,
+            selector_raw_words: list[int] | None = None,
+            stage: str = "restoration") -> None:
+        transaction_id = str(
+            self._transaction_id or
+            (self._journal_record or {}).get("transaction_id") or "")
+        event = ("selector_restoration_verified" if verified
+                 else "selector_restoration_failed")
+        selector_matches = True if verified else (
+            False if reason and "selector_mismatch" in str(reason) else None)
+        identity_matches = True if verified else (
+            False if reason and "identity" in str(reason) else None)
+        self._audit_append(
+            source="pcu_dual",
+            event=event,
+            transaction_id=transaction_id,
+            action="restoration_verification",
+            selector=1,
+            outcome="verified" if verified else (reason or "restoration_failed"),
+            stage=stage,
+            selector_raw_words=selector_raw_words,
+            selector_matches_original=selector_matches,
+            identity_matches_original=identity_matches,
+            restoration_required=bool(self._restoration_required),
+            restoration_verified=bool(self._restoration_verified),
+            error=None if verified else reason,
+            error_category=(None if verified else
+                            ("restoration_failed" if reason is None
+                             else str(reason))))
+
+    def _audit_write_result(self, action: Mapping[str, Any],
+                            payload: Mapping[str, Any]) -> None:
+        words = list(action.get("words") or [])
+        selector = (words[0] if len(words) == 1 and
+                    words[0] in (1, 2) else None)
+        success = bool(payload.get("success"))
+        serial_attempted = payload.get("serial_write_attempted")
+        outcome_unknown = bool(payload.get("outcome_unknown"))
+        if serial_attempted is None and not success and not outcome_unknown:
+            serial_attempted = False
+        definitely = payload.get("definitely_not_transmitted")
+        if definitely is None:
+            definitely = bool(
+                not success and serial_attempted is False and
+                not outcome_unknown)
+        self._audit_append(
+            source="pcu_dual",
+            event="selector_write_result",
+            transaction_id=str(self._transaction_id or
+                               action.get("request_id") or ""),
+            action=action.get("name"),
+            selector=selector,
+            outcome=payload.get("outcome"),
+            write_acknowledged=bool(
+                payload.get("write_acknowledged", payload.get("success"))),
+            outcome_unknown=outcome_unknown,
+            definitely_not_transmitted=definitely,
+            serial_write_attempted=serial_attempted,
+            readback_raw_words=payload.get("readback_raw_words"),
+            readback_match=payload.get("readback_match"),
+            raw_request_hex=payload.get("raw_request_hex"),
+            raw_response_hex=payload.get("raw_response_hex"),
+            error=payload.get("error"),
+            error_category=payload.get("error_category"),
+            restoration_required=bool(self._restoration_required),
+            restoration_verified=bool(self._restoration_verified))
 
     # -- action construction --------------------------------------------------
     def _action(self, name: str, operation: str, *,
@@ -1360,6 +1505,9 @@ class PcuDualScheduler:
                                 quantity=PCU_IDENTITY_COUNT)
         self._blocked_reason = "restoration_failed"
         self._restoration_required = True
+        self._audit_restoration_result(
+            verified=False, reason="restoration_recovery_actions_exhausted",
+            stage="recover_actions_exhausted")
         return None
 
     def prepare_action(self, action: Mapping[str, Any]) -> None:
@@ -1384,8 +1532,45 @@ class PcuDualScheduler:
                     raise ValueError(
                         "bounded trial cannot reserve target+restoration writes")
                 self._begin_restoration_obligation(str(self._transaction_id))
+                try:
+                    self._audit_append(
+                        require=True,
+                        source="pcu_dual",
+                        event="selector_write_reserved",
+                        transaction_id=str(self._transaction_id or ""),
+                        action=name,
+                        selector=words[0],
+                        outcome="reserved_before_transmission",
+                        restoration_required=True,
+                        restoration_verified=False)
+                except Exception:
+                    # Never transmit an unaudited new target write.  Transition
+                    # to the read-only restoration verification path so any
+                    # pending restoration obligation remains runnable.
+                    self._capture["fail_reason"] = (
+                        "selector_audit_reservation_failed")
+                    self._capture["restore_allowed"] = False
+                    self._capture[
+                        "target_write_definite_pre_transmission_refusal"] = True
+                    self._capture["target_write_uncertain"] = False
+                    self._enter_capture_restore_failure(
+                        "selector_audit_reservation_failed",
+                        allow_restore=False)
+                    raise
             elif name in ("restore_pcu1", "recover_restore_write"):
                 self._reserve_restore()
+                # Audit append failure must never suppress mandatory
+                # selector restoration; the write proceeds and the failure is
+                # exposed on the scheduler audit status.
+                self._audit_append(
+                    source="pcu_dual",
+                    event="selector_write_reserved",
+                    transaction_id=str(self._transaction_id or ""),
+                    action=name,
+                    selector=words[0],
+                    outcome="reserved_before_transmission",
+                    restoration_required=True,
+                    restoration_verified=False)
             else:
                 raise ValueError(f"unexpected automatic selector action {name!r}")
 
@@ -1406,6 +1591,7 @@ class PcuDualScheduler:
             else:
                 payload = _write_payload(result, error, req_at, resp_at, latency_ms)
                 self._apply_write(action, payload, now_mono)
+                self._audit_write_result(action, payload)
             self._last_actions.append({
                 "name": action.get("name"),
                 "operation": action.get("operation"),
@@ -1827,7 +2013,16 @@ class PcuDualScheduler:
             self._capture.get("values", {}).get("identity_pcu2") is not None and
             self._capture["values"].get("state_temperature_pcu2") is not None and
             self._capture["values"].get("electrical_pcu2") is not None)
-        self._complete_restoration(verified=True)
+        raw_selector_after_restore = None
+        blocks_capture = self._capture.get("blocks") \
+            if isinstance(self._capture, Mapping) else {}
+        if isinstance(blocks_capture, Mapping):
+            raw = (blocks_capture.get("selector_after_restore") or {}).get(
+                "raw_words")
+            if isinstance(raw, list):
+                raw_selector_after_restore = [int(word) for word in raw]
+        self._complete_restoration(
+            verified=True, selector_raw_words=raw_selector_after_restore)
         if forward_ok:
             blocks = self._capture["blocks"]
             self._record_module_success(
@@ -1900,6 +2095,10 @@ class PcuDualScheduler:
                     # bounded target 2) requires operator review.
                     self._blocked_reason = "selector_mismatch_requires_operator"
                     self._restoration_required = True
+                    self._audit_restoration_result(
+                        verified=False,
+                        reason="selector_mismatch_requires_operator",
+                        selector_raw_words=raw, stage="recover_selector")
                     return
                 if self._recovery_origin == "capture_failure" and \
                         self._capture.get("restore_allowed") is False and \
@@ -1910,27 +2109,45 @@ class PcuDualScheduler:
                     # consume the reserved restoration write.
                     self._blocked_reason = "selector_mismatch_requires_operator"
                     self._restoration_required = True
+                    self._audit_restoration_result(
+                        verified=False,
+                        reason="selector_mismatch_requires_operator",
+                        selector_raw_words=raw, stage="recover_selector")
                     return
                 if attempts >= max_attempts:
                     self._blocked_reason = "restore_attempt_budget_exhausted"
                     self._restoration_required = True
+                    self._audit_restoration_result(
+                        verified=False,
+                        reason="restore_attempt_budget_exhausted",
+                        selector_raw_words=raw, stage="recover_selector")
                     return
                 self._step = 1
             return
         if name == "recover_selector_after_restore":
             if raw == [1]:
+                self._recover_verified_selector_raw = list(raw)
                 self._step = 3
             else:
                 self._blocked_reason = "restoration_selector_mismatch"
                 self._restoration_required = True
+                self._audit_restoration_result(
+                    verified=False, reason="restoration_selector_mismatch",
+                    selector_raw_words=raw, stage="recover_selector_after_restore")
             return
         if name in ("recover_identity", "recover_identity_after_restore"):
             identity = decode_pcu_identity(raw)
             if not expected_identity or raw[1:] != list(expected_identity)[1:]:
                 self._blocked_reason = "restoration_identity_mismatch"
                 self._restoration_required = True
+                self._audit_restoration_result(
+                    verified=False, reason="restoration_identity_mismatch",
+                    selector_raw_words=self._recover_verified_selector_raw,
+                    stage="recover_identity")
                 return
-            self._complete_restoration(verified=True)
+            self._complete_restoration(
+                verified=True,
+                selector_raw_words=self._recover_verified_selector_raw)
             self._pcu1_identity_raw = list(raw)
             self._pcu1_serial = identity.get("serial_ascii")
             origin = self._recovery_origin
@@ -1989,6 +2206,11 @@ class PcuDualScheduler:
     def trial_persist_error(self) -> str | None:
         with self._lock:
             return self._trial_persist_error
+
+    @property
+    def selector_audit_error(self) -> str | None:
+        with self._lock:
+            return self._audit_error
 
     @property
     def selector_transaction_active(self) -> bool:
@@ -2119,6 +2341,15 @@ class PcuDualScheduler:
                     "trial_clock_started_at": (
                         (self.trial or {}).get("started_at")
                         if isinstance(self.trial, Mapping) else None),
+                },
+                "selector_audit": {
+                    "contract": PCU_SELECTOR_AUDIT_CONTRACT,
+                    "journal_file_name": self.audit_journal.path.name,
+                    "last_sequence": self.audit_journal.sequence,
+                    "last_hash": self.audit_journal.last_hash,
+                    "last_error": self._audit_error,
+                    "failure_count": self._audit_failure_count,
+                    "recovery_report": self.audit_journal.recovery_report,
                 },
                 "last_actions": list(self._last_actions),
                 "last_verified_capture": {

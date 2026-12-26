@@ -34,6 +34,9 @@ from .backup import (
     restore_backup,
 )
 from .revision import running_manifest
+from .storage_support import (
+    ReadOnlySqliteUnavailable, open_sqlite_readonly, sqlite_header_is_wal,
+)
 
 MANIFEST_FORMAT = "ari-sofar-recovery-manifest/1"
 INVENTORY_FORMAT = "ari-sofar-recovery-inventory/1"
@@ -253,17 +256,44 @@ def _sidecar_info(path: Path) -> dict[str, Any]:
 
 
 def _read_sqlite_metadata_immutable(path: Path) -> dict[str, Any]:
-    """Read main-file SQLite metadata without creating/locking sidecars.
+    """Read SQLite metadata without creating sidecars or ignoring live WAL.
 
-    ``immutable=1`` intentionally ignores active WAL frames.  That keeps this
-    inspection strictly read-only and sidecar-free; online backups must use
-    :func:`ari_sofar.backup.create_backup` instead.
+    A cleanly closed WAL-header main file with neither sidecar (or a rollback
+    journal database) can safely use ``immutable=1`` main-file metadata.
+    A live WAL database with both sidecars is read through the guarded
+    read-only WAL connection so committed WAL frames are included (no new
+    files are created; existing SHM lock metadata may be touched by SQLite).
+    A WAL database with incomplete sidecars is reported unavailable instead of
+    reading stale main-file-only metadata with ``immutable=1``.
     """
-    uri = path.resolve().as_uri() + "?mode=ro&immutable=1"
+    header_wal = sqlite_header_is_wal(path)
+    wal = Path(str(path) + "-wal")
+    shm = Path(str(path) + "-shm")
+    clean_closed_wal = (
+        header_wal and not wal.exists() and not shm.exists())
+    live_wal = header_wal and wal.is_file() and shm.is_file()
+    if header_wal and not clean_closed_wal and not live_wal:
+        return {
+            "metadata_source": "wal_sidecar_unavailable_read_only",
+            "side_effects": "none_no_sqlite_open_performed",
+            "error": "wal_database_shm_sidecar_absent",
+        }
+    metadata_source = (
+        "live_wal_read_only_includes_wal" if live_wal else
+        "main_file_immutable_read_only_ignores_wal")
+    side_effects = (
+        "no_new_sidecars_existing_shm_read_locks_may_update"
+        if live_wal else "none_expected_no_sidecars_created")
     connection: sqlite3.Connection | None = None
     try:
-        connection = sqlite3.connect(uri, uri=True, timeout=5.0)
-        connection.execute("PRAGMA query_only=ON")
+        if live_wal:
+            connection = open_sqlite_readonly(
+                path, timeout=5.0, busy_timeout_ms=5000,
+                allow_clean_closed_immutable=False)
+        else:
+            uri = path.resolve().as_uri() + "?mode=ro&immutable=1"
+            connection = sqlite3.connect(uri, uri=True, timeout=5.0)
+            connection.execute("PRAGMA query_only=ON")
         page_size = connection.execute("PRAGMA page_size").fetchone()[0]
         page_count = connection.execute("PRAGMA page_count").fetchone()[0]
         freelist_count = connection.execute("PRAGMA freelist_count").fetchone()[0]
@@ -276,8 +306,8 @@ def _read_sqlite_metadata_immutable(path: Path) -> dict[str, Any]:
         except sqlite3.Error:
             schema_version = None
         return {
-            "metadata_source": "main_file_immutable_read_only_ignores_wal",
-            "side_effects": "none_expected_no_sidecars_created",
+            "metadata_source": metadata_source,
+            "side_effects": side_effects,
             "page_size": page_size,
             "page_count": page_count,
             "allocated_bytes": page_size * page_count,
@@ -288,10 +318,16 @@ def _read_sqlite_metadata_immutable(path: Path) -> dict[str, Any]:
             "auto_vacuum": auto_vacuum,
             "schema_version": schema_version,
         }
+    except ReadOnlySqliteUnavailable as exc:
+        return {
+            "metadata_source": metadata_source,
+            "side_effects": side_effects,
+            "error": exc.reason,
+        }
     except sqlite3.Error as exc:
         return {
-            "metadata_source": "main_file_immutable_read_only_ignores_wal",
-            "side_effects": "none_expected_no_sidecars_created",
+            "metadata_source": metadata_source,
+            "side_effects": side_effects,
             "error": str(exc),
         }
     finally:
@@ -721,8 +757,15 @@ def create_backup_set(
             if _is_sqlite_file(resolved):
                 backup_name = f"{role}.sqlite"
                 backup_path = destination / backup_name
+                nested_capacity = {
+                    key: capacity_options[key]
+                    for key in ("reserve_bytes", "minimum_reserve_bytes",
+                                "reserve_fraction")
+                    if key in capacity_options
+                }
                 metadata = create_backup(
                     source, backup_path, full_check=full_check,
+                    **nested_capacity,
                     metadata_extra={
                         "application_version":
                             provenance_doc.get("application_version"),
@@ -1068,8 +1111,15 @@ def rehearse_restore_set(
             if entry["kind"] == "sqlite":
                 restored_rel = f"{role}.sqlite"
                 restored_path = destination / restored_rel
+                nested_capacity = {
+                    key: capacity_options[key]
+                    for key in ("reserve_bytes", "minimum_reserve_bytes",
+                                "reserve_fraction")
+                    if key in capacity_options
+                }
                 restore_report = restore_backup(
-                    source, restored_path, full_check=full_check)
+                    source, restored_path, full_check=full_check,
+                    **nested_capacity)
                 created.append(restored_path)
                 restored_sha = _sha256_file(restored_path)
                 restored_meta = _read_sqlite_metadata_immutable(restored_path)

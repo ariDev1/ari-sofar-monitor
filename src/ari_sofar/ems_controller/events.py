@@ -65,6 +65,23 @@ class EventLog:
         self._tail_rows: deque[dict[str, Any]] = deque(
             maxlen=self.TAIL_CACHE_ROWS)
         self._tail_complete = False
+        self._recovery_report: dict[str, Any] = {
+            "corruption_detected": False,
+            "skipped_corrupt_lines": 0,
+            "skipped_corrupt_bytes": 0,
+            "truncated_tail_repaired": False,
+            "truncated_tail_bytes": 0,
+            "truncation_count": 0,
+            "corrupt_tail_segment_rotated": False,
+            "corrupt_tail_new_segments": 0,
+            "new_segments_created": 0,
+            "rotated_out_segments": 0,
+            "segments_scanned": 0,
+            "pending_tail_corruption": False,
+            "pending_tail_kind": None,
+            "pending_tail_bytes": 0,
+            "last_recovery_action": None,
+        }
         self._load_tail()
 
     def _segment_path(self, index: int) -> Path:
@@ -82,11 +99,121 @@ class EventLog:
             return None
         return value
 
+    @staticmethod
+    def _valid_hash(value: Any) -> str | None:
+        if not isinstance(value, str) or len(value) != 64:
+            return None
+        if any(ch not in "0123456789abcdef" for ch in value):
+            return None
+        return value
+
+    @classmethod
+    def _parse_row_line(cls, raw: bytes) -> dict[str, Any] | None:
+        try:
+            text = raw.decode("utf-8")
+            row = json.loads(text)
+        except (UnicodeDecodeError, ValueError):
+            return None
+        if not isinstance(row, dict):
+            return None
+        if row.get("contract") != CONTROLLER_CONTRACT:
+            return None
+        if cls._valid_sequence(row.get("sequence")) is None:
+            return None
+        chain_hash = cls._valid_hash(row.get("hash"))
+        prev_hash = cls._valid_hash(row.get("prev_hash"))
+        if chain_hash is None or prev_hash is None:
+            return None
+        payload = {key: value for key, value in row.items() if key != "hash"}
+        try:
+            expected = hashlib.sha256(
+                _canonical(payload).encode("utf-8")).hexdigest()
+        except (TypeError, ValueError):
+            return None
+        if chain_hash != expected:
+            return None
+        return row
+
+    @staticmethod
+    def _last_line_info(path: Path) -> dict[str, Any]:
+        """Return a bounded description of the last physical line in a file."""
+        try:
+            size = path.stat().st_size
+        except OSError:
+            return {"state": "missing", "size": 0}
+        if size <= 0:
+            return {"state": "empty", "size": 0}
+        try:
+            with path.open("rb") as stream:
+                stream.seek(size - 1)
+                tail_byte = stream.read(1)
+                if tail_byte != b"\n":
+                    # Locate the last complete newline boundary without reading
+                    # the entire active segment.
+                    end = size
+                    last_nl = -1
+                    chunk = 65536
+                    while end > 0:
+                        start = max(0, end - chunk)
+                        stream.seek(start)
+                        data = stream.read(end - start)
+                        index = data.rfind(b"\n")
+                        if index != -1:
+                            last_nl = start + index
+                            break
+                        end = start
+                    truncate_to = last_nl + 1
+                    return {
+                        "state": "partial",
+                        "size": size,
+                        "truncate_to": truncate_to,
+                        "partial_bytes": size - truncate_to,
+                    }
+                # Ends with a newline: inspect the final non-empty line.
+                end = size - 1
+                start = 0
+                chunk = 65536
+                found = False
+                while end > 0:
+                    start = max(0, end - chunk)
+                    stream.seek(start)
+                    data = stream.read(end - start)
+                    index = data.rfind(b"\n")
+                    if index != -1:
+                        start = start + index + 1
+                        found = True
+                        break
+                    end = start
+                if not found:
+                    start = 0
+                stream.seek(start)
+                line = stream.read(size - 1 - start)
+        except OSError:
+            return {"state": "missing", "size": 0}
+        if not line.strip():
+            return {"state": "clean", "size": size, "line_bytes": len(line)}
+        row = EventLog._parse_row_line(line)
+        if row is None:
+            return {
+                "state": "corrupt_complete",
+                "size": size,
+                "line_bytes": len(line) + 1,
+            }
+        return {
+            "state": "clean",
+            "size": size,
+            "line_bytes": len(line) + 1,
+            "sequence": row.get("sequence"),
+        }
+
     def _load_tail(self) -> None:
         """Load the newest valid rows into the bounded tail cache.
 
-        Corrupt lines are ignored on load exactly as in a full scan.  The
-        newest valid row also restores the hash-chain head used by append.
+        Segments are scanned newest-to-oldest from the final line backwards so
+        the hash-chain head is restored from the last valid newline-terminated
+        record even when the newest segment is empty or corrupt.  Corrupt lines
+        and trailing incomplete data are counted and exposed in
+        :attr:`recovery_report` rather than silently ignored.
         """
         segments = self._segments()
         if not segments:
@@ -94,28 +221,71 @@ class EventLog:
             return
         collected_rev: list[dict[str, Any]] = []
         found_head = False
+        corrupt_lines = 0
+        corrupt_bytes = 0
         for path in reversed(segments):
             try:
-                with path.open("r", encoding="utf-8") as stream:
-                    lines = [line for line in stream.read().splitlines() if line]
+                data = path.read_bytes()
             except OSError:
                 continue
-            for line in reversed(lines):
-                try:
-                    row = json.loads(line)
-                except ValueError:
+            self._recovery_report["segments_scanned"] += 1
+            parts = data.split(b"\n")
+            ends_with_newline = data.endswith(b"\n")
+            for index in range(len(parts) - 1, -1, -1):
+                raw = parts[index]
+                has_newline = index < len(parts) - 1
+                if index == len(parts) - 1 and raw == b"":
                     continue
-                if not isinstance(row, dict):
+                if raw == b"":
+                    # Blank separator line: ignore without hiding evidence.
                     continue
-                sequence = self._valid_sequence(row.get("sequence"))
-                if sequence is None:
+                if index == len(parts) - 1 and not ends_with_newline:
+                    # Incomplete trailing line without newline: never treat as
+                    # a committed record even if its bytes happen to parse.
+                    corrupt_lines += 1
+                    corrupt_bytes += len(raw)
+                    continue
+                row = self._parse_row_line(raw)
+                if row is None:
+                    corrupt_lines += 1
+                    corrupt_bytes += len(raw) + (1 if has_newline else 0)
                     continue
                 if not found_head:
-                    self._sequence = sequence
-                    if isinstance(row.get("hash"), str):
-                        self._last_hash = row["hash"]
+                    self._sequence = row["sequence"]
+                    self._last_hash = row["hash"]
                     found_head = True
-                collected_rev.append(row)
+                    collected_rev.append(row)
+                else:
+                    newest_seq = collected_rev[0]["sequence"]
+                    oldest_seq = collected_rev[-1]["sequence"]
+                    if row["sequence"] > newest_seq:
+                        # An older physical line (or repeated segment) claims
+                        # a newer sequence than the newest parsed row: treat
+                        # the lower out-of-order rows as corrupt and restore
+                        # the strictly higher chain head.
+                        corrupt_lines += len(collected_rev)
+                        corrupt_bytes += sum(
+                            len(json.dumps(item, sort_keys=True,
+                                           separators=(",", ":"),
+                                           ensure_ascii=True).encode("utf-8"))
+                            for item in collected_rev)
+                        collected_rev.clear()
+                        self._sequence = row["sequence"]
+                        self._last_hash = row["hash"]
+                        collected_rev.append(row)
+                    elif row["sequence"] >= oldest_seq:
+                        corrupt_lines += 1
+                        corrupt_bytes += len(raw) + (
+                            1 if has_newline else 0)
+                        continue
+                    elif (row["sequence"] == oldest_seq - 1 and
+                          row["hash"] != collected_rev[-1].get("prev_hash")):
+                        corrupt_lines += 1
+                        corrupt_bytes += len(raw) + (
+                            1 if has_newline else 0)
+                        continue
+                    else:
+                        collected_rev.append(row)
                 if len(collected_rev) >= self._tail_rows.maxlen:
                     break
             if len(collected_rev) >= self._tail_rows.maxlen:
@@ -123,26 +293,37 @@ class EventLog:
         if collected_rev:
             self._tail_rows.extend(reversed(collected_rev))
         self._tail_complete = len(collected_rev) < self._tail_rows.maxlen
+        if corrupt_lines:
+            self._recovery_report["corruption_detected"] = True
+            self._recovery_report["skipped_corrupt_lines"] += corrupt_lines
+            self._recovery_report["skipped_corrupt_bytes"] += corrupt_bytes
+        newest = segments[-1]
+        info = self._last_line_info(newest)
+        if info["state"] == "partial":
+            self._recovery_report["corruption_detected"] = True
+            self._recovery_report["pending_tail_corruption"] = True
+            self._recovery_report["pending_tail_kind"] = "partial"
+            self._recovery_report["pending_tail_bytes"] = int(
+                info.get("partial_bytes") or 0)
+        elif info["state"] == "corrupt_complete":
+            self._recovery_report["corruption_detected"] = True
+            self._recovery_report["pending_tail_corruption"] = True
+            self._recovery_report["pending_tail_kind"] = "corrupt_complete"
+            self._recovery_report["pending_tail_bytes"] = int(
+                info.get("line_bytes") or 0)
 
     @staticmethod
     def _first_sequence_in_file(path: Path) -> int | None:
         try:
-            with path.open("r", encoding="utf-8") as stream:
-                for line in stream:
-                    line = line.strip()
-                    if not line:
-                        continue
-                    try:
-                        row = json.loads(line)
-                    except ValueError:
-                        continue
-                    if not isinstance(row, dict):
-                        continue
-                    sequence = EventLog._valid_sequence(row.get("sequence"))
-                    if sequence is not None:
-                        return sequence
+            data = path.read_bytes()
         except OSError:
             return None
+        for raw in data.split(b"\n"):
+            if not raw:
+                continue
+            row = EventLog._parse_row_line(raw)
+            if row is not None:
+                return row["sequence"]
         return None
 
     def _prune_tail_cache_to_retained(self) -> None:
@@ -152,8 +333,16 @@ class EventLog:
             self._tail_rows.clear()
             self._tail_complete = True
             return
-        oldest = self._first_sequence_in_file(segments[0])
+        oldest = None
+        for segment in segments:
+            oldest = self._first_sequence_in_file(segment)
+            if oldest is not None:
+                break
         if oldest is None:
+            # No retained segment has a valid row; cached rows from deleted
+            # segments must not remain visible.
+            self._tail_rows.clear()
+            self._tail_complete = True
             return
         while self._tail_rows:
             head = self._valid_sequence(self._tail_rows[0].get("sequence"))
@@ -175,39 +364,104 @@ class EventLog:
             pass
         self._directory_created = True
 
+    def _fsync_directory(self) -> None:
+        if os.name != "posix":
+            return
+        fd = None
+        try:
+            flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+            fd = os.open(self.directory, flags)
+            os.fsync(fd)
+        except OSError:
+            pass
+        finally:
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+
+    @staticmethod
+    def _write_all(fd: int, data: bytes) -> None:
+        offset = 0
+        total = len(data)
+        while offset < total:
+            written = os.write(fd, data[offset:])
+            if not isinstance(written, int) or written <= 0:
+                raise OSError("short write while appending event record")
+            offset += written
+
     def _active_segment(self) -> Path:
         segments = self._segments()
         if not segments:
             return self._segment_path(1)
         return segments[-1]
 
-    def _rotate_if_needed(self, path: Path, next_line_bytes: int) -> Path:
-        try:
-            size = path.stat().st_size if path.exists() else 0
-        except OSError:
-            size = 0
-        if size == 0 or size + next_line_bytes <= self.max_bytes:
-            return path
+    def _next_segment_path(self) -> Path:
         segments = self._segments()
         if segments:
-            last_index = int(segments[-1].stem.split("-")[1])
+            try:
+                last_index = int(segments[-1].stem.split("-")[1])
+            except (IndexError, ValueError):
+                last_index = 0
         else:
             last_index = 0
-        new_path = self._segment_path(last_index + 1)
-        # Enforce file count bound before writing the new segment.
-        all_paths = segments + [new_path]
-        rotated_out = False
-        while len(all_paths) > self.max_files:
-            oldest = all_paths.pop(0)
+        return self._segment_path(last_index + 1)
+
+    def _repair_or_rotate_tail(self, active: Path) -> bool:
+        """Handle an incomplete/corrupt trailing line before append.
+
+        Returns True when the caller must write the new event into a fresh
+        segment because the active segment ends in a complete corrupt line.
+        """
+        if not active.exists():
+            return False
+        info = self._last_line_info(active)
+        state = info.get("state")
+        if state == "partial":
+            truncate_to = int(info.get("truncate_to") or 0)
+            partial_bytes = int(info.get("partial_bytes") or 0)
+            fd = os.open(active, os.O_RDWR)
             try:
-                oldest.unlink()
-                rotated_out = True
-            except OSError:
-                pass
-        if rotated_out:
-            self._tail_complete = False
-            self._prune_tail_cache_to_retained()
-        return new_path
+                os.ftruncate(fd, truncate_to)
+                if self.fsync:
+                    os.fsync(fd)
+            finally:
+                os.close(fd)
+            self._recovery_report["corruption_detected"] = True
+            self._recovery_report["truncated_tail_repaired"] = True
+            self._recovery_report["truncated_tail_bytes"] += partial_bytes
+            self._recovery_report["truncation_count"] += 1
+            self._recovery_report["last_recovery_action"] = (
+                "truncated_incomplete_tail")
+            self._recovery_report["pending_tail_corruption"] = False
+            self._recovery_report["pending_tail_kind"] = None
+            self._recovery_report["pending_tail_bytes"] = 0
+            # Truncating a partial tail can reveal a complete corrupt line
+            # immediately before it; inspect again so the new event is never
+            # concatenated onto corrupt evidence.
+            return self._repair_or_rotate_tail(active)
+        if state == "corrupt_complete":
+            if not (self._recovery_report.get("pending_tail_corruption") and
+                    self._recovery_report.get("pending_tail_kind") ==
+                    "corrupt_complete"):
+                self._recovery_report["skipped_corrupt_lines"] += 1
+                self._recovery_report["skipped_corrupt_bytes"] += int(
+                    info.get("line_bytes") or 0)
+            self._recovery_report["corruption_detected"] = True
+            self._recovery_report["corrupt_tail_segment_rotated"] = True
+            self._recovery_report["corrupt_tail_new_segments"] += 1
+            self._recovery_report["last_recovery_action"] = (
+                "new_segment_after_corrupt_tail")
+            self._recovery_report["pending_tail_corruption"] = False
+            self._recovery_report["pending_tail_kind"] = None
+            self._recovery_report["pending_tail_bytes"] = 0
+            return True
+        if state in ("clean", "empty"):
+            self._recovery_report["pending_tail_corruption"] = False
+            self._recovery_report["pending_tail_kind"] = None
+            self._recovery_report["pending_tail_bytes"] = 0
+        return False
 
     def append(self, event: str, *, severity: str = "info",
                details: Mapping[str, Any] | None = None) -> dict[str, Any]:
@@ -241,19 +495,94 @@ class EventLog:
                 line = json.dumps(record, sort_keys=True, separators=(",", ":"),
                                   ensure_ascii=True) + "\n"
                 encoded = line.encode("utf-8")
-            path = self._active_segment()
-            path = self._rotate_if_needed(path, len(encoded))
-            fd = os.open(path, os.O_CREAT | os.O_APPEND | os.O_WRONLY, 0o600)
+            active = self._active_segment()
+            force_new_segment = self._repair_or_rotate_tail(active)
+            if force_new_segment:
+                path = self._next_segment_path()
+            else:
+                try:
+                    size = active.stat().st_size if active.exists() else 0
+                except OSError:
+                    size = 0
+                if size == 0 or size + len(encoded) <= self.max_bytes:
+                    path = active
+                else:
+                    path = self._next_segment_path()
+            created = not path.exists()
+            original_size = None
+            if not created:
+                try:
+                    original_size = path.stat().st_size
+                except OSError:
+                    original_size = None
+            fd = None
             try:
-                os.write(fd, encoded)
+                if created:
+                    fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY,
+                                 0o600)
+                else:
+                    fd = os.open(path, os.O_WRONLY | os.O_APPEND)
+                self._write_all(fd, encoded)
                 if self.fsync:
                     os.fsync(fd)
+            except BaseException:
+                if fd is not None:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+                    fd = None
+                if created:
+                    try:
+                        path.unlink()
+                    except OSError:
+                        pass
+                elif original_size is not None:
+                    # Roll back only the bytes belonging to this failed append;
+                    # older evidence in the segment is preserved.
+                    rollback_fd = None
+                    try:
+                        rollback_fd = os.open(path, os.O_RDWR)
+                        os.ftruncate(rollback_fd, original_size)
+                        if self.fsync:
+                            os.fsync(rollback_fd)
+                    except OSError:
+                        pass
+                    finally:
+                        if rollback_fd is not None:
+                            try:
+                                os.close(rollback_fd)
+                            except OSError:
+                                pass
+                raise
             finally:
-                os.close(fd)
+                if fd is not None:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
             try:
                 path.chmod(0o600)
             except OSError:
                 pass
+            if created:
+                self._recovery_report["new_segments_created"] += 1
+                self._fsync_directory()
+            # Rotation deletion happens only after the new event is written
+            # and fsynced, so a failed write can never remove old evidence.
+            rotated_out = 0
+            segments_after = self._segments()
+            while len(segments_after) > self.max_files:
+                oldest = segments_after.pop(0)
+                try:
+                    oldest.unlink()
+                    rotated_out += 1
+                except OSError:
+                    pass
+            if rotated_out:
+                self._recovery_report["rotated_out_segments"] += rotated_out
+                self._tail_complete = False
+                self._prune_tail_cache_to_retained()
             self._sequence = next_sequence
             self._last_hash = record["hash"]
             # Store an isolated copy so callers mutating the returned record
@@ -323,27 +652,30 @@ class EventLog:
             rows: deque[dict[str, Any]] | list[dict[str, Any]] = []
         else:
             rows = deque(maxlen=limit)
+        last_sequence: int | None = None
         for path in self._segments():
             try:
-                with path.open("r", encoding="utf-8") as stream:
-                    lines = stream.read().splitlines()
+                data = path.read_bytes()
             except OSError:
                 continue
-            for line in lines:
-                if not line:
+            for raw in data.split(b"\n"):
+                if not raw:
                     continue
-                try:
-                    row = json.loads(line)
-                except ValueError:
-                    continue
-                if not isinstance(row, dict):
+                row = self._parse_row_line(raw)
+                if row is None:
                     continue
                 sequence = row.get("sequence")
-                if isinstance(sequence, int) and not isinstance(sequence, bool):
-                    if after_sequence is not None and sequence <= after_sequence:
-                        continue
-                    if before_sequence is not None and sequence >= before_sequence:
-                        continue
+                if not isinstance(sequence, int) or isinstance(sequence, bool):
+                    continue
+                if last_sequence is not None and sequence <= last_sequence:
+                    # Ignore duplicate/out-of-order forged lines so segment
+                    # reads preserve strict sequence monotonicity.
+                    continue
+                last_sequence = sequence
+                if after_sequence is not None and sequence <= after_sequence:
+                    continue
+                if before_sequence is not None and sequence >= before_sequence:
+                    continue
                 if earliest_page:
                     rows.append(row)
                     if len(rows) >= limit:
@@ -411,3 +743,19 @@ class EventLog:
     def sequence(self) -> int:
         with self._lock:
             return self._sequence
+
+    @property
+    def recovery_report(self) -> dict[str, Any]:
+        """Explicit corruption/repair status for crash-tail recovery."""
+        with self._lock:
+            return copy.deepcopy(self._recovery_report)
+
+    @property
+    def recovery_status(self) -> dict[str, Any]:
+        """Alias for :attr:`recovery_report`."""
+        return self.recovery_report
+
+    @property
+    def corruption_report(self) -> dict[str, Any]:
+        """Alias for :attr:`recovery_report`."""
+        return self.recovery_report

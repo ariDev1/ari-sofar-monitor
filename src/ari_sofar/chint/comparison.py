@@ -13,6 +13,9 @@ from pathlib import Path
 import sqlite3
 
 from ari_sofar.calculations import integrate_signed_energy
+from ari_sofar.storage_support import (
+    ReadOnlySqliteUnavailable, open_sqlite_readonly,
+)
 
 from .catalogue import MeterCatalogue
 from .read import MeterReadQueries
@@ -113,9 +116,12 @@ def _stats(values):
 def _open_inverter(path):
     if not path or not Path(path).is_file():
         return None
-    db = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=10)
-    db.row_factory = sqlite3.Row
-    return db
+    try:
+        return open_sqlite_readonly(
+            Path(path), timeout=10, row_factory=sqlite3.Row,
+            busy_timeout_ms=10000)
+    except (ReadOnlySqliteUnavailable, OSError, sqlite3.Error):
+        return None
 
 
 def _inverter_samples(db, device_id, channel, start, end):

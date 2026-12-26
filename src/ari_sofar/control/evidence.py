@@ -10,6 +10,10 @@ from pathlib import Path
 import sqlite3
 from typing import Any
 
+from ari_sofar.storage_support import (
+    ReadOnlySqliteUnavailable, open_sqlite_readonly,
+)
+
 
 def _latest_auxiliary(db, device_id: str, parameter_ids: tuple[str, ...]
                       ) -> dict[str, dict[str, Any]]:
@@ -282,14 +286,21 @@ def read_persisted_control_evidence(database: str | Path, device_id: str
     if not path.is_file():
         return {"capability_evidence": {}, "configuration_readback": {},
                 "provenance": {"database_available": False}}
-    uri = path.resolve().as_uri() + "?mode=ro"
     parameter_ids = tuple(dict.fromkeys((
         *_RECORD_PARAMETER_IDS,
         *(name for _key, field_id, block_names in _FIELD_SPECS
           for name in (field_id, *block_names)),
     )))
-    db = sqlite3.connect(uri, uri=True, timeout=10)
-    db.execute("PRAGMA query_only=ON")
+    try:
+        db = open_sqlite_readonly(path, timeout=10, busy_timeout_ms=10000)
+    except ReadOnlySqliteUnavailable as exc:
+        return {"capability_evidence": {}, "configuration_readback": {},
+                "provenance": {
+                    "database_available": False,
+                    "read_only": True,
+                    "unavailable_reason": exc.reason,
+                    "error": str(exc),
+                }}
     try:
         latest_rows = {}
         for parameter_id in parameter_ids:

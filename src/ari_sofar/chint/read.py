@@ -5,6 +5,9 @@ import json
 from pathlib import Path
 import sqlite3
 
+from ari_sofar.storage_support import (
+    ReadOnlySqliteUnavailable, open_sqlite_readonly,
+)
 from .catalogue import MeterCatalogue
 from .decoder import calculated_rms_quantities, pq_vector_diagnostics
 
@@ -12,6 +15,7 @@ from .decoder import calculated_rms_quantities, pq_vector_diagnostics
 class MeterReadQueries:
     def __init__(self, path: str | Path | None):
         self.path = str(path) if path else None
+        self.last_unavailable_reason: str | None = None
 
     @property
     def available(self) -> bool:
@@ -22,9 +26,19 @@ class MeterReadQueries:
         if not self.path or not Path(self.path).is_file():
             yield None
             return
-        db = sqlite3.connect(f"file:{self.path}?mode=ro", uri=True, timeout=10)
-        db.row_factory = sqlite3.Row
-        db.execute("PRAGMA query_only=ON")
+        try:
+            db = open_sqlite_readonly(
+                Path(self.path), timeout=10, row_factory=sqlite3.Row,
+                busy_timeout_ms=10000)
+        except ReadOnlySqliteUnavailable:
+            self.last_unavailable_reason = "wal_database_shm_sidecar_absent"
+            yield None
+            return
+        except (OSError, sqlite3.Error):
+            self.last_unavailable_reason = "meter_database_read_failed"
+            yield None
+            return
+        self.last_unavailable_reason = None
         try:
             yield db
         finally:
@@ -204,7 +218,9 @@ class MeterReadQueries:
             if db is None:
                 return {"sessions": 0, "observations": 0, "frames": 0,
                         "exchanges": 0, "latest_session": None,
-                        "latest_observation_at": None, "synthetic": False}
+                        "latest_observation_at": None, "synthetic": False,
+                        "available": False,
+                        "unavailable_reason": self.last_unavailable_reason}
             sessions = db.execute("SELECT count(*) FROM capture_sessions WHERE meter_id=?",
                                   (meter_id,)).fetchone()[0]
             observations = db.execute("SELECT count(*), max(observed_at) FROM observations "

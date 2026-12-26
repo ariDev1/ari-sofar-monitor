@@ -22,6 +22,9 @@ import time
 import uuid
 from typing import Any, Callable, Iterable, Mapping
 
+from ..storage_support import (
+    ReadOnlySqliteUnavailable, open_sqlite_readonly,
+)
 from ..energy_accounting import (
     CHANNEL_ENERGY_COUNTERS, DIRECTIONAL_DEFINITION, INTERVAL_SEMANTICS,
     SOURCE_CONVENTIONS, directional_metadata, segment_directional_energy_wh,
@@ -2352,9 +2355,9 @@ class SummaryStore:
         if cursor_id is not None:
             if cursor_bucket is None:
                 try:
-                    db_cursor = sqlite3.connect(
-                        self.path.resolve().as_uri() + "?mode=ro",
-                        uri=True, timeout=5)
+                    db_cursor = open_sqlite_readonly(
+                        self.path, timeout=5, busy_timeout_ms=5000,
+                        allow_clean_closed_immutable=False)
                     try:
                         found = db_cursor.execute(
                             """SELECT bucket_start FROM summary_rows
@@ -2364,7 +2367,7 @@ class SummaryStore:
                         db_cursor.close()
                     if found is not None:
                         cursor_bucket = found[0]
-                except sqlite3.Error:
+                except (ReadOnlySqliteUnavailable, sqlite3.Error):
                     cursor_bucket = None
             if cursor_bucket is not None:
                 clause += (" AND (bucket_start>? OR (bucket_start=? "
@@ -2377,14 +2380,19 @@ class SummaryStore:
             ORDER BY bucket_start, summary_id LIMIT ?"""
         params.append(limit + 1)
         query_error = None
+        unavailable_reason = None
         try:
-            db = sqlite3.connect(self.path.resolve().as_uri() + "?mode=ro",
-                                 uri=True, timeout=5)
-            db.row_factory = sqlite3.Row
+            db = open_sqlite_readonly(
+                self.path, timeout=5, row_factory=sqlite3.Row,
+                busy_timeout_ms=5000, allow_clean_closed_immutable=False)
             try:
                 rows = db.execute(sql, params).fetchall()
             finally:
                 db.close()
+        except ReadOnlySqliteUnavailable as exc:
+            rows = []
+            unavailable_reason = exc.reason
+            query_error = f"{exc.reason}: {exc}"
         except sqlite3.Error as exc:
             rows = []
             query_error = f"{type(exc).__name__}: {exc}"
@@ -2471,12 +2479,16 @@ class SummaryStore:
                 if has_more and last_sample else None),
             "resolution": resolution,
             "query_error": query_error,
+            "available": query_error is None,
+            "unavailable_reason": unavailable_reason,
         }
 
     def status(self) -> dict[str, Any]:
+        unavailable_reason = None
         try:
-            db = sqlite3.connect(self.path.resolve().as_uri() + "?mode=ro",
-                                 uri=True, timeout=5)
+            db = open_sqlite_readonly(
+                self.path, timeout=5, busy_timeout_ms=5000,
+                allow_clean_closed_immutable=False)
             try:
                 counts = {res: db.execute(
                     """SELECT COUNT(*) FROM summary_rows WHERE resolution=?""",
@@ -2486,9 +2498,15 @@ class SummaryStore:
                 ).fetchone()
             finally:
                 db.close()
+        except ReadOnlySqliteUnavailable as exc:
+            counts = {"minute": 0, "hour": 0, "day": 0}
+            bounds = (None, None)
+            unavailable_reason = exc.reason
+            self._last_error = f"{exc.reason}: {exc}"
         except sqlite3.Error as exc:
             counts = {"minute": 0, "hour": 0, "day": 0}
             bounds = (None, None)
+            unavailable_reason = "sqlite_read_only_inspection_failed"
             self._last_error = f"{type(exc).__name__}: {exc}"
         total = 0
         for suffix in ("", "-wal", "-shm"):
@@ -2510,6 +2528,8 @@ class SummaryStore:
             "hour_retention_days": self.hour_retention_days,
             "day_retention_days": self.day_retention_days,
             "last_error": self._last_error,
+            "available": unavailable_reason is None,
+            "unavailable_reason": unavailable_reason,
         }
 
     def close(self) -> None:
@@ -2778,22 +2798,53 @@ class SessionManager:
             WHERE {' AND '.join(where)}
             ORDER BY recorded_at, measurement_id LIMIT ?"""
         params.append(limit + 1)
-        db = sqlite3.connect(path.resolve().as_uri() + "?mode=ro",
-                             uri=True, timeout=5)
-        db.row_factory = sqlite3.Row
+        unavailable_reason = None
+        query_error = None
         try:
-            rows = db.execute(sql, params).fetchall()
-            block_ids = {row["block_id"] for row in rows}
-            blocks = {}
-            if block_ids:
-                placeholders = ",".join("?" for _ in block_ids)
-                for block in db.execute(
-                        f"SELECT block_id,block_name,raw_words_json,request_started_at,"
-                        f"response_received_at FROM recording_blocks WHERE block_id IN ({placeholders})",
-                        tuple(block_ids)):
-                    blocks[block["block_id"]] = dict(block)
-        finally:
-            db.close()
+            db = open_sqlite_readonly(
+                path, timeout=5, row_factory=sqlite3.Row,
+                busy_timeout_ms=5000, allow_clean_closed_immutable=False)
+            try:
+                rows = db.execute(sql, params).fetchall()
+                block_ids = {row["block_id"] for row in rows}
+                blocks = {}
+                if block_ids:
+                    placeholders = ",".join("?" for _ in block_ids)
+                    for block in db.execute(
+                            f"SELECT block_id,block_name,raw_words_json,request_started_at,"
+                            f"response_received_at FROM recording_blocks WHERE block_id IN ({placeholders})",
+                            tuple(block_ids)):
+                        blocks[block["block_id"]] = dict(block)
+            finally:
+                db.close()
+        except ReadOnlySqliteUnavailable as exc:
+            unavailable_reason = exc.reason
+            query_error = f"{exc.reason}: {exc}"
+            return {
+                "contract": HISTORY_CONTRACT, "read_only": True,
+                "physical_write_capability": False,
+                "device_id": self.device_id, "enabled": True,
+                "start": _iso(start_dt), "end": _iso(end_dt),
+                "channels": channel_list, "limit": limit, "after": after,
+                "next_after": None, "has_more": False, "count": 0,
+                "samples": [], "session_id": session_id,
+                "available": False, "unavailable_reason": unavailable_reason,
+                "query_error": query_error,
+            }
+        except sqlite3.Error as exc:
+            unavailable_reason = "recording_session_read_failed"
+            query_error = f"{type(exc).__name__}: {exc}"
+            return {
+                "contract": HISTORY_CONTRACT, "read_only": True,
+                "physical_write_capability": False,
+                "device_id": self.device_id, "enabled": True,
+                "start": _iso(start_dt), "end": _iso(end_dt),
+                "channels": channel_list, "limit": limit, "after": after,
+                "next_after": None, "has_more": False, "count": 0,
+                "samples": [], "session_id": session_id,
+                "available": False, "unavailable_reason": unavailable_reason,
+                "query_error": query_error,
+            }
         page = rows[:limit]
         samples = []
         for row in page:
@@ -2831,6 +2882,7 @@ class SessionManager:
             "next_after": samples[-1]["measurement_id"] if has_more and samples else None,
             "has_more": has_more, "count": len(samples), "samples": samples,
             "session_id": session_id,
+            "available": True, "unavailable_reason": None,
         }
 
 

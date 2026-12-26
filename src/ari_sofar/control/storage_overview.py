@@ -16,6 +16,11 @@ import threading
 import time
 from typing import Any, Mapping
 
+from ..storage_support import (
+    ReadOnlySqliteUnavailable as _StorageReadOnlyInspectionUnavailable,
+    open_sqlite_readonly as _shared_open_sqlite_readonly,
+    sqlite_header_is_wal as _sqlite_header_is_wal,
+)
 from .storage_support import (
     DEFAULT_SYSTEM_LOG_MAX_SIZE_MB, control_audit_path as _audit_path,
     now_iso as _now_iso, storage_file_usage,
@@ -36,44 +41,17 @@ _storage_observations: OrderedDict[
 ] = OrderedDict()
 
 
-def _sqlite_header_is_wal(path: Path) -> bool:
-    try:
-        with path.open("rb") as stream:
-            header = stream.read(20)
-    except OSError:
-        return False
-    return len(header) >= 20 and header[18] == 2 and header[19] == 2
-
-
-class _StorageReadOnlyInspectionUnavailable(Exception):
-    """Raised when safe no-side-effect read-only inspection is not possible."""
-
-
 def _open_storage_sqlite_readonly(path: Path) -> sqlite3.Connection:
     """Open an existing SQLite file read-only without creating sidecars.
 
-    A WAL header does not imply immutability: another process may be actively
-    writing the database or have removed/not yet created the SHM sidecar.
-    Opening a WAL database read-only without its SHM sidecar can create the
-    sidecar, and immutable-mode reads are unsafe for databases that may be
-    modified. In that case no SQLite connection is opened; callers report sizes
-    from stat() and mark occupancy temporarily unavailable.
+    Delegates to the shared storage_support guard: a WAL header without a
+    present ``-shm`` sidecar is refused before any SQLite connection is opened,
+    so callers can report sizes from stat() and mark occupancy temporarily
+    unavailable without filesystem side effects.
     """
-    shm = Path(str(path) + "-shm")
-    if _sqlite_header_is_wal(path) and not shm.is_file():
-        raise _StorageReadOnlyInspectionUnavailable(
-            "wal_database_shm_sidecar_absent")
-    uri = path.resolve().as_uri()
-    separator = "&" if "?" in uri else "?"
-    uri = f"{uri}{separator}mode=ro"
-    db = sqlite3.connect(uri, uri=True, timeout=5, check_same_thread=False)
-    try:
-        db.execute("PRAGMA query_only=ON")
-        db.execute("PRAGMA busy_timeout=2000")
-    except sqlite3.Error:
-        db.close()
-        raise
-    return db
+    return _shared_open_sqlite_readonly(
+        path, timeout=5, check_same_thread=False, busy_timeout_ms=2000,
+        allow_clean_closed_immutable=False)
 
 
 def _empty_storage_entry() -> dict[str, Any]:
@@ -607,6 +585,44 @@ def storage_overview(runtime, *, now_monotonic: float | None = None,
         }
     logical_generation = _logical_generation_unavailable()
 
+    storage_warnings: list[str] = []
+    available = filesystem.get("available_bytes")
+    filesystem_total = filesystem.get("total_bytes")
+    if available is not None and (
+            available < 1024 ** 3 or
+            (filesystem_total and filesystem_total > 0 and
+             available / filesystem_total < 0.05)):
+        storage_warnings.append(
+            "Available disk space is critically low; use an external or "
+            "alternate backup destination with sufficient free space and "
+            "perform operator-approved offline maintenance/compaction on a "
+            "verified copy; never delete WAL/SHM sidecars manually or run "
+            "automatic VACUUM on the live database.")
+    if (total_reusable is not None and total_occupied is not None and
+            total_reusable > 0 and
+            (total_reusable >= 1024 * 1024 or
+             total_reusable >= 0.20 * max(
+                 1, total_reusable + total_occupied))):
+        storage_warnings.append(
+            "Monitored databases contain substantial reusable SQLite free "
+            "pages; reclaim space only through operator-approved offline "
+            "compaction/rebuild on a verified copy or filesystem with "
+            "sufficient capacity. No automatic VACUUM is performed.")
+    storage_guidance = {
+        "backup_destination": (
+            "Use an external or alternate destination with sufficient free "
+            "space; backup/compaction preflights required space plus a "
+            "reserve and refuses before creating files."),
+        "compaction": (
+            "Reclaim freelist/reusable pages only via operator-approved "
+            "offline compaction/rebuild on a verified copy; full VACUUM is "
+            "never run automatically on a live database."),
+        "wal_safety": (
+            "Never delete -wal/-shm sidecars manually; missing-sidecar "
+            "read-only inspection is reported unavailable without creating "
+            "files."),
+    }
+
     payload: dict[str, Any] = {
         "contract": "storage_overview_v1",
         "read_only": True,
@@ -632,6 +648,8 @@ def storage_overview(runtime, *, now_monotonic: float | None = None,
             "total_bytes": total_all,
         },
         "filesystem": filesystem,
+        "warnings": storage_warnings,
+        "storage_guidance": storage_guidance,
         "physical_growth": combined_growth,
         "logical_generation": logical_generation,
         "physical_growth_per_hour_bytes": combined_growth.get(

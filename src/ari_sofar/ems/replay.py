@@ -10,6 +10,9 @@ from typing import Any
 
 from ..capability import annotate_ac_measurements
 from ..evidence import MEASUREMENT_COLUMNS, _measurement
+from ..storage_support import (
+    ReadOnlySqliteUnavailable, open_sqlite_readonly,
+)
 from .analysis import build_frame
 from .config import EmsConfig, validate_ems_database_separation, validate_ems_devices
 from .models import MeasurementFrame, iso_now, parse_timestamp
@@ -20,10 +23,9 @@ from .strategies import StrategyEngine
 
 
 def _readonly_connect(path: str | Path):
-    uri = Path(path).resolve().as_uri() + "?mode=ro"
-    db = sqlite3.connect(uri, uri=True, timeout=10)
-    db.row_factory = sqlite3.Row
-    return db
+    return open_sqlite_readonly(
+        Path(path), timeout=10, row_factory=sqlite3.Row,
+        busy_timeout_ms=10000)
 
 
 def frames_from_production(readonly_db: Path, device, *, start: str, end: str,
@@ -31,7 +33,10 @@ def frames_from_production(readonly_db: Path, device, *, start: str, end: str,
                            max_frames: int = 10000) -> tuple[list[MeasurementFrame], list[str]]:
     """Build normalized frames from stored cycles without modifying the DB."""
     limitations: list[str] = []
-    db = _readonly_connect(readonly_db)
+    try:
+        db = _readonly_connect(readonly_db)
+    except ReadOnlySqliteUnavailable as exc:
+        return [], [f"production_database_unavailable:{exc.reason}"]
     try:
         rows = db.execute(
             """SELECT * FROM cycles

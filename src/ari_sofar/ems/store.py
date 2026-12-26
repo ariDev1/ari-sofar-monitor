@@ -15,6 +15,7 @@ import uuid
 from typing import Any, Mapping
 import zlib
 
+from ..storage_support import open_sqlite_readonly
 from .models import (MeasurementFrame, SimulationResult, ValidatedDecision,
                      iso_now, parse_timestamp)
 
@@ -192,11 +193,9 @@ class EmsResearchStore:
         if self.readonly:
             if not db_path.is_file():
                 raise FileNotFoundError(self.path)
-            uri = db_path.resolve().as_uri() + "?mode=ro"
-            self.db = sqlite3.connect(uri, uri=True, timeout=10,
-                                      check_same_thread=False)
-            self.db.execute("PRAGMA busy_timeout=10000")
-            self.db.execute("PRAGMA query_only=ON")
+            self.db = open_sqlite_readonly(
+                db_path, timeout=10, check_same_thread=False,
+                busy_timeout_ms=10000)
             row = self.db.execute(
                 "SELECT version FROM ems_schema_info LIMIT 1").fetchone()
             if row is None or row[0] != EMS_SCHEMA_VERSION:

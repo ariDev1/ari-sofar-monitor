@@ -29,6 +29,9 @@ from ari_sofar.ems.simulator import decode_i32, decode_passive_setpoints
 
 from .policy import (BenchCommandPolicy, REVIEWED_BENCH_GROUPS,
                      MAX_GRANT_VALIDITY_S)
+from ari_sofar.storage_support import (
+    ReadOnlySqliteUnavailable, open_sqlite_readonly,
+)
 
 ARI_MODEL = "HYD 10KTL-3PH"
 ARI_FIRMWARE = "V120005"
@@ -643,9 +646,11 @@ def capture_persisted_physical_snapshot(
     path = Path(database)
     if not path.is_file():
         raise PhysicalCommissioningError("Production database is unavailable")
-    uri = path.resolve().as_uri() + "?mode=ro"
-    db = sqlite3.connect(uri, uri=True, timeout=10)
-    db.execute("PRAGMA query_only=ON")
+    try:
+        db = open_sqlite_readonly(path, timeout=10, busy_timeout_ms=10000)
+    except ReadOnlySqliteUnavailable as exc:
+        raise PhysicalCommissioningError(
+            f"Production database read-only access unavailable: {exc}") from exc
     try:
         required = (
             ("passive_timeout_group", 0x1184, 2),

@@ -20,6 +20,14 @@ from .migration_lock import MigrationLockError, migration_ownership
 
 SCHEMA_VERSION = 9
 
+# Explicit bounded WAL/checkpoint policy.  A larger autocheckpoint interval
+# reduces repeated checkpoint rewrites of hot pages while keeping the WAL
+# bounded; journal_size_limit truncates an oversized WAL after checkpointing.
+# Durability remains FULL (WAL frames are synced before commit acknowledgement).
+WAL_AUTOCHECKPOINT_PAGES = 4096
+JOURNAL_SIZE_LIMIT_BYTES = 64 * 1024 * 1024
+WAL_SYNCHRONOUS = "FULL"
+
 _LOGGER = logging.getLogger("ari_sofar.storage")
 
 
@@ -148,9 +156,25 @@ class Store:
         self.defer_additive_indexes = bool(defer_additive_indexes)
         self.pending_additive_indexes: list[str] = []
         self._ephemeral_block_id = 0
+        # auto_vacuum only takes effect for a freshly created store before the
+        # first table is created.  Existing stores keep their current
+        # auto_vacuum setting (legacy stores may still be 0 until an explicit
+        # operator-approved offline compaction/rebuild).
+        try:
+            existing = Path(self.path)
+            fresh_store = not existing.exists() or existing.stat().st_size == 0
+        except OSError:
+            fresh_store = False
         self.db = sqlite3.connect(self.path, timeout=30, check_same_thread=False)
         self.db.execute("PRAGMA busy_timeout=30000")
+        if fresh_store:
+            self.db.execute("PRAGMA auto_vacuum=INCREMENTAL")
         self.db.execute("PRAGMA journal_mode=WAL")
+        self.db.execute(f"PRAGMA synchronous={WAL_SYNCHRONOUS}")
+        self.db.execute(
+            f"PRAGMA wal_autocheckpoint={WAL_AUTOCHECKPOINT_PAGES}")
+        self.db.execute(
+            f"PRAGMA journal_size_limit={JOURNAL_SIZE_LIMIT_BYTES}")
         self.db.execute("PRAGMA foreign_keys=ON")
         self._txn_depth = 0
         self._savepoint_counter = 0
@@ -1080,6 +1104,77 @@ class Store:
             "auxiliary_snapshots_expired": aux_expired,
             "expired_fraction": (expired_cycles / total_cycles) if total_cycles else 0.0,
         }
+
+    def checkpoint_passive(self) -> dict[str, object]:
+        """Run one bounded, non-blocking PASSIVE WAL checkpoint.
+
+        PASSIVE never waits on readers/writers and does not truncate the WAL
+        directly; an oversized WAL is truncated by SQLite's journal_size_limit
+        after checkpointing.  Full VACUUM is never run automatically.
+        """
+        try:
+            row = self.db.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
+        except sqlite3.Error as exc:
+            return {"ok": False, "mode": "PASSIVE",
+                    "error": f"{type(exc).__name__}: {exc}"}
+        if row is None:
+            return {"ok": True, "mode": "PASSIVE", "busy": False,
+                    "log_frames": None, "checkpointed_frames": None}
+        return {
+            "ok": True,
+            "mode": "PASSIVE",
+            "busy": bool(row[0]),
+            "log_frames": int(row[1]) if row[1] is not None else None,
+            "checkpointed_frames": (
+                int(row[2]) if row[2] is not None else None),
+        }
+
+    def incremental_reclaim(self, max_pages: int = 64) -> dict[str, object]:
+        """Reclaim at most ``max_pages`` freelist pages on a fresh/incremental store.
+
+        Only stores configured with ``auto_vacuum=INCREMENTAL`` reclaim pages;
+        legacy ``auto_vacuum=NONE`` stores return a clear skipped result and
+        require explicit operator-approved offline compaction.  This is a
+        bounded non-blocking opportunistic step used after retention cleanup;
+        full VACUUM is never run automatically.
+        """
+        bounded = max(0, int(max_pages))
+        try:
+            auto_vacuum = int(self.db.execute(
+                "PRAGMA auto_vacuum").fetchone()[0] or 0)
+            if auto_vacuum != 2:
+                return {"ok": True, "skipped": "auto_vacuum_not_incremental",
+                        "auto_vacuum": auto_vacuum, "reclaimed_pages": 0,
+                        "freelist_before": None, "freelist_after": None}
+            if bounded <= 0:
+                return {"ok": True, "skipped": "max_pages_zero",
+                        "auto_vacuum": auto_vacuum, "reclaimed_pages": 0,
+                        "freelist_before": None, "freelist_after": None}
+            self.db.commit()
+            freelist_before = int(self.db.execute(
+                "PRAGMA freelist_count").fetchone()[0] or 0)
+            self.db.execute(f"PRAGMA incremental_vacuum({bounded})").fetchall()
+            self.db.commit()
+            freelist_after = int(self.db.execute(
+                "PRAGMA freelist_count").fetchone()[0] or 0)
+            return {
+                "ok": True,
+                "skipped": None,
+                "auto_vacuum": auto_vacuum,
+                "max_pages": bounded,
+                "freelist_before": freelist_before,
+                "freelist_after": freelist_after,
+                "reclaimed_pages": max(0, freelist_before - freelist_after),
+            }
+        except sqlite3.Error as exc:
+            try:
+                self.db.rollback()
+            except sqlite3.Error:
+                pass
+            return {"ok": False, "skipped": None, "auto_vacuum": None,
+                    "reclaimed_pages": 0, "freelist_before": None,
+                    "freelist_after": None,
+                    "error": f"{type(exc).__name__}: {exc}"}
 
     def close(self) -> None:
         self.db.close()

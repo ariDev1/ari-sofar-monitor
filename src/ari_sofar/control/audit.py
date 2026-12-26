@@ -12,6 +12,7 @@ import uuid
 
 from ari_sofar.control.models import EXECUTION_CLASSIFICATIONS
 from ari_sofar.ems.models import iso_now
+from ari_sofar.storage_support import open_sqlite_readonly
 
 CONTROL_AUDIT_SCHEMA_VERSION = 1
 _SECRET_KEYS = ("token", "secret", "password", "credential", "authorization_header",
@@ -76,12 +77,9 @@ class ControlAuditStore:
         db_path = Path(path)
         self.read_only = bool(read_only)
         if self.read_only:
-            uri = db_path.resolve().as_uri()
-            separator = "&" if "?" in uri else "?"
-            self.db = sqlite3.connect(f"{uri}{separator}mode=ro", uri=True,
-                                      timeout=30, check_same_thread=False)
-            self.db.execute("PRAGMA busy_timeout=30000")
-            self.db.execute("PRAGMA query_only=ON")
+            self.db = open_sqlite_readonly(
+                db_path, timeout=30, check_same_thread=False,
+                busy_timeout_ms=30000)
             self._lock = threading.RLock()
             return
         if db_path.parent and not db_path.parent.exists():

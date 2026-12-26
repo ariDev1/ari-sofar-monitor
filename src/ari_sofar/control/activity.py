@@ -19,6 +19,7 @@ import sqlite3
 from typing import Any, Iterable, Mapping
 
 from ari_sofar.ems.models import parse_timestamp
+from ari_sofar.storage_support import open_sqlite_readonly
 
 
 ACTIVITY_CONTRACT = "interactive_activity_log_v1"
@@ -1054,10 +1055,9 @@ def operating_state_transitions(
         _STATE_TRANSITION_CACHE.move_to_end(key)
     else:
         try:
-            uri = path.resolve().as_uri()
-            separator = "&" if "?" in uri else "?"
-            db = sqlite3.connect(f"{uri}{separator}mode=ro", uri=True,
-                                 timeout=10, check_same_thread=False)
+            db = open_sqlite_readonly(
+                path, timeout=10, check_same_thread=False,
+                busy_timeout_ms=10000)
         except (OSError, sqlite3.Error):
             return [], False
         try:
@@ -1195,10 +1195,9 @@ def _observed_state_events(queries_path: str | Path | None,
     events: list[dict[str, Any]] = []
     truncated = False
     try:
-        uri = path.resolve().as_uri()
-        separator = "&" if "?" in uri else "?"
-        db = sqlite3.connect(f"{uri}{separator}mode=ro", uri=True,
-                             timeout=10, check_same_thread=False)
+        db = open_sqlite_readonly(
+            path, timeout=10, check_same_thread=False,
+            row_factory=sqlite3.Row, busy_timeout_ms=10000)
     except (OSError, sqlite3.Error):
         return ([], False) if with_status else []
     state_limit = max(1, int(limit))
@@ -1417,10 +1416,9 @@ def _measurement_ranges(queries_path: str | Path | None,
     if not path.is_file():
         return ranges
     try:
-        uri = path.resolve().as_uri()
-        separator = "&" if "?" in uri else "?"
-        db = sqlite3.connect(f"{uri}{separator}mode=ro", uri=True,
-                             timeout=10, check_same_thread=False)
+        db = open_sqlite_readonly(
+            path, timeout=10, check_same_thread=False,
+            busy_timeout_ms=10000)
     except (OSError, sqlite3.Error):
         return ranges
     try:

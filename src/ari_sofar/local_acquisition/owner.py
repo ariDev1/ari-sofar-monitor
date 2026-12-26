@@ -318,7 +318,8 @@ class LocalAcquisitionOwner:
                 config.pcu_dual, clock=self.clock,
                 wall_clock=self.wall_clock,
                 poll_interval_s=config.poll_interval_s,
-                capture_store=self.pcu_dual_capture_store)
+                capture_store=self.pcu_dual_capture_store,
+                audit_event_sink=self._emit_selector_audit_entry)
             # Drain the startup continuity-reset events before any persisted
             # energy counter can be extended after a process restart.
             self._drain_pcu_dual_energy_events()
@@ -1769,6 +1770,59 @@ class LocalAcquisitionOwner:
         except OSError:
             pass
 
+    def _emit_selector_audit_entry(self, entry: Mapping[str, Any]) -> None:
+        """Project one durable selector-audit entry read-only into EventLog.
+
+        The hash-chained selector audit journal is the authoritative physical
+        write/restoration evidence; this event carries its sequence/hash and
+        bounded summary so the System Log local-event projection exposes the
+        same chain without introducing a second operational database.
+        """
+        try:
+            audit_event = str(entry.get("event") or "selector_audit")
+            outcome = str(entry.get("outcome") or "")
+            error = entry.get("error")
+            if audit_event.endswith("failed") or error or \
+                    outcome in ("write_failed", "restoration_failed"):
+                severity = "error"
+            elif audit_event.endswith("result") and \
+                    entry.get("write_acknowledged") is True:
+                severity = "success"
+            else:
+                severity = "info"
+            self._emit("pcu_selector_audit", severity, {
+                "audit_contract": entry.get("contract"),
+                "audit_event": audit_event,
+                "audit_sequence": entry.get("sequence"),
+                "audit_hash": entry.get("hash"),
+                "audit_prev_hash": entry.get("prev_hash"),
+                "audit_source": entry.get("source"),
+                "transaction_id": entry.get("transaction_id"),
+                "action": entry.get("action"),
+                "selector": entry.get("selector"),
+                "outcome": entry.get("outcome"),
+                "write_acknowledged": entry.get("write_acknowledged"),
+                "outcome_unknown": entry.get("outcome_unknown"),
+                "definitely_not_transmitted": entry.get(
+                    "definitely_not_transmitted"),
+                "serial_write_attempted": entry.get(
+                    "serial_write_attempted"),
+                "readback_raw_words": entry.get("readback_raw_words"),
+                "readback_match": entry.get("readback_match"),
+                "stage": entry.get("stage"),
+                "selector_raw_words": entry.get("selector_raw_words"),
+                "selector_matches_original": entry.get(
+                    "selector_matches_original"),
+                "identity_matches_original": entry.get(
+                    "identity_matches_original"),
+                "restoration_required": entry.get("restoration_required"),
+                "restoration_verified": entry.get("restoration_verified"),
+                "error_category": entry.get("error_category"),
+                "error": entry.get("error"),
+            })
+        except Exception:
+            pass
+
     def _fail_pending(self, category: str, message: str) -> None:
         while self._pending:
             pending = self._pending.popleft()
@@ -2139,9 +2193,26 @@ class LocalAcquisitionOwner:
         try:
             scheduler.prepare_action(action)
         except Exception as exc:
-            scheduler.mark_blocked(
-                f"selector_journal_prepare_failed:{type(exc).__name__}: {exc}")
-            error = exc
+            if getattr(exc, "selector_audit_reservation_failed", False) or \
+                    getattr(exc, "category", None) == "selector_audit_unavailable":
+                # The new target write was refused before transmission because
+                # its durable audit reservation failed.  Do not globally block
+                # the scheduler: restoration verification/recovery remains
+                # runnable and the target is never sent unaudited.
+                error = exc
+                self._emit("pcu_selector_audit_reservation_failed", "error", {
+                    "action": action.get("name"),
+                    "request_id": action.get("request_id"),
+                    "error_type": type(exc).__name__,
+                    "error_category": getattr(
+                        exc, "category", "selector_audit_unavailable"),
+                    "physical_write_attempted": False,
+                    "restoration_path_remains_runnable": True,
+                })
+            else:
+                scheduler.mark_blocked(
+                    f"selector_journal_prepare_failed:{type(exc).__name__}: {exc}")
+                error = exc
         if error is None:
             try:
                 if action["operation"] == "fc03_read":

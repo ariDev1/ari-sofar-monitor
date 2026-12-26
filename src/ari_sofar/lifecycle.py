@@ -39,6 +39,7 @@ import uuid
 
 from .config_files import (ConfigInitializationError, STANDARD_CONFIG_FILES,
                            initialize_config_file, provision_owner_only_token)
+from .storage_support import ReadOnlySqliteUnavailable, open_sqlite_readonly
 
 SERVICE_NAME = "ari-sofar-monitor.service"
 TUNNEL_UNIT_DEFAULT = "ari-sofar-tunnel.service"
@@ -1260,14 +1261,24 @@ class Lifecycle:
         if not database.is_file():
             return None
         try:
-            connection = sqlite3.connect(f"file:{database}?mode=ro", uri=True)
+            connection = open_sqlite_readonly(
+                database, timeout=5, busy_timeout_ms=5000)
             try:
                 row = connection.execute(
                     "SELECT version FROM schema_info LIMIT 1").fetchone()
                 return int(row[0]) if row and row[0] is not None else None
             finally:
                 connection.close()
+        except ReadOnlySqliteUnavailable as exc:
+            # Fail closed for deployment/schema guards when an existing
+            # configured database cannot be safely inspected read-only because
+            # its WAL/SHM sidecars are incomplete.
+            raise LifecycleError(
+                "Configured database cannot be inspected read-only: "
+                f"{exc.reason}") from exc
         except (sqlite3.Error, OSError, ValueError):
+            # Existing behavior preserves non-database/placeholder files as
+            # "no readable schema"; sidecar-unavailable explicitly fails shut.
             return None
 
     def _rollback_schema_compatible(self, deployment: dict) -> bool:
@@ -1477,9 +1488,11 @@ class Lifecycle:
         audit_path = paths["audit"]
         sessions = {}
         physical_counts = {}
+        audit_storage_unavailable = None
         if audit_path.is_file():
             try:
-                connection = sqlite3.connect(f"file:{audit_path}?mode=ro", uri=True)
+                connection = open_sqlite_readonly(
+                    audit_path, timeout=5, busy_timeout_ms=5000)
                 try:
                     for row in connection.execute(
                             "SELECT session_id, device_id, status, started_at, finished_at "
@@ -1502,8 +1515,12 @@ class Lifecycle:
                         physical_counts = {}
                 finally:
                     connection.close()
+            except ReadOnlySqliteUnavailable as exc:
+                sessions = {}
+                audit_storage_unavailable = exc.reason
             except sqlite3.Error:
                 sessions = {}
+                audit_storage_unavailable = "sqlite_read_only_inspection_failed"
         captures = []
         candidates = []
         captures_dir = paths["captures_dir"]
@@ -1566,6 +1583,8 @@ class Lifecycle:
             "active_sessions": active_sessions,
             "stale_sessions": stale,
             "unresolved_restorations": unresolved,
+            "audit_storage_available": audit_storage_unavailable is None,
+            "audit_storage_unavailable_reason": audit_storage_unavailable,
         }
 
     def _live_control_state(self, options: ServiceOptions) -> dict:

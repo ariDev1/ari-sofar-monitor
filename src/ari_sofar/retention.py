@@ -16,6 +16,9 @@ from pathlib import Path
 
 from .devices import parse_retention_hours, update_retention_setting
 from .storage import Store
+from .storage_support import (
+    ReadOnlySqliteUnavailable, open_sqlite_readonly,
+)
 
 CLEANUP_INTERVAL_S = 300.0
 CLOCK_JUMP_TOLERANCE_S = 300.0
@@ -122,6 +125,7 @@ def storage_report(database_path, hours: int | None, state: dict | None = None,
             "page_size": None, "page_count": None, "freelist_count": None,
             "journal_mode": None, "auto_vacuum": None,
             "free_disk_bytes": None, "total_disk_bytes": None,
+            "details_status": "ok", "details_reason": None,
         },
         "history": {"oldest_at": None, "newest_at": None,
                     "duration_seconds": None, "devices": []},
@@ -144,9 +148,9 @@ def storage_report(database_path, hours: int | None, state: dict | None = None,
         pass
     if db_path.exists():
         try:
-            connection = sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True,
-                                         timeout=5)
-            connection.row_factory = sqlite3.Row
+            connection = open_sqlite_readonly(
+                db_path, timeout=5, row_factory=sqlite3.Row,
+                busy_timeout_ms=5000, allow_clean_closed_immutable=False)
             try:
                 pragmas = {}
                 for name in ("journal_mode", "page_size", "page_count",
@@ -210,7 +214,19 @@ def storage_report(database_path, hours: int | None, state: dict | None = None,
                               datetime.fromisoformat(oldest)).total_seconds())
             finally:
                 connection.close()
+        except ReadOnlySqliteUnavailable as exc:
+            database = report["database"]
+            database["details_status"] = "unavailable"
+            database["details_reason"] = exc.reason
+            report["notices"].append(
+                f"Storage details unavailable: {exc.reason} "
+                "(WAL-mode database has no -shm sidecar; read-only inspection "
+                "skipped without creating sidecars)")
         except (OSError, sqlite3.Error, ValueError) as exc:
+            database = report["database"]
+            database["details_status"] = "unavailable"
+            database["details_reason"] = getattr(
+                exc, "reason", "sqlite_read_only_inspection_failed")
             report["notices"].append(f"Storage details unavailable: {exc}")
     database = report["database"]
     free = database["free_disk_bytes"]
@@ -220,6 +236,27 @@ def storage_report(database_path, hours: int | None, state: dict | None = None,
         report["warnings"].append(
             "Available disk space is critically low; expired evidence may not be "
             "released before new measurements need space.")
+        report["warnings"].append(
+            "Storage action: choose an external or alternate backup destination "
+            "with sufficient free space for the database plus a reserve; do not "
+            "delete -wal/-shm sidecars manually or auto-VACUUM the live "
+            "database. Schedule operator-approved offline maintenance/compaction "
+            "on a verified copy or after a verified backup.")
+    allocated = database.get("allocated_bytes") or 0
+    reusable = database.get("reusable_bytes") or 0
+    if reusable > 0 and (reusable >= 1024 * 1024 or
+                         (allocated > 0 and reusable / allocated >= 0.20)):
+        report["warnings"].append(
+            "SQLite reusable/freelist pages are substantial; the allocated "
+            "database file will not shrink through retention deletes alone. "
+            "Reclaim space only with operator-approved offline compaction/rebuild "
+            "on a verified copy and suitable free space; no automatic VACUUM is "
+            "performed.")
+    elif reusable > 0:
+        report["notices"].append(
+            "SQLite free pages are reused by new measurements; no automatic "
+            "VACUUM is performed. Operator-approved offline compaction can "
+            "reclaim file space when required.")
     failures = report["cleanup"]["consecutive_failures"] or 0
     if failures >= 3:
         report["warnings"].append(
@@ -235,15 +272,17 @@ def storage_report(database_path, hours: int | None, state: dict | None = None,
     return report
 
 
-def plan_retention(database_path, cutoff: str, *, sample_cycles: int = 200) -> dict:
+def plan_retention(database_path, cutoff: str, *, sample_cycles: int = 200,
+                   allow_clean_closed_immutable: bool = False) -> dict:
     """Read-only estimate for an existing database; never modifies it."""
     parsed = datetime.fromisoformat(cutoff)
     if parsed.tzinfo is None:
         raise ValueError("cutoff must include a UTC offset")
     cutoff = utc_iso(parsed)
     path = Path(database_path).resolve()
-    connection = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=10)
-    connection.execute("PRAGMA query_only=ON")
+    connection = open_sqlite_readonly(
+        path, timeout=10, query_only=True, busy_timeout_ms=10000,
+        allow_clean_closed_immutable=allow_clean_closed_immutable)
     try:
         total_cycles = connection.execute("SELECT COUNT(*) FROM cycles").fetchone()[0]
         expired_cycles = connection.execute(
@@ -440,6 +479,18 @@ class RetentionManager:
                     cutoff, batch_cycles=self.batch_cycles,
                     batch_aux=self.batch_aux, max_batches=self.max_batches,
                     time_budget_s=self.time_budget_s)
+                if not counts.get("error"):
+                    # Bounded/non-blocking tail checkpoint and bounded
+                    # incremental reclaim for fresh/incremental stores; never
+                    # a full VACUUM. Legacy auto_vacuum=NONE stores are skipped.
+                    checkpoint = store.checkpoint_passive()
+                    reclaim = store.incremental_reclaim(64)
+                    if reclaim.get("reclaimed_pages"):
+                        checkpoint = store.checkpoint_passive()
+                    counts["storage_reclaim"] = {
+                        "checkpoint": checkpoint,
+                        "incremental_vacuum": reclaim,
+                    }
             finally:
                 store.close()
             if counts.get("error"):
