@@ -69,6 +69,50 @@ function executionStateInfo(controller) {
   const execution = controller?.execution || {};
   const currentStatus = execution.current_status || {};
   const rawState = currentStatus.state || execution.state || "monitoring";
+  const readiness = execution.optional_operation_readiness || {};
+  const readinessContractValid = readiness.contract === "ems_optional_operation_readiness_v1";
+  const readinessBlockersValid = Array.isArray(readiness.blockers) &&
+    readiness.blockers.length === 0;
+  const authorization = execution.authorization || {};
+  const ownership = execution.ownership || {};
+  const supervision = readiness.supervision || {};
+  const supervisionOk = supervision.healthy === true && supervision.fresh === true;
+  const generationOk = Number.isInteger(readiness.generation) &&
+    readiness.generation >= 0;
+  const regulationConfirmed = Boolean(
+    rawState === "active_regulation" &&
+    execution.active_regulation === true &&
+    execution.regulation_confirmed === true &&
+    execution.restoration_required === true &&
+    execution.recovery_required !== true &&
+    execution.restoration_failed !== true &&
+    authorization.valid === true &&
+    ownership.held === true &&
+    ownership.mode === "autonomous_control" &&
+    typeof ownership.owner_id === "string" &&
+    ownership.owner_id.trim().length > 0 &&
+    readinessContractValid &&
+    readiness.ready === true &&
+    readinessBlockersValid &&
+    readiness.regulation_confirmed === true &&
+    readiness.active_regulation === true &&
+    readiness.state === "active_regulation" &&
+    readiness.authorization_valid === true &&
+    readiness.ownership_held === true &&
+    readiness.ownership_mode === "autonomous_control" &&
+    typeof readiness.owner_id === "string" &&
+    readiness.owner_id.trim().length > 0 &&
+    readiness.owner_id === ownership.owner_id &&
+    generationOk &&
+    readiness.recovery_obligation_present === false &&
+    readiness.restoration_failed === false &&
+    readiness.normal_restoration_obligation_present === true &&
+    supervisionOk &&
+    typeof readiness.last_successful_supervision_at === "string" &&
+    readiness.last_successful_supervision_at.trim().length > 0);
+  const activeUnconfirmed = rawState === "active_regulation" && !regulationConfirmed;
+  const readinessBlockers = Array.isArray(readiness.blockers)
+    ? readiness.blockers.map(item => String(item)) : [];
   const labels = {
     monitoring: "Monitoring",
     starting: "Starting",
@@ -89,11 +133,21 @@ function executionStateInfo(controller) {
     ["paused", "manual_ownership"].includes(rawState) ? "warning" :
     ["recovering", "communication_lost", "fault", "recovery_required",
       "blocked"].includes(rawState) ? "danger" : "warning";
+  let label = currentStatus.state_label || execution.state_label ||
+    labels[rawState] || rawState;
+  let tone = currentStatus.tone || fallbackTone;
+  if (activeUnconfirmed) {
+    label = "Active regulation unconfirmed";
+    tone = execution.recovery_required || execution.restoration_failed
+      ? "danger" : "warning";
+  }
   return {
     state: rawState,
-    label: currentStatus.state_label || execution.state_label ||
-      labels[rawState] || rawState,
-    tone: currentStatus.tone || fallbackTone,
+    label,
+    tone,
+    regulationConfirmed,
+    activeUnconfirmed,
+    readinessBlockers,
     historicalOnly: Boolean(currentStatus.historical_only),
     historicalState: currentStatus.historical_state || execution.state,
     historicalReason: currentStatus.historical_reason || execution.reason,
@@ -295,10 +349,17 @@ function renderSummary() {
       `(age ${fmtValue(publication?.age_s, "s")} / max ${fmtValue(publication?.max_age_s, "s")}) · ` +
       "mutating controls disabled · emergency Stop & Restore remains available with live controller validation";
   } else if (state.online === true && controller) {
-    if (executionInfo.state === "active_regulation") {
+    if (executionInfo.regulationConfirmed) {
       summary = `Active regulation${profile ? ` · ${profile}` : ""} · ${overall === "matches" ? "matches" : overall}`;
       heading = `EMS Controller · ${executionInfo.label}${executionInfo.supervised ? " · supervised" : ""}`;
       sub = `${executionInfo.supervised ? "Supervised commissioning" : "Autonomous Fixed Passive"} active${profile ? ` · ${profile}` : ""} · autonomous control ownership · ${overall === "matches" ? "matches stored reference" : `stored reference ${overall}`}`;
+    } else if (executionInfo.activeUnconfirmed) {
+      summary = `Active regulation NOT confirmed${profile ? ` · ${profile}` : ""} · ${overall === "matches" ? "matches" : overall}`;
+      heading = `EMS Controller · ${executionInfo.label}${executionInfo.supervised ? " · supervised" : ""}`;
+      const blockers = executionInfo.readinessBlockers.length
+        ? ` · blockers: ${executionInfo.readinessBlockers.join(", ")}`
+        : " · optional operation readiness unavailable";
+      sub = `Persisted active state is unconfirmed/fail-closed${blockers} · mutating controls require fresh controller validation`;
     } else if (executionInfo.historicalOnly) {
       summary = `${executionInfo.label} · previous attempt historical`;
       heading = `EMS Controller · ${executionInfo.label}${executionInfo.supervised ? " · supervised" : ""}`;
@@ -552,7 +613,8 @@ function renderPanel() {
   const executionInfo = executionStateInfo(controller);
   const execution = executionInfo.execution;
   const supervised = executionInfo.supervised;
-  const activeRegulation = executionInfo.state === "active_regulation";
+  const rawActiveRegulation = executionInfo.state === "active_regulation";
+  const activeRegulation = executionInfo.regulationConfirmed;
   const heroTone = linkTimeout
     ? (status.persistent_timeout ? "danger" : "warning")
     : (executionInfo.configured ? executionInfo.tone :
@@ -569,6 +631,12 @@ function renderPanel() {
     className: `ems-state-badge ${executionInfo.tone}`,
     id: "ems-execution-state",
     title: `Current status: ${executionInfo.state}` +
+      (executionInfo.activeUnconfirmed
+        ? ` · regulation_confirmed=${execution.regulation_confirmed === true}` +
+          ` · optional readiness ${executionInfo.readinessBlockers.length
+            ? executionInfo.readinessBlockers.join(", ")
+            : "unavailable/mismatch"}`
+        : "") +
       (executionInfo.historicalOnly
         ? ` · persisted historical state ${executionInfo.historicalState} (${executionInfo.historicalReason || "historical"})`
         : ""),
@@ -583,7 +651,11 @@ function renderPanel() {
     ? (currentReady
       ? "Ready · previous supervised attempt is historical (failed before physical transmission; no active restoration/unresolved write) · fresh preflight passed"
       : "Blocked · previous supervised attempt is historical · current preflight has blockers")
-    : executionInfo.state === "active_regulation"
+    : executionInfo.activeUnconfirmed
+      ? `Active regulation NOT confirmed · optional readiness fail-closed${executionInfo.readinessBlockers.length
+        ? ` · blockers: ${executionInfo.readinessBlockers.join(", ")}`
+        : ""} · fresh live validation required`
+    : executionInfo.regulationConfirmed
       ? (supervised
         ? "Supervised commissioning active · operator supervision required · single bounded attempt · manual Stop & Restore required"
         : "Autonomous Fixed Passive active · change-only writes · fresh readback verified")
@@ -698,7 +770,7 @@ function renderPanel() {
     if (panel?.hidden) document.getElementById("control-open")?.click();
     window.dispatchEvent(new CustomEvent("ari:ems-transfer-open"));
   });
-  if (!activeRegulation) {
+  if (!rawActiveRegulation) {
     actions.append(
       actionButton("start", supervised ? "Start Supervised EMS" : "Start EMS",
         "ems-start-ems", {
@@ -772,7 +844,20 @@ function renderPanel() {
     ? startReadiness.blockers
     : (Array.isArray(execution.actions?.start?.blockers)
       ? execution.actions.start.blockers : []);
-  if (execution.enabled && !activeRegulation && currentBlockers.length) {
+  if (executionInfo.activeUnconfirmed) {
+    const readinessBox = el("div", {
+      className: "ems-inline-warning", id: "ems-regulation-unconfirmed",
+    });
+    readinessBox.append(el("strong", {},
+      "Active regulation NOT confirmed — optional operation readiness fail-closed"));
+    readinessBox.textContent += " · " + (executionInfo.readinessBlockers.length
+      ? `blockers: ${executionInfo.readinessBlockers.join(", ")}`
+      : "optional_operation_readiness unavailable or inconsistent");
+    readinessBox.title =
+      "Persisted active_regulation is not sufficient; regulation_confirmed and fresh ems_optional_operation_readiness_v1 are required for confirmed active status.";
+    host.append(readinessBox);
+  }
+  if (execution.enabled && !rawActiveRegulation && currentBlockers.length) {
     const blockerBox = el("div", {
       className: "ems-inline-warning", id: "ems-start-blockers",
     });
@@ -991,7 +1076,7 @@ function renderPanel() {
         : "released/not held"} · manual control ${ownershipInfo.mode === "manual" ? "active" : "inactive"}`,
       `Status publication: ${publication?.source || "—"} · evaluated ${fmtTime(publication?.evaluated_at)} · age ${fmtValue(publication?.age_s, "s")} / max ${fmtValue(publication?.max_age_s, "s")} · ${publication?.fresh === true ? "fresh" : "stale"}${publication?.stale_reason ? ` (${publication.stale_reason})` : ""}`,
       `Local acquisition lease: ${snapshot.ownership?.lease?.mode || "—"} · owner ${snapshot.ownership?.lease?.owner_id || "—"} · read-only acquisition ${snapshot.ownership?.local_acquisition_allowed === false ? "paused" : "continues"} · manual pause ${snapshot.ownership?.local_acquisition_paused_for_manual ? "yes" : "no"}`,
-      ...(activeRegulation
+      ...(rawActiveRegulation || activeRegulation
         ? [`Start restrictions during active regulation (expected): ${
             (execution.actions?.start?.blockers?.length
               ? execution.actions.start.blockers

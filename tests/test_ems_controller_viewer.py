@@ -1249,3 +1249,90 @@ network_timeout_s = 4.0
         api.stop()
         controller.close()
         owner.close()
+
+
+def test_ems_panel_requires_confirmed_readiness_not_raw_active_state():
+    """Phase 8.2A consumer check: raw active_regulation is not confirmed active."""
+    import shutil
+    import subprocess
+
+    node = shutil.which("node")
+    assert node, "Node.js is required to validate the frontend"
+    js_path = (Path(__file__).parents[1] /
+               "src/ari_sofar/web/frontend/js/ems-controller.js")
+    source = js_path.read_text(encoding="utf-8")
+    start = source.index("function executionStateInfo(")
+    end = source.index("function publicationFor(")
+    function_source = source[start:end]
+    script = f"""
+{function_source}
+import assert from "node:assert/strict";
+const active = {{
+  state: "active_regulation",
+  active_regulation: true,
+  regulation_confirmed: true,
+  recovery_required: false,
+  restoration_required: true,
+  restoration_failed: false,
+  authorization: {{valid: true}},
+  ownership: {{held: true, mode: "autonomous_control",
+               owner_id: "ems-autonomous:inverter_home:1"}},
+  optional_operation_readiness: {{
+    contract: "ems_optional_operation_readiness_v1",
+    ready: true,
+    state: "active_regulation",
+    active_regulation: true,
+    regulation_confirmed: true,
+    authorization_valid: true,
+    ownership_held: true,
+    ownership_mode: "autonomous_control",
+    owner_id: "ems-autonomous:inverter_home:1",
+    generation: 1,
+    recovery_obligation_present: false,
+    restoration_failed: false,
+    normal_restoration_obligation_present: true,
+    supervision: {{healthy: true, fresh: true}},
+    last_successful_supervision_at: "2026-12-26T10:00:00+00:00",
+    blockers: [],
+  }},
+}};
+const confirmed = executionStateInfo({{execution: active}});
+assert.equal(confirmed.regulationConfirmed, true);
+assert.equal(confirmed.activeUnconfirmed, false);
+assert.equal(confirmed.label, "Active regulation");
+assert.equal(confirmed.tone, "good");
+for (const mutation of [
+  {{regulation_confirmed: false}},
+  {{optional_operation_readiness: {{...active.optional_operation_readiness, ready: false, blockers: ["supervision_stale"]}}}},
+  {{optional_operation_readiness: {{...active.optional_operation_readiness, contract: "wrong"}}}},
+  {{optional_operation_readiness: {{...active.optional_operation_readiness, ready: true, blockers: ["x"]}}}},
+  {{optional_operation_readiness: {{...active.optional_operation_readiness, authorization_valid: false}}}},
+  {{optional_operation_readiness: {{...active.optional_operation_readiness, ownership_mode: "manual_control"}}}},
+  {{optional_operation_readiness: {{...active.optional_operation_readiness, generation: -1}}}},
+  {{optional_operation_readiness: {{...active.optional_operation_readiness, restoration_failed: true}}}},
+  {{optional_operation_readiness: {{...active.optional_operation_readiness, recovery_obligation_present: true}}}},
+  {{optional_operation_readiness: {{...active.optional_operation_readiness, normal_restoration_obligation_present: false}}}},
+  {{optional_operation_readiness: undefined}},
+]) {{
+  const stale = executionStateInfo({{execution: {{...active, ...mutation}}}});
+  assert.equal(stale.regulationConfirmed, false, JSON.stringify(mutation));
+  assert.equal(stale.activeUnconfirmed, true);
+  assert.equal(stale.label, "Active regulation unconfirmed");
+  assert.equal(stale.tone, "warning");
+}}
+for (const mutation of [
+  {{restoration_failed: true}}, {{recovery_required: true}},
+]) {{
+  const danger = executionStateInfo({{execution: {{...active, ...mutation}}}});
+  assert.equal(danger.regulationConfirmed, false);
+  assert.equal(danger.activeUnconfirmed, true);
+  assert.equal(danger.tone, "danger");
+}}
+"""
+    result = subprocess.run(
+        [node, "--input-type=module", "-"], input=script, text=True,
+        capture_output=True, timeout=15)
+    assert result.returncode == 0, result.stderr
+    assert "ems-regulation-unconfirmed" in source
+    assert "regulation_confirmed" in source
+    assert "ems_optional_operation_readiness_v1" in source

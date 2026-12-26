@@ -42,6 +42,10 @@ from ..gateway.protocol import (
 )
 from ..gateway.security import TokenFileError, load_owner_only_token
 from ..transport.channel import is_loopback_host
+from .ems_readiness import (
+    OPTIONAL_OPERATION_READINESS_CONTRACT,
+    evaluate_optional_readiness_consistency,
+)
 from .pcu_investigation import (
     PCU_ELECTRICAL_ADDRESS,
     PCU_ELECTRICAL_COUNT,
@@ -1140,12 +1144,15 @@ class EmsControllerHandoverClient:
         before = _restoration_fields(status)
         result = self._request("POST", "/v1/actions/start", {})
         execution = result.get("execution") or {}
+        consistency = evaluate_optional_readiness_consistency(execution)
         if _status_state(result) != "active_regulation" or \
-                execution.get("active_regulation") is not True or \
-                execution.get("recovery_required") is True:
+                not consistency.get("ready"):
             raise PcuCommissioningError(
-                "autonomous EMS did not return to verified active_regulation",
-                category="ems_resume_incomplete")
+                "autonomous EMS did not return to verified active_regulation "
+                "with regulation_confirmed and ready optional operations: " +
+                ", ".join(consistency.get("blockers") or ["not_confirmed"]),
+                category="ems_resume_incomplete",
+                blockers=list(consistency.get("blockers") or []))
         if result.get("physical_transmission") is True:
             raise PcuCommissioningError(
                 "EMS resume unexpectedly reported physical transmission",

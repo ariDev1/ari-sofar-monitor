@@ -443,6 +443,123 @@ def evaluate_execution_readiness(
     return {"ready": ready, "blockers": blockers, "details": details}
 
 
+def evaluate_optional_readiness_consistency(
+    execution: Any,
+) -> dict[str, Any]:
+    """Strict consistency check for an execution payload used by consumers.
+
+    Mirrors the optional-operation readiness gates of
+    :func:`evaluate_execution_readiness` without requiring the full
+    ``/v1/execution`` HTTP envelope.  A consumer must not accept an isolated
+    ``ready=true`` flag when blockers/flags/ownership/authorization disagree.
+    """
+    blockers: list[str] = []
+
+    def block(reason: str) -> None:
+        if reason not in blockers:
+            blockers.append(reason)
+
+    if not isinstance(execution, Mapping):
+        block("execution_not_object")
+        return {"ready": False, "blockers": blockers}
+    if execution.get("state") != ACTIVE_REGULATION_STATE:
+        block("state_not_active_regulation")
+    if execution.get("active_regulation") is not True:
+        block("active_regulation_not_confirmed")
+    if execution.get("regulation_confirmed") is not True:
+        block("regulation_confirmed_not_true")
+    if execution.get("recovery_required") not in (False, None):
+        block("recovery_required")
+    if execution.get("restoration_failed") is True:
+        block("restoration_failed")
+    if execution.get("restoration_required") is not True:
+        block("restoration_obligation_missing_or_unknown")
+    if _present(execution.get("unresolved_write")):
+        block("unresolved_write_present")
+    authorization = execution.get("authorization")
+    if not isinstance(authorization, Mapping) or authorization.get("valid") is not True:
+        block("authorization_invalid")
+    ownership = execution.get("ownership")
+    if not isinstance(ownership, Mapping):
+        block("ownership_missing")
+    else:
+        if ownership.get("held") is not True:
+            block("ownership_not_held")
+        if ownership.get("mode") != AUTONOMOUS_OWNERSHIP_MODE:
+            block("ownership_mode_mismatch")
+        if not isinstance(ownership.get("owner_id"), str) or \
+                not ownership.get("owner_id").strip():
+            block("ownership_owner_id_missing")
+
+    optional = execution.get("optional_operation_readiness")
+    if not isinstance(optional, Mapping):
+        block("optional_operation_readiness_missing")
+        return {"ready": False, "blockers": blockers}
+    if optional.get("contract") != OPTIONAL_OPERATION_READINESS_CONTRACT:
+        block("optional_operation_readiness_contract_mismatch")
+    if optional.get("ready") is not True:
+        block("optional_operation_readiness_not_ready")
+    optional_blockers = optional.get("blockers")
+    if not isinstance(optional_blockers, list):
+        block("optional_operation_readiness_blockers_invalid")
+    elif optional_blockers:
+        block("optional_operation_readiness_blockers_present")
+    if optional.get("state") != ACTIVE_REGULATION_STATE:
+        block("optional_operation_state_not_active_regulation")
+    if optional.get("active_regulation") is not True:
+        block("optional_operation_active_regulation_not_confirmed")
+    if optional.get("regulation_confirmed") is not True:
+        block("optional_operation_regulation_not_confirmed")
+    if optional.get("authorization_valid") is not True:
+        block("optional_operation_authorization_invalid")
+    if optional.get("ownership_held") is not True:
+        block("optional_operation_ownership_not_held")
+    if optional.get("ownership_mode") != AUTONOMOUS_OWNERSHIP_MODE:
+        block("optional_operation_ownership_mode_mismatch")
+    optional_owner = optional.get("owner_id")
+    if not isinstance(optional_owner, str) or not optional_owner.strip():
+        block("optional_operation_owner_id_missing")
+    elif isinstance(ownership, Mapping) and \
+            isinstance(ownership.get("owner_id"), str) and \
+            ownership.get("owner_id") != optional_owner:
+        block("optional_operation_owner_id_mismatch")
+    generation = optional.get("generation")
+    if isinstance(generation, bool) or not isinstance(generation, int) or \
+            generation < 0:
+        block("optional_operation_generation_invalid")
+    if _present(optional.get("unresolved_write")):
+        block("optional_operation_unresolved_write_present")
+    if optional.get("recovery_obligation_present") is not False:
+        block("recovery_obligation_present_or_unknown")
+    if optional.get("restoration_failed") is not False:
+        block("optional_operation_restoration_failed_or_unknown")
+    if optional.get("normal_restoration_obligation_present") is not True:
+        block("normal_restoration_obligation_missing_or_invalid")
+    supervision = optional.get("supervision")
+    if not isinstance(supervision, Mapping):
+        block("supervision_missing")
+    else:
+        if supervision.get("healthy") is not True:
+            block("supervision_not_healthy")
+        if supervision.get("fresh") is not True:
+            block("supervision_not_fresh")
+        age = _finite_number(supervision.get("age_s"), minimum=0.0)
+        max_age = _finite_number(supervision.get("max_age_s"), positive=True)
+        if age is None:
+            block("supervision_age_missing_or_invalid")
+        if max_age is None:
+            block("supervision_max_age_missing_or_invalid")
+        if age is not None and max_age is not None and age > max_age:
+            block("supervision_age_exceeded")
+    last_success = _parse_ts(optional.get(
+        "last_successful_supervision_at",
+        supervision.get("last_successful_supervision_at")
+        if isinstance(supervision, Mapping) else None))
+    if last_success is None:
+        block("last_successful_supervision_missing_or_invalid")
+    return {"ready": not blockers, "blockers": blockers}
+
+
 class EmsExecutionReadinessClient:
     """Strict read-only GET /v1/execution client for the local controller.
 

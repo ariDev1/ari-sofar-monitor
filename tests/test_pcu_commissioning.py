@@ -993,11 +993,48 @@ def test_controller_handover_client_enforces_profile_restoration_and_no_write_re
                        "mode_label": "passive"},
             "status": "matches",
         },
-        "execution": {"state": "active_regulation", "ownership_held": True,
-                      "restoration_required": True,
-                      "restoration_verified": False,
-                      "original_snapshot": {"present": True,
-                                            "digest": "ems-digest-1"}},
+        "execution": {
+            "state": "active_regulation",
+            "active_regulation": True,
+            "regulation_confirmed": True,
+            "recovery_required": False,
+            "restoration_required": True,
+            "restoration_verified": False,
+            "restoration_failed": False,
+            "unresolved_write": None,
+            "ownership_held": True,
+            "authorization": {"valid": True},
+            "ownership": {
+                "held": True, "mode": "autonomous_control",
+                "owner_id": "ems-autonomous:inverter_home:1",
+            },
+            "original_snapshot": {"present": True,
+                                  "digest": "ems-digest-1"},
+            "optional_operation_readiness": {
+                "contract": "ems_optional_operation_readiness_v1",
+                "ready": True, "blockers": [],
+                "state": "active_regulation",
+                "active_regulation": True,
+                "regulation_confirmed": True,
+                "authorization_valid": True,
+                "ownership_held": True,
+                "ownership_mode": "autonomous_control",
+                "owner_id": "ems-autonomous:inverter_home:1",
+                "generation": 1,
+                "unresolved_write": False,
+                "recovery_obligation_present": False,
+                "restoration_failed": False,
+                "normal_restoration_obligation_present": True,
+                "supervision": {
+                    "healthy": True, "fresh": True,
+                    "age_s": 0.2, "max_age_s": 60.0,
+                    "last_successful_supervision_at":
+                        "2026-12-26T10:00:00+00:00",
+                },
+                "last_successful_supervision_at":
+                    "2026-12-26T10:00:00+00:00",
+            },
+        },
     }
     calls = []
 
@@ -1025,8 +1062,41 @@ def test_controller_handover_client_enforces_profile_restoration_and_no_write_re
                 state["execution"].update({
                     "state": "active_regulation",
                     "active_regulation": True,
+                    "regulation_confirmed": True,
                     "recovery_required": False,
+                    "restoration_required": True,
+                    "restoration_failed": False,
+                    "unresolved_write": None,
                     "ownership_held": True,
+                    "authorization": {"valid": True},
+                    "ownership": {
+                        "held": True, "mode": "autonomous_control",
+                        "owner_id": "ems-autonomous:inverter_home:1",
+                    },
+                    "optional_operation_readiness": {
+                        "contract": "ems_optional_operation_readiness_v1",
+                        "ready": True, "blockers": [],
+                        "state": "active_regulation",
+                        "active_regulation": True,
+                        "regulation_confirmed": True,
+                        "authorization_valid": True,
+                        "ownership_held": True,
+                        "ownership_mode": "autonomous_control",
+                        "owner_id": "ems-autonomous:inverter_home:1",
+                        "generation": 1,
+                        "unresolved_write": False,
+                        "recovery_obligation_present": False,
+                        "restoration_failed": False,
+                        "normal_restoration_obligation_present": True,
+                        "supervision": {
+                            "healthy": True, "fresh": True,
+                            "age_s": 0.2, "max_age_s": 60.0,
+                            "last_successful_supervision_at":
+                                "2026-12-26T10:00:10+00:00",
+                        },
+                        "last_successful_supervision_at":
+                            "2026-12-26T10:00:10+00:00",
+                    },
                 })
                 return {"request_status": "success",
                         "state": "active_regulation",
@@ -1043,6 +1113,53 @@ def test_controller_handover_client_enforces_profile_restoration_and_no_write_re
     assert resumed["physical_transmission"] is False
     assert state["execution"]["restoration_required"] is True
     assert state["execution"]["restoration_verified"] is False
+    # A stale/unconfirmed active status is insufficient for autonomous resume.
+    state["state"] = "manual_ownership"
+    state["configuration"]["actual"]["mode"] = 3
+    state["execution"].update({
+        "state": "active_regulation", "active_regulation": True,
+        "regulation_confirmed": False,
+        "optional_operation_readiness": {
+            "contract": "ems_optional_operation_readiness_v1",
+            "ready": False, "blockers": ["regulation_not_confirmed"]}})
+    calls.clear()
+    original_request = client._request
+    def start_unconfirmed(method, path, payload=None):
+        return {"request_status": "success",
+                "state": "active_regulation",
+                "execution": state["execution"],
+                "physical_transmission": False}
+    # Only override the POST start; status still comes from the normal fake.
+    def dispatch(method, path, payload=None):
+        if path == "/v1/actions/start":
+            return start_unconfirmed(method, path, payload)
+        return original_request(method, path, payload)
+    client._request = dispatch
+    with pytest.raises(PcuCommissioningError, match="regulation_confirmed"):
+        client.resume_autonomous()
+    # Inconsistent ready=true payload with blockers/restoration failure must
+    # also fail closed (not only the top-level regulation_confirmed flag).
+    state["execution"].update({
+        "state": "active_regulation", "active_regulation": True,
+        "regulation_confirmed": True,
+        "optional_operation_readiness": {
+            **state["execution"]["optional_operation_readiness"],
+            "ready": True, "blockers": ["supervision_stale"],
+        },
+    })
+    client._request = dispatch
+    with pytest.raises(PcuCommissioningError, match="blockers"):
+        client.resume_autonomous()
+    state["execution"].update({
+        "restoration_failed": True,
+        "optional_operation_readiness": {
+            **state["execution"]["optional_operation_readiness"],
+            "blockers": [],
+        },
+    })
+    with pytest.raises(PcuCommissioningError, match="restoration_failed"):
+        client.resume_autonomous()
+    client._request = original_request
     # Already manual does not repeat the action.
     state["state"] = "manual_ownership"
     state["ownership_held"] = False
