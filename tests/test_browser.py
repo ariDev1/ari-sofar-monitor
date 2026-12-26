@@ -1,5 +1,6 @@
 """Optional real-browser integrity checks; no device access or Node build required."""
 import asyncio
+import json
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
@@ -13,6 +14,7 @@ from ari_sofar.acquisition import acquire_cycle
 from ari_sofar.catalogue import load_catalogue
 from ari_sofar.devices import get_device, load_settings, Settings
 from ari_sofar.measurements import BlockResult
+from ari_sofar.revision import repository_revision
 from ari_sofar.storage import Store
 from ari_sofar.web.application import create_app
 from nav_helpers import open_drawer
@@ -410,7 +412,91 @@ def test_browser_version_comes_from_the_running_backend(browser_service):
         version = page.evaluate(
             "async () => (await (await fetch('/api/v1/version')).json()).version")
         page.locator("#app-version").get_by_text(f"v{version}", exact=True).wait_for()
+        assert page.locator("#app-version").get_attribute("title") is None
         assert "v0.3.8" not in page.content()
+        browser.close()
+
+
+def test_browser_header_shows_running_deployment_revision(
+        browser_service, tmp_path, monkeypatch):
+    playwright = pytest.importorskip("playwright.sync_api")
+    head = repository_revision(ROOT)["local_repository_revision"]
+    revision = "0123456789abcdef0123456789abcdef01234567"
+    if revision == head:
+        revision = "fedcba9876543210fedcba9876543210fedcba98"
+    assert revision != head and len(revision) == 40
+    manifest = tmp_path / "release.json"
+    manifest.write_text(json.dumps({
+        "contract": "ari_sofar_deployment_v1",
+        "deployment_id": "synthetic-header-deployment",
+        "version": "0.0.0-synthetic",
+        "revision": revision,
+        "branch": "synthetic-branch",
+        "dirty": False,
+        "schema_version": 9,
+        "source_root": str(ROOT),
+    }))
+    with playwright.sync_playwright() as tool:
+        browser = tool.chromium.launch()
+        page = browser.new_page(viewport={"width": 1366, "height": 768})
+        external_requests = []
+
+        def track(request):
+            if (request.url.startswith(("http://", "https://")) and
+                    not request.url.startswith(browser_service)):
+                external_requests.append(request.url)
+
+        page.on("request", track)
+        monkeypatch.delenv("ARI_SOFAR_DEPLOYMENT_MANIFEST", raising=False)
+        page.goto(browser_service)
+        version = page.evaluate(
+            "async () => (await (await fetch('/api/v1/version')).json()).version")
+        page.locator("#app-version").get_by_text(f"v{version}", exact=True).wait_for()
+        unmanaged = page.evaluate(
+            "async () => (await (await fetch('/api/v1/application')).json())")
+        assert unmanaged["running_revision"] is None
+        assert page.locator("#app-version").get_attribute("title") is None
+
+        def layout_metrics():
+            return page.evaluate("""() => {
+              const identity = document.querySelector('.identity');
+              const eyebrow = identity.querySelector('.eyebrow');
+              const version = document.querySelector('#app-version');
+              const bar = document.querySelector('.status-bar');
+              const eyebrowRect = eyebrow.getBoundingClientRect();
+              const versionRect = version.getBoundingClientRect();
+              return {
+                identityChildren: identity.children.length,
+                versionInEyebrow: eyebrow.contains(version),
+                eyebrowHeight: eyebrowRect.height,
+                versionHeight: versionRect.height,
+                versionOnEyebrowLine: Math.abs(versionRect.top - eyebrowRect.top) <= 2,
+                identityHeight: identity.getBoundingClientRect().height,
+                statusBarHeight: bar.getBoundingClientRect().height,
+                horizontalOverflow: document.documentElement.scrollWidth >
+                  document.documentElement.clientWidth + 1,
+              };
+            }""")
+
+        baseline = layout_metrics()
+        monkeypatch.setenv("ARI_SOFAR_DEPLOYMENT_MANIFEST", str(manifest))
+        page.goto(browser_service)
+        expected = f"v{version} · {revision[:7]}"
+        page.locator("#app-version").get_by_text(expected, exact=True).wait_for()
+        assert page.locator("#app-version").get_attribute("title") == revision
+        payload = page.evaluate(
+            "async () => (await (await fetch('/api/v1/application')).json())")
+        assert payload["running_revision"] == revision
+        assert payload["local_repository_revision"] == head
+        managed = layout_metrics()
+        assert managed["identityChildren"] == 2
+        assert managed["versionInEyebrow"] and managed["versionOnEyebrowLine"]
+        assert managed["eyebrowHeight"] <= baseline["eyebrowHeight"] + 1
+        assert managed["versionHeight"] <= baseline["versionHeight"] + 1
+        assert managed["identityHeight"] <= baseline["identityHeight"] + 1
+        assert managed["statusBarHeight"] <= baseline["statusBarHeight"] + 1
+        assert not managed["horizontalOverflow"]
+        assert not external_requests
         browser.close()
 
 

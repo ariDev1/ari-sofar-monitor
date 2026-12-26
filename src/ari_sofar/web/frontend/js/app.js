@@ -546,24 +546,49 @@ async function init() {
     consistency.setAttribute("aria-expanded", String(!open));
     document.getElementById("ac-consistency").hidden = open;
   });
+  let headerVersion = null;
+  let headerRevision = null;
+  const renderHeaderVersion = () => {
+    const node = document.getElementById("app-version");
+    if (!node) return;
+    if (headerVersion === null) {
+      node.textContent = "v—";
+      node.removeAttribute("title");
+      return;
+    }
+    node.textContent = headerRevision
+      ? `v${headerVersion} · ${headerRevision.slice(0, 7)}`
+      : `v${headerVersion}`;
+    if (headerRevision) node.title = headerRevision;
+    else node.removeAttribute("title");
+  };
   try {
     const running = await version();
-    text("app-version", `v${running.version}`);
+    headerVersion = typeof running.version === "string" && running.version
+      ? running.version : null;
   } catch (error) {
     // Never display a guessed release number; the backend is authoritative.
-    text("app-version", "v—");
+    headerVersion = null;
     console.error(error);
   }
+  renderHeaderVersion();
   try {
     const running = await application();
-    const revision = running.running_revision;
-    const short = revision ? `${revision.slice(0, 12)}${running.running_dirty ? "-dirty" : ""}` : "unmanaged";
+    const revision = typeof running.running_revision === "string"
+      ? running.running_revision.trim() : "";
+    headerRevision = revision || null;
+    renderHeaderVersion();
+    const short = headerRevision
+      ? `${headerRevision.slice(0, 12)}${running.running_dirty ? "-dirty" : ""}`
+      : "unmanaged";
     text("running-revision", short);
     const node = document.getElementById("running-revision");
-    if (node) node.title = revision
+    if (node) node.title = headerRevision
       ? `Running deployment ${short} (${running.running_branch || "unknown branch"}); manifest ${running.deployment_id || "—"}`
       : "Running process was not started from a managed deployment snapshot";
   } catch (error) {
+    headerRevision = null;
+    renderHeaderVersion();
     text("running-revision", "unavailable");
     console.error(error);
   }

@@ -10,6 +10,7 @@
 }
 .status-bar { display: grid; grid-template-columns: minmax(155px, .7fr) minmax(0, 1fr); align-items: center; gap: 6px 14px; padding: 6px 10px; }
 .identity { display: flex; flex-direction: column; min-width: 0; }
+.identity .eyebrow { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .identity strong { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-size: var(--text-app); font-weight: 700; }
 .status-items { display: grid; grid-template-columns: repeat(5, minmax(60px, 1fr)) auto; gap: 5px 8px; align-items: center; min-width: 0; }
 .status-technical { position: relative; color: var(--muted); font-size: .58rem; }

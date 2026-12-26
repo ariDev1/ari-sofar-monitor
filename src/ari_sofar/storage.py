@@ -215,9 +215,20 @@ class Store:
             try:
                 yield
             except BaseException:
-                self.db.execute(f"ROLLBACK TO {name}")
-                self.db.execute(f"RELEASE {name}")
-                self._txn_depth -= 1
+                try:
+                    self.db.execute(f"ROLLBACK TO {name}")
+                    self.db.execute(f"RELEASE {name}")
+                except sqlite3.Error:
+                    # SQLite can roll back the whole transaction itself on
+                    # SQLITE_FULL/IO errors, removing savepoints.  Never mask
+                    # the original failure or leave a stale depth counter.
+                    try:
+                        self.db.rollback()
+                    except sqlite3.Error:
+                        pass
+                    self._txn_depth = 0
+                else:
+                    self._txn_depth -= 1
                 raise
             else:
                 self.db.execute(f"RELEASE {name}")
@@ -712,8 +723,15 @@ class Store:
             try:
                 self.db.executemany(statement, rows)
             except BaseException:
-                self.db.execute(f"ROLLBACK TO {name}")
-                self.db.execute(f"RELEASE {name}")
+                try:
+                    self.db.execute(f"ROLLBACK TO {name}")
+                    self.db.execute(f"RELEASE {name}")
+                except sqlite3.Error:
+                    try:
+                        self.db.rollback()
+                    except sqlite3.Error:
+                        pass
+                    self._txn_depth = 0
                 raise
             else:
                 self.db.execute(f"RELEASE {name}")

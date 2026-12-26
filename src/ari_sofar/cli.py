@@ -154,6 +154,10 @@ def parser():
     compact_command.add_argument(
         "--enable-incremental-auto-vacuum", action="store_true",
         help="Rebuild the compacted copy with auto_vacuum=INCREMENTAL")
+    acceptance = commands.add_parser(
+        "acceptance",
+        help="WP-11/DEP-11 read-only acceptance observation and recovery validation")
+    acceptance.add_argument("acceptance_args", nargs=argparse.REMAINDER)
     return root
 
 
@@ -451,6 +455,9 @@ def main(argv=None):
         if getattr(args, "ems_config", None):
             command.extend(["--ems-config", args.ems_config])
         return serve_main(command)
+    if args.command == "acceptance":
+        from .acceptance import main as acceptance_main
+        return acceptance_main(args.acceptance_args)
     configure_logging()
     if args.command in ("backup", "check-db", "restore", "compact", "compact-db"):
         return _backup_command(args)

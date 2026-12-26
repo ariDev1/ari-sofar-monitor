@@ -374,7 +374,7 @@ def acquire_cycle(device, transport, catalogue, store, *, state_scheduler=None,
                         storage_outcome="success"),
                 })
         with store.transaction():
-            for item in prepared:
+            for prepared_index, item in enumerate(prepared):
                 block_id = item["block_id"]
                 block = item["block"]
                 if block.outcome != "success":
@@ -394,9 +394,45 @@ def acquire_cycle(device, transport, catalogue, store, *, state_scheduler=None,
                                 item["decoded"], signs)
                     except Exception as exc:
                         error = f"{type(exc).__name__}: {exc}"
-                        store.set_decode_outcome(block_id, "success")
-                        store.set_storage_outcome(
-                            block_id, "decoded_insert_error", error)
+                        if getattr(store, "_txn_depth", None) == 0:
+                            # SQLite auto-rolled back the outer stage-2
+                            # transaction (e.g. SQLITE_FULL): earlier prepared
+                            # blocks lost their decoded rows/outcomes. Mark
+                            # them explicitly failed rather than leaving stale
+                            # default success/not_attempted bookkeeping.
+                            lost_reason = (
+                                "storage_transaction_lost_after_failure: "
+                                + error)
+                            for prior in prepared[:prepared_index]:
+                                prior_id = prior["block_id"]
+                                prior_block = prior["block"]
+                                try:
+                                    if prior_block.outcome != "success":
+                                        store.set_decode_outcome(
+                                            prior_id, "not_run")
+                                    elif prior.get("decoded") is None:
+                                        store.set_decode_outcome(
+                                            prior_id, "error",
+                                            prior.get("decode_error"))
+                                    else:
+                                        store.set_decode_outcome(
+                                            prior_id, "error", lost_reason)
+                                        store.set_storage_outcome(
+                                            prior_id, "error", lost_reason)
+                                        prior["result"] = replace(
+                                            prior["result"],
+                                            decoding_outcome="error",
+                                            decoding_error=lost_reason,
+                                            storage_outcome="error",
+                                            storage_error=lost_reason)
+                                except Exception:
+                                    pass
+                        try:
+                            store.set_decode_outcome(block_id, "success")
+                            store.set_storage_outcome(
+                                block_id, "decoded_insert_error", error)
+                        except Exception:
+                            pass
                         item["result"] = replace(
                             block, decoding_outcome="success",
                             storage_outcome="error", storage_error=error)
