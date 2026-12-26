@@ -1902,7 +1902,7 @@ def test_supervised_execution_reads_use_local_acquisition_proxy(
             (0x1110, [3]), (0x1187, encode_schedule(FIXED_PASSIVE))]
         # EMS-03: preflight uses the coherent snapshot reader (not sequential
         # on-demand reads); direct-read proxy is only post-write verification.
-        assert static_snapshot.fetch_count >= 1
+        assert static_snapshot.fetch_count == 1
         requested = set(proxy_requests)
         assert (0x1110, 1) in requested
         assert (0x1187, 6) in requested
@@ -1915,7 +1915,7 @@ def test_supervised_execution_reads_use_local_acquisition_proxy(
         monitored = controller.execution.supervise()
         assert monitored["state"] == STATE_ACTIVE
         assert monitored["supervised_monitor"]["checks"] == 2
-        assert static_snapshot.fetch_count >= 1
+        assert static_snapshot.fetch_count == 2
         assert sim._lease is not None
     finally:
         controller.close()
