@@ -1,5 +1,11 @@
 # RAM-first storage architecture
 
+Phase 8.2B interval, checkpoint, coverage and attribution rules are specified in
+the [energy accounting contract](reliability/energy-accounting-contract.md) and
+[measurement integrity contract](reliability/measurement-integrity-contract.md);
+offline validation is recorded in the
+[Phase 8.2B validation record](reliability/phase8-2b-validation.md).
+
 Status: implemented on the ARI shared-acquisition path and included in the
 stable `v0.11.0` release; Labor remains on its existing Workstation path and is
 not migrated by this contract.
@@ -53,7 +59,10 @@ Local owner state files:
 
 * `summaries.sqlite3` — compact summaries only (`summary_minute` rows plus
   hourly/day rollups; no raw blocks or per-sample rows).
-* `energy_state.json` — atomic energy/coverage/gap accumulator checkpoint.
+* `energy_state.json` — atomic checksummed v2 energy/coverage/gap accumulator
+  checkpoint (partial bucket state, restart markers, integrated watermarks;
+  corrupt/malformed/wrong-device/newer files fail closed with an explicit
+  event; legacy v1 accepted with counters preserved and continuity reset).
 * `protection_state.json` — last-known protection/control raw state on change;
   explicitly marked **last-known, not current after restart**.
 * `events/` — existing bounded rotated owner event journal, including
