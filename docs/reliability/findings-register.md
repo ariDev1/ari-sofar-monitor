@@ -1,17 +1,22 @@
-# Findings Register — Phase 8.2C Update
+# Findings Register — Phase 8.3 Update
 
 Status: **audit/remediation tracking register, updated 2026-12-26**, baseline
-commit `0c0ff37` with Phase 8.2A published at `622be7c`, application `0.11.0`,
-schema v9. This register preserves all 58 findings from the
+commit `f5b61a0` (Phase 8.2E documentation/register commit; original audit
+baseline `0c0ff37`), application `0.11.0`, schema v9. This register preserves all 58 findings from the
 [production reliability audit](production-readiness-audit.md) and
 [measurement integrity audit](measurement-integrity-audit.md), mapped to the
 [remediation roadmap](remediation-roadmap.md), and records additional Phase
 8.2B findings separately below without altering the original 58 IDs/severities.
 
-**Honest current state:** Phase 8.2E WP-09/WP-10 findings DEP-01..DEP-10 are
-implemented and **offline/synthetic verified** in commit `5c3c1d0` (see
-[Phase 8.2E validation](phase8-2e-validation.md)); they are not deployed to
-production and are not production verified. No production backup execution,
+**Honest current state:** Phase 8.3 WP-11/DEP-11 is implemented and
+**offline/synthetic verified** in commit `a10ff9b` (see
+[Phase 8.3 validation](phase8-3-validation.md) and the
+[consolidated production readiness assessment](production-readiness-assessment.md));
+no live 72-hour/seven-day observation, production staging drill or production
+backup/restore rehearsal has been run. Phase 8.2E WP-09/WP-10 findings
+DEP-01..DEP-10 are implemented and **offline/synthetic verified** in commit
+`5c3c1d0` (see [Phase 8.2E validation](phase8-2e-validation.md)); they are not
+deployed to production and are not production verified. No production backup execution,
 restore rehearsal, dependency reinstall, unit/permission remediation, service
 restart, deployment, physical command or database modification was performed;
 remaining production prerequisites (external backup capacity, backup/restore
@@ -25,9 +30,9 @@ space reclamation, service restart, physical command or database modification
 was performed. WP-01 and WP-02 findings EMS-01..EMS-13 are
 implemented and **offline/synthetic verified** in commit `198d452`; they are
 not deployed to production and are not production verified. WP-09/DEP-05 has
-an offline-verified recovery plan/tooling commit `94141c9`, but no production
-backup set or production restore rehearsal exists; DEP-05 remains
-`Investigated` with production work outstanding. WP-03/WP-04 findings
+offline-verified recovery tooling in commit `5c3c1d0` (building on plan commit
+`94141c9`), but no production backup set or production restore rehearsal
+exists; production disaster-recovery work remains outstanding. WP-03/WP-04 findings
 MI-01..MI-08 and EN-01..EN-07 are **offline/synthetic verified** in the Phase
 8.2B implementation/analyzer commits (see register rows and
 [Phase 8.2B validation](phase8-2b-validation.md)); deployment and live
@@ -38,10 +43,12 @@ validated (commit `dafe055` on `8d2ebbc`, see
 [Phase 8.2C validation](phase8-2c-validation.md)); ACQ-01..04 and NET-01..05 are
 `Offline verified`, RES-02 is `Offline verified`, and RES-01/RES-03 remain
 `Implemented` because the 24 h soak and remaining slow-fsync/durability limits
-are explicitly outstanding. Remaining WP-11/DEP-11 findings remain `Open`; all WP-00..WP-10 findings are
-at most offline/synthetic verified with production deployment/live acceptance
-still outstanding. WP-00 containment remains an operational safety measure, not
-remediation of underlying findings. Original 58 findings counts remain
+are explicitly outstanding. All WP-00..WP-11 findings are at most
+offline/synthetic verified with production deployment/live acceptance still
+outstanding; DEP-11 synthetic acceptance tooling is offline verified, while
+live 72 h/7 d acceptance and staging drills remain outstanding. WP-00
+containment remains an operational safety measure, not remediation of
+underlying findings. Original 58 findings counts remain
 **P0 1, P1 21, P2 28, P3 8 (58 total)**; additional Phase 8.2B findings are
 listed separately (READY-01 P1, READY-02 P2, READY-03 P3).
 
@@ -58,6 +65,8 @@ Related documents:
 - [Phase 8.2C validation record](phase8-2c-validation.md)
 - [Phase 8.2D validation record](phase8-2d-validation.md)
 - [Phase 8.2E validation record](phase8-2e-validation.md)
+- [Phase 8.3 validation record](phase8-3-validation.md)
+- [Consolidated production readiness assessment](production-readiness-assessment.md)
 
 ## State definitions
 
@@ -127,7 +136,7 @@ each row; deployment and live acceptance remain separate gates.
 | DEP-08 | P2 | Confirmed operational state: Viewer auto-start disabled while Labor tunnel enabled+active contrary to its unit comment. | WP-10 | Operator intent decision; DEP-07 | Offline verified | 5c3c1d0 | tests/test_phase8_2e_deployment.py (linger required when auto-start enabled, disabled/enabled contradictions, expected vs enabled units, unmanaged enabled extra tunnel detection); status expose expected/enabled unit audit | Operator decision/unit change required; not changed in audit | Reboot starts exactly approved service set; unit state matches configuration intent/comments | Offline/synthetic detection/audit verified (5c3c1d0); production operator intent decision and unit reconciliation outstanding |
 | DEP-09 | P2 | Confirmed defect: evidence DBs, sidecars and old config backup world/group-readable inside 0775 directory. | WP-10 | Operator-approved chmod/rotation; UMask/service config | Offline verified | 5c3c1d0 | tests/test_phase8_2e_deployment.py (owner-only created stores/WAL/SHM/summaries/audit/EMS/logs/state/retention, log rollover mode, audit no-op without confirm, confirmed remediation, symlink not followed); tests/test_retention.py | Deploy/create-time hardening and operator-approved chmod/rotation of existing production files; no production content change | All newly created private evidence/config/state files 0600 or stricter; existing production remediation explicit; no world/group-readable sensitive files | Offline/synthetic verified (5c3c1d0); existing production DBs/sidecars/retention-state/config backup remain unprotected until explicit approved remediation; audit/remediate CLI available |
 | DEP-10 | P3 | Potential risk: cross-host version compatibility operator-managed and not reported/enforced at runtime. | WP-10 | DEP-04 dependency/lifecycle; deployment version matrix | Offline verified | 5c3c1d0 | tests/test_phase8_2e_deployment.py (matrix components/contracts/min versions/mixed exception, snapshot/controller/gateway client rejection of old/wrong-major versions, synthetic warnings, lifecycle status matrix, gateway/controller version metadata) | Verify before next cross-component contract change; deploy matrix/status and clients with separate authorization | Component contracts match documented matrix; mixed revisions explicitly listed with test evidence | Offline/synthetic verified (5c3c1d0); actual live host versions/mixed-revision verification and future contract process outstanding; historical mixed exception recorded |
-| DEP-11 | P2 | Confirmed gap: no committed standardized 72 h/7-day read-only soak, failure-injection, restart/power-loss, disk-full or concurrent API acceptance harness. | WP-11 | WP-01..10 fixes; WP-09 backup/restore; acceptance plan | Open | none yet | none yet | Tooling/docs/fixtures; any production maintenance/restart drill separately authorized | Synthetic acceptance suite passes reproducibly; live 72 h/7-day evidence complete with no unexplained failures; independent reviewer sign-off | No committed standardized acceptance harness/soak; ad hoc tools only |
+| DEP-11 | P2 | Confirmed gap: no committed standardized 72 h/7-day read-only soak, failure-injection, restart/power-loss, disk-full or concurrent API acceptance harness. | WP-11 | WP-01..10 fixes; WP-09 backup/restore; acceptance plan | Offline verified | a10ff9b | tests/test_phase8_3_acceptance.py (17 tests: 72 h/7 d virtual-clock observation harness, private evidence/threshold immutability, resource/gap/integrity/recovery evaluation, communication loss, graceful restart, SIGKILL mid-transaction power loss, SQLite FULL disk-full recovery, 12 concurrent read-only clients, cursor reuse/annotation/collector/threshold/permission regressions); tests/test_browser.py (managed running-revision header); storage/acquisition focused suites | Tooling/docs/fixtures only; no production deployment; any production maintenance/restart/observation drill separately authorized; run read-only observation with explicit pre-registered thresholds, PID, databases/backup manifest | Synthetic acceptance suite passes reproducibly; live 72 h/7-day evidence complete with no unexplained failures; independent reviewer sign-off | Offline/synthetic verified (a10ff9b); no live 72 h/7-day observation or production staging restart/power-loss/backup/reboot drill; 7d acceptance profile requires backup manifest/rehearsal evidence; component-selected pre-existing browser geometry test failure at baseline f5b61a0 remains unrelated |
 
 ## Additional Phase 8.2B findings (outside original 58)
 
@@ -144,10 +153,11 @@ each row; deployment and live acceptance remain separate gates.
   each has exactly one primary work package per the roadmap.
 - Current gate state: **G0 containment plus offline/synthetic G1 (WP-01/WP-02),
   G2 (WP-03/WP-04 plus WP-08 durable selector audit/recovery evidence), G3
-  offline tooling (WP-05/WP-07/WP-08/WP-09/WP-10) and G4 (WP-06) evidence**;
-  production deployment, external backup/restore rehearsal, permission/unit/
-  linger reconciliation, live compatibility verification and live acceptance
-  remain pending. G5 requires WP-11 and passing 72 h/7-day acceptance plus
+  offline tooling (WP-05/WP-07/WP-08/WP-09/WP-10), G4 (WP-06) and WP-11
+  acceptance-harness/synthetic evidence**; production deployment, external
+  backup/restore rehearsal, permission/unit/linger reconciliation, live
+  compatibility verification and live acceptance remain pending. G5 requires
+  passing live 72 h/7-day acceptance with the implemented WP-11 harness plus
   authorized backup/restore and restart drills.
 - No finding may be moved to Implemented/Offline verified/Deployment pending/
   Production verified without an implementation commit, regression evidence,

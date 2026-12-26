@@ -128,9 +128,12 @@ verified deployments (configurable with `ARI_SOFAR_DEPLOYMENT_RETENTION`,
 minimum 2), and unreferenced failed staging/archive directories are cleaned.
 
 The running revision is recorded only in the immutable manifest and is returned
-by `/api/v1/application` and displayed in Technical / Diagnostics. It is kept
-distinct from the **local repository revision** and the **last-fetched upstream
-revision**; the working tree revision is never presented as the running one.
+by `/api/v1/application`. The Viewer header displays the version followed by the
+seven-character running deployment revision (for example `v0.11.0 · f5b61a0`)
+with the full commit hash on hover, and Technical / Diagnostics shows the
+running revision detail. It is kept distinct from the **local repository
+revision** and the **last-fetched upstream revision**; the working tree revision
+is never presented as the running one and no GitHub request is made.
 `/api/v1/compatibility` and lifecycle status expose the machine-readable
 cross-host compatibility matrix, component contract/minimum versions and
 explicitly approved mixed-revision exceptions. Snapshot, EMS controller proxy

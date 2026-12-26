@@ -10,6 +10,15 @@ Audit context:
 - [Production reliability audit](production-readiness-audit.md)
 - [Measurement integrity audit](measurement-integrity-audit.md)
 
+Implementation note (Phase 8.3): the committed synthetic/read-only observation
+harness, resource/measurement/gap/recovery checks and failure-injection suite
+are documented in the [Phase 8.3 validation record](phase8-3-validation.md);
+exact production prerequisites and the current NO-GO/conditional-GO decision
+are in the
+[consolidated production readiness assessment](production-readiness-assessment.md).
+No live 72-hour or seven-day observation has been run in this work; the plan
+below remains the authoritative acceptance procedure.
+
 ## 1. Principles
 
 1. **Synthetic and isolated first.** All failure injection, crash, disk-full,
