@@ -13,6 +13,12 @@ from ari_sofar.web.energy_balance import (
 from test_interactive_control import _service
 
 
+def _ascii_words(text):
+    data = text.encode("ascii").ljust(20, b"\x00")[:20]
+    return [(data[index] << 8) | data[index + 1]
+            for index in range(0, 20, 2)]
+
+
 NOW = datetime(2026, 12, 26, 12, 0, tzinfo=timezone.utc)
 
 
@@ -48,7 +54,9 @@ def test_inverter_and_combined_power_require_fresh_aligned_verified_modules():
 
     # Live, identity-verified, aligned dual-PCU captures permit combination.
     raw = {
-        "pcu_dual": {"enabled": True, "modules": {
+        "pcu_dual": {"enabled": True,
+                     "restoration": {"required": False, "verified": True},
+                     "modules": {
             "1": {
                 "fresh": True, "captured_at": NOW.isoformat(),
                 "data": {
@@ -59,7 +67,8 @@ def test_inverter_and_combined_power_require_fresh_aligned_verified_modules():
                     "calculated_lv_vi_w": 5.33,
                 },
                 "raw_blocks": {
-                    "identity": {"outcome": "success", "raw_words": [1, 2],
+                    "identity": {"outcome": "success",
+                                 "raw_words": [1] + _ascii_words("ARI-PCU-0001"),
                                  "response_received_at": NOW.isoformat()},
                     "state_temperature": {"outcome": "success", "raw_words": [2, 21, 20],
                                           "response_received_at": NOW.isoformat()},
@@ -77,7 +86,8 @@ def test_inverter_and_combined_power_require_fresh_aligned_verified_modules():
                     "calculated_lv_vi_w": 10.7,
                 },
                 "raw_blocks": {
-                    "identity": {"outcome": "success", "raw_words": [2, 2],
+                    "identity": {"outcome": "success",
+                                 "raw_words": [2] + _ascii_words("ARI-PCU-0002"),
                                  "response_received_at": NOW.isoformat()},
                     "state_temperature": {"outcome": "success", "raw_words": [2, 24, 25],
                                           "response_received_at": NOW.isoformat()},
@@ -109,7 +119,8 @@ def test_inverter_and_combined_power_require_fresh_aligned_verified_modules():
     assert skewed_combined["combined_pcu_low_side_power_w"]["available"] is False
     assert "timestamps_not_aligned" in skewed_combined[
         "combined_pcu_low_side_power_w"]["reason"]
-    raw["pcu_dual"]["modules"]["2"]["raw_blocks"]["identity"]["raw_words"] = [1, 2]
+    raw["pcu_dual"]["modules"]["2"]["raw_blocks"]["identity"]["raw_words"] = \
+        [1] + _ascii_words("ARI-PCU-0001")
     raw["pcu_dual"]["modules"]["2"]["data"]["identity"]["module_id"] = 1
     raw["pcu_dual"]["modules"]["2"]["captured_at"] = NOW.isoformat()
     raw["pcu_dual"]["modules"]["2"]["raw_blocks"]["electrical"][
@@ -126,7 +137,9 @@ def test_energy_balance_uses_aligned_common_bucket_deltas_and_never_bridges_gaps
     base = start.replace(second=0, microsecond=0)
     samples = []
     for minute in range(0, 55, 5):
-        stamp = (base + timedelta(minutes=minute)).isoformat()
+        stamp_dt = base + timedelta(minutes=minute)
+        stamp = stamp_dt.isoformat()
+        interval_end = (stamp_dt + timedelta(seconds=300)).isoformat()
         for channel, delta in (
                 ("integrated_battery_net_wh", 10.0),
                 ("integrated_pcu_1_lv_net_wh", 4.0),
@@ -134,6 +147,7 @@ def test_energy_balance_uses_aligned_common_bucket_deltas_and_never_bridges_gaps
             # Cumulative value is deliberately unrelated to the per-bucket delta.
             samples.append({
                 "name": channel, "recorded_at": stamp,
+                "delta_start_at": stamp, "delta_end_at": interval_end,
                 "value": 100000.0 + minute, "delta_wh": delta,
                 "covered_seconds": 300.0, "gap_count": 0,
                 "quality": "complete", "sample_count": 300,
@@ -177,9 +191,12 @@ def test_energy_balance_uses_aligned_common_bucket_deltas_and_never_bridges_gaps
     # Misaligned buckets and insufficient coverage are withheld.
     misaligned = list(no_pcu2)
     for minute in range(0, 55, 5):
+        shifted = base + timedelta(minutes=minute + 1)
         misaligned.append({
             "name": "integrated_pcu_2_lv_net_wh",
-            "recorded_at": (base + timedelta(minutes=minute + 1)).isoformat(),
+            "recorded_at": shifted.isoformat(),
+            "delta_start_at": shifted.isoformat(),
+            "delta_end_at": (shifted + timedelta(seconds=300)).isoformat(),
             "delta_wh": 3.0, "covered_seconds": 300.0,
             "gap_count": 0, "quality": "complete", "sample_count": 300,
         })
@@ -261,3 +278,114 @@ def test_battery_energy_balance_route_read_only_and_explicit_unavailable(tmp_pat
             await client.close()
 
     asyncio.run(run())
+
+
+def test_pcu_automatic_restoration_and_persisted_qualification_parity():
+    now = datetime(2026, 12, 26, 12, 0, tzinfo=timezone.utc)
+
+    def module_entry(module_id, serial):
+        raw_identity = [module_id] + _ascii_words(serial)
+        return {
+            "fresh": True, "captured_at": now.isoformat(),
+            "data": {
+                "identity": {"module_id": module_id,
+                             "serial_ascii": serial},
+                "state_temperature": {"state_code": 2},
+                "electrical": {"lv_voltage_v": 53.3, "lv_current_a": 0.1,
+                               "lv_power_w": 40.0},
+                "calculated_lv_vi_w": 5.33,
+            },
+            "raw_blocks": {
+                "identity": {"outcome": "success",
+                             "raw_words": raw_identity,
+                             "response_received_at": now.isoformat()},
+                "state_temperature": {
+                    "outcome": "success", "raw_words": [2, 21, 20],
+                    "response_received_at": now.isoformat()},
+                "electrical": {
+                    "outcome": "success", "raw_words": [3990, 533, 1, 4],
+                    "response_received_at": now.isoformat()},
+            },
+        }
+
+    snapshot = {
+        "pcu_dual": {
+            "enabled": True,
+            "restoration": {"required": True, "verified": False},
+            "modules": {"1": module_entry(1, "ARI-PCU-0001"),
+                        "2": module_entry(2, "ARI-PCU-0002")},
+        },
+        "pcu_dual_last_verified": {
+            "module": 2, "selector": 2,
+            "captured_at": now.isoformat(),
+            "identity": {"module_id": 2, "serial_ascii": "ARI-PCU-0002",
+                         "outcome": "success",
+                         "raw_words": [2] + _ascii_words("ARI-PCU-0002")},
+            "state_temperature": {"outcome": "success",
+                                  "raw_words": [2, 24, 25]},
+            "electrical": {"outcome": "success",
+                           "raw_words": [4009, 535, 2, 6],
+                           "lv_voltage_v": 53.5, "lv_current_a": 0.2,
+                           "lv_power_w": 60.0, "calculated_lv_vi_w": 10.7},
+            # Missing restoration evidence -> not qualified.
+        },
+    }
+    modules = extract_pcu_modules(snapshot, {"measurements": []}, now)
+    assert modules[1]["fresh"] is False
+    assert modules[2]["fresh"] is False
+    assert "persisted" not in modules[2]["source"] or \
+        modules[2]["source"] == "omarchy_pcu_dual"
+    assert "omarchy_pcu_dual_last_verified" not in {
+        modules.get(1, {}).get("source"), modules.get(2, {}).get("source")}
+    combined = combine_power(
+        extract_inverter_power({"measurements": []}, now), modules)
+    assert combined["combined_pcu_low_side_power_w"]["available"] is False
+
+    # Persisted capture gets qualified only with restoration verified (and is
+    # used when no live automatic capture supersedes it, e.g. after restart).
+    qualified = {
+        **snapshot,
+        "pcu_dual_last_verified": {
+            **snapshot["pcu_dual_last_verified"],
+            "restoration": {"restoration_required": False,
+                            "restoration_verified": True},
+        },
+    }
+    qualified.pop("pcu_dual")
+    modules2 = extract_pcu_modules(qualified, {"measurements": []}, now)
+    assert modules2[2]["source"] == "omarchy_pcu_dual_last_verified"
+    assert modules2[2]["fresh"] is False
+    assert modules2[2]["freshness"] == "last_verified"
+    assert modules2[2]["identity_verified"] is True
+
+
+def test_selected_pcu_old_selector_check_withheld_even_with_serial_summary():
+    now = datetime(2026, 12, 26, 12, 0, tzinfo=timezone.utc)
+    latest = {"measurements": [
+        _meas("pcu_selector", 1, "code"),
+        _meas("pcu_selected_lv_voltage_v", 53.3, "V"),
+        _meas("pcu_selected_lv_current_a", 0.1, "A"),
+        _meas("pcu_selected_lv_power_w", 100.0, "W"),
+    ]}
+    snapshot = {
+        "blocks": {
+            "pcu_selector": {
+                "name": "pcu_selector", "address": 0x6044, "count": 1,
+                "outcome": "success", "fresh": True, "raw_words": [1],
+                "selector_check": {
+                    "consistent": True, "before_raw": [1], "after_raw": [1]},
+                "response_received_at": now.isoformat(),
+            },
+        },
+        "pcu_investigation_last_verified": {
+            "modules": {"1": {"module_id": 1,
+                              "serial_ascii": "ARI-PCU-0001",
+                              "identity": {"module_id": 1,
+                                           "serial_ascii": "ARI-PCU-0001"}}},
+        },
+    }
+    modules = extract_pcu_modules(snapshot, latest, now)
+    assert modules[1]["fresh"] is False
+    assert modules[1]["low_side_power_w"]["value"] is None
+    assert modules[1]["calculated_lv_vi_w"]["value"] is None
+    assert "live" not in str(modules[1]["freshness"])

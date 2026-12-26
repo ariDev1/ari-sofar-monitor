@@ -23,6 +23,8 @@ from ..control.bms import evaluate_charging_eligibility
 from ..ems_controller.events import EventLog
 from ..ems_controller.plan import (
     BLOCK_SPECS as EMS_BLOCK_SPECS, decode_block,
+    mask_self_bits_set as ems_mask_self_bits_set,
+    mask_supports_address, mask_words_valid,
 )
 from ..ems_controller.state import StateStore
 from ..measurements import BlockResult
@@ -35,12 +37,14 @@ from .recorder import (
 )
 from .ram_first import RamFirstRuntime
 from .plan import (
-    ALL_SPECS, DC_BUS_SPEC, ESSENTIAL_SPECS, MASK_SPECS_ORDER,
-    CONTROL_SPECS_ORDER, PCU_SPECS_ORDER, SPEC_BY_NAME, STATE_SPEC,
-    LocalBlockSpec, TimingEstimator, spec_for_range,
+    ALL_SPECS, DC_BUS_SPEC, ESSENTIAL_NAMES, ESSENTIAL_SPECS,
+    GATED_BLOCK_MASKS, LOAD_REGISTER_NAMES, MASK_NAMES, MASK_SPECS_ORDER,
+    OPTIONAL_MASK_SPECS, PARTIAL_MASK_BLOCK_NAMES, CONTROL_SPECS_ORDER,
+    PCU_SPECS_ORDER, SPEC_BY_NAME, STATE_SPEC, LocalBlockSpec,
+    TimingEstimator, spec_for_range,
 )
 from .pcu_investigation import (
-    PcuInvestigationError, PcuInvestigationTransaction,
+    PcuInvestigationError, PcuInvestigationTransaction, decode_pcu_identity,
 )
 from .pcu_persistence import (
     PcuDualLastVerifiedStore, PcuLastVerifiedStore, PcuPersistenceError,
@@ -192,6 +196,10 @@ class LocalAcquisitionOwner:
         self._timing = TimingEstimator()
         self._blocks: dict[str, dict[str, Any]] = {}
         self._last_attempt_mono: dict[str, float] = {}
+        # Mask names whose cached capability support must be reacquired (for
+        # example after a communication-loss recovery).  No gated read may use
+        # a mask in this set.
+        self._mask_invalidated: set[str] = set()
         self._cycle_started_at: str | None = None
         self._cycle_completed_at: str | None = None
         self._cycle_started_mono: float | None = None
@@ -466,6 +474,239 @@ class LocalAcquisitionOwner:
             return self.config.pcu_interval_s
         return self.config.poll_interval_s
 
+    # -- capability-mask gating (MI-01) ----------------------------------------
+    def _mask_state(self, mask_name: str, now_mono: float) -> dict[str, Any]:
+        """Fresh self-bit-valid reviewed capability mask or explicit unknown."""
+        spec = SPEC_BY_NAME.get(mask_name)
+        base = spec.address if spec is not None else None
+        internal = self._blocks.get(mask_name) or {}
+        latest = internal.get("latest")
+        max_age = self._block_max_age_s(spec) if spec is not None else None
+        raw = latest.get("raw_words") if isinstance(latest, Mapping) else None
+        raw_words = (list(raw) if isinstance(raw, (list, tuple)) else None)
+        latest_outcome = (latest.get("outcome")
+                          if isinstance(latest, Mapping) else None)
+        age_s = None
+        if isinstance(latest, Mapping):
+            age_s = round(max(
+                0.0, now_mono - latest.get("_observed_mono", now_mono)), 3)
+        words_valid = mask_words_valid(raw_words)
+        self_bits_valid = bool(
+            words_valid and base is not None and
+            ems_mask_self_bits_set(raw_words, base))
+        evidence: dict[str, Any] = {
+            "name": mask_name,
+            "address": base,
+            "count": spec.count if spec is not None else None,
+            "outcome": latest_outcome or "not_acquired",
+            "fresh": False,
+            "age_s": age_s,
+            "max_age_s": max_age,
+            "words_valid": words_valid,
+            "self_bits_valid": self_bits_valid,
+            "raw_words": raw_words,
+        }
+        if latest is None:
+            return {
+                "status": "missing", "outcome": "mask_not_acquired",
+                "reason": "mask_not_acquired",
+                "evidence": evidence, "words": None,
+            }
+        if latest_outcome != "success" or raw_words is None:
+            reason = "mask_not_acquired_fresh"
+            if latest_outcome not in (None, "success"):
+                reason = f"mask_read_failed:{latest.get('error_category') or latest_outcome}"
+            evidence["reason"] = reason
+            return {
+                "status": "unavailable", "outcome": "capability_unknown",
+                "reason": reason,
+                "evidence": evidence, "words": None,
+            }
+        if not words_valid:
+            evidence["reason"] = "mask_words_invalid"
+            return {
+                "status": "invalid", "outcome": "capability_unknown",
+                "reason": "mask_words_invalid",
+                "evidence": evidence, "words": None,
+            }
+        if not self_bits_valid:
+            evidence["reason"] = "mask_self_bits_invalid"
+            return {
+                "status": "invalid", "outcome": "capability_unknown",
+                "reason": "mask_self_bits_invalid",
+                "evidence": evidence, "words": None,
+            }
+        if mask_name in self._mask_invalidated:
+            evidence["reason"] = "mask_reacquire_required"
+            return {
+                "status": "invalidated", "outcome": "capability_unknown",
+                "reason": "mask_reacquire_required",
+                "evidence": evidence, "words": None,
+            }
+        if age_s is not None and max_age is not None and age_s > max_age:
+            evidence["reason"] = "mask_stale"
+            return {
+                "status": "stale", "outcome": "capability_unknown",
+                "reason": "mask_stale",
+                "evidence": evidence, "words": None,
+            }
+        evidence["fresh"] = True
+        return {
+            "status": "valid", "outcome": None, "reason": None,
+            "evidence": evidence, "words": raw_words,
+        }
+
+    def _evaluate_block_gate(self, spec: LocalBlockSpec | None,
+                             now_mono: float) -> dict[str, Any]:
+        """Evaluate the reviewed capability gate for one block."""
+        if spec is None or spec.name not in GATED_BLOCK_MASKS:
+            return {
+                "gated": False, "allowed": True,
+                "capability_status": "not_applicable",
+                "capability_mask": None, "skip_outcome": None,
+                "reason": None, "supported_addresses": None,
+                "unsupported_addresses": None,
+            }
+        mask_name, base = GATED_BLOCK_MASKS[spec.name]
+        mask = self._mask_state(mask_name, now_mono)
+        evidence = dict(mask["evidence"])
+        if mask["status"] != "valid":
+            evidence["reason"] = mask["reason"]
+            return {
+                "gated": True, "allowed": False,
+                "capability_status": "unknown",
+                "capability_mask": evidence,
+                "skip_outcome": mask["outcome"] or "capability_unknown",
+                "reason": (f"Not requested: {mask['reason']} "
+                           f"({mask_name}@{base:#06x})"),
+                "supported_addresses": [],
+                "unsupported_addresses": list(range(
+                    spec.address, spec.address + spec.count)),
+            }
+        words = mask["words"]
+        supported: list[int] = []
+        unsupported: list[int] = []
+        try:
+            for address in range(spec.address, spec.address + spec.count):
+                if mask_supports_address(words, base, address):
+                    supported.append(address)
+                else:
+                    unsupported.append(address)
+        except ValueError as exc:
+            evidence["reason"] = "mask_words_invalid"
+            return {
+                "gated": True, "allowed": False,
+                "capability_status": "unknown",
+                "capability_mask": evidence,
+                "skip_outcome": "capability_unknown",
+                "reason": f"Not requested: {exc}",
+                "supported_addresses": [],
+                "unsupported_addresses": list(range(
+                    spec.address, spec.address + spec.count)),
+            }
+        evidence["supported_addresses"] = supported
+        evidence["unsupported_addresses"] = unsupported
+        evidence["partial"] = bool(supported and unsupported)
+        if not unsupported:
+            return {
+                "gated": True, "allowed": True,
+                "capability_status": "supported",
+                "capability_mask": evidence,
+                "skip_outcome": None, "reason": None,
+                "supported_addresses": supported,
+                "unsupported_addresses": [],
+            }
+        if not supported:
+            detail = (
+                "Not requested: capability mask declares the address "
+                f"unsupported ({spec.name}@{spec.address:#06x})")
+            return {
+                "gated": True, "allowed": False,
+                "capability_status": "unsupported",
+                "capability_mask": evidence,
+                "skip_outcome": "unsupported_by_mask",
+                "reason": detail,
+                "supported_addresses": [],
+                "unsupported_addresses": unsupported,
+            }
+        # Partial support: never request an unsupported address. Multiword
+        # blocks keep explicit partial/unsupported evidence rather than
+        # fabricating a complete success.
+        detail = (
+            "Not requested: partial capability mask support for "
+            f"{spec.name} (supported {[hex(a) for a in supported]}, "
+            f"unsupported {[hex(a) for a in unsupported]})")
+        if spec.name in PARTIAL_MASK_BLOCK_NAMES:
+            detail = (
+                "Not requested: partial mask for reviewed multiword block "
+                f"{spec.name} is recorded explicitly as partial/unsupported "
+                f"(supported {[hex(a) for a in supported]}, "
+                f"unsupported {[hex(a) for a in unsupported]})")
+        return {
+            "gated": True, "allowed": False,
+            "capability_status": "unsupported",
+            "capability_mask": evidence,
+            "skip_outcome": "unsupported_by_mask",
+            "reason": detail,
+            "supported_addresses": supported,
+            "unsupported_addresses": unsupported,
+        }
+
+    def _record_skip_result(self, spec: LocalBlockSpec, outcome: str,
+                            detail: str, sequence: int, now_mono: float,
+                            gate: Mapping[str, Any] | None = None) -> None:
+        """Explicit not-requested capability skip; never success or zero."""
+        current = self._blocks.setdefault(
+            spec.name, {"latest": None, "last_success": None})
+        current["latest"] = {
+            "name": spec.name, "address": spec.address,
+            "count": spec.count,
+            "outcome": outcome,
+            "raw_words": None,
+            "request_started_at": None,
+            "response_received_at": None,
+            "latency_ms": None,
+            "error": detail,
+            "error_category": outcome,
+            "observed_sequence": sequence,
+            "source": "local_acquisition",
+            "provenance": self._provenance(sequence=sequence),
+            "capability_status": (gate or {}).get("capability_status"),
+            "capability_mask": (gate or {}).get("capability_mask"),
+            "_observed_mono": now_mono,
+        }
+
+    def _record_withheld_result(self, spec: LocalBlockSpec, result: BlockResult,
+                                *, reason: str, error_category: str,
+                                sequence: int, now_mono: float) -> None:
+        """Preserve raw words as withheld attribution evidence only."""
+        current = self._blocks.setdefault(
+            spec.name, {"latest": None, "last_success": None})
+        withheld_raw = (list(result.raw)
+                        if isinstance(result.raw, (list, tuple)) else None)
+        current["latest"] = {
+            "name": spec.name, "address": spec.address,
+            "count": spec.count,
+            "outcome": "attribution_withheld",
+            "raw_words": None,
+            "withheld_raw_words": withheld_raw,
+            "request_started_at": _iso(result.request_started_at)
+            if result.request_started_at else None,
+            "response_received_at": _iso(result.response_received_at)
+            if result.response_received_at else None,
+            "latency_ms": result.latency_ms,
+            "error": reason,
+            "error_category": error_category,
+            "observed_sequence": sequence,
+            "source": "local_acquisition",
+            "provenance": self._provenance(sequence=sequence),
+            "_observed_mono": now_mono,
+        }
+
+    def _invalidate_masks(self) -> None:
+        """Require reacquisition before trusting capability support again."""
+        self._mask_invalidated.update(MASK_NAMES)
+
     def _internal_success_entry(self, spec: LocalBlockSpec, result: BlockResult,
                                 sequence: int, observed_mono: float) -> dict[str, Any]:
         return {
@@ -518,13 +759,166 @@ class LocalAcquisitionOwner:
                 "_observed_mono": now_mono,
             }
 
+    @staticmethod
+    def _selector_word(raw: Any) -> int | None:
+        if not isinstance(raw, (list, tuple)) or len(raw) != 1:
+            return None
+        word = raw[0]
+        if isinstance(word, bool) or not isinstance(word, int) or \
+                not 0 <= word <= 0xFFFF:
+            return None
+        return word
+
+    def _pcu_known_identities(self) -> dict[int, dict[str, Any]]:
+        """Collect module serial/code identity evidence already verified."""
+        identities: dict[int, dict[str, Any]] = {}
+
+        def add(module_id: Any, serial: Any, raw_words: Any, source: str) -> None:
+            if isinstance(module_id, bool):
+                return
+            try:
+                mid = int(module_id)
+            except (TypeError, ValueError):
+                return
+            if not 1 <= mid <= 32:
+                return
+            serial_text = (serial.strip() if isinstance(serial, str) and
+                           serial.strip() else None)
+            raw = (list(raw_words)
+                   if isinstance(raw_words, (list, tuple)) else None)
+            if raw:
+                try:
+                    decoded = decode_pcu_identity(raw)
+                except Exception:
+                    decoded = {}
+                decoded_id = decoded.get("module_id")
+                decoded_serial = decoded.get("serial_ascii")
+                if decoded_id is not None and decoded_id != mid:
+                    serial_text = None
+                elif serial_text is None:
+                    if isinstance(decoded_serial, str) and decoded_serial.strip():
+                        serial_text = decoded_serial.strip()
+                elif isinstance(decoded_serial, str) and decoded_serial.strip() \
+                        and decoded_serial.strip() != serial_text:
+                    serial_text = None
+            identities[mid] = {
+                "module_id": mid,
+                "serial_ascii": serial_text,
+                "raw_words": raw,
+                "source": source,
+            }
+
+        investigation = self._pcu_investigation_last_verified_result
+        if isinstance(investigation, Mapping):
+            modules = investigation.get("modules")
+            if isinstance(modules, Mapping):
+                for key, module in modules.items():
+                    if not isinstance(module, Mapping):
+                        continue
+                    identity = (module.get("identity")
+                                if isinstance(module.get("identity"), Mapping)
+                                else {})
+                    add(identity.get("module_id", module.get("module_id", key)),
+                        identity.get("serial_ascii",
+                                     module.get("serial_ascii")),
+                        identity.get("raw_words",
+                                     identity.get("serial_raw_words")),
+                        "pcu_investigation_last_verified")
+        dual = self._pcu_dual_last_verified_result
+        if isinstance(dual, Mapping):
+            capture = (dual.get("capture")
+                       if isinstance(dual.get("capture"), Mapping) else dual)
+            identity = (capture.get("identity")
+                        if isinstance(capture.get("identity"), Mapping)
+                        else {})
+            add(identity.get("module_id", capture.get("module_id")),
+                identity.get("serial_ascii"),
+                identity.get("raw_words"), "pcu_dual_last_verified")
+            restoration = (capture.get("restoration")
+                           if isinstance(capture.get("restoration"), Mapping)
+                           else {})
+            journal = (restoration.get("journal")
+                       if isinstance(restoration.get("journal"), Mapping)
+                       else {})
+            original_words = journal.get("original_pcu1_identity_raw_words")
+            if isinstance(original_words, (list, tuple)) and len(original_words) >= 1:
+                add(original_words[0], None, original_words,
+                    "pcu_dual_last_verified_restoration")
+        return identities
+
+    def _pcu_selector_identity(
+            self, selector: int | None) -> dict[str, Any]:
+        known = self._pcu_known_identities()
+        if selector is None or selector not in (1, 2):
+            return {
+                "identity_checked": bool(known),
+                "identity_verified": False,
+                "identity_source": "selector_readback",
+                "identity_module_id": None,
+                "identity_serial_ascii": None,
+                "identity_reason": "selector_missing_or_invalid",
+            }
+        if known:
+            expected = known.get(selector)
+            if expected is None:
+                return {
+                    "identity_checked": True,
+                    "identity_verified": False,
+                    "identity_source": "known_module_identities",
+                    "identity_module_id": selector,
+                    "identity_serial_ascii": None,
+                    "identity_reason": "selector_unexpected_for_known_identity",
+                }
+            if expected.get("module_id") != selector:
+                return {
+                    "identity_checked": True,
+                    "identity_verified": False,
+                    "identity_source": expected.get("source"),
+                    "identity_module_id": expected.get("module_id"),
+                    "identity_serial_ascii": expected.get("serial_ascii"),
+                    "identity_reason": "module_identity_mismatch",
+                }
+            serial = expected.get("serial_ascii")
+            if not isinstance(serial, str) or not serial.strip():
+                return {
+                    "identity_checked": True,
+                    "identity_verified": False,
+                    "identity_source": expected.get("source"),
+                    "identity_module_id": selector,
+                    "identity_serial_ascii": None,
+                    "identity_reason": "serial_identity_missing",
+                }
+            return {
+                "identity_checked": True,
+                "identity_verified": True,
+                "identity_source": expected.get("source"),
+                "identity_module_id": selector,
+                "identity_serial_ascii": serial,
+                "identity_reason": None,
+            }
+        # No persisted/verified module identity is available yet. The selector
+        # ordinal alone is insufficient for module attribution; withhold
+        # selected-module values until serial/module identity evidence is
+        # verified (fail closed, raw words preserved as withheld evidence).
+        return {
+            "identity_checked": False,
+            "identity_verified": False,
+            "identity_source": "selector_module_id_only",
+            "identity_module_id": selector,
+            "identity_serial_ascii": None,
+            "identity_reason": "serial_identity_missing",
+        }
+
     def _run_pcu_group(self, sequence: int, now_mono: float):
         """Read selector -> state/temp -> electrical -> selector verification.
 
         The group is only scheduled when all four serial reads fit in the
         cycle budget. Both selector reads bracket the group and are preserved
         in the selector block's ``selector_check`` evidence; no selector write
-        is ever performed.
+        is ever performed. Selected-module measurements are published only
+        when the bracket is consistent and module identity evidence is
+        verified; otherwise raw words are preserved explicitly as withheld
+        evidence and no fresh/success result is recorded.
         """
         selector_spec, state_spec, electrical_spec = PCU_SPECS_ORDER
         reads = 0
@@ -533,14 +927,14 @@ class LocalAcquisitionOwner:
         yielded = False
         if not self.ownership.allows_local_acquisition(self.config.owner_id):
             return reads, errors, connection_lost, True
-        pre = self._read_spec(selector_spec, sequence, self.clock())
+        pre = self._read_raw_spec(selector_spec, sequence, now_mono)
         reads += 1
         if pre.outcome != "success":
             errors += 1
         if pre.error_category == "connection_lost":
             connection_lost = True
-        results = {selector_spec.name: pre}
-        selector_check = {
+        selector_before = self._selector_word(pre.raw)
+        selector_check: dict[str, Any] = {
             "before_raw": list(pre.raw) if pre.raw is not None else None,
             "after_raw": None,
             "consistent": False,
@@ -549,6 +943,8 @@ class LocalAcquisitionOwner:
             "before_response_received_at": _iso(pre.response_received_at)
             if pre.response_received_at else None,
             "after_response_received_at": None,
+            "selector_before": selector_before,
+            "selector_after": None,
         }
         if pre.outcome != "success" or pre.raw is None:
             state_result = electrical_result = post = None
@@ -556,8 +952,7 @@ class LocalAcquisitionOwner:
             yielded = True
             state_result = electrical_result = post = None
         else:
-            state_result = self._read_spec(state_spec, sequence, self.clock())
-            results[state_spec.name] = state_result
+            state_result = self._read_raw_spec(state_spec, sequence, now_mono)
             reads += 1
             if state_result.outcome != "success":
                 errors += 1
@@ -567,9 +962,8 @@ class LocalAcquisitionOwner:
                 yielded = True
                 electrical_result = post = None
             else:
-                electrical_result = self._read_spec(
-                    electrical_spec, sequence, self.clock())
-                results[electrical_spec.name] = electrical_result
+                electrical_result = self._read_raw_spec(
+                    electrical_spec, sequence, now_mono)
                 reads += 1
                 if electrical_result.outcome != "success":
                     errors += 1
@@ -580,7 +974,6 @@ class LocalAcquisitionOwner:
                     yielded = True
                     post = None
                 else:
-                    started = _utc(self.wall_clock)
                     try:
                         post = _read_block(
                             self._device, self.transport,
@@ -600,34 +993,114 @@ class LocalAcquisitionOwner:
                         errors += 1
                     if post.error_category == "connection_lost":
                         connection_lost = True
+                    selector_after = self._selector_word(post.raw)
                     selector_check["after_outcome"] = post.outcome
                     selector_check["after_raw"] = (
                         list(post.raw) if post.raw is not None else None)
                     selector_check["after_response_received_at"] = (
                         _iso(post.response_received_at)
                         if post.response_received_at else None)
+                    selector_check["selector_after"] = selector_after
                     selector_check["consistent"] = bool(
                         pre.raw == post.raw and
-                        post.outcome == "success")
-                    if not selector_check["consistent"]:
-                        errors += 1
-                        self._emit("pcu_selector_inconsistent", "warning", {
-                            "request_id": None,
-                            "before_raw": selector_check["before_raw"],
-                            "after_raw": selector_check["after_raw"],
-                            "before_outcome": selector_check["before_outcome"],
-                            "after_outcome": selector_check["after_outcome"],
-                            "action": "PCU group preserved; selector consistency recorded false; no write performed",
-                        })
+                        post.outcome == "success" and
+                        selector_before in (1, 2) and
+                        selector_after == selector_before)
+        identity_check = self._pcu_selector_identity(selector_before)
+        selector_check.update(identity_check)
+        selector_check["identity"] = {
+            "checked": identity_check.get("identity_checked"),
+            "verified": identity_check.get("identity_verified"),
+            "source": identity_check.get("identity_source"),
+            "module_id": identity_check.get("identity_module_id"),
+            "serial_ascii": identity_check.get("identity_serial_ascii"),
+            "reason": identity_check.get("identity_reason"),
+        }
+        if not selector_check["consistent"]:
+            attribution_ok = False
+            attribution_reason = "selector_inconsistent"
+        elif identity_check.get("identity_verified") is not True:
+            attribution_ok = False
+            attribution_reason = (
+                str(identity_check.get("identity_reason") or
+                    "identity_unverified"))
+        else:
+            attribution_ok = True
+            attribution_reason = None
+        selector_check["attribution"] = (
+            "verified" if attribution_ok else "withheld")
+        selector_check["withheld_reason"] = attribution_reason
+        selector_check["error_category"] = (
+            None if attribution_ok else (
+                "selector_inconsistent"
+                if not selector_check["consistent"] else
+                "selector_identity_issue"))
+        if not selector_check["consistent"]:
+            self._emit("pcu_selector_inconsistent", "warning", {
+                "request_id": None,
+                "before_raw": selector_check["before_raw"],
+                "after_raw": selector_check["after_raw"],
+                "before_outcome": selector_check["before_outcome"],
+                "after_outcome": selector_check["after_outcome"],
+                "selector_before": selector_before,
+                "selector_after": selector_check.get("selector_after"),
+                "identity_verified": identity_check.get("identity_verified"),
+                "action": "PCU selected measurements withheld as attribution_withheld; raw evidence preserved; no write performed",
+            })
+        elif not attribution_ok:
+            self._emit("pcu_selector_identity_unverified", "warning", {
+                "selector_raw": selector_check["before_raw"],
+                "identity": identity_check,
+                "action": "PCU selected measurements withheld as attribution_withheld; raw evidence preserved; no write performed",
+            })
         for spec in PCU_SPECS_ORDER:
             self._last_attempt_mono[spec.name] = now_mono
             self._blocks.setdefault(spec.name, {
                 "latest": None, "last_success": None})
             self._blocks[spec.name]["selector_check"] = selector_check
+
+        def record_selected(spec: LocalBlockSpec, result: BlockResult | None) -> None:
+            if result is None:
+                return
+            if result.outcome != "success" or result.raw is None:
+                self._record_result(spec, result, sequence, now_mono)
+                return
+            if attribution_ok:
+                self._record_result(spec, result, sequence, now_mono)
+                return
+            self._record_withheld_result(
+                spec, result, reason=(
+                    f"Selected-module attribution withheld: "
+                    f"{selector_check['withheld_reason']}"),
+                error_category=str(selector_check["error_category"]),
+                sequence=sequence, now_mono=now_mono)
+
+        if pre.outcome == "success" and pre.raw is not None:
+            if attribution_ok:
+                self._record_result(selector_spec, pre, sequence, now_mono)
+            else:
+                self._record_withheld_result(
+                    selector_spec, pre, reason=(
+                        f"Selected-module attribution withheld: "
+                        f"{selector_check['withheld_reason']}"),
+                    error_category=str(selector_check["error_category"]),
+                    sequence=sequence, now_mono=now_mono)
+        else:
+            self._record_result(selector_spec, pre, sequence, now_mono)
+        record_selected(state_spec, state_result
+                        if pre.outcome == "success" and
+                        pre.raw is not None else None)
+        record_selected(electrical_spec, electrical_result
+                        if pre.outcome == "success" and
+                        pre.raw is not None else None)
+        if connection_lost or errors:
+            # Failed PCU-group communication also invalidates cached mask
+            # support; do not keep trusting pre-failure mask evidence.
+            self._invalidate_masks()
         return reads, errors, connection_lost, yielded
 
-    def _read_spec(self, spec: LocalBlockSpec, sequence: int,
-                   now_mono: float) -> BlockResult:
+    def _read_raw_spec(self, spec: LocalBlockSpec, sequence: int,
+                       now_mono: float) -> BlockResult:
         started_clock = self.clock()
         try:
             result = _read_block(self._device, self.transport, spec.name,
@@ -643,8 +1116,23 @@ class LocalAcquisitionOwner:
         measured_ms = max(0.0, (self.clock() - started_clock) * 1000.0)
         if result.latency_ms is not None and measured_ms > result.latency_ms:
             result = replace(result, latency_ms=round(measured_ms, 3))
+        return result
+
+    def _read_spec(self, spec: LocalBlockSpec, sequence: int,
+                   now_mono: float) -> BlockResult:
+        result = self._read_raw_spec(spec, sequence, now_mono)
         self._record_result(spec, result, sequence, now_mono)
         self._last_attempt_mono[spec.name] = now_mono
+        if spec.name in MASK_NAMES and result.outcome == "success":
+            self._mask_invalidated.discard(spec.name)
+        # Any communication failure invalidates cached capability support; the
+        # next recovery cycle must reacquire reviewed masks before trusting
+        # their bits again.
+        if result.outcome != "success":
+            # Any failed read (timeout, Modbus exception, connection loss,
+            # protocol/transport error, etc.) invalidates cached capability
+            # support; recovery must reacquire reviewed masks first.
+            self._invalidate_masks()
         return result
 
     def _public_block(self, spec: LocalBlockSpec, now_mono: float) -> dict[str, Any]:
@@ -653,8 +1141,18 @@ class LocalAcquisitionOwner:
         last_success = internal.get("last_success")
         max_age = self._block_max_age_s(spec)
         base_prov = self._provenance(sequence=self.sequence)
+        gate = self._evaluate_block_gate(spec, now_mono)
+        capability_fields = {
+            "capability_status": gate["capability_status"],
+            "capability_mask": gate["capability_mask"],
+        }
+        if gate.get("supported_addresses") is not None:
+            capability_fields["supported_addresses"] = list(
+                gate.get("supported_addresses") or [])
+            capability_fields["unsupported_addresses"] = list(
+                gate.get("unsupported_addresses") or [])
         if latest is None:
-            return {
+            block = {
                 "name": spec.name, "address": spec.address,
                 "count": spec.count, "kind": spec.kind,
                 "description": spec.description,
@@ -662,19 +1160,50 @@ class LocalAcquisitionOwner:
                 "request_started_at": None, "response_received_at": None,
                 "latency_ms": None, "error": None, "error_category": None,
                 "observed_sequence": None, "age_s": None,
-                "max_age_s": max_age, "fresh": False,
+                "max_age_s": max_age, "fresh": False, "stale": False,
                 "source": "local_acquisition", "provenance": base_prov,
                 "last_success": None,
+                **capability_fields,
             }
+            if internal.get("selector_check") is not None:
+                block["selector_check"] = internal["selector_check"]
+            return block
         age = round(max(0.0, now_mono - latest.get("_observed_mono", now_mono)), 3)
         outcome = latest.get("outcome")
         fresh = False
         raw_words = None
-        if outcome == "success" and age <= max_age:
-            fresh = True
-            raw_words = latest.get("raw_words")
-        elif outcome == "success":
-            outcome = "stale"
+        error = latest.get("error")
+        error_category = latest.get("error_category")
+        withheld_raw_words = latest.get("withheld_raw_words")
+        if outcome == "success":
+            if gate["gated"] and not gate["allowed"]:
+                # Mask changed/expired/unsupported since the last read: never
+                # expose prior support as current/fresh; last_success remains
+                # separately preserved below.
+                outcome = gate["skip_outcome"]
+                error = gate["reason"]
+                error_category = gate["skip_outcome"]
+            elif age <= max_age:
+                fresh = True
+                raw_words = latest.get("raw_words")
+            else:
+                outcome = "stale"
+                error_category = error_category or "stale"
+        elif outcome == "attribution_withheld":
+            withheld_raw_words = latest.get("withheld_raw_words")
+        if gate["gated"] and not gate["allowed"] and outcome != "attribution_withheld":
+            # Explicit capability skip outcome is authoritative for the public
+            # block even when the stored latest entry was a skip recorded
+            # earlier under another mask state.
+            if outcome in ("mask_not_acquired", "capability_unknown",
+                           "unsupported_by_mask", "stale"):
+                outcome = gate["skip_outcome"]
+                error = gate["reason"]
+                error_category = gate["skip_outcome"]
+            elif outcome == "success":
+                outcome = gate["skip_outcome"]
+                error = gate["reason"]
+                error_category = gate["skip_outcome"]
         last_success_public = None
         if last_success is not None:
             success_age = round(
@@ -684,8 +1213,10 @@ class LocalAcquisitionOwner:
                 if not key.startswith("_")
             }
             last_success_public["age_s"] = success_age
-            last_success_public["stale"] = (
-                success_age > self._block_max_age_s(spec))
+            last_success_public["fresh"] = False
+            last_success_public["stale"] = bool(
+                success_age > self._block_max_age_s(spec) or not fresh or
+                outcome != "success")
         block = {
             "name": spec.name, "address": spec.address,
             "count": spec.count, "kind": spec.kind,
@@ -695,14 +1226,22 @@ class LocalAcquisitionOwner:
             "request_started_at": latest.get("request_started_at"),
             "response_received_at": latest.get("response_received_at"),
             "latency_ms": latest.get("latency_ms"),
-            "error": latest.get("error"),
-            "error_category": latest.get("error_category"),
+            "error": error,
+            "error_category": error_category,
             "observed_sequence": latest.get("observed_sequence"),
             "age_s": age, "max_age_s": max_age, "fresh": fresh,
+            "stale": bool(not fresh),
             "source": "local_acquisition",
             "provenance": latest.get("provenance") or base_prov,
             "last_success": last_success_public,
+            **capability_fields,
         }
+        if outcome == "attribution_withheld":
+            block["withheld_raw_words"] = (
+                list(withheld_raw_words)
+                if isinstance(withheld_raw_words, (list, tuple)) else None)
+            block["attribution_withheld"] = True
+            block["withheld_reason"] = error
         if internal.get("selector_check") is not None:
             block["selector_check"] = internal["selector_check"]
         return block
@@ -926,13 +1465,23 @@ class LocalAcquisitionOwner:
         with self._condition:
             self._gateway_busy = True
         try:
-            # Essential one-second sequence (existing reviewed plan).
+            # Essential one-second sequence (existing reviewed plan). AC/PV/
+            # battery first, then the LOAD/EPS capability mask, then only the
+            # LOAD registers that the fresh self-bit-valid mask supports.
             for spec in ESSENTIAL_SPECS:
                 if connection_lost:
                     break
                 if not self.ownership.allows_local_acquisition(self.config.owner_id):
                     yielded = True
                     break
+                if spec.name in LOAD_REGISTER_NAMES:
+                    gate = self._evaluate_block_gate(spec, self.clock())
+                    if gate["gated"] and not gate["allowed"]:
+                        self._record_skip_result(
+                            spec, gate["skip_outcome"], gate["reason"],
+                            sequence, self.clock(), gate)
+                        self._last_attempt_mono[spec.name] = self.clock()
+                        continue
                 estimated_total += self._timing.estimate(spec, self.clock())
                 result = self._read_spec(spec, sequence, self.clock())
                 reads += 1
@@ -1039,15 +1588,22 @@ class LocalAcquisitionOwner:
                 advance_dual_actions(1)
 
             now = self.clock()
-            candidates: list[tuple[float, int, LocalBlockSpec | None]] = []
+            candidates: list[tuple[float, int, int, LocalBlockSpec | None]] = []
             if not yielded:
-                for spec in (STATE_SPEC, DC_BUS_SPEC) + MASK_SPECS_ORDER + \
+                for spec in (STATE_SPEC, DC_BUS_SPEC) + OPTIONAL_MASK_SPECS + \
                         CONTROL_SPECS_ORDER:
                     last = self._last_attempt_mono.get(spec.name)
                     interval = self._interval_for(spec)
                     due_at = (last + interval) if last is not None else 0.0
+                    if spec.name in MASK_NAMES and \
+                            spec.name in self._mask_invalidated:
+                        # Reacquire masks before trusting capability support
+                        # again after communication recovery.
+                        due_at = -1.0
                     if now >= due_at:
-                        candidates.append((due_at, ALL_SPECS.index(spec), spec))
+                        candidates.append((
+                            due_at, 0 if spec.name in MASK_NAMES else 1,
+                            ALL_SPECS.index(spec), spec))
                 pcu_attempts = [self._last_attempt_mono[spec.name]
                                 for spec in PCU_SPECS_ORDER
                                 if spec.name in self._last_attempt_mono]
@@ -1056,10 +1612,13 @@ class LocalAcquisitionOwner:
                            if pcu_last is not None else 0.0)
                 if now >= pcu_due and self._pcu_investigation is None and \
                         self._pcu_dual is None:
-                    candidates.append((pcu_due,
+                    candidates.append((pcu_due, 1,
                                        ALL_SPECS.index(PCU_SPECS_ORDER[0]), None))
-                candidates.sort(key=lambda item: (item[0], item[1]))
-            for _due_at, _order, spec in candidates:
+                # Due reviewed masks are evaluated first so a refreshed mask
+                # is never bypassed by a gated read in the same cycle; when no
+                # mask is due the normal due-time/protection ordering holds.
+                candidates.sort(key=lambda item: (item[1], item[0], item[2]))
+            for _due_at, _priority, _order, spec in candidates:
                 if connection_lost or control_reads >= max_control or yielded:
                     break
                 if not self.ownership.allows_local_acquisition(
@@ -1106,6 +1665,13 @@ class LocalAcquisitionOwner:
                         connection_lost = True
                     if group_yielded:
                         yielded = True
+                    continue
+                gate = self._evaluate_block_gate(spec, self.clock())
+                if gate["gated"] and not gate["allowed"]:
+                    self._record_skip_result(
+                        spec, gate["skip_outcome"], gate["reason"],
+                        sequence, self.clock(), gate)
+                    self._last_attempt_mono[spec.name] = self.clock()
                     continue
                 estimate = self._timing.estimate(spec, self.clock())
                 elapsed = self.clock() - now_mono

@@ -635,16 +635,25 @@ class EvidenceQueries:
         metadata_values = metadata.get("values") or {}
 
         def latest_aux(db, parameter_id):
+            prefix = f"{parameter_id}_"
             row = db.execute(
                 """SELECT b.parameter_id,b.start_address,b.response_received_at,
                           b.raw_words_json,v.value_json,s.snapshot_id
                    FROM auxiliary_blocks b
                    JOIN auxiliary_snapshots s ON s.snapshot_id=b.snapshot_id
                    JOIN auxiliary_values v ON v.block_id=b.block_id
-                   WHERE s.device_id=? AND b.parameter_id=?
+                   WHERE s.device_id=?
                      AND b.outcome='success' AND b.decode_outcome='success'
+                     AND (
+                       b.parameter_id=?
+                       OR json_extract(COALESCE(v.value_json,'{}'),
+                                       '$.plan_block_name')=?
+                       OR substr(b.parameter_id,1,?)=?
+                     )
                    ORDER BY b.response_received_at DESC,b.block_id DESC
-                   LIMIT 1""", (device_id, parameter_id)).fetchone()
+                   LIMIT 1""",
+                (device_id, parameter_id, parameter_id,
+                 len(prefix), prefix)).fetchone()
             if row is None:
                 return None
             try:
@@ -664,8 +673,15 @@ class EvidenceQueries:
                     field = next(iter(fields.values()))
                 if not isinstance(field, Mapping):
                     field = None
+            plan_block_name = (
+                value.get("plan_block_name")
+                if isinstance(value, Mapping) else None)
             return {
                 "parameter_id": parameter_id,
+                "plan_block_name": (
+                    plan_block_name if isinstance(plan_block_name, str)
+                    and plan_block_name else parameter_id),
+                "sub_block_parameter_id": row["parameter_id"],
                 "address": row["start_address"],
                 "observed_at": row["response_received_at"],
                 "snapshot_id": row["snapshot_id"],
@@ -915,6 +931,17 @@ class EvidenceQueries:
                           if entry["value_json"] is not None else None)
         if isinstance(entry["value"], int) and abs(entry["value"]) > 2**53 - 1:
             entry["value"] = str(entry["value"])
+        if isinstance(entry["value"], Mapping):
+            plan_block_name = entry["value"].get("plan_block_name")
+            if isinstance(plan_block_name, str) and plan_block_name:
+                entry.setdefault("plan_block_name", plan_block_name)
+            sub_block_name = entry["value"].get("sub_block_name")
+            if isinstance(sub_block_name, str) and sub_block_name:
+                entry.setdefault("sub_block_name", sub_block_name)
+            for key in ("plan_block_address", "plan_block_count",
+                        "sub_block_address", "sub_block_count"):
+                if entry["value"].get(key) is not None:
+                    entry.setdefault(key, entry["value"].get(key))
         interpretations = {}
         for field, interpreter in BLOCK_INTERPRETATIONS.get(entry["parameter_id"], ()):
             candidate = interpreter(entry.get("raw_words"))
@@ -1084,28 +1111,75 @@ class EvidenceQueries:
                            WHERE s.device_id=? AND s.kind=?
                              AND b.outcome='success'""",
                         (device_id, kind))])
+                plan_blocks = ({item.name: item for item in plan.blocks}
+                               if plan is not None else {})
                 for parameter_id in parameter_names:
-                    block = db.execute(
-                        """SELECT b.*,v.value_json,v.unit AS value_unit,
-                           v.semantic_status,
-                           v.decoder_version AS value_decoder_version,
-                           s.snapshot_id AS origin_snapshot,
-                           s.started_at AS snapshot_started_at,
-                           s.completed_at AS snapshot_completed_at,
-                           s.discovery_status AS snapshot_status
-                           FROM auxiliary_blocks b
-                           JOIN auxiliary_snapshots s
-                             ON s.snapshot_id=b.snapshot_id
-                           LEFT JOIN auxiliary_values v
-                             ON v.block_id=b.block_id
-                           WHERE b.parameter_id=? AND b.outcome='success'
-                             AND s.device_id=? AND s.kind=?
-                           ORDER BY b.response_received_at DESC,
-                                    b.block_id DESC LIMIT 1""",
-                        (parameter_id, device_id, kind)).fetchone()
+                    plan_block = plan_blocks.get(parameter_id)
+                    prefix = f"{parameter_id}_"
+                    if plan_block is not None:
+                        block = db.execute(
+                            """SELECT b.*,v.value_json,v.unit AS value_unit,
+                               v.semantic_status,
+                               v.decoder_version AS value_decoder_version,
+                               s.snapshot_id AS origin_snapshot,
+                               s.started_at AS snapshot_started_at,
+                               s.completed_at AS snapshot_completed_at,
+                               s.discovery_status AS snapshot_status
+                               FROM auxiliary_blocks b
+                               JOIN auxiliary_snapshots s
+                                 ON s.snapshot_id=b.snapshot_id
+                               LEFT JOIN auxiliary_values v
+                                 ON v.block_id=b.block_id
+                               WHERE (
+                                   b.parameter_id=?
+                                   OR json_extract(
+                                       COALESCE(v.value_json,'{}'),
+                                       '$.plan_block_name')=?
+                                   OR (
+                                     substr(b.parameter_id,1,?)=?
+                                     AND b.start_address>=?
+                                     AND b.start_address+b.register_count<=?
+                                   )
+                                 )
+                                 AND b.outcome='success'
+                                 AND s.device_id=? AND s.kind=?
+                               ORDER BY b.response_received_at DESC,
+                                        b.block_id DESC LIMIT 1""",
+                            (parameter_id, parameter_id, len(prefix), prefix,
+                             plan_block.address,
+                             plan_block.address + plan_block.count,
+                             device_id, kind)).fetchone()
+                    else:
+                        block = db.execute(
+                            """SELECT b.*,v.value_json,v.unit AS value_unit,
+                               v.semantic_status,
+                               v.decoder_version AS value_decoder_version,
+                               s.snapshot_id AS origin_snapshot,
+                               s.started_at AS snapshot_started_at,
+                               s.completed_at AS snapshot_completed_at,
+                               s.discovery_status AS snapshot_status
+                               FROM auxiliary_blocks b
+                               JOIN auxiliary_snapshots s
+                                 ON s.snapshot_id=b.snapshot_id
+                               LEFT JOIN auxiliary_values v
+                                 ON v.block_id=b.block_id
+                               WHERE (
+                                   b.parameter_id=?
+                                   OR json_extract(
+                                       COALESCE(v.value_json,'{}'),
+                                       '$.plan_block_name')=?
+                                   OR substr(b.parameter_id,1,?)=?
+                                 )
+                                 AND b.outcome='success'
+                                 AND s.device_id=? AND s.kind=?
+                               ORDER BY b.response_received_at DESC,
+                                        b.block_id DESC LIMIT 1""",
+                            (parameter_id, parameter_id, len(prefix), prefix,
+                             device_id, kind)).fetchone()
                     if block is not None:
-                        last_successes[parameter_id] = \
-                            self._diagnostic_block_entry(block)
+                        entry = self._diagnostic_block_entry(block)
+                        entry.setdefault("plan_block_name", parameter_id)
+                        last_successes[parameter_id] = entry
                 masks, mask_observed = {}, None
                 for address, name in MASK_DEFINITIONS.items():
                     row = db.execute("""SELECT b.raw_words_json,b.response_received_at
@@ -1235,6 +1309,20 @@ class EvidenceQueries:
                     "block": row["parameter_id"],
                     "block_address": row["start_address"],
                     "block_count": row["register_count"],
+                    "plan_block_name": (
+                        document.get("plan_block_name")
+                        if isinstance(document.get("plan_block_name"), str)
+                        and document.get("plan_block_name")
+                        else row["parameter_id"]),
+                    "plan_block_address": document.get(
+                        "plan_block_address", row["start_address"]),
+                    "plan_block_count": document.get(
+                        "plan_block_count", row["register_count"]),
+                    "sub_block_name": document.get("sub_block_name"),
+                    "sub_block_address": document.get(
+                        "sub_block_address", row["start_address"]),
+                    "sub_block_count": document.get(
+                        "sub_block_count", row["register_count"]),
                     "latency_ms": row["latency_ms"],
                     "snapshot_id": row["snapshot_id"],
                     "snapshot_started_at": row["started_at"],

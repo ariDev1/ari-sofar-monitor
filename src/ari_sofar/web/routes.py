@@ -959,6 +959,68 @@ def _local_snapshot_interface(device):
     return candidates[0]
 
 
+LOCAL_HISTORY_MAX_PAGES = 200
+LOCAL_HISTORY_PAGE_LIMIT = 5000
+
+
+async def _fetch_local_history_paginated(device, *, start=None, end=None,
+                                         channels=None, include_raw=False,
+                                         page_limit=LOCAL_HISTORY_PAGE_LIMIT,
+                                         max_pages=LOCAL_HISTORY_MAX_PAGES):
+    """Fetch every required page or report an explicit incomplete/truncated result."""
+    samples: list[dict[str, Any]] = []
+    pages = 0
+    after = None
+    seen_cursors: set[int] = set()
+    truncated = False
+    error = None
+    resolution = None
+    last_page: dict[str, Any] = {}
+    while True:
+        if pages >= max_pages:
+            truncated = True
+            error = f"max_pages_exceeded:{max_pages}"
+            break
+        try:
+            page = await _fetch_local_history(
+                device, start=start, end=end, channels=channels,
+                limit=page_limit, after=after, include_raw=include_raw)
+        except Exception as exc:
+            error = f"{type(exc).__name__}: {exc}"
+            truncated = True
+            break
+        pages += 1
+        last_page = page if isinstance(page, Mapping) else {}
+        if last_page.get("query_error"):
+            error = f"summary_query_error:{last_page.get('query_error')}"
+            truncated = True
+            break
+        resolution = resolution or last_page.get("resolution")
+        page_samples = list(last_page.get("samples") or [])
+        samples.extend(page_samples)
+        if not last_page.get("has_more"):
+            break
+        next_after = last_page.get("next_after")
+        if not isinstance(next_after, int) or next_after in seen_cursors:
+            truncated = True
+            error = "pagination_cursor_missing_or_repeated"
+            break
+        seen_cursors.add(next_after)
+        after = next_after
+    return {
+        "samples": samples,
+        "pages": pages,
+        "page_limit": page_limit,
+        "rows": len(samples),
+        "has_more": bool(last_page.get("has_more")) or truncated,
+        "truncated": truncated,
+        "complete": not truncated and error is None,
+        "error": error,
+        "resolution": resolution,
+        "next_after": last_page.get("next_after") if truncated else None,
+    }
+
+
 async def _fetch_local_history(device, *, start=None, end=None,
                                channels=None, limit=1000, after=None,
                                include_raw=False):
@@ -1262,83 +1324,190 @@ async def energy(request):
     start, end = _range(request)
     if start == end:
         raise web.HTTPBadRequest(text="Energy interval must have positive duration")
+    from ari_sofar.energy_accounting import (
+        CHANNEL_ENERGY_COUNTERS, DIRECTIONAL_DEFINITION,
+        ENERGY_ACCOUNTING_CONTRACT, INTERVAL_SEMANTICS,
+        accumulate_energy_samples, directional_metadata,
+    )
+    start_dt = datetime.fromisoformat(start)
+    end_dt = datetime.fromisoformat(end)
     if getattr(device, "transport", None) == "shared_snapshot":
-        counter_map = {
-            "battery1_power": {
-                "positive": "integrated_battery_charge_wh",
-                "negative": "integrated_battery_discharge_wh",
-                "net": "integrated_battery_net_wh",
-            },
-            "pcc_active_power_total": {
-                "positive": "integrated_pcc_export_wh",
-                "negative": "integrated_pcc_import_wh",
-                "net": None,
-            },
-            "inverter_active_power_total": {
-                "positive": "integrated_inverter_ac_wh",
-                "negative": None, "net": "integrated_inverter_ac_wh",
-            },
-            "pv1_power": {"positive": "integrated_pv_wh", "negative": None,
-                          "net": "integrated_pv_wh"},
-            "pv2_power": {"positive": "integrated_pv_wh", "negative": None,
-                          "net": "integrated_pv_wh"},
-            "load_active_power_total": {
-                "positive": "integrated_load_wh", "negative": None,
-                "net": "integrated_load_wh",
-            },
-        }
-        mapping = counter_map.get(channel) or {}
-        names = [name for name in mapping.values() if name]
-        totals = {name: 0.0 for name in names}
-        sample_count = 0
-        covered_seconds = 0.0
-        gaps = 0
-        if names:
-            result = await _fetch_local_history(
-                device, start=start, end=end, channels=names,
-                limit=5000, after=None, include_raw=False)
-            for sample in result.get("samples", []):
-                name = sample.get("name")
-                if name not in totals:
-                    continue
-                delta = sample.get("delta_wh")
-                if delta is None:
-                    first = sample.get("first")
-                    last = sample.get("last")
-                    delta = (float(last) - float(first)) if (
-                        first is not None and last is not None) else 0.0
-                totals[name] += float(delta or 0.0)
-                sample_count += int(sample.get("sample_count") or 0)
-                covered_seconds += float(sample.get("covered_seconds") or 0.0)
-                gaps += int(sample.get("gap_count") or 0)
-        positive = totals.get(mapping.get("positive"), 0.0) / 1000.0
-        negative = totals.get(mapping.get("negative"), 0.0) / 1000.0
-        net_name = mapping.get("net")
-        net = (totals.get(net_name) / 1000.0 if net_name and net_name in totals
-               else positive - negative)
-        total_seconds = max(0.0, (
-            datetime.fromisoformat(end) - datetime.fromisoformat(start)
-        ).total_seconds())
-        return web.json_response({
+        mapping = CHANNEL_ENERGY_COUNTERS.get(channel)
+        metadata = directional_metadata(channel)
+        total_seconds = max(0.0, (end_dt - start_dt).total_seconds())
+        if mapping is None:
+            return web.json_response({
+                "device_id": device.id, "channel": channel,
+                "status": "channel_not_integrated",
+                "reason": "no_directional_summary_counter_mapping",
+                "positive_kwh": None, "negative_kwh": None, "net_kwh": None,
+                "requested_start": start, "requested_end": end,
+                "total_seconds": total_seconds,
+                "requested_duration_s": total_seconds,
+                "source_convention": metadata["source_convention"],
+                "directional_definition": dict(DIRECTIONAL_DEFINITION),
+                "interval_semantics": INTERVAL_SEMANTICS,
+                "accounting_contract": ENERGY_ACCOUNTING_CONTRACT,
+                "truncated": False, "pages": 0,
+            })
+        positive_counter = mapping["positive"]
+        negative_counter = mapping["negative"]
+        net_counter = mapping.get("net")
+        names = list(dict.fromkeys(
+            name for name in (positive_counter, negative_counter, net_counter)
+            if name))
+        pagination = await _fetch_local_history_paginated(
+            device, start=start, end=end, channels=names,
+            include_raw=False)
+        if not pagination["complete"]:
+            return web.json_response({
+                "device_id": device.id, "channel": channel,
+                "status": "history_pagination_incomplete",
+                "reason": "history_pagination_incomplete_or_truncated",
+                "error": pagination.get("error"),
+                "positive_kwh": None, "negative_kwh": None, "net_kwh": None,
+                "requested_start": start, "requested_end": end,
+                "total_seconds": total_seconds,
+                "requested_duration_s": total_seconds,
+                "coverage_fraction": 0.0,
+                "coverage_seconds": 0.0,
+                "sample_count": 0,
+                "gap_count": 0,
+                "pages": pagination["pages"],
+                "truncated": True,
+                "pagination": {
+                    key: pagination.get(key)
+                    for key in ("pages", "rows", "truncated", "complete",
+                                "error", "resolution", "has_more")
+                },
+                "source_convention": metadata["source_convention"],
+                "directional_definition": dict(DIRECTIONAL_DEFINITION),
+                "interval_semantics": INTERVAL_SEMANTICS,
+                "accounting_contract": ENERGY_ACCOUNTING_CONTRACT,
+                "source": "omarchy_compact_summaries",
+            })
+        samples = pagination["samples"]
+        acc = accumulate_energy_samples(
+            samples, [positive_counter, negative_counter],
+            start_dt, end_dt,
+            require_coverage_fraction=0.0,
+            min_aligned_ratio=0.9)
+        available = bool(acc.get("available")) and \
+            float(acc.get("valid_integrated_duration_s") or 0.0) > 0.0
+        if bool(acc.get("available")) and not available:
+            acc = dict(acc)
+            acc["reason"] = "zero_valid_integrated_duration"
+        status = "calculated" if available else "no_coverage"
+        if not available and acc.get("reason"):
+            if str(acc.get("reason")).startswith("legacy_"):
+                status = "legacy_summary_unavailable"
+            elif str(acc.get("reason")).startswith("integrity_error"):
+                status = "integrity_error"
+            elif str(acc.get("reason")).startswith("insufficient_coverage"):
+                status = "insufficient_coverage"
+            elif "boundary" in str(acc.get("reason")):
+                status = "boundary_partial_unavailable"
+            else:
+                status = "no_exact_summary_coverage"
+        positive_wh = float(acc["deltas"].get(positive_counter, 0.0)) if available else 0.0
+        negative_wh = float(acc["deltas"].get(negative_counter, 0.0)) if available else 0.0
+        from ari_sofar.energy_accounting import directional_kwh_from_counter_totals
+        values = (directional_kwh_from_counter_totals(positive_wh, negative_wh)
+                  if available else {
+                      "positive_kwh": None, "negative_kwh": None, "net_kwh": None})
+        if available:
+            # Ensure arithmetic identity at API precision: net == pos + neg.
+            values["net_kwh"] = values["positive_kwh"] + values["negative_kwh"]
+        response = {
             "device_id": device.id, "channel": channel,
-            "status": "calculated" if sample_count else "no_coverage",
-            "positive_kwh": positive if sample_count else None,
-            "negative_kwh": negative if sample_count else None,
-            "net_kwh": net if sample_count else None,
+            "status": status,
+            "reason": None if available else acc.get("reason"),
+            "positive_kwh": values["positive_kwh"],
+            "negative_kwh": values["negative_kwh"],
+            "negative_magnitude_kwh": (
+                -values["negative_kwh"] if available else None),
+            "net_kwh": values["net_kwh"],
             "requested_start": start, "requested_end": end,
-            "coverage_seconds": covered_seconds,
+            "coverage_seconds": acc.get("valid_integrated_duration_s"),
             "total_seconds": total_seconds,
-            "coverage_fraction": (covered_seconds / total_seconds
-                                  if total_seconds else None),
-            "sample_count": sample_count,
-            "gap_count": gaps,
-            "assumption": ("RAM-integrated Wh from 1 Hz acquisition, persisted as "
-                           "compact minute/hour/day summaries without bridging gaps"),
+            "coverage_fraction": (
+                acc.get("coverage_fraction_raw")
+                if acc.get("coverage_fraction_raw") is not None else 0.0),
+            "coverage_fraction_uncapped": (
+                acc.get("coverage_fraction_raw")
+                if acc.get("coverage_fraction_raw") is not None else 0.0),
+            "sample_count": acc.get("capture_count") or 0,
+            "capture_count": acc.get("capture_count") or 0,
+            "capture_counts_by_channel": acc.get("capture_counts_by_channel"),
+            "gap_count": acc.get("gap_count") or 0,
+            "max_gap_s": acc.get("max_gap_s"),
+            "requested_duration_s": acc.get("requested_duration_s"),
+            "available_duration_s": acc.get("available_duration_s"),
+            "valid_integrated_duration_s": acc.get("valid_integrated_duration_s"),
+            "missing_duration_s": acc.get("missing_duration_s"),
+            "excluded_duration_s": acc.get("excluded_duration_s"),
+            "boundary_excluded_duration_s": acc.get("boundary_excluded_duration_s"),
+            "common_start": acc.get("common_start"),
+            "common_end": acc.get("common_end"),
+            "actual_supported_interval": acc.get("actual_supported_interval"),
+            "actual_supported_intervals": acc.get("actual_supported_intervals"),
+            "available_intervals": acc.get("available_intervals"),
+            "legacy_excluded": acc.get("legacy_excluded", 0),
+            "legacy_interval_unavailable": bool(acc.get("legacy_excluded")),
+            "duplicate_identical_count": acc.get("duplicate_identical_count", 0),
+            "duplicate_conflict_count": acc.get("duplicate_conflict_count", 0),
+            "boundary_excluded_count": acc.get("boundary_excluded_count", 0),
+            "overcoverage": bool(acc.get("overcoverage")),
+            "integrity_errors": list(acc.get("integrity_errors") or []),
+            "exclusions": list(acc.get("exclusions") or []),
+            "pages": pagination["pages"],
+            "truncated": False,
+            "pagination": {
+                key: pagination.get(key)
+                for key in ("pages", "rows", "truncated", "complete",
+                            "error", "resolution", "has_more")
+            },
+            "positive_counter": positive_counter,
+            "negative_counter": negative_counter,
+            "net_counter": net_counter,
+            "source_convention": metadata["source_convention"],
+            "directional_definition": dict(DIRECTIONAL_DEFINITION),
+            "interval_semantics": INTERVAL_SEMANTICS,
+            "accounting_contract": ENERGY_ACCOUNTING_CONTRACT,
+            "net_sign_convention": (
+                "positive_kwh >= 0; negative_kwh <= 0; net_kwh = positive_kwh + negative_kwh"),
+            "assumption": (
+                "Exact piecewise-linear directional integration stored as "
+                "compact summaries with actual sample interval bounds; only "
+                "chunks fully inside the requested half-open interval are "
+                "used, boundary partial chunks and legacy rows without bounds "
+                "are explicitly excluded, coverage is never capped"),
             "source": "omarchy_compact_summaries",
-        })
+        }
+        return web.json_response(response)
     maximum_gap = float(device.poll_interval) * 2
-    return web.json_response(await _query(request, "energy", device.id, channel,
-                                           start, end, maximum_gap))
+    result = await _query(request, "energy", device.id, channel,
+                          start, end, maximum_gap)
+    if isinstance(result, Mapping):
+        response = dict(result)
+        metadata = directional_metadata(channel)
+        response.setdefault("source_convention", metadata["source_convention"])
+        response.setdefault("directional_definition", dict(DIRECTIONAL_DEFINITION))
+        response.setdefault("interval_semantics", INTERVAL_SEMANTICS)
+        response.setdefault("accounting_contract", ENERGY_ACCOUNTING_CONTRACT)
+        response.setdefault(
+            "net_sign_convention",
+            "positive_kwh >= 0; negative_kwh <= 0; net_kwh = positive_kwh + negative_kwh")
+        # Preserve the central signed arithmetic contract explicitly.
+        if response.get("positive_kwh") is not None and \
+                response.get("negative_kwh") is not None:
+            response["positive_kwh"] = max(0.0, float(response["positive_kwh"]))
+            response["negative_kwh"] = -abs(float(response["negative_kwh"]))
+            if response.get("net_kwh") is not None:
+                response["net_kwh"] = (
+                    response["positive_kwh"] + response["negative_kwh"])
+        return web.json_response(response)
+    return web.json_response(result)
 
 
 def _energy_balance_soc_summary_labor(summary: Mapping[str, Any],
@@ -1419,41 +1588,76 @@ async def battery_energy_balance(request):
     snapshot_error = None
     resolution = None
     history_error = None
+    history_complete = True
+    history_pagination: dict[str, Any] = {}
     if getattr(device, "transport", None) == "shared_snapshot":
         from .snapshot_views import fetch_snapshot_for_device, snapshot_to_latest
         catalogue = _runtime(request).catalogues.get(device.id)
+        pcu_projection_error = None
+        projection_valid = False
         try:
             raw_snapshot = await fetch_snapshot_for_device(device)
             latest_payload = snapshot_to_latest(raw_snapshot, device, catalogue)
+            projection = latest_payload.get("projection_validation")
+            projection_valid = bool(
+                isinstance(projection, Mapping) and
+                projection.get("catalogue_identity_valid") is True and
+                projection.get("decode_withheld") is not True)
         except Exception as exc:
             snapshot_error = f"{type(exc).__name__}: {exc}"
             latest_payload = {"measurements": [], "blocks": []}
         inverter = extract_inverter_power(latest_payload, now)
-        pcu_projection_error = None
+        modules = {}
+        if snapshot_error is not None:
+            pcu_projection_error = "snapshot_unavailable:" + snapshot_error
+        elif not projection_valid:
+            pcu_projection_error = "snapshot_projection_decode_withheld"
+        else:
+            try:
+                modules = extract_pcu_modules(raw_snapshot, latest_payload, now)
+            except Exception as exc:
+                modules = {}
+                pcu_projection_error = f"{type(exc).__name__}: {exc}"
         try:
-            modules = extract_pcu_modules(raw_snapshot, latest_payload, now)
-        except Exception as exc:
-            modules = {}
-            pcu_projection_error = f"{type(exc).__name__}: {exc}"
-        try:
-            history_payload = await _fetch_local_history(
+            history_payload = await _fetch_local_history_paginated(
                 device, start=start_iso, end=end_iso,
                 channels=["integrated_battery_net_wh",
                           "integrated_pcu_1_lv_net_wh",
                           "integrated_pcu_2_lv_net_wh"],
-                limit=5000, after=None, include_raw=False)
+                include_raw=False)
             energy_samples = list(history_payload.get("samples") or [])
             resolution = history_payload.get("resolution")
+            history_pagination = {
+                key: history_payload.get(key)
+                for key in ("pages", "page_limit", "rows", "has_more",
+                            "truncated", "complete", "error", "resolution")
+            }
+            if not history_payload.get("complete"):
+                history_complete = False
+                history_error = history_error or (
+                    history_payload.get("error") or
+                    "history_pagination_incomplete_or_truncated")
         except Exception as exc:
             history_error = f"{type(exc).__name__}: {exc}"
+            history_complete = False
             energy_samples = []
+            history_pagination = {
+                "pages": 0, "rows": 0, "truncated": True,
+                "complete": False, "error": history_error,
+            }
         try:
-            soc_payload = await _fetch_local_history(
+            soc_payload = await _fetch_local_history_paginated(
                 device, start=start_iso, end=end_iso,
-                channels=["battery1_soc"], limit=5000, after=None,
-                include_raw=False)
-            soc = summarize_soc_samples(
-                list(soc_payload.get("samples") or []), start_dt, end_dt)
+                channels=["battery1_soc"], include_raw=False)
+            if soc_payload.get("complete"):
+                soc = summarize_soc_samples(
+                    list(soc_payload.get("samples") or []), start_dt, end_dt)
+            else:
+                soc = {
+                    "available": False,
+                    "reason": "soc_history_pagination_incomplete_or_truncated",
+                    "value": None, "unit": "pp", "coverage_fraction": 0.0,
+                }
             resolution = resolution or soc_payload.get("resolution")
         except Exception as exc:
             history_error = history_error or f"{type(exc).__name__}: {exc}"
@@ -1467,6 +1671,7 @@ async def battery_energy_balance(request):
             "snapshot_error": snapshot_error,
             "history_error": history_error,
             "pcu_projection_error": pcu_projection_error,
+            "history_pagination": history_pagination,
         }
     else:
         latest_payload = await _query(request, "latest", device.id)
@@ -1489,7 +1694,9 @@ async def battery_energy_balance(request):
     payload = compute_energy_balance(
         device_id=device.id, window_start=start_iso, window_end=end_iso,
         resolution=resolution, inverter=inverter, modules=modules,
-        energy_history=energy_samples, soc=soc, source=source)
+        energy_history=energy_samples, soc=soc, source=source,
+        history_complete=history_complete,
+        pagination=history_pagination or None)
     return web.json_response(payload)
 
 

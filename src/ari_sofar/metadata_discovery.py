@@ -12,7 +12,7 @@ import uuid
 
 from .auxiliary import mask_supports
 from .auxiliary_probe import (AUX_DECODER, BMS_READS, MASK_FOR, REVIEWED,
-                              auxiliary_read)
+                              auxiliary_read, usable_mask_words)
 from .measurements import BlockResult
 
 IDENTITY_READS = (
@@ -127,8 +127,12 @@ class MetadataDiscovery:
         if self.snapshot_id:
             if self.include_bms:
                 mask = self.masks.get("bms_system_mask")
-                if mask is not None and mask.outcome != "success":
-                    # A refused or silent tower is not retried every interval.
+                if mask is not None and (
+                        mask.outcome != "success" or mask.raw is None or
+                        not usable_mask_words(
+                            mask.raw, self.definitions["bms_system_mask"].address)):
+                    # A refused, silent or unusable tower mask is not retried
+                    # unnecessarily within the same session/interval.
                     self.bms_state = False
             store.finish_auxiliary(self.snapshot_id, datetime.now(timezone.utc).isoformat(),
                                    status=status)
@@ -167,12 +171,20 @@ class MetadataDiscovery:
         outcome = None
         if gate:
             mask = self.masks.get(gate)
-            if mask is None or mask.outcome != "success":
+            mask_base = self.definitions[gate].address
+            if mask is None or mask.outcome != "success" or mask.raw is None:
                 outcome = "mask_unavailable"
-            elif not all(mask_supports(mask.raw, self.definitions[gate].address,
-                                       definition.address + offset)
-                         for offset in range(definition.count)):
-                outcome = "unsupported_by_mask"
+            elif not usable_mask_words(mask.raw, mask_base):
+                outcome = "capability_unknown"
+            else:
+                try:
+                    outcome = None if all(
+                        mask_supports(mask.raw, mask_base,
+                                      definition.address + offset)
+                        for offset in range(definition.count)
+                    ) else "unsupported_by_mask"
+                except (TypeError, ValueError):
+                    outcome = "capability_unknown"
         if outcome:
             at = datetime.now(timezone.utc)
             store.add_auxiliary_block(self.snapshot_id, name, BlockResult(
@@ -189,6 +201,9 @@ class MetadataDiscovery:
             if self.include_bms:
                 mask = self.masks.get("bms_system_mask")
                 if mask is not None:
-                    self.bms_state = mask.outcome == "success"
+                    self.bms_state = bool(
+                        mask.outcome == "success" and mask.raw is not None and
+                        usable_mask_words(
+                            mask.raw, self.definitions["bms_system_mask"].address))
             self._finish(store, status="completed")
             self.next_due = time.monotonic() + self.interval

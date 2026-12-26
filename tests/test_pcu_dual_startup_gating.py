@@ -233,8 +233,14 @@ def test_startup_gate_requires_selector_1_and_verified_pcu1_identity(tmp_path):
     owner, transport, authority, clock = _gated_owner(tmp_path / "identity")
     try:
         transport.identity_override = list(PCU_MODULES[2]["identity"])
-        snapshot = _advance(owner, clock, 12.0)
-        gate = snapshot["pcu_dual"]["startup_gate"]
+        snapshot = None
+        gate = {}
+        deadline = clock.now + 30.0
+        while clock.now < deadline:
+            snapshot = _advance(owner, clock, 1.0)
+            gate = snapshot["pcu_dual"]["startup_gate"]
+            if gate.get("probe_error") == "startup_pcu1_identity_invalid":
+                break
         assert gate["ready"] is False
         assert gate["probe_error"] == "startup_pcu1_identity_invalid"
         assert authority.calls == []

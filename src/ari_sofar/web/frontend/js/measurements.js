@@ -531,7 +531,8 @@ function renderBatteryComparison(block, payload) {
     setComparisonCell(row(key)?.querySelector('[data-battery-side="inverter"]'),
       measurement(inverterName));
     const bms = comparisonMeasurement(latest(bmsName));
-    if (bms && bmsName === "bms_realtime_capacity") bms.unit = "raw";
+    if (bms && (bmsName === "bms_realtime_capacity" ||
+        bms.unit === "unresolved")) bms.unit = "raw";
     setComparisonCell(row(key)?.querySelector('[data-battery-side="bms"]'), bms);
   }
   setComparisonCell(row("power")?.querySelector('[data-battery-side="inverter"]'),
@@ -728,7 +729,52 @@ function pcuMeasurementFresh(measurement, stale = false) {
       measurement.communication_outcome !== "success") return false;
   if (measurement.decode_outcome != null &&
       measurement.decode_outcome !== "success") return false;
+  if (measurement.attribution_withheld === true ||
+      measurement.outcome === "attribution_withheld" ||
+      measurement.withheld_reason) return false;
   return true;
+}
+function pcuMeasurementAttributionWithheld(measurement, selectorConsistent) {
+  if (selectorConsistent === false) return true;
+  if (!measurement) return false;
+  if (measurement.attribution_withheld === true ||
+      measurement.withheld === true ||
+      measurement.outcome === "attribution_withheld" ||
+      typeof measurement.withheld_reason === "string" &&
+        measurement.withheld_reason.toLowerCase().includes("attribution")) return true;
+  return false;
+}
+function pcuSelectorContext(snapshot) {
+  const blocks = Array.isArray(snapshot?.blocks) ? snapshot.blocks : [];
+  let selectorBlock = null;
+  let selectorCheck = null;
+  for (const name of ["pcu_selector", "pcu_state_temperature", "pcu_electrical"]) {
+    const block = blocks.find(item => item?.name === name) || null;
+    if (block && block.selector_check &&
+        typeof block.selector_check === "object") {
+      selectorBlock = selectorBlock || block;
+      selectorCheck = block.selector_check;
+      break;
+    }
+    if (block && !selectorBlock) selectorBlock = block;
+  }
+  const consistent = selectorCheck?.consistent;
+  const withheld = Boolean(
+    consistent === false ||
+    selectorCheck?.attribution === "withheld" ||
+    selectorCheck?.identity_verified === false ||
+    selectorBlock?.outcome === "attribution_withheld" ||
+    selectorBlock?.attribution_withheld === true ||
+    selectorBlock?.withheld_reason ||
+    selectorBlock?.outcome === "unsupported_by_mask" ||
+    selectorBlock?.outcome === "capability_unknown" ||
+    selectorBlock?.outcome === "mask_not_acquired");
+  const reason = selectorBlock?.withheld_reason ||
+    selectorCheck?.withheld_reason || selectorBlock?.error ||
+    (consistent === false ?
+      "PCU selector readback before and after the measurement group did not match; module attribution is withheld and no selector write was performed" :
+      "Selected-module identity/attribution is unverified; values are withheld as unavailable");
+  return {selectorBlock, selectorCheck, consistent, withheld, reason};
 }
 function pcuTextMeasurementAvailable(measurement, stale = false,
                                      allowLastVerified = false) {
@@ -1393,49 +1439,53 @@ function schedulePcuTableEnergy(table, deviceId, moduleId, available) {
 function renderPcuComparison(tablePack, prefix, moduleId, m, {
   live = false, stale = false, allowLastVerified = false, summary = null,
   titleScope = "current scheduled telemetry", provenance = null,
+  withheld = false, withheldReason = "",
 } = {}) {
   if (!tablePack) return;
   const cells = tablePack.cells;
   const rowStale = live ? stale : false;
   const fieldOptions = {allowLastVerified};
   const cellFor = key => cells[`${moduleId}:${key}`];
-  const stateCode = m.state?.value != null ? Number(m.state.value) : null;
-  const stateLabel = m.stateLabel?.value ||
-    (stateCode != null ? pcuStateLabel(stateCode) : null);
+  const field = key => withheld ? null : m[key];
+  const stateCode = !withheld && m.state?.value != null ? Number(m.state.value) : null;
+  const stateLabel = !withheld && (m.stateLabel?.value ||
+    (stateCode != null ? pcuStateLabel(stateCode) : null));
+  const reasonSuffix = withheld && withheldReason ? `; ${withheldReason}` : "";
   setPcuCardDisplayRow(cellFor("state"), stateLabel,
-    m.state ? {...m.state, value: stateCode ?? m.state.value} : null,
-    `PCU ${moduleId} state 0x6020 (enum: 0 Update, 1 Check, 2 Normal, 3 Active, 4 Fault, 5 Permanent fault; raw code ${stateCode ?? "—"}); ${titleScope}`,
+    !withheld && m.state ? {...m.state, value: stateCode ?? m.state.value} : null,
+    `PCU ${moduleId} state 0x6020 (enum: 0 Update, 1 Check, 2 Normal, 3 Active, 4 Fault, 5 Permanent fault; raw code ${stateCode ?? "—"}); ${titleScope}${reasonSuffix}`,
     {stale, unit: stateCode != null ? `code ${stateCode}` : "",
       allowLastVerified});
-  setPcuMeasurementRow(cellFor("hv"), m.hv,
-    `PCU ${moduleId} DC high-voltage side voltage 0x602C; ${titleScope}; no high-side current/power register documented`,
+  setPcuMeasurementRow(cellFor("hv"), field("hv"),
+    `PCU ${moduleId} DC high-voltage side voltage 0x602C; ${titleScope}; no high-side current/power register documented${reasonSuffix}`,
     rowStale, `module-${moduleId}`, fieldOptions);
-  setPcuMeasurementRow(cellFor("lv_voltage"), m.lvVoltage,
-    `PCU ${moduleId} DC low-voltage side voltage 0x602D; ${titleScope}`,
+  setPcuMeasurementRow(cellFor("lv_voltage"), field("lvVoltage"),
+    `PCU ${moduleId} DC low-voltage side voltage 0x602D; ${titleScope}${reasonSuffix}`,
     rowStale, `module-${moduleId}`, fieldOptions);
-  setPcuMeasurementRow(cellFor("lv_current"), m.lvCurrent,
-    `PCU ${moduleId} DC low-side current 0x602E (charging positive, discharging negative); ${titleScope}`,
+  setPcuMeasurementRow(cellFor("lv_current"), field("lvCurrent"),
+    `PCU ${moduleId} DC low-side current 0x602E (charging positive, discharging negative); ${titleScope}${reasonSuffix}`,
     rowStale, `module-${moduleId}`, fieldOptions);
-  setPcuMeasurementRow(cellFor("lv_power"), m.lvPower,
-    `PCU ${moduleId} DC low-side power 0x602F (10 W/LSB; charging positive, discharging negative); ${titleScope}; not aggregate battery power`,
+  setPcuMeasurementRow(cellFor("lv_power"), field("lvPower"),
+    `PCU ${moduleId} DC low-side power 0x602F (10 W/LSB; charging positive, discharging negative); ${titleScope}; not aggregate battery power${reasonSuffix}`,
     rowStale, `module-${moduleId}`, fieldOptions);
-  const lvVoltage = m.lvVoltage?.value != null ? Number(m.lvVoltage.value) : null;
-  const lvCurrent = m.lvCurrent?.value != null ? Number(m.lvCurrent.value) : null;
+  const lvVoltage = !withheld && m.lvVoltage?.value != null ? Number(m.lvVoltage.value) : null;
+  const lvCurrent = !withheld && m.lvCurrent?.value != null ? Number(m.lvCurrent.value) : null;
   const vi = lvVoltage != null && lvCurrent != null &&
     Number.isFinite(lvVoltage) && Number.isFinite(lvCurrent) ?
     lvVoltage * lvCurrent : null;
-  const viTimestamp = [pcuMeasurementTimestamp(m.lvVoltage),
-    pcuMeasurementTimestamp(m.lvCurrent)].filter(Boolean).sort().at(-1) || null;
+  const viTimestamp = withheld ? null :
+    ([pcuMeasurementTimestamp(m.lvVoltage),
+      pcuMeasurementTimestamp(m.lvCurrent)].filter(Boolean).sort().at(-1) || null);
   setPcuCalculatedRow(cellFor("lv_vi"), vi, "W",
-    `Calculated PCU ${moduleId} low-side V×I = 0x602D voltage × 0x602E current; derived from quantized words; descriptive only, not conversion loss or efficiency`,
+    `Calculated PCU ${moduleId} low-side V×I = 0x602D voltage × 0x602E current; derived from quantized words; descriptive only, not conversion loss or efficiency${reasonSuffix}`,
     viTimestamp, rowStale);
-  setPcuMeasurementRow(cellFor("internal"), m.internal,
-    `PCU ${moduleId} chassis internal temperature 0x6021; ${titleScope}`,
+  setPcuMeasurementRow(cellFor("internal"), field("internal"),
+    `PCU ${moduleId} chassis internal temperature 0x6021; ${titleScope}${reasonSuffix}`,
     rowStale, `module-${moduleId}`, fieldOptions);
-  setPcuMeasurementRow(cellFor("radiator"), m.radiator,
-    `PCU ${moduleId} radiator 1 temperature 0x6022; ${titleScope}`,
+  setPcuMeasurementRow(cellFor("radiator"), field("radiator"),
+    `PCU ${moduleId} radiator 1 temperature 0x6022; ${titleScope}${reasonSuffix}`,
     rowStale, `module-${moduleId}`, fieldOptions);
-  const timing = pcuLatestTiming(m);
+  const timing = withheld ? {timestamp: null, ageSeconds: null} : pcuLatestTiming(m);
   setPcuTableAgeCell(cellFor("age"), timing.timestamp, timing.ageSeconds,
     `Measurement age for PCU ${moduleId} (${titleScope})`, rowStale);
   if (provenance) {
@@ -1516,6 +1566,17 @@ function renderPcuPanel(snapshot, map, deviceId, status, stale) {
     lvPower: get("pcu_selected_lv_power_w"),
   };
   const batteryTemp = get("battery1_temperature");
+  const selectorContext = pcuSelectorContext(snapshot);
+  const selectorBlock = selectorContext.selectorBlock;
+  const selectorConsistent = selectorContext.consistent;
+  const attributionWithheld = selectorContext.withheld ||
+    pcuMeasurementAttributionWithheld(selector, selectorConsistent) ||
+    ["pcu_selected_state_code", "pcu_selected_internal_temperature_c",
+     "pcu_selected_hv_voltage_v", "pcu_selected_lv_voltage_v",
+     "pcu_selected_lv_current_a", "pcu_selected_lv_power_w"]
+      .some(name => pcuMeasurementAttributionWithheld(get(name),
+        selectorConsistent));
+  const attributionReason = selectorContext.reason;
   const moduleMaps = Object.fromEntries(PCU_MODULE_IDS.map(id =>
     [id, pcuModuleMeasurementMap(get, id)]));
   const automatic = snapshot?.pcu_dual && typeof snapshot.pcu_dual === "object" ?
@@ -1539,12 +1600,13 @@ function renderPcuPanel(snapshot, map, deviceId, status, stale) {
   if (dualMode) {
     pcuPanel.single.hidden = true;
     pcuPanel.dual.hidden = false;
-    const selectorBlock = (snapshot?.blocks || []).find(
-      item => item.name === "pcu_selector") || null;
-    const selectorConsistent = selectorBlock?.selector_check?.consistent;
-    const selectorValue = selector && Number.isFinite(Number(selector.value)) ?
+    const selectorValue = !attributionWithheld && selector &&
+      Number.isFinite(Number(selector.value)) ?
       Math.trunc(Number(selector.value)) : null;
-    const liveCore = {
+    const liveCore = attributionWithheld ? {
+      state: null, internal: null, radiator: null,
+      hv: null, lvVoltage: null, lvCurrent: null, lvPower: null,
+    } : {
       state, internal, radiator,
       hv: electrode.hv,
       lvVoltage: electrode.lvVoltage,
@@ -1552,7 +1614,8 @@ function renderPcuPanel(snapshot, map, deviceId, status, stale) {
       lvPower: electrode.lvPower,
     };
     const liveMeasurements = Object.values(liveCore).filter(Boolean);
-    const selectedLiveFresh = !stale && selectorConsistent !== false &&
+    const selectedLiveFresh = !stale && !attributionWithheld &&
+      selectorConsistent !== false &&
       selectorValue === 1 && liveMeasurements.length > 0 &&
       liveMeasurements.every(measurement => pcuMeasurementFresh(measurement, false));
     const autoSummary = moduleId => {
@@ -1581,7 +1644,7 @@ function renderPcuPanel(snapshot, map, deviceId, status, stale) {
     const auto1Fresh = auto1 &&
       pcu1Summary?.fresh === true &&
       pcuMeasurementsAllFresh(pcu1Map, stale) &&
-      selectorConsistent !== false;
+      selectorConsistent !== false && !attributionWithheld;
     const liveFresh = auto1 ? Boolean(auto1Fresh) : selectedLiveFresh;
     const verified = investigation?.ok === true &&
       investigation?.outcome === "success" &&
@@ -1628,7 +1691,11 @@ function renderPcuPanel(snapshot, map, deviceId, status, stale) {
     host.dataset.pcuModule = "1,2";
     host.dataset.pcuPcu1Status = liveStatus.toLowerCase();
     host.dataset.pcuPcu2Status = pcu2Status.toLowerCase().replace(" ", "-");
-    host.dataset.pcuFreshness = liveFresh ? "live" : "stale";
+    host.dataset.pcuFreshness = attributionWithheld ?
+      (selectorConsistent === false ? "selector_inconsistent" :
+        "attribution_withheld") : (liveFresh ? "live" : "stale");
+    host.dataset.pcuAttribution = attributionWithheld ? "withheld" : "verified";
+    if (attributionWithheld) host.dataset.pcuWithheldReason = attributionReason;
     host.dataset.pcuScope = scopeText;
     host.dataset.pcuSimultaneous = "false";
     host.dataset.pcuCaptureMode = auto1 || auto2 ? "automatic-dual" : "dual-source";
@@ -1639,6 +1706,8 @@ function renderPcuPanel(snapshot, map, deviceId, status, stale) {
       titleScope: auto1 ? "automatic sequential PCU 1 capture" :
         "current scheduled telemetry",
       provenance: pcuPanel.provenance[1],
+      withheld: attributionWithheld && !auto1,
+      withheldReason: attributionReason,
     });
     renderPcuComparison(pcuPanel.comparison, "pcu_module", 2, pcu2Map, {
       live: pcu2Live, stale: !pcu2Verified,
@@ -1703,29 +1772,39 @@ function renderPcuPanel(snapshot, map, deviceId, status, stale) {
   host.dataset.pcuCaptureMode = "selected-module";
   host.dataset.pcuScope = "selected-module";
   const measurements = PCU_TELEMETRY_CHANNELS.map(get);
-  const available = measurements.filter(Boolean);
-  const freshCount = measurements.filter(m => pcuMeasurementFresh(m, stale)).length;
-  const selectorValue = selector && Number.isFinite(Number(selector.value)) ?
+  const available = attributionWithheld ? [] : measurements.filter(Boolean);
+  const freshCount = attributionWithheld ? 0 :
+    measurements.filter(m => pcuMeasurementFresh(m, stale)).length;
+  const selectorValue = !attributionWithheld && selector &&
+    Number.isFinite(Number(selector.value)) ?
     Math.trunc(Number(selector.value)) : null;
-  const selectorBlock = (snapshot?.blocks || []).find(
-    item => item.name === "pcu_selector") || null;
-  const selectorConsistent = selectorBlock?.selector_check?.consistent;
   const latestTimestamp = available.map(m => m.response_received_at || m.recorded_at)
     .filter(Boolean).sort().at(-1) || null;
   const timeText = pcuShortTime(latestTimestamp);
-  pcuPanel.selected.textContent = selectorConsistent === false ?
-    "Selected module: selector inconsistent" :
-    selectorValue != null ? `Selected module: PCU ${selectorValue}` :
-      "Selected module: not acquired";
-  pcuPanel.selected.title = selectorConsistent === false ?
-    "PCU selector readback before and after the measurement group did not match; module attribution is withheld and no selector write was performed" :
-    selectorValue != null ?
-      `Selected PCU module from read-only selector 0x6044${selectorConsistent === true ? " (before/after match)" : ""}; module 2 telemetry is not acquired without a selector write` :
-      "Selected PCU module selector not present in the current snapshot";
+  pcuPanel.selected.textContent = attributionWithheld ?
+    "Selected module: unavailable — attribution withheld" :
+    selectorConsistent === false ?
+      "Selected module: selector inconsistent" :
+      selectorValue != null ? `Selected module: PCU ${selectorValue}` :
+        "Selected module: not acquired";
+  pcuPanel.selected.title = attributionWithheld ?
+    `Selected-module attribution withheld: ${attributionReason}` :
+    selectorConsistent === false ?
+      "PCU selector readback before and after the measurement group did not match; module attribution is withheld and no selector write was performed" :
+      selectorValue != null ?
+        `Selected PCU module from read-only selector 0x6044${selectorConsistent === true ? " (before/after match)" : ""}; module 2 telemetry is not acquired without a selector write` :
+        "Selected PCU module selector not present in the current snapshot";
   host.dataset.pcuSelectorConsistent = selectorConsistent === false ? "false" :
     selectorConsistent === true ? "true" : "unknown";
+  host.dataset.pcuAttribution = attributionWithheld ? "withheld" : "verified";
+  if (attributionWithheld) host.dataset.pcuWithheldReason = attributionReason;
+  else delete host.dataset.pcuWithheldReason;
   let freshnessText = "Freshness: not acquired";
-  if (available.length) {
+  if (attributionWithheld) {
+    freshnessText = selectorConsistent === false ?
+      "Freshness: selector inconsistent · attribution withheld" :
+      "Freshness: attribution withheld";
+  } else if (available.length) {
     if (stale) freshnessText = `Freshness: stale${timeText ? ` · last ${timeText}` : ""}`;
     else if (freshCount === measurements.length)
       freshnessText = `Freshness: fresh${timeText ? ` · ${timeText}` : ""}`;
@@ -1736,47 +1815,73 @@ function renderPcuPanel(snapshot, map, deviceId, status, stale) {
     freshnessText = "Freshness: stale · PCU telemetry not acquired";
   }
   if (selectorConsistent === false)
-    freshnessText = "Freshness: selector inconsistent";
+    freshnessText = `Freshness: selector inconsistent${attributionWithheld ? " · attribution withheld" : ""}`;
   pcuPanel.freshness.textContent = freshnessText;
-  pcuPanel.freshness.title = "Freshness reflects the current non-stale snapshot plus successful communication/decode outcomes; PCU rows also show their own acquisition timestamps. PCU blocks are optional slow reads (selected module only), bracketed by selector readbacks.";
-  pcuPanel.scope.textContent = "Scope: selected module only";
-  pcuPanel.scope.title = "Selected PCU module telemetry only; selector 0x6044 is read-only and never written. Module 2 values are not acquired or fabricated. High-side current/power and conversion efficiency are not documented or estimated.";
+  pcuPanel.freshness.title = attributionWithheld ?
+    `Selected-module values withheld: ${attributionReason}` :
+    "Freshness reflects the current non-stale snapshot plus successful communication/decode outcomes; PCU rows also show their own acquisition timestamps. PCU blocks are optional slow reads (selected module only), bracketed by selector readbacks.";
+  pcuPanel.scope.textContent = attributionWithheld ?
+    "Scope: unavailable — selected-module attribution withheld" :
+    "Scope: selected module only";
+  pcuPanel.scope.title = attributionWithheld ?
+    attributionReason :
+    "Selected PCU module telemetry only; selector 0x6044 is read-only and never written. Module 2 values are not acquired or fabricated. High-side current/power and conversion efficiency are not documented or estimated.";
   host.dataset.pcuModule = selectorValue != null ? String(selectorValue) : "";
   host.dataset.pcuPcu1Status = "";
   host.dataset.pcuPcu2Status = "";
-  host.dataset.pcuFreshness = freshnessText.includes("selector inconsistent") ?
-    "selector_inconsistent" :
+  host.dataset.pcuFreshness = attributionWithheld ?
+    (selectorConsistent === false ? "selector_inconsistent" : "attribution_withheld") :
+    freshnessText.includes("selector inconsistent") ? "selector_inconsistent" :
     freshnessText.includes("partial") ? "partial" :
     freshnessText.includes("not acquired") ? "not_acquired" :
     freshnessText.includes("stale") ? "stale" : "fresh";
 
-  const stateLabel = state ? pcuStateLabel(state.value) : null;
-  const stateCode = state && state.value != null ? Number(state.value) : null;
+  const stateLabel = !attributionWithheld && state ? pcuStateLabel(state.value) : null;
+  const stateCode = !attributionWithheld && state && state.value != null ?
+    Number(state.value) : null;
+  const withheldTitle = attributionWithheld ?
+    `Selected-module attribution withheld: ${attributionReason}` : null;
   setPcuDisplayRow(pcuPanel.selectedRow,
-    selectorValue != null ? `PCU ${selectorValue}` : null, selector,
+    selectorValue != null ? `PCU ${selectorValue}` : null,
+    attributionWithheld ? null : selector,
+    withheldTitle ||
     "Selected PCU module from read-only selector 0x6044; selected-module scope only; module 2 not acquired without a selector write",
-    {stale});
-  setPcuDisplayRow(pcuPanel.stateRow, stateLabel, state,
-    `Selected PCU module state 0x6020 (enum: 0 Update, 1 Check, 2 Normal, 3 Active, 4 Fault, 5 Permanent fault; raw code ${stateCode ?? "—"}); selected-module scope only`,
-    {stale, unit: stateCode != null ? `code ${stateCode}` : ""});
+    {stale: stale || attributionWithheld});
+  setPcuDisplayRow(pcuPanel.stateRow, stateLabel,
+    attributionWithheld ? null : state,
+    `${withheldTitle || `Selected PCU module state 0x6020 (enum: 0 Update, 1 Check, 2 Normal, 3 Active, 4 Fault, 5 Permanent fault; raw code ${stateCode ?? "—"}); selected-module scope only`}`,
+    {stale: stale || attributionWithheld,
+      unit: stateCode != null ? `code ${stateCode}` : ""});
 
-  setPcuMeasurementRow(pcuPanel.hvVoltageRow, electrode.hv,
-    "Selected PCU DC high-voltage side voltage 0x602C (documented U16 ×0.1 V); no high-side current/power register documented", stale);
-  setPcuMeasurementRow(pcuPanel.lvVoltageRow, electrode.lvVoltage,
-    "Selected PCU DC low-voltage side voltage 0x602D (documented U16 ×0.1 V); selected-module scope", stale);
-  setPcuMeasurementRow(pcuPanel.lvCurrentRow, electrode.lvCurrent,
-    "Selected PCU DC low-side current 0x602E (documented S16 ×0.1 A; charging positive, discharging negative); selected-module scope", stale);
-  setPcuMeasurementRow(pcuPanel.lvPowerRow, electrode.lvPower,
-    "Selected PCU DC low-side power 0x602F (documented S16 ×0.01 kW = 10 W/LSB; charging positive, discharging negative); selected-module low-side only; not aggregate battery charging power or a conversion-efficiency estimate", stale);
+  setPcuMeasurementRow(pcuPanel.hvVoltageRow,
+    attributionWithheld ? null : electrode.hv,
+    `${withheldTitle || "Selected PCU DC high-voltage side voltage 0x602C (documented U16 ×0.1 V); no high-side current/power register documented"}`,
+    stale || attributionWithheld);
+  setPcuMeasurementRow(pcuPanel.lvVoltageRow,
+    attributionWithheld ? null : electrode.lvVoltage,
+    `${withheldTitle || "Selected PCU DC low-voltage side voltage 0x602D (documented U16 ×0.1 V); selected-module scope"}`,
+    stale || attributionWithheld);
+  setPcuMeasurementRow(pcuPanel.lvCurrentRow,
+    attributionWithheld ? null : electrode.lvCurrent,
+    `${withheldTitle || "Selected PCU DC low-side current 0x602E (documented S16 ×0.1 A; charging positive, discharging negative); selected-module scope"}`,
+    stale || attributionWithheld);
+  setPcuMeasurementRow(pcuPanel.lvPowerRow,
+    attributionWithheld ? null : electrode.lvPower,
+    `${withheldTitle || "Selected PCU DC low-side power 0x602F (documented S16 ×0.01 kW = 10 W/LSB; charging positive, discharging negative); selected-module low-side only; not aggregate battery charging power or a conversion-efficiency estimate"}`,
+    stale || attributionWithheld);
 
-  setPcuMeasurementRow(pcuPanel.internalRow, internal,
-    "Selected PCU chassis internal temperature 0x6021 (documented U16 ×1 °C)", stale);
-  setPcuMeasurementRow(pcuPanel.radiatorRow, radiator,
-    "Selected PCU radiator 1 temperature 0x6022 (documented S16 ×1 °C)", stale);
+  setPcuMeasurementRow(pcuPanel.internalRow,
+    attributionWithheld ? null : internal,
+    `${withheldTitle || "Selected PCU chassis internal temperature 0x6021 (documented U16 ×1 °C)"}`,
+    stale || attributionWithheld);
+  setPcuMeasurementRow(pcuPanel.radiatorRow,
+    attributionWithheld ? null : radiator,
+    `${withheldTitle || "Selected PCU radiator 1 temperature 0x6022 (documented S16 ×1 °C)"}`,
+    stale || attributionWithheld);
   setPcuMeasurementRow(pcuPanel.batteryTempRow, batteryTemp,
     "Inverter battery interface temperature 0x0607; comparison reference only; existing Battery panel remains independent", stale);
 
-  const deltaFresh = selectorConsistent !== false &&
+  const deltaFresh = !attributionWithheld && selectorConsistent !== false &&
     pcuMeasurementFresh(internal, stale) &&
     pcuMeasurementFresh(batteryTemp, stale);
   if (deltaFresh) {
@@ -1812,9 +1917,10 @@ function renderPcuPanel(snapshot, map, deviceId, status, stale) {
         "Requires fresh PCU internal temperature and battery temperature; one or both measurements are not fresh";
     setPcuDeltaRow(pcuPanel.deltaRow, null, reason, null, stale);
   }
-  const hasPcu = measurements.some(Boolean);
+  const hasPcu = !attributionWithheld && measurements.some(Boolean);
   schedulePcuEnergy(pcuPanel.energyGrid, pcuPanel.energyMeta, deviceId,
-    hasPcu && selectorConsistent !== false, selectorValue);
+    hasPcu && selectorConsistent !== false && !attributionWithheld,
+    attributionWithheld ? null : selectorValue);
 }
 function resetPcuEnergy(grid, meta, message = "RAM-first local integration · not device counter") {
   if (!grid) return;

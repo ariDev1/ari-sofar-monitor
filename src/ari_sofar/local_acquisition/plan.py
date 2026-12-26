@@ -40,6 +40,7 @@ PHASE3A_MEASURED_LATENCY_S = {
     "bms_system_mask": 0.042,
     "remote_control_mask": 0.042,
     "remote3_mask": 0.042,
+    "internal_measurement_mask": 0.042,
     "pcu_selector": 0.040,
     "pcu_state_temperature": 0.050,
     "pcu_electrical": 0.055,
@@ -56,17 +57,25 @@ class LocalBlockSpec:
     description: str
 
 
+LOAD_MASK_SPEC = LocalBlockSpec(
+    LOAD_MASK_BLOCK[0], LOAD_MASK_BLOCK[1], LOAD_MASK_BLOCK[2],
+    "essential", "essential", "AC LOAD/EPS capability mask")
+INTERNAL_MASK_SPEC = LocalBlockSpec(
+    "internal_measurement_mask", 0x06C0, 4, "mask", "mask",
+    "Internal measurement capability mask (0x06C0-0x06FF)")
+
 ESSENTIAL_SPECS = tuple(
     [LocalBlockSpec(name, address, count, "essential", "essential",
                     f"Essential {name} block")
      for name, address, count in BLOCKS] +
-    [LocalBlockSpec(LOAD_MASK_BLOCK[0], LOAD_MASK_BLOCK[1],
-                    LOAD_MASK_BLOCK[2], "essential", "essential",
-                    "AC LOAD/EPS capability mask"),
+    [LOAD_MASK_SPEC,
      *[LocalBlockSpec(block_name, address, 1, "essential", "essential",
                       f"AC LOAD/EPS {block_name}")
        for _definition_id, address, block_name in LOAD_REGISTERS]]
 )
+ESSENTIAL_NAMES = frozenset(spec.name for spec in ESSENTIAL_SPECS)
+LOAD_REGISTER_NAMES = frozenset(
+    block_name for _definition_id, _address, block_name in LOAD_REGISTERS)
 
 STATE_SPEC = LocalBlockSpec(
     STATE_BLOCK[0], STATE_BLOCK[1], STATE_BLOCK[2],
@@ -76,7 +85,14 @@ DC_BUS_SPEC = LocalBlockSpec(
     DC_BUS_MEASUREMENT.count, "optional_state", "dc_bus",
     "Internal DC bus voltage")
 
-MASK_NAMES = tuple(EMS_MASK_SPECS)
+# Reviewed local capability-mask plan. 0x0500 is read in the essential
+# sequence before the signed LOAD/EPS registers; 0x06C0 gates the internal
+# DC-bus register; the remaining masks are the reviewed EMS read-plan masks.
+MASK_NAMES = (
+    "load_mask", "internal_measurement_mask", *tuple(EMS_MASK_SPECS),
+)
+# Backward-compatible short name for the EMS-only subset.
+EMS_MASK_NAMES = tuple(EMS_MASK_SPECS)
 CONTROL_NAMES = (
     "energy_storage_mode", "passive_timeout_action", "passive_schedule",
     "fault_words_1_18", "fault_words_19_30", "bms_realtime",
@@ -94,17 +110,45 @@ def _control_group(name: str) -> str:
     return "bms_protection"
 
 
-MASK_SPECS_ORDER = tuple(
-    LocalBlockSpec(mask.name, mask.address, mask.count, "mask", "mask",
-                   mask.description)
-    for mask in (EMS_MASK_SPECS[name] for name in MASK_NAMES)
+MASK_SPECS_ORDER = (
+    LOAD_MASK_SPEC,
+    INTERNAL_MASK_SPEC,
+    *tuple(
+        LocalBlockSpec(mask.name, mask.address, mask.count, "mask", "mask",
+                       mask.description)
+        for mask in (EMS_MASK_SPECS[name] for name in EMS_MASK_NAMES)
+    ),
 )
+# Optional mask reads exclude 0x0500, which is already part of the essential
+# one-second sequence and must not be duplicated in ALL_SPECS.
+OPTIONAL_MASK_SPECS = tuple(
+    spec for spec in MASK_SPECS_ORDER if spec.name not in ESSENTIAL_NAMES)
 
 CONTROL_SPECS_ORDER = tuple(
     LocalBlockSpec(spec.name, spec.address, spec.count, "control",
                    _control_group(spec.name), spec.description)
     for spec in (EMS_BLOCK_SPECS[name] for name in CONTROL_NAMES)
 )
+
+# Reviewed mask gating for every non-essential gated block: (mask name, mask
+# base address).  A gated address is requested only when its fresh mask is a
+# valid four-word mask whose own self-bits are set and whose target bit is set.
+GATED_BLOCK_MASKS: dict[str, tuple[str, int]] = {
+    block_name: ("load_mask", LOAD_MASK_BLOCK[1])
+    for _definition_id, _address, block_name in LOAD_REGISTERS
+}
+GATED_BLOCK_MASKS["dc_bus_voltage"] = (
+    INTERNAL_MASK_SPEC.name, INTERNAL_MASK_SPEC.address)
+GATED_BLOCK_MASKS["state"] = (
+    EMS_BLOCK_SPECS["operating_state"].mask_name,
+    EMS_MASK_SPECS[EMS_BLOCK_SPECS["operating_state"].mask_name].address)
+for _name in CONTROL_NAMES:
+    _ems_spec = EMS_BLOCK_SPECS[_name]
+    if _ems_spec.mask_name is not None:
+        _mask = EMS_MASK_SPECS[_ems_spec.mask_name]
+        GATED_BLOCK_MASKS[_name] = (_mask.name, _mask.address)
+PARTIAL_MASK_BLOCK_NAMES = frozenset(
+    name for name in CONTROL_NAMES if EMS_BLOCK_SPECS[name].allow_partial_mask)
 
 # Selected-module PCU telemetry (manufacturer-documented FC03 reads only;
 # selector 0x6044 is read for provenance and never written). Optional/slow:
@@ -120,7 +164,7 @@ PCU_SPECS_ORDER = (
 )
 
 ALL_SPECS = ESSENTIAL_SPECS + (STATE_SPEC, DC_BUS_SPEC) + \
-    MASK_SPECS_ORDER + CONTROL_SPECS_ORDER + PCU_SPECS_ORDER
+    OPTIONAL_MASK_SPECS + CONTROL_SPECS_ORDER + PCU_SPECS_ORDER
 SPEC_BY_NAME = {spec.name: spec for spec in ALL_SPECS}
 SPEC_BY_RANGE = {(spec.address, spec.count): spec for spec in ALL_SPECS}
 

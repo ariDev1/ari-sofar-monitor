@@ -547,8 +547,10 @@ def test_viewer_diagnostics_and_registry_freshness_use_ram_snapshot_not_legacy_d
         catalogue_path=str(ROOT_PATH / "registers/sofar_hyd_g3.toml"),
         devices=(device,), retention_hours=6)
 
+    current_snapshot = {"value": fresh_snapshot}
+
     async def fake_fetch(_device):
-        return fresh_snapshot
+        return current_snapshot["value"]
 
     monkeypatch.setattr(snapshot_views, "fetch_snapshot_for_device", fake_fetch)
 
@@ -586,5 +588,21 @@ def test_viewer_diagnostics_and_registry_freshness_use_ram_snapshot_not_legacy_d
             assert stale["age_seconds"] == pytest.approx(30.0, abs=1.0)
             assert stale["freshness_source"] == "omarchy_ram_snapshot"
             assert stale["last_success_at"] == now.isoformat()
+            # Energy balance must not bypass snapshot catalogue validation.
+            balance_response = await client.get(
+                "/api/v1/devices/inverter_home/battery-energy-balance?window_s=900")
+            balance = await balance_response.json()
+            assert balance["source"]["pcu_projection_error"] is None
+            invalid = deepcopy(fresh_snapshot)
+            invalid["catalogue_id"] = "different_catalogue"
+            current_snapshot["value"] = invalid
+            bad_response = await client.get(
+                "/api/v1/devices/inverter_home/battery-energy-balance?window_s=900")
+            bad = await bad_response.json()
+            assert bad["source"]["pcu_projection_error"] == \
+                "snapshot_projection_decode_withheld"
+            assert bad["modules"] == {}
+            assert bad["instantaneous"][
+                "inverter_reported_battery_power_w"]["available"] is False
 
     asyncio.run(check())

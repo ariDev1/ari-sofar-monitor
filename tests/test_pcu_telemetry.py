@@ -11,7 +11,7 @@ from ari_sofar.devices import Device
 from ari_sofar.web.snapshot_views import snapshot_to_latest
 
 from test_shared_acquisition import (
-    FakeClock, FakeReadTransport, ROOT, _owner,
+    FakeClock, FakeReadTransport, ROOT, _owner, _seed_known_pcu_identities,
 )
 from test_workspace_browser import workspace_service  # noqa: F401 - pytest fixture
 
@@ -26,6 +26,7 @@ def test_pcu_group_brackets_selector_and_supports_30s_module_energy(tmp_path):
     clock = FakeClock()
     transport = FakeReadTransport(words=PCU_WORDS)
     owner, _ = _owner(tmp_path, transport, clock)
+    _seed_known_pcu_identities(owner)
     try:
         snapshot = owner.run_cycle()
         pcu_calls = [(address, quantity) for address, quantity in transport.calls
@@ -70,6 +71,7 @@ def test_pcu_integrated_energy_is_separated_by_module_identity(tmp_path):
     clock = FakeClock()
     transport = FakeReadTransport(words=PCU_WORDS)
     owner, _ = _owner(tmp_path, transport, clock)
+    _seed_known_pcu_identities(owner)
     try:
         owner.run_cycle()
         clock.advance(30.0)
@@ -111,6 +113,7 @@ def test_pcu_snapshot_projection_preserves_selected_module_scope(tmp_path):
     clock = FakeClock()
     transport = FakeReadTransport(words=PCU_WORDS)
     owner, _ = _owner(tmp_path, transport, clock)
+    _seed_known_pcu_identities(owner)
     try:
         snapshot = owner.run_cycle()
         catalogue = load_catalogue(ROOT / "registers/sofar_hyd_g3_v06.toml")
@@ -984,6 +987,7 @@ def test_pcu_group_uses_poll_deadline_and_does_not_starve_stale(tmp_path):
         passive_fault_bms_interval_s=5.0,
         pcu_interval_s=30.0, mask_refresh_s=300.0,
         cycle_budget_s=0.90, on_demand_margin_s=0.05)
+    _seed_known_pcu_identities(owner)
     protection = ("fault_words_1_18", "fault_words_19_30", "bms_alarms",
                   "battery_current_limits", "energy_storage_mode",
                   "passive_schedule", "passive_timeout_action")

@@ -72,7 +72,7 @@ def _i32(value: int) -> tuple[int, int]:
 
 def _words() -> dict[int, int]:
     words: dict[int, int] = {}
-    for base in (0x0400, 0x0640, 0x1100, 0x1180, 0x9000, 0x0500):
+    for base in (0x0400, 0x06C0, 0x0640, 0x1100, 0x1180, 0x9000, 0x0500):
         for index, word in enumerate(_mask_words()):
             words[base + index] = word
     words[0x1110] = 3
@@ -88,6 +88,8 @@ def _words() -> dict[int, int]:
         0x9016: 0, 0x9017: 0, 0x900B: 10033,
         0x0644: 266, 0x0645: 1333,
         0x06CC: 675,
+        0x6044: 1, 0x6020: 2, 0x6021: 21, 0x6022: 21,
+        0x602C: 3990, 0x602D: 533, 0x602E: 1, 0x602F: 10,
     })
     return words
 
@@ -181,6 +183,19 @@ def _write_local_config(tmp_path: Path, **overrides) -> Path:
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return path
 
+
+
+def _seed_known_pcu_identities(owner):
+    """Synthetic verified module identities for tests exercising fresh PCU."""
+    identities = {
+        1: {"module_id": 1, "serial_ascii": "ARI-PCU-0001",
+            "raw_words": [1], "source": "synthetic_fixture"},
+        2: {"module_id": 2, "serial_ascii": "ARI-PCU-0002",
+            "raw_words": [2], "source": "synthetic_fixture"},
+    }
+    owner._pcu_known_identities = lambda: {
+        key: dict(value) for key, value in identities.items()}
+    return owner
 
 def _owner(tmp_path, transport=None, clock=None, **overrides):
     config = load_local_acquisition_config(_write_local_config(tmp_path, **overrides))
@@ -314,6 +329,7 @@ def test_local_config_example_and_validation():
 def test_local_owner_snapshot_contract_provenance_and_no_write(tmp_path):
     transport = FakeReadTransport()
     owner, clock = _owner(tmp_path, transport)
+    _seed_known_pcu_identities(owner)
     snapshot = owner.run_cycle()
     assert snapshot["contract"] == "ari_sofar_local_acquisition_snapshot_v1"
     assert snapshot["read_only"] is True
@@ -364,9 +380,14 @@ def test_local_owner_stale_and_failed_blocks_never_substitute(tmp_path):
     clock.advance(16.0)
     snapshot = owner.run_cycle()
     block = snapshot["blocks"]["energy_storage_mode"]
-    assert block["outcome"] == "communication_error"
+    # With all communication failing, the governing capability mask cannot be
+    # acquired: the gated block records an explicit capability skip instead of
+    # requesting an unverified address.
+    assert block["outcome"] in ("capability_unknown", "mask_not_acquired")
+    assert block["fresh"] is False
     assert block["raw_words"] is None
-    assert block["error_category"] == "timeout"
+    assert block["capability_status"] == "unknown"
+    assert "timeout" in (block["error"] or "")
     # previous success is retained separately and marked stale, never current.
     assert block["last_success"] is not None
     assert block["last_success"]["raw_words"] == [3]

@@ -68,6 +68,11 @@ class DiagnosticBlock:
     kind: str
     single: bool = False
     mask_exception: bool = False
+    # Stable reviewed parent plan-block identity, preserved when a multiword
+    # block is split into partial-mask sub-block requests.
+    plan_block_name: str | None = None
+    plan_block_address: int | None = None
+    plan_block_count: int | None = None
 
 
 @dataclass(frozen=True)
@@ -895,11 +900,22 @@ def decode_diagnostic_block(block, definitions, words):
         })
     if block.kind == "tou_timed_peak":
         candidate_decoding = decode_tou_timed_peak_candidate(block.name, words)
+    plan_block_name = block.plan_block_name or block.name
     return {
         "block": block.name,
         "address": block.address,
         "count": block.count,
         "kind": block.kind,
+        "plan_block_name": plan_block_name,
+        "plan_block_address": (
+            block.plan_block_address
+            if block.plan_block_address is not None else block.address),
+        "plan_block_count": (
+            block.plan_block_count
+            if block.plan_block_count is not None else block.count),
+        "sub_block_name": block.name if block.name != plan_block_name else None,
+        "sub_block_address": block.address,
+        "sub_block_count": block.count,
         "fields": fields,
         "field_interpretations": field_interpretations or None,
         "faults": fault_payload,
@@ -1322,6 +1338,12 @@ class DiagnosticsJob:
         return False
 
     def _supported_sub_blocks(self, block, runs):
+        parent_name = block.plan_block_name or block.name
+        parent_address = (block.plan_block_address
+                          if block.plan_block_address is not None
+                          else block.address)
+        parent_count = (block.plan_block_count
+                        if block.plan_block_count is not None else block.count)
         sub_blocks = []
         for address, count in runs:
             definitions = tuple(
@@ -1333,7 +1355,10 @@ class DiagnosticsJob:
                 continue
             sub_blocks.append(DiagnosticBlock(
                 f"{block.name}_{address:04X}", address, count, definitions,
-                block.mask_address, block.kind))
+                block.mask_address, block.kind,
+                plan_block_name=parent_name,
+                plan_block_address=parent_address,
+                plan_block_count=parent_count))
         return sub_blocks
 
     def _direct_mode_due(self, now):

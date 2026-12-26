@@ -20,6 +20,9 @@ from typing import Any, Callable, Iterable, Mapping
 
 from ..decoder import DECODER_VERSION, decode_words
 from ..diagnostics import DIAGNOSTIC_DECODER_VERSION
+from ..energy_accounting import (
+    CHANNEL_ENERGY_COUNTERS, segment_directional_energy_wh,
+)
 
 HISTORY_CONTRACT = "ari_sofar_local_acquisition_history_v1"
 HISTORY_SCHEMA = "ari_sofar_local_acquisition_history_schema_v1"
@@ -168,7 +171,9 @@ BLOCK_FIELDS: dict[str, dict[str, Any]] = {
     "bms_realtime": {
         "address": 0x900E, "count": 8,
         "fields": [
-            ("bms_realtime_capacity", 0, "U16", 1.0, "%", "documented_unverified", "not_applicable"),
+            # Unit unresolved per measurement-integrity audit (MI-04): raw
+            # value preserved with neutral unit, never implied percent.
+            ("bms_realtime_capacity", 0, "U16", 1.0, "raw", "documented_unverified", "not_applicable"),
             ("bms_total_voltage", 1, "U16", 0.1, "V", "documented_unverified", "not_applicable"),
             ("bms_total_current", 2, "I16", 0.1, "A", "documented_unverified", "unresolved"),
             ("bms_cell_average_temperature", 3, "U16", 0.1, "°C", "documented_unverified", "not_applicable"),
@@ -208,6 +213,9 @@ BLOCK_BY_RANGE = {
     (definition["address"], definition["count"]): name
     for name, definition in BLOCK_FIELDS.items()
 }
+# Legacy compatibility tuple (name, source channel, transform) for the
+# original eight counters.  Directional integration below uses the exact
+# piecewise-linear directional specifications rather than endpoint transforms.
 DERIVED_ENERGY_COUNTERS = (
     ("integrated_battery_charge_wh", "battery1_power", lambda v: max(v, 0.0)),
     ("integrated_battery_discharge_wh", "battery1_power", lambda v: max(-v, 0.0)),
@@ -218,7 +226,20 @@ DERIVED_ENERGY_COUNTERS = (
     ("integrated_pcc_export_wh", "pcc_active_power_total", lambda v: max(v, 0.0)),
     ("integrated_load_wh", "load_active_power_total", lambda v: v),
 )
-DERIVED_COUNTER_NAMES = tuple(item[0] for item in DERIVED_ENERGY_COUNTERS)
+# Exact directional counter specs: (counter name, source channel, component,
+# signed).  Components are positive / negative (magnitude) / net.
+DIRECTIONAL_ENERGY_COUNTER_SPECS = tuple(
+    (counter_name, channel, component,
+     channel not in ("pv1_power", "pv2_power", "pv_total"))
+    for channel, mapping in CHANNEL_ENERGY_COUNTERS.items()
+    for component, counter_name in (
+        ("positive", mapping["positive"]),
+        ("negative", mapping["negative"]),
+        ("net", mapping["net"]),
+    )
+)
+DERIVED_COUNTER_NAMES = tuple(
+    dict.fromkeys(spec[0] for spec in DIRECTIONAL_ENERGY_COUNTER_SPECS))
 DERIVED_EMIT_INTERVAL_S = 60.0
 DERIVED_MAX_GAP_S = 5.0
 ALL_CHANNELS = tuple(
@@ -248,6 +269,78 @@ def pcu_energy_module_id(channel: str) -> int | None:
 
 def is_known_channel(channel: str) -> bool:
     return channel in ALL_CHANNELS or _PCU_ENERGY_CHANNEL_RE.match(channel) is not None
+
+
+_SELECTED_PCU_BLOCKS = frozenset({"pcu_state_temperature", "pcu_electrical"})
+
+
+def pcu_attribution_withheld_reason(
+    snapshot: Mapping[str, Any], block_name: str,
+) -> str | None:
+    """Return an explicit reason when selected-module attribution is invalid.
+
+    MI-03: inconsistent selector brackets or unverified identity must never
+    publish selected-module measurements as fresh/success or integrate them.
+    Raw block evidence remains preserved by callers.
+    """
+    if block_name not in _SELECTED_PCU_BLOCKS:
+        return None
+    blocks = snapshot.get("blocks") if isinstance(snapshot.get("blocks"), Mapping) else {}
+    block = blocks.get(block_name) if isinstance(blocks, Mapping) else None
+    block = block if isinstance(block, Mapping) else {}
+    selector_block = blocks.get("pcu_selector") if isinstance(blocks, Mapping) else None
+    selector_block = selector_block if isinstance(selector_block, Mapping) else {}
+    selector_check = None
+    for candidate in (
+        block.get("selector_check"),
+        selector_block.get("selector_check"),
+    ):
+        if isinstance(candidate, Mapping):
+            selector_check = candidate
+            break
+    if not isinstance(selector_check, Mapping):
+        return "selector_check_missing"
+    if selector_check.get("consistent") is not True:
+        return "pcu_selector_inconsistent"
+    if selector_check.get("attribution") == "withheld":
+        return str(selector_check.get("withheld_reason") or
+                   selector_check.get("error_category") or
+                   "attribution_withheld")
+    identity = (selector_check.get("identity")
+                if isinstance(selector_check.get("identity"), Mapping) else {})
+    identity_verified = selector_check.get("identity_verified")
+    if identity_verified is None:
+        identity_verified = identity.get("verified")
+    if selector_check.get("module_identity_verified") is False or \
+            identity_verified is not True:
+        return str(selector_check.get("identity_reason") or
+                   identity.get("reason") or "module_identity_not_verified")
+    serial = selector_check.get(
+        "identity_serial_ascii", identity.get("serial_ascii"))
+    if not isinstance(serial, str) or not serial.strip():
+        return "serial_identity_missing"
+    identity_module = selector_check.get(
+        "identity_module_id", identity.get("module_id"))
+    before_raw = selector_check.get("before_raw")
+    if identity_module is not None and isinstance(before_raw, (list, tuple)) \
+            and len(before_raw) == 1 and not isinstance(before_raw[0], bool) \
+            and isinstance(before_raw[0], int):
+        if identity_module != before_raw[0]:
+            return "module_identity_mismatch"
+    if block.get("outcome") == "attribution_withheld":
+        return str(block.get("error") or block.get("error_category") or
+                   "attribution_withheld")
+    if block.get("attribution_withheld") is True or \
+            block.get("attribution_status") == "withheld":
+        return str(block.get("attribution_withheld_reason") or
+                   "attribution_withheld")
+    for key in ("module_identity_verified", "identity_verified"):
+        if block.get(key) is False:
+            return "module_identity_not_verified"
+    for key in ("pcu_selected_identity_verified",):
+        if snapshot.get(key) is False:
+            return "module_identity_not_verified"
+    return None
 
 
 class RecorderError(RuntimeError):
@@ -600,24 +693,39 @@ class LocalAcquisitionRecorder:
         pv = self._snapshot_block_values(blocks, "pv")
         ac = self._snapshot_block_values(blocks, "ac")
         load = self._snapshot_block_values(blocks, "load_total")
+        load_l1 = self._snapshot_block_values(blocks, "load_l1")
+        load_l2 = self._snapshot_block_values(blocks, "load_l2")
+        load_l3 = self._snapshot_block_values(blocks, "load_l3")
+        def block_value(values, name):
+            return values.get(name) if values else None
         sources: dict[str, float | None] = {
-            "battery1_power": battery.get("battery1_power") if battery else None,
-            "pv_total": (pv.get("pv1_power", 0.0) + pv.get("pv2_power", 0.0))
-            if pv else None,
-            "inverter_active_power_total": ac.get("inverter_active_power_total")
-            if ac else None,
-            "pcc_active_power_total": ac.get("pcc_active_power_total")
-            if ac else None,
-            "load_active_power_total": load.get("load_active_power_total")
-            if load else None,
+            "battery1_power": block_value(battery, "battery1_power"),
+            "pv1_power": block_value(pv, "pv1_power"),
+            "pv2_power": block_value(pv, "pv2_power"),
+            "pv_total": (float(pv["pv1_power"]) + float(pv["pv2_power"]))
+            if pv and pv.get("pv1_power") is not None and
+            pv.get("pv2_power") is not None else None,
+            "inverter_active_power_total": block_value(
+                ac, "inverter_active_power_total"),
+            "pcc_active_power_total": block_value(ac, "pcc_active_power_total"),
+            "load_active_power_total": block_value(load, "load_active_power_total"),
+            "inverter_active_power_l1": block_value(ac, "inverter_active_power_l1"),
+            "inverter_active_power_l2": block_value(ac, "inverter_active_power_l2"),
+            "inverter_active_power_l3": block_value(ac, "inverter_active_power_l3"),
+            "pcc_active_power_l1": block_value(ac, "pcc_active_power_l1"),
+            "pcc_active_power_l2": block_value(ac, "pcc_active_power_l2"),
+            "pcc_active_power_l3": block_value(ac, "pcc_active_power_l3"),
+            "load_active_power_l1": block_value(load_l1, "load_active_power_l1"),
+            "load_active_power_l2": block_value(load_l2, "load_active_power_l2"),
+            "load_active_power_l3": block_value(load_l3, "load_active_power_l3"),
         }
         generated_dt = _parse_ts(generated)
-        selected_derived = [item for item in DERIVED_ENERGY_COUNTERS
+        selected_derived = [item for item in DIRECTIONAL_ENERGY_COUNTER_SPECS
                             if self.selected_channels is None or
                             item[0] in self.selected_channels]
         if not selected_derived:
             return 0
-        for name, source_name, transform in selected_derived:
+        for name, source_name, component, signed in selected_derived:
             row = self.db.execute(
                 """SELECT value_wh,last_sample_at,last_source_value
                    FROM recording_energy_state WHERE device_id=? AND name=?""",
@@ -628,15 +736,38 @@ class LocalAcquisitionRecorder:
             last_source = float(row["last_source_value"]) \
                 if row is not None and row["last_source_value"] is not None else None
             current = sources.get(source_name)
+            if current is not None and not signed and float(current) < 0:
+                current = None
+            keep_baseline = False
             if current is not None and last_at is not None and last_source is not None:
                 dt = (generated_dt - last_at).total_seconds()
-                if 0 < dt <= DERIVED_MAX_GAP_S:
-                    cumulative += 0.5 * (
-                        float(transform(last_source)) +
-                        float(transform(current))) * dt / 3600.0
+                if dt == 0:
+                    # Duplicate/conflicting same timestamp: no energy and no
+                    # baseline overwrite (deterministic dedupe/fail-closed).
+                    keep_baseline = True
+                elif dt < 0:
+                    # Clock rollback: never move the continuity baseline
+                    # backward or integrate overlapping intervals twice.
+                    keep_baseline = True
+                elif dt <= DERIVED_MAX_GAP_S:
+                    try:
+                        energy = segment_directional_energy_wh(
+                            last_source, float(current), dt, signed=signed)
+                    except ValueError:
+                        energy = None
+                    if energy is not None:
+                        if component == "positive":
+                            cumulative += energy["positive_wh"]
+                        elif component == "negative":
+                            cumulative += energy["negative_wh"]
+                        else:
+                            cumulative += energy["net_wh"]
             if current is None:
                 new_last_at = None
                 new_last_source = None
+            elif keep_baseline:
+                new_last_at = row["last_sample_at"]
+                new_last_source = last_source
             else:
                 new_last_at = generated
                 new_last_source = float(current)
@@ -756,7 +887,28 @@ class LocalAcquisitionRecorder:
                         block = blocks.get(block_name)
                         if not isinstance(block, Mapping):
                             continue
-                        sig = self._signature(block)
+                        withheld_reason = pcu_attribution_withheld_reason(
+                            snapshot, block_name)
+                        if withheld_reason is not None:
+                            # Preserve raw block evidence but withhold
+                            # selected-module attribution/fresh success.
+                            withheld_raw = (
+                                block.get("withheld_raw_words")
+                                if isinstance(block.get("withheld_raw_words"), list)
+                                else block.get("raw_words"))
+                            effective_block = dict(block)
+                            effective_block.update({
+                                "outcome": "attribution_withheld",
+                                "fresh": False,
+                                "raw_words": (
+                                    list(withheld_raw)
+                                    if isinstance(withheld_raw, list) else None),
+                                "error_category": "attribution_withheld",
+                                "error": withheld_reason,
+                            })
+                        else:
+                            effective_block = block
+                        sig = self._signature(effective_block)
                         if self._last_block_signature.get(block_name) == sig:
                             continue
                         # Cycle snapshot time is the series timestamp; original
@@ -764,7 +916,7 @@ class LocalAcquisitionRecorder:
                         # their own columns and history response fields.
                         inserted = self._record_block_locked(
                             device_id=device_id, sequence=sequence,
-                            block_name=block_name, block=block,
+                            block_name=block_name, block=effective_block,
                             recorded_at=generated)
                         if inserted:
                             recorded_blocks += 1
@@ -989,12 +1141,24 @@ class LocalAcquisitionRecorder:
             rows = rows[:limit]
         samples = []
         for row in rows:
+            unit = row["unit"]
+            original_unit = unit
+            legacy_unit_row = False
+            unit_status = None
+            if row["name"] == "bms_realtime_capacity":
+                if unit != "raw":
+                    unit = "raw"
+                    legacy_unit_row = True
+                unit_status = "unresolved"
             record = {
                 "measurement_id": row["measurement_id"],
                 "sequence": row["sequence"],
                 "name": row["name"],
                 "value": row["value"],
-                "unit": row["unit"],
+                "unit": unit,
+                "original_unit": original_unit,
+                "unit_status": unit_status,
+                "legacy_unit_row": legacy_unit_row,
                 "recorded_at": row["recorded_at"],
                 "request_started_at": row["request_started_at"],
                 "response_received_at": row["response_received_at"],

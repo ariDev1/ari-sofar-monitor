@@ -273,6 +273,10 @@ def test_battery_panel_inverter_bms_comparison_and_integrated_energy(
         assert "8.00" in dsoc.locator("strong").inner_text()
         assert dsoc.locator(".unit").inner_text() == "pp"
         assert "*" in dsoc.locator(".measurement-indicator").inner_text()
+        soh = comparison.locator(
+            '[data-battery-pair="soh"] [data-battery-side="bms"]')
+        assert "100" in soh.locator("strong").inner_text()
+        assert soh.locator(".unit").inner_text() == "%"
         capacity = comparison.locator(
             '[data-battery-pair="capacity"] [data-battery-side="bms"]')
         assert capacity.locator("strong").inner_text() == "73"

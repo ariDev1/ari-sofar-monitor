@@ -491,6 +491,13 @@ function changeContext(change) {
 }
 function diagnosticSample(series, point, deviceId = state.deviceId) {
   const spec = series.spec;
+  const rawUnit = point.unit || spec.unit;
+  const unresolvedCapacity = (spec.field === "bms_realtime_capacity" ||
+    point.parameter_id === "bms_realtime_capacity") &&
+    (rawUnit === "%" || !rawUnit);
+  const unitUnresolved = spec.unit === "unresolved" ||
+    rawUnit === "unresolved" || unresolvedCapacity;
+  const unit = unresolvedCapacity ? "unresolved" : rawUnit;
   return {
     ...point,
     device_id: deviceId,
@@ -504,7 +511,10 @@ function diagnosticSample(series, point, deviceId = state.deviceId) {
     block_id: point.block,
     field: spec.field,
     kind: series.kind,
-    display_unit: spec.unit === "unresolved" ? "raw" : (point.unit || spec.unit),
+    original_unit: point.unit || null,
+    unit,
+    unit_status: unitUnresolved ? "unresolved" : point.unit_status,
+    display_unit: unitUnresolved ? "raw" : unit,
   };
 }
 async function loadChannel(series, start, end, incremental, signal,
@@ -616,7 +626,9 @@ function localRecordedAt(sample) {
   return sample?.recorded_at || sample?.response_received_at || sample?.observed_at || null;
 }
 function localRawSample(channel, raw) {
-  const unit = channel === "bms_realtime_capacity" ? "raw" : raw.unit;
+  const unresolvedCapacity = channel === "bms_realtime_capacity";
+  const unit = unresolvedCapacity ? "raw" :
+    (raw.unit === "unresolved" ? "raw" : raw.unit);
   const recordedAt = localRecordedAt(raw);
   return {
     ...raw,
@@ -634,6 +646,7 @@ function localRawSample(channel, raw) {
     observed_at: recordedAt,
     recorded_at: recordedAt,
     original_unit: raw.unit,
+    unit_status: unresolvedCapacity ? "unresolved" : raw.unit_status,
     recorder_source: raw.source,
     source: "local_acquisition_history",
     unit,

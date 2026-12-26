@@ -10,7 +10,7 @@ import time
 import uuid
 
 from .acquisition import _serialized_channel, acquire_cycle
-from .auxiliary import decode_auxiliary, mask_supports
+from .auxiliary import decode_auxiliary, mask_self_bits_set, mask_supports
 from .measurements import BlockResult
 from .transport.errors import (TransportModbusExceptionError,
                                classify_transport_exception,
@@ -136,6 +136,20 @@ MASK_FOR = {
 }
 
 
+def usable_mask_words(raw, base: int) -> bool:
+    """A mask is usable only as four U16 words with its own self-bits set."""
+    try:
+        if isinstance(raw, bool) or not isinstance(raw, (list, tuple)):
+            return False
+        if len(raw) != 4 or any(
+                isinstance(word, bool) or not isinstance(word, int) or
+                not 0 <= word <= 0xFFFF for word in raw):
+            return False
+        return bool(mask_self_bits_set(tuple(raw), base))
+    except (TypeError, ValueError):
+        return False
+
+
 def auxiliary_read(device, transport, definition, store, snapshot_id):
     """Exactly one documented holding-register read, never a selector/write."""
     requested = datetime.now(timezone.utc)
@@ -233,16 +247,22 @@ def bounded_investigation(device, transport, electrical_catalogue, auxiliary_cat
             gate = None if name in ignore_mask_for else MASK_FOR.get(name)
             if gate:
                 evidence = masks.get(gate)
+                mask_base = definitions[gate].address
                 if evidence is None:
-                    outcome = "mask_not_acquired"
-                elif evidence.outcome != "success":
                     outcome = "mask_unavailable"
-                elif not all(mask_supports(evidence.raw, definitions[gate].address,
-                                           definition.address + offset)
-                             for offset in range(definition.count)):
-                    outcome = "unsupported_by_mask"
+                elif evidence.outcome != "success" or evidence.raw is None:
+                    outcome = "mask_unavailable"
+                elif not usable_mask_words(evidence.raw, mask_base):
+                    outcome = "capability_unknown"
                 else:
-                    outcome = None
+                    try:
+                        outcome = None if all(
+                            mask_supports(evidence.raw, mask_base,
+                                          definition.address + offset)
+                            for offset in range(definition.count)
+                        ) else "unsupported_by_mask"
+                    except (TypeError, ValueError):
+                        outcome = "capability_unknown"
                 if outcome:
                     at = datetime.now(timezone.utc)
                     store.add_auxiliary_block(sid, name, BlockResult(

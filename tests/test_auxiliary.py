@@ -177,8 +177,8 @@ def test_bounded_probe_preserves_electrical_cycles_and_never_reads_masked_regist
         def read_holding_registers(self, address, count):
             self.requests.append((address, count))
             if address == 0x1000:
-                # Validity mask: only 0x1038, not 0x1035.
-                return [0x0100, 0, 0, 0]
+                # Validity mask: self-bits set; only 0x1038, not 0x1035.
+                return [0x0100, 0, 0, 0x000F]
             return [0] * count
         def disconnect(self):
             pass

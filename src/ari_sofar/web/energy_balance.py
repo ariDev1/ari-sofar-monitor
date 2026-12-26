@@ -11,11 +11,18 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Any, Mapping, Sequence
 
+from ..energy_accounting import (
+    DIRECTIONAL_DEFINITION, ENERGY_ACCOUNTING_CONTRACT, INTERVAL_SEMANTICS,
+    accumulate_energy_samples, directional_metadata, source_convention,
+)
+from ..local_acquisition.pcu_investigation import decode_pcu_identity
+
 BALANCE_CONTRACT = "battery_energy_balance_v1"
 POWER_ALIGNMENT_WINDOW_S = 10.0
 FRESHNESS_MAX_AGE_S = 15.0
 MIN_ENERGY_COVERAGE_FRACTION = 0.5
 MIN_ALIGNED_BUCKET_RATIO = 0.9
+PCU_CAPTURE_ALIGNMENT_WINDOW_S = 65.0
 
 
 def _dt(value: Any) -> datetime | None:
@@ -103,25 +110,24 @@ def _usable_measurement(item: Mapping[str, Any] | None, now: datetime, *,
         return {"usable": False, "reason": "timestamp_missing", "value": None}
     age = max(0.0, (now - parsed).total_seconds())
     last_verified = bool(
-        item.get("fresh") is False and
-        item.get("freshness") in ("last_verified", "stale") and
-        (allow_last_verified or item.get("freshness") == "last_verified"))
+        allow_last_verified and item.get("fresh") is False and
+        item.get("freshness") in ("last_verified", "stale"))
     if item.get("fresh") is False and not last_verified:
         return {"usable": False, "reason": "stale", "value": None}
-    if require_fresh_flag and item.get("fresh") is not True:
+    if require_fresh_flag and (
+            item.get("fresh") is not True or last_verified):
         return {"usable": False, "reason": "not_live_fresh", "value": None}
     limit = _finite(item.get("measurement_age_s"))
     effective_age = age if limit is None else max(age, float(limit))
-    if not last_verified and effective_age > FRESHNESS_MAX_AGE_S and \
-            item.get("fresh") is not True:
+    if not last_verified and effective_age > FRESHNESS_MAX_AGE_S:
         return {"usable": False, "reason": "stale_age", "value": None}
+    live = bool(item.get("fresh") is True and not last_verified and
+                effective_age <= FRESHNESS_MAX_AGE_S)
     return {
         "usable": True, "reason": None, "value": value,
         "timestamp": timestamp, "age_s": round(age, 3),
-        "live": bool(item.get("fresh") is True and
-                     effective_age <= FRESHNESS_MAX_AGE_S),
-        "freshness": "live" if item.get("fresh") is True and
-                     effective_age <= FRESHNESS_MAX_AGE_S else "last_verified",
+        "live": live,
+        "freshness": "live" if live else "last_verified",
         "raw": dict(item),
     }
 
@@ -130,13 +136,16 @@ def extract_inverter_power(payload: Mapping[str, Any], now: datetime) -> dict[st
     power_item = _latest_measurement(payload, "battery1_power")
     voltage_item = _latest_measurement(payload, "battery1_voltage")
     current_item = _latest_measurement(payload, "battery1_current")
-    power = _usable_measurement(power_item, now)
-    voltage = _usable_measurement(voltage_item, now)
-    current = _usable_measurement(current_item, now)
+    power = _usable_measurement(
+        power_item, now, require_fresh_flag=True)
+    voltage = _usable_measurement(
+        voltage_item, now, require_fresh_flag=True)
+    current = _usable_measurement(
+        current_item, now, require_fresh_flag=True)
     reported = _row(
         power.get("value") if power["usable"] else None, "W",
         reason=power["reason"], timestamp=power.get("timestamp"),
-        freshness="live" if power["usable"] else "unavailable",
+        freshness=(power.get("freshness") or "live") if power["usable"] else "unavailable",
         formula="battery1_power (0x0606)",
         sources=[{"name": "battery1_power", "value": power.get("value"),
                   "timestamp": power.get("timestamp")}])
@@ -270,8 +279,13 @@ def extract_pcu_modules(raw_snapshot: Mapping[str, Any] | None,
     latest = latest_payload if isinstance(latest_payload, Mapping) else {}
     modules: dict[int, dict[str, Any]] = {}
     dual = snapshot.get("pcu_dual")
-    dual_modules = (dual.get("modules") if isinstance(dual, Mapping) and
-                    dual.get("enabled") is True else None)
+    dual_map = dual if isinstance(dual, Mapping) else {}
+    restoration = (dual_map.get("restoration")
+                   if isinstance(dual_map.get("restoration"), Mapping) else {})
+    restoration_required = restoration.get("required") is True
+    restoration_verified = restoration.get("verified") is True
+    dual_modules = (dual_map.get("modules") if dual_map.get("enabled") is True
+                    else None)
     if isinstance(dual_modules, Mapping) and dual_modules:
         for module_id in (1, 2):
             entry = dual_modules.get(str(module_id))
@@ -295,14 +309,40 @@ def extract_pcu_modules(raw_snapshot: Mapping[str, Any] | None,
             except (TypeError, ValueError):
                 module_identity = None
             serial = identity.get("serial_ascii")
+            raw_identity_words = identity_block.get("raw_words")
+            decoded_identity = {}
+            if isinstance(raw_identity_words, (list, tuple)) and raw_identity_words:
+                try:
+                    decoded_identity = decode_pcu_identity(list(raw_identity_words))
+                except Exception:
+                    decoded_identity = {}
             identity_verified = bool(
                 isinstance(serial, str) and serial.strip() and
                 module_identity == module_id and
-                identity_block.get("outcome") == "success")
+                identity_block.get("outcome") == "success" and
+                isinstance(decoded_identity, Mapping) and
+                decoded_identity.get("module_id") == module_id and
+                decoded_identity.get("serial_ascii") == serial)
             electrical_ok = electrical_block.get("outcome") == "success"
             state_ok = state_block.get("outcome") == "success"
+            selector_check = entry.get("selector_check")
+            selector_ok = True
+            if isinstance(selector_check, Mapping):
+                selector_ok = bool(
+                    selector_check.get("consistent") is True and
+                    selector_check.get("attribution") != "withheld" and
+                    selector_check.get("identity_verified") is not False and
+                    selector_check.get("module_identity_verified") is not False and
+                    not (selector_check.get("identity_checked") is True and
+                         selector_check.get("identity_verified") is not True))
+            elif selector_check is not None:
+                selector_ok = False
+            restoration_settled = bool(
+                not restoration_required and
+                (module_id == 1 or restoration_verified))
             fresh = bool(entry.get("fresh") is True and
-                         electrical_ok and state_ok)
+                         electrical_ok and state_ok and selector_ok and
+                         identity_verified and restoration_settled)
             timestamp = electrical_block.get("response_received_at") or \
                 state_block.get("response_received_at") or entry.get("captured_at")
             power = _finite(electrical.get("lv_power_w"))
@@ -316,9 +356,14 @@ def extract_pcu_modules(raw_snapshot: Mapping[str, Any] | None,
                 captured_parsed is not None and
                 max(0.0, (now - captured_parsed).total_seconds()) <= FRESHNESS_MAX_AGE_S)
             live = fresh and age_ok
-            displayable = bool(identity_verified and electrical_ok and state_ok)
+            displayable = bool(identity_verified and electrical_ok and state_ok
+                               and selector_ok)
             power_value = power if displayable else None
             vi_value = vi if displayable else None
+            attribution_reason = (
+                "pcu_selector_inconsistent" if not selector_ok else
+                "module_identity_not_verified" if not identity_verified else
+                "module_not_fresh" if power is not None else "measurement_missing")
             modules[module_id] = {
                 "module": module_id,
                 "source": "omarchy_pcu_dual",
@@ -326,15 +371,15 @@ def extract_pcu_modules(raw_snapshot: Mapping[str, Any] | None,
                 "module_identity": module_identity,
                 "identity_verified": identity_verified,
                 "identity_reason": None if identity_verified else "module_identity_not_verified",
+                "attribution_withheld": not displayable,
+                "attribution_reason": None if displayable else attribution_reason,
                 "fresh": live,
                 "freshness": "live" if live else (
                     "last_verified" if displayable else "stale_or_unavailable"),
                 "captured_at": timestamp,
                 "low_side_power_w": _row(
                     power_value, "W",
-                    reason=(None if displayable else
-                            "module_not_fresh" if power is not None else
-                            "measurement_missing"),
+                    reason=(None if displayable else attribution_reason),
                     timestamp=timestamp, freshness=(
                         "live" if live else
                         "last_verified" if displayable else "unavailable"),
@@ -346,7 +391,7 @@ def extract_pcu_modules(raw_snapshot: Mapping[str, Any] | None,
                 "lv_current_a": _row(lv_i, "A", timestamp=timestamp),
                 "calculated_lv_vi_w": _row(
                     vi_value, "W",
-                    reason=(None if displayable else "module_not_fresh"),
+                    reason=(None if displayable else attribution_reason),
                     timestamp=timestamp, freshness=(
                         "live" if live else
                         "last_verified" if displayable else "unavailable"),
@@ -363,16 +408,139 @@ def extract_pcu_modules(raw_snapshot: Mapping[str, Any] | None,
                     },
                 },
             }
-        if modules:
-            return modules
+
+    # Merge persisted automatic PCU 2 last-verified evidence even when live
+    # automatic modules are present (MI-06).  It remains explicitly
+    # last_verified and is never promoted to live/combined.
+    persisted = snapshot.get("pcu_dual_last_verified")
+    if isinstance(persisted, Mapping) and persisted.get("module") == 2:
+        capture = persisted.get("capture") if isinstance(
+            persisted.get("capture"), Mapping) else persisted
+        raw_blocks = capture.get("blocks") if isinstance(
+            capture.get("blocks"), Mapping) else capture
+        persisted_blocks = {
+            key: raw_blocks.get(key)
+            for key in ("identity", "state_temperature", "electrical")
+        }
+        if all(isinstance(item, Mapping) for item in persisted_blocks.values()):
+            identity_block = persisted_blocks["identity"]
+            electrical_block = persisted_blocks["electrical"]
+            serial = identity_block.get("serial_ascii")
+            try:
+                module_identity = int(identity_block.get("module_id"))
+            except (TypeError, ValueError):
+                module_identity = None
+            captured_at = capture.get("captured_at") or \
+                electrical_block.get("response_received_at")
+            outcomes_ok = all(
+                item.get("outcome") in (None, "success")
+                for item in persisted_blocks.values())
+            raw_identity_words = identity_block.get("raw_words")
+            decoded_persisted = {}
+            if isinstance(raw_identity_words, (list, tuple)) and raw_identity_words:
+                try:
+                    decoded_persisted = decode_pcu_identity(list(raw_identity_words))
+                except Exception:
+                    decoded_persisted = {}
+            persisted_restoration = (capture.get("restoration")
+                                     if isinstance(capture.get("restoration"), Mapping)
+                                     else {})
+            restoration_qualified = bool(
+                persisted_restoration.get("restoration_verified") is True and
+                persisted_restoration.get("restoration_required") is not True)
+            identity_verified = bool(
+                outcomes_ok and restoration_qualified and
+                isinstance(serial, str) and serial.strip() and
+                module_identity == 2 and
+                isinstance(decoded_persisted, Mapping) and
+                decoded_persisted.get("module_id") == 2 and
+                decoded_persisted.get("serial_ascii") == serial)
+            if identity_verified:
+                current = modules.get(2)
+                choose = current is None
+                if current is not None:
+                    current_ts = _dt(current.get("captured_at"))
+                    persisted_ts = _dt(captured_at)
+                    choose = bool(
+                        persisted_ts is not None and
+                        (current_ts is None or persisted_ts > current_ts) and
+                        current.get("fresh") is not True)
+                if choose:
+                    lv_v = _finite(electrical_block.get("lv_voltage_v"))
+                    lv_i = _finite(electrical_block.get("lv_current_a"))
+                    power = _finite(electrical_block.get("lv_power_w"))
+                    vi = _finite(capture.get("calculated_lv_vi_w"))
+                    if vi is None and lv_v is not None and lv_i is not None:
+                        vi = lv_v * lv_i
+                    modules[2] = {
+                        "module": 2,
+                        "source": "omarchy_pcu_dual_last_verified",
+                        "serial_ascii": serial,
+                        "module_identity": module_identity,
+                        "identity_verified": True,
+                        "identity_reason": None,
+                        "attribution_withheld": False,
+                        "attribution_reason": None,
+                        "fresh": False,
+                        "freshness": "last_verified",
+                        "captured_at": captured_at,
+                        "low_side_power_w": _row(
+                            power, "W", timestamp=captured_at,
+                            freshness="last_verified" if power is not None else "unavailable",
+                            formula="pcu low-side power 0x602F (persisted last-verified)",
+                            sources=[{"name": "pcu_module_2_lv_power_w",
+                                      "value": power, "timestamp": captured_at,
+                                      "raw_words": electrical_block.get("raw_words")}]),
+                        "lv_voltage_v": _row(lv_v, "V", timestamp=captured_at,
+                                             freshness="last_verified"),
+                        "lv_current_a": _row(lv_i, "A", timestamp=captured_at,
+                                             freshness="last_verified"),
+                        "calculated_lv_vi_w": _row(
+                            vi, "W", timestamp=captured_at,
+                            freshness="last_verified" if vi is not None else "unavailable",
+                            formula="PCU low-side voltage × current (persisted last-verified)"),
+                        "raw_evidence": {
+                            "identity_raw_words": persisted_blocks["identity"].get("raw_words"),
+                            "state_temperature_raw_words": persisted_blocks["state_temperature"].get("raw_words"),
+                            "electrical_raw_words": persisted_blocks["electrical"].get("raw_words"),
+                            "persisted_last_verified": True,
+                        },
+                    }
 
     # Current selected-module live telemetry plus preserved historical module
     # data (investigation one-shot) only as qualified last-verified values.
     selector_blocks = snapshot.get("blocks") if isinstance(snapshot.get("blocks"), Mapping) else {}
     selector_block = selector_blocks.get("pcu_selector") if isinstance(selector_blocks, Mapping) else None
-    selector_check = selector_block.get("selector_check") if isinstance(selector_block, Mapping) else None
-    selector_consistent = not isinstance(selector_check, Mapping) or \
-        selector_check.get("consistent") is True
+    selector_check = None
+    if isinstance(selector_blocks, Mapping):
+        for candidate_name in ("pcu_selector", "pcu_state_temperature", "pcu_electrical"):
+            candidate_block = selector_blocks.get(candidate_name)
+            if isinstance(candidate_block, Mapping) and isinstance(
+                    candidate_block.get("selector_check"), Mapping):
+                selector_check = candidate_block.get("selector_check")
+                break
+    if selector_check is None and isinstance(selector_block, Mapping):
+        selector_check = selector_block.get("selector_check")
+    if isinstance(selector_check, Mapping):
+        sel_identity = (selector_check.get("identity")
+                        if isinstance(selector_check.get("identity"), Mapping)
+                        else {})
+        sel_identity_verified = selector_check.get("identity_verified")
+        if sel_identity_verified is None:
+            sel_identity_verified = sel_identity.get("verified")
+        sel_serial = selector_check.get(
+            "identity_serial_ascii", sel_identity.get("serial_ascii"))
+        selector_consistent = bool(
+            selector_check.get("consistent") is True and
+            selector_check.get("attribution") != "withheld" and
+            selector_check.get("module_identity_verified") is not False and
+            sel_identity_verified is True and
+            selector_check.get("identity_checked") is not False and
+            isinstance(sel_serial, str) and sel_serial.strip())
+    elif isinstance(selector_blocks, Mapping) and selector_blocks:
+        selector_consistent = False
+    else:
+        selector_consistent = True
     selector_item = _latest_measurement(latest, "pcu_selector")
     selector_value = _finite(selector_item.get("value")) if selector_item else None
     selected = int(selector_value) if selector_value is not None and \
@@ -400,10 +568,15 @@ def extract_pcu_modules(raw_snapshot: Mapping[str, Any] | None,
             summary_id = None
         identity_verified = bool(
             isinstance(serial, str) and serial.strip() and summary_id == selected)
-        live = bool(live_power["usable"] and live_voltage["usable"] and live_current["usable"])
+        live = bool(identity_verified and live_power["usable"] and
+                    live_voltage["usable"] and live_current["usable"])
         timestamp = live_power.get("timestamp") or live_voltage.get("timestamp")
+        reason = (
+            "module_identity_not_verified" if not identity_verified else
+            live_power["reason"] if not live_power["usable"] else
+            "not_live_fresh")
         vi = live_voltage["value"] * live_current["value"] \
-            if live_voltage["usable"] and live_current["usable"] else None
+            if live and live_voltage["usable"] and live_current["usable"] else None
         modules[selected] = {
             "module": selected,
             "source": "omarchy_snapshot",
@@ -411,27 +584,29 @@ def extract_pcu_modules(raw_snapshot: Mapping[str, Any] | None,
             "module_identity": summary_id,
             "identity_verified": identity_verified,
             "identity_reason": None if identity_verified else "module_identity_not_verified",
+            "attribution_withheld": not live,
+            "attribution_reason": None if live else reason,
             "fresh": live,
             "freshness": "live" if live else "stale_or_last_verified",
             "captured_at": timestamp,
             "low_side_power_w": _row(
                 live_power.get("value") if live else None, "W",
-                reason=live_power["reason"] if not live else None,
+                reason=None if live else reason,
                 timestamp=timestamp, freshness="live" if live else "unavailable",
                 formula="pcu selected low-side power 0x602F",
                 sources=[{"name": "pcu_selected_lv_power_w",
                           "value": live_power.get("value"),
                           "timestamp": live_power.get("timestamp")}]),
             "lv_voltage_v": _row(
-                live_voltage.get("value") if live_voltage["usable"] else None,
-                "V", reason=live_voltage["reason"],
+                live_voltage.get("value") if live else None,
+                "V", reason=reason if not live else live_voltage["reason"],
                 timestamp=live_voltage.get("timestamp")),
             "lv_current_a": _row(
-                live_current.get("value") if live_current["usable"] else None,
-                "A", reason=live_current["reason"],
+                live_current.get("value") if live else None,
+                "A", reason=reason if not live else live_current["reason"],
                 timestamp=live_current.get("timestamp")),
             "calculated_lv_vi_w": _row(
-                vi, "W", reason=None if vi is not None else "voltage_or_current_unavailable",
+                vi, "W", reason=None if vi is not None else reason,
                 timestamp=live_voltage.get("timestamp"),
                 freshness="live" if vi is not None else "unavailable",
                 formula="PCU low-side voltage × current"),
@@ -464,11 +639,30 @@ def extract_pcu_modules(raw_snapshot: Mapping[str, Any] | None,
             "module_identity_or_serial_not_visible"
         historical["fresh"] = False
         historical["freshness"] = "last_verified"
-        # Last-verified values are preserved for display but never combined as fresh.
-        historical["low_side_power_w"]["freshness"] = "last_verified" if \
-            historical["low_side_power_w"]["value"] is not None else "unavailable"
-        historical["calculated_lv_vi_w"]["freshness"] = "last_verified" if \
-            historical["calculated_lv_vi_w"]["value"] is not None else "unavailable"
+        historical["attribution_withheld"] = not historical["identity_verified"]
+        historical["attribution_reason"] = (
+            None if historical["identity_verified"]
+            else "module_identity_not_verified")
+        if not historical["identity_verified"]:
+            for field, why in (
+                ("low_side_power_w", "module_identity_not_verified"),
+                ("lv_voltage_v", "module_identity_not_verified"),
+                ("lv_current_a", "module_identity_not_verified"),
+                ("calculated_lv_vi_w", "module_identity_not_verified"),
+            ):
+                row = historical.get(field)
+                if isinstance(row, dict):
+                    row["value"] = None
+                    row["available"] = False
+                    row["reason"] = why
+                    row["freshness"] = "unavailable"
+        else:
+            # Last-verified values are preserved for display but never combined
+            # as fresh.
+            historical["low_side_power_w"]["freshness"] = "last_verified" if \
+                historical["low_side_power_w"]["value"] is not None else "unavailable"
+            historical["calculated_lv_vi_w"]["freshness"] = "last_verified" if \
+                historical["calculated_lv_vi_w"]["value"] is not None else "unavailable"
         modules[module_id] = historical
     return modules
 
@@ -570,107 +764,6 @@ def combine_power(inverter: Mapping[str, Any],
     }
 
 
-def _energy_delta(samples: Sequence[Mapping[str, Any]],
-                  channels: Sequence[str], start: datetime, end: datetime
-                  ) -> dict[str, Any]:
-    duration = max(0.0, (end - start).total_seconds())
-    by_channel: dict[str, dict[str, dict[str, Any]]] = {channel: {}
-                                                        for channel in channels}
-    raw_counts = {channel: 0 for channel in channels}
-    for sample in samples:
-        if not isinstance(sample, Mapping):
-            continue
-        channel = sample.get("name")
-        if channel not in by_channel:
-            continue
-        raw_counts[channel] += 1
-        if sample.get("quality") == "summary_missing":
-            continue
-        recorded = sample.get("recorded_at") or sample.get("response_received_at")
-        parsed = _dt(recorded)
-        if parsed is None or parsed < start or parsed > end:
-            continue
-        delta = _finite(sample.get("delta_wh"))
-        if delta is None:
-            first = _finite(sample.get("first_value", sample.get("first")))
-            last = _finite(sample.get("last_value", sample.get("last")))
-            if first is not None and last is not None:
-                delta = last - first
-        value = _finite(sample.get("value"))
-        if delta is None and value is not None:
-            # Raw snapshot fallback: retain a value sample; deltas are only
-            # derivable across consecutive samples below.
-            delta = value
-        if delta is None:
-            continue
-        key = parsed.isoformat()
-        by_channel[channel][key] = {
-            "delta_wh": float(delta),
-            "covered_seconds": float(_finite(sample.get("covered_seconds")) or 0.0),
-            "gap_count": int(sample.get("gap_count") or 0),
-            "quality": sample.get("quality"),
-            "recorded_at": key,
-            "sample_count": int(sample.get("sample_count") or 0),
-        }
-    missing_channels = [channel for channel in channels if not by_channel[channel]]
-    if missing_channels:
-        return {
-            "available": False,
-            "reason": "history_unavailable:" + ",".join(missing_channels),
-            "deltas": {}, "coverage_fraction": 0.0,
-            "aligned_buckets": 0, "union_buckets": 0,
-            "aligned_bucket_ratio": 0.0, "gap_count": 0,
-            "common_start": None, "common_end": None,
-        }
-    unions = sorted({key for channel in channels for key in by_channel[channel]})
-    common = sorted(set.intersection(*(set(by_channel[channel]) for channel in channels)))
-    ratio = len(common) / len(unions) if unions else 0.0
-    if not common:
-        return {
-            "available": False, "reason": "no_common_aligned_buckets",
-            "deltas": {}, "coverage_fraction": 0.0,
-            "aligned_buckets": 0, "union_buckets": len(unions),
-            "aligned_bucket_ratio": 0.0, "gap_count": 0,
-            "common_start": None, "common_end": None,
-        }
-    totals = {channel: 0.0 for channel in channels}
-    covered = 0.0
-    gap_count = 0
-    for key in common:
-        rows = [by_channel[channel][key] for channel in channels]
-        for channel, item in zip(channels, rows):
-            totals[channel] += item["delta_wh"]
-        covered += min(item["covered_seconds"] for item in rows)
-        gap_count += max(item["gap_count"] for item in rows)
-    coverage_fraction = min(1.0, covered / duration) if duration > 0 else 0.0
-    if len(channels) > 1 and ratio < MIN_ALIGNED_BUCKET_RATIO:
-        return {
-            "available": False,
-            "reason": f"misaligned_buckets_ratio_{ratio:.3f}",
-            "deltas": totals, "coverage_fraction": coverage_fraction,
-            "aligned_buckets": len(common), "union_buckets": len(unions),
-            "aligned_bucket_ratio": ratio, "gap_count": gap_count,
-            "common_start": common[0], "common_end": common[-1],
-        }
-    if coverage_fraction < MIN_ENERGY_COVERAGE_FRACTION:
-        return {
-            "available": False,
-            "reason": f"insufficient_coverage_{coverage_fraction:.3f}",
-            "deltas": totals, "coverage_fraction": coverage_fraction,
-            "aligned_buckets": len(common), "union_buckets": len(unions),
-            "aligned_bucket_ratio": ratio, "gap_count": gap_count,
-            "common_start": common[0], "common_end": common[-1],
-        }
-    return {
-        "available": True, "reason": None, "deltas": totals,
-        "coverage_fraction": round(coverage_fraction, 4),
-        "aligned_buckets": len(common), "union_buckets": len(unions),
-        "aligned_bucket_ratio": round(ratio, 4),
-        "gap_count": gap_count,
-        "common_start": common[0], "common_end": common[-1],
-    }
-
-
 def summarize_soc_samples(samples: Sequence[Mapping[str, Any]],
                           start: datetime, end: datetime) -> dict[str, Any]:
     duration = max(0.0, (end - start).total_seconds())
@@ -690,7 +783,7 @@ def summarize_soc_samples(samples: Sequence[Mapping[str, Any]],
             continue
         recorded = sample.get("recorded_at") or sample.get("response_received_at")
         parsed = _dt(recorded)
-        if parsed is None or parsed < start or parsed > end:
+        if parsed is None or parsed < start or parsed >= end:
             continue
         valid.append((parsed, sample, value, first_value, last_value))
     if len(valid) < 1:
@@ -699,17 +792,68 @@ def summarize_soc_samples(samples: Sequence[Mapping[str, Any]],
     valid.sort(key=lambda item: item[0])
     summary_covered = sum(float(_finite(item[1].get("covered_seconds")) or 0.0)
                           for item in valid)
+    soc_gap_count = 0
+    soc_max_gap = None
     if summary_covered > 0:
-        coverage = min(1.0, summary_covered / duration) if duration > 0 else 0.0
+        coverage_raw = summary_covered / duration if duration > 0 else 0.0
+        if coverage_raw > 1.0 + 1e-6:
+            return {
+                "available": False,
+                "reason": f"overcoverage_integrity_error_{coverage_raw:.3f}",
+                "value": None, "unit": "pp",
+                "coverage_fraction": round(coverage_raw, 4),
+                "overcoverage": True,
+            }
+        coverage = coverage_raw
+        for item in valid:
+            gap_seconds = _finite(item[1].get("gap_count"))
+            if gap_seconds:
+                soc_gap_count += int(gap_seconds)
+            item_gap = _finite(item[1].get("max_gap_s"))
+            if item_gap is not None:
+                soc_max_gap = item_gap if soc_max_gap is None else max(
+                    soc_max_gap, item_gap)
     else:
-        span = (valid[-1][0] - valid[0][0]).total_seconds()
-        coverage = min(1.0, span / duration) if duration > 0 else 0.0
+        # Raw RAM/legacy samples without summary covered_seconds: coverage is
+        # the observed interval between consecutive samples bounded by the
+        # freshness/max-gap policy, never just first-to-last span.
+        observed_seconds = 0.0
+        soc_max_gap_policy = FRESHNESS_MAX_AGE_S
+        for (prev_t, _prev_sample, _pv, _pf, _pl), \
+                (cur_t, _cur_sample, _cv, _cf, _cl) in zip(valid, valid[1:]):
+            dt_s = (cur_t - prev_t).total_seconds()
+            if dt_s <= 0:
+                continue
+            if dt_s <= soc_max_gap_policy:
+                observed_seconds += dt_s
+                soc_max_gap = dt_s if soc_max_gap is None else max(
+                    soc_max_gap, dt_s)
+            else:
+                soc_gap_count += 1
+                soc_max_gap = dt_s if soc_max_gap is None else max(
+                    soc_max_gap, dt_s)
+        coverage = observed_seconds / duration if duration > 0 else 0.0
+        if coverage > 1.0 + 1e-6:
+            return {
+                "available": False,
+                "reason": f"overcoverage_integrity_error_{coverage:.3f}",
+                "value": None, "unit": "pp",
+                "coverage_fraction": round(coverage, 4),
+                "overcoverage": True,
+            }
     if len(valid) == 1 and summary_covered <= 0:
         return {"available": False, "reason": "insufficient_soc_coverage",
-                "value": None, "unit": "pp", "coverage_fraction": 0.0}
+                "value": None, "unit": "pp", "coverage_fraction": 0.0,
+                "gap_count": max(1, soc_gap_count),
+                "max_gap_s": round(soc_max_gap, 3)
+                if soc_max_gap is not None else None}
     if coverage < MIN_ENERGY_COVERAGE_FRACTION:
         return {"available": False, "reason": f"insufficient_soc_coverage_{coverage:.3f}",
                 "value": None, "unit": "pp", "coverage_fraction": round(coverage, 4),
+                "coverage_fraction_raw": coverage,
+                "gap_count": soc_gap_count,
+                "max_gap_s": round(soc_max_gap, 3)
+                if soc_max_gap is not None else None,
                 "first_timestamp": valid[0][0].isoformat(),
                 "last_timestamp": valid[-1][0].isoformat()}
     first_dt, first_sample, first_value, first_first, first_last = valid[0]
@@ -726,9 +870,96 @@ def summarize_soc_samples(samples: Sequence[Mapping[str, Any]],
         "first_timestamp": first_dt.isoformat(),
         "last_timestamp": last_dt.isoformat(),
         "coverage_fraction": round(coverage, 4),
+        "coverage_fraction_raw": coverage,
+        "gap_count": soc_gap_count,
+        "max_gap_s": round(soc_max_gap, 3) if soc_max_gap is not None else None,
         "sample_count": len(valid),
         "formula": "battery1_soc(last) − battery1_soc(first) over the aligned selected window",
     }
+
+
+def _energy_row_extras(acc: Mapping[str, Any],
+                       resolution: str | None) -> dict[str, Any]:
+    return {
+        "requested_duration_s": acc.get("requested_duration_s"),
+        "available_duration_s": acc.get("available_duration_s"),
+        "valid_integrated_duration_s": acc.get("valid_integrated_duration_s"),
+        "missing_duration_s": acc.get("missing_duration_s"),
+        "excluded_duration_s": acc.get("excluded_duration_s"),
+        "boundary_excluded_duration_s": acc.get("boundary_excluded_duration_s"),
+        "covered_seconds": acc.get("valid_integrated_duration_s"),
+        "coverage_fraction": acc.get("coverage_fraction"),
+        "coverage_fraction_raw": acc.get("coverage_fraction_raw"),
+        "capture_count": acc.get("capture_count"),
+        "capture_counts_by_channel": acc.get("capture_counts_by_channel"),
+        "gap_count": acc.get("gap_count"),
+        "max_gap_s": acc.get("max_gap_s"),
+        "aligned_buckets": acc.get("aligned_buckets"),
+        "union_buckets": acc.get("union_buckets"),
+        "aligned_bucket_ratio": acc.get("aligned_bucket_ratio"),
+        "common_start": acc.get("common_start"),
+        "common_end": acc.get("common_end"),
+        "actual_supported_interval": acc.get("actual_supported_interval"),
+        "actual_supported_intervals": acc.get("actual_supported_intervals"),
+        "available_intervals": acc.get("available_intervals"),
+        "legacy_excluded": acc.get("legacy_excluded"),
+        "legacy_interval_unavailable": bool(acc.get("legacy_excluded")),
+        "duplicate_identical_count": acc.get("duplicate_identical_count"),
+        "duplicate_conflict_count": acc.get("duplicate_conflict_count"),
+        "boundary_excluded_count": acc.get("boundary_excluded_count"),
+        "overcoverage": bool(acc.get("overcoverage")),
+        "integrity_errors": list(acc.get("integrity_errors") or []),
+        "exclusions": list(acc.get("exclusions") or []),
+        "max_observed_capture_skew_s": acc.get(
+            "max_observed_capture_skew_s", acc.get("max_observed_skew_s")),
+        "skew_excluded_buckets": acc.get("skew_excluded_buckets"),
+        "resolution": resolution,
+        "half_open_interval": True,
+        "exact_interval_required": True,
+        "integration_basis": (
+            "exact sample-bounded summary intervals fully inside [start,end); "
+            "cumulative counters are never compared across different periods; "
+            "legacy rows without interval bounds and boundary partial chunks "
+            "are explicitly excluded"),
+    }
+
+
+def _energy_row_from_acc(acc: Mapping[str, Any], channel: str,
+                         *, formula: str, resolution: str | None,
+                         forced_reason: str | None = None,
+                         value_override: float | None = None,
+                         individual_acc: Mapping[str, Any] | None = None,
+                         extra_fields: Mapping[str, Any] | None = None
+                         ) -> dict[str, Any]:
+    available = bool(acc.get("available")) and forced_reason is None
+    value = None
+    if available:
+        value = (value_override if value_override is not None
+                 else acc.get("deltas", {}).get(channel))
+    extras = _energy_row_extras(acc, resolution)
+    if individual_acc is not None:
+        extras.update({
+            "displayed_on_common_timeline": True,
+            "individual_total_wh": individual_acc.get("deltas", {}).get(channel),
+            "individual_available": bool(individual_acc.get("available")),
+            "individual_reason": individual_acc.get("reason"),
+            "individual_available_intervals": individual_acc.get(
+                "available_intervals"),
+            "individual_valid_integrated_duration_s": individual_acc.get(
+                "valid_integrated_duration_s"),
+            "individual_coverage_fraction": individual_acc.get(
+                "coverage_fraction_raw"),
+            "individual_common_start": individual_acc.get("common_start"),
+            "individual_common_end": individual_acc.get("common_end"),
+        })
+    if extra_fields:
+        extras.update(extra_fields)
+    return _row(
+        value, "Wh",
+        reason=forced_reason if forced_reason is not None else acc.get("reason"),
+        timestamp=acc.get("common_end"), formula=formula,
+        freshness="integrated_summary" if available else "unavailable",
+        extra=extras)
 
 
 def compute_energy_balance(*, device_id: str, window_start: str, window_end: str,
@@ -737,82 +968,138 @@ def compute_energy_balance(*, device_id: str, window_start: str, window_end: str
                            modules: Mapping[int, Mapping[str, Any]],
                            energy_history: Sequence[Mapping[str, Any]],
                            soc: Mapping[str, Any],
-                           source: Mapping[str, Any]) -> dict[str, Any]:
+                           source: Mapping[str, Any],
+                           history_complete: bool = True,
+                           pagination: Mapping[str, Any] | None = None) -> dict[str, Any]:
     start = _dt(window_start)
     end = _dt(window_end)
     if start is None or end is None:
         raise ValueError("valid window start and end are required")
+    if start >= end:
+        raise ValueError("window start must precede end")
     combined_power = combine_power(inverter, modules)
-    inv_energy = _energy_delta(
-        energy_history, ["integrated_battery_net_wh"], start, end)
-    pcu1_energy = _energy_delta(
-        energy_history, ["integrated_pcu_1_lv_net_wh"], start, end)
-    pcu2_energy = _energy_delta(
-        energy_history, ["integrated_pcu_2_lv_net_wh"], start, end)
-    combined_energy = _energy_delta(
-        energy_history,
-        ["integrated_pcu_1_lv_net_wh", "integrated_pcu_2_lv_net_wh"],
-        start, end)
-    residual_energy = _energy_delta(
-        energy_history,
-        ["integrated_battery_net_wh", "integrated_pcu_1_lv_net_wh",
-         "integrated_pcu_2_lv_net_wh"], start, end)
+    battery_channel = "integrated_battery_net_wh"
+    pcu1_channel = "integrated_pcu_1_lv_net_wh"
+    pcu2_channel = "integrated_pcu_2_lv_net_wh"
+    forced_reason = None if history_complete else "history_pagination_incomplete_or_truncated"
+    inv_energy = accumulate_energy_samples(
+        energy_history, [battery_channel], start, end,
+        require_coverage_fraction=MIN_ENERGY_COVERAGE_FRACTION)
+    pcu1_energy = accumulate_energy_samples(
+        energy_history, [pcu1_channel], start, end,
+        require_coverage_fraction=MIN_ENERGY_COVERAGE_FRACTION)
+    pcu2_energy = accumulate_energy_samples(
+        energy_history, [pcu2_channel], start, end,
+        require_coverage_fraction=MIN_ENERGY_COVERAGE_FRACTION)
+    combined_energy = accumulate_energy_samples(
+        energy_history, [pcu1_channel, pcu2_channel], start, end,
+        require_coverage_fraction=MIN_ENERGY_COVERAGE_FRACTION,
+        min_aligned_ratio=MIN_ALIGNED_BUCKET_RATIO,
+        capture_alignment_window_s=PCU_CAPTURE_ALIGNMENT_WINDOW_S)
+    residual_energy = accumulate_energy_samples(
+        energy_history, [battery_channel, pcu1_channel, pcu2_channel],
+        start, end,
+        require_coverage_fraction=MIN_ENERGY_COVERAGE_FRACTION,
+        min_aligned_ratio=MIN_ALIGNED_BUCKET_RATIO,
+        capture_alignment_window_s=PCU_CAPTURE_ALIGNMENT_WINDOW_S)
 
-    def _energy_residual_row(delta: Mapping[str, Any]) -> dict[str, Any]:
+    # Display comparison rows over one explicit common timeline whenever a
+    # multi-source comparison is qualified; individual available intervals and
+    # totals remain exposed separately on each row.
+    residual_common_active = bool(residual_energy.get("available")) and \
+        forced_reason is None and residual_energy.get("deltas")
+    combined_common_active = bool(combined_energy.get("available")) and \
+        forced_reason is None and combined_energy.get("deltas")
+    if residual_common_active:
+        inv_display_acc = residual_energy
+        pcu1_display_acc = residual_energy
+        pcu2_display_acc = residual_energy
+        combined_display_acc = residual_energy
+        topology = "all_three_strict_common_exact_interval_timeline"
+    elif combined_common_active:
+        inv_display_acc = inv_energy
+        pcu1_display_acc = combined_energy
+        pcu2_display_acc = combined_energy
+        combined_display_acc = combined_energy
+        topology = "pcu1_pcu2_strict_common_exact_interval_timeline"
+    else:
+        inv_display_acc = inv_energy
+        pcu1_display_acc = pcu1_energy
+        pcu2_display_acc = pcu2_energy
+        combined_display_acc = combined_energy
+        topology = "individual_exact_interval_timelines"
+
+    def combined_row() -> dict[str, Any]:
+        available = bool(combined_display_acc.get("available")) and \
+            forced_reason is None
         value = None
-        if delta.get("available"):
-            value = (delta["deltas"].get("integrated_battery_net_wh", 0.0) -
-                     delta["deltas"].get("integrated_pcu_1_lv_net_wh", 0.0) -
-                     delta["deltas"].get("integrated_pcu_2_lv_net_wh", 0.0))
+        if available:
+            source_deltas = (combined_display_acc.get("deltas") or {})
+            pcu1_display = _round(source_deltas.get(pcu1_channel, 0.0)) or 0.0
+            pcu2_display = _round(source_deltas.get(pcu2_channel, 0.0)) or 0.0
+            value = _round(pcu1_display + pcu2_display)
         return _row(
-            value, "Wh", reason=delta.get("reason"),
-            timestamp=delta.get("common_end"),
+            value, "Wh",
+            reason=forced_reason if forced_reason is not None
+            else combined_display_acc.get("reason"),
+            timestamp=combined_display_acc.get("common_end"),
+            formula="aligned PCU 1 + PCU 2 integrated low-side net energy delta over the same strict common exact intervals",
+            freshness="integrated_summary" if available else "unavailable",
+            extra={
+                **_energy_row_extras(combined_display_acc, resolution),
+                "displayed_on_common_timeline": bool(
+                    residual_common_active or combined_common_active),
+                "individual_pcu_1_total_wh": pcu1_energy.get("deltas", {}).get(pcu1_channel),
+                "individual_pcu_2_total_wh": pcu2_energy.get("deltas", {}).get(pcu2_channel),
+                "individual_available_intervals": {
+                    "pcu_1": pcu1_energy.get("available_intervals"),
+                    "pcu_2": pcu2_energy.get("available_intervals"),
+                },
+            })
+
+    def residual_row() -> dict[str, Any]:
+        available = bool(residual_energy.get("available")) and \
+            forced_reason is None
+        value = None
+        deltas = residual_energy.get("deltas") or {}
+        battery_common = (float(deltas.get(battery_channel, 0.0))
+                          if available else None)
+        pcu1_common = (float(deltas.get(pcu1_channel, 0.0))
+                       if available else None)
+        pcu2_common = (float(deltas.get(pcu2_channel, 0.0))
+                       if available else None)
+        combined_common = None
+        if available:
+            pcu1_display = _round(pcu1_common) or 0.0
+            pcu2_display = _round(pcu2_common) or 0.0
+            combined_common = _round(pcu1_display + pcu2_display)
+            battery_display = _round(battery_common) or 0.0
+            value = _round(battery_display - combined_common)
+        extras = _energy_row_extras(residual_energy, resolution)
+        extras.update({
+            "battery_wh_on_common_timeline": battery_common,
+            "pcu_1_wh_on_common_timeline": pcu1_common,
+            "pcu_2_wh_on_common_timeline": pcu2_common,
+            "combined_pcu_wh_on_common_timeline": combined_common,
+            "residual_equal_battery_minus_combined_on_common_timeline": bool(
+                available),
+            "interpretation": ("apparent energy residual only; not confirmed "
+                               "conversion loss, efficiency or excess energy"),
+        })
+        return _row(
+            value, "Wh",
+            reason=forced_reason if forced_reason is not None
+            else residual_energy.get("reason"),
+            timestamp=residual_energy.get("common_end"),
             formula=("aligned integrated inverter battery net energy − "
-                     "aligned combined PCU low-side net energy"),
-            freshness="integrated_summary" if delta.get("available") else "unavailable",
-            extra={
-                "coverage_fraction": delta.get("coverage_fraction"),
-                "aligned_buckets": delta.get("aligned_buckets"),
-                "union_buckets": delta.get("union_buckets"),
-                "aligned_bucket_ratio": delta.get("aligned_bucket_ratio"),
-                "gap_count": delta.get("gap_count"),
-                "common_start": delta.get("common_start"),
-                "common_end": delta.get("common_end"),
-                "resolution": resolution,
-                "integration_basis": (
-                    "aligned same-bucket deltas over a common observation window; "
-                    "cumulative counters are never compared across different periods"),
-                "interpretation": ("apparent energy residual only; not confirmed "
-                                   "conversion loss, efficiency or excess energy"),
-            })
+                     "aligned combined PCU low-side net energy on one strict "
+                     "common exact interval timeline"),
+            freshness="integrated_summary" if available else "unavailable",
+            extra=extras)
 
-    def energy_row(delta: Mapping[str, Any], channel: str | None = None,
-                   *, formula: str | None = None,
-                   unit: str = "Wh") -> dict[str, Any]:
-        value = None
-        if delta.get("available"):
-            if channel is not None:
-                value = delta["deltas"].get(channel)
-            else:
-                value = sum(delta["deltas"].values())
-        return _row(
-            value, unit, reason=delta.get("reason"),
-            timestamp=delta.get("common_end"), formula=formula,
-            freshness="integrated_summary" if delta.get("available") else "unavailable",
-            extra={
-                "coverage_fraction": delta.get("coverage_fraction"),
-                "aligned_buckets": delta.get("aligned_buckets"),
-                "union_buckets": delta.get("union_buckets"),
-                "aligned_bucket_ratio": delta.get("aligned_bucket_ratio"),
-                "gap_count": delta.get("gap_count"),
-                "common_start": delta.get("common_start"),
-                "common_end": delta.get("common_end"),
-                "resolution": resolution,
-                "integration_basis": (
-                    "aligned same-bucket deltas over a common observation window; "
-                    "cumulative counters are never compared across different periods"),
-            })
-
+    source_payload = dict(source)
+    if pagination is not None:
+        source_payload["history_pagination"] = dict(pagination)
     return {
         "contract": BALANCE_CONTRACT,
         "read_only": True,
@@ -823,9 +1110,35 @@ def compute_energy_balance(*, device_id: str, window_start: str, window_end: str
         "window": {
             "start": start.isoformat(), "end": end.isoformat(),
             "duration_s": round((end - start).total_seconds(), 3),
+            "requested_duration_s": round(
+                max(0.0, (end - start).total_seconds()), 6),
             "resolution": resolution,
+            "interval_semantics": INTERVAL_SEMANTICS,
+            "exact_requested_interval": True,
         },
-        "source": dict(source),
+        "source": source_payload,
+        "accounting": {
+            "contract": ENERGY_ACCOUNTING_CONTRACT,
+            "interval_semantics": INTERVAL_SEMANTICS,
+            "directional_definition": dict(DIRECTIONAL_DEFINITION),
+            "source_conventions": {
+                channel: source_convention(channel)
+                for channel in (
+                    "battery1_power", "pcu_selected_lv_power_w",
+                    "inverter_active_power_total", "pcc_active_power_total",
+                    "load_active_power_total", "pv1_power", "pv2_power")
+            },
+        },
+        "source_convention": source_convention("battery1_power"),
+        "source_conventions": {
+            channel: source_convention(channel)
+            for channel in (
+                "battery1_power", "pcu_selected_lv_power_w",
+                "inverter_active_power_total", "pcc_active_power_total",
+                "load_active_power_total", "pv1_power", "pv2_power")
+        },
+        "directional_definition": dict(DIRECTIONAL_DEFINITION),
+        "history_pagination": dict(pagination or {}),
         "instantaneous": {
             "inverter_reported_battery_power_w": inverter.get("reported_power_w"),
             "inverter_calculated_battery_vi_w": inverter.get("calculated_vi_w"),
@@ -843,6 +1156,8 @@ def compute_energy_balance(*, device_id: str, window_start: str, window_end: str
                 "module_identity": module.get("module_identity"),
                 "identity_verified": module.get("identity_verified"),
                 "identity_reason": module.get("identity_reason"),
+                "attribution_withheld": module.get("attribution_withheld"),
+                "attribution_reason": module.get("attribution_reason"),
                 "fresh": module.get("fresh"),
                 "freshness": module.get("freshness"),
                 "captured_at": module.get("captured_at"),
@@ -851,20 +1166,34 @@ def compute_energy_balance(*, device_id: str, window_start: str, window_end: str
             }
             for module_id, module in sorted(modules.items())
         },
+        "energy_timeline_topology": topology,
         "energy": {
-            "integrated_inverter_battery_net_wh": energy_row(
-                inv_energy, "integrated_battery_net_wh",
-                formula="net integrated battery1_power Wh delta over the selected common window"),
-            "integrated_pcu_1_lv_net_wh": energy_row(
-                pcu1_energy, "integrated_pcu_1_lv_net_wh",
-                formula="net integrated PCU 1 low-side power Wh delta over the selected common window"),
-            "integrated_pcu_2_lv_net_wh": energy_row(
-                pcu2_energy, "integrated_pcu_2_lv_net_wh",
-                formula="net integrated PCU 2 low-side power Wh delta over the selected common window"),
-            "combined_pcu_lv_net_wh": energy_row(
-                combined_energy, None,
-                formula="aligned PCU 1 + PCU 2 integrated low-side net energy delta over the same common buckets"),
-            "apparent_energy_residual_wh": _energy_residual_row(residual_energy),
+            "integrated_inverter_battery_net_wh": _energy_row_from_acc(
+                inv_display_acc, battery_channel,
+                formula="net integrated battery1_power Wh delta over the selected common exact window",
+                resolution=resolution, forced_reason=forced_reason,
+                value_override=(
+                    inv_display_acc.get("deltas", {}).get(battery_channel)
+                    if inv_display_acc is residual_energy else None),
+                individual_acc=inv_energy),
+            "integrated_pcu_1_lv_net_wh": _energy_row_from_acc(
+                pcu1_display_acc, pcu1_channel,
+                formula="net integrated PCU 1 low-side power Wh delta over the selected common exact window",
+                resolution=resolution, forced_reason=forced_reason,
+                value_override=(
+                    pcu1_display_acc.get("deltas", {}).get(pcu1_channel)
+                    if pcu1_display_acc is not pcu1_energy else None),
+                individual_acc=pcu1_energy),
+            "integrated_pcu_2_lv_net_wh": _energy_row_from_acc(
+                pcu2_display_acc, pcu2_channel,
+                formula="net integrated PCU 2 low-side power Wh delta over the selected common exact window",
+                resolution=resolution, forced_reason=forced_reason,
+                value_override=(
+                    pcu2_display_acc.get("deltas", {}).get(pcu2_channel)
+                    if pcu2_display_acc is not pcu2_energy else None),
+                individual_acc=pcu2_energy),
+            "combined_pcu_lv_net_wh": combined_row(),
+            "apparent_energy_residual_wh": residual_row(),
             "soc_change_pp": dict(soc),
         },
         "alignment": {
@@ -872,17 +1201,26 @@ def compute_energy_balance(*, device_id: str, window_start: str, window_end: str
             "freshness_max_age_s": FRESHNESS_MAX_AGE_S,
             "energy_min_coverage_fraction": MIN_ENERGY_COVERAGE_FRACTION,
             "energy_min_aligned_bucket_ratio": MIN_ALIGNED_BUCKET_RATIO,
+            "pcu_capture_alignment_window_s": PCU_CAPTURE_ALIGNMENT_WINDOW_S,
+            "common_timeline_policy": (
+                "all multi-source comparisons use strict common exact summary "
+                "interval buckets; individual channel available intervals are "
+                "exposed separately; boundary partial chunks and legacy rows "
+                "without interval bounds are excluded, never clipped or "
+                "reinterpreted proportionally"),
             "combined_requires": [
                 "both module values present and live/fresh",
                 "both module identities verified",
                 "capture timestamps within the alignment window",
-                "aligned common summary buckets with sufficient coverage",
+                "aligned common exact summary buckets with sufficient coverage",
             ],
         },
         "limitations": [
             "Inverter battery and PCU 1/PCU 2 samples are not simultaneous; combined power is withheld unless live, identity-verified and timestamp-aligned within the alignment window.",
-            "PCU 2 historical one-shot captures are last-verified values, not live data, and are never combined into live aggregates.",
-            "Integrated energy uses aligned same-bucket deltas from existing RAM-first summaries; cumulative counters are never compared across different integration periods.",
+            "PCU 2 historical one-shot captures and persisted last-verified captures are last-verified values, not live data, and are never combined into live aggregates or promoted to live.",
+            "Integrated energy uses exact sample-bounded summary intervals fully inside the requested half-open window; boundary partial chunks and legacy rows without interval bounds are explicitly excluded/unavailable and never proportionally allocated or reinterpreted as exact requested energy.",
+            "PCU individual, combined and residual energies use strict common observation intervals; apparent energy residual equals battery minus combined PCU energy on that common timeline only when compatible and is never derived from incompatible windows.",
+            "Cumulative counters are never compared across different integration periods.",
             "Apparent power and energy residuals are descriptive differences only; they are not confirmed conversion losses, efficiency or excess energy.",
             "No additional Modbus requests or measurement logging are performed; values reuse existing snapshots and persisted RAM-first summaries.",
         ],
