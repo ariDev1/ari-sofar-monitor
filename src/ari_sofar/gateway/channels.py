@@ -317,7 +317,7 @@ class GatewayChannel:
 
     def _validate_command_request(self, *, slave_id: int, register_address: int,
                                   width: int, function_code: int | None = None,
-                                  words=None):
+                                  words=None, credential_mode: str | None = None):
         if not self._write_rules:
             return "command_not_configured", "Command channel is not configured"
         if slave_id != self.config.slave_id or slave_id != 1:
@@ -325,6 +325,17 @@ class GatewayChannel:
         rule = self._rule_for(register_address, width)
         if rule is None:
             return "register_not_allowed", "Command register/width is outside the exact allowlist"
+        if credential_mode is not None:
+            is_selector = rule.kind == "pcu_selector"
+            if credential_mode == "commissioning_control":
+                allowed = is_selector
+            elif credential_mode in ("manual_control", "autonomous_control"):
+                allowed = not is_selector
+            else:
+                allowed = False
+            if not allowed:
+                return ("command_credential_scope_mismatch",
+                        "Command rule is not authorized for this credential scope")
         if function_code is not None:
             if function_code != rule.function_code or function_code != 16:
                 return "function_not_allowed", "Only reviewed FC16 is permitted"
@@ -425,10 +436,12 @@ class GatewayChannel:
 
     def execute_command_readback(self, *, slave_id: int,
                                  register_address: int, quantity: int,
-                                 ownership_validator=None) -> dict:
+                                 ownership_validator=None,
+                                 credential_mode: str | None = None) -> dict:
         started = time.monotonic()
         invalid = self._validate_command_request(
-            slave_id=slave_id, register_address=register_address, width=quantity)
+            slave_id=slave_id, register_address=register_address, width=quantity,
+            credential_mode=credential_mode)
         if invalid is not None:
             category, message = invalid
             return self._command_failure(
@@ -515,12 +528,14 @@ class GatewayChannel:
                               function_code: int, words: list[int],
                               readback_address: int,
                               readback_quantity: int = 1,
-                              ownership_validator=None) -> dict:
+                              ownership_validator=None,
+                              credential_mode: str | None = None) -> dict:
         started = time.monotonic()
         invalid = self._validate_command_request(
             slave_id=slave_id, register_address=register_address,
             width=len(words) if isinstance(words, (list, tuple)) else -1,
-            function_code=function_code, words=words)
+            function_code=function_code, words=words,
+            credential_mode=credential_mode)
         if invalid is not None:
             category, message = invalid
             return self._command_failure(
@@ -530,7 +545,7 @@ class GatewayChannel:
         # Readback is the same exact command register; no arbitrary read address.
         invalid_readback = self._validate_command_request(
             slave_id=slave_id, register_address=readback_address,
-            width=readback_quantity)
+            width=readback_quantity, credential_mode=credential_mode)
         if invalid_readback is not None:
             category, message = invalid_readback
             return self._command_failure(
@@ -789,7 +804,8 @@ class GatewayChannelManager:
 
     def execute_command_readback(self, *, channel_id: str, slave_id: int,
                                  register_address: int, quantity: int,
-                                 ownership_validator=None) -> dict:
+                                 ownership_validator=None,
+                                 credential_mode: str | None = None) -> dict:
         if self._closed:
             raise GatewayChannelManagerClosed("Gateway channel manager is closed")
         channel = self.channels.get(channel_id)
@@ -797,13 +813,15 @@ class GatewayChannelManager:
             raise KeyError(channel_id)
         return channel.execute_command_readback(
             slave_id=slave_id, register_address=register_address,
-            quantity=quantity, ownership_validator=ownership_validator)
+            quantity=quantity, ownership_validator=ownership_validator,
+            credential_mode=credential_mode)
 
     def execute_command_write(self, *, channel_id: str, slave_id: int,
                               register_address: int, function_code: int,
                               words: list[int], readback_address: int,
                               readback_quantity: int = 1,
-                              ownership_validator=None) -> dict:
+                              ownership_validator=None,
+                              credential_mode: str | None = None) -> dict:
         if self._closed:
             raise GatewayChannelManagerClosed("Gateway channel manager is closed")
         channel = self.channels.get(channel_id)
@@ -814,7 +832,8 @@ class GatewayChannelManager:
             function_code=function_code, words=words,
             readback_address=readback_address,
             readback_quantity=readback_quantity,
-            ownership_validator=ownership_validator)
+            ownership_validator=ownership_validator,
+            credential_mode=credential_mode)
 
     def status(self) -> list[dict]:
         return [channel.status_snapshot() for channel in self.channels.values()]

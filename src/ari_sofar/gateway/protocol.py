@@ -13,7 +13,7 @@ COMMAND_OWNERSHIP_RELEASE_ENDPOINT = "/v1/command/ownership/release"
 COMMAND_OWNERSHIP_REVOKE_ENDPOINT = "/v1/command/ownership/revoke"
 COMMAND_OWNERSHIP_STATUS_ENDPOINT = "/v1/command/ownership"
 
-COMMAND_OWNERSHIP_MODES = ("manual_control", "autonomous_control")
+COMMAND_OWNERSHIP_MODES = ("manual_control", "autonomous_control", "commissioning_control")
 COMMAND_OWNERSHIP_MIN_TTL_S = 0.05
 COMMAND_OWNERSHIP_MAX_TTL_S = 3600.0
 COMMAND_OWNERSHIP_DEFAULT_TTL_S = 120.0
@@ -222,7 +222,7 @@ def _validate_command_ownership_block(payload: dict, request_id: str) -> dict:
     mode = value["mode"]
     if mode not in COMMAND_OWNERSHIP_MODES:
         raise GatewayProtocolError(
-            "ownership.mode must be manual_control or autonomous_control",
+            "ownership.mode must be manual_control, autonomous_control or commissioning_control",
             category="command_ownership_mismatch", request_id=request_id)
     return {"lease_id": lease_id, "owner_id": owner_id, "mode": mode}
 
@@ -305,7 +305,7 @@ def validate_command_ownership_acquire_request(payload) -> dict:
     mode = payload.get("mode")
     if mode not in COMMAND_OWNERSHIP_MODES:
         raise GatewayProtocolError(
-            "mode must be manual_control or autonomous_control",
+            "mode must be manual_control, autonomous_control or commissioning_control",
             category="invalid_request", request_id=request_id)
     owner_id = _bounded_printable(payload.get("owner_id"), "owner_id",
                                   request_id=request_id)
@@ -349,7 +349,7 @@ def validate_command_ownership_release_request(payload) -> dict:
     mode = payload.get("mode")
     if mode not in COMMAND_OWNERSHIP_MODES:
         raise GatewayProtocolError(
-            "mode must be manual_control or autonomous_control",
+            "mode must be manual_control, autonomous_control or commissioning_control",
             category="invalid_request", request_id=request_id)
     reason = payload.get("reason")
     if reason is not None:
@@ -440,6 +440,7 @@ ERROR_RESPONSE_STATUS = {
     "command_ownership_invalid": 400,
     "command_ownership_conflict": 409,
     "command_credential_scope_mismatch": 403,
+    "commissioning_write_limit_exceeded": 403,
 }
 
 

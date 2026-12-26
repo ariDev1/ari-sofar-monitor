@@ -136,7 +136,14 @@ class GatewayCommandRule:
             return "feed_in_limit"
         if self.register_address == 0x1130 and self.width == 4:
             return "peak_shaving_thresholds"
+        if self.register_address == 0x6044 and self.width == 1:
+            return "pcu_selector"
         return "single_u16"
+
+    @property
+    def credential_scope(self) -> str:
+        return ("commissioning_control" if self.kind == "pcu_selector"
+                else "manual_control")
 
     @property
     def schedule_bounds_dict(self) -> dict[str, tuple[int, int]]:
@@ -247,6 +254,7 @@ class GatewayCommandRule:
             "function_code": self.function_code,
             "allowed_values": list(self.allowed_values),
             "kind": self.kind,
+            "credential_scope": self.credential_scope,
         }
         if self.kind in ("passive_schedule", "passive_schedule_extended"):
             for field, (low, high) in self.schedule_bounds_dict.items():
@@ -321,6 +329,7 @@ class GatewayCommandConfig:
     expected_serial_path: str
     rules: tuple[GatewayCommandRule, ...]
     autonomous_token_file: str | None = None
+    commissioning_token_file: str | None = None
 
     @property
     def rule(self) -> GatewayCommandRule:
@@ -333,8 +342,36 @@ class GatewayCommandConfig:
                 return rule
         return None
 
+    def rules_for_credential(self, credential_mode: str) -> tuple[GatewayCommandRule, ...]:
+        if credential_mode == "commissioning_control":
+            return tuple(rule for rule in self.rules
+                         if rule.kind == "pcu_selector")
+        if credential_mode == "manual_control":
+            return tuple(rule for rule in self.rules
+                         if rule.kind != "pcu_selector")
+        if credential_mode == "autonomous_control":
+            return self.autonomous_rules()
+        return ()
+
+    def rule_for_credential(self, register_address: int, width: int,
+                            credential_mode: str):
+        for rule in self.rules_for_credential(credential_mode):
+            if rule.register_address == register_address and rule.width == width:
+                return rule
+        return None
+
+    def commissioning_rule_for(self, register_address: int, width: int):
+        for rule in self.rules:
+            if rule.kind == "pcu_selector" and \
+                    rule.register_address == register_address and \
+                    rule.width == width:
+                return rule
+        return None
+
     def autonomous_rule_for(self, register_address: int, width: int):
         """Return the narrower autonomous credential rule derived from existing rules."""
+        if register_address == 0x6044:
+            return None
         if register_address == 0x1110 and width == 1:
             base = self.rule_for(0x1110, 1)
             if base is None or base.function_code != 16 or \
@@ -512,7 +549,10 @@ REVIEWED_COMMAND_RULES = {
     (0x1038, 1, 16): (0, 1),
     (0x1104, 1, 16): (0, 1),
     (0x1110, 1, 16): (0, 3),
+    (0x6044, 1, 16): (1, 2),
 }
+PCU_SELECTOR_RULE_KEY = (0x6044, 1, 16)
+PCU_COMMISSIONING_MAX_SELECTOR_WRITES = 2
 PASSIVE_SCHEDULE_KEY = (0x1187, 6, 16)
 PASSIVE_SCHEDULE_EXTENDED_KEY = (0x1187, 10, 16)
 MAX_PASSIVE_SCHEDULE_ABS_W = 500
@@ -717,7 +757,7 @@ def _validate_command_rule(raw_rule, *, prefix: str) -> GatewayCommandRule:
     if key not in REVIEWED_COMMAND_RULES:
         raise GatewayConfigurationError(
             f"{prefix}.register_address is restricted to exact 0x1038, 0x1104, "
-            "0x1110, six-word 0x1187, ten-word 0x1187, five-word 0x1105, "
+            "0x1110, 0x6044, six-word 0x1187, ten-word 0x1187, five-word 0x1105, "
             "two-word 0x1023 or four-word 0x1130")
     allowed = {"register_address", "width", "function_code", "allowed_values"}
     unknown = sorted(set(raw_rule) - allowed)
@@ -748,10 +788,10 @@ def _parse_command(raw, *, config_path: Path, server, channels) -> GatewayComman
     if not isinstance(raw, dict):
         raise GatewayConfigurationError("gateway command configuration must be a table")
     allowed = {
-        "token_file", "autonomous_token_file", "channel", "slave_id",
-        "device_id", "firmware", "protocol_version", "expected_serial_path",
-        "register_address", "width", "function_code", "allowed_values",
-        "rules",
+        "token_file", "autonomous_token_file", "commissioning_token_file",
+        "channel", "slave_id", "device_id", "firmware", "protocol_version",
+        "expected_serial_path", "register_address", "width",
+        "function_code", "allowed_values", "rules",
     }
     unknown = sorted(set(raw) - allowed)
     if unknown:
@@ -779,6 +819,22 @@ def _parse_command(raw, *, config_path: Path, server, channels) -> GatewayComman
         if Path(autonomous_token_file).resolve() == Path(token_file).resolve():
             raise GatewayConfigurationError(
                 "command.autonomous_token_file must be distinct from command.token_file")
+    commissioning_token_raw = raw.get("commissioning_token_file")
+    commissioning_token_file = None
+    if commissioning_token_raw is not None:
+        if not isinstance(commissioning_token_raw, str) or \
+                not commissioning_token_raw.strip():
+            raise GatewayConfigurationError(
+                "command.commissioning_token_file must be a non-empty path")
+        commissioning_token_file = _path(config_path, commissioning_token_raw)
+        reserved_tokens = {Path(server.token_file).resolve(),
+                           Path(token_file).resolve()}
+        if autonomous_token_file is not None:
+            reserved_tokens.add(Path(autonomous_token_file).resolve())
+        if Path(commissioning_token_file).resolve() in reserved_tokens:
+            raise GatewayConfigurationError(
+                "command.commissioning_token_file must be distinct from read, "
+                "manual command and autonomous command token files")
     channel_id = raw.get("channel")
     if not isinstance(channel_id, str) or channel_id not in channels:
         raise GatewayConfigurationError("command.channel must name an existing read channel")
@@ -824,6 +880,31 @@ def _parse_command(raw, *, config_path: Path, server, channels) -> GatewayComman
         rules = (_validate_command_rule(
             {field: raw.get(field) for field in legacy_fields},
             prefix="command"),)
+    selector_rules = [rule for rule in rules if rule.kind == "pcu_selector"]
+    if selector_rules:
+        if len(selector_rules) != 1 or \
+                selector_rules[0].register_address != 0x6044 or \
+                selector_rules[0].width != 1 or \
+                selector_rules[0].function_code != 16 or \
+                selector_rules[0].allowed_values != (1, 2):
+            raise GatewayConfigurationError(
+                "command.rules 0x6044/1 must be the exact FC16 selector rule "
+                "with allowed_values [1, 2]")
+        if commissioning_token_file is None:
+            raise GatewayConfigurationError(
+                "command.rules 0x6044/1 requires a distinct "
+                "command.commissioning_token_file")
+        if (raw["device_id"].strip() != "inverter_home" or
+                raw["firmware"].strip() != "V120005" or
+                raw["protocol_version"].strip() != "01.36" or
+                channel_id != "inverter_1" or slave_id != 1):
+            raise GatewayConfigurationError(
+                "command.rules 0x6044/1 is restricted to ARI "
+                "inverter_home/V120005/01.36 channel inverter_1 slave 1")
+    elif commissioning_token_file is not None:
+        raise GatewayConfigurationError(
+            "command.commissioning_token_file requires the exact 0x6044/1 "
+            "selector rule")
     mode4_rules = [
         rule for rule in rules
         if rule.register_address == 0x1110 and rule.width == 1 and
@@ -862,7 +943,8 @@ def _parse_command(raw, *, config_path: Path, server, channels) -> GatewayComman
         protocol_version=raw["protocol_version"].strip(),
         expected_serial_path=expected_serial_path,
         rules=tuple(sorted(rules, key=lambda rule: rule.register_address)),
-        autonomous_token_file=autonomous_token_file)
+        autonomous_token_file=autonomous_token_file,
+        commissioning_token_file=commissioning_token_file)
 
 
 def load_gateway_config(path: str | Path) -> GatewayConfig:

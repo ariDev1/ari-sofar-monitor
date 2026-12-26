@@ -175,6 +175,19 @@
 .pcu-energy-source { color: var(--muted); font: .52rem/1.4 var(--mono); }
 .pcu-energy-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 4px; margin-top: 4px; }
 .pcu-scope-note { margin: 0; padding: 3px 7px 0; color: var(--muted); font: .53rem/1.45 var(--mono); }
+.pcu-single[hidden], .pcu-dual[hidden], .pcu-module-card[hidden] { display: none !important; }
+.pcu-single, .pcu-dual { display: contents; }
+.pcu-dual { grid-column: 1 / -1; }
+.pcu-dual-note { grid-column: 1 / -1; margin-bottom: 4px; }
+.pcu-module-card { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px 12px; padding: 6px; border: 1px solid var(--border); background: var(--inset); min-width: 0; }
+.pcu-module-card + .pcu-module-card { margin-top: 6px; }
+.pcu-module-card-header { grid-column: 1 / -1; display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 2px 10px; }
+.pcu-module-card-header h3 { margin: 0; color: var(--accent); font-size: .68rem; }
+.pcu-module-capture { color: var(--muted); font: .52rem/1.4 var(--mono); }
+.pcu-module-card .pcu-energy-group { grid-column: 1 / -1; }
+@media (max-width: 760px) {
+  .pcu-module-card { grid-template-columns: 1fr; }
+}
 @media (max-width: 760px) {
   .battery-energy-grid, .pcu-energy-grid { grid-template-columns: 1fr; }
   .battery-comparison-table thead th:first-child { width: 34%; }

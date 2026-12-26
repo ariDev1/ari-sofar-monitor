@@ -668,7 +668,8 @@ function scheduleBatteryComparison(deviceId) {
   });
 }
 
-// Battery PCU panel: selected-module FC03 telemetry only. It reuses the
+// Battery PCU panel: selected-module FC03 telemetry plus optional separate
+// sequential one-shot PCU 1 / PCU 2 investigation measurements. It reuses the
 // existing measurement rows, indicator/qualification helpers and local
 // history endpoint; it never requests a device read or writes the selector.
 const PCU_TELEMETRY_CHANNELS = Object.freeze([
@@ -677,6 +678,14 @@ const PCU_TELEMETRY_CHANNELS = Object.freeze([
   "pcu_selected_hv_voltage_v", "pcu_selected_lv_voltage_v",
   "pcu_selected_lv_current_a", "pcu_selected_lv_power_w",
 ]);
+const PCU_MODULE_IDS = Object.freeze([1, 2]);
+const PCU_MODULE_CHANNELS = Object.freeze({
+  id: "id", serial: "serial", serialWords: "serial_words",
+  state: "state_code", stateLabel: "state_label",
+  internal: "internal_temperature_c", radiator: "radiator1_temperature_c",
+  hv: "hv_voltage_v", lvVoltage: "lv_voltage_v",
+  lvCurrent: "lv_current_a", lvPower: "lv_power_w",
+});
 const PCU_ENERGY_KINDS = Object.freeze([
   ["echg", "charge"], ["edis", "discharge"], ["enet", "net"],
 ]);
@@ -688,14 +697,20 @@ function pcuEnergyChannels(moduleId) {
 const PCU_TEMPERATURE_DELTA_CHANNEL = "pcu_temperature_delta";
 let pcuPanelBuilt = false;
 const pcuPanel = {};
-let pcuEnergyDeviceId = null;
-let pcuEnergyModule = null;
-let pcuEnergyFetchedAt = 0;
-let pcuEnergySeq = 0;
+const pcuEnergyRequests = new WeakMap();
 
 function pcuMeasurementFresh(measurement, stale = false) {
   if (!measurement || stale || measurement.value == null ||
       !Number.isFinite(Number(measurement.value))) return false;
+  if (measurement.fresh === false) return false;
+  if (measurement.communication_outcome != null &&
+      measurement.communication_outcome !== "success") return false;
+  if (measurement.decode_outcome != null &&
+      measurement.decode_outcome !== "success") return false;
+  return true;
+}
+function pcuTextMeasurementAvailable(measurement, stale = false) {
+  if (!measurement || stale || measurement.value == null) return false;
   if (measurement.fresh === false) return false;
   if (measurement.communication_outcome != null &&
       measurement.communication_outcome !== "success") return false;
@@ -734,6 +749,65 @@ function pcuEnergyItem(label, key) {
   item.append(name, strong, unit, indicator);
   return item;
 }
+function buildPcuEnergyGroup(title = "Integrated low-side energy", key = "energy") {
+  const energy = pcuSection(title, key);
+  energy.classList.add("pcu-energy-group");
+  const energyMeta = document.createElement("span");
+  energyMeta.className = "pcu-energy-source";
+  energyMeta.dataset.pcuEnergyMeta = "";
+  energyMeta.textContent = "RAM-first local integration · not device counter";
+  const energyGrid = document.createElement("div");
+  energyGrid.className = "pcu-energy-grid";
+  energyGrid.dataset.pcuEnergyGrid = "";
+  for (const [label, itemKey] of [["Charge", "echg"], ["Discharge", "edis"], ["Net", "enet"]])
+    energyGrid.append(pcuEnergyItem(label, itemKey));
+  energy.append(energyMeta, energyGrid);
+  return {energy, energyMeta, energyGrid};
+}
+function buildPcuModuleCard(moduleId) {
+  const card = document.createElement("section");
+  card.className = "pcu-module-card";
+  card.dataset.pcuModuleCard = String(moduleId);
+  const header = document.createElement("div");
+  header.className = "pcu-module-card-header";
+  const title = document.createElement("h3");
+  title.textContent = `PCU ${moduleId}`;
+  const capture = document.createElement("span");
+  capture.className = "pcu-module-capture";
+  capture.dataset.pcuModuleCapture = "";
+  capture.textContent = "Sequential one-shot capture";
+  header.append(title, capture);
+  card.append(header);
+
+  const identity = pcuSection("Module identity / state", "identity");
+  const idRow = createRow("Module identity", `pcu_module_${moduleId}_id`);
+  const serialRow = createRow("Module serial", `pcu_module_${moduleId}_serial`);
+  const stateRow = createRow("Module state", `pcu_module_${moduleId}_state_code`);
+  identity.append(idRow, serialRow, stateRow);
+
+  const hv = pcuSection("High-voltage side", "hv");
+  const hvVoltageRow = createRow("DC high-voltage side", `pcu_module_${moduleId}_hv_voltage_v`);
+  hv.append(hvVoltageRow);
+
+  const lv = pcuSection("Low-voltage side", "lv");
+  const lvVoltageRow = createRow("DC low-voltage side", `pcu_module_${moduleId}_lv_voltage_v`);
+  const lvCurrentRow = createRow("Low-side current", `pcu_module_${moduleId}_lv_current_a`);
+  const lvPowerRow = createRow("Low-side power", `pcu_module_${moduleId}_lv_power_w`);
+  lv.append(lvVoltageRow, lvCurrentRow, lvPowerRow);
+
+  const thermal = pcuSection("Thermal measurements", "thermal");
+  const internalRow = createRow("PCU internal", `pcu_module_${moduleId}_internal_temperature_c`);
+  const radiatorRow = createRow("PCU radiator 1", `pcu_module_${moduleId}_radiator1_temperature_c`);
+  thermal.append(internalRow, radiatorRow);
+
+  const energyParts = buildPcuEnergyGroup("Module low-side energy", "energy");
+  card.append(identity, hv, lv, thermal, energyParts.energy);
+  return {
+    card, capture, idRow, serialRow, stateRow, hvVoltageRow,
+    lvVoltageRow, lvCurrentRow, lvPowerRow, internalRow, radiatorRow,
+    energyGrid: energyParts.energyGrid, energyMeta: energyParts.energyMeta,
+  };
+}
 function buildPcuPanel(host) {
   host.replaceChildren();
   const meta = document.createElement("div");
@@ -749,6 +823,10 @@ function buildPcuPanel(host) {
   scope.dataset.pcuScope = "";
   scope.textContent = "Scope: selected module only";
   meta.append(selected, freshness, scope);
+
+  const single = document.createElement("div");
+  single.className = "pcu-single";
+  single.dataset.pcuSingle = "";
 
   const identity = pcuSection("Module identity / state", "identity");
   const selectedRow = createRow("Selected module", "pcu_selector");
@@ -774,28 +852,30 @@ function buildPcuPanel(host) {
   deltaRow.dataset.pcuTempDelta = "";
   thermal.append(internalRow, radiatorRow, batteryTempRow, deltaRow);
 
-  const energy = pcuSection("Integrated low-side energy", "energy");
-  energy.classList.add("pcu-energy-group");
-  const energyMeta = document.createElement("span");
-  energyMeta.className = "pcu-energy-source";
-  energyMeta.dataset.pcuEnergyMeta = "";
-  energyMeta.textContent = "RAM-first local integration · not device counter";
-  const energyGrid = document.createElement("div");
-  energyGrid.className = "pcu-energy-grid";
-  energyGrid.dataset.pcuEnergyGrid = "";
-  for (const [label, key] of [["Charge", "echg"], ["Discharge", "edis"], ["Net", "enet"]])
-    energyGrid.append(pcuEnergyItem(label, key));
-  energy.append(energyMeta, energyGrid);
-
+  const singleEnergy = buildPcuEnergyGroup();
   const note = document.createElement("p");
   note.className = "pcu-scope-note";
   note.textContent = "Selected PCU module only (0x6044 read-only) · module 2 not acquired · no high-side current/power or conversion-efficiency estimate.";
+  single.append(identity, hv, lv, thermal, singleEnergy.energy, note);
 
-  host.append(meta, identity, hv, lv, thermal, energy, note);
+  const dual = document.createElement("div");
+  dual.className = "pcu-dual";
+  dual.dataset.pcuDual = "";
+  dual.hidden = true;
+  const dualNote = document.createElement("p");
+  dualNote.className = "pcu-scope-note pcu-dual-note";
+  dualNote.dataset.pcuDualNote = "";
+  dualNote.textContent = "Sequential one-shot investigation captures (PCU 1 then PCU 2) · readings are not simultaneous · selector restored and verified before display.";
+  const cards = {};
+  for (const moduleId of PCU_MODULE_IDS) cards[moduleId] = buildPcuModuleCard(moduleId);
+  dual.append(dualNote, cards[1].card, cards[2].card);
+
+  host.append(meta, single, dual);
   Object.assign(pcuPanel, {
-    host, selected, freshness, scope, selectedRow, stateRow, hvVoltageRow,
-    lvVoltageRow, lvCurrentRow, lvPowerRow, internalRow, radiatorRow,
-    batteryTempRow, deltaRow, energyMeta, energyGrid,
+    host, meta, selected, freshness, scope, single, dual, dualNote, cards,
+    selectedRow, stateRow, hvVoltageRow, lvVoltageRow, lvCurrentRow,
+    lvPowerRow, internalRow, radiatorRow, batteryTempRow, deltaRow,
+    energyMeta: singleEnergy.energyMeta, energyGrid: singleEnergy.energyGrid,
   });
   pcuPanelBuilt = true;
 }
@@ -826,7 +906,34 @@ function setPcuDisplayRow(row, text, measurement, title, {stale = false, unit = 
     ["candidate", "documented_unverified", "provisional", "unvalidated"].includes(
       measurement.semantic_status)));
 }
-function setPcuMeasurementRow(row, measurement, title, stale) {
+function setPcuTextRow(row, text, measurement, title, {stale = false} = {}) {
+  if (!row) return;
+  const strong = row.querySelector("strong");
+  const unitEl = row.querySelector(".unit");
+  const indicator = row.querySelector(".measurement-indicator");
+  const available = Boolean(text && measurement &&
+    pcuTextMeasurementAvailable(measurement, stale));
+  strong.textContent = available ? text : "—";
+  if (unitEl) unitEl.textContent = "";
+  const info = measurementIndicator(available ? measurement : null, {valueText: strong.textContent});
+  const rawTitle = available ?
+    `${measurement.semantic_status}; ${measurement.response_received_at || "one-shot capture"}; ${title}` :
+    `${title}; no usable fresh measurement in the current snapshot`;
+  strong.title = `${rawTitle}${info.description ? `; ${info.description}` : ""}`;
+  applyMeasurementIndicator(row, available ? measurement : null, {
+    indicator, info, prefix: rawTitle,
+  });
+  row.dataset.stale = stale ? "true" : "false";
+  row.dataset.valueAvailable = available ? "true" : "false";
+  row.dataset.origin = info.origin;
+  row.dataset.qualification = info.qualification || "";
+  row.dataset.indicator = info.symbols;
+  row.classList.toggle("unavailable", !available);
+  row.classList.toggle("provisional", Boolean(available && measurement &&
+    ["candidate", "documented_unverified", "provisional", "unvalidated"].includes(
+      measurement.semantic_status)));
+}
+function setPcuMeasurementRow(row, measurement, title, stale, scope = "selected-module") {
   if (!row) return;
   const rowStale = Boolean(stale || (measurement && measurement.fresh === false));
   setRow(row, measurement, {stale: rowStale});
@@ -838,7 +945,7 @@ function setPcuMeasurementRow(row, measurement, title, stale) {
     const suffix = rowStale && measurement ? "; stale or outside current freshness" : "";
     strong.title = `${prefix}${prefix ? "; " : ""}${title}${suffix}`;
   }
-  row.dataset.pcuScope = "selected-module";
+  row.dataset.pcuScope = scope;
 }
 function setPcuDeltaRow(row, delta, title, calculation, stale) {
   if (!row) return;
@@ -866,10 +973,87 @@ function setPcuDeltaRow(row, delta, title, calculation, stale) {
   row.dataset.qualification = info.qualification || "";
   row.dataset.indicator = info.symbols;
 }
+function pcuModuleMeasurementMap(get, moduleId) {
+  const channel = suffix => `pcu_module_${moduleId}_${suffix}`;
+  return {
+    id: get(channel(PCU_MODULE_CHANNELS.id)),
+    serial: get(channel(PCU_MODULE_CHANNELS.serial)),
+    serialWords: get(channel(PCU_MODULE_CHANNELS.serialWords)),
+    state: get(channel(PCU_MODULE_CHANNELS.state)),
+    stateLabel: get(channel(PCU_MODULE_CHANNELS.stateLabel)),
+    internal: get(channel(PCU_MODULE_CHANNELS.internal)),
+    radiator: get(channel(PCU_MODULE_CHANNELS.radiator)),
+    hv: get(channel(PCU_MODULE_CHANNELS.hv)),
+    lvVoltage: get(channel(PCU_MODULE_CHANNELS.lvVoltage)),
+    lvCurrent: get(channel(PCU_MODULE_CHANNELS.lvCurrent)),
+    lvPower: get(channel(PCU_MODULE_CHANNELS.lvPower)),
+  };
+}
+function pcuModuleHasData(m) {
+  return Boolean(m && Object.values(m).some(Boolean));
+}
+function renderPcuDualModule(card, moduleId, m, snapshot, stale) {
+  if (!card) return;
+  const summary = snapshot?.pcu_investigation?.modules?.[String(moduleId)] || null;
+  const hasData = pcuModuleHasData(m);
+  card.card.hidden = !hasData && moduleId === 2 && !summary;
+  const times = Object.values(m || {}).map(x => x?.response_received_at || x?.captured_at)
+    .filter(Boolean).sort();
+  const capturedAt = summary?.captured_at || (times.length ? times.at(-1) : null);
+  const order = Array.isArray(summary?.capture_order) && summary.capture_order.length ?
+    summary.capture_order.join(",") : null;
+  const serialText = summary?.serial_ascii || m.serial?.value || null;
+  const idValue = m.id?.value ?? summary?.module_id ?? null;
+  const stateCode = m.state?.value != null ? Number(m.state.value) : null;
+  const stateLabel = m.stateLabel?.value || (stateCode != null ? pcuStateLabel(stateCode) : null);
+
+  card.capture.textContent = capturedAt ?
+    `Sequential capture ${pcuShortTime(capturedAt)}${order ? ` · #${order}` : ""} · not simultaneous` :
+    "Sequential one-shot capture · not simultaneous";
+  card.capture.title = "Read sequentially while the selector was switched for this one-shot investigation; not a simultaneous sample. Raw words and timestamps remain per block.";
+  card.idRow.dataset.pcuScope = `module-${moduleId}`;
+  card.serialRow.dataset.pcuScope = `module-${moduleId}`;
+  card.stateRow.dataset.pcuScope = `module-${moduleId}`;
+
+  setPcuDisplayRow(card.idRow,
+    idValue != null ? `PCU ${moduleId} · ID ${idValue}` : (hasData ? `PCU ${moduleId}` : null),
+    m.id || summary ? { ...(m.id || {}), value: idValue ?? 0,
+      semantic_status: m.id?.semantic_status || "documented_unverified" } : null,
+    `PCU ${moduleId} one-shot module identity 0x6010; firmware echoes the selected ordinal here, so serial and selector/population checks are required`,
+    {stale, unit: idValue != null ? `ID ${idValue}` : ""});
+  setPcuTextRow(card.serialRow, serialText, m.serial || m.serialWords,
+    `PCU ${moduleId} serial 0x6011–0x601A candidate ASCII high-byte-first (raw words preserved; ASCII/U16 conflict documented); module-specific one-shot capture`,
+    {stale});
+  setPcuDisplayRow(card.stateRow, stateLabel, m.state,
+    `PCU ${moduleId} state 0x6020 (enum: 0 Update, 1 Check, 2 Normal, 3 Active, 4 Fault, 5 Permanent fault; raw code ${stateCode ?? "—"}); sequential one-shot capture`,
+    {stale, unit: stateCode != null ? `code ${stateCode}` : ""});
+  setPcuMeasurementRow(card.hvVoltageRow, m.hv,
+    `PCU ${moduleId} DC high-voltage side voltage 0x602C; one-shot capture; no high-side current/power register documented`,
+    stale, `module-${moduleId}`);
+  setPcuMeasurementRow(card.lvVoltageRow, m.lvVoltage,
+    `PCU ${moduleId} DC low-voltage side voltage 0x602D; one-shot capture`,
+    stale, `module-${moduleId}`);
+  setPcuMeasurementRow(card.lvCurrentRow, m.lvCurrent,
+    `PCU ${moduleId} DC low-side current 0x602E (charging positive, discharging negative); one-shot capture`,
+    stale, `module-${moduleId}`);
+  setPcuMeasurementRow(card.lvPowerRow, m.lvPower,
+    `PCU ${moduleId} DC low-side power 0x602F (10 W/LSB; charging positive, discharging negative); module-scoped one-shot only, not aggregate battery power`,
+    stale, `module-${moduleId}`);
+  setPcuMeasurementRow(card.internalRow, m.internal,
+    `PCU ${moduleId} chassis internal temperature 0x6021; one-shot capture`,
+    stale, `module-${moduleId}`);
+  setPcuMeasurementRow(card.radiatorRow, m.radiator,
+    `PCU ${moduleId} radiator 1 temperature 0x6022; one-shot capture`,
+    stale, `module-${moduleId}`);
+  schedulePcuEnergy(card.energyGrid, card.energyMeta, deviceIdForPcu,
+    hasData, moduleId);
+}
+let deviceIdForPcu = null;
 function renderPcuPanel(snapshot, map, deviceId, status, stale) {
   const host = document.getElementById("pcu-measurements");
   if (!host) return;
   if (!pcuPanelBuilt || !host.childElementCount) buildPcuPanel(host);
+  deviceIdForPcu = deviceId;
   const get = name => map.get(name) || null;
   const selector = get("pcu_selector");
   const state = get("pcu_selected_state_code");
@@ -882,6 +1066,53 @@ function renderPcuPanel(snapshot, map, deviceId, status, stale) {
     lvPower: get("pcu_selected_lv_power_w"),
   };
   const batteryTemp = get("battery1_temperature");
+  const moduleMaps = Object.fromEntries(PCU_MODULE_IDS.map(id =>
+    [id, pcuModuleMeasurementMap(get, id)]));
+  const hasModuleData = PCU_MODULE_IDS.some(id => pcuModuleHasData(moduleMaps[id]));
+  const investigation = snapshot?.pcu_investigation;
+  const sequentialMode = hasModuleData &&
+    (investigation?.capture_mode === "sequential_one_shot" ||
+      investigation?.simultaneous === false);
+
+  if (sequentialMode) {
+    pcuPanel.single.hidden = true;
+    pcuPanel.dual.hidden = false;
+    const modules = PCU_MODULE_IDS.flatMap(id => Object.values(moduleMaps[id]))
+      .filter(Boolean);
+    const freshCount = modules.filter(m => pcuMeasurementFresh(m, stale) ||
+      pcuTextMeasurementAvailable(m, stale)).length;
+    const latestTimestamp = modules.map(m => m.response_received_at || m.captured_at)
+      .filter(Boolean).sort().at(-1) || null;
+    const timeText = pcuShortTime(latestTimestamp);
+    pcuPanel.selected.textContent = "Sequential one-shot: PCU 1 + PCU 2";
+    pcuPanel.selected.title = "PCU 1 and PCU 2 are separate sequential one-shot captures from a bounded offline/approved investigation; they are not simultaneous samples.";
+    pcuPanel.freshness.textContent = stale || !freshCount ?
+      `Freshness: stale${timeText ? ` · last ${timeText}` : ""}` :
+      freshCount === modules.length ?
+        `Freshness: fresh${timeText ? ` · ${timeText}` : ""}` :
+        `Freshness: partial${timeText ? ` · ${timeText}` : ""}`;
+    pcuPanel.freshness.title = "Each module row preserves its own one-shot capture timestamp; no simultaneous-sample claim is made.";
+    pcuPanel.scope.textContent = "Scope: PCU 1 and PCU 2 · sequential one-shot";
+    pcuPanel.scope.title = "Separate module-scoped PCU 1 and PCU 2 measurements from a one-shot investigation; sequential, not simultaneous; selector restoration verified before display; energy integration remains strictly module-specific.";
+    pcuPanel.dualNote.textContent = investigation?.restoration_verified ?
+      "Sequential one-shot investigation captures (PCU 1 then PCU 2) · readings are not simultaneous · original selector restored and verified." :
+      "Sequential one-shot investigation captures (PCU 1 then PCU 2) · readings are not simultaneous.";
+    host.dataset.pcuSelectorConsistent = "not_applicable";
+    host.dataset.pcuModule = "1,2";
+    host.dataset.pcuFreshness = stale || !freshCount ? "stale" :
+      freshCount === modules.length ? "fresh" : "partial";
+    host.dataset.pcuScope = "sequential-one-shot";
+    host.dataset.pcuSimultaneous = "false";
+    host.dataset.pcuCaptureMode = "sequential_one_shot";
+    for (const id of PCU_MODULE_IDS)
+      renderPcuDualModule(pcuPanel.cards[id], id, moduleMaps[id], snapshot, stale);
+    return;
+  }
+
+  pcuPanel.single.hidden = false;
+  pcuPanel.dual.hidden = true;
+  host.dataset.pcuSimultaneous = "not_applicable";
+  host.dataset.pcuCaptureMode = "selected-module";
   const measurements = PCU_TELEMETRY_CHANNELS.map(get);
   const available = measurements.filter(Boolean);
   const freshCount = measurements.filter(m => pcuMeasurementFresh(m, stale)).length;
@@ -992,13 +1223,11 @@ function renderPcuPanel(snapshot, map, deviceId, status, stale) {
     setPcuDeltaRow(pcuPanel.deltaRow, null, reason, null, stale);
   }
   const hasPcu = measurements.some(Boolean);
-  schedulePcuEnergy(deviceId, hasPcu && selectorConsistent !== false,
-    selectorValue);
+  schedulePcuEnergy(pcuPanel.energyGrid, pcuPanel.energyMeta, deviceId,
+    hasPcu && selectorConsistent !== false, selectorValue);
 }
-function resetPcuEnergy(message = "RAM-first local integration · not device counter") {
-  const grid = document.querySelector("#pcu-measurements [data-pcu-energy-grid]");
+function resetPcuEnergy(grid, meta, message = "RAM-first local integration · not device counter") {
   if (!grid) return;
-  const meta = document.querySelector("#pcu-measurements [data-pcu-energy-meta]");
   grid.dataset.pcuEnergyModule = "";
   if (meta) {
     meta.textContent = message;
@@ -1009,10 +1238,8 @@ function resetPcuEnergy(message = "RAM-first local integration · not device cou
     setComparisonCell(item, null, "No fresh locally integrated PCU low-side energy sample yet");
   }
 }
-function renderPcuEnergy(payload, error = null, moduleId = pcuEnergyModule) {
-  const grid = document.querySelector("#pcu-measurements [data-pcu-energy-grid]");
+function renderPcuEnergy(grid, meta, payload, error = null, moduleId = null) {
   if (!grid) return;
-  const meta = document.querySelector("#pcu-measurements [data-pcu-energy-meta]");
   grid.dataset.pcuEnergyModule = moduleId != null ? String(moduleId) : "";
   if (error) {
     if (meta) {
@@ -1046,27 +1273,34 @@ function renderPcuEnergy(payload, error = null, moduleId = pcuEnergyModule) {
     meta.title = "Locally integrated by the Omarchy RAM-first runtime from selected PCU low-side power; accumulators are separated by module identity and gaps are not bridged; not a device counter";
   }
 }
-function schedulePcuEnergy(deviceId, hasPcu, moduleId) {
-  if (!deviceId || !hasPcu || !Number.isInteger(moduleId) || moduleId < 1 || moduleId > 32) {
-    if (pcuEnergyDeviceId !== deviceId || pcuEnergyModule !== moduleId ||
-        pcuEnergyFetchedAt !== 0) {
-      pcuEnergyDeviceId = deviceId;
-      pcuEnergyModule = moduleId;
-      pcuEnergyFetchedAt = 0;
-      pcuEnergySeq += 1;
-      resetPcuEnergy(moduleId != null ?
+function schedulePcuEnergy(grid, meta, deviceId, hasPcu, moduleId) {
+  if (!grid) return;
+  const validModule = Number.isInteger(moduleId) && moduleId >= 1 && moduleId <= 32;
+  let state = pcuEnergyRequests.get(grid);
+  if (!state) {
+    state = {deviceId: null, moduleId: null, fetchedAt: 0, seq: 0};
+    pcuEnergyRequests.set(grid, state);
+  }
+  if (!deviceId || !hasPcu || !validModule) {
+    if (state.deviceId !== deviceId || state.moduleId !== moduleId ||
+        state.fetchedAt !== 0) {
+      state.deviceId = deviceId;
+      state.moduleId = moduleId;
+      state.fetchedAt = 0;
+      state.seq += 1;
+      resetPcuEnergy(grid, meta, validModule ?
         `PCU module ${moduleId} · RAM-first local integration · not device counter` :
         "Select a known PCU module to view module-scoped energy integration");
     }
     return;
   }
   const now = Date.now();
-  if (pcuEnergyDeviceId === deviceId && pcuEnergyModule === moduleId &&
-      now - pcuEnergyFetchedAt < 10000) return;
-  pcuEnergyDeviceId = deviceId;
-  pcuEnergyModule = moduleId;
-  pcuEnergyFetchedAt = now;
-  const requestSeq = ++pcuEnergySeq;
+  if (state.deviceId === deviceId && state.moduleId === moduleId &&
+      now - state.fetchedAt < 10000) return;
+  state.deviceId = deviceId;
+  state.moduleId = moduleId;
+  state.fetchedAt = now;
+  const requestSeq = ++state.seq;
   const end = new Date();
   const start = new Date(end.getTime() - 6 * 60 * 60 * 1000);
   const channels = pcuEnergyChannels(moduleId);
@@ -1074,13 +1308,13 @@ function schedulePcuEnergy(deviceId, hasPcu, moduleId) {
     start: start.toISOString(), end: end.toISOString(),
     channels, limit: 2000,
   }).then(payload => {
-    if (requestSeq !== pcuEnergySeq || pcuEnergyDeviceId !== deviceId ||
-        pcuEnergyModule !== moduleId) return;
-    renderPcuEnergy(payload, null, moduleId);
+    if (requestSeq !== state.seq || state.deviceId !== deviceId ||
+        state.moduleId !== moduleId) return;
+    renderPcuEnergy(grid, meta, payload, null, moduleId);
   }).catch(error => {
-    if (requestSeq !== pcuEnergySeq || pcuEnergyDeviceId !== deviceId ||
-        pcuEnergyModule !== moduleId) return;
-    renderPcuEnergy(null, error, moduleId);
+    if (requestSeq !== state.seq || state.deviceId !== deviceId ||
+        state.moduleId !== moduleId) return;
+    renderPcuEnergy(grid, meta, null, error, moduleId);
   });
 }
 export function signed(value) { return formatValue(value, "active_power", "W"); }

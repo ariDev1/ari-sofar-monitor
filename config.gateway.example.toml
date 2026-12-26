@@ -78,6 +78,21 @@ slave_id = 1
 address = 0x06CC
 quantity = 1
 
+# PCU read-only investigation additions prepared for operator approval:
+# aggregate online count and selector-scoped module identity. The existing
+# deployed PCU intervals 0x6020/3, 0x602C/4 and 0x6044/1 remain unchanged.
+# Optional exact PCU selector commissioning rule/token is documented below as
+# commented configuration; nothing is enabled by default.
+[[channels.inverter_1.allowlist]]
+slave_id = 1
+address = 0x6004
+quantity = 1
+
+[[channels.inverter_1.allowlist]]
+slave_id = 1
+address = 0x6010
+quantity = 11
+
 # Optional [command] section (exact reviewed FC16 rules, separate owner-only
 # command token). Mode selection/restoration (0, 3, 4) and persistent Peak
 # Shaving 0x1130/4 threshold modification are separate capabilities. On a
@@ -99,6 +114,12 @@ quantity = 1
 # command families are rejected. It must be distinct from read and manual
 # command tokens. Requires existing 0x1110/1 and 0x1187/6 command rules.
 # autonomous_token_file = "/etc/ari-sofar-gateway/autonomous_command.token"
+# Optional dedicated PCU selector commissioning token (owner-only file,
+# distinct from read/manual/autonomous tokens). It binds only to
+# commissioning_control ownership and only the exact ARI inverter_1 0x6044/1
+# FC16 rule allowed_values [1,2]; at most two selector writes are permitted per
+# commissioning lease and the autonomous credential can never use this rule.
+# commissioning_token_file = "/etc/ari-sofar-gateway/pcu_commissioning.token"
 # channel = "inverter_1"
 # slave_id = 1
 # device_id = "inverter_home"
@@ -111,6 +132,14 @@ quantity = 1
 # width = 1
 # function_code = 16
 # allowed_values = [0, 3, 4]  # reviewed ARI/Labor identity; [0, 3] otherwise
+#
+# Optional exact PCU selector commissioning rule (ARI inverter_1 only,
+# device inverter_home/V120005/01.36/slave 1; requires commissioning_token_file):
+# [[command.rules]]
+# register_address = 0x6044
+# width = 1
+# function_code = 16
+# allowed_values = [1, 2]
 #
 # Optional separate persistent threshold-modification rule (classification B
 # acceptance + peak_shaving_thresholds commissioning + independent authorization):

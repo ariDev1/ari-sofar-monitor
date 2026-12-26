@@ -326,3 +326,17 @@ conversion-efficiency estimates are fabricated. Existing Battery panel
 integrated-energy fields were also corrected by requesting compact integrated
 counters through the energy-only summary path instead of the mixed raw-ring
 query. Deployment and live verification remain separate approval-gated steps.
+
+
+## Offline selector-write transaction and commissioning preparation (2026-12-26)
+
+The follow-up offline implementation is documented in
+[ari-pcu-offline-investigation-and-commissioning-proposal-20261226](ari-pcu-offline-investigation-and-commissioning-proposal-20261226.md).
+It verifies the additional identical V120005 `ESHV_ARM.bin` firmware evidence
+(selector population/stale-buffer/write handler), adds only the prepared
+read-only gateway allowlist additions `0x6004/1` and `0x6010/11`, implements
+an offline-only one-shot transaction owned by the existing exclusive
+acquisition owner, and prepares separate PCU 1 / PCU 2 Viewer measurements
+that remain sequential (not simultaneous) with strictly module-scoped energy.
+No live selector write, gateway change/restart, deployment or Labor change was
+performed.

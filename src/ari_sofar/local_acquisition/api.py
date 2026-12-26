@@ -13,7 +13,12 @@ from urllib.parse import parse_qs, urlparse
 from ..gateway.security import load_owner_only_token
 from ..transport.channel import is_loopback_host
 from . import SERVICE_NAME, SNAPSHOT_CONTRACT, VERSION
-from .config import LocalApiConfig
+from .config import LocalApiConfig, LocalPcuCommissioningConfig
+from .pcu_commissioning import (
+    EmsControllerHandoverClient, PcuCommissioningError,
+    PcuLiveCommissioningCoordinator, PcuSelectorCommandClient,
+    SelectorRestorationJournal, load_pcu_commissioning_authorization,
+)
 from .recorder import (
     DEFAULT_HISTORY_LIMIT, HISTORY_CONTRACT, MAX_HISTORY_LIMIT,
 )
@@ -195,13 +200,129 @@ class _LocalHandler(BaseHTTPRequestHandler):
             return
         self._json(404, {"contract": SNAPSHOT_CONTRACT, "error": "not_found"})
 
+    def _pcu_commissioning_authenticated(self) -> bool:
+        expected = getattr(self.server, "pcu_commissioning_token", None)
+        if not expected:
+            return False
+        header = self.headers.get("Authorization", "")
+        prefix = "Bearer "
+        if not header.startswith(prefix):
+            return False
+        provided = header[len(prefix):].strip()
+        return bool(provided) and hmac.compare_digest(provided, expected)
+
+    def _handle_pcu_commissioning(self, path: str) -> bool:
+        config = getattr(self.server, "pcu_commissioning_status", None)
+        if not isinstance(config, dict) or not config.get("enabled"):
+            return False
+        if not self._pcu_commissioning_authenticated():
+            self._json(401, {
+                "contract": "ari_sofar_pcu_commissioning_v1",
+                "request_status": "failure",
+                "error_category": "commissioning_authentication_required",
+                "error": "dedicated local PCU commissioning token required",
+            }, authenticate=True)
+            return True
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            length = -1
+        if length < 0 or length > MAX_REQUEST_BYTES:
+            self._json(400, {
+                "contract": "ari_sofar_pcu_commissioning_v1",
+                "request_status": "failure",
+                "error_category": "invalid_request",
+                "error": "bounded JSON body required"})
+            return True
+        raw = self.rfile.read(length) if length else b"{}"
+        try:
+            payload = json.loads(raw.decode("utf-8") or "{}")
+        except (UnicodeDecodeError, ValueError):
+            self._json(400, {
+                "contract": "ari_sofar_pcu_commissioning_v1",
+                "request_status": "failure",
+                "error_category": "invalid_request",
+                "error": "invalid JSON"})
+            return True
+        if not isinstance(payload, dict) or payload:
+            self._json(400, {
+                "contract": "ari_sofar_pcu_commissioning_v1",
+                "request_status": "failure",
+                "error_category": "invalid_request",
+                "error": "commissioning request body must be an empty JSON object; "
+                         "all authority comes from the owner-only authorization file"})
+            return True
+        cfg = self.server.pcu_commissioning_config  # type: ignore[attr-defined]
+        owner = self.server.owner  # type: ignore[attr-defined]
+        try:
+            authorization = load_pcu_commissioning_authorization(
+                cfg.authorization_file)
+            command_client = PcuSelectorCommandClient(
+                address=authorization.gateway_address,
+                port=authorization.gateway_port,
+                gateway_channel=authorization.gateway_channel,
+                slave_id=authorization.slave_id,
+                device_id=authorization.device_id,
+                firmware=authorization.firmware,
+                protocol_version=authorization.protocol_version,
+                token_file=authorization.command_token_file,
+                use_tls=False,
+                network_timeout_s=max(4.0, float(
+                    getattr(owner.config.gateway, "network_timeout_s", 4.0))))
+            controller = EmsControllerHandoverClient(
+                address=cfg.controller_address, port=cfg.controller_port,
+                config_token_file=cfg.controller_config_token_file,
+                status_token_file=cfg.controller_status_token_file,
+                device_id=authorization.device_id, use_tls=False,
+                network_timeout_s=5.0)
+            coordinator = PcuLiveCommissioningCoordinator(
+                owner=owner, authorization=authorization,
+                command_client=command_client,
+                journal=SelectorRestorationJournal(cfg.journal_file),
+                controller_handover=controller)
+            if path.endswith("/preflight"):
+                result = coordinator.preflight()
+            elif path.endswith("/recover"):
+                result = coordinator.recover_pending_restoration()
+            else:
+                result = coordinator.run()
+            self._json(200, result)
+        except PcuCommissioningError as exc:
+            self._json(409, {
+                "contract": "ari_sofar_pcu_commissioning_v1",
+                "request_status": "failure",
+                "error_category": exc.category,
+                "error": str(exc),
+                "blockers": exc.blockers,
+                "physical_write_capability": False,
+            })
+        except Exception as exc:
+            self._json(500, {
+                "contract": "ari_sofar_pcu_commissioning_v1",
+                "request_status": "failure",
+                "error_category": "commissioning_internal_error",
+                "error": f"{type(exc).__name__}: {exc}",
+                "physical_write_capability": False,
+            })
+        return True
+
     def do_POST(self):  # noqa: N802
+        parsed = urlparse(self.path)
+        if parsed.path in (
+                "/v1/pcu-commissioning/preflight",
+                "/v1/pcu-commissioning/run",
+                "/v1/pcu-commissioning/recover"):
+            if self._handle_pcu_commissioning(parsed.path):
+                return
+            self._json(404, {"contract": SNAPSHOT_CONTRACT,
+                             "error": "not_found",
+                             "message": "PCU commissioning endpoint is disabled"})
+            return
         if not self._authenticated():
             self._json(401, {"contract": SNAPSHOT_CONTRACT,
                              "error": "authentication_required"},
                        authenticate=True)
             return
-        parsed = urlparse(self.path)
         if parsed.path not in ("/v1/read", "/v1/ownership/acquire",
                                "/v1/ownership/release",
                                "/v1/sessions/start", "/v1/sessions/stop"):
@@ -385,7 +506,8 @@ class _LocalHandler(BaseHTTPRequestHandler):
 
 class LocalAcquisitionApi:
     def __init__(self, config: LocalApiConfig, owner, *,
-                 token: str | None = None):
+                 token: str | None = None,
+                 pcu_commissioning_config: LocalPcuCommissioningConfig | None = None):
         if not is_loopback_host(config.bind_address):
             raise LocalApiError("local acquisition API bind address must be loopback")
         self.config = config
@@ -394,6 +516,22 @@ class LocalAcquisitionApi:
             config.token_file)
         if not isinstance(self._token, str) or not self._token.strip():
             raise LocalApiError("local acquisition API token must be non-empty")
+        if pcu_commissioning_config is None:
+            pcu_commissioning_config = getattr(
+                getattr(owner, "config", None), "pcu_commissioning", None)
+        if pcu_commissioning_config is None:
+            pcu_commissioning_config = LocalPcuCommissioningConfig()
+        self.pcu_commissioning_config = pcu_commissioning_config
+        self._pcu_commissioning_token = None
+        if pcu_commissioning_config.enabled:
+            self._pcu_commissioning_token = load_owner_only_token(
+                pcu_commissioning_config.token_file)
+            if not self._pcu_commissioning_token or \
+                    hmac.compare_digest(self._pcu_commissioning_token,
+                                        self._token):
+                raise LocalApiError(
+                    "PCU commissioning token must be distinct from the "
+                    "read/snapshot API token")
         self._server: HTTPServer | None = None
         self._thread: threading.Thread | None = None
 
@@ -404,6 +542,10 @@ class LocalAcquisitionApi:
             (self.config.bind_address, self.config.port), _LocalHandler)
         server.owner = self.owner  # type: ignore[attr-defined]
         server.api_token = self._token  # type: ignore[attr-defined]
+        server.pcu_commissioning_config = self.pcu_commissioning_config  # type: ignore[attr-defined]
+        server.pcu_commissioning_token = self._pcu_commissioning_token  # type: ignore[attr-defined]
+        server.pcu_commissioning_status = {  # type: ignore[attr-defined]
+            "enabled": bool(self.pcu_commissioning_config.enabled)}
         server.daemon_threads = True
         self._server = server
         self._thread = threading.Thread(

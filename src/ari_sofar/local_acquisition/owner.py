@@ -33,6 +33,9 @@ from .plan import (
     CONTROL_SPECS_ORDER, PCU_SPECS_ORDER, SPEC_BY_NAME, STATE_SPEC,
     LocalBlockSpec, TimingEstimator, spec_for_range,
 )
+from .pcu_investigation import (
+    PcuInvestigationError, PcuInvestigationTransaction,
+)
 
 STATE_SCHEMA = "ari_sofar_local_acquisition_state_v1"
 MAX_PENDING_READS = 32
@@ -152,6 +155,8 @@ class LocalAcquisitionOwner:
         self._gateway_busy = False
         self._resume_requested = False
         self._last_persist_mono: float | None = None
+        self._pcu_investigation: PcuInvestigationTransaction | None = None
+        self._pcu_investigation_result: dict[str, Any] | None = None
         self._closed = False
         self.started_at = _iso(_utc(self.wall_clock))
         self._emit("local_acquisition_started", "info", {
@@ -485,7 +490,7 @@ class LocalAcquisitionOwner:
             ownership = self.ownership.status()
             paused = (ownership.get("lease") is not None and
                       not ownership.get("local_acquisition_allowed"))
-            return {
+            snapshot = {
                 "contract": SNAPSHOT_CONTRACT,
                 "service": SERVICE_NAME,
                 "service_version": VERSION,
@@ -525,6 +530,15 @@ class LocalAcquisitionOwner:
                 },
                 "blocks": blocks,
             }
+            if self._pcu_investigation is not None:
+                snapshot["pcu_investigation_pending"] = {
+                    "transaction_id": self._pcu_investigation.transaction_id,
+                    "offline": True,
+                    "stage": self._pcu_investigation._stage_index,
+                }
+            if self._pcu_investigation_result is not None:
+                snapshot["pcu_investigation"] = self._pcu_investigation_result
+            return snapshot
 
     # -- scheduled cycle --------------------------------------------------------
     def _emit(self, event: str, severity: str,
@@ -619,7 +633,7 @@ class LocalAcquisitionOwner:
                 pcu_last = max(pcu_attempts) if pcu_attempts else None
                 pcu_due = (pcu_last + self.config.pcu_interval_s
                            if pcu_last is not None else 0.0)
-                if now >= pcu_due:
+                if now >= pcu_due and self._pcu_investigation is None:
                     candidates.append((pcu_due,
                                        ALL_SPECS.index(PCU_SPECS_ORDER[0]), None))
                 candidates.sort(key=lambda item: (item[0], item[1]))
@@ -670,6 +684,30 @@ class LocalAcquisitionOwner:
                     errors += 1
                 if result.error_category == "connection_lost":
                     connection_lost = True
+
+            # An offline one-shot PCU investigation is advanced by at most one
+            # step per cycle, only after essential + due protection/control
+            # reads and only when cycle slack remains.  It cannot delay the
+            # protection acquisition cadence and never creates a second poller.
+            if not connection_lost and not yielded and \
+                    self._pcu_investigation is not None:
+                action = self._pcu_investigation.next_action()
+                if action is not None:
+                    if action["operation"] == "fc03_read":
+                        step_estimate = self._timing.estimate_range(
+                            action["address"], action["quantity"], self.clock())
+                    else:
+                        step_estimate = 0.080
+                    elapsed = self.clock() - now_mono
+                    if control_reads < max_control and \
+                            elapsed + step_estimate + \
+                            self.config.on_demand_margin_s <= \
+                            self.config.cycle_budget_s:
+                        estimated_total += step_estimate
+                        control_reads += 1
+                        self._execute_pcu_investigation_action(
+                            action, sequence)
+                        reads += 1
         finally:
             with self._condition:
                 self._gateway_busy = False
@@ -745,6 +783,213 @@ class LocalAcquisitionOwner:
             snapshot = self._run_scheduled_cycle()
             self._record_snapshot(snapshot)
             return snapshot
+
+    # -- offline one-shot PCU investigation (no live write path) ----------------
+    def queue_pcu_investigation(self,
+                                transaction: PcuInvestigationTransaction,
+                                ) -> dict[str, Any]:
+        """Queue an offline-only PCU investigation on the existing owner.
+
+        The transaction uses this owner's exclusive transport and is stepped
+        only in cycle slack after essential/protection reads.  No production
+        transport write method exists on RemoteRtuTransport, and live
+        transactions are rejected by the transaction constructor.
+        """
+        if not isinstance(transaction, PcuInvestigationTransaction):
+            raise PcuInvestigationError(
+                "queue_pcu_investigation requires a PcuInvestigationTransaction")
+        live = getattr(transaction, "offline", True) is False
+        if live and not (
+                getattr(transaction, "live_selector_write_authorized", False) is True
+                and getattr(transaction, "live_authorization", None) is not None):
+            raise PcuInvestigationError(
+                "live selector writes are not authorized")
+        if transaction.transport is not None and \
+                transaction.transport is not self.transport:
+            raise PcuInvestigationError(
+                "PCU investigation must use the existing acquisition owner "
+                "transport; a competing client is forbidden")
+        with self._lock:
+            if self._closed:
+                raise PcuInvestigationError("local acquisition owner is closed")
+            if self._pcu_investigation is not None:
+                raise PcuInvestigationError(
+                    "another PCU investigation transaction is already active")
+            if not self.ownership.allows_local_acquisition(self.config.owner_id):
+                raise PcuInvestigationError(
+                    "local acquisition yielded ownership; PCU investigation "
+                    "cannot start")
+            self._pcu_investigation = transaction
+            self._emit("pcu_investigation_queued", "info", {
+                "transaction_id": transaction.transaction_id,
+                "offline": not live,
+                "live_selector_write_authorized": live,
+            })
+            return {
+                "accepted": True,
+                "transaction_id": transaction.transaction_id,
+                "offline": not live,
+                "live_selector_write_authorized": live,
+                "transport_owner": self.config.owner_id,
+            }
+
+    def read_block_for_commissioning(self, address: int, quantity: int, *,
+                                     name: str = "pcu_recovery_read") -> BlockResult:
+        """Serialized read-only helper for PCU commissioning recovery checks.
+
+        Uses the existing owner transport and communication lock; no write,
+        second poller or competing client is created.
+        """
+        if not self.ownership.allows_local_acquisition(self.config.owner_id):
+            at = _utc(self.wall_clock)
+            return BlockResult(
+                name, int(address), int(quantity), at, at, 0.0, None,
+                "communication_error",
+                "local acquisition yielded to another ownership lease",
+                error_category="ownership_paused")
+        with self._condition:
+            previous_busy = self._gateway_busy
+            self._gateway_busy = True
+        try:
+            result = _read_block(
+                self._device, self.transport, name, int(address), int(quantity))
+        except Exception as exc:
+            at = _utc(self.wall_clock)
+            result = BlockResult(
+                name, int(address), int(quantity), at, at, None, None,
+                "communication_error", f"{type(exc).__name__}: {exc}",
+                error_category=("coordination_error"
+                                if isinstance(exc, ChannelLockError)
+                                else "communication_error"))
+        finally:
+            with self._condition:
+                self._gateway_busy = previous_busy
+                self._condition.notify_all()
+        return result
+
+    def _execute_pcu_investigation_action(self, action: dict[str, Any],
+                                          sequence: int) -> None:
+        tx = self._pcu_investigation
+        if tx is None:
+            return
+        if not self.ownership.allows_local_acquisition(self.config.owner_id):
+            tx.interrupt("ownership_paused", can_restore=False)
+            self._finish_pcu_investigation_if_done()
+            return
+        try:
+            tx.before_step(action)
+        except Exception as exc:
+            tx.interrupt(
+                f"pre_dispatch_blocked: {type(exc).__name__}: {exc}")
+            self._finish_pcu_investigation_if_done()
+            return
+        request_at = _utc(self.wall_clock)
+        started_mono = self.clock()
+        result: Any = None
+        error: BaseException | None = None
+        with self._condition:
+            previous_busy = self._gateway_busy
+            self._gateway_busy = True
+        try:
+            if action["operation"] == "fc03_read":
+                result = _read_block(
+                    self._device, self.transport, action["name"],
+                    action["address"], action["quantity"])
+            else:
+                selector_writer = getattr(tx, "write_selector", None)
+                if callable(selector_writer):
+                    result = selector_writer(action["words"][0])
+                else:
+                    writer = getattr(self.transport, "write_multiple_registers", None)
+                    if not callable(writer):
+                        raise PcuInvestigationError(
+                            "existing acquisition transport has no offline synthetic "
+                            "write_multiple_registers")
+                    result = writer(action["address"], list(action["words"]))
+        except Exception as exc:
+            error = exc
+        finally:
+            with self._condition:
+                self._gateway_busy = previous_busy
+                self._condition.notify_all()
+        response_at = _utc(self.wall_clock)
+        latency_ms = round(
+            max(0.0, self.clock() - started_mono) * 1000.0, 3)
+        try:
+            tx.apply_result(
+                action,
+                result=result if action["operation"] == "fc03_read" else None,
+                write_result=(result if action["operation"] == "fc16_write"
+                              else None),
+                error=error, request_started_at=request_at,
+                response_received_at=response_at, latency_ms=latency_ms)
+        except Exception as exc:  # fail closed; restoration still evaluated next
+            tx.interrupt(f"{type(exc).__name__}: {exc}")
+        self._finish_pcu_investigation_if_done()
+
+    def _finish_pcu_investigation_if_done(self) -> None:
+        tx = self._pcu_investigation
+        if tx is None or not tx.done:
+            return
+        result = tx.result
+        self._pcu_investigation_result = result
+        self._pcu_investigation = None
+        if result is not None:
+            if result.get("ok"):
+                self._emit("pcu_investigation_completed", "info", {
+                    "transaction_id": result.get("transaction_id"),
+                    "outcome": result.get("outcome"),
+                    "restoration_required": result.get("restoration_required"),
+                    "restoration_verified": result.get("restoration_verified"),
+                    "selector_write_count": result.get("selector_write_count"),
+                })
+            else:
+                self._emit("pcu_investigation_failed", "warning", {
+                    "transaction_id": result.get("transaction_id"),
+                    "outcome": result.get("outcome"),
+                    "errors": result.get("errors"),
+                    "restoration_required": result.get("restoration_required"),
+                    "restoration_verified": result.get("restoration_verified"),
+                    "selector_write_count": result.get("selector_write_count"),
+                })
+            if result.get("outcome") == "restoration_failure" or \
+                    result.get("restoration_required"):
+                self._emit("pcu_restoration_required", "error", {
+                    "transaction_id": result.get("transaction_id"),
+                    "outcome": result.get("outcome"),
+                    "restoration_required": result.get("restoration_required"),
+                    "restoration_verified": result.get("restoration_verified"),
+                    "selector_write_count": result.get("selector_write_count"),
+                    "action": "No automatic retry or repeated selector write; "
+                              "operator review required",
+                })
+
+    def run_pcu_investigation(
+            self, transaction: PcuInvestigationTransaction, *,
+            max_cycles: int = 64) -> dict[str, Any]:
+        """Convenience runner for a queued offline/live PCU transaction."""
+        self.queue_pcu_investigation(transaction)
+        cycles = 0
+        while self._pcu_investigation is not None and cycles < max_cycles:
+            self.run_cycle()
+            cycles += 1
+        if self._pcu_investigation is not None:
+            self._pcu_investigation.interrupt(
+                "max_cycles_exhausted", can_restore=False)
+            self._finish_pcu_investigation_if_done()
+        return self._pcu_investigation_result or {
+            "contract": "ari_sofar_pcu_investigation_v1",
+            "outcome": "interrupted",
+            "ok": False,
+            "errors": [{"category": "interrupted",
+                        "detail": "investigation did not complete"}],
+        }
+
+    def run_pcu_investigation_offline(
+            self, transaction: PcuInvestigationTransaction, *,
+            max_cycles: int = 64) -> dict[str, Any]:
+        """Compatibility alias for the offline synthetic transaction runner."""
+        return self.run_pcu_investigation(transaction, max_cycles=max_cycles)
 
     # -- manual/autonomous control ownership handover ---------------------------
     def acquire_control_ownership(self, mode: str, owner_id: str, *,
@@ -868,6 +1113,12 @@ class LocalAcquisitionOwner:
                         "error_category": "ownership_paused",
                         "error": "local acquisition yielded to another ownership lease",
                         "raw_words": None, "source": "local_acquisition"}
+            if self._pcu_investigation is not None:
+                return {"request_status": "failure",
+                        "error_category": "pcu_investigation_active",
+                        "error": "PCU investigation transaction is active; "
+                                 "competing on-demand reads are deferred",
+                        "raw_words": None, "source": "local_acquisition"}
             if len(self._pending) >= MAX_PENDING_READS:
                 return {"request_status": "failure",
                         "error_category": "read_queue_full",
@@ -914,6 +1165,11 @@ class LocalAcquisitionOwner:
             if not self.ownership.allows_local_acquisition(self.config.owner_id):
                 self._fail_pending("ownership_paused",
                                    "Local acquisition yielded to another ownership lease")
+                return True
+            if self._pcu_investigation is not None:
+                self._fail_pending(
+                    "pcu_investigation_active",
+                    "PCU investigation transaction is active; no competing on-demand read")
                 return True
             pending = self._pending[0]
             now = self.clock()
@@ -1186,6 +1442,10 @@ class LocalAcquisitionOwner:
             if self._closed:
                 return
             self._closed = True
+            if self._pcu_investigation is not None:
+                self._pcu_investigation.interrupt(
+                    "service_closed", can_restore=False)
+                self._finish_pcu_investigation_if_done()
             self._fail_pending("service_closed", "local acquisition owner is closing")
             self._persist()
             self._emit("local_acquisition_stopped", "info", {

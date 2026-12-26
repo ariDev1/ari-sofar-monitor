@@ -484,20 +484,33 @@ export function updateSummaries({snapshot, status, quadrant} = {}) {
       "SOC ", valuePart(soc, "battery1_soc", {stale}), " · ",
       valuePart(power, "battery1_power", {stale}), statusText(power || soc, status)]);
   if (!isPanelHiddenByFocus("battery-pcu")) {
-    const pcuSelector = find(snapshot, "pcu_selector");
-    const pcuState = find(snapshot, "pcu_selected_state_code");
-    const pcuPower = find(snapshot, "pcu_selected_lv_power_w");
-    const selectorValue = pcuSelector && Number.isFinite(Number(pcuSelector.value)) ?
-      Math.trunc(Number(pcuSelector.value)) : null;
-    const stateLabel = pcuState ? pcuStateLabel(pcuState.value) : null;
-    if (!pcuSelector && !pcuState && !pcuPower) {
-      setPanelSummary("battery-pcu", `PCU telemetry not acquired${stale ? " · stale" : ""}`);
-    } else {
+    const module1State = find(snapshot, "pcu_module_1_state_code");
+    const module2State = find(snapshot, "pcu_module_2_state_code");
+    const module1Power = find(snapshot, "pcu_module_1_lv_power_w");
+    const module2Power = find(snapshot, "pcu_module_2_lv_power_w");
+    if (module1State || module2State || module1Power || module2Power) {
+      const label = item => item ? (pcuStateLabel(item.value) || "—") : "—";
       setPanelSummaryParts("battery-pcu", [
-        selectorValue != null ? `PCU ${selectorValue}` : "PCU —",
-        stateLabel ? ` · ${stateLabel}` : "",
-        " · LV ", valuePart(pcuPower, "pcu_selected_lv_power_w", {stale}),
-        statusText(pcuPower || pcuSelector, status)]);
+        "PCU 1 ", label(module1State), " ", valuePart(module1Power, "pcu_module_1_lv_power_w", {stale}),
+        " · PCU 2 ", label(module2State), " ", valuePart(module2Power, "pcu_module_2_lv_power_w", {stale}),
+        " · sequential one-shot",
+        statusText(module1Power || module2Power || module1State || module2State, status)]);
+    } else {
+      const pcuSelector = find(snapshot, "pcu_selector");
+      const pcuState = find(snapshot, "pcu_selected_state_code");
+      const pcuPower = find(snapshot, "pcu_selected_lv_power_w");
+      const selectorValue = pcuSelector && Number.isFinite(Number(pcuSelector.value)) ?
+        Math.trunc(Number(pcuSelector.value)) : null;
+      const stateLabel = pcuState ? pcuStateLabel(pcuState.value) : null;
+      if (!pcuSelector && !pcuState && !pcuPower) {
+        setPanelSummary("battery-pcu", `PCU telemetry not acquired${stale ? " · stale" : ""}`);
+      } else {
+        setPanelSummaryParts("battery-pcu", [
+          selectorValue != null ? `PCU ${selectorValue}` : "PCU —",
+          stateLabel ? ` · ${stateLabel}` : "",
+          " · LV ", valuePart(pcuPower, "pcu_selected_lv_power_w", {stale}),
+          statusText(pcuPower || pcuSelector, status)]);
+      }
     }
   }
   const bus = snapshot?.internal?.dc_bus;

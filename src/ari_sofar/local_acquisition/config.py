@@ -114,6 +114,44 @@ class LocalApiConfig:
 
 
 @dataclass(frozen=True)
+class LocalPcuCommissioningConfig:
+    """Opt-in one-shot PCU selector commissioning endpoint configuration.
+
+    Disabled by default.  When enabled it requires a dedicated local
+    commissioning token and a short-lived owner-only authorization file; the
+    normal read/snapshot token cannot invoke it.
+    """
+    enabled: bool = False
+    authorization_file: str = (
+        "~/.config/ari-sofar-local-acquisition/"
+        "pcu-commissioning-authorization.json")
+    journal_file: str = (
+        "~/.local/state/ari-sofar-local-acquisition/"
+        "pcu-selector-restoration.json")
+    token_file: str = (
+        "~/.config/ari-sofar-local-acquisition/pcu-commissioning.token")
+    controller_address: str = "127.0.0.1"
+    controller_port: int = 18090
+    controller_config_token_file: str = (
+        "~/.config/ari-sofar-ems-controller/configuration.token")
+    controller_status_token_file: str = (
+        "~/.config/ari-sofar-ems-controller/api.token")
+
+    def public_dict(self) -> dict[str, Any]:
+        return {
+            "enabled": self.enabled,
+            "endpoint": "/v1/pcu-commissioning/{preflight,run,recover}",
+            "authentication": "dedicated_owner_only_commissioning_token",
+            "authorization_required": True,
+            "max_selector_writes_per_transaction": 2,
+            "controller_address": self.controller_address,
+            "controller_port": self.controller_port,
+            "journal_file_name": Path(self.journal_file).name,
+            "physical_write_capability": False,
+        }
+
+
+@dataclass(frozen=True)
 class LocalEventLogConfig:
     max_bytes: int = 8 * 1024 * 1024
     max_files: int = 8
@@ -187,6 +225,8 @@ class LocalAcquisitionConfig:
     ownership_ttl_s: float = 30.0
     event_log: LocalEventLogConfig = field(default_factory=LocalEventLogConfig)
     recording: LocalRecordingConfig = field(default_factory=LocalRecordingConfig)
+    pcu_commissioning: LocalPcuCommissioningConfig = field(
+        default_factory=LocalPcuCommissioningConfig)
     config_path: str | None = None
     config_digest: str | None = None
 
@@ -239,6 +279,7 @@ class LocalAcquisitionConfig:
                 "fsync": self.event_log.fsync,
             },
             "recording": self.recording.public_dict(),
+            "pcu_commissioning": self.pcu_commissioning.public_dict(),
             "read_only": True,
             "physical_write_capability": False,
             "command_credentials_configured": False,
@@ -374,6 +415,51 @@ def _load_recording(data: Mapping[str, Any]) -> LocalRecordingConfig:
             "recording.prune_interval_s", minimum=1.0, maximum=3600.0))
 
 
+def _load_pcu_commissioning(data: Mapping[str, Any],
+                            config_path: Path) -> LocalPcuCommissioningConfig:
+    if "pcu_commissioning" not in data:
+        return LocalPcuCommissioningConfig()
+    raw = _table(data, "pcu_commissioning")
+    _reject_unknown(raw, {
+        "enabled", "authorization_file", "journal_file", "token_file",
+        "controller_address", "controller_port",
+        "controller_config_token_file", "controller_status_token_file"},
+        "pcu_commissioning")
+    enabled = _boolean(raw.get("enabled", False), "pcu_commissioning.enabled")
+    def path_value(key: str, default: str) -> str:
+        return str(resolve_config_path(
+            config_path,
+            _string(raw.get(key, default), f"pcu_commissioning.{key}")))
+    authorization_file = path_value(
+        "authorization_file", LocalPcuCommissioningConfig.authorization_file)
+    journal_file = path_value(
+        "journal_file", LocalPcuCommissioningConfig.journal_file)
+    token_file = path_value(
+        "token_file", LocalPcuCommissioningConfig.token_file)
+    controller_address = _string(
+        raw.get("controller_address", "127.0.0.1"),
+        "pcu_commissioning.controller_address")
+    if not is_loopback_host(controller_address):
+        raise ValueError(
+            "pcu_commissioning.controller_address must be loopback")
+    controller_port = _integer(
+        raw.get("controller_port", 18090),
+        "pcu_commissioning.controller_port", minimum=1, maximum=65535)
+    controller_token_file = path_value(
+        "controller_config_token_file",
+        LocalPcuCommissioningConfig.controller_config_token_file)
+    controller_status_token_file = path_value(
+        "controller_status_token_file",
+        LocalPcuCommissioningConfig.controller_status_token_file)
+    return LocalPcuCommissioningConfig(
+        enabled=enabled, authorization_file=authorization_file,
+        journal_file=journal_file, token_file=token_file,
+        controller_address=controller_address,
+        controller_port=controller_port,
+        controller_config_token_file=controller_token_file,
+        controller_status_token_file=controller_status_token_file)
+
+
 def load_local_acquisition_config(path: str | Path) -> LocalAcquisitionConfig:
     config_path = expand_portable_path(path).resolve()
     try:
@@ -395,7 +481,8 @@ def load_local_acquisition_config(path: str | Path) -> LocalAcquisitionConfig:
         "passive_fault_bms_interval_s", "pcu_interval_s",
         "mask_refresh_s", "cycle_budget_s",
         "on_demand_margin_s", "max_control_blocks_per_cycle",
-        "snapshot_max_age_s", "ownership_ttl_s", "event_log", "recording"},
+        "snapshot_max_age_s", "ownership_ttl_s", "event_log", "recording",
+        "pcu_commissioning"},
         "local acquisition configuration")
     enabled = _boolean(data.get("enabled", False), "enabled")
     device_id = _string(data.get("device_id", LOCAL_DEVICE_ID), "device_id")
@@ -447,6 +534,7 @@ def load_local_acquisition_config(path: str | Path) -> LocalAcquisitionConfig:
                             "ownership_ttl_s", minimum=2.0, maximum=3600.0)
     event_log = _load_event_log(data)
     recording = _load_recording(data)
+    pcu_commissioning = _load_pcu_commissioning(data, config_path)
     return LocalAcquisitionConfig(
         enabled=enabled, device_id=device_id, owner_id=owner_id,
         catalogue_id=catalogue_id, catalogue_version=catalogue_version,
@@ -461,5 +549,6 @@ def load_local_acquisition_config(path: str | Path) -> LocalAcquisitionConfig:
         max_control_blocks_per_cycle=max_control,
         snapshot_max_age_s=snapshot_age, ownership_ttl_s=ownership_ttl,
         event_log=event_log, recording=recording,
+        pcu_commissioning=pcu_commissioning,
         config_path=str(config_path),
         config_digest=hashlib.sha256(raw_bytes).hexdigest())

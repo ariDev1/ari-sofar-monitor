@@ -13,6 +13,7 @@ from ari_sofar.web.snapshot_views import snapshot_to_latest
 from test_shared_acquisition import (
     FakeClock, FakeReadTransport, ROOT, _owner,
 )
+from test_workspace_browser import workspace_service  # noqa: F401 - pytest fixture
 
 
 PCU_WORDS = {
@@ -136,3 +137,455 @@ def test_pcu_snapshot_projection_preserves_selected_module_scope(tmp_path):
             assert by_name[name]["source"] == "omarchy_snapshot"
     finally:
         owner.close()
+
+
+# -- offline one-shot PCU investigation transaction & dual-module Viewer ----
+from datetime import datetime, timezone
+import json
+
+from ari_sofar.gateway.config import load_gateway_config
+from ari_sofar.local_acquisition.config import load_local_acquisition_config
+from ari_sofar.local_acquisition.owner import LocalAcquisitionOwner
+from ari_sofar.local_acquisition.plan import ALL_SPECS
+from ari_sofar.local_acquisition.pcu_investigation import (
+    PcuInvestigationError, PcuInvestigationInterrupted,
+    PcuInvestigationTransaction,
+)
+from test_shared_acquisition import BASE_WORDS, _write_local_config
+
+
+def _ascii_words(text: str) -> list[int]:
+    data = text.encode("ascii").ljust(20, b"\x00")[:20]
+    return [(data[index] << 8) | data[index + 1]
+            for index in range(0, 20, 2)]
+
+
+def _pcu_module(module_id, serial, state, electrical):
+    return {
+        "identity": [module_id] + _ascii_words(serial),
+        "state_temperature": list(state),
+        "electrical": list(electrical),
+    }
+
+
+PCU_MODULES = {
+    1: _pcu_module(1, "ARI-PCU-0001", [2, 21, 21], [3990, 533, 1, 10]),
+    2: _pcu_module(2, "ARI-PCU-0002", [3, 24, 25], [3995, 530, 0xFFFE, 20]),
+}
+
+
+class PcuFakeTransport:
+    """Synthetic offline device with selector mirror and per-module data."""
+
+    def __init__(self, *, population=2, selector=1, modules=None,
+                 stale_target_identity=False, target_identity_stale_buffer=False,
+                 fail_restore_write=False, stuck_selector_on_restore=False,
+                 call_delay=0.0, advance_clock=None):
+        self.words = dict(BASE_WORDS)
+        self.population = population
+        self.selector = selector
+        self.modules = {key: {block: list(words)
+                              for block, words in value.items()}
+                        for key, value in (modules or PCU_MODULES).items()}
+        self.stale_target_identity = stale_target_identity
+        self.target_identity_stale_buffer = target_identity_stale_buffer
+        self.fail_restore_write = fail_restore_write
+        self.stuck_selector_on_restore = stuck_selector_on_restore
+        self.call_delay = call_delay
+        self.advance_clock = advance_clock
+        self.calls = []
+        self.writes = []
+        self.after_target_selected = False
+        self.failed_restore_once = False
+        self.disconnected = False
+
+    def _module_id_for_read(self):
+        if self.target_identity_stale_buffer and self.selector == 2:
+            return 1
+        return self.selector
+
+    def read_holding_registers(self, address, quantity):
+        self.calls.append((address, quantity))
+        if self.advance_clock:
+            self.advance_clock(self.call_delay or 0.03)
+        if address == 0x6044:
+            return [self.selector]
+        if address == 0x6004:
+            return [self.population]
+        if address == 0x6010 and quantity == 11:
+            if self.stale_target_identity and self.selector == 2:
+                return {
+                    "outcome": "success",
+                    "raw_words": list(self.modules[1]["identity"]),
+                    "request_started_at": "2020-01-01T00:00:00+00:00",
+                    "response_received_at": "2020-01-01T00:00:01+00:00",
+                    "latency_ms": 10.0,
+                }
+            module = self.modules[self._module_id_for_read()]
+            return list(module["identity"])
+        if address == 0x6020 and quantity == 3:
+            return list(self.modules[self._module_id_for_read()]["state_temperature"])
+        if address == 0x602C and quantity == 4:
+            return list(self.modules[self._module_id_for_read()]["electrical"])
+        return [self.words.get(address + offset, 0)
+                for offset in range(quantity)]
+
+    def write_multiple_registers(self, address, words):
+        self.writes.append((address, list(words)))
+        if address != 0x6044 or list(words) not in ([1], [2]):
+            raise AssertionError("unexpected synthetic write")
+        value = int(words[0])
+        if value == 1 and self.fail_restore_write and not self.failed_restore_once:
+            self.failed_restore_once = True
+            exc = TimeoutError("synthetic restoration write timeout")
+            exc.serial_write_attempted = True
+            raise exc
+        if value == 2:
+            self.after_target_selected = True
+        if not (value == 1 and self.stuck_selector_on_restore and
+                self.after_target_selected):
+            self.selector = value
+        return {
+            "request_status": "success",
+            "outcome": "write_acknowledged",
+            "write_acknowledged": True,
+            "readback_raw_words": [self.selector],
+            "raw_request_hex": f"01 10 60 44 00 01 02 00 {value:02X}",
+            "raw_response_hex": "01 10 60 44 00 01",
+        }
+
+    def disconnect(self):
+        self.disconnected = True
+
+
+def test_pcu_investigation_offline_sequence_preserves_raw_evidence_and_restores():
+    transport = PcuFakeTransport()
+    tx = PcuInvestigationTransaction(transport=transport, offline=True)
+    result = tx.run()
+    assert result["contract"] == "ari_sofar_pcu_investigation_v1"
+    assert result["outcome"] == "success" and result["ok"] is True
+    assert result["offline"] is True and result["live_selector_write_authorized"] is False
+    assert result["original_selector"] == 1
+    assert result["target_selector"] == 2
+    assert result["population"] == 2
+    assert result["sequential"] is True and result["simultaneous"] is False
+    assert result["capture_mode"] == "sequential_one_shot"
+    assert result["restoration_required"] is False
+    assert result["restoration_verified"] is True
+    assert result["selector_write_count"] == 2
+    assert [call for call in transport.calls if call[0] in
+            (0x6044, 0x6004, 0x6010, 0x6020, 0x602C)] == [
+        (0x6044, 1), (0x6004, 1), (0x6010, 11), (0x6020, 3),
+        (0x602C, 4), (0x6044, 1), (0x6010, 11), (0x6020, 3),
+        (0x602C, 4), (0x6044, 1), (0x6010, 11)]
+    assert transport.writes == [(0x6044, [2]), (0x6044, [1])]
+    assert transport.selector == 1
+    # Raw words and request/response timestamps survive for every step.
+    assert len(result["steps"]) == 13
+    for step in result["steps"]:
+        assert step["request_started_at"] and step["response_received_at"]
+        if step["operation"] == "fc03_read":
+            assert step["raw_words"] is not None
+        else:
+            assert step["function_code"] == 16 and step["words"]
+            assert step["write_acknowledged"] is True
+    module1 = result["modules"]["1"]
+    module2 = result["modules"]["2"]
+    assert module1["identity"]["serial_ascii"] == "ARI-PCU-0001"
+    assert module1["identity"]["raw_words"] == PCU_MODULES[1]["identity"]
+    assert module1["state_temperature"]["raw_words"] == [2, 21, 21]
+    assert module1["electrical"]["raw_words"] == [3990, 533, 1, 10]
+    assert module2["identity"]["serial_ascii"] == "ARI-PCU-0002"
+    assert module2["identity"]["raw_words"] == PCU_MODULES[2]["identity"]
+    assert module2["state_temperature"]["raw_words"] == [3, 24, 25]
+    assert module2["electrical"]["raw_words"] == [3995, 530, 0xFFFE, 20]
+    assert module2["electrical"]["lv_current_a"] == pytest.approx(-0.2)
+    assert module2["electrical"]["lv_power_w"] == pytest.approx(200.0)
+    assert result["verification"]["target_selector_verified"] is True
+    assert result["verification"]["target_identity_independent"] is True
+    assert result["verification"]["target_identity_distinct_from_original"] is True
+    assert result["verification"]["original_selector_after_restore"] is True
+    assert result["verification"]["original_identity_after_restore_matches"] is True
+
+
+def test_pcu_investigation_refuses_live_and_requires_population_before_write():
+    with pytest.raises(PcuInvestigationError, match="not authorized"):
+        PcuInvestigationTransaction(transport=PcuFakeTransport(), offline=False)
+    transport = PcuFakeTransport(population=1)
+    result = PcuInvestigationTransaction(
+        transport=transport, offline=True).run()
+    assert result["outcome"] == "population_insufficient"
+    assert result["ok"] is False
+    assert transport.writes == []
+    assert result["restoration_required"] is False
+    assert result["restoration_verified"] is False
+    assert result["selector_write_count"] == 0
+
+
+def test_pcu_investigation_stale_and_identity_mismatch_restore_once():
+    stale_transport = PcuFakeTransport(stale_target_identity=True)
+    stale = PcuInvestigationTransaction(
+        transport=stale_transport, offline=True).run()
+    assert stale["outcome"] == "stale_response"
+    assert stale["ok"] is False
+    assert stale_transport.writes == [(0x6044, [2]), (0x6044, [1])]
+    assert stale_transport.selector == 1
+    assert stale["restoration_verified"] is True
+    assert stale["restoration_required"] is False
+    assert stale["selector_write_count"] == 2
+    assert "2" not in stale["modules"] or \
+        "electrical" not in stale["modules"].get("2", {})
+
+    stale_buffer_transport = PcuFakeTransport(target_identity_stale_buffer=True)
+    mismatch = PcuInvestigationTransaction(
+        transport=stale_buffer_transport, offline=True).run()
+    assert mismatch["outcome"] == "identity_mismatch"
+    assert mismatch["ok"] is False
+    assert any(err["category"] == "identity_mismatch"
+               for err in mismatch["errors"])
+    assert stale_buffer_transport.writes == [(0x6044, [2]), (0x6044, [1])]
+    assert mismatch["restoration_verified"] is True
+
+
+def test_pcu_investigation_interrupted_and_restoration_failure_are_explicit():
+    transport = PcuFakeTransport()
+
+    def interrupt_after_target(action, _step):
+        if action["name"] == "select_pcu2":
+            raise PcuInvestigationInterrupted("synthetic interruption after write")
+
+    interrupted = PcuInvestigationTransaction(
+        transport=transport, offline=True,
+        after_step=interrupt_after_target).run()
+    assert interrupted["outcome"] == "interrupted"
+    assert interrupted["ok"] is False
+    assert interrupted["interrupted"] is True
+    assert transport.writes == [(0x6044, [2]), (0x6044, [1])]
+    assert interrupted["restoration_verified"] is True
+    assert transport.selector == 1
+
+    failure_transport = PcuFakeTransport(
+        fail_restore_write=True, stuck_selector_on_restore=True)
+    failure = PcuInvestigationTransaction(
+        transport=failure_transport, offline=True).run()
+    assert failure["outcome"] == "restoration_failure"
+    assert failure["ok"] is False
+    assert failure["restoration_required"] is True
+    assert failure["restoration_verified"] is False
+    assert failure["selector_write_count"] == 2
+    assert failure_transport.writes == [(0x6044, [2]), (0x6044, [1])]
+    assert failure_transport.selector == 2
+    # No automatic repeated selector writes or retries.
+    assert failure["selector_write_count"] == 2
+
+
+def test_pcu_investigation_owner_priority_snapshot_projection_and_module_energy(tmp_path):
+    transport = PcuFakeTransport()
+    config = load_local_acquisition_config(
+        _write_local_config(tmp_path, pcu_interval_s=30.0))
+    clock = FakeClock()
+    owner = LocalAcquisitionOwner(
+        config, transport=transport, clock=clock.monotonic)
+    transport.advance_clock = lambda seconds: clock.advance(seconds)
+    try:
+        tx = PcuInvestigationTransaction(transport=transport, offline=True)
+        owner.queue_pcu_investigation(tx)
+        cycles = 0
+        while owner._pcu_investigation is not None and cycles < 64:
+            before = len(transport.calls)
+            snapshot = owner.run_cycle()
+            cycles += 1
+            new_calls = transport.calls[before:]
+            # Essential acquisition runs first in every cycle and timing stays bounded.
+            assert new_calls[:8] == [
+                (0x0480, 62), (0x0584, 6), (0x0604, 6), (0x0500, 4),
+                (0x0504, 1), (0x050C, 1), (0x0514, 1), (0x051C, 1)]
+            assert snapshot["overrun"] is False
+            assert snapshot["scheduling"]["last_cycle_duration_s"] <= \
+                config.cycle_budget_s + 1e-6
+            # At most one investigation transaction step per cycle.
+            pcu_steps = [call for call in new_calls if call[0] in
+                         (0x6004, 0x6010, 0x6020, 0x602C)]
+            selector_reads = [call for call in new_calls if call[0] == 0x6044]
+            if owner._pcu_investigation is not None:
+                assert len(pcu_steps) + len(selector_reads) <= 1
+        result = owner.snapshot()["pcu_investigation"]
+        assert result["outcome"] == "success" and result["ok"] is True
+        assert result["restoration_verified"] is True
+        assert transport.writes == [(0x6044, [2]), (0x6044, [1])]
+        assert len(owner.snapshot()["blocks"]) == len(ALL_SPECS)
+        # Owner result projects to separate module-scoped Viewer measurements.
+        catalogue = load_catalogue(ROOT / "registers/sofar_hyd_g3_v06.toml")
+        device = Device(
+            id="inverter_home", name="ARI", transport="shared_snapshot",
+            address="127.0.0.1", port=18082,
+            token_file=str(tmp_path / "api.token"), use_tls=False,
+            enabled=True, catalogue="sofar_hyd_g3_v06",
+            model="HYD 10KTL-3PH", firmware="V120005",
+            protocol_version="01.36", poll_interval=1.0)
+        latest = snapshot_to_latest(owner.snapshot(), device, catalogue)
+        by_name = {item["name"]: item for item in latest["measurements"]}
+        assert by_name["pcu_module_1_serial"]["value"] == "ARI-PCU-0001"
+        assert by_name["pcu_module_2_serial"]["value"] == "ARI-PCU-0002"
+        assert by_name["pcu_module_1_state_code"]["value"] == 2
+        assert by_name["pcu_module_2_state_code"]["value"] == 3
+        assert by_name["pcu_module_2_internal_temperature_c"]["value"] == 24
+        assert by_name["pcu_module_2_lv_power_w"]["value"] == pytest.approx(200.0)
+        assert by_name["pcu_module_2_lv_current_a"]["value"] == pytest.approx(-0.2)
+        for name in ("pcu_module_1_state_code", "pcu_module_2_lv_power_w"):
+            assert by_name[name]["capture_mode"] == "sequential_one_shot"
+            assert by_name[name]["source"] == "omarchy_pcu_investigation"
+        assert latest["pcu_investigation"]["sequential"] is True
+        assert latest["pcu_investigation"]["simultaneous"] is False
+        assert latest["pcu_investigation"]["restoration_verified"] is True
+        # One-shot sequential captures do not create simultaneous energy integration.
+        assert not any(name.startswith("integrated_pcu_2_")
+                       for name in owner.runtime.energy.counters)
+    finally:
+        owner.close()
+
+
+def test_pcu_gateway_example_has_only_minimal_read_only_investigation_additions():
+    config = load_gateway_config(ROOT / "config.gateway.example.toml")
+    channel = config.channels["inverter_1"]
+    assert channel.allows_register_read(1, 0x6004, 1)
+    assert channel.allows_register_read(1, 0x6010, 11)
+    assert channel.allows_register_read(1, 0x6010, 11)
+    assert not channel.allows_register_read(1, 0x6010, 12)
+    assert not channel.allows_register_read(1, 0x6024, 8)
+    assert not channel.allows_register_read(1, 0x6000, 4)
+    assert config.command is None
+
+
+def test_pcu_dual_module_viewer_is_sequential_and_not_simultaneous_browser(
+        workspace_service):
+    playwright = pytest.importorskip("playwright.sync_api")
+    from test_workspace_browser import open_viewer
+
+    def add_dual_pcu(route):
+        response = route.fetch()
+        body = response.json()
+        if not isinstance(body, dict) or "measurements" not in body:
+            route.fulfill(status=response.status, headers=response.headers,
+                          body=response.body())
+            return
+        now = datetime.now(timezone.utc).isoformat()
+        base = {
+            "cycle_id": body.get("cycle", {}).get("cycle_id", "synthetic-cycle"),
+            "device_id": body.get("device_id", "inverter_home"),
+            "communication_outcome": "success",
+            "decode_outcome": "success",
+            "storage_outcome": "not_persisted",
+            "semantic_status": "documented_unverified",
+            "validation_status": "documented_unverified",
+            "catalogue_id": "sofar_hyd_g3_v06",
+            "catalogue_version": "0.6.0",
+            "decoder_version": "1",
+            "source": "omarchy_pcu_investigation",
+            "capture_mode": "sequential_one_shot",
+            "fresh": True,
+            "snapshot_sequence": body.get("snapshot", {}).get("sequence", 1),
+        }
+        values = {
+            1: {"serial": "ARI-PCU-0001", "state_code": 2, "state_label": "Normal",
+                "internal_temperature_c": 21.0, "radiator1_temperature_c": 21.0,
+                "hv_voltage_v": 399.0, "lv_voltage_v": 53.3,
+                "lv_current_a": 0.1, "lv_power_w": 0.0,
+                "captured_at": "2026-12-26T10:00:00+00:00", "order": [1, 2, 3]},
+            2: {"serial": "ARI-PCU-0002", "state_code": 3, "state_label": "Active",
+                "internal_temperature_c": 24.0, "radiator1_temperature_c": 25.0,
+                "hv_voltage_v": 399.5, "lv_voltage_v": 53.0,
+                "lv_current_a": -0.2, "lv_power_w": 200.0,
+                "captured_at": "2026-12-26T10:00:02+00:00", "order": [4, 5, 6]},
+        }
+        next_id = 8000000
+        for module_id, item in values.items():
+            for suffix, key, unit in (
+                    ("id", "id", "code"), ("serial", "serial", "text"),
+                    ("state_code", "state_code", "code"),
+                    ("state_label", "state_label", "text"),
+                    ("internal_temperature_c", "internal_temperature_c", "°C"),
+                    ("radiator1_temperature_c", "radiator1_temperature_c", "°C"),
+                    ("hv_voltage_v", "hv_voltage_v", "V"),
+                    ("lv_voltage_v", "lv_voltage_v", "V"),
+                    ("lv_current_a", "lv_current_a", "A"),
+                    ("lv_power_w", "lv_power_w", "W")):
+                next_id += 1
+                value = module_id if key == "id" else item[key]
+                body["measurements"].append({
+                    **base, "measurement_id": next_id,
+                    "name": f"pcu_module_{module_id}_{suffix}",
+                    "value": value, "unit": unit,
+                    "raw_address": 0x6010, "raw_words": [module_id],
+                    "request_started_at": item["captured_at"],
+                    "response_received_at": item["captured_at"],
+                    "communication_latency_ms": 40.0,
+                    "captured_at": item["captured_at"],
+                    "capture_order": item["order"],
+                    "module_selector": module_id,
+                })
+        body["pcu_investigation"] = {
+            "contract": "ari_sofar_pcu_investigation_v1",
+            "transaction_id": "synthetic-viewer-txn",
+            "outcome": "success", "ok": True,
+            "original_selector": 1, "target_selector": 2, "population": 2,
+            "capture_mode": "sequential_one_shot",
+            "sequential": True, "simultaneous": False,
+            "restoration_required": False, "restoration_verified": True,
+            "modules": {
+                str(module_id): {
+                    "selector": module_id,
+                    "module_id": module_id,
+                    "serial_ascii": item["serial"],
+                    "captured_at": item["captured_at"],
+                    "capture_order": item["order"],
+                    "captured": True,
+                } for module_id, item in values.items()
+            },
+        }
+        route.fulfill(status=200, content_type="application/json",
+                      body=json.dumps(body))
+
+    with playwright.sync_playwright() as tool:
+        browser = tool.chromium.launch()
+        page = browser.new_page(viewport={"width": 1665, "height": 895})
+        errors = []
+        page.on("pageerror", lambda error: errors.append(str(error)))
+        page.on("console", lambda message: errors.append(message.text)
+                if message.type == "error" else None)
+        def fresh_diagnostics(route):
+            response = route.fetch()
+            body = response.json()
+            if isinstance(body, dict):
+                body["fresh"] = True
+            route.fulfill(status=200, content_type="application/json",
+                          body=json.dumps(body))
+
+        page.route("**/latest", add_dual_pcu)
+        page.route("**/diagnostics", fresh_diagnostics)
+        open_viewer(page, workspace_service)
+        host = page.locator("#pcu-measurements")
+        page.locator("[data-pcu-dual]:not([hidden])").wait_for(timeout=15000)
+        assert host.get_attribute("data-pcu-scope") == "sequential-one-shot"
+        assert host.get_attribute("data-pcu-simultaneous") == "false"
+        assert host.get_attribute("data-pcu-capture-mode") == "sequential_one_shot"
+        text = host.inner_text()
+        assert "PCU 1" in text and "PCU 2" in text
+        assert "ARI-PCU-0001" in text and "ARI-PCU-0002" in text
+        assert "not simultaneous" in text.lower()
+        assert "sequential" in text.lower()
+        card1 = page.locator('[data-pcu-module-card="1"]')
+        card2 = page.locator('[data-pcu-module-card="2"]')
+        assert card1.locator('[data-channel="pcu_module_1_serial"] strong').inner_text() == \
+            "ARI-PCU-0001"
+        assert card2.locator('[data-channel="pcu_module_2_serial"] strong').inner_text() == \
+            "ARI-PCU-0002"
+        assert card2.locator('[data-channel="pcu_module_2_lv_power_w"] strong').inner_text() == \
+            "+200"
+        assert "PCU 1" in page.locator('[data-panel-summary="battery-pcu"]').inner_text()
+        assert "PCU 2" in page.locator('[data-panel-summary="battery-pcu"]').inner_text()
+        assert "sequential one-shot" in page.locator(
+            '[data-panel-summary="battery-pcu"]').inner_text()
+        assert not errors, errors
+        page.close()
+        browser.close()

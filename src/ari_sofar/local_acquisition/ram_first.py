@@ -1648,6 +1648,16 @@ class RamFirstRuntime:
             result = self.store.query(start=start_dt, end=end_dt,
                                       channels=channel_list, limit=limit, after=after)
             resolution = result.get("resolution", "minute")
+            if not result["samples"] and self._queue.unfinished_tasks:
+                # A just-finalized minute summary may still be queued for the
+                # background writer; drain the bounded query path once so an
+                # explicit history read never reports an empty summary while
+                # committed RAM work is pending.
+                self.flush(timeout=0.5)
+                result = self.store.query(
+                    start=start_dt, end=end_dt, channels=channel_list,
+                    limit=limit, after=after)
+                resolution = result.get("resolution", "minute")
         if result is None or not result["samples"]:
             fallback = self.ring.query(start=start_dt, end=end_dt,
                                        channels=channel_list, limit=limit,

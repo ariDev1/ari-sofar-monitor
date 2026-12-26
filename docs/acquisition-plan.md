@@ -201,6 +201,31 @@ current/power or conversion-efficiency estimates. See
 [research/ari-pcu-population-identity-acquisition-plan-20261225](research/ari-pcu-population-identity-acquisition-plan-20261225.md)
 and [research/ari-pcu-candidate-registers-readonly-20261225](research/ari-pcu-candidate-registers-readonly-20261225.md).
 
+### PCU population/identity and offline one-shot investigation
+
+`src/ari_sofar/local_acquisition/pcu_investigation.py` adds an **offline-only**
+one-shot transaction for operator-approval preparation: capture selector,
+require population ≥ 2 (`0x6004/1`), capture PCU 1 identity/state/electrical,
+issue at most one synthetic FC16 selector write to PCU 2, verify selector and
+fresh distinct serial identity (`0x6010/11`), capture PCU 2 telemetry, issue at
+most one restoration write to the original selector, and verify selector plus
+original serial identity. Every step preserves raw words/timestamps; stale
+responses, identity mismatches, interruption and restoration failures are
+explicit outcomes with no retries or repeated selector writes. The existing
+exclusive owner advances at most one transaction action per cycle only after
+essential acquisition and due protection/control reads within remaining cycle
+slack; no second client/poller or production write path is added. The example
+gateway configuration contains only the prepared read-only allowlist additions
+`0x6004/1` and `0x6010/11`; live selector writes remain unauthorized.
+
+When a successful verified one-shot result is present, `snapshot_to_latest`
+projects separate `pcu_module_1_*` / `pcu_module_2_*` measurements and the
+existing Battery PCU panel renders two module cards labelled **sequential
+one-shot · not simultaneous** (each with its own capture timestamp). Continuous
+module-scoped energy integration remains unchanged and never blends modules or
+integrates sequential one-shot captures. See
+[research/ari-pcu-offline-investigation-and-commissioning-proposal-20261226](research/ari-pcu-offline-investigation-and-commissioning-proposal-20261226.md).
+
 ## Extended diagnostics (opt-in, disabled by default)
 
 The opt-in `diagnostics_policy = "adaptive"` path uses candidate6 and the fixed

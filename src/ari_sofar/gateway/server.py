@@ -183,6 +183,7 @@ def _status_for_envelope(envelope: dict) -> int:
 def create_gateway_app(config: GatewayConfig, *, token: str | None = None,
                        command_token: str | None = None,
                        autonomous_command_token: str | None = None,
+                       commissioning_command_token: str | None = None,
                        channel_manager: GatewayChannelManager | None = None,
                        serial_factories: dict | None = None,
                        ownership_store: CommandOwnershipStore | None = None
@@ -195,6 +196,7 @@ def create_gateway_app(config: GatewayConfig, *, token: str | None = None,
     command_config = getattr(config, "command", None)
     resolved_command_token = None
     resolved_autonomous_token = None
+    resolved_commissioning_token = None
     if command_config is not None:
         resolved_command_token = (command_token if command_token is not None
                                   else load_gateway_token(command_config.token_file))
@@ -225,9 +227,33 @@ def create_gateway_app(config: GatewayConfig, *, token: str | None = None,
         elif autonomous_command_token is not None:
             raise GatewayConfigurationError(
                 "autonomous_command_token requires command.autonomous_token_file configuration")
-    elif autonomous_command_token is not None:
+        commissioning_file = getattr(
+            command_config, "commissioning_token_file", None)
+        if commissioning_file is not None:
+            resolved_commissioning_token = (
+                commissioning_command_token
+                if commissioning_command_token is not None
+                else load_gateway_token(commissioning_file))
+            if not isinstance(resolved_commissioning_token, str) or \
+                    not resolved_commissioning_token:
+                raise GatewayConfigurationError(
+                    "Gateway commissioning command token must be non-empty")
+            for label, other in (
+                    ("read", auth_token),
+                    ("manual command", resolved_command_token),
+                    ("autonomous command", resolved_autonomous_token)):
+                if other is not None and hmac.compare_digest(
+                        resolved_commissioning_token, other):
+                    raise GatewayConfigurationError(
+                        "Gateway commissioning command token must be distinct "
+                        f"from the {label} token")
+        elif commissioning_command_token is not None:
+            raise GatewayConfigurationError(
+                "commissioning_command_token requires "
+                "command.commissioning_token_file configuration")
+    elif autonomous_command_token is not None or commissioning_command_token is not None:
         raise GatewayConfigurationError(
-            "autonomous_command_token requires gateway command configuration")
+            "command token requires gateway command configuration")
     gateway_session_id = __import__("uuid").uuid4().hex
     manager = channel_manager or GatewayChannelManager(
         config, serial_factories=serial_factories)
@@ -325,6 +351,12 @@ def create_gateway_app(config: GatewayConfig, *, token: str | None = None,
                 matched = None
             else:
                 matched = "autonomous_control"
+        if resolved_commissioning_token and hmac.compare_digest(
+                supplied, resolved_commissioning_token):
+            if matched is not None:
+                matched = None
+            else:
+                matched = "commissioning_control"
         if matched is None:
             _LOGGER.warning(
                 "event=gateway_command_auth_failure remote=%s", request.remote)
@@ -445,13 +477,9 @@ def create_gateway_app(config: GatewayConfig, *, token: str | None = None,
     def command_rule_for(parsed, credential_mode: str = "manual_control"):
         if command_config is None:
             return None
-        if credential_mode == "autonomous_control":
-            return command_config.autonomous_rule_for(
-                parsed.get("register_address"), parsed.get("quantity"))
-        if credential_mode == "manual_control":
-            return command_config.rule_for(
-                parsed.get("register_address"), parsed.get("quantity"))
-        return None
+        return command_config.rule_for_credential(
+            parsed.get("register_address"), parsed.get("quantity"),
+            credential_mode)
 
     def build_command_envelope(request_payload, result, operation: str) -> dict:
         request_id = request_payload["request_id"]
@@ -539,10 +567,27 @@ def create_gateway_app(config: GatewayConfig, *, token: str | None = None,
                             register_address=request_payload["register_address"],
                             quantity=request_payload["quantity"],
                             ownership_validator=lambda: validate_command_ownership(
-                                request_payload, credential_mode)))
+                                request_payload, credential_mode),
+                            credential_mode=credential_mode))
                 else:
                     rule = command_rule_for(
                         request_payload, credential_mode)
+
+                    def ownership_validator_write():
+                        rejected = validate_command_ownership(
+                            request_payload, credential_mode)
+                        if rejected is not None:
+                            return rejected
+                        if rule is not None and rule.kind == "pcu_selector":
+                            ownership = request_payload["ownership"]
+                            return command_ownership.consume_commissioning_selector_write(
+                                channel=request_payload["channel"],
+                                lease_id=ownership["lease_id"],
+                                owner_id=ownership["owner_id"],
+                                mode=credential_mode,
+                                max_writes=2)
+                        return None
+
                     result = await loop.run_in_executor(
                         executor, lambda: manager.execute_command_write(
                             channel_id=request_payload["channel"],
@@ -552,8 +597,8 @@ def create_gateway_app(config: GatewayConfig, *, token: str | None = None,
                             words=request_payload["words"],
                             readback_address=rule.register_address,
                             readback_quantity=rule.width,
-                            ownership_validator=lambda: validate_command_ownership(
-                                request_payload, credential_mode)))
+                            ownership_validator=ownership_validator_write,
+                            credential_mode=credential_mode))
             except GatewayChannelManagerClosed:
                 envelope = failure_envelope(
                     request_id=key, gateway_session_id=gateway_session_id,
@@ -1212,6 +1257,16 @@ def create_gateway_app(config: GatewayConfig, *, token: str | None = None,
                     "rules": ([rule.to_public_dict()
                                for rule in command_config.autonomous_rules()]
                               if resolved_autonomous_token is not None else []),
+                },
+                "commissioning": {
+                    "configured": resolved_commissioning_token is not None,
+                    "mode": ("commissioning_control"
+                             if resolved_commissioning_token is not None else None),
+                    "rules": ([rule.to_public_dict()
+                               for rule in command_config.rules_for_credential(
+                                   "commissioning_control")]
+                              if resolved_commissioning_token is not None else []),
+                    "max_selector_writes_per_lease": 2,
                 },
                 "registry": command_registry.snapshot(),
                 "ownership": command_ownership.status(),

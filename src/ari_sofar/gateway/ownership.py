@@ -74,6 +74,7 @@ class CommandOwnershipLease:
     acquired_at: str
     renewed_at: str
     reason: str | None = None
+    commissioning_selector_write_count: int = 0
 
     def matches_identity(self, *, channel: str, slave_id: int,
                          device_id: str, firmware: str,
@@ -103,6 +104,8 @@ class CommandOwnershipLease:
             "revoked": False,
             "active": now < self.expires_mono,
             "write_authority": True,
+            "commissioning_selector_write_count":
+                self.commissioning_selector_write_count,
         }
 
 
@@ -126,6 +129,8 @@ class CommandOwnershipStore:
             "leases_expired": 0,
             "commands_validated": 0,
             "commands_rejected": 0,
+            "commissioning_selector_writes": 0,
+            "commissioning_write_limit_rejections": 0,
         }
 
     def _tombstone(self, lease: CommandOwnershipLease, *, status: str,
@@ -263,6 +268,48 @@ class CommandOwnershipStore:
                 self.statistics["commands_rejected"] += 1
                 return ("command_ownership_expired",
                         "Command ownership lease has expired")
+            self.statistics["commands_validated"] += 1
+            return None
+
+    def consume_commissioning_selector_write(
+            self, *, channel: str, lease_id: str, owner_id: str,
+            mode: str, max_writes: int = 2) -> tuple[str, str] | None:
+        """Atomically consume one bounded selector write on the active lease.
+
+        Called under the serial channel lock immediately before physical FC16
+        dispatch, after normal ownership validation.  Failed/uncertain
+        transmissions still consume the bounded budget; no request is retried.
+        """
+        with self._lock:
+            now = self.clock()
+            self._prune_locked(now)
+            active = self._active.get(channel)
+            if active is None:
+                self.statistics["commands_rejected"] += 1
+                return ("command_ownership_missing",
+                        f"No active command ownership lease for channel {channel}")
+            if (active.lease_id != lease_id or active.owner_id != owner_id or
+                    active.mode != mode):
+                self.statistics["commands_rejected"] += 1
+                return ("command_ownership_mismatch",
+                        "Command ownership lease does not match for commissioning write")
+            if mode != "commissioning_control":
+                self.statistics["commands_rejected"] += 1
+                return ("command_credential_scope_mismatch",
+                        "Only the dedicated commissioning credential may write 0x6044")
+            if now >= active.expires_mono:
+                self._prune_locked(now)
+                self.statistics["commands_rejected"] += 1
+                return ("command_ownership_expired",
+                        "Command ownership lease has expired")
+            if active.commissioning_selector_write_count >= int(max_writes):
+                self.statistics["commissioning_write_limit_rejections"] += 1
+                self.statistics["commands_rejected"] += 1
+                return ("commissioning_write_limit_exceeded",
+                        "At most two selector writes are permitted per "
+                        "commissioning ownership transaction")
+            active.commissioning_selector_write_count += 1
+            self.statistics["commissioning_selector_writes"] += 1
             self.statistics["commands_validated"] += 1
             return None
 

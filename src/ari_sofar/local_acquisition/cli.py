@@ -33,8 +33,25 @@ def main(argv=None) -> int:
         if args.check:
             from ..transport.remote_rtu import load_token_file
             load_token_file(config.gateway.token_file)
+            read_api_token = None
             if config.api.enabled:
-                load_local_api_token(config.resolved_api_token_file)
+                read_api_token = load_local_api_token(
+                    config.resolved_api_token_file)
+            if config.pcu_commissioning.enabled:
+                if not config.api.enabled:
+                    raise ValueError(
+                        "pcu_commissioning.enabled requires the loopback API")
+                commission_token = load_local_api_token(
+                    str(Path(config.pcu_commissioning.token_file).expanduser()))
+                if read_api_token is not None and \
+                        read_api_token == commission_token:
+                    raise ValueError(
+                        "pcu_commissioning.token_file must be distinct from "
+                        "api.token_file")
+                if not Path(config.pcu_commissioning.controller_config_token_file
+                            ).expanduser().is_file():
+                    raise ValueError(
+                        "pcu_commissioning.controller_config_token_file is missing")
             state = Path(config.state_dir).expanduser()
             if state.exists() and not state.is_dir():
                 raise ValueError(f"state_dir is not a directory: {state}")
@@ -47,6 +64,7 @@ def main(argv=None) -> int:
                 "gateway": config.gateway.public_dict(),
                 "api": config.api.public_dict(),
                 "recording": config.recording.public_dict(),
+                "pcu_commissioning": config.pcu_commissioning.public_dict(),
                 "scheduling": {
                     "poll_interval_s": config.poll_interval_s,
                     "cycle_budget_s": config.cycle_budget_s,

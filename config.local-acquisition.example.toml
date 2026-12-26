@@ -75,3 +75,20 @@ request_timeout_s = 4.0
 max_bytes = 8388608
 max_files = 8
 fsync = true
+
+
+# Optional one-shot PCU selector commissioning endpoint (disabled by default).
+# Requires separate operator approval, deployment of reviewed code, a dedicated
+# owner-only local commissioning token, a short-lived owner-only authorization
+# file and a separate dedicated gateway commissioning token/rule. The normal
+# read/snapshot token cannot call these endpoints; no selector write is enabled
+# by this example.
+# [pcu_commissioning]
+# enabled = false
+# authorization_file = "~/.config/ari-sofar-local-acquisition/pcu-commissioning-authorization.json"
+# journal_file = "~/.local/state/ari-sofar-local-acquisition/pcu-selector-restoration.json"
+# token_file = "~/.config/ari-sofar-local-acquisition/pcu-commissioning.token"
+# controller_address = "127.0.0.1"
+# controller_port = 18090
+# controller_config_token_file = "~/.config/ari-sofar-ems-controller/configuration.token"
+# controller_status_token_file = "~/.config/ari-sofar-ems-controller/api.token"
