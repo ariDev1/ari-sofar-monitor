@@ -1,0 +1,25 @@
+# Sanitized systemd USER timer example only. Do not install or enable without
+# separate explicit operator authorization. No timer is enabled by this file.
+#
+# Operator approval is required for schedule, retention/rotation, external
+# destination ownership and periodic restore rehearsal. The referenced service
+# is a placeholder wrapper that must be reviewed before use; this timer never
+# prints secrets, mutates source databases or grants control authority.
+#
+# Install only after operator approval:
+#   install -m 0644 docs/ari-sofar-backup.timer.example \
+#     ~/.config/systemd/user/ari-sofar-backup.timer
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now ari-sofar-backup.timer
+[Unit]
+Description=ARI SOFAR Complete Backup Set Timer (operator-authorized, placeholder)
+
+[Timer]
+# Placeholder daily schedule; review against operator-approved backup window.
+OnCalendar=*-*-* 03:15:00
+RandomizedDelaySec=15min
+Persistent=true
+Unit=ari-sofar-backup.service
+
+[Install]
+WantedBy=timers.target

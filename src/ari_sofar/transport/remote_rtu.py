@@ -18,6 +18,7 @@ import uuid
 
 from .base import RegisterTransport
 from .channel import is_loopback_host
+from ..compatibility import check_gateway_identity
 from .errors import (
     TransportAuthenticationError,
     TransportCancelledError,
@@ -441,6 +442,13 @@ class RemoteRtuTransport(RegisterTransport):
                 if envelope.get("protocol") != PROTOCOL_VERSION:
                     raise TransportInvalidResponseError(
                         "Gateway response protocol version mismatch")
+                compatibility = check_gateway_identity(envelope)
+                if not compatibility.get("ok"):
+                    raise TransportInvalidResponseError(
+                        "Gateway service compatibility rejected: " +
+                        "; ".join(compatibility.get("errors") or []))
+                self._diagnostics["compatibility_warnings"] = list(
+                    compatibility.get("warnings") or [])
                 if envelope.get("request_id") != request_id:
                     raise TransportInvalidResponseError(
                         "Gateway response request_id does not match request")
@@ -530,6 +538,13 @@ class RemoteRtuTransport(RegisterTransport):
         if envelope.get("protocol") != PROTOCOL_VERSION:
             raise TransportInvalidResponseError(
                 "Gateway status protocol version mismatch")
+        compatibility = check_gateway_identity(envelope)
+        if not compatibility.get("ok"):
+            raise TransportInvalidResponseError(
+                "Gateway status compatibility rejected: " +
+                "; ".join(compatibility.get("errors") or []))
+        self._diagnostics["compatibility_warnings"] = list(
+            compatibility.get("warnings") or [])
         if status != 200 or envelope.get("request_status") != "success":
             if envelope.get("request_status") == "failure":
                 self._raise_gateway_failure(

@@ -1,6 +1,16 @@
-# Sanitized example only. Do not install during Phase 2 development.
-# Read-only shadow ARI EMS controller: no serial access, no command token,
-# no Viewer/monitor-database dependency and no register-write capability.
+# Sanitized systemd USER unit example only. Do not install during Phase 2
+# development. Read-only shadow ARI EMS controller: no serial access, no
+# command token, no Viewer/monitor-database dependency and no register-write
+# capability.
+# Install as a per-user unit:
+#   install -m 0644 docs/ari-sofar-ems-controller.service.example \
+#     ~/.config/systemd/user/ari-sofar-ems-controller.service
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now ari-sofar-ems-controller.service
+# Copy config.ems-controller.example.toml to
+# ~/.config/ari-sofar-monitor/config.ems-controller.toml (or adjust --config),
+# provision owner-only tokens and adjust ~/ari-sofar-monitor if needed.
+# %h expands to the service user's home directory.
 [Unit]
 Description=ARI SOFAR EMS Controller (read-only shadow)
 After=network.target ari-sofar-gateway.service
@@ -8,11 +18,15 @@ Wants=ari-sofar-gateway.service
 
 [Service]
 Type=simple
-User=ari-ems
-Group=ari-ems
+UMask=0077
+# State directory matches config.ems-controller.example.toml
+# state_dir = "~/.local/state/ari-sofar-ems-controller".
+StateDirectory=ari-sofar-ems-controller
+StateDirectoryMode=0700
+ReadWritePaths=%h/.local/state/ari-sofar-ems-controller
 # No SupplementaryGroups=dialout: RS485 is owned only by the gateway.
-ExecStartPre=/opt/ari-sofar/.venv/bin/ari-sofar-ems-controller --config /etc/ari-sofar-ems-controller/controller.toml --check
-ExecStart=/opt/ari-sofar/.venv/bin/ari-sofar-ems-controller --config /etc/ari-sofar-ems-controller/controller.toml
+ExecStartPre=%h/ari-sofar-monitor/.venv/bin/ari-sofar-ems-controller --config %h/.config/ari-sofar-monitor/config.ems-controller.toml --check
+ExecStart=%h/ari-sofar-monitor/.venv/bin/ari-sofar-ems-controller --config %h/.config/ari-sofar-monitor/config.ems-controller.toml
 Restart=on-failure
 RestartSec=5
 TimeoutStopSec=15
@@ -20,14 +34,11 @@ Environment=PYTHONUNBUFFERED=1
 NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectSystem=strict
-ProtectHome=yes
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
 ProtectControlGroups=yes
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
-ReadWritePaths=/var/lib/ari-sofar-ems-controller /var/log/ari-sofar-ems-controller
-StateDirectory=ari-sofar-ems-controller
-LogsDirectory=ari-sofar-ems-controller
+# Never set ProtectHome=yes: config/token/state paths are under %h.
 
 [Install]
-WantedBy=multi-user.target
+WantedBy=default.target

@@ -18,6 +18,7 @@ from urllib.parse import urlencode
 
 from ..gateway.security import TokenFileError, load_owner_only_token
 from ..transport.channel import is_loopback_host
+from ..compatibility import check_component_identity
 from . import SNAPSHOT_CONTRACT
 from .recorder import HISTORY_CONTRACT
 
@@ -114,6 +115,7 @@ class SnapshotClient:
         self._etag_lock = threading.RLock()
         self._snapshot_etag: str | None = None
         self._cached_snapshot: dict[str, Any] | None = None
+        self.compatibility_warnings: list[str] = []
         self._ssl_context = None
         if self.use_tls:
             try:
@@ -382,6 +384,17 @@ class SnapshotClient:
         self._raise_for_status(status, parsed)
         return parsed
 
+    def _validate_compatibility(self, payload: dict[str, Any]) -> None:
+        check = check_component_identity(
+            "local_acquisition", payload,
+            expected_contract=SNAPSHOT_CONTRACT)
+        self.compatibility_warnings = list(check.get("warnings") or [])
+        if not check.get("ok"):
+            raise SnapshotClientError(
+                "; ".join(check.get("errors") or [
+                    "unsupported local acquisition service compatibility"]),
+                category="incompatible_version")
+
     def fetch_snapshot(self) -> dict[str, Any]:
         with self._etag_lock:
             etag = self._snapshot_etag
@@ -411,6 +424,7 @@ class SnapshotClient:
             raise SnapshotClientError(
                 "snapshot does not declare read-only/no-write capability",
                 category="snapshot_invalid_response")
+        self._validate_compatibility(parsed)
         new_etag = headers.get("etag")
         with self._etag_lock:
             if new_etag:
@@ -422,7 +436,9 @@ class SnapshotClient:
         return parsed
 
     def status(self) -> dict[str, Any]:
-        return self._request("GET", "/v1/status")
+        parsed = self._request("GET", "/v1/status")
+        self._validate_compatibility(parsed)
+        return parsed
 
     def ownership(self) -> dict[str, Any]:
         return self._request("GET", "/v1/ownership")
@@ -513,6 +529,7 @@ class SnapshotClient:
             raise SnapshotClientError(
                 "events response contract mismatch",
                 category="snapshot_invalid_response")
+        self._validate_compatibility(parsed)
         if not isinstance(parsed.get("events"), list):
             raise SnapshotClientError(
                 "events response missing events",

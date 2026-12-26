@@ -1276,8 +1276,14 @@ def create_gateway_app(config: GatewayConfig, *, token: str | None = None,
             return failure_response(
                 request_id=None, category="rate_limited",
                 message="Gateway rate limit exceeded")
+        try:
+            from .. import __version__ as service_version
+        except Exception:  # pragma: no cover
+            service_version = "0.0.0+unknown"
         envelope = {
             "protocol": PROTOCOL_VERSION,
+            "service": "ari-sofar-gateway",
+            "service_version": service_version,
             "request_status": "success",
             "gateway_session_id": gateway_session_id,
             "gateway_status": "reachable",

@@ -47,6 +47,144 @@ REQUIRED_INDEXES_BY_VERSION = {
     ),
 }
 
+# Known companion/evidence stores backed up by the complete host recovery set.
+# Measurement stores keep the strict schema v8/v9 table/index contract above;
+# the other known stores validate their version table and required tables.
+# ``generic`` (or another explicitly declared kind) allows a structurally valid
+# SQLite store with no known application schema to pass integrity/FK checks.
+KNOWN_STORE_KINDS = (
+    "measurement",
+    "system_log",
+    "control_audit",
+    "ems_research",
+    "summaries",
+    "recording",
+    "meter",
+)
+
+_KNOWN_STORE_SCHEMAS: dict[str, dict[str, Any]] = {
+    "system_log": {
+        "version_table": "system_log_schema_info",
+        "required_tables": ("system_log_schema_info", "system_log_events"),
+        "expected_version": 1,
+    },
+    "control_audit": {
+        "version_table": "control_audit_schema_info",
+        "required_tables": (
+            "control_audit_schema_info", "control_sessions",
+            "control_audit_events", "physical_audit_events",
+            "physical_commands",
+        ),
+        "expected_version": 1,
+    },
+    "ems_research": {
+        "version_table": "ems_schema_info",
+        "required_tables": (
+            "ems_schema_info", "ems_sessions", "ems_frames", "ems_decisions",
+        ),
+        "expected_version": 1,
+    },
+    "summaries": {
+        "version_table": None,
+        "required_tables": ("summary_meta", "summary_rows"),
+        "expected_version": None,
+    },
+    "recording": {
+        "version_table": None,
+        "required_tables": (
+            "recording_meta", "recording_cycles", "recording_blocks",
+            "recording_measurements", "recording_energy_state",
+        ),
+        "expected_version": None,
+    },
+    "meter": {
+        "version_table": "meter_schema_info",
+        "required_tables": (
+            "meter_schema_info", "meter_sources", "capture_sessions",
+            "frames", "exchanges", "observations",
+        ),
+        "expected_version": 1,
+    },
+}
+
+
+def _valid_store_kind(value: Any) -> bool:
+    return (
+        isinstance(value, str) and bool(value.strip()) and
+        len(value) <= 64 and
+        all(ch.isalnum() or ch in "_.-" for ch in value) and
+        value[0].isalnum()
+    )
+
+
+def _detect_store_kind(tables: set[str]) -> str:
+    """Return the known store kind inferred from tables, or ``unknown``."""
+    if "schema_info" in tables and bool(
+            tables & {"cycles", "blocks", "measurements", "provenance_audit",
+                      "auxiliary_snapshots"}):
+        return "measurement"
+    if tables & {"system_log_schema_info", "system_log_events"}:
+        return "system_log"
+    if tables & {
+            "control_audit_schema_info", "control_sessions",
+            "control_audit_events", "physical_audit_events",
+            "physical_commands"}:
+        return "control_audit"
+    if tables & {"ems_schema_info", "ems_sessions", "ems_frames",
+                 "ems_decisions"}:
+        return "ems_research"
+    if tables & {"summary_meta", "summary_rows"}:
+        return "summaries"
+    if "recording_meta" in tables or any(
+            table.startswith("recording_") for table in tables):
+        return "recording"
+    if tables & {"meter_schema_info", "meter_sources"}:
+        return "meter"
+    return "unknown"
+
+
+def _meta_version(connection: sqlite3.Connection, table: str | None,
+                  key: str) -> Any:
+    if not table:
+        return None
+    for column in (key, "value"):
+        try:
+            row = connection.execute(
+                f'SELECT {column} FROM {table} WHERE key=? LIMIT 1',
+                (key,)).fetchone()
+        except sqlite3.Error:
+            continue
+        if row is not None and row[0] is not None:
+            return row[0]
+    return None
+
+
+def _store_version(connection: sqlite3.Connection, kind: str) -> Any:
+    schema = _KNOWN_STORE_SCHEMAS.get(kind)
+    if kind == "measurement":
+        try:
+            row = connection.execute(
+                "SELECT version FROM schema_info LIMIT 1").fetchone()
+            return row[0] if row else None
+        except sqlite3.Error:
+            return None
+    if not schema:
+        return None
+    version_table = schema.get("version_table")
+    if version_table:
+        try:
+            row = connection.execute(
+                f"SELECT version FROM {version_table} LIMIT 1").fetchone()
+            return row[0] if row else None
+        except sqlite3.Error:
+            return None
+    if kind == "summaries":
+        return (_meta_version(connection, "summary_meta", "schema_version") or
+                _meta_version(connection, "summary_meta", "schema"))
+    if kind == "recording":
+        return _meta_version(connection, "recording_meta", "schema")
+    return None
+
 
 class BackupError(RuntimeError):
     """Backup/restore/check failure with a clear operator-facing message."""
@@ -248,50 +386,137 @@ def _normalize_snapshot(path: Path) -> None:
     _cleanup_sidecars(path)
 
 
-def _schema_report(connection: sqlite3.Connection) -> dict[str, Any]:
+def _schema_report(
+        connection: sqlite3.Connection, *,
+        explicit_store_kind: str | None = None) -> dict[str, Any]:
     tables = {row[0] for row in connection.execute(
         "SELECT name FROM sqlite_master WHERE type='table'")}
     indexes = {row[0] for row in connection.execute(
         "SELECT name FROM sqlite_master WHERE type='index' AND name NOT LIKE 'sqlite_%'")}
-    missing_tables = [name for name in REQUIRED_TABLES if name not in tables]
-    try:
-        row = connection.execute("SELECT version FROM schema_info LIMIT 1").fetchone()
-        version = row[0] if row else None
-    except sqlite3.Error:
-        version = None
-    required = REQUIRED_INDEXES_BY_VERSION.get(version)
-    missing_indexes = ([name for name in required if name not in indexes]
-                       if required is not None else [])
+    detected_kind = _detect_store_kind(tables)
+    if explicit_store_kind is not None:
+        # An explicit override may identify an otherwise unknown/generic
+        # store, but must never bypass a detected known application schema
+        # (for example hiding missing measurement schema indexes as generic).
+        if detected_kind != "unknown" and explicit_store_kind != detected_kind:
+            raise BackupError(
+                f"Explicit store_kind {explicit_store_kind!r} conflicts with "
+                f"detected known store schema {detected_kind!r}; refusing "
+                "to bypass strict schema validation")
+        kind = explicit_store_kind
+    elif detected_kind != "unknown":
+        kind = detected_kind
+    else:
+        kind = "unknown"
+    if kind == "measurement":
+        missing_tables = [name for name in REQUIRED_TABLES if name not in tables]
+        version = _store_version(connection, "measurement")
+        required_indexes = REQUIRED_INDEXES_BY_VERSION.get(version)
+        missing_indexes = (
+            [name for name in required_indexes if name not in indexes]
+            if required_indexes is not None else [])
+        return {
+            "store_kind": kind,
+            "store_version": version,
+            "version": version,
+            "schema_version": version,
+            "detected_store_kind": detected_kind,
+            "missing_tables": missing_tables,
+            "required_indexes_known_for_schema": required_indexes is not None,
+            "missing_indexes": missing_indexes,
+            "table_count": len(tables),
+            "index_count": len(indexes),
+        }
+    if kind in _KNOWN_STORE_SCHEMAS:
+        spec = _KNOWN_STORE_SCHEMAS[kind]
+        missing_tables = [
+            name for name in spec["required_tables"] if name not in tables]
+        version = _store_version(connection, kind)
+        expected = spec.get("expected_version")
+        if spec.get("version_table") is None:
+            version_ok = expected is None or version == expected
+        else:
+            version_ok = version is not None and (
+                expected is None or version == expected)
+        return {
+            "store_kind": kind,
+            "store_version": version,
+            "version": version,
+            "schema_version": version,
+            "detected_store_kind": detected_kind,
+            "missing_tables": missing_tables,
+            "required_indexes_known_for_schema": True,
+            "missing_indexes": [],
+            "expected_version": expected,
+            "version_ok": bool(version_ok),
+            "table_count": len(tables),
+            "index_count": len(indexes),
+        }
+    # Explicit generic (or explicitly named) store: no application schema
+    # contract is imposed, but raw structural integrity/foreign keys still are.
     return {
-        "schema_version": version,
-        "missing_tables": missing_tables,
-        "required_indexes_known_for_schema": required is not None,
-        "missing_indexes": missing_indexes,
+        "store_kind": kind,
+        "store_version": None,
+        "version": None,
+        "schema_version": None,
+        "detected_store_kind": detected_kind,
+        "missing_tables": [],
+        "required_indexes_known_for_schema": True,
+        "missing_indexes": [],
+        "version_ok": True,
         "table_count": len(tables),
         "index_count": len(indexes),
     }
 
 
+def _schema_ok(schema: dict[str, Any]) -> bool:
+    kind = schema.get("store_kind")
+    if kind == "unknown":
+        return False
+    if kind == "measurement":
+        return bool(
+            not schema["missing_tables"] and
+            schema["required_indexes_known_for_schema"] and
+            not schema["missing_indexes"] and
+            schema["schema_version"] is not None)
+    if kind in _KNOWN_STORE_SCHEMAS:
+        return bool(not schema["missing_tables"] and
+                    schema.get("version_ok", True))
+    return bool(not schema["missing_tables"] and schema.get("version_ok", True))
+
+
 def check_database(path: str | os.PathLike[str], *,
                    full: bool = False,
-                   foreign_keys: bool = True) -> dict[str, Any]:
+                   foreign_keys: bool = True,
+                   store_kind: str | None = None) -> dict[str, Any]:
     """Run configurable SQLite integrity/schema checks.
 
     ``quick_check`` is cheaper than ``integrity_check`` (it skips full index
     cross-checking); ``foreign_key_check`` scans declared relationships and can
     be expensive on very large databases. Neither is run automatically at
     application startup.
+
+    Known companion stores (System Log, control audit, EMS research, summaries,
+    local recording sessions and CHINT meter evidence) are detected and
+    validated against their own schemas. An unknown valid SQLite store may be
+    checked by passing an explicit ``store_kind`` (for example ``"generic"``),
+    which restricts verification to structural integrity/foreign-key checks.
     """
     started = time.perf_counter()
     database = Path(path).expanduser()
     report: dict[str, Any] = {
         "database": str(database),
+        "store_kind": None,
+        "store_version": None,
+        "version": None,
         "checks": {},
         "warnings": [],
         "ok": False,
     }
     if not database.is_file():
         raise BackupError(f"Database does not exist or is not a file: {database}")
+    if store_kind is not None and not _valid_store_kind(store_kind):
+        raise BackupError(f"Invalid store_kind: {store_kind!r}")
     try:
         connection = _ro_connect(database)
     except ReadOnlySqliteUnavailable as exc:
@@ -316,12 +541,12 @@ def check_database(path: str | os.PathLike[str], *,
                           "Quick B-tree consistency check; cheaper than full "
                           "integrity_check"),
         }
-        schema = _schema_report(connection)
+        schema = _schema_report(connection, explicit_store_kind=store_kind)
         report["schema"] = schema
-        schema_ok = (not schema["missing_tables"] and
-                     schema["required_indexes_known_for_schema"] and
-                     not schema["missing_indexes"] and
-                     schema["schema_version"] is not None)
+        report["store_kind"] = schema["store_kind"]
+        report["store_version"] = schema["store_version"]
+        report["version"] = schema["store_version"]
+        schema_ok = _schema_ok(schema)
         report["checks"]["schema_and_indexes"] = {
             "ok": schema_ok,
             "cost_note": "Reads sqlite_master/schema_info only; negligible cost",
@@ -345,10 +570,19 @@ def check_database(path: str | os.PathLike[str], *,
                     "cost_note": "Foreign-key validation failed to execute",
                 }
         report["ok"] = bool(integrity_ok and schema_ok and foreign_keys_ok)
-        if schema["schema_version"] not in REQUIRED_INDEXES_BY_VERSION:
+        if schema["store_kind"] == "unknown":
+            report["warnings"].append(
+                "Unknown SQLite store schema; pass an explicit store_kind to "
+                "validate a structurally generic store")
+        elif schema["store_kind"] == "measurement" and \
+                schema["schema_version"] not in REQUIRED_INDEXES_BY_VERSION:
             report["warnings"].append(
                 f"Schema version {schema['schema_version']} has no known "
                 "required-index list in this application")
+        elif schema.get("missing_tables"):
+            report["warnings"].append(
+                "Missing required tables for store kind "
+                f"{schema['store_kind']}: " + ", ".join(schema["missing_tables"]))
         report["elapsed_seconds"] = round(time.perf_counter() - started, 4)
         return report
     finally:
@@ -405,11 +639,27 @@ def _copy_snapshot(source: Path, temporary: Path) -> None:
             if (after.st_size != before.st_size or
                     after.st_mtime_ns != before.st_mtime_ns or
                     wal.exists() or shm.exists()):
-                raise BackupError(
-                    "Source database changed during clean main-file snapshot; "
-                    "retry with the service stopped or sidecars present")
-            _normalize_snapshot(temporary)
-            return
+                # A concurrent writer may have opened the clean-closed WAL
+                # database just as the main-file copy started. Give its live
+                # sidecars a brief bounded chance to appear, then use the
+                # read-only online backup API; never publish a torn main copy.
+                deadline = time.monotonic() + 0.25
+                while time.monotonic() < deadline:
+                    if wal.is_file() and shm.is_file():
+                        break
+                    time.sleep(0.005)
+                if not (wal.is_file() and shm.is_file()):
+                    raise BackupError(
+                        "Source database changed during clean main-file "
+                        "snapshot; retry with the service stopped or sidecars "
+                        "present")
+                with temporary.open("wb") as writer:
+                    writer.flush()
+                    os.fsync(writer.fileno())
+                _cleanup_sidecars(temporary)
+            else:
+                _normalize_snapshot(temporary)
+                return
     source_connection = _ro_connect(source)
     destination_connection = sqlite3.connect(str(temporary), timeout=30)
     try:
@@ -423,6 +673,50 @@ def _copy_snapshot(source: Path, temporary: Path) -> None:
         destination_connection.close()
         source_connection.close()
     _normalize_snapshot(temporary)
+
+
+def _is_backup_artifact(path: Path) -> bool:
+    metadata_path = Path(str(path) + ".backup.json")
+    if not metadata_path.is_file():
+        return False
+    try:
+        metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return False
+    return bool(
+        isinstance(metadata, dict) and
+        metadata.get("format") == "ari-sofar-sqlite-backup/1")
+
+
+def _copy_backup_artifact(source: Path, temporary: Path) -> bool:
+    """Byte-copy a self-contained verified backup artifact without rewriting.
+
+    Returns False (so the caller uses the online API path) unless the source is
+    a backup artifact with a self-contained rollback-journal header and no
+    sidecars. Source stats are checked before/after to refuse concurrent change.
+    """
+    if not _is_backup_artifact(source):
+        return False
+    wal, shm = _wal_sidecars(source)
+    if sqlite_header_is_wal(source) or wal.exists() or shm.exists():
+        return False
+    before = source.stat()
+    with source.open("rb") as reader, temporary.open("wb") as writer:
+        while True:
+            chunk = reader.read(1024 * 1024)
+            if not chunk:
+                break
+            writer.write(chunk)
+        writer.flush()
+        os.fsync(writer.fileno())
+    after = source.stat()
+    if (after.st_size != before.st_size or
+            after.st_mtime_ns != before.st_mtime_ns or
+            wal.exists() or shm.exists()):
+        raise BackupError(
+            "Backup artifact changed during restore copy; refusing torn copy")
+    os.chmod(temporary, 0o600)
+    return True
 
 
 def _destination_path(destination: str | os.PathLike[str]) -> Path:
@@ -440,19 +734,38 @@ def _destination_path(destination: str | os.PathLike[str]) -> Path:
     return path
 
 
+def _metadata_store_kind(path: Path) -> str | None:
+    metadata_path = Path(str(path) + ".backup.json")
+    if not metadata_path.is_file():
+        return None
+    try:
+        metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return None
+    if not isinstance(metadata, dict):
+        return None
+    kind = metadata.get("store_kind")
+    if isinstance(kind, str) and _valid_store_kind(kind):
+        return kind
+    return None
+
+
 def create_backup(source: str | os.PathLike[str],
                   destination: str | os.PathLike[str], *,
                   full_check: bool = False,
                   metadata_extra: dict[str, Any] | None = None,
                   reserve_bytes: int | None = None,
                   minimum_reserve_bytes: int = DEFAULT_MIN_RESERVE_BYTES,
-                  reserve_fraction: float = DEFAULT_RESERVE_FRACTION
+                  reserve_fraction: float = DEFAULT_RESERVE_FRACTION,
+                  store_kind: str | None = None
                   ) -> dict[str, Any]:
     """Create and verify an atomic private backup of a SQLite database."""
     started = time.perf_counter()
     source_path = Path(source).expanduser().resolve()
     if not source_path.is_file():
         raise BackupError(f"Source database does not exist or is not a file: {source_path}")
+    if store_kind is not None and not _valid_store_kind(store_kind):
+        raise BackupError(f"Invalid store_kind: {store_kind!r}")
     destination_path = _destination_path(destination)
     if destination_path.resolve(strict=False) == source_path:
         raise BackupError("Source and destination must be different files")
@@ -469,7 +782,9 @@ def create_backup(source: str | os.PathLike[str],
     try:
         _copy_snapshot(source_path, temporary)
         os.chmod(temporary, 0o600)
-        verification = check_database(temporary, full=full_check, foreign_keys=True)
+        verification = check_database(
+            temporary, full=full_check, foreign_keys=True,
+            store_kind=store_kind)
         if not verification["ok"]:
             raise BackupError(
                 "Backup verification failed: " +
@@ -479,6 +794,9 @@ def create_backup(source: str | os.PathLike[str],
             "created_at": datetime.now(timezone.utc).isoformat(),
             "source_database": str(source_path),
             "backup_database": str(destination_path),
+            "store_kind": verification.get("store_kind"),
+            "store_version": verification.get("store_version"),
+            "version": verification.get("version"),
             "schema_version": verification["schema"]["schema_version"],
             "bytes": temporary.stat().st_size,
             "verification": verification,
@@ -494,7 +812,8 @@ def create_backup(source: str | os.PathLike[str],
             if not isinstance(metadata_extra, dict):
                 raise BackupError("metadata_extra must be a dictionary")
             protected = {"format", "created_at", "source_database",
-                         "backup_database", "schema_version", "bytes",
+                         "backup_database", "store_kind", "store_version",
+                         "version", "schema_version", "bytes",
                          "verification", "sqlite_version", "restore_policy",
                          "note"}
             conflicts = sorted(protected & set(metadata_extra))
@@ -758,13 +1077,16 @@ def restore_backup(source: str | os.PathLike[str],
                    full_check: bool = True,
                    reserve_bytes: int | None = None,
                    minimum_reserve_bytes: int = DEFAULT_MIN_RESERVE_BYTES,
-                   reserve_fraction: float = DEFAULT_RESERVE_FRACTION
+                   reserve_fraction: float = DEFAULT_RESERVE_FRACTION,
+                   store_kind: str | None = None
                    ) -> dict[str, Any]:
     """Restore a verified backup into a NEW path; never replaces an existing DB."""
     started = time.perf_counter()
     source_path = Path(source).expanduser().resolve()
     if not source_path.is_file():
         raise BackupError(f"Backup source does not exist or is not a file: {source_path}")
+    if store_kind is not None and not _valid_store_kind(store_kind):
+        raise BackupError(f"Invalid store_kind: {store_kind!r}")
     destination_path = _destination_path(destination)
     if destination_path.resolve(strict=False) == source_path:
         raise BackupError("Restore source and destination must be different files")
@@ -773,7 +1095,10 @@ def restore_backup(source: str | os.PathLike[str],
         reserve_bytes=reserve_bytes,
         minimum_reserve_bytes=minimum_reserve_bytes,
         reserve_fraction=reserve_fraction)
-    verification = check_database(source_path, full=full_check, foreign_keys=True)
+    if store_kind is None:
+        store_kind = _metadata_store_kind(source_path)
+    verification = check_database(
+        source_path, full=full_check, foreign_keys=True, store_kind=store_kind)
     if not verification["ok"]:
         raise BackupError(
             "Restore source failed verification; refusing to restore: " +
@@ -781,9 +1106,12 @@ def restore_backup(source: str | os.PathLike[str],
     temporary = _write_private_temp(destination_path)
     created = False
     try:
-        _copy_snapshot(source_path, temporary)
+        if not _copy_backup_artifact(source_path, temporary):
+            _copy_snapshot(source_path, temporary)
         os.chmod(temporary, 0o600)
-        restored_check = check_database(temporary, full=full_check, foreign_keys=True)
+        restored_check = check_database(
+            temporary, full=full_check, foreign_keys=True,
+            store_kind=store_kind)
         if not restored_check["ok"]:
             raise BackupError("Restored database failed verification")
         with temporary.open("rb") as handle:
@@ -796,6 +1124,9 @@ def restore_backup(source: str | os.PathLike[str],
             "format": "ari-sofar-sqlite-restore/1",
             "source_backup": str(source_path),
             "destination_database": str(destination_path),
+            "store_kind": restored_check.get("store_kind"),
+            "store_version": restored_check.get("store_version"),
+            "version": restored_check.get("version"),
             "schema_version": restored_check["schema"]["schema_version"],
             "bytes": destination_path.stat().st_size,
             "verification": restored_check,

@@ -17,6 +17,9 @@ from pathlib import Path
 
 from .measurements import BlockResult, DecodedMeasurement, iso
 from .migration_lock import MigrationLockError, migration_ownership
+from .private_fs import (
+    create_private_file, ensure_private_parent, secure_sqlite_files,
+)
 
 SCHEMA_VERSION = 9
 
@@ -165,7 +168,11 @@ class Store:
             fresh_store = not existing.exists() or existing.stat().st_size == 0
         except OSError:
             fresh_store = False
+        ensure_private_parent(self.path)
+        if fresh_store:
+            create_private_file(self.path)
         self.db = sqlite3.connect(self.path, timeout=30, check_same_thread=False)
+        secure_sqlite_files(self.path)
         self.db.execute("PRAGMA busy_timeout=30000")
         if fresh_store:
             self.db.execute("PRAGMA auto_vacuum=INCREMENTAL")
@@ -176,15 +183,21 @@ class Store:
         self.db.execute(
             f"PRAGMA journal_size_limit={JOURNAL_SIZE_LIMIT_BYTES}")
         self.db.execute("PRAGMA foreign_keys=ON")
+        secure_sqlite_files(self.path)
         self._txn_depth = 0
         self._savepoint_counter = 0
         self._initialize()
+        secure_sqlite_files(self.path)
+
+    def _secure_files(self) -> None:
+        secure_sqlite_files(self.path)
 
     # ---- transactions -----------------------------------------------------
     def _commit(self) -> None:
         """Commit unless a managed outer transaction owns the boundary."""
         if self._txn_depth == 0:
             self.db.commit()
+            self._secure_files()
 
     @contextmanager
     def transaction(self):
@@ -221,6 +234,7 @@ class Store:
         else:
             self.db.commit()
             self._txn_depth = 0
+            self._secure_files()
 
     # ---- schema initialization / additive migrations ----------------------
     def _schema_version(self) -> int | None:
@@ -1177,4 +1191,7 @@ class Store:
                     "error": f"{type(exc).__name__}: {exc}"}
 
     def close(self) -> None:
-        self.db.close()
+        try:
+            self.db.close()
+        finally:
+            self._secure_files()

@@ -287,8 +287,8 @@ def test_portable_user_relative_paths_across_config_loaders(tmp_path, monkeypatc
     gateway_path = tmp_path / "gateway.toml"
     gateway_path.write_text(
         gateway_source.replace(
-            'token_file = "/etc/ari-sofar-gateway/token"',
-            'token_file = "~/.config/ari-sofar-gateway/token"', 1),
+            'token_file = "~/.config/ari-sofar-gateway/token"',
+            'token_file = "$HOME/.config/ari-sofar-gateway/token"', 1),
         encoding="utf-8")
     gateway = load_gateway_config(gateway_path)
     assert gateway.server.token_file == str(

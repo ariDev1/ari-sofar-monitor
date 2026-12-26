@@ -14,7 +14,7 @@ bind_address = "127.0.0.1"
 port = 8080
 protocol = "ari-rtu-gateway/1"
 # Required owner-only credential file (never put token values in this file).
-token_file = "/etc/ari-sofar-gateway/token"
+token_file = "~/.config/ari-sofar-gateway/token"
 # Loopback-only default for SSH tunnel mode. For private-LAN HTTPS replace with
 # explicit TLS files and restrict this to the main acquisition workstation/IP.
 allowed_clients = ["127.0.0.1/32", "::1/128"]
@@ -107,26 +107,26 @@ quantity = 11
 # approval):
 #
 # [command]
-# token_file = "/etc/ari-sofar-gateway/command.token"
+# token_file = "~/.config/ari-sofar-gateway/command.token"
 # Optional separate owner-only autonomous command token. It is bound to
 # autonomous_control ownership and restricted at the gateway to the existing
 # 0x1110/1 values {0,3} and six-word 0x1187/6 schedule bounds; all other
 # command families are rejected. It must be distinct from read and manual
 # command tokens. Requires existing 0x1110/1 and 0x1187/6 command rules.
-# autonomous_token_file = "/etc/ari-sofar-gateway/autonomous_command.token"
+# autonomous_token_file = "~/.config/ari-sofar-gateway/autonomous_command.token"
 # Optional dedicated PCU selector commissioning token (owner-only file,
 # distinct from read/manual/autonomous tokens). It binds only to
 # commissioning_control ownership and only the exact ARI inverter_1 0x6044/1
 # FC16 rule allowed_values [1,2]; at most two selector writes are permitted per
 # commissioning lease and the autonomous credential can never use this rule.
-# commissioning_token_file = "/etc/ari-sofar-gateway/pcu_commissioning.token"
+# commissioning_token_file = "~/.config/ari-sofar-gateway/pcu_commissioning.token"
 # Optional dedicated automatic PCU telemetry selector authority token (owner-only,
 # distinct from all other tokens). Offline implementation only; disabled by
 # default and requires the exact 0x6044/1 FC16 [1,2] selector rule below. It is
 # only valid while an autonomous_control lease is active, permits at most two
 # selector writes per selector-authority lease, and never acquires the primary
 # manual/autonomous/commissioning ownership lease.
-# pcu_telemetry_token_file = "/etc/ari-sofar-gateway/pcu_telemetry.token"
+# pcu_telemetry_token_file = "~/.config/ari-sofar-gateway/pcu_telemetry.token"
 # channel = "inverter_1"
 # slave_id = 1
 # device_id = "inverter_home"

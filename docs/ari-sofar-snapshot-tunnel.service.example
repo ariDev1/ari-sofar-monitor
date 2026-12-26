@@ -1,9 +1,12 @@
-# Sanitized example only. Do not install during development.
+# Sanitized systemd USER unit example only. Do not install during development.
 # Dedicated authenticated SSH tunnel from a Viewer-only workstation to the
 # Omarchy local acquisition snapshot API (loopback only). The Viewer uses a
 # read-only owner-only bearer token; no gateway command credential is needed.
-# Replace REPLACE_USER and OMARCHY_HOST; pin the host key in ~/.ssh/known_hosts
-# first (for example with ssh-keyscan) so StrictHostKeyChecking=yes succeeds.
+# Install to ~/.config/systemd/user/ari-sofar-snapshot-tunnel.service.
+# Replace REPLACE_USER and OMARCHY_HOST; pin the host key in
+# ~/.ssh/known_hosts first (for example with ssh-keyscan) so
+# StrictHostKeyChecking=yes succeeds. Use a dedicated viewer identity
+# (~/.ssh/id_ed25519_ari_viewer), never the operator's shared default key.
 # Half-open blackhole detection: ServerAliveInterval=10 x
 # ServerAliveCountMax=2 = 20 s, plus ConnectTimeout=10 and RestartSec=5,
 # bounds detection/reconnection within ~35 s (well below 45 s).
@@ -14,10 +17,12 @@ StartLimitIntervalSec=0
 
 [Service]
 Type=simple
-ExecStart=/usr/bin/ssh -N -i %h/.ssh/id_ed25519 -L 127.0.0.1:18082:127.0.0.1:18082 -o ExitOnForwardFailure=yes -o TCPKeepAlive=yes -o ServerAliveInterval=10 -o ServerAliveCountMax=2 -o ConnectTimeout=10 -o BatchMode=yes -o StrictHostKeyChecking=yes REPLACE_USER@OMARCHY_HOST
+UMask=0077
+ExecStart=/usr/bin/ssh -N -i %h/.ssh/id_ed25519_ari_viewer -o UserKnownHostsFile=%h/.ssh/known_hosts -L 127.0.0.1:18082:127.0.0.1:18082 -o ExitOnForwardFailure=yes -o TCPKeepAlive=yes -o ServerAliveInterval=10 -o ServerAliveCountMax=2 -o ConnectTimeout=10 -o BatchMode=yes -o StrictHostKeyChecking=yes REPLACE_USER@OMARCHY_HOST
 Restart=always
 RestartSec=5
 TimeoutStopSec=10
+NoNewPrivileges=yes
 
 [Install]
 WantedBy=default.target

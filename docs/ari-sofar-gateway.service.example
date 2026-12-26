@@ -1,4 +1,14 @@
-# Sanitized example only. Do not install in the development assignment.
+# Sanitized systemd USER unit example only. Do not install during development.
+# Install as a per-user unit (not a system unit) after copying the sanitized
+# config to ~/.config/ari-sofar-monitor/config.gateway.toml and provisioning
+# ~/.config/ari-sofar-gateway/token (owner-only 0600):
+#   install -m 0644 docs/ari-sofar-gateway.service.example \
+#     ~/.config/systemd/user/ari-sofar-gateway.service
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now ari-sofar-gateway.service
+# The unit has no User=/Group= (it runs as the login user); adjust the
+# placeholder checkout path ~/ari-sofar-monitor and local serial access policy
+# separately. %h expands to the service user's home directory.
 [Unit]
 Description=ARI SOFAR RS485 Gateway
 After=network-online.target
@@ -6,19 +16,22 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-User=ari-gateway
-Group=ari-gateway
-# Grant serial device access via local group/udev policy; adjust to site policy.
-SupplementaryGroups=dialout
-ExecStart=/opt/ari-sofar/.venv/bin/ari-sofar-gateway --config /etc/ari-sofar-gateway/gateway.toml
+UMask=0077
+# Validate config, owner-only token and TLS files before starting/binding.
+ExecStartPre=%h/ari-sofar-monitor/.venv/bin/ari-sofar-gateway --config %h/.config/ari-sofar-monitor/config.gateway.toml --check
+ExecStart=%h/ari-sofar-monitor/.venv/bin/ari-sofar-gateway --config %h/.config/ari-sofar-monitor/config.gateway.toml
 Restart=on-failure
 RestartSec=5
 TimeoutStopSec=15
 NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectSystem=strict
-ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+# Never set ProtectHome=yes: the config/token paths live under %h/.config.
 # No persistent measurement database is required or written by this service.
 
 [Install]
-WantedBy=multi-user.target
+WantedBy=default.target

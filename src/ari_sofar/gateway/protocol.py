@@ -3,6 +3,11 @@ from __future__ import annotations
 
 import hashlib
 
+try:
+    from .. import __version__ as _SERVICE_VERSION
+except Exception:  # pragma: no cover
+    _SERVICE_VERSION = "0.0.0+unknown"
+
 PROTOCOL_VERSION = "ari-rtu-gateway/1"
 READ_ENDPOINT = "/v1/read-holding-registers"
 STATUS_ENDPOINT = "/v1/status"
@@ -455,6 +460,7 @@ def failure_envelope(*, request_id, gateway_session_id, category: str,
                      message: str, **extra) -> dict:
     envelope = {
         "protocol": PROTOCOL_VERSION,
+        "service_version": _SERVICE_VERSION,
         "request_id": request_id,
         "gateway_session_id": gateway_session_id,
         "request_status": "failure",
@@ -470,6 +476,7 @@ def success_envelope(*, request_id, gateway_session_id, channel: str,
                      raw_words: list[int], timing: dict, **extra) -> dict:
     envelope = {
         "protocol": PROTOCOL_VERSION,
+        "service_version": _SERVICE_VERSION,
         "request_id": request_id,
         "gateway_session_id": gateway_session_id,
         "request_status": "success",

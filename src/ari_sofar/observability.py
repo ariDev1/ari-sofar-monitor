@@ -15,6 +15,8 @@ import re
 import sys
 from typing import Any
 
+from .private_fs import ensure_private_parent, secure_private_file
+
 LOGGER_NAME = "ari_sofar"
 
 
@@ -102,13 +104,27 @@ def configure_logging(*, level: str | int | None = None,
     formatter = logging.Formatter(_DEFAULT_FORMAT)
     if destination:
         path = Path(destination).expanduser()
-        path.parent.mkdir(parents=True, exist_ok=True)
-        handler: logging.Handler = RotatingFileHandler(
-            path, maxBytes=5 * 1024 * 1024, backupCount=3, encoding="utf-8")
+        ensure_private_parent(path)
         try:
-            os.chmod(path, 0o600)
+            fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_APPEND,
+                         0o600)
+            os.close(fd)
+            secure_private_file(path, 0o600)
         except OSError:
             pass
+        class _PrivateRotatingFileHandler(RotatingFileHandler):
+            def _open(self):
+                stream = super()._open()
+                secure_private_file(self.baseFilename, 0o600)
+                return stream
+
+            def doRollover(self):
+                super().doRollover()
+                secure_private_file(self.baseFilename, 0o600)
+
+        handler: logging.Handler = _PrivateRotatingFileHandler(
+            path, maxBytes=5 * 1024 * 1024, backupCount=3, encoding="utf-8")
+        secure_private_file(path, 0o600)
     else:
         handler = _SafeStreamHandler()
     handler.setFormatter(formatter)

@@ -23,6 +23,8 @@ from ..diagnostics import DIAGNOSTIC_DECODER_VERSION
 from ..energy_accounting import (
     CHANNEL_ENERGY_COUNTERS, segment_directional_energy_wh,
 )
+from ..private_fs import (ensure_private_dir, ensure_private_parent,
+                          secure_sqlite_files)
 
 HISTORY_CONTRACT = "ari_sofar_local_acquisition_history_v1"
 HISTORY_SCHEMA = "ari_sofar_local_acquisition_history_schema_v1"
@@ -430,19 +432,14 @@ class LocalAcquisitionRecorder:
                 if expires_at.tzinfo else expires_at.replace(tzinfo=timezone.utc)
         self.max_bytes = int(max_bytes) if max_bytes is not None else None
         self.stopped_reason: str | None = None
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            os.chmod(self.path.parent, 0o700)
-        except OSError:
-            pass
+        ensure_private_parent(self.path)
+        ensure_private_dir(self.path.parent)
         self.db = sqlite3.connect(str(self.path), timeout=5.0,
                                   check_same_thread=False)
         self.db.row_factory = sqlite3.Row
-        try:
-            os.chmod(self.path, 0o600)
-        except OSError:
-            pass
+        secure_sqlite_files(self.path)
         self._init_schema()
+        secure_sqlite_files(self.path)
         self.prune()
 
     def _now_wall(self) -> datetime:
@@ -1286,7 +1283,9 @@ class LocalAcquisitionRecorder:
                 self.db.commit()
             except sqlite3.Error:
                 pass
+            secure_sqlite_files(self.path)
             try:
                 self.db.close()
             except sqlite3.Error:
                 pass
+            secure_sqlite_files(self.path)

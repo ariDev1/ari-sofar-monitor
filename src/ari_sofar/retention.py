@@ -19,6 +19,7 @@ from .storage import Store
 from .storage_support import (
     ReadOnlySqliteUnavailable, open_sqlite_readonly,
 )
+from .private_fs import ensure_private_parent, secure_private_file
 
 CLEANUP_INTERVAL_S = 300.0
 CLOCK_JUMP_TOLERANCE_S = 300.0
@@ -72,12 +73,21 @@ def write_state(database_path, state: dict) -> None:
     path = state_path(database_path)
     temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with temporary.open("w", encoding="utf-8") as handle:
-            json.dump(state, handle, sort_keys=True, indent=2)
-            handle.flush()
-            os.fsync(handle.fileno())
+        ensure_private_parent(path)
+        fd = os.open(str(temporary), os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
+                     0o600)
+        try:
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                fd = -1
+                json.dump(state, handle, sort_keys=True, indent=2)
+                handle.flush()
+                os.fsync(handle.fileno())
+        finally:
+            if fd >= 0:
+                os.close(fd)
         os.replace(temporary, path)
+        secure_private_file(path, 0o600)
     except OSError:
         # Statistics remain available in memory; a missing state file must not
         # stop acquisition or retention.

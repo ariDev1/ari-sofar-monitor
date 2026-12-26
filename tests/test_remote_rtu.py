@@ -688,7 +688,7 @@ def test_gateway_cli_check_validates_without_hardware_or_socket(tmp_path, capsys
     token = _make_token(tmp_path)
     config_path = tmp_path / "gateway.toml"
     source = (ROOT / "config.gateway.example.toml").read_text().replace(
-        'token_file = "/etc/ari-sofar-gateway/token"',
+        'token_file = "~/.config/ari-sofar-gateway/token"',
         f'token_file = "{token}"')
     config_path.write_text(source)
     assert cli.main(["--config", str(config_path), "--check"]) == 0

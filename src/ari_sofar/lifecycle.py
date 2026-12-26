@@ -40,18 +40,34 @@ import uuid
 from .config_files import (ConfigInitializationError, STANDARD_CONFIG_FILES,
                            initialize_config_file, provision_owner_only_token)
 from .storage_support import ReadOnlySqliteUnavailable, open_sqlite_readonly
+from .private_fs import (audit_permissions, remediate_permissions,
+                         private_paths_for_config, secure_private_file)
 
 SERVICE_NAME = "ari-sofar-monitor.service"
 TUNNEL_UNIT_DEFAULT = "ari-sofar-tunnel.service"
+SNAPSHOT_TUNNEL_UNIT = "ari-sofar-snapshot-tunnel.service"
+CONTROLLER_TUNNEL_UNIT = "ari-sofar-controller-tunnel.service"
 MANAGED_MARKER = "# Managed by ari-sofar-monitor lifecycle"
 DEPLOYMENT_CONTRACT = "ari_sofar_deployment_v1"
 ACTIVE_CONTRACT = "ari_sofar_active_deployment_v1"
-RUNTIME_PATHS = ("pyproject.toml", "src/ari_sofar", "registers")
+LAUNCHER_CONTRACT = "ari_sofar_deployment_launcher_v1"
+DEPENDENCIES_CONTRACT = "ari_sofar_dependencies_v1"
+PRUNE_CONTRACT = "ari_sofar_deployment_prune_v1"
+RUNTIME_PATHS = ("pyproject.toml", "src/ari_sofar", "registers",
+                 "requirements.lock")
 DEFAULT_EXTRAS = ("solarman", "rtu", "gateway")
 SYSTEMD_STOP_TIMEOUT_S = 30.0
 STOP_TIMEOUT_MARGIN_S = 10.0
 SECRET_KEY_HINTS = ("token", "secret", "password", "credential", "authorization",
                     "cookie", "api_key", "private_key")
+TUNNEL_REQUIRED_SSH_OPTIONS = {
+    "StrictHostKeyChecking": "yes",
+    "BatchMode": "yes",
+    "ExitOnForwardFailure": "yes",
+    "ServerAliveInterval": "10",
+    "ServerAliveCountMax": "2",
+    "ConnectTimeout": "10",
+}
 
 
 class LifecycleError(RuntimeError):
@@ -164,11 +180,18 @@ def _schema_from_storage(path: Path) -> int | None:
     return int(match.group(1)) if match else None
 
 
-def _dependency_spec(pyproject_path: Path) -> tuple[str, list[str]]:
+def _pyproject_document(pyproject_path: Path) -> dict:
     try:
         data = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
         raise LifecycleError(f"Cannot read {pyproject_path}: {exc}") from exc
+    if not isinstance(data, dict):
+        raise LifecycleError("pyproject.toml must be a TOML table")
+    return data
+
+
+def _dependency_spec(pyproject_path: Path) -> tuple[str, list[str]]:
+    data = _pyproject_document(pyproject_path)
     project = data.get("project") or {}
     if not isinstance(project, dict):
         raise LifecycleError("pyproject.toml has no [project] table")
@@ -180,15 +203,125 @@ def _dependency_spec(pyproject_path: Path) -> tuple[str, list[str]]:
             if item not in requirements:
                 requirements.append(item)
     requirements = sorted(dict.fromkeys(str(item) for item in requirements))
+    tool = data.get("tool") if isinstance(data.get("tool"), dict) else {}
+    setuptools = tool.get("setuptools") if isinstance(
+        tool.get("setuptools"), dict) else {}
+    # Project version, packaging metadata, console scripts and build backend
+    # are part of the reproducible dependency specification: a version-only
+    # or packaging change requires reinstalling project metadata (DEP-04).
+    lock_candidate = pyproject_path.parent / "requirements.lock"
+    if not lock_candidate.is_file() and pyproject_path.name == ".sofar-pyproject":
+        # Legacy venv pyproject marker mirrors the repository root lock.
+        root_lock = pyproject_path.parent.parent / "requirements.lock"
+        if root_lock.is_file():
+            lock_candidate = root_lock
+    lock_digest = None
+    if lock_candidate.is_file():
+        try:
+            lock_digest = hashlib.sha256(lock_candidate.read_bytes()).hexdigest()
+        except OSError as exc:
+            raise LifecycleError(
+                f"Cannot read dependency lock {lock_candidate}: {exc}") from exc
     payload = {
+        "project_name": project.get("name"),
+        "project_version": project.get("version"),
         "requires_python": project.get("requires-python"),
         "dependencies": requirements,
         "extras": list(DEFAULT_EXTRAS),
+        "optional_dependencies": {
+            extra: list((optional.get(extra) if isinstance(optional, dict)
+                         else None) or ())
+            for extra in DEFAULT_EXTRAS
+        },
+        "scripts": project.get("scripts") or {},
+        "build_system": data.get("build-system") or {},
+        "tool_setuptools": setuptools,
+        "requirements_lock_sha256": lock_digest,
     }
     digest = hashlib.sha256(
         json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
     ).hexdigest()
     return digest, requirements
+
+
+def _exact_requirement_pins(requirements) -> dict[str, str]:
+    pins: dict[str, str] = {}
+    for raw in requirements or ():
+        text = str(raw).strip()
+        match = re.match(
+            r"^([A-Za-z0-9_.-]+)(?:\[[^\]]*\])?\s*==\s*([^\s;]+)", text)
+        if match:
+            name = match.group(1).lower().replace("_", "-")
+            pins[name] = match.group(2).strip()
+    return pins
+
+
+def _normalize_dist_name(name: str) -> str:
+    return str(name).strip().lower().replace("_", "-")
+
+
+def _parse_version_tuple(value: str | None):
+    if not value:
+        return None
+    match = re.match(r"^v?(\d+)(?:\.(\d+))?(?:\.(\d+))?", str(value).strip())
+    if not match:
+        return None
+    return tuple(int(part or 0) for part in match.groups())
+
+
+def _python_requirement_satisfied(version: str | None, spec: str | None) -> bool:
+    if not spec or not str(spec).strip():
+        return True
+    current = _parse_version_tuple(version)
+    if current is None:
+        return False
+    for clause in str(spec).split(","):
+        clause = clause.strip()
+        if not clause:
+            continue
+        match = re.match(r"^(>=|<=|==|!=|>|<)\s*([0-9]+(?:\.[0-9]+)*)", clause)
+        if not match:
+            # Unsupported/unparseable requirement must fail closed.
+            return False
+        operator, target = match.group(1), _parse_version_tuple(match.group(2))
+        if target is None:
+            return False
+        width = max(len(current), len(target))
+        left = current + (0,) * (width - len(current))
+        right = target + (0,) * (width - len(target))
+        if operator == ">=" and not left >= right:
+            return False
+        if operator == "<=" and not left <= right:
+            return False
+        if operator == "==" and not left == right:
+            return False
+        if operator == "!=" and not left != right:
+            return False
+        if operator == ">" and not left > right:
+            return False
+        if operator == "<" and not left < right:
+            return False
+    return True
+
+
+def _lockfile_info(pyproject_path: Path) -> tuple[Path | None, dict[str, str], str | None]:
+    candidate = pyproject_path.parent / "requirements.lock"
+    if not candidate.is_file():
+        return None, {}, None
+    try:
+        raw = candidate.read_bytes()
+    except OSError as exc:
+        raise LifecycleError(f"Cannot read dependency lock {candidate}: {exc}") from exc
+    pins: dict[str, str] = {}
+    for line in raw.decode("utf-8", "replace").splitlines():
+        text = line.split("#", 1)[0].strip()
+        if not text or text.startswith("-"):
+            continue
+        text = text.split(" --hash", 1)[0].strip()
+        match = re.match(r"^([A-Za-z0-9_.-]+)(?:\[[^\]]*\])?==([^\s;]+)", text)
+        if match:
+            pins[_normalize_dist_name(match.group(1))] = match.group(2).strip()
+    return candidate, pins, hashlib.sha256(raw).hexdigest()
 
 
 def _dict_preview(value) -> str:
@@ -278,6 +411,204 @@ class Lifecycle:
             return None
         path = Path(raw)
         return path if path.is_dir() else None
+
+    @property
+    def launcher_path(self) -> Path:
+        return self.state_dir / "launcher.py"
+
+    @staticmethod
+    def _launcher_content() -> str:
+        return f'''#!/usr/bin/env python3
+"""Immutable ARI SOFAR deployment launcher.
+
+Stable state-owned wrapper generated by ari_sofar.lifecycle.  It resolves the
+active immutable deployment manifest, validates the snapshot path/contract,
+sets PYTHONPATH to the snapshot src directory ONLY (dropping any inherited
+PYTHONPATH) and execs the snapshot application.  It never imports from the
+mutable repository working tree.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import sys
+
+LAUNCHER_CONTRACT = "{LAUNCHER_CONTRACT}"
+DEPLOYMENT_CONTRACT = "{DEPLOYMENT_CONTRACT}"
+ACTIVE_CONTRACT = "{ACTIVE_CONTRACT}"
+
+
+def _fail(message: str) -> "NoReturn":
+    print(f"ari-sofar launcher: {{message}}", file=sys.stderr)
+    raise SystemExit(2)
+
+
+def _read_json(path: Path, label: str):
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        _fail(f"cannot read {{label}} {{path}}: {{exc}}")
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(prog="ari-sofar-launcher")
+    parser.add_argument("--root")
+    parser.add_argument("--config", required=True)
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", default="8788")
+    parser.add_argument("--ems-config")
+    args = parser.parse_args(argv)
+    state_dir = Path(__file__).resolve().parent
+    deployments = (state_dir / "deployments").resolve()
+    active_path = state_dir / "active.json"
+    active = _read_json(active_path, "active deployment pointer")
+    if not isinstance(active, dict) or active.get("contract") != ACTIVE_CONTRACT:
+        _fail(f"active deployment pointer {{active_path}} has an invalid contract")
+    manifest = active.get("current")
+    if not isinstance(manifest, dict) or manifest.get("contract") != DEPLOYMENT_CONTRACT:
+        _fail("active deployment manifest is missing or has an invalid contract")
+    deployment_dir = Path(str(manifest.get("deployment_dir") or "")).resolve()
+    try:
+        deployment_dir.relative_to(deployments)
+    except ValueError:
+        _fail(f"deployment snapshot escapes deployments directory: {{deployment_dir}}")
+    if not deployment_dir.is_dir():
+        _fail(f"active deployment snapshot directory is missing: {{deployment_dir}}")
+    release = _read_json(deployment_dir / "release.json", "deployment manifest")
+    if not isinstance(release, dict) or release.get("contract") != DEPLOYMENT_CONTRACT:
+        _fail("snapshot release.json contract mismatch")
+    if release.get("deployment_id") != manifest.get("deployment_id") or \
+            release.get("deployment_dir") != manifest.get("deployment_dir"):
+        _fail("snapshot release.json does not match active deployment")
+    if not (deployment_dir / "src" / "ari_sofar" / "__init__.py").is_file():
+        _fail("deployment snapshot is missing the ari_sofar package")
+    if not (deployment_dir / "src" / "ari_sofar" / "web" / "frontend" / "index.html").is_file():
+        _fail("deployment snapshot is missing frontend assets")
+    expected_launcher = manifest.get("launcher_sha256")
+    if expected_launcher:
+        try:
+            actual_launcher = hashlib.sha256(
+                Path(__file__).resolve().read_bytes()).hexdigest()
+        except OSError as exc:
+            _fail(f"cannot verify launcher hash: {{exc}}")
+        if actual_launcher != expected_launcher:
+            _fail("launcher hash does not match active deployment manifest")
+    environment = manifest.get("environment") if isinstance(
+        manifest.get("environment"), dict) else {{}}
+    python_exec = str(environment.get("python") or sys.executable)
+    if not Path(python_exec).is_file():
+        _fail(f"deployment runtime interpreter is missing: {{python_exec}}")
+    env = {{key: value for key, value in os.environ.items()
+            if key != "PYTHONPATH"}}
+    env["PYTHONPATH"] = str(deployment_dir / "src")
+    env["ARI_SOFAR_DEPLOYMENT_MANIFEST"] = str(deployment_dir / "release.json")
+    env["ARI_SOFAR_DEPLOYMENT_ROOT"] = str(deployment_dir)
+    env["ARI_SOFAR_STATE_DIR"] = str(state_dir)
+    env["ARI_SOFAR_LAUNCHER_PATH"] = str(Path(__file__).resolve())
+    env["ARI_SOFAR_LAUNCHER_CONTRACT"] = LAUNCHER_CONTRACT
+    try:
+        os.chdir(deployment_dir)
+    except OSError as exc:
+        _fail(f"cannot enter deployment snapshot directory: {{exc}}")
+    command = [
+        python_exec, "-m", "ari_sofar.cli", "--config", str(args.config),
+        "serve", "--host", str(args.host), "--port", str(args.port),
+    ]
+    if args.ems_config:
+        command.extend(["--ems-config", str(args.ems_config)])
+    os.execve(python_exec, command, env)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+'''
+
+    def _ensure_launcher(self) -> dict:
+        content = self._launcher_content()
+        digest = hashlib.sha256(content.encode("utf-8")).hexdigest()
+        path = self.launcher_path
+        self.state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        existing = None
+        try:
+            existing = path.read_text(encoding="utf-8")
+        except OSError:
+            existing = None
+        if existing != content:
+            _atomic_text(path, content, 0o700)
+        try:
+            os.chmod(path, 0o700)
+        except OSError:
+            pass
+        return {
+            "contract": LAUNCHER_CONTRACT,
+            "path": str(path),
+            "sha256": digest,
+        }
+
+    def _validate_active_deployment(self, manifest: dict | None) -> Path:
+        if not isinstance(manifest, dict) or \
+                manifest.get("contract") != DEPLOYMENT_CONTRACT:
+            raise LifecycleError(
+                "No valid active deployment manifest is available. Run "
+                "./start-sofar-monitor.sh first.")
+        directory = self._deployment_dir(manifest)
+        if directory is None:
+            raise LifecycleError(
+                "Active deployment snapshot directory is missing: "
+                f"{manifest.get('deployment_dir')}")
+        resolved = directory.resolve()
+        try:
+            resolved.relative_to(self.deployments_dir.resolve())
+        except ValueError as exc:
+            raise LifecycleError(
+                "Active deployment snapshot path escapes the deployments "
+                f"directory: {resolved}") from exc
+        release = _read_json(resolved / "release.json")
+        if not isinstance(release, dict) or \
+                release.get("contract") != DEPLOYMENT_CONTRACT or \
+                release.get("deployment_id") != manifest.get("deployment_id"):
+            raise LifecycleError(
+                "Active deployment release.json is missing or does not match "
+                "the active pointer")
+        required = (
+            resolved / "src" / "ari_sofar" / "__init__.py",
+            resolved / "src" / "ari_sofar" / "web" / "frontend" / "index.html",
+            resolved / "pyproject.toml",
+        )
+        if any(not path.is_file() for path in required):
+            raise LifecycleError(
+                f"Active deployment snapshot is incomplete: {resolved}")
+        launcher = self._ensure_launcher()
+        expected_hash = manifest.get("launcher_sha256")
+        if not expected_hash:
+            raise LifecycleError(
+                "Active deployment manifest is missing the launcher binding; "
+                "restart/deploy is required")
+        if expected_hash != launcher["sha256"]:
+            raise LifecycleError(
+                "Active deployment launcher hash does not match the stable "
+                "state-owned launcher; refusing to execute an unverified mix")
+        return resolved
+
+    def _launcher_command(self, options: ServiceOptions) -> list[str]:
+        command = [
+            str(self.python_bin), str(self.launcher_path),
+            "--root", str(self.root), "--config", str(self.config_path),
+            "--host", options.host, "--port", str(options.port),
+        ]
+        if options.ems_config:
+            command.extend(["--ems-config", options.ems_config])
+        return command
+
+    def _launcher_env(self) -> dict:
+        env = dict(self.env)
+        env.pop("PYTHONPATH", None)
+        env["ARI_SOFAR_STATE_DIR"] = str(self.state_dir)
+        return env
 
     def _activate_deployment(self, manifest: dict) -> None:
         active = self._load_active()
@@ -447,13 +778,21 @@ class Lifecycle:
                 raise LifecycleError(
                     f"SSH identity file does not exist: {identity_path}. "
                     "Create a dedicated key (ssh-keygen -t ed25519) or omit "
-                    "--ssh-identity to use the SSH agent/config.")
+                    "--ssh-identity to use the dedicated viewer key path.")
             identity_path = identity_path.resolve()
+        else:
+            # Dedicated per-role viewer key instead of the operator's shared
+            # default SSH identity.  It is created during documented viewer
+            # setup; --check does not require private key contents.
+            identity_path = (Path(self.env.get("HOME") or Path.home()) /
+                             ".ssh" / "id_ed25519_ari_viewer")
+        known_hosts = (Path(self.env.get("HOME") or Path.home()) /
+                       ".ssh" / "known_hosts")
         target = f"{user}@{host}" if user else host
-        ssh_command = ["/usr/bin/ssh", "-N"]
-        if identity_path is not None:
-            ssh_command.extend(["-i", str(identity_path)])
-        ssh_command.extend([
+        ssh_command = [
+            "/usr/bin/ssh", "-N",
+            "-i", str(identity_path),
+            "-o", f"UserKnownHostsFile={known_hosts}",
             "-L", f"127.0.0.1:{local_port}:{remote_address}:{remote_port}",
             "-o", "ExitOnForwardFailure=yes",
             "-o", "TCPKeepAlive=yes",
@@ -463,7 +802,7 @@ class Lifecycle:
             "-o", "BatchMode=yes",
             "-o", "StrictHostKeyChecking=yes",
             target,
-        ])
+        ]
         executable = " ".join(shlex.quote(item) for item in ssh_command)
         lines = [
             MANAGED_MARKER + " (SSH tunnel)",
@@ -473,6 +812,8 @@ class Lifecycle:
             "",
             "[Service]",
             "Type=simple",
+            "UMask=0077",
+            "NoNewPrivileges=yes",
             f"ExecStart={executable}",
             "Restart=always",
             "RestartSec=5",
@@ -547,7 +888,8 @@ class Lifecycle:
         return result
 
     def validate_configuration(self, options: ServiceOptions | None = None, *,
-                               require_ready: bool = True) -> dict:
+                               require_ready: bool = True,
+                               manifest: dict | None = None) -> dict:
         """Validate configuration and static credentials before starting."""
         try:
             from ari_sofar.devices import load_settings
@@ -653,7 +995,7 @@ class Lifecycle:
                     raise LifecycleError(
                         f"TLS CA file for device {device.id} interface "
                         f"{interface.id} does not exist: {interface.ca_file}")
-            self._check_runtime_ready(settings)
+            self._check_runtime_ready(settings, manifest=manifest)
         return {
             "configuration": str(self.config_path),
             "devices": [device.id for device, _interface in configured],
@@ -662,9 +1004,11 @@ class Lifecycle:
             "validated": True,
         }
 
-    def preflight(self, options: ServiceOptions | None = None) -> dict:
+    def preflight(self, options: ServiceOptions | None = None, *,
+                  manifest: dict | None = None) -> dict:
         """Validate dependencies/configuration and fail with actionable text."""
-        return self.validate_configuration(options, require_ready=True)
+        return self.validate_configuration(
+            options, require_ready=True, manifest=manifest)
 
     def _unit_exec_options(self) -> dict:
         path = self.unit_path if hasattr(self, "unit_path") else self._unit_path()
@@ -703,12 +1047,16 @@ class Lifecycle:
         return {}
 
     def service_options(self) -> ServiceOptions:
-        data = self._raw_config()
-        service = data.get("service", {})
+        try:
+            from ari_sofar.devices import validate_service_table
+            data = self._raw_config()
+            service = validate_service_table(data.get("service", {}))
+        except LifecycleError:
+            raise
+        except ValueError as exc:
+            raise LifecycleError(str(exc)) from exc
         if service is None:
             service = {}
-        if not isinstance(service, dict):
-            raise LifecycleError("[service] must be a TOML table")
         # Preserve effective arguments captured when a legacy unit was migrated.
         saved = _read_json(self.state_dir / "service.json", {})
         if not isinstance(saved, dict):
@@ -724,7 +1072,10 @@ class Lifecycle:
                 merged[key] = service[key]
         host = str(merged.get("host") or "127.0.0.1")
         try:
-            port = int(merged.get("port") or 8788)
+            port_value = merged.get("port", 8788)
+            if isinstance(port_value, bool):
+                raise ValueError("boolean port")
+            port = int(port_value if port_value is not None else 8788)
         except (TypeError, ValueError) as exc:
             raise LifecycleError("service.port must be an integer") from exc
         if not 1 <= port <= 65535:
@@ -744,6 +1095,10 @@ class Lifecycle:
         if branch is not None and (not isinstance(branch, str) or not branch.strip()):
             raise LifecycleError("service.branch must be a non-empty string")
         tunnel_unit = str(service.get("tunnel_unit") or TUNNEL_UNIT_DEFAULT)
+        if not tunnel_unit.endswith(".service") or "/" in tunnel_unit or \
+                "\\" in tunnel_unit:
+            raise LifecycleError(
+                "service.tunnel_unit must be a systemd service unit basename")
         return ServiceOptions(
             host=host, port=port, ems_config=ems_config,
             auto_start=auto_start, auto_start_explicit=auto_explicit,
@@ -987,12 +1342,260 @@ class Lifecycle:
                 "enabled", "enabled-runtime", "static", "indirect")
         return False
 
+    def _unit_enabled_name(self, unit_name: str) -> bool:
+        if self.systemd_available():
+            result = self._systemctl("is-enabled", unit_name, timeout=5)
+            return result.returncode == 0 and result.stdout.strip() in (
+                "enabled", "enabled-runtime", "static", "indirect")
+        # Offline fallback: inspect the user unit's default.target.wants link.
+        unit_dir = self._unit_path().parent
+        wants = unit_dir / "default.target.wants" / unit_name
+        return wants.exists() or wants.is_symlink()
+
+    def _linger_status(self) -> dict:
+        try:
+            import pwd
+            user = self.env.get("USER") or self.env.get("LOGNAME") or \
+                pwd.getpwuid(os.getuid()).pw_name
+        except Exception:  # noqa: BLE001
+            user = self.env.get("USER") or str(os.getuid())
+        override = self.env.get("ARI_SOFAR_LINGER")
+        if override is not None:
+            normalized = str(override).strip().lower()
+            if normalized in ("1", "true", "yes", "enabled"):
+                return {"checked": True, "enabled": True, "user": user,
+                        "source": "environment_override"}
+            if normalized in ("0", "false", "no", "disabled"):
+                return {"checked": True, "enabled": False, "user": user,
+                        "source": "environment_override"}
+        loginctl = self.env.get("ARI_SOFAR_LOGINCTL") or shutil.which("loginctl")
+        if not loginctl:
+            return {"checked": False, "enabled": None, "user": user,
+                    "source": "loginctl_unavailable"}
+        result = _run_command(
+            [str(loginctl), "show-user", user, "-p", "Linger", "--value"],
+            env=self.env, timeout=4)
+        if result.returncode != 0:
+            return {"checked": False, "enabled": None, "user": user,
+                    "source": "loginctl",
+                    "error": (result.stderr.strip() or result.stdout.strip()
+                              or f"exit {result.returncode}")}
+        value = result.stdout.strip().splitlines()[-1].strip().lower() \
+            if result.stdout.strip() else ""
+        return {"checked": True, "enabled": value in ("yes", "true", "1"),
+                "user": user, "source": "loginctl"}
+
+    @staticmethod
+    def _unit_ssh_options(exec_start: str) -> dict[str, str]:
+        try:
+            tokens = shlex.split(exec_start)
+        except ValueError:
+            return {}
+        options: dict[str, str] = {}
+        for index, token in enumerate(tokens):
+            if token == "-o" and index + 1 < len(tokens):
+                key, _, value = tokens[index + 1].partition("=")
+                options[key] = value
+            elif token.startswith("-o") and "=" in token[2:]:
+                key, _, value = token[2:].partition("=")
+                options[key] = value
+        return options
+
+    def _tunnel_unit_audit(self) -> list[dict]:
+        unit_dir = self._unit_path().parent
+        entries: list[dict] = []
+        if not unit_dir.is_dir():
+            return entries
+        try:
+            names = sorted(
+                path.name for path in unit_dir.iterdir()
+                if path.is_file() and path.name.startswith("ari-sofar-")
+                and path.name.endswith(".service")
+                and "tunnel" in path.name)
+        except OSError:
+            return entries
+        for name in names:
+            path = unit_dir / name
+            text = ""
+            try:
+                text = path.read_text(encoding="utf-8")
+            except OSError as exc:
+                entries.append({"unit": name, "path": str(path),
+                                "hardened": False,
+                                "drift_reasons": [f"unreadable: {exc}"]})
+                continue
+            reasons: list[str] = []
+            exec_start = ""
+            lines = text.splitlines()
+            for line in lines:
+                if line.strip().startswith("ExecStart="):
+                    exec_start = line.split("=", 1)[1].strip()
+                    break
+            if not exec_start:
+                reasons.append("missing ExecStart")
+            options = self._unit_ssh_options(exec_start)
+            for key, expected in TUNNEL_REQUIRED_SSH_OPTIONS.items():
+                if options.get(key) != expected:
+                    reasons.append(
+                        f"SSH option {key}={options.get(key)!r} != {expected!r}")
+            if not options.get("UserKnownHostsFile"):
+                reasons.append("missing dedicated UserKnownHostsFile")
+            try:
+                tokens = shlex.split(exec_start) if exec_start else []
+            except ValueError:
+                tokens = []
+                reasons.append("malformed ExecStart quoting")
+            if "-i" not in tokens or tokens.index("-i") + 1 >= len(tokens):
+                reasons.append("missing dedicated -i identity")
+            else:
+                identity_token = tokens[tokens.index("-i") + 1]
+                if "ari_viewer" not in Path(identity_token).name:
+                    reasons.append(
+                        "identity is not the dedicated ari_viewer key")
+            if any(line.strip() == "ProtectHome=yes" for line in lines):
+                reasons.append("ProtectHome=yes blocks home config/keys")
+            if not any(line.strip() == "UMask=0077" for line in lines):
+                reasons.append("missing UMask=0077")
+            if not any(line.strip() == "NoNewPrivileges=yes" for line in lines):
+                reasons.append("missing NoNewPrivileges=yes")
+            if "Restart=always" not in text:
+                reasons.append("missing Restart=always")
+            if "StartLimitIntervalSec=0" not in text:
+                reasons.append("missing StartLimitIntervalSec=0")
+            entries.append({
+                "unit": name,
+                "path": str(path),
+                "managed": MANAGED_MARKER in text,
+                "hardened": not reasons,
+                "drift_reasons": reasons,
+                "enabled": self._unit_enabled_name(name),
+                "active": self._systemd_properties(name).get("ActiveState") == "active",
+            })
+        return entries
+
+    def _automatic_startup_audit(self, options: ServiceOptions,
+                                 enabled: bool) -> dict:
+        linger = self._linger_status()
+        desired_auto = (bool(options.auto_start)
+                        if options.auto_start_explicit else bool(enabled))
+        linger_required = bool(desired_auto)
+        linger_ok = (not linger_required) or bool(linger.get("enabled"))
+        tunnel_deps = self._configured_tunnel_dependencies(options)
+        expected_enabled = set()
+        if desired_auto:
+            expected_enabled.add(SERVICE_NAME)
+        expected_enabled.update(tunnel_deps)
+        unit_dir = self._unit_path().parent
+        known_unit_names = {
+            SERVICE_NAME, "ari-sofar-gateway.service",
+            "ari-sofar-local-acquisition.service",
+            "ari-sofar-ems-controller.service", SNAPSHOT_TUNNEL_UNIT,
+            CONTROLLER_TUNNEL_UNIT, options.tunnel_unit,
+        }
+        enabled_units = []
+        if self.systemd_available() and unit_dir.is_dir():
+            try:
+                for path in sorted(unit_dir.glob("ari-sofar-*.service")):
+                    if path.is_file() and self._unit_enabled_name(path.name):
+                        enabled_units.append(path.name)
+            except OSError:
+                pass
+        unmanaged = sorted(
+            name for name in enabled_units
+            if name not in known_unit_names and name not in tunnel_deps)
+        contradictions: list[str] = []
+        if options.auto_start_explicit and options.auto_start and not enabled:
+            contradictions.append(
+                "service.auto_start=true but the viewer user unit is disabled")
+        if options.auto_start_explicit and not options.auto_start and enabled:
+            contradictions.append(
+                "service.auto_start=false but the viewer user unit is enabled")
+        if linger_required and linger.get("checked") and not linger.get("enabled"):
+            contradictions.append(
+                "automatic startup requires systemd user linger for "
+                f"{linger.get('user')}")
+        if linger_required and not linger.get("checked"):
+            contradictions.append(
+                "systemd user linger could not be verified")
+        for tunnel in tunnel_deps:
+            if self.systemd_available() and not self._unit_enabled_name(tunnel):
+                contradictions.append(
+                    f"configured tunnel unit {tunnel} is not enabled")
+        if unmanaged:
+            contradictions.append(
+                "enabled unmanaged/extra ari-sofar unit(s): " +
+                ", ".join(unmanaged))
+        tunnel_audit = self._tunnel_unit_audit()
+        drift_units = [item["unit"] for item in tunnel_audit
+                       if not item.get("hardened")]
+        return {
+            "linger": linger,
+            "linger_required": linger_required,
+            "linger_ok": linger_ok,
+            "desired_auto_start": desired_auto,
+            "expected_units": sorted(expected_enabled),
+            "enabled_ari_sofar_units": sorted(enabled_units),
+            "unmanaged_enabled_units": unmanaged,
+            "tunnel_unit_drift": drift_units,
+            "tunnel_units": tunnel_audit,
+            "contradictions": contradictions,
+        }
+
+    def _configured_tunnel_dependencies(self, options: ServiceOptions) -> list[str]:
+        unit_dir = self._unit_path().parent
+        candidates: list[str] = []
+
+        def add(name: str | None, *, require_exists: bool = True) -> None:
+            if not name or name == SERVICE_NAME or name in candidates:
+                return
+            if require_exists and not (unit_dir / name).exists():
+                return
+            candidates.append(name)
+
+        add(options.tunnel_unit)
+        shared_snapshot = False
+        settings, _error = self._load_settings_safe()
+        if settings is not None:
+            try:
+                from ari_sofar.devices import (active_communication_interface,
+                                               device_has_active_interface)
+                for device in settings.devices:
+                    if not device.enabled or not device_has_active_interface(device):
+                        continue
+                    interface = active_communication_interface(device)
+                    if interface is not None and interface.transport == "shared_snapshot":
+                        shared_snapshot = True
+                        break
+            except Exception:  # noqa: BLE001
+                shared_snapshot = False
+        if shared_snapshot:
+            add(SNAPSHOT_TUNNEL_UNIT, require_exists=False)
+        controller_enabled = False
+        try:
+            from ari_sofar.web.ems_controller import load_ems_controller_view_config
+            view_config = load_ems_controller_view_config(self.config_path)
+            controller_enabled = bool(view_config.enabled)
+        except Exception:  # noqa: BLE001
+            controller_enabled = False
+        if controller_enabled:
+            add(CONTROLLER_TUNNEL_UNIT, require_exists=False)
+        return candidates
+
     def _render_unit(self, options: ServiceOptions) -> str:
-        tunnel_path = self._unit_path().parent / options.tunnel_unit
+        launcher = self._ensure_launcher()
         tunnel_lines = []
-        if tunnel_path.exists() and options.tunnel_unit != SERVICE_NAME:
-            tunnel_lines = [f"After={options.tunnel_unit}",
-                            f"Wants={options.tunnel_unit}"]
+        for unit in self._configured_tunnel_dependencies(options):
+            tunnel_lines.append(f"After={unit}")
+        for unit in self._configured_tunnel_dependencies(options):
+            tunnel_lines.append(f"Wants={unit}")
+        exec_parts = [
+            str(self.python_bin), str(launcher["path"]),
+            "--root", str(self.root), "--config", str(self.config_path),
+            "--host", options.host, "--port", str(options.port),
+        ]
+        if options.ems_config:
+            exec_parts.extend(["--ems-config", options.ems_config])
+        exec_line = " ".join(shlex.quote(part) for part in exec_parts)
         lines = [
             MANAGED_MARKER,
             "[Unit]",
@@ -1002,10 +1605,10 @@ class Lifecycle:
             "",
             "[Service]",
             "Type=simple",
-            f"WorkingDirectory={self.root}",
-            f"Environment=PYTHONPATH={self.root / 'src'}",
-            f"ExecStart={self.python_bin} -m ari_sofar.lifecycle --root {self.root} "
-            f"run --config {self.config_path}",
+            f"WorkingDirectory={self.state_dir}",
+            "UMask=0077",
+            "NoNewPrivileges=yes",
+            f"ExecStart={exec_line}",
             "Restart=on-failure",
             "RestartSec=5",
             f"TimeoutStopSec={self.systemd_stop_timeout:g}",
@@ -1091,6 +1694,15 @@ class Lifecycle:
         version = _version_from_pyproject(deployment_dir / "pyproject.toml")
         schema = _schema_from_storage(
             deployment_dir / "src/ari_sofar/storage.py")
+        launcher = self._ensure_launcher()
+        try:
+            dependency_digest, _requirements = _dependency_spec(
+                deployment_dir / "pyproject.toml")
+        except LifecycleError:
+            dependency_digest = None
+        binding_fingerprint = hashlib.sha256(
+            (fingerprint + ":" + launcher["sha256"]).encode("utf-8")
+        ).hexdigest()
         dep_id = deployment_id or (
             f"{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}-"
             f"{(revision or 'local')[:12]}-{fingerprint[:12]}-{uuid.uuid4().hex[:6]}")
@@ -1102,23 +1714,45 @@ class Lifecycle:
             "branch": branch,
             "dirty": bool(dirty),
             "source_fingerprint": fingerprint,
+            "binding_fingerprint": binding_fingerprint,
             "schema_version": schema,
             "created_at": _utc_now(),
             "source_root": str(source_root),
             "deployment_dir": str(deployment_dir),
             "runtime_paths": list(RUNTIME_PATHS),
+            "launcher_contract": launcher["contract"],
+            "launcher_path": launcher["path"],
+            "launcher_sha256": launcher["sha256"],
+            "environment": {
+                "python": str(self.python_bin),
+                "venv": str(self.python_bin.parent.parent),
+                "spec_hash": dependency_digest,
+                "marker": str(self._dependencies_marker()),
+                "transactional": False,
+            },
         }
 
     def _git(self, *args, timeout=30.0):
         return _run_command(["git", "-C", str(self.root), *args],
                             env=self._base_env(), timeout=timeout)
 
+    def _git_revision_info_state(self) -> tuple[str | None, str | None, bool, bool]:
+        revision_result = self._git("rev-parse", "--verify", "HEAD")
+        if revision_result.returncode != 0 or not revision_result.stdout.strip():
+            return None, None, True, False
+        revision = revision_result.stdout.strip()
+        branch_result = self._git("symbolic-ref", "--quiet", "--short", "HEAD")
+        branch = (branch_result.stdout.strip()
+                  if branch_result.returncode == 0 else None)
+        status_result = self._git("status", "--porcelain", "--",
+                                  *RUNTIME_PATHS)
+        if status_result.returncode != 0:
+            return revision, branch, True, False
+        return revision, branch, bool(status_result.stdout.strip()), True
+
     def _git_revision_info(self) -> tuple[str | None, str | None, bool]:
-        revision = self._git("rev-parse", "--verify", "HEAD").stdout.strip() or None
-        branch = self._git("symbolic-ref", "--quiet", "--short", "HEAD").stdout.strip() or None
-        status = self._git("status", "--porcelain", "--",
-                           *RUNTIME_PATHS).stdout.strip()
-        return revision, branch, bool(status)
+        revision, branch, dirty, _git_ok = self._git_revision_info_state()
+        return revision, branch, dirty
 
     def _copy_working_tree(self, target: Path) -> None:
         for relative in RUNTIME_PATHS:
@@ -1165,24 +1799,216 @@ class Lifecycle:
     def ensure_deployment_from_working_tree(self) -> dict:
         active = self._load_active()
         current = active.get("current")
-        revision, branch, dirty = self._git_revision_info()
+        active_usable = False
+        if current:
+            try:
+                self._validate_active_deployment(current)
+                active_usable = True
+            except LifecycleError:
+                active_usable = False
+        revision, branch, dirty, git_ok = self._git_revision_info_state()
+        if active_usable:
+            if not git_ok:
+                # Corrupt/unavailable Git metadata must not prevent restart of
+                # a verified active snapshot (DEP-02).
+                return current
+            try:
+                fingerprint = self._fingerprint(self.root)
+            except (OSError, ValueError):
+                return current
+            if (current.get("source_fingerprint") == fingerprint and
+                    current.get("revision") == revision and
+                    bool(current.get("dirty")) == dirty):
+                return current
+            if dirty:
+                # Dirty working tree changes never replace the verified active
+                # deployment on restart/start.
+                return current
         fingerprint = self._fingerprint(self.root)
-        if (current and current.get("source_fingerprint") == fingerprint and
-                self._deployment_dir(current) and
-                current.get("revision") == revision and
-                bool(current.get("dirty")) == dirty):
-            return current
         staging = self._new_deployment_dir()
+        final: Path | None = None
         try:
             self._copy_working_tree(staging)
             manifest = self._finalize_staging(
                 staging, {"revision": revision, "branch": branch, "dirty": dirty})
+            final = Path(manifest["deployment_dir"])
+            # Verify database schema compatibility BEFORE changing the active
+            # deployment pointer (DEP-06 fail-closed).
+            current_db_schema = self._current_database_schema()
+            target_schema = manifest.get("schema_version")
+            if (isinstance(target_schema, int) and current_db_schema is not None and
+                    current_db_schema > target_schema):
+                raise LifecycleError(
+                    f"Prepared deployment supports database schema v{target_schema}, "
+                    f"but the configured database is v{current_db_schema}; "
+                    "downgrade refused")
         except BaseException:
             if staging.exists():
                 shutil.rmtree(staging, ignore_errors=True)
+            if final is not None and final.exists():
+                shutil.rmtree(final, ignore_errors=True)
             raise
         self._activate_deployment(manifest)
         return manifest
+
+    # ------------------------------------------------------- snapshot pruning
+    def _deployment_retain_count(self) -> int:
+        raw = self.env.get("ARI_SOFAR_DEPLOYMENT_RETENTION", "2")
+        try:
+            value = int(raw)
+        except (TypeError, ValueError):
+            value = 2
+        return max(2, value)
+
+    @staticmethod
+    def _path_size(path: Path) -> int:
+        if path.is_file():
+            try:
+                return path.stat().st_size
+            except OSError:
+                return 0
+        total = 0
+        try:
+            entries = list(path.rglob("*"))
+        except OSError:
+            return 0
+        for entry in entries:
+            if entry.is_file() and not entry.is_symlink():
+                try:
+                    total += entry.stat().st_size
+                except OSError:
+                    pass
+        return total
+
+    def _deployments_summary(self) -> dict:
+        directory = self.deployments_dir
+        snapshot_count = 0
+        total_bytes = 0
+        if directory.is_dir():
+            for entry in directory.iterdir():
+                if entry.name.startswith("."):
+                    continue
+                if entry.is_dir() and (entry / "release.json").is_file():
+                    snapshot_count += 1
+                    total_bytes += self._path_size(entry)
+        active = self._load_active()
+        return {
+            "directory": str(directory),
+            "snapshot_count": snapshot_count,
+            "total_bytes": total_bytes,
+            "retain_count": self._deployment_retain_count(),
+            "active_deployment_id": (active.get("current") or {}).get("deployment_id"),
+            "previous_deployment_id": (active.get("previous") or {}).get("deployment_id"),
+        }
+
+    def _remove_unreferenced_deployment(self, manifest: dict | None) -> bool:
+        """Remove an unactivated prepared snapshot after a failed update."""
+        if not isinstance(manifest, dict):
+            return False
+        deployment_id = manifest.get("deployment_id")
+        raw_dir = manifest.get("deployment_dir")
+        if not deployment_id or not raw_dir:
+            return False
+        active = self._load_active()
+        keep = {(active.get("current") or {}).get("deployment_id"),
+                (active.get("previous") or {}).get("deployment_id")}
+        if deployment_id in keep:
+            return False
+        directory = Path(raw_dir).resolve()
+        try:
+            directory.relative_to(self.deployments_dir.resolve())
+        except ValueError:
+            return False
+        if not directory.is_dir():
+            return False
+        try:
+            shutil.rmtree(directory)
+            return True
+        except OSError:
+            return False
+
+    def _prune_deployments(self) -> dict:
+        directory = self.deployments_dir
+        result = {
+            "contract": PRUNE_CONTRACT,
+            "retain_count": self._deployment_retain_count(),
+            "kept": [],
+            "removed": [],
+            "removed_count": 0,
+            "removed_bytes": 0,
+            "cleanup_removed": [],
+            "bytes_freed": 0,
+            "errors": [],
+        }
+        if not directory.is_dir():
+            return result
+        active = self._load_active()
+        keep_ids: set[str] = set()
+        for item in (active.get("current"), active.get("previous")):
+            if isinstance(item, dict) and item.get("deployment_id"):
+                keep_ids.add(str(item["deployment_id"]))
+        verified: list[tuple[str, float, Path]] = []
+        for entry in sorted(directory.iterdir(), key=lambda item: item.name):
+            if entry.name.startswith(".staging-") and entry.is_dir():
+                size = self._path_size(entry)
+                try:
+                    shutil.rmtree(entry)
+                    result["cleanup_removed"].append(entry.name)
+                    result["bytes_freed"] += size
+                except OSError as exc:
+                    result["errors"].append(
+                        {"path": str(entry), "error": str(exc)})
+                continue
+            if entry.name.startswith(".archive-"):
+                if entry.is_file():
+                    size = self._path_size(entry)
+                    try:
+                        entry.unlink()
+                        result["cleanup_removed"].append(entry.name)
+                        result["bytes_freed"] += size
+                    except OSError as exc:
+                        result["errors"].append(
+                            {"path": str(entry), "error": str(exc)})
+                continue
+            if not entry.is_dir() or entry.name.startswith("."):
+                continue
+            release = _read_json(entry / "release.json", {})
+            if not isinstance(release, dict) or \
+                    release.get("contract") != DEPLOYMENT_CONTRACT:
+                continue
+            if release.get("deployment_id") != entry.name:
+                continue
+            try:
+                created_ts = datetime.fromisoformat(
+                    str(release.get("created_at") or "")).timestamp()
+            except (ValueError, TypeError):
+                try:
+                    created_ts = entry.stat().st_mtime
+                except OSError:
+                    created_ts = 0.0
+            verified.append((entry.name, created_ts, entry))
+        keep = set(keep_ids)
+        for name, _ts, entry in sorted(verified, key=lambda item: item[1],
+                                       reverse=True):
+            if len(keep) >= result["retain_count"]:
+                break
+            if entry.exists():
+                keep.add(name)
+        # Always retain active/previous even when the policy count is smaller.
+        result["kept"] = sorted(keep)
+        for name, _ts, entry in verified:
+            if name in keep:
+                continue
+            size = self._path_size(entry)
+            try:
+                shutil.rmtree(entry)
+                result["removed"].append(name)
+                result["removed_count"] += 1
+                result["removed_bytes"] += size
+                result["bytes_freed"] += size
+            except OSError as exc:
+                result["errors"].append({"path": str(entry), "error": str(exc)})
+        return result
 
     def prepare_deployment_from_commit(self, revision: str, branch: str) -> dict:
         active = self._load_active()
@@ -1196,9 +2022,13 @@ class Lifecycle:
         staging = self._new_deployment_dir()
         archive = staging.parent / f".archive-{uuid.uuid4().hex}.tar"
         try:
+            archive_paths = ["pyproject.toml", "src/ari_sofar", "registers"]
+            lock_check = self._git("cat-file", "-e", f"{revision}:requirements.lock")
+            if lock_check.returncode == 0:
+                archive_paths.append("requirements.lock")
             result = _run_command(
                 ["git", "-C", str(self.root), "archive", "--format=tar",
-                 "--output", str(archive), revision, *RUNTIME_PATHS],
+                 "--output", str(archive), revision, *archive_paths],
                 env=self._base_env(), timeout=60)
             if result.returncode != 0:
                 raise LifecycleError(
@@ -1230,6 +2060,8 @@ class Lifecycle:
 
     def validate_deployment(self, manifest: dict) -> None:
         directory = Path(manifest["deployment_dir"])
+        if manifest.get("contract") != DEPLOYMENT_CONTRACT:
+            raise LifecycleError("Prepared deployment manifest contract is invalid")
         if not (directory / "pyproject.toml").is_file():
             raise LifecycleError("Prepared deployment is missing pyproject.toml")
         if not (directory / "src/ari_sofar/__init__.py").is_file():
@@ -1237,6 +2069,19 @@ class Lifecycle:
         frontend = directory / "src/ari_sofar/web/frontend/index.html"
         if not frontend.is_file():
             raise LifecycleError("Prepared deployment is missing frontend assets")
+        release = _read_json(directory / "release.json", {})
+        if not isinstance(release, dict) or release.get("contract") != DEPLOYMENT_CONTRACT:
+            raise LifecycleError("Prepared deployment release.json is missing/invalid")
+        launcher = self._ensure_launcher()
+        if manifest.get("launcher_sha256") != launcher["sha256"] or \
+                manifest.get("launcher_contract") != LAUNCHER_CONTRACT:
+            raise LifecycleError(
+                "Prepared deployment launcher binding is missing or does not "
+                "match the stable state-owned launcher")
+        expected_fp = manifest.get("source_fingerprint")
+        if isinstance(expected_fp, str) and self._fingerprint(directory) != expected_fp:
+            raise LifecycleError(
+                "Prepared deployment snapshot fingerprint does not match its manifest")
         interpreter = self.python_bin if self.python_bin.is_file() else Path(sys.executable)
         result = _run_command(
             [str(interpreter), "-m", "compileall", "-q", str(directory / "src")],
@@ -1257,56 +2102,222 @@ class Lifecycle:
         try:
             database = self._config_database_path()
         except LifecycleError:
+            raise
+        if not database.exists():
+            # A genuinely absent database is a fresh installation and is
+            # allowed. Any existing path must be inspectable (DEP-06).
             return None
         if not database.is_file():
-            return None
+            raise LifecycleError(
+                f"Configured database path exists but is not a regular file: "
+                f"{database}; refusing deployment/start/rollback")
         try:
             connection = open_sqlite_readonly(
                 database, timeout=5, busy_timeout_ms=5000)
             try:
+                tables = {
+                    row[0] for row in connection.execute(
+                        "SELECT name FROM sqlite_master WHERE type='table'")
+                }
+                if "schema_info" not in tables:
+                    raise LifecycleError(
+                        f"Configured database {database} has an unknown schema "
+                        "(missing schema_info); refusing fail-closed")
                 row = connection.execute(
                     "SELECT version FROM schema_info LIMIT 1").fetchone()
-                return int(row[0]) if row and row[0] is not None else None
+                if row is None or row[0] is None:
+                    raise LifecycleError(
+                        f"Configured database {database} has an unknown/empty "
+                        "schema version; refusing fail-closed")
+                if isinstance(row[0], bool):
+                    raise LifecycleError(
+                        f"Configured database {database} has an invalid schema "
+                        "version; refusing fail-closed")
+                version = int(row[0])
+                if version <= 0:
+                    raise LifecycleError(
+                        f"Configured database {database} has an invalid schema "
+                        f"version {version}; refusing fail-closed")
+                return version
             finally:
                 connection.close()
+        except LifecycleError:
+            raise
         except ReadOnlySqliteUnavailable as exc:
-            # Fail closed for deployment/schema guards when an existing
-            # configured database cannot be safely inspected read-only because
-            # its WAL/SHM sidecars are incomplete.
             raise LifecycleError(
                 "Configured database cannot be inspected read-only: "
-                f"{exc.reason}") from exc
-        except (sqlite3.Error, OSError, ValueError):
-            # Existing behavior preserves non-database/placeholder files as
-            # "no readable schema"; sidecar-unavailable explicitly fails shut.
-            return None
+                f"{exc.reason}; refusing fail-closed") from exc
+        except (sqlite3.Error, OSError, ValueError) as exc:
+            raise LifecycleError(
+                f"Configured database {database} schema is unreadable/corrupt/"
+                f"locked ({type(exc).__name__}: {exc}); refusing fail-closed"
+            ) from exc
 
     def _rollback_schema_compatible(self, deployment: dict) -> bool:
         target_schema = deployment.get("schema_version")
         current = self._current_database_schema()
         if current is None or not isinstance(target_schema, int):
-            return True
+            return current is None or isinstance(target_schema, int)
         return current <= target_schema
 
     # ---------------------------------------------------------- dependencies
     def _dependencies_marker(self) -> Path:
         return self.state_dir / "dependencies.json"
 
-    def dependencies_current(self, pyproject_path: Path) -> bool:
+    def _clean_env(self) -> dict:
+        env = dict(self.env)
+        env.pop("PYTHONPATH", None)
+        env.setdefault("PATH", os.environ.get("PATH", ""))
+        return env
+
+    def _measure_environment(self, python_bin: Path, pyproject_path: Path) -> dict:
+        try:
+            doc = _pyproject_document(pyproject_path)
+        except LifecycleError:
+            doc = {}
+        project = doc.get("project") if isinstance(doc.get("project"), dict) else {}
+        digest, requirements = _dependency_spec(pyproject_path)
+        _lock_path, lock_pins, _lock_digest = _lockfile_info(pyproject_path)
+        names = set(_exact_requirement_pins(requirements))
+        names.update(lock_pins)
+        project_name = project.get("name")
+        if project_name:
+            names.add(_normalize_dist_name(project_name))
+        script = (
+            "import importlib.metadata as m, json, platform, sys\n"
+            "dists = {}\n"
+            "for name in sys.argv[1:]:\n"
+            "    try:\n"
+            "        dists[name] = m.version(name)\n"
+            "    except Exception:\n"
+            "        pass\n"
+            "freeze = []\n"
+            "seen = set()\n"
+            "for dist in m.distributions():\n"
+            "    try:\n"
+            "        name = dist.metadata['Name']\n"
+            "        version = dist.version\n"
+            "    except Exception:\n"
+            "        continue\n"
+            "    if name and name.lower() not in seen:\n"
+            "        seen.add(name.lower())\n"
+            "        freeze.append(f'{name}=={version}')\n"
+            "print(json.dumps({'python_version': platform.python_version(),\n"
+            "                  'python_implementation': platform.python_implementation(),\n"
+            "                  'distributions': dists, 'freeze': sorted(freeze)}))\n"
+        )
+        result = _run_command(
+            [str(python_bin), "-c", script, *sorted(names)],
+            env=self._clean_env(), timeout=20)
+        if result.returncode != 0:
+            detail = (result.stderr.strip() or result.stdout.strip())[-500:]
+            raise LifecycleError(
+                f"Cannot inspect dependency environment with {python_bin}: "
+                + (detail or f"exit {result.returncode}"))
+        try:
+            parsed = json.loads(result.stdout.strip().splitlines()[-1])
+        except (ValueError, IndexError) as exc:
+            raise LifecycleError(
+                f"Cannot parse dependency environment report from {python_bin}") from exc
+        if not isinstance(parsed, dict):
+            raise LifecycleError("Dependency environment report must be an object")
+        return parsed
+
+    def _find_dependency_marker(self, pyproject_path: Path, python_bin: Path,
+                                marker_path: Path | None = None):
+        candidate = Path(marker_path) if marker_path else self._dependencies_marker()
+        if candidate.is_file():
+            data = _read_json(candidate, {})
+            if isinstance(data, dict):
+                return data, candidate
         digest, _requirements = _dependency_spec(pyproject_path)
+        legacy_candidates = []
+        try:
+            legacy_candidates.append(python_bin.parent.parent / ".sofar-pyproject")
+        except Exception:
+            pass
+        legacy_candidates.append(self.root / ".venv" / ".sofar-pyproject")
+        seen = set()
+        for legacy in legacy_candidates:
+            key = str(legacy)
+            if key in seen or not legacy.is_file():
+                continue
+            seen.add(key)
+            try:
+                legacy_digest, _ = _dependency_spec(legacy)
+            except LifecycleError:
+                continue
+            if legacy_digest == digest:
+                return {
+                    "contract": DEPENDENCIES_CONTRACT,
+                    "spec_hash": digest,
+                    "source": "legacy_pyproject_marker",
+                }, legacy
+        return None, None
+
+    def _build_dependency_marker(self, pyproject_path: Path, python_bin: Path,
+                                 digest: str, requirements,
+                                 marker_path: Path | None = None) -> dict:
+        doc = _pyproject_document(pyproject_path)
+        project = doc.get("project") if isinstance(doc.get("project"), dict) else {}
+        measured = self._measure_environment(python_bin, pyproject_path)
+        lock_path, _lock_pins, lock_digest = _lockfile_info(pyproject_path)
+        distributions = {
+            _normalize_dist_name(name): str(version)
+            for name, version in (measured.get("distributions") or {}).items()
+        }
+        payload = {
+            "contract": DEPENDENCIES_CONTRACT,
+            "spec_hash": digest,
+            "project_name": project.get("name"),
+            "project_version": project.get("version"),
+            "requires_python": project.get("requires-python"),
+            "python_version": measured.get("python_version"),
+            "python_implementation": measured.get("python_implementation"),
+            "installed_distributions": distributions,
+            "freeze": list(measured.get("freeze") or []),
+            "lock_path": str(lock_path) if lock_path else None,
+            "lock_sha256": lock_digest,
+            "requirements": sorted(str(item) for item in requirements),
+            "recorded_at": _utc_now(),
+        }
+        target = Path(marker_path) if marker_path else self._dependencies_marker()
+        _safe_json(target, payload)
+        return payload
+
+    def dependencies_current(self, pyproject_path: Path) -> bool:
+        digest, requirements = _dependency_spec(pyproject_path)
         marker = _read_json(self._dependencies_marker(), {})
+        lock_path, _lock_pins, lock_digest = _lockfile_info(pyproject_path)
         if isinstance(marker, dict) and marker.get("spec_hash") == digest:
+            if lock_digest is not None and marker.get("lock_sha256") not in (None, lock_digest):
+                return False
+            if marker.get("lock_sha256") is None and lock_digest is not None:
+                return False
+            try:
+                doc = _pyproject_document(pyproject_path)
+                version = (doc.get("project") or {}).get("version")
+            except LifecycleError:
+                version = None
+            if marker.get("project_version") not in (None, version):
+                return False
             return True
         legacy = self.root / ".venv" / ".sofar-pyproject"
         if legacy.is_file():
             try:
                 legacy_digest, _ = _dependency_spec(legacy)
                 if legacy_digest == digest and self.python_bin.is_file():
-                    _safe_json(self._dependencies_marker(), {
-                        "spec_hash": digest,
-                        "recorded_at": _utc_now(),
-                        "source": "legacy_pyproject_marker",
-                    })
+                    try:
+                        self._build_dependency_marker(
+                            pyproject_path, self.python_bin, digest,
+                            requirements, self._dependencies_marker())
+                    except LifecycleError:
+                        _safe_json(self._dependencies_marker(), {
+                            "contract": DEPENDENCIES_CONTRACT,
+                            "spec_hash": digest,
+                            "recorded_at": _utc_now(),
+                            "source": "legacy_pyproject_marker",
+                        })
                     return True
             except LifecycleError:
                 pass
@@ -1318,29 +2329,307 @@ class Lifecycle:
         self.python_bin.parent.parent.mkdir(parents=True, exist_ok=True)
         result = _run_command([sys.executable, "-m", "venv",
                                str(self.python_bin.parent.parent)],
-                              env=self.env, timeout=180)
+                              env=self._clean_env(), timeout=180)
         if result.returncode != 0 or not self.python_bin.is_file():
             raise LifecycleError(
                 "Cannot create .venv: " + (result.stderr.strip() or result.stdout.strip()))
+
+    def _install_project_into_env(self, python_bin: Path, pyproject_path: Path,
+                                  *, constraint: Path | None = None) -> None:
+        extras = ",".join(DEFAULT_EXTRAS)
+        project_path = pyproject_path.parent
+        project_spec = f"{project_path}[{extras}]"
+        command = [
+            str(python_bin), "-m", "pip", "install",
+            "--disable-pip-version-check", "--no-input",
+        ]
+        if constraint is not None:
+            command.extend(["--constraint", str(constraint)])
+        command.append(project_spec)
+        result = _run_command(
+            command, cwd=pyproject_path.parent, env=self._clean_env(), timeout=900)
+        if result.returncode != 0:
+            raise LifecycleError(
+                "Dependency installation failed: "
+                + (result.stderr.strip() or result.stdout.strip())[-1000:])
 
     def install_dependencies(self, pyproject_path: Path) -> bool:
         if self.dependencies_current(pyproject_path):
             return False
         self.ensure_venv()
         digest, requirements = _dependency_spec(pyproject_path)
-        result = _run_command(
-            [str(self.python_bin), "-m", "pip", "install", *requirements],
-            cwd=self.root, env=self._base_env(), timeout=900)
-        if result.returncode != 0:
-            raise LifecycleError(
-                "Dependency installation failed: "
-                + (result.stderr.strip() or result.stdout.strip())[-1000:])
-        _safe_json(self._dependencies_marker(), {
-            "spec_hash": digest,
-            "recorded_at": _utc_now(),
-            "requirements": requirements,
-        })
+        lock_path, _lock_pins, _lock_digest = _lockfile_info(pyproject_path)
+        self._install_project_into_env(
+            self.python_bin, pyproject_path, constraint=lock_path)
+        self._build_dependency_marker(
+            pyproject_path, self.python_bin, digest, requirements,
+            self._dependencies_marker())
         return True
+
+    def _create_staged_venv(self, staging: Path) -> Path:
+        ensure_dir = staging.parent
+        ensure_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        result = _run_command(
+            [sys.executable, "-m", "venv", str(staging)],
+            env=self._clean_env(), timeout=180)
+        python_bin = staging / "bin" / "python"
+        if result.returncode != 0 or not python_bin.is_file():
+            raise LifecycleError(
+                "Cannot create transactional deployment virtual environment: "
+                + (result.stderr.strip() or result.stdout.strip()))
+        try:
+            os.chmod(staging, 0o700)
+        except OSError:
+            pass
+        return python_bin
+
+    def prepare_deployment_environment(self, manifest: dict) -> dict:
+        """Prepare a transactionally isolated per-deployment Python environment.
+
+        A failed preparation removes only its staging directory; the currently
+        active/rollback environment is never mutated (DEP-04).
+        """
+        directory = Path(manifest["deployment_dir"])
+        pyproject = directory / "pyproject.toml"
+        digest, requirements = _dependency_spec(pyproject)
+        active = self._load_active()
+        current_env = ((active.get("current") or {}).get("environment")
+                       if isinstance(active.get("current"), dict) else None)
+        if not isinstance(current_env, dict):
+            current_env = {}
+        if current_env.get("spec_hash") == digest and current_env.get("python"):
+            python = Path(str(current_env["python"]))
+            marker_path = Path(str(current_env["marker"])) \
+                if current_env.get("marker") else None
+            try:
+                self._validate_dependency_environment(
+                    pyproject, python, marker_path=marker_path,
+                    manifest_version=manifest.get("version"))
+            except LifecycleError:
+                pass
+            else:
+                return {"updated": False, "environment": dict(current_env)}
+        venvs_dir = self.state_dir / "venvs"
+        venvs_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        final = venvs_dir / digest
+        final_python = final / "bin" / "python"
+        final_marker = final / "dependencies.json"
+        if final_python.is_file() and final_marker.is_file():
+            try:
+                self._validate_dependency_environment(
+                    pyproject, final_python, marker_path=final_marker,
+                    manifest_version=manifest.get("version"))
+            except LifecycleError:
+                pass
+            else:
+                return {
+                    "updated": current_env.get("spec_hash") != digest,
+                    "environment": {
+                        "python": str(final_python),
+                        "venv": str(final),
+                        "spec_hash": digest,
+                        "marker": str(final_marker),
+                        "transactional": True,
+                    },
+                }
+        staging = venvs_dir / f".staging-{uuid.uuid4().hex}"
+        try:
+            staging_python = self._create_staged_venv(staging)
+            lock_path, _lock_pins, lock_digest = _lockfile_info(pyproject)
+            if lock_path is not None:
+                result = _run_command(
+                    [str(staging_python), "-m", "pip", "install",
+                     "--disable-pip-version-check", "--no-input",
+                     "--requirement", str(lock_path)],
+                    cwd=directory, env=self._clean_env(), timeout=900)
+                if result.returncode != 0:
+                    raise LifecycleError(
+                        "Locked dependency installation failed: "
+                        + (result.stderr.strip() or result.stdout.strip())[-1000:])
+                result = _run_command(
+                    [str(staging_python), "-m", "pip", "install",
+                     "--disable-pip-version-check", "--no-input",
+                     "--no-deps", str(directory)],
+                    cwd=directory, env=self._clean_env(), timeout=900)
+                if result.returncode != 0:
+                    raise LifecycleError(
+                        "Project metadata installation failed: "
+                        + (result.stderr.strip() or result.stdout.strip())[-1000:])
+            else:
+                self._install_project_into_env(
+                    staging_python, pyproject, constraint=None)
+            staging_marker = staging / "dependencies.json"
+            marker = self._build_dependency_marker(
+                pyproject, staging_python, digest, requirements, staging_marker)
+            self._validate_dependency_environment(
+                pyproject, staging_python, marker_path=staging_marker,
+                manifest_version=manifest.get("version"))
+            old_final = None
+            if final.exists():
+                old_final = venvs_dir / f".old-{digest[:12]}-{uuid.uuid4().hex}"
+                final.rename(old_final)
+            try:
+                staging.rename(final)
+            except BaseException:
+                if old_final is not None and old_final.exists() and not final.exists():
+                    old_final.rename(final)
+                raise
+            if old_final is not None and old_final.exists():
+                shutil.rmtree(old_final, ignore_errors=True)
+            return {
+                "updated": current_env.get("spec_hash") != digest,
+                "environment": {
+                    "python": str(final_python),
+                    "venv": str(final),
+                    "spec_hash": digest,
+                    "marker": str(final_marker),
+                    "lock_sha256": lock_digest,
+                    "python_version": marker.get("python_version"),
+                    "installed_distributions": marker.get(
+                        "installed_distributions"),
+                    "transactional": True,
+                },
+            }
+        except BaseException:
+            if staging.exists():
+                shutil.rmtree(staging, ignore_errors=True)
+            raise
+
+    def _validate_dependency_environment(self, pyproject_path: Path,
+                                         python_bin: Path, *,
+                                         marker_path: Path | None = None,
+                                         manifest_version: str | None = None) -> dict:
+        if not Path(python_bin).is_file():
+            raise LifecycleError(
+                f"Deployment runtime interpreter is missing: {python_bin}. Run "
+                "./install-sofar-monitor.sh or ./update-sofar-monitor.sh --install.")
+        digest, requirements = _dependency_spec(pyproject_path)
+        doc = _pyproject_document(pyproject_path)
+        project = doc.get("project") if isinstance(doc.get("project"), dict) else {}
+        project_name = project.get("name")
+        project_version = project.get("version")
+        if manifest_version is not None and project_version is not None and \
+                str(manifest_version) != str(project_version):
+            raise LifecycleError(
+                f"Deployment manifest version {manifest_version} does not match "
+                f"pyproject version {project_version} in {pyproject_path}")
+        measured = self._measure_environment(python_bin, pyproject_path)
+        python_version = measured.get("python_version")
+        requires_python = project.get("requires-python")
+        if not _python_requirement_satisfied(python_version, requires_python):
+            raise LifecycleError(
+                f"Python {python_version} does not satisfy requires-python "
+                f"{requires_python!r} required by {pyproject_path}; install a "
+                f"supported Python and recreate the environment")
+        distributions = {
+            _normalize_dist_name(name): str(version)
+            for name, version in (measured.get("distributions") or {}).items()
+        }
+        lock_path, lock_pins, lock_digest = _lockfile_info(pyproject_path)
+        required_pins = _exact_requirement_pins(requirements)
+        if lock_path is not None:
+            for name, version in required_pins.items():
+                locked = lock_pins.get(name)
+                if locked is not None and locked != version:
+                    raise LifecycleError(
+                        f"Dependency lock {lock_path} pins {name}=={locked} but "
+                        f"{pyproject_path} requires {name}=={version}; refusing "
+                        "an inconsistent lock")
+            for name, version in lock_pins.items():
+                installed = distributions.get(name)
+                if installed != version:
+                    raise LifecycleError(
+                        f"Installed dependency {name}=={installed or 'missing'} "
+                        f"does not match locked {name}=={version} from "
+                        f"{lock_path}. Rebuild the deployment environment with "
+                        "./install-sofar-monitor.sh or run a clean update.")
+        for name, version in required_pins.items():
+            installed = distributions.get(name)
+            if installed != version:
+                raise LifecycleError(
+                    f"Installed dependency {name}=={installed or 'missing'} "
+                    f"does not match required {name}=={version} from "
+                    f"{pyproject_path}. Reinstall dependencies with "
+                    "./install-sofar-monitor.sh or ./update-sofar-monitor.sh --install.")
+        if project_name:
+            normalized = _normalize_dist_name(project_name)
+            installed_project = distributions.get(normalized)
+            if project_version and installed_project is not None and \
+                    installed_project != str(project_version):
+                raise LifecycleError(
+                    f"Installed project distribution {project_name}=="
+                    f"{installed_project} does not match pyproject/manifest "
+                    f"version {project_version}; reinstall project metadata")
+            if project_version and installed_project is None:
+                raise LifecycleError(
+                    f"Installed project distribution {project_name} is missing "
+                    f"from {python_bin}; reinstall the project metadata for "
+                    f"version {project_version}")
+        marker, marker_source = self._find_dependency_marker(
+            pyproject_path, python_bin, marker_path)
+        if marker is None:
+            raise LifecycleError(
+                f"Dependency state marker is missing for {pyproject_path}. Run "
+                "./install-sofar-monitor.sh or ./update-sofar-monitor.sh --install "
+                "before starting/activating.")
+        if marker.get("source") != "legacy_pyproject_marker":
+            if marker.get("spec_hash") != digest:
+                raise LifecycleError(
+                    "Dependency marker specification hash is stale; reinstall "
+                    "dependencies before starting/activating")
+            if marker.get("project_version") not in (None, project_version):
+                raise LifecycleError(
+                    "Dependency marker project version does not match "
+                    f"{pyproject_path}; reinstall project metadata")
+            if lock_digest is not None and marker.get("lock_sha256") != lock_digest:
+                raise LifecycleError(
+                    "Dependency marker lock digest does not match the current "
+                    "requirements.lock; reinstall dependencies")
+            if marker.get("python_version") not in (None, python_version):
+                raise LifecycleError(
+                    f"Dependency marker Python version {marker.get('python_version')} "
+                    f"does not match runtime Python {python_version}")
+            recorded = marker.get("installed_distributions")
+            if isinstance(recorded, dict):
+                normalized_recorded = {
+                    _normalize_dist_name(k): str(v) for k, v in recorded.items()
+                }
+                for name, version in required_pins.items():
+                    if name in normalized_recorded and \
+                            normalized_recorded[name] != version:
+                        raise LifecycleError(
+                            "Dependency marker installed distribution version "
+                            f"for {name} does not match required {version}")
+                if project_name and project_version:
+                    recorded_project = normalized_recorded.get(
+                        _normalize_dist_name(project_name))
+                    if recorded_project is not None and \
+                            recorded_project != str(project_version):
+                        raise LifecycleError(
+                            "Dependency marker project distribution version does "
+                            f"not match {project_version}")
+        return {
+            "spec_hash": digest,
+            "lock_sha256": lock_digest,
+            "python_version": python_version,
+            "installed_distributions": distributions,
+            "marker_path": str(marker_source),
+            "marker_source": marker.get("source") or "recorded",
+        }
+
+    def _validate_deployment_environment(self, manifest: dict) -> dict:
+        directory = Path(manifest["deployment_dir"])
+        pyproject = directory / "pyproject.toml"
+        if not pyproject.is_file():
+            raise LifecycleError("Deployment snapshot is missing pyproject.toml")
+        environment = manifest.get("environment") if isinstance(
+            manifest.get("environment"), dict) else {}
+        python_bin = Path(str(environment.get("python") or self.python_bin))
+        marker_path = (Path(str(environment["marker"]))
+                       if environment.get("marker") else None)
+        return self._validate_dependency_environment(
+            pyproject, python_bin, marker_path=marker_path,
+            manifest_version=manifest.get("version"))
 
     def _required_dependencies(self, settings=None) -> list[tuple[str, str]]:
         required = [("aiohttp", "core web runtime")]
@@ -1368,8 +2657,21 @@ class Lifecycle:
             dedup.setdefault(module, label)
         return list(dedup.items())
 
-    def _check_runtime_ready(self, settings=None) -> None:
-        if not self.python_bin.is_file():
+    def _check_runtime_ready(self, settings=None, manifest: dict | None = None) -> None:
+        python_bin = self.python_bin
+        pyproject = self.root / "pyproject.toml"
+        marker_path = None
+        manifest_version = None
+        if manifest is not None:
+            directory = Path(manifest["deployment_dir"])
+            pyproject = directory / "pyproject.toml"
+            environment = manifest.get("environment") if isinstance(
+                manifest.get("environment"), dict) else {}
+            python_bin = Path(str(environment.get("python") or self.python_bin))
+            if environment.get("marker"):
+                marker_path = Path(str(environment["marker"]))
+            manifest_version = manifest.get("version")
+        if not python_bin.is_file():
             raise LifecycleError(
                 "The local .venv runtime is missing. Dependency installation is "
                 "separate from routine startup; run ./install-sofar-monitor.sh "
@@ -1390,8 +2692,8 @@ class Lifecycle:
             "print(json.dumps(missing))\n"
         )
         result = _run_command(
-            [str(self.python_bin), "-c", script, *modules],
-            env=self._base_env(), timeout=20)
+            [str(python_bin), "-c", script, *modules],
+            env=self._clean_env(), timeout=20)
         if result.returncode != 0:
             detail = (result.stderr.strip() or result.stdout.strip())[-500:]
             raise LifecycleError(
@@ -1416,6 +2718,10 @@ class Lifecycle:
                 f"to install the repository runtime, or run {hint} from {self.root} "
                 "in the local virtual environment. Dependencies are never installed "
                 "by routine start.")
+        if pyproject.is_file():
+            self._validate_dependency_environment(
+                pyproject, python_bin, marker_path=marker_path,
+                manifest_version=manifest_version)
 
     # ---------------------------------------------------------- process control
     def _inspect_running(self, options: ServiceOptions | None = None) -> dict:
@@ -1686,42 +2992,130 @@ class Lifecycle:
                 "requires operator reconciliation/restoration first. "
                 + "; ".join(dict.fromkeys(details)))
 
-    def _verify_acquisition(self, options: ServiceOptions) -> None:
-        payload = self.http_json(options, "/api/v1/devices", timeout=3.0)
-        devices = payload.get("devices")
-        if not isinstance(devices, list):
-            raise LifecycleError("Viewer device API returned an unexpected payload")
-        workers = set(payload.get("workers") or [])
-        settings, _error = self._load_settings_safe()
-        expected = []
-        if settings is not None:
-            try:
-                from ari_sofar.devices import device_has_active_interface
-                expected = [device.id for device in settings.devices
-                            if device.enabled and device_has_active_interface(device)
-                            and device.address and device.address != "SET_LOCALLY"]
-            except Exception:  # noqa: BLE001
-                expected = []
-        configured = {item.get("id") for item in devices}
-        for device_id in expected:
-            if device_id not in workers:
+    def _verify_acquisition(self, options: ServiceOptions, *,
+                            allow_degraded: bool | None = None) -> dict:
+        if allow_degraded is None:
+            allow_degraded = str(self.env.get(
+                "ARI_SOFAR_ALLOW_DEGRADED_READINESS", "")).lower() in (
+                    "1", "true", "yes")
+        deadline = time.monotonic() + max(0.2, min(self.start_timeout, 30.0))
+        statuses: dict[str, dict] = {}
+        while True:
+            payload = self.http_json(options, "/api/v1/devices", timeout=3.0)
+            devices = payload.get("devices")
+            if not isinstance(devices, list):
+                raise LifecycleError("Viewer device API returned an unexpected payload")
+            workers = set(payload.get("workers") or [])
+            settings, _error = self._load_settings_safe()
+            expected = []
+            if settings is not None:
+                try:
+                    from ari_sofar.devices import device_has_active_interface
+                    expected = [device.id for device in settings.devices
+                                if device.enabled and
+                                device_has_active_interface(device)
+                                and device.address and
+                                device.address != "SET_LOCALLY"]
+                except Exception:  # noqa: BLE001
+                    expected = []
+            configured = {item.get("id") for item in devices}
+            if expected and not configured.intersection(expected):
                 raise LifecycleError(
-                    f"Acquisition worker for {device_id} did not start")
-            try:
-                acquisition = self.http_json(
-                    options,
-                    f"/api/v1/devices/{device_id}/acquisition", timeout=2.0)
-            except LifecycleError as exc:
-                raise LifecycleError(
-                    f"Acquisition status for {device_id} is unavailable: {exc}") from exc
-            if not isinstance(acquisition, dict) or \
-                    acquisition.get("actual") is None:
-                raise LifecycleError(
-                    f"Acquisition worker for {device_id} did not report a state")
-        if expected and not configured.intersection(expected):
-            raise LifecycleError("Configured acquisition devices are not exposed by the viewer")
+                    "Configured acquisition devices are not exposed by the viewer")
+            hard_failures = []
+            pending = False
+            statuses = {}
+            for device_id in expected:
+                if device_id not in workers:
+                    hard_failures.append(
+                        f"acquisition worker for {device_id} did not start")
+                    continue
+                try:
+                    acquisition = self.http_json(
+                        options,
+                        f"/api/v1/devices/{device_id}/acquisition", timeout=2.0)
+                except LifecycleError as exc:
+                    raise LifecycleError(
+                        f"Acquisition status for {device_id} is unavailable: "
+                        f"{exc}") from exc
+                if not isinstance(acquisition, dict):
+                    hard_failures.append(
+                        f"acquisition worker for {device_id} returned an invalid state")
+                    continue
+                actual = acquisition.get("actual")
+                statuses[device_id] = {
+                    "actual": actual,
+                    "worker_started": True,
+                    "requested": acquisition.get("requested"),
+                    "error": acquisition.get("error"),
+                    "error_category": acquisition.get("error_category"),
+                }
+                if actual == "online":
+                    updated_at = acquisition.get("updated_at")
+                    if isinstance(updated_at, str) and updated_at.strip():
+                        try:
+                            observed = datetime.fromisoformat(
+                                updated_at.strip().replace("Z", "+00:00"))
+                            if observed.tzinfo is None:
+                                observed = observed.replace(tzinfo=timezone.utc)
+                            age_s = (datetime.now(timezone.utc) -
+                                     observed.astimezone(timezone.utc)).total_seconds()
+                            max_age_s = max(30.0, self.start_timeout * 2.0)
+                            if age_s > max_age_s:
+                                statuses[device_id]["stale"] = True
+                                statuses[device_id]["age_s"] = round(age_s, 3)
+                                pending = True
+                                continue
+                        except ValueError:
+                            pass
+                    continue
+                if actual in ("offline", "paused"):
+                    hard_failures.append(
+                        f"device {device_id} acquisition is {actual}"
+                        + (f" ({acquisition.get('error')})"
+                           if acquisition.get("error") else ""))
+                    continue
+                # Worker exists but has not completed a fresh online cycle yet
+                # (for example resuming/connecting): wait bounded, then fail.
+                pending = True
+                statuses[device_id]["ready"] = False
+            if not hard_failures and not pending:
+                for entry in statuses.values():
+                    entry["ready"] = True
+                return {
+                    "devices": statuses,
+                    "ready": True,
+                    "degraded": False,
+                    "allow_degraded": bool(allow_degraded),
+                }
+            if hard_failures or pending:
+                if hard_failures and allow_degraded:
+                    for entry in statuses.values():
+                        entry["ready"] = entry.get("actual") == "online"
+                    return {
+                        "devices": statuses,
+                        "ready": False,
+                        "degraded": True,
+                        "allow_degraded": True,
+                        "reasons": hard_failures,
+                    }
+                if hard_failures:
+                    raise LifecycleError(
+                        "Acquisition readiness failed: " +
+                        "; ".join(dict.fromkeys(hard_failures)))
+                if time.monotonic() >= deadline:
+                    details = "; ".join(
+                        f"{device_id}={entry.get('actual')}"
+                        for device_id, entry in statuses.items()
+                        if entry.get("actual") != "online")
+                    raise LifecycleError(
+                        "Expected acquisition devices did not become online "
+                        f"within {self.start_timeout:g}s: {details or 'no state'}")
+                self.sleep(min(0.2, max(0.0, deadline - time.monotonic())))
 
     def _launch_standalone(self, manifest: dict, options: ServiceOptions):
+        self._validate_active_deployment(manifest)
+        launcher = self._ensure_launcher()
         logs = self.state_dir / "logs"
         logs.mkdir(mode=0o700, parents=True, exist_ok=True)
         log_path = logs / "standalone.log"
@@ -1730,15 +3124,14 @@ class Lifecycle:
             os.chmod(log_path, 0o600)
         except OSError:
             pass
-        command = [
-            str(self.python_bin), "-m", "ari_sofar.lifecycle",
-            "--root", str(self.root), "--config", str(self.config_path),
-            "run",
-        ]
-        env = self._base_env()
-        env["ARI_SOFAR_STATE_DIR"] = str(self.state_dir)
+        command = [str(self.python_bin), str(launcher["path"]),
+                   "--root", str(self.root), "--config", str(self.config_path),
+                   "--host", options.host, "--port", str(options.port)]
+        if options.ems_config:
+            command.extend(["--ems-config", options.ems_config])
+        env = self._launcher_env()
         process = subprocess.Popen(
-            command, cwd=str(self.root), env=env,
+            command, cwd=str(self.state_dir), env=env,
             stdin=subprocess.DEVNULL, stdout=log, stderr=log,
             start_new_session=True, close_fds=True)
         log.close()
@@ -1823,6 +3216,9 @@ class Lifecycle:
                       use_active_deployment=False) -> dict:
         if not use_active_deployment:
             active = self._load_active()
+            # Strict config validation happens before any deployment pointer
+            # change (DEP-06 fail-closed).
+            self.validate_configuration(options, require_ready=False)
             manifest = self.ensure_deployment_from_working_tree()
             active = self._load_active()
             if active.get("current", {}).get("deployment_id") != manifest.get("deployment_id"):
@@ -1832,6 +3228,8 @@ class Lifecycle:
             manifest = active.get("current")
             if not manifest or not self._deployment_dir(manifest):
                 raise LifecycleError("No active deployment snapshot is available")
+        self._validate_active_deployment(manifest)
+        self._validate_deployment_environment(manifest)
         self._check_control_unresolved_only(options)
         current_db_schema = self._current_database_schema()
         target_schema = manifest.get("schema_version")
@@ -1840,7 +3238,7 @@ class Lifecycle:
             raise LifecycleError(
                 f"Cannot start deployment supporting schema v{target_schema}: "
                 f"configured database is schema v{current_db_schema}")
-        self.preflight(options)
+        self.preflight(options, manifest=manifest)
         if self.systemd_available():
             self.ensure_systemd_unit(options)
             result = self._systemctl("start", SERVICE_NAME, timeout=30)
@@ -1850,18 +3248,20 @@ class Lifecycle:
                     + (result.stderr.strip() or result.stdout.strip()))
             try:
                 ready = self._wait_ready(options, manifest.get("deployment_id"))
-                self._verify_acquisition(options)
+                acquisition = self._verify_acquisition(options)
             except LifecycleError:
                 self._systemctl("stop", SERVICE_NAME, timeout=30)
                 raise
+            prune = self._prune_deployments()
             pid = self._inspect_running(options).get("pid")
             return {"started": True, "already_running": False,
                     "managed_by": "systemd", "pid": pid, "url": options.url,
-                    "deployment": manifest, "ready": ready}
+                    "deployment": manifest, "ready": ready,
+                    "acquisition": acquisition, "pruning": prune}
         process, log_path = self._launch_standalone(manifest, options)
         try:
             ready = self._wait_ready(options, manifest.get("deployment_id"))
-            self._verify_acquisition(options)
+            acquisition = self._verify_acquisition(options)
         except LifecycleError as exc:
             with contextlib.suppress(OSError):
                 os.kill(process.pid, signal.SIGTERM)
@@ -1872,9 +3272,11 @@ class Lifecycle:
                 tail = "\n".join(log_path.read_text(
                     encoding="utf-8", errors="replace").splitlines()[-8:])
             raise LifecycleError(f"{exc}" + (f"\nRecent log:\n{tail}" if tail else "")) from exc
+        prune = self._prune_deployments()
         return {"started": True, "already_running": False,
                 "managed_by": "standalone", "pid": process.pid,
-                "url": options.url, "deployment": manifest, "ready": ready}
+                "url": options.url, "deployment": manifest, "ready": ready,
+                "acquisition": acquisition, "pruning": prune}
 
     def _check_control_unresolved_only(self, options: ServiceOptions) -> None:
         disk = self._disk_control_state(options)
@@ -1886,6 +3288,96 @@ class Lifecycle:
             raise LifecycleError(
                 "Refusing to start: unresolved physical restoration is outstanding. "
                 + details)
+
+    # ------------------------------------------------------- permissions
+    def _default_private_paths(self, extra_paths=None) -> list[Path]:
+        paths: list[Path] = [self.config_path]
+        try:
+            database = self._config_database_path()
+        except LifecycleError:
+            database = None
+        ems_database = None
+        try:
+            raw = self._raw_config()
+            service = raw.get("service") if isinstance(raw, dict) else None
+            if isinstance(service, dict) and service.get("ems_config"):
+                ems_candidate = Path(os.path.expandvars(
+                    str(service["ems_config"]))).expanduser()
+                if not ems_candidate.is_absolute():
+                    ems_candidate = self.config_path.parent / ems_candidate
+                if ems_candidate.is_file():
+                    ems_data = tomllib.loads(
+                        ems_candidate.read_text(encoding="utf-8"))
+                    ems_name = ((ems_data.get("ems") or {}).get("database")
+                                if isinstance(ems_data.get("ems"), dict)
+                                else None)
+                    if ems_name:
+                        candidate = Path(os.path.expandvars(
+                            str(ems_name))).expanduser()
+                        if not candidate.is_absolute():
+                            candidate = ems_candidate.parent / candidate
+                        ems_database = candidate.resolve()
+        except (LifecycleError, OSError, ValueError):
+            pass
+        collected = private_paths_for_config(
+            self.config_path, state_dir=self.state_dir,
+            database=database, ems_database=ems_database)
+        paths.extend(collected)
+        if database is not None:
+            parent = database.parent
+            for name in ("ari-sofar-control-audit.sqlite",
+                         "ari-sofar-system-log.sqlite",
+                         "ari-sofar-ems.sqlite"):
+                base = str(parent / name)
+                for suffix in ("", "-wal", "-shm", "-journal"):
+                    candidate = Path(base + suffix)
+                    if candidate.exists():
+                        paths.append(candidate)
+            captures = parent / "control-recovery-snapshots"
+            if captures.is_dir():
+                paths.append(captures)
+                paths.extend(sorted(captures.rglob("*")))
+        for backup in sorted(self.config_path.parent.glob(
+                f"{self.config_path.name}.bak*")):
+            paths.append(backup)
+        log_file = self.env.get("ARI_SOFAR_LOG_FILE")
+        if log_file:
+            log_path = Path(os.path.expandvars(str(log_file))).expanduser()
+            paths.append(log_path)
+            for backup in sorted(log_path.parent.glob(log_path.name + ".*")):
+                paths.append(backup)
+        for item in extra_paths or ():
+            paths.append(Path(os.path.expandvars(str(item))).expanduser())
+        seen: set[str] = set()
+        result: list[Path] = []
+        for item in paths:
+            key = str(item)
+            if key not in seen:
+                seen.add(key)
+                result.append(item)
+        return result
+
+    def _permission_paths(self, paths=None) -> list[Path]:
+        if paths:
+            result: list[Path] = []
+            seen: set[str] = set()
+            for item in paths:
+                path = Path(os.path.expandvars(str(item))).expanduser()
+                key = str(path)
+                if key not in seen:
+                    seen.add(key)
+                    result.append(path)
+            return result
+        return self._default_private_paths()
+
+    def audit_permissions(self, paths=None) -> dict:
+        """Read-only owner-only permission audit of private paths."""
+        return audit_permissions(self._permission_paths(paths))
+
+    def remediate_permissions(self, paths=None, *, confirm: bool = False) -> dict:
+        """Tighten private paths only when explicitly confirmed."""
+        return remediate_permissions(
+            self._permission_paths(paths), confirm=bool(confirm))
 
     # --------------------------------------------------------------- commands
     def start(self) -> dict:
@@ -1912,7 +3404,20 @@ class Lifecycle:
         with self.operation_lock():
             self.initialize_config_files()
             options = self.service_options()
+            self.validate_configuration(options, require_ready=False)
             instance = self._inspect_running(options)
+            # Fail closed before stopping a running service if the configured
+            # database schema is unreadable/unknown/incompatible (DEP-06).
+            active_manifest = self._load_active().get("current")
+            current_db_schema = self._current_database_schema()
+            if active_manifest:
+                target_schema = active_manifest.get("schema_version")
+                if isinstance(target_schema, int) and current_db_schema is not None \
+                        and current_db_schema > target_schema:
+                    raise LifecycleError(
+                        f"Cannot restart deployment supporting schema "
+                        f"v{target_schema}: configured database is schema "
+                        f"v{current_db_schema}")
             if instance["running"]:
                 self._assert_safe_to_stop(options, instance)
                 self._stop_locked(options, instance)
@@ -1973,6 +3478,10 @@ class Lifecycle:
                     candidate and Path(candidate).exists())
             result.append(entry)
         return result
+
+    def _compatibility_matrix(self) -> dict:
+        from ari_sofar.compatibility import matrix
+        return matrix()
 
     def status(self) -> dict:
         options = self.service_options()
@@ -2052,6 +3561,7 @@ class Lifecycle:
             "active": tunnel_props.get("ActiveState") == "active",
             "state": tunnel_props.get("ActiveState") or "unavailable",
         }
+        automatic_startup_audit = self._automatic_startup_audit(options, enabled)
         gateways = [entry for entry in interfaces
                     if entry["transport"] == "remote_rtu"]
         application = running_application or {}
@@ -2088,6 +3598,7 @@ class Lifecycle:
                 "unit_present": self._unit_path().is_file(),
                 "configured": options.auto_start,
                 "configured_explicit": options.auto_start_explicit,
+                **automatic_startup_audit,
             },
             "revisions": {
                 "running": application.get("running_revision")
@@ -2106,7 +3617,14 @@ class Lifecycle:
             },
             "devices": devices,
             "active_interfaces": interfaces,
-            "gateway_and_tunnel": {"tunnel": tunnel, "gateways": gateways},
+            "gateway_and_tunnel": {
+                "tunnel": tunnel,
+                "tunnel_units": automatic_startup_audit["tunnel_units"],
+                "tunnel_unit_drift": automatic_startup_audit["tunnel_unit_drift"],
+                "gateways": gateways,
+            },
+            "deployments": self._deployments_summary(),
+            "compatibility": self._compatibility_matrix(),
             "control": control,
             "config_error": config_error,
             "config_path": str(self.config_path),
@@ -2202,6 +3720,17 @@ class Lifecycle:
         else:
             gateways_text = "none configured"
         lines.append(f"Tunnel/gateways: {tunnels} · {gateways_text}")
+        startup_warnings = startup.get("contradictions") or []
+        if startup.get("linger_required"):
+            linger = startup.get("linger") or {}
+            state = ("enabled" if linger.get("enabled") else
+                     "unknown" if not linger.get("checked") else "disabled")
+            lines.append(f"Systemd user linger: {state}")
+        for warning in startup_warnings:
+            lines.append(f"Startup warning: {warning}")
+        drift = payload.get("gateway_and_tunnel", {}).get("tunnel_unit_drift") or []
+        if drift:
+            lines.append("Tunnel unit drift: " + ", ".join(drift))
         return "\n".join(lines)
 
     # ------------------------------------------------------------------ update
@@ -2333,8 +3862,17 @@ class Lifecycle:
                 if disk["unresolved_restorations"]:
                     raise LifecycleError(
                         "Update refused: unresolved physical restoration is outstanding.")
-            self.preflight(options)
             active_before = self._load_active()
+            active_manifest = active_before.get("current")
+            preflight_manifest = None
+            if active_manifest:
+                try:
+                    self._validate_active_deployment(active_manifest)
+                    self._validate_deployment_environment(active_manifest)
+                    preflight_manifest = active_manifest
+                except LifecycleError:
+                    preflight_manifest = None
+            self.preflight(options, manifest=preflight_manifest)
             older_previous = active_before.get("previous")
             installed_revision = (active_before.get("current") or {}).get("revision")
             target = self._target_revision(selected_branch, fetch)
@@ -2356,9 +3894,36 @@ class Lifecycle:
                     "running": was_running,
                 }
             manifest = self.prepare_deployment_from_commit(target, selected_branch)
-            self.validate_deployment(manifest)
-            dependencies_updated = self.install_dependencies(
-                Path(manifest["deployment_dir"]) / "pyproject.toml")
+            try:
+                self.validate_deployment(manifest)
+                environment_preparation = self.prepare_deployment_environment(manifest)
+                if isinstance(environment_preparation, dict) and \
+                        isinstance(environment_preparation.get("environment"), dict):
+                    manifest["environment"] = dict(
+                        environment_preparation["environment"])
+                    _safe_json(
+                        Path(manifest["deployment_dir"]) / "release.json", manifest)
+                elif isinstance(environment_preparation, bool):
+                    # Compatibility with legacy synthetic test installers.
+                    dependencies_updated = bool(environment_preparation)
+                    if dependencies_updated:
+                        digest, requirements = _dependency_spec(
+                            Path(manifest["deployment_dir"]) / "pyproject.toml")
+                        try:
+                            self._build_dependency_marker(
+                                Path(manifest["deployment_dir"]) / "pyproject.toml",
+                                self.python_bin, digest, requirements)
+                        except LifecycleError:
+                            pass
+                else:
+                    raise LifecycleError(
+                        "Deployment dependency preparation returned an invalid result")
+                if isinstance(environment_preparation, dict):
+                    dependencies_updated = bool(environment_preparation.get("updated"))
+                self._validate_deployment_environment(manifest)
+            except BaseException:
+                self._remove_unreferenced_deployment(manifest)
+                raise
             # Re-check live session state immediately before stopping.
             if was_running:
                 latest_instance = self._inspect_running(options)
@@ -2403,6 +3968,7 @@ class Lifecycle:
                     rollback_note = "no previous deployment available for rollback"
                     if previous is None and active_before.get("current") is None:
                         self.active_path.unlink(missing_ok=True)
+                self._remove_unreferenced_deployment(manifest)
                 raise LifecycleError(
                     f"Update activation failed: {failure}. Recovery: {rollback_note}") from failure
             self._fast_forward_repository(target)
@@ -2419,11 +3985,14 @@ class Lifecycle:
                 "running": was_running,
                 "started_for_verification": not was_running,
                 "ready": started.get("ready") if isinstance(started, dict) else None,
+                "pruning": started.get("pruning") if isinstance(started, dict) else None,
+                "environment": manifest.get("environment"),
             }
         # unreachable
 
     def _rollback_locked(self, options: ServiceOptions) -> dict:
         self._git_clean()
+        self.validate_configuration(options, require_ready=False)
         active = self._load_active()
         previous = active.get("previous")
         if not previous or not self._deployment_dir(previous):
@@ -2432,6 +4001,8 @@ class Lifecycle:
             raise LifecycleError(
                 "Previous deployment is preserved but rollback is incompatible with "
                 "the current database schema")
+        self._validate_active_deployment(previous)
+        self._validate_deployment_environment(previous)
         instance = self._inspect_running(options)
         was_running = bool(instance["running"])
         if was_running:
@@ -2461,7 +4032,8 @@ class Lifecycle:
             raise LifecycleError(f"Rollback activation failed: {exc}") from exc
         return {"rolled_back": True, "deployment_id": previous.get("deployment_id"),
                 "revision": previous.get("revision"),
-                "running": was_running, "ready": started.get("ready")}
+                "running": was_running, "ready": started.get("ready"),
+                "pruning": started.get("pruning") if isinstance(started, dict) else None}
 
     # --------------------------------------------------------------- run entry
     def run(self) -> None:
@@ -2469,26 +4041,20 @@ class Lifecycle:
         options = self.service_options()
         active = self._load_active()
         manifest = active.get("current")
-        if not manifest or not self._deployment_dir(manifest):
-            raise LifecycleError(
-                "No active deployment snapshot. Run ./start-sofar-monitor.sh first.")
-        directory = Path(manifest["deployment_dir"])
+        self._validate_active_deployment(manifest)
+        launcher = self._ensure_launcher()
         if not self.python_bin.is_file():
             raise LifecycleError("Runtime interpreter is missing: " + str(self.python_bin))
-        env = dict(self.env)
-        env["PYTHONPATH"] = str(directory / "src") + (
-            os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
-        env["ARI_SOFAR_DEPLOYMENT_MANIFEST"] = str(directory / "release.json")
-        env["ARI_SOFAR_DEPLOYMENT_ROOT"] = str(directory)
-        env["ARI_SOFAR_STATE_DIR"] = str(self.state_dir)
-        command = [
-            str(self.python_bin), "-m", "ari_sofar.cli", "--config",
-            str(self.config_path), "serve",
-            "--host", options.host, "--port", str(options.port),
-        ]
+        env = self._launcher_env()
+        command = [str(self.python_bin), str(launcher["path"]),
+                   "--root", str(self.root), "--config", str(self.config_path),
+                   "--host", options.host, "--port", str(options.port)]
         if options.ems_config:
             command.extend(["--ems-config", options.ems_config])
-        os.chdir(self.root)
+        try:
+            os.chdir(self.state_dir)
+        except OSError:
+            pass
         os.execve(str(self.python_bin), command, env)
 
 
@@ -2531,6 +4097,11 @@ def _parser():
     tunnel_parser.add_argument("--local-port", type=int, default=18082)
     tunnel_parser.add_argument("--remote-port", type=int, default=18082)
     tunnel_parser.add_argument("--enable", action="store_true")
+    audit_parser = sub.add_parser("audit-permissions")
+    audit_parser.add_argument("--path", action="append", default=[])
+    remediation_parser = sub.add_parser("remediate-permissions")
+    remediation_parser.add_argument("--path", action="append", default=[])
+    remediation_parser.add_argument("--confirm", action="store_true")
     run_parser = sub.add_parser("run")
     run_parser.add_argument("--config")
     return parser
@@ -2659,6 +4230,13 @@ def main(argv=None) -> int:
                 ssh_identity=args.ssh_identity, local_port=args.local_port,
                 remote_port=args.remote_port, enable=args.enable)
             _print_result(command, result)
+        elif command == "audit-permissions":
+            result = lifecycle.audit_permissions(args.path or None)
+            print(json.dumps(result, indent=2, sort_keys=True))
+        elif command == "remediate-permissions":
+            result = lifecycle.remediate_permissions(
+                args.path or None, confirm=args.confirm)
+            print(json.dumps(result, indent=2, sort_keys=True))
         elif command == "run":
             if args.config:
                 lifecycle.config_path = Path(args.config).expanduser().resolve()

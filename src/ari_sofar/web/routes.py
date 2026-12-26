@@ -526,6 +526,12 @@ async def application_revision(request):
     return web.json_response(await asyncio.to_thread(application_info))
 
 
+async def compatibility(request):
+    """Machine-readable cross-host component compatibility matrix (DEP-10)."""
+    from ari_sofar.compatibility import matrix
+    return web.json_response(await asyncio.to_thread(matrix))
+
+
 async def _ari_snapshot_diagnostics(request, device):
     from .snapshot_views import (
         fetch_snapshot_for_device, snapshot_diagnostics_unavailable,
@@ -2250,6 +2256,7 @@ async def storage_retention(request):
 def register_routes(app):
     app.router.add_get("/api/v1/version", version)
     app.router.add_get("/api/v1/application", application_revision)
+    app.router.add_get("/api/v1/compatibility", compatibility)
     app.router.add_get("/api/v1/storage", storage)
     app.router.add_post("/api/v1/storage/retention", storage_retention)
     app.router.add_get("/api/v1/devices", devices)

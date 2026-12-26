@@ -33,6 +33,9 @@ from pathlib import Path
 import queue
 import re
 import sqlite3
+
+from ari_sofar.private_fs import (create_private_file, ensure_private_parent,
+                                 secure_sqlite_files)
 import threading
 import time
 from typing import Any, Callable, Iterable, Mapping
@@ -335,10 +338,13 @@ class SystemLogStore:
                 row_factory=sqlite3.Row, busy_timeout_ms=15000)
             return
         database = Path(path)
-        database.parent.mkdir(parents=True, exist_ok=True)
+        ensure_private_parent(database)
         new_database = (not database.exists() or
                         database.stat().st_size == 0)
+        if new_database:
+            create_private_file(database)
         self.db = sqlite3.connect(self.path, timeout=15, check_same_thread=False)
+        secure_sqlite_files(self.path)
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA busy_timeout=15000")
         if new_database:
@@ -348,6 +354,11 @@ class SystemLogStore:
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("PRAGMA wal_autocheckpoint=1000")
         self._initialize()
+        secure_sqlite_files(self.path)
+
+    def _commit(self):
+        self.db.commit()
+        secure_sqlite_files(self.path)
 
     def _initialize(self) -> None:
         self.db.executescript("""
@@ -402,7 +413,7 @@ class SystemLogStore:
         if row is None:
             self.db.execute("INSERT INTO system_log_schema_info VALUES (?)",
                             (SYSTEM_LOG_SCHEMA_VERSION,))
-            self.db.commit()
+            self._commit()
         elif int(row[0]) != SYSTEM_LOG_SCHEMA_VERSION:
             version = int(row[0])
             self.db.close()
@@ -413,6 +424,9 @@ class SystemLogStore:
             self.db.close()
         except sqlite3.Error:
             pass
+        finally:
+            if not self.read_only:
+                secure_sqlite_files(self.path)
 
     def append_event(self, event: Mapping[str, Any]) -> None:
         values = normalize_event(event)
@@ -442,7 +456,7 @@ class SystemLogStore:
              _safe_json(values.get("details")), int(values.get("occurrence_count", 1)),
              values.get("first_occurrence_utc"), values.get("last_occurrence_utc"),
              values.get("aggregation_key")))
-        self.db.commit()
+        self._commit()
 
     def update_aggregate(self, event_id: str, occurrence_count: int,
                          last_occurrence_utc: str, message: str,
@@ -460,7 +474,7 @@ class SystemLogStore:
                    last_occurrence_utc=?,message=?,metadata_json=? WHERE event_id=?""",
                 (int(occurrence_count), last_occurrence_utc,
                  redact_text(message), metadata_text, event_id))
-        self.db.commit()
+        self._commit()
         return bool(cursor.rowcount)
 
     def storage_bytes(self) -> dict[str, Any]:
@@ -481,7 +495,7 @@ class SystemLogStore:
             "error": None,
         }
         try:
-            self.db.commit()
+            self._commit()
         except sqlite3.Error:
             pass
         try:
@@ -520,7 +534,7 @@ class SystemLogStore:
             except sqlite3.Error:
                 pass
             try:
-                self.db.commit()
+                self._commit()
             except sqlite3.Error:
                 pass
         return info
@@ -547,7 +561,7 @@ class SystemLogStore:
                      WHERE timestamp_utc < ?
                      ORDER BY timestamp_utc ASC, seq ASC LIMIT ?)""",
                 (cutoff_utc, size))
-            self.db.commit()
+            self._commit()
             removed = int(cursor.rowcount or 0)
             if removed == 0:
                 break
@@ -635,7 +649,7 @@ class SystemLogStore:
                              SELECT seq FROM system_log_events
                              ORDER BY timestamp_utc ASC, seq ASC LIMIT ?)""",
                         (batch,))
-                    self.db.commit()
+                    self._commit()
                     removed = int(cursor.rowcount or 0)
                     remaining = max(0, remaining - removed)
                     result["size_pruned_events"] += removed

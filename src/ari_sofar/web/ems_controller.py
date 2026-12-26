@@ -26,6 +26,7 @@ from urllib.parse import quote, urlencode, urlparse
 from aiohttp import web
 
 from ..ems_controller.desired import DesiredConfigError, validate_desired_payload
+from ..compatibility import check_component_identity
 from ..devices import resolve_config_path
 from ..gateway.security import load_owner_only_token
 from ..transport.channel import is_loopback_host
@@ -253,6 +254,21 @@ class EmsControllerHttpClient:
                 str(parsed.get("message") or parsed.get("error")
                     or f"EMS controller HTTP {status}"),
                 category="controller_rejected", status=status)
+        expected_contract = None
+        if path == "/v1/status" or path.startswith("/v1/events"):
+            expected_contract = "ari_sofar_ems_controller_shadow_v1"
+        elif path == "/v1/configuration":
+            expected_contract = "ems_controller_configuration_v1"
+        if parsed.get("service_version") is not None or \
+                (expected_contract and parsed.get("contract") is not None):
+            check = check_component_identity(
+                "ems_controller", parsed,
+                expected_contract=expected_contract)
+            if not check.get("ok"):
+                raise EmsControllerProxyError(
+                    "; ".join(check.get("errors") or [
+                        "unsupported EMS controller service compatibility"]),
+                    category="incompatible_version")
         return parsed
 
     def close(self) -> None:

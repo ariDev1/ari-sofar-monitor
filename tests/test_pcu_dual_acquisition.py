@@ -263,7 +263,7 @@ def test_pcu_dual_disabled_by_default_and_config_example_is_comment_only(tmp_pat
     assert "# enabled = false" in block
     assert "\nenabled = true" not in block
     gateway_text = open("config.gateway.example.toml", encoding="utf-8").read()
-    assert '# pcu_telemetry_token_file = "/etc/ari-sofar-gateway/pcu_telemetry.token"' \
+    assert '# pcu_telemetry_token_file = "~/.config/ari-sofar-gateway/pcu_telemetry.token"' \
         in gateway_text
 
 

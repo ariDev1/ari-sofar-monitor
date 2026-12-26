@@ -13,6 +13,8 @@ import uuid
 from ari_sofar.control.models import EXECUTION_CLASSIFICATIONS
 from ari_sofar.ems.models import iso_now
 from ari_sofar.storage_support import open_sqlite_readonly
+from ari_sofar.private_fs import (create_private_file, ensure_private_parent,
+                                 secure_sqlite_files)
 
 CONTROL_AUDIT_SCHEMA_VERSION = 1
 _SECRET_KEYS = ("token", "secret", "password", "credential", "authorization_header",
@@ -82,13 +84,19 @@ class ControlAuditStore:
                 busy_timeout_ms=30000)
             self._lock = threading.RLock()
             return
-        if db_path.parent and not db_path.parent.exists():
-            db_path.parent.mkdir(parents=True, exist_ok=True)
+        ensure_private_parent(db_path)
+        create_private_file(db_path)
         self.db = sqlite3.connect(self.path, timeout=30, check_same_thread=False)
+        secure_sqlite_files(self.path)
         self.db.execute("PRAGMA busy_timeout=30000")
         self.db.execute("PRAGMA foreign_keys=ON")
         self._lock = threading.RLock()
         self._initialize()
+        secure_sqlite_files(self.path)
+
+    def _commit(self):
+        self.db.commit()
+        secure_sqlite_files(self.path)
 
     def _initialize(self):
         self.db.executescript("""
@@ -172,14 +180,18 @@ class ControlAuditStore:
         if row is None:
             self.db.execute("INSERT INTO control_audit_schema_info VALUES (?)",
                             (CONTROL_AUDIT_SCHEMA_VERSION,))
-            self.db.commit()
+            self._commit()
         elif row[0] != CONTROL_AUDIT_SCHEMA_VERSION:
             version = row[0]
             self.db.close()
             raise RuntimeError(f"Unsupported control audit schema version {version}")
 
     def close(self):
-        self.db.close()
+        try:
+            self.db.close()
+        finally:
+            if not self.read_only:
+                secure_sqlite_files(self.path)
 
     def begin_session(self, *, device_id: str, firmware: str | None,
                       operator: str | None,
@@ -200,7 +212,7 @@ class ControlAuditStore:
                VALUES(?,?,?,?,?,?,?,0)""",
             (session_id, started_at or iso_now(), device_id, firmware,
              operator, _canonical(auth), "in_progress"))
-        self.db.commit()
+        self._commit()
         return session_id
 
     def _last_hash(self, session_id: str) -> tuple[int, str]:
@@ -240,7 +252,7 @@ class ControlAuditStore:
                        VALUES(?,?,?,?,?,?,?)""",
                     (session_id, sequence, created_at, event_type,
                      _canonical(clean), previous_hash, entry_hash))
-                self.db.commit()
+                self._commit()
             except BaseException:
                 self.db.rollback()
                 raise
@@ -307,7 +319,7 @@ class ControlAuditStore:
              _canonical(parts["watchdog_events"]),
              _canonical(parts["abort_events"]),
              _canonical(parts["restoration_outcome"])))
-        self.db.commit()
+        self._commit()
         return int(cursor.lastrowid)
 
     def _physical_last_hash(self, session_id: str) -> tuple[int, str]:
@@ -348,7 +360,7 @@ class ControlAuditStore:
                        VALUES(?,?,?,?,?,?,?)""",
                     (session_id, sequence, created_at, event_type,
                      _canonical(clean), previous_hash, entry_hash))
-                self.db.commit()
+                self._commit()
             except BaseException:
                 self.db.rollback()
                 raise
@@ -400,7 +412,7 @@ class ControlAuditStore:
              _canonical(_redact(dict(electrical_after or {}))),
              _canonical(_redact(dict(restoration_outcome or {}))),
              1 if physical_transmission else 0, execution_classification))
-        self.db.commit()
+        self._commit()
         return int(cursor.lastrowid)
 
     def physical_commands(self, session_id: str) -> list[dict[str, Any]]:
@@ -457,7 +469,7 @@ class ControlAuditStore:
         self.db.execute(
             "UPDATE control_sessions SET status=?,finished_at=? WHERE session_id=?",
             (status, finished_at or iso_now(), session_id))
-        self.db.commit()
+        self._commit()
 
     def events(self, session_id: str) -> list[dict[str, Any]]:
         rows = self.db.execute(

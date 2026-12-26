@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import platform
 import shlex
 import shutil
 import sqlite3
@@ -162,14 +163,67 @@ class FakeLifecycle(Lifecycle):
             }
         raise LifecycleError(f"unexpected synthetic path {path}")
 
+    def _measure_environment(self, python_bin, pyproject_path):
+        from ari_sofar.lifecycle import (_exact_requirement_pins,
+                                         _lockfile_info, _normalize_dist_name,
+                                         _pyproject_document)
+        doc = _pyproject_document(pyproject_path)
+        project = doc.get("project") if isinstance(doc.get("project"), dict) else {}
+        _digest, requirements = _dependency_spec(pyproject_path)
+        _lock_path, lock_pins, _lock_digest = _lockfile_info(pyproject_path)
+        distributions = {}
+        if project.get("name"):
+            distributions[_normalize_dist_name(project["name"])] = str(
+                project.get("version"))
+        for name, version in _exact_requirement_pins(requirements).items():
+            distributions[name] = version
+        for name, version in lock_pins.items():
+            distributions.setdefault(name, version)
+        return {
+            "python_version": platform.python_version(),
+            "python_implementation": platform.python_implementation(),
+            "distributions": distributions,
+            "freeze": sorted(
+                f"{name}=={version}" for name, version in distributions.items()),
+        }
+
     def install_dependencies(self, pyproject_path):
         if self.dependencies_current(pyproject_path):
             return False
-        digest, _requirements = _dependency_spec(pyproject_path)
+        digest, requirements = _dependency_spec(pyproject_path)
         self.dependency_install_calls.append(digest)
-        _safe_json(self._dependencies_marker(), {
-            "spec_hash": digest, "recorded_at": "synthetic"})
+        self._build_dependency_marker(
+            pyproject_path, self.python_bin, digest, requirements)
         return True
+
+    def prepare_deployment_environment(self, manifest):
+        directory = Path(manifest["deployment_dir"])
+        pyproject = directory / "pyproject.toml"
+        digest, requirements = _dependency_spec(pyproject)
+        active = self._load_active()
+        current_env = ((active.get("current") or {}).get("environment")
+                       if isinstance(active.get("current"), dict) else None)
+        if not isinstance(current_env, dict):
+            current_env = {}
+        marker_path = (self.state_dir / "dependency-environments" /
+                       f"{digest}.json")
+        if current_env.get("spec_hash") == digest and current_env.get("marker") \
+                and Path(str(current_env["marker"])).is_file():
+            return {"updated": False, "environment": dict(current_env)}
+        updated = False
+        if not marker_path.is_file():
+            self.dependency_install_calls.append(digest)
+            self._build_dependency_marker(
+                pyproject, self.python_bin, digest, requirements, marker_path)
+            updated = True
+        environment = {
+            "python": str(self.python_bin),
+            "venv": str(self.python_bin.parent.parent),
+            "spec_hash": digest,
+            "marker": str(marker_path),
+            "transactional": True,
+        }
+        return {"updated": updated, "environment": environment}
 
     def _probe_gateway(self, address, port, timeout=0.25):
         self.gateway_probe_calls.append((address, port))
@@ -296,7 +350,14 @@ def test_start_stopped_and_already_running_is_idempotent(tmp_path, monkeypatch):
     assert first["url"].endswith(":18788/")
     unit = Path(lifecycle._unit_path()).read_text()
     assert "Managed by ari-sofar-monitor lifecycle" in unit
-    assert "ari_sofar.lifecycle" in unit and " run " in unit
+    assert str(lifecycle.launcher_path) in unit
+    assert "ari_sofar.lifecycle" not in unit
+    assert "UMask=0077" in unit
+    launcher = lifecycle.launcher_path
+    assert launcher.is_file() and stat.S_IMODE(launcher.stat().st_mode) == 0o700
+    manifest = first["deployment"]
+    assert manifest["launcher_sha256"] == hashlib.sha256(
+        launcher.read_bytes()).hexdigest()
     assert _systemctl_state(state_file)["active"] is True
 
     before = _systemctl_state(state_file)["actions"][:]
@@ -497,7 +558,8 @@ def test_version_consistent_running_update_preserves_previous_build(tmp_path, mo
     assert result["activated_revision"] == target
     assert result["installed_revision"] == old_manifest["revision"]
     assert result["was_running"] and result["running"]
-    assert result["dependencies_updated"] is False
+    # Version-only changes reinstall project metadata (DEP-04).
+    assert result["dependencies_updated"] is True
     assert result["previous_deployment"] == old_manifest["deployment_id"]
     active = lifecycle._load_active()
     new_manifest = active["current"]
@@ -601,15 +663,22 @@ def test_explicit_rollback_uses_preserved_previous_build_and_schema_guard(tmp_pa
 
 def test_private_configuration_credentials_database_and_snapshots_preserved(tmp_path, monkeypatch):
     work, remote, lifecycle, _state_file = _prepare_workstation(tmp_path, monkeypatch)
+    private_database = work / "ari-sofar.sqlite"
+    connection = sqlite3.connect(private_database)
+    connection.execute("CREATE TABLE schema_info(version INTEGER NOT NULL)")
+    connection.execute("INSERT INTO schema_info VALUES (9)")
+    connection.commit()
+    connection.close()
     private_files = {
         "config.toml": (work / "config.toml").read_bytes(),
         "config.ems.toml": b"[ems]\nenabled = false\n",
         "gateway.token": b"synthetic-private-command-token\n",
-        "ari-sofar.sqlite": b"not copied into deployment",
+        "ari-sofar.sqlite": private_database.read_bytes(),
     }
     for name, content in private_files.items():
         path = work / name
-        path.write_bytes(content)
+        if name != "ari-sofar.sqlite":
+            path.write_bytes(content)
     snapshot_dir = work / "control-recovery-snapshots"
     snapshot_dir.mkdir()
     snapshot = snapshot_dir / "private-capture.json"
@@ -643,15 +712,15 @@ def test_dependencies_only_installed_when_requirement_spec_changes(tmp_path, mon
     target_same = _push_change(remote, tmp_path, version="1.0.5",
                                frontend_marker="frontend-v5")
     result = lifecycle.update(branch=BRANCH)
-    assert result["dependencies_updated"] is False
-    assert lifecycle.dependency_install_calls == []
+    assert result["dependencies_updated"] is True
+    assert len(lifecycle.dependency_install_calls) == 1
     target_changed = _push_change(
         remote, tmp_path, version="1.0.6", frontend_marker="frontend-v6",
         dependencies='["aiohttp==3.14.3", "example-pin==1.2.3"]')
     result = lifecycle.update(branch=BRANCH)
     assert result["activated_revision"] == target_changed
     assert result["dependencies_updated"] is True
-    assert len(lifecycle.dependency_install_calls) == 1
+    assert len(lifecycle.dependency_install_calls) == 2
 
 
 def test_live_control_response_format_is_detected(tmp_path, monkeypatch):
@@ -726,15 +795,13 @@ def test_run_executes_snapshot_code_and_frontend_revision(tmp_path, monkeypatch)
     monkeypatch.setattr(lifecycle_module.os, "chdir", lambda _path: None)
     with pytest.raises(SystemExit):
         lifecycle.run()
-    assert captured["argv"][:3] == [str(lifecycle.python_bin), "-m", "ari_sofar.cli"]
-    assert "serve" in captured["argv"]
-    assert captured["env"]["PYTHONPATH"].startswith(
-        str(Path(manifest["deployment_dir"]) / "src"))
-    assert captured["env"]["ARI_SOFAR_DEPLOYMENT_MANIFEST"] == str(
-        Path(manifest["deployment_dir"]) / "release.json")
-    assert captured["env"]["ARI_SOFAR_DEPLOYMENT_ROOT"] == str(
-        Path(manifest["deployment_dir"]))
-    assert Path(captured["env"]["ARI_SOFAR_DEPLOYMENT_MANIFEST"]).is_file()
+    assert captured["argv"][:2] == [
+        str(lifecycle.python_bin), str(lifecycle.launcher_path)]
+    assert "--config" in captured["argv"]
+    assert "PYTHONPATH" not in captured["env"]
+    assert captured["env"]["ARI_SOFAR_STATE_DIR"] == str(lifecycle.state_dir)
+    assert manifest["launcher_sha256"] == hashlib.sha256(
+        lifecycle.launcher_path.read_bytes()).hexdigest()
 
     # Catalogue assets under registers/ resolve from the active deployment
     # snapshot, not from a working tree that may already contain new files.

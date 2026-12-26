@@ -1659,6 +1659,8 @@ class ShadowController:
             before_sequence=before_sequence, newest_first=newest_first)
         return {
             "contract": CONTROLLER_CONTRACT,
+            "service": SERVICE_NAME,
+            "service_version": VERSION,
             "shadow_only": True,
             "count": len(rows),
             "events": rows,

@@ -16,6 +16,8 @@ from typing import Any, Mapping
 import zlib
 
 from ..storage_support import open_sqlite_readonly
+from ..private_fs import (create_private_file, ensure_private_parent,
+                          secure_sqlite_files)
 from .models import (MeasurementFrame, SimulationResult, ValidatedDecision,
                      iso_now, parse_timestamp)
 
@@ -204,13 +206,19 @@ class EmsResearchStore:
                 raise RuntimeError(
                     f"Unsupported EMS research database schema version {version}")
             return
-        if db_path.parent and not db_path.parent.exists():
-            db_path.parent.mkdir(parents=True, exist_ok=True)
+        ensure_private_parent(db_path)
+        create_private_file(db_path)
         self.db = sqlite3.connect(self.path, timeout=30, check_same_thread=False)
+        secure_sqlite_files(self.path)
         self.db.execute("PRAGMA busy_timeout=30000")
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("PRAGMA foreign_keys=ON")
         self._initialize()
+        secure_sqlite_files(self.path)
+
+    def _commit(self):
+        self.db.commit()
+        secure_sqlite_files(self.path)
 
     def _initialize(self):
         self.db.executescript("""
@@ -322,14 +330,18 @@ class EmsResearchStore:
         if row is None:
             self.db.execute("INSERT INTO ems_schema_info VALUES (?)",
                             (EMS_SCHEMA_VERSION,))
-            self.db.commit()
+            self._commit()
         elif row[0] != EMS_SCHEMA_VERSION:
             self.db.close()
             raise RuntimeError(
                 f"Unsupported EMS research database schema version {row[0]}")
 
     def close(self):
-        self.db.close()
+        try:
+            self.db.close()
+        finally:
+            if not self.readonly:
+                secure_sqlite_files(self.path)
 
     def _effective_active_session_ids(self, active_session_ids: Any = None) -> set[str]:
         active = {str(item) for item in (active_session_ids or ()) if item}
@@ -368,7 +380,7 @@ class EmsResearchStore:
                            VALUES(?,?,?,?)""",
                         (session_id, device["device_id"], device.get("device_name",
                          device["device_id"]), _json(device.get("identity") or {})))
-                self.db.commit()
+                self._commit()
             except sqlite3.IntegrityError as exc:
                 self.db.rollback()
                 raise ValueError(f"EMS session {session_id!r} already exists") from exc
@@ -390,7 +402,7 @@ class EmsResearchStore:
             (status, ended_at or iso_now(),
              _json(summary) if summary is not None else None,
              computational_ms, session_id))
-        self.db.commit()
+        self._commit()
         unregister_active_session(self.path, session_id)
 
     def session(self, session_id: str) -> dict[str, Any] | None:
@@ -439,7 +451,7 @@ class EmsResearchStore:
              frame.reference_time, frame.generated_at,
              frame.validation.status if frame.validation else None,
              _json(frame.to_dict(include_measurements=True)), computational_ms))
-        self.db.commit()
+        self._commit()
         return int(cursor.lastrowid)
 
     def add_decision(self, session_id: str, frame_id: int,
@@ -487,7 +499,7 @@ class EmsResearchStore:
                  int(simulation.command_simulation_only),
                  int(simulation.physical_transmission),
                  simulation.plant_model, created_at or iso_now()))
-        self.db.commit()
+        self._commit()
         return decision_id
 
     def add_annotation(self, *, device_id: str, label: str, start_at: str,
@@ -503,7 +515,7 @@ class EmsResearchStore:
             """INSERT INTO ems_annotations(session_id,device_id,label,start_at,
                end_at,notes,created_at) VALUES(?,?,?,?,?,?,?)""",
             (session_id, device_id, label, start_at, end_at, notes, iso_now()))
-        self.db.commit()
+        self._commit()
         return int(cursor.lastrowid)
 
     def annotations(self, device_id: str | None = None,
@@ -797,7 +809,7 @@ class EmsResearchStore:
                start_at,end_at,report_json,created_at) VALUES(?,?,?,?,?,?,?)""",
             (session_id, device_a, device_b, start_at, end_at, _json(report),
              iso_now()))
-        self.db.commit()
+        self._commit()
         return int(cursor.lastrowid)
 
     def comparisons(self, limit: int = 20) -> list[dict[str, Any]]:
@@ -861,7 +873,7 @@ class EmsResearchStore:
                     interrupted += 1
                     _remove_stale_session_lock(self.path, session_id)
             if interrupted:
-                self.db.commit()
+                self._commit()
             return {"sessions_interrupted": interrupted}
 
     def _prune_active_session_frames(self, active_ids: list[str], cutoff: str,
@@ -982,7 +994,7 @@ class EmsResearchStore:
                     "DELETE FROM ems_sessions WHERE session_id=?",
                     (session_id,))
                 deleted += max(0, int(cursor.rowcount))
-            self.db.commit()
+            self._commit()
             return {"sessions_deleted": deleted, "sessions_preserved": preserved,
                     "annotations_deleted": 0, "annotations_preserved":
                         self.db.execute(

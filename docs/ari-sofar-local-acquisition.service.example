@@ -1,7 +1,16 @@
-# Sanitized example only. Do not install during development.
+# Sanitized systemd USER unit example only. Do not install during development.
 # Local read-only ARI acquisition owner (Option D): single local gateway reader
-# supplying controller and optional workstation monitor snapshots.  No serial
+# supplying controller and optional workstation monitor snapshots. No serial
 # device access, command credential or write capability.
+# Install as a per-user unit:
+#   install -m 0644 docs/ari-sofar-local-acquisition.service.example \
+#     ~/.config/systemd/user/ari-sofar-local-acquisition.service
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now ari-sofar-local-acquisition.service
+# Copy config.local-acquisition.example.toml to
+# ~/.config/ari-sofar-monitor/config.local-acquisition.toml (or adjust --config
+# below), provision owner-only tokens, and adjust ~/ari-sofar-monitor if the
+# checkout lives elsewhere. %h expands to the service user's home directory.
 [Unit]
 Description=ARI SOFAR Local Acquisition Owner (read-only)
 After=network.target ari-sofar-gateway.service
@@ -9,10 +18,14 @@ Wants=ari-sofar-gateway.service
 
 [Service]
 Type=simple
-User=ari-acquisition
-Group=ari-acquisition
-ExecStartPre=/opt/ari-sofar/.venv/bin/ari-sofar-local-acquisition --config /etc/ari-sofar-local-acquisition/config.toml --check
-ExecStart=/opt/ari-sofar/.venv/bin/ari-sofar-local-acquisition --config /etc/ari-sofar-local-acquisition/config.toml
+UMask=0077
+# State directory matches config.local-acquisition.example.toml
+# state_dir = "~/.local/state/ari-sofar-local-acquisition".
+StateDirectory=ari-sofar-local-acquisition
+StateDirectoryMode=0700
+ReadWritePaths=%h/.local/state/ari-sofar-local-acquisition
+ExecStartPre=%h/ari-sofar-monitor/.venv/bin/ari-sofar-local-acquisition --config %h/.config/ari-sofar-monitor/config.local-acquisition.toml --check
+ExecStart=%h/ari-sofar-monitor/.venv/bin/ari-sofar-local-acquisition --config %h/.config/ari-sofar-monitor/config.local-acquisition.toml
 Restart=on-failure
 RestartSec=5
 TimeoutStopSec=15
@@ -24,8 +37,7 @@ ProtectKernelTunables=yes
 ProtectKernelModules=yes
 ProtectControlGroups=yes
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
-ReadWritePaths=/var/lib/ari-sofar-local-acquisition
-StateDirectory=ari-sofar-local-acquisition
+# Never set ProtectHome=yes: config/token/state paths are under %h.
 
 [Install]
-WantedBy=multi-user.target
+WantedBy=default.target

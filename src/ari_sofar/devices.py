@@ -631,10 +631,72 @@ def update_retention_setting(path: str | Path, hours: int | None) -> None:
             temporary.unlink()
 
 
+
+MAIN_CONFIG_KEYS = frozenset({
+    "database", "catalogue", "retention_hours", "system_log_max_size_mb",
+    "shared_snapshot_persist_history", "meter_database", "meter_registry",
+    "service", "ems_controller", "devices",
+})
+SERVICE_CONFIG_KEYS = frozenset({
+    "host", "port", "auto_start", "ems_config", "branch", "tunnel_unit",
+})
+
+
+def validate_service_table(service) -> dict:
+    """Validate the optional [service] table strictly (unknown keys rejected)."""
+    if service is None:
+        return {}
+    if not isinstance(service, dict):
+        raise ValueError("[service] must be a TOML table")
+    unknown = sorted(set(service) - SERVICE_CONFIG_KEYS)
+    if unknown:
+        raise ValueError("[service] unsupported field(s): " + ", ".join(unknown))
+    if "host" in service:
+        _nonempty_string(service["host"], "service.host")
+    if "port" in service:
+        value = service["port"]
+        if isinstance(value, bool) or not isinstance(value, int) or \
+                not 1 <= value <= 65535:
+            raise ValueError("service.port must be an integer 1..65535")
+    if "auto_start" in service:
+        _boolean(service["auto_start"], "service.auto_start")
+    for key in ("ems_config", "branch"):
+        if key in service:
+            _nonempty_string(service[key], f"service.{key}")
+    if "tunnel_unit" in service:
+        value = service["tunnel_unit"]
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError("service.tunnel_unit must be a non-empty string")
+        value = value.strip()
+        if not value.endswith(".service") or "/" in value or "\\" in value:
+            raise ValueError(
+                "service.tunnel_unit must be a systemd service unit basename")
+    return service
+
+
+def validate_main_config_keys(data: dict) -> None:
+    """Reject unknown top-level keys and wrong types fail-closed (DEP-06)."""
+    unknown = sorted(set(data) - MAIN_CONFIG_KEYS)
+    if unknown:
+        raise ValueError(
+            "Unknown configuration key(s): " + ", ".join(unknown) +
+            ". Supported top-level keys: " +
+            ", ".join(sorted(MAIN_CONFIG_KEYS)))
+    if "service" in data:
+        validate_service_table(data.get("service"))
+    if "ems_controller" in data:
+        value = data.get("ems_controller")
+        if not isinstance(value, dict):
+            raise ValueError("[ems_controller] must be a TOML table")
+
+
 def load_settings(path: str | Path) -> Settings:
     config_path = Path(path).expanduser().resolve()
     with config_path.open("rb") as stream:
         data = tomllib.load(stream)
+    if not isinstance(data, dict):
+        raise ValueError("Configuration must be a TOML table")
+    validate_main_config_keys(data)
     if not isinstance(data.get("devices", []), list):
         raise ValueError("Invalid global devices configuration")
     database_raw = data.get("database", "ari-sofar.sqlite")

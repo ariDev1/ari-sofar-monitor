@@ -25,6 +25,8 @@ from typing import Any, Callable, Iterable, Mapping
 from ..storage_support import (
     ReadOnlySqliteUnavailable, open_sqlite_readonly,
 )
+from ..private_fs import (ensure_private_dir, ensure_private_parent,
+                          secure_sqlite_files)
 from ..energy_accounting import (
     CHANNEL_ENERGY_COUNTERS, DIRECTIONAL_DEFINITION, INTERVAL_SEMANTICS,
     SOURCE_CONVENTIONS, directional_metadata, segment_directional_energy_wh,
@@ -1774,19 +1776,14 @@ class SummaryStore:
         self.day_retention_days = int(day_retention_days)
         self._lock = threading.RLock()
         self._last_error: str | None = None
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            os.chmod(self.path.parent, 0o700)
-        except OSError:
-            pass
+        ensure_private_parent(self.path)
+        ensure_private_dir(self.path.parent)
         self.db = sqlite3.connect(str(self.path), timeout=5.0,
                                   check_same_thread=False)
         self.db.row_factory = sqlite3.Row
-        try:
-            os.chmod(self.path, 0o600)
-        except OSError:
-            pass
+        secure_sqlite_files(self.path)
         self._init_schema()
+        secure_sqlite_files(self.path)
 
     def _init_schema(self) -> None:
         with self._lock:
@@ -2538,10 +2535,12 @@ class SummaryStore:
                 self.db.commit()
             except sqlite3.Error:
                 pass
+            secure_sqlite_files(self.path)
             try:
                 self.db.close()
             except sqlite3.Error:
                 pass
+            secure_sqlite_files(self.path)
 
 
 class SessionManager:

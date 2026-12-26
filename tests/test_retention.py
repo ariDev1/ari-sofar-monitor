@@ -239,8 +239,8 @@ def test_config_policy_confirmation_persistence_and_clock_guard(tmp_path):
     config = tmp_path / "config.toml"
     config.write_text("""database = "retention.sqlite"
 # keep this comment
-[site]
-name = "local"
+[ems_controller]
+enabled = false
 """)
     assert parse_retention_hours(24) == 24
     assert parse_retention_hours("unlimited") is None

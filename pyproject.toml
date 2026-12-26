@@ -50,6 +50,8 @@ where = ["src"]
     "docs/ari-sofar-local-acquisition.service.example",
     "docs/ari-sofar-controller-tunnel.service.example",
     "docs/ari-sofar-snapshot-tunnel.service.example",
+    "docs/ari-sofar-backup.service.example",
+    "docs/ari-sofar-backup.timer.example",
 ]
 
 [tool.pytest.ini_options]

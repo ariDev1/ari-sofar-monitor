@@ -1,0 +1,58 @@
+# Sanitized systemd USER unit example only. Do not install or enable without
+# separate explicit operator authorization. This example does not create a
+# production backup, modify databases, publish secrets or grant physical
+# control authority.
+#
+# Operator preparation (manual, authorized):
+#   1. Provision an independent/off-site backup destination (not the source
+#      filesystem/workspace/Git repository) with sufficient capacity for the
+#      complete host profile plus reserve.
+#   2. Create an owner-only (0700) wrapper script at the placeholder path
+#      below, for example ~/.local/bin/ari-sofar-backup-once, that calls:
+#        %h/ari-sofar-monitor/.venv/bin/python -m ari_sofar.recovery \
+#          backup-set --destination /placeholder/external/ari-sofar-backup/<new-set> \
+#          --profile workstation_viewer \
+#          --source measurement_db=/placeholder/ari-sofar.sqlite \
+#          --source ems_research_db=/placeholder/ari-sofar-ems.sqlite \
+#          --source control_audit_db=/placeholder/ari-sofar-control-audit.sqlite \
+#          --source system_log_db=/placeholder/ari-sofar-system-log.sqlite \
+#          ...explicit sources for every required profile role...
+#      Never put token/credential values in this unit or script arguments; pass
+#      owner-only file paths only. The wrapper should choose a new destination
+#      path each run and must never overwrite/delete an existing backup.
+#   3. Prefer a restore rehearsal/verification on independent storage before
+#      treating any produced set as a verified complete recovery backup.
+#
+# Install only after operator approval:
+#   install -m 0644 docs/ari-sofar-backup.service.example \
+#     ~/.config/systemd/user/ari-sofar-backup.service
+#   install -m 0644 docs/ari-sofar-backup.timer.example \
+#     ~/.config/systemd/user/ari-sofar-backup.timer
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now ari-sofar-backup.timer
+[Unit]
+Description=ARI SOFAR Complete Backup Set (operator-authorized, placeholder)
+# Avoid racing with active maintenance; this unit remains oneshot and does not
+# stop or restart production services itself.
+After=local-fs.target
+
+[Service]
+Type=oneshot
+UMask=0077
+# Placeholder wrapper must contain the explicit per-host source list and
+# unique new destination path. Replace before enabling.
+ExecStart=%h/.local/bin/ari-sofar-backup-once
+TimeoutStartSec=6h
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+# Never set ProtectHome=yes: private config/state sources live under %h.
+# Read/write access is limited to the explicitly mounted independent backup
+# destination and the wrapper; adjust placeholder paths only after review.
+ReadWritePaths=/placeholder/external/ari-sofar-backup
