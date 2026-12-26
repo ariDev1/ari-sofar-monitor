@@ -160,11 +160,17 @@ def _dual_config(tmp_path: Path, **overrides):
     pcu1 = overrides.pop("pcu1_interval_s", 30.0)
     pcu2 = overrides.pop("pcu2_interval_s", 60.0)
     energy_gap = overrides.pop("energy_max_gap_s", 90.0)
+    trial_duration = overrides.pop("trial_duration_s", 0.0)
+    max_transactions = overrides.pop("max_selector_transactions", 0)
+    max_writes = overrides.pop("max_selector_writes", 0)
+    trial_state = overrides.pop("trial_state_file", None)
     path = _write_local_config(tmp_path, **overrides)
     journal = tmp_path / "pcu-dual-restoration.json"
     token = tmp_path / "pcu_telemetry.token"
     token.write_text("auto-selector-token")
     token.chmod(0o600)
+    trial_line = (f'trial_state_file = "{trial_state}"\n'
+                  if trial_state is not None else "")
     with path.open("a", encoding="utf-8") as handle:
         handle.write(f"""
 [pcu_dual]
@@ -174,7 +180,10 @@ pcu2_interval_s = {pcu2}
 energy_max_gap_s = {energy_gap}
 max_consecutive_failures = 3
 max_backoff_s = 300.0
-journal_file = "{journal}"
+trial_duration_s = {trial_duration}
+max_selector_transactions = {max_transactions}
+max_selector_writes = {max_writes}
+{trial_line}journal_file = "{journal}"
 command_token_file = "{token}"
 """)
     return load_local_acquisition_config(path)
@@ -961,6 +970,9 @@ def test_production_config_matches_reviewed_schedule_defaults():
     assert example.pcu_dual.enabled is False
     assert example.pcu_dual.energy_max_gap_s == 90.0
     assert example.pcu_dual.max_actions_per_cycle == 3
+    assert example.pcu_dual.trial_duration_s == 0.0
+    assert example.pcu_dual.max_selector_transactions == 0
+    assert example.pcu_dual.max_selector_writes == 0
 
 
 def test_pcu_dual_production_schedule_with_observed_latencies_keeps_priority(
@@ -1088,5 +1100,82 @@ def test_pcu_dual_production_schedule_with_observed_latencies_keeps_priority(
         # is the snapshot API blocking upper bound and stays below poll/API limits.
         assert max_duration < 1.0
         assert max_duration < 4.0
+    finally:
+        owner.close()
+
+
+def test_pcu_dual_bounded_trial_enforces_local_limits_and_does_not_repeat(tmp_path):
+    owner, transport, authority, clock = _dual_owner(
+        tmp_path, pcu1_interval_s=10.0, pcu2_interval_s=10.0,
+        trial_duration_s=900.0, max_selector_transactions=2,
+        max_selector_writes=4)
+    try:
+        snapshot = _advance(owner, clock, 60.0)
+        # Two bounded selector transactions, each with exact target/restore.
+        assert authority.calls == [2, 1, 2, 1]
+        assert transport.selector == 1
+        trial = snapshot["pcu_dual"]["trial"]
+        assert trial["bounded"] is True
+        assert trial["status"] == "completed"
+        assert trial["stopped_reason"] == "max_selector_transactions_reached"
+        assert trial["transactions_started"] == 2
+        assert trial["transactions_completed"] == 2
+        assert trial["physical_selector_writes"] == 4
+        assert trial["restoration_reserved"] is False
+        state_path = Path(owner.config.pcu_dual.trial_state_file)
+        assert state_path.is_file()
+        assert state_path.stat().st_mode & 0o077 == 0
+        written = authority.calls[:]
+        # No automatic extension or further switching while running.
+        _advance(owner, clock, 120.0)
+        assert authority.calls == written
+        assert transport.selector == 1
+        # Restart with the same completed ledger cannot repeat the trial.
+        restarted_authority = FakeSelectorAuthority(transport)
+        restarted = LocalAcquisitionOwner(
+            owner.config, transport=transport, clock=clock.monotonic,
+            wall_clock=clock.wall, pcu_selector_authority=restarted_authority)
+        try:
+            restarted_snapshot = _advance(restarted, clock, 120.0)
+            assert restarted_authority.calls == []
+            assert restarted_snapshot["pcu_dual"]["trial"]["status"] == "completed"
+            assert restarted_snapshot["pcu_dual"]["trial"]["stopped_reason"] == \
+                "max_selector_transactions_reached"
+        finally:
+            restarted.close()
+    finally:
+        owner.close()
+    # Local config validation requires restoration-write reservation capacity.
+    with pytest.raises(ValueError, match="reserve 2 writes"):
+        _dual_config(tmp_path / "bad", trial_duration_s=900.0,
+                     max_selector_transactions=2, max_selector_writes=3)
+
+
+def test_pcu_dual_bounded_trial_expires_locally_and_preserves_restoration(tmp_path):
+    owner, transport, authority, clock = _dual_owner(
+        tmp_path, pcu1_interval_s=5.0, pcu2_interval_s=5.0,
+        trial_duration_s=7.0, max_selector_transactions=15,
+        max_selector_writes=30)
+    try:
+        # Run to expiry; any transaction already past target write must still
+        # restore selector 1 even after the trial deadline.
+        deadline = clock.now + 30.0
+        snapshot = None
+        while clock.now < deadline:
+            snapshot = _advance(owner, clock, 1.0)
+            if snapshot["pcu_dual"]["trial"]["status"] == "expired" and \
+                    owner._pcu_dual._phase == "idle":
+                break
+        assert snapshot is not None
+        assert snapshot["pcu_dual"]["trial"]["status"] == "expired"
+        assert snapshot["pcu_dual"]["trial"]["stopped_reason"] == "trial_expired"
+        assert transport.selector == 1
+        assert authority.calls == [2, 1] * (len(authority.calls) // 2)
+        written = len(authority.calls)
+        assert written <= 30
+        _advance(owner, clock, 60.0)
+        assert len(authority.calls) == written
+        assert transport.selector == 1
+        assert snapshot["pcu_dual"]["restoration"]["required"] is False
     finally:
         owner.close()

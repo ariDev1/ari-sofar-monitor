@@ -15,7 +15,7 @@ PCU 1 serial identity are verified.
 """
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import math
@@ -38,6 +38,7 @@ from .pcu_investigation import (
 
 PCU_DUAL_CONTRACT = "ari_sofar_pcu_dual_acquisition_v1"
 PCU_DUAL_JOURNAL_CONTRACT = "ari_sofar_pcu_dual_restoration_journal_v1"
+PCU_DUAL_TRIAL_SCHEMA = "ari_sofar_pcu_dual_trial_v1"
 DEFAULT_PCU1_INTERVAL_S = 30.0
 DEFAULT_PCU2_INTERVAL_S = 60.0
 DEFAULT_ENERGY_MAX_GAP_S = 65.0
@@ -340,6 +341,72 @@ class PcuDualRestorationJournal:
             return self._save(record)
 
 
+class PcuDualTrialLedger:
+    """Durable local trial limits/counters for one bounded PCU trial."""
+
+    def __init__(self, path: str | Path,
+                 wall_clock=lambda: datetime.now(timezone.utc)):
+        self.path = Path(path).expanduser()
+        self.wall_clock = wall_clock
+        self._lock = threading.RLock()
+
+    @staticmethod
+    def _checksum(record: Mapping[str, Any]) -> str:
+        payload = {key: value for key, value in record.items()
+                   if key != "sha256"}
+        encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+    def load(self) -> dict[str, Any] | None:
+        with self._lock:
+            if not self.path.exists():
+                return None
+            try:
+                raw = self.path.read_text(encoding="utf-8")
+                record = json.loads(raw)
+            except (OSError, UnicodeDecodeError, ValueError) as exc:
+                raise ValueError(
+                    f"PCU dual trial ledger unreadable: {exc}") from exc
+            if not isinstance(record, dict) or \
+                    record.get("schema") != PCU_DUAL_TRIAL_SCHEMA or \
+                    record.get("sha256") != self._checksum(record):
+                raise ValueError(
+                    "PCU dual trial ledger checksum/integrity failed")
+            return record
+
+    def save(self, record: Mapping[str, Any]) -> dict[str, Any]:
+        with self._lock:
+            body = dict(record)
+            body["schema"] = PCU_DUAL_TRIAL_SCHEMA
+            body["updated_at"] = _iso(_utc(self.wall_clock()))
+            body["sha256"] = self._checksum(body)
+            self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            try:
+                self.path.parent.chmod(0o700)
+            except OSError:
+                pass
+            data = json.dumps(body, indent=2, sort_keys=True) + "\n"
+            tmp = self.path.with_name(
+                self.path.name + f".tmp-{os.getpid()}-{threading.get_ident()}")
+            fd = os.open(tmp, os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o600)
+            try:
+                os.write(fd, data.encode("utf-8"))
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            os.replace(tmp, self.path)
+            try:
+                os.chmod(self.path, 0o600)
+                dir_fd = os.open(self.path.parent, os.O_RDONLY)
+                try:
+                    os.fsync(dir_fd)
+                finally:
+                    os.close(dir_fd)
+            except OSError:
+                pass
+            return body
+
+
 class PcuDualScheduler:
     """One-action-per-cycle automatic PCU 1 / PCU 2 state machine."""
 
@@ -416,7 +483,222 @@ class PcuDualScheduler:
         self._next_recover_due_mono = 0.0
         self._recover_read_failures = 0
         self._recover_write_failures = 0
+        self.trial: dict[str, Any] | None = None
+        self.trial_ledger: PcuDualTrialLedger | None = None
         self._load_initial_journal()
+        self._init_trial()
+
+    def _trial_bounded(self) -> bool:
+        return bool(
+            float(self.config.trial_duration_s or 0) > 0 or
+            int(self.config.max_selector_transactions or 0) > 0 or
+            int(self.config.max_selector_writes or 0) > 0)
+
+    def _init_trial(self) -> None:
+        if not self._trial_bounded():
+            return
+        self.trial_ledger = PcuDualTrialLedger(
+            self.config.trial_state_file, wall_clock=self.wall_clock)
+        try:
+            record = self.trial_ledger.load()
+        except ValueError as exc:
+            self._blocked_reason = "trial_state_invalid"
+            self.trial = {"status": "invalid", "error": str(exc)}
+            return
+        if record is None:
+            now = _utc(self.wall_clock())
+            duration = float(self.config.trial_duration_s or 0)
+            expires = (now + timedelta(seconds=duration)
+                       if duration > 0 else None)
+            record = {
+                "schema": PCU_DUAL_TRIAL_SCHEMA,
+                "status": "active",
+                "started_at": _iso(now),
+                "expires_at": _iso(expires) if expires else None,
+                "trial_duration_s": duration,
+                "max_selector_transactions": int(
+                    self.config.max_selector_transactions or 0),
+                "max_selector_writes": int(
+                    self.config.max_selector_writes or 0),
+                "transactions_started": 0,
+                "transactions_completed": 0,
+                "physical_selector_writes": 0,
+                "acknowledged_writes": 0,
+                "restoration_reserved": False,
+                "stopped_reason": None,
+                "last_error": None,
+            }
+            try:
+                record = self.trial_ledger.save(record)
+            except OSError as exc:
+                self._blocked_reason = "trial_state_persist_failed"
+                self.trial = {"status": "invalid", "error": str(exc)}
+                return
+        else:
+            if (float(record.get("trial_duration_s") or 0) !=
+                    float(self.config.trial_duration_s or 0) or
+                    int(record.get("max_selector_transactions") or 0) !=
+                    int(self.config.max_selector_transactions or 0) or
+                    int(record.get("max_selector_writes") or 0) !=
+                    int(self.config.max_selector_writes or 0)):
+                self._blocked_reason = "trial_state_mismatch"
+                self.trial = dict(record)
+                return
+        self.trial = dict(record)
+
+    def _trial_update(self, mutate) -> dict[str, Any] | None:
+        if self.trial_ledger is None or self.trial is None:
+            return None
+        record = dict(self.trial)
+        mutate(record)
+        try:
+            saved = self.trial_ledger.save(record)
+        except OSError as exc:
+            self._blocked_reason = "trial_state_persist_failed"
+            self.trial["last_error"] = str(exc)
+            return None
+        self.trial = saved
+        return saved
+
+    def _trial_expired_now(self) -> bool:
+        if self.trial is None:
+            return False
+        expires = _parse_ts(self.trial.get("expires_at"))
+        return bool(expires is not None and _utc(self.wall_clock()) >= expires)
+
+    def _trial_stop_if_expired(self) -> bool:
+        if self.trial is None:
+            return False
+        if self.trial.get("status") == "active" and self._trial_expired_now():
+            self._trial_update(lambda r: r.update(
+                status="expired", stopped_reason="trial_expired"))
+            return True
+        return self.trial.get("status") != "active"
+
+    def _trial_can_start_new(self) -> bool:
+        if self.trial is None:
+            return True
+        if self._trial_stop_if_expired():
+            return False
+        if self.trial.get("status") != "active":
+            return False
+        max_tx = int(self.trial.get("max_selector_transactions") or 0)
+        max_writes = int(self.trial.get("max_selector_writes") or 0)
+        if max_tx > 0 and int(self.trial.get("transactions_started") or 0) >= max_tx:
+            self._trial_update(lambda r: r.update(
+                status="completed",
+                stopped_reason="max_selector_transactions_reached"))
+            return False
+        if max_writes > 0 and \
+                int(self.trial.get("physical_selector_writes") or 0) + 2 > max_writes:
+            self._trial_update(lambda r: r.update(
+                status="completed",
+                stopped_reason="selector_write_budget_reserved"))
+            return False
+        if self.trial.get("restoration_reserved"):
+            return False
+        return True
+
+    def _trial_active_for_existing(self) -> bool:
+        if self.trial is None:
+            return True
+        if self._trial_stop_if_expired():
+            return False
+        return self.trial.get("status") == "active"
+
+    def _trial_can_write_target(self) -> bool:
+        if self.trial is None:
+            return True
+        if self._trial_stop_if_expired():
+            return False
+        if self.trial.get("status") != "active":
+            return False
+        if not self.trial.get("restoration_reserved"):
+            return False
+        max_writes = int(self.trial.get("max_selector_writes") or 0)
+        if max_writes > 0 and \
+                int(self.trial.get("physical_selector_writes") or 0) + 2 > max_writes:
+            return False
+        return True
+
+    def _trial_start_transaction(self) -> bool:
+        if self.trial is None:
+            return True
+        if not self._trial_can_start_new():
+            return False
+        updated = self._trial_update(lambda r: r.update(
+            transactions_started=int(r.get("transactions_started") or 0) + 1,
+            restoration_reserved=True))
+        return updated is not None
+
+    def _trial_record_write(self, payload: Mapping[str, Any]) -> None:
+        if self.trial is None or self.trial_ledger is None:
+            return
+        physical = bool(payload.get("success")) or \
+            payload.get("serial_write_attempted") is not False
+        acknowledged = bool(payload.get("success"))
+        def mutate(record):
+            if physical:
+                record["physical_selector_writes"] = int(
+                    record.get("physical_selector_writes") or 0) + 1
+            if acknowledged:
+                record["acknowledged_writes"] = int(
+                    record.get("acknowledged_writes") or 0) + 1
+            max_writes = int(record.get("max_selector_writes") or 0)
+            if max_writes > 0 and \
+                    int(record.get("physical_selector_writes") or 0) + 2 > max_writes:
+                # No further new transaction can reserve target+restore.
+                pass
+        self._trial_update(mutate)
+
+    def _trial_transaction_finished(self) -> None:
+        if self.trial is None or self.trial_ledger is None:
+            return
+        def mutate(record):
+            record["restoration_reserved"] = False
+            record["transactions_completed"] = int(
+                record.get("transactions_completed") or 0) + 1
+            max_tx = int(record.get("max_selector_transactions") or 0)
+            max_writes = int(record.get("max_selector_writes") or 0)
+            if max_tx > 0 and int(record.get("transactions_started") or 0) >= max_tx:
+                record["status"] = "completed"
+                record["stopped_reason"] = "max_selector_transactions_reached"
+            elif max_writes > 0 and \
+                    int(record.get("physical_selector_writes") or 0) + 2 > max_writes:
+                record["status"] = "completed"
+                record["stopped_reason"] = "selector_write_budget_reserved"
+        self._trial_update(mutate)
+
+    def _trial_mark_stopped(self, reason: str) -> None:
+        if self.trial is None or self.trial_ledger is None:
+            return
+        if self.trial.get("status") == "active":
+            self._trial_update(lambda r: r.update(
+                status="blocked", stopped_reason=reason, last_error=reason))
+
+    def _trial_snapshot(self) -> dict[str, Any]:
+        if self.trial is None:
+            return {"bounded": False}
+        record = dict(self.trial)
+        return {
+            "bounded": True,
+            "schema": PCU_DUAL_TRIAL_SCHEMA,
+            "status": record.get("status"),
+            "started_at": record.get("started_at"),
+            "expires_at": record.get("expires_at"),
+            "trial_duration_s": record.get("trial_duration_s"),
+            "max_selector_transactions": record.get(
+                "max_selector_transactions"),
+            "max_selector_writes": record.get("max_selector_writes"),
+            "transactions_started": record.get("transactions_started", 0),
+            "transactions_completed": record.get("transactions_completed", 0),
+            "physical_selector_writes": record.get(
+                "physical_selector_writes", 0),
+            "acknowledged_writes": record.get("acknowledged_writes", 0),
+            "restoration_reserved": bool(record.get("restoration_reserved")),
+            "stopped_reason": record.get("stopped_reason"),
+            "last_error": record.get("last_error"),
+        }
 
     def _load_initial_journal(self) -> None:
         try:
@@ -607,9 +889,30 @@ class PcuDualScheduler:
                     return None
                 return self._next_recover_action()
             if self._phase == "pcu1":
+                if self.trial is not None and self._trial_stop_if_expired():
+                    self._finish_pcu1_failure("trial_expired")
+                    return None
                 return self._next_pcu1_action()
             if self._phase == "pcu2":
+                if self._step < 4 and self.trial is not None and \
+                        not self._trial_active_for_existing():
+                    # Expiry/limit before any selector write: abort cleanly
+                    # without touching the selector.
+                    self._pcu2_read_failure(
+                        "select_pcu2",
+                        self.trial.get("stopped_reason") or "trial_expired",
+                        {"response_received_at": _iso(_utc(self.wall_clock()))})
+                    return None
+                if self._step == 4 and not self._trial_can_write_target():
+                    self._pcu2_read_failure(
+                        "select_pcu2",
+                        self.trial.get("stopped_reason")
+                        if self.trial else "trial_limit",
+                        {"response_received_at": _iso(_utc(self.wall_clock()))})
+                    return None
                 return self._next_pcu2_action()
+            if not self._trial_can_start_new():
+                return None
             pcu1_due = now >= self._next_pcu1_due
             pcu2_due = now >= self._next_pcu2_due
             if pcu2_due and not self._pcu1_identity_raw:
@@ -635,6 +938,8 @@ class PcuDualScheduler:
                 }
                 return self._next_pcu1_action()
             if pcu2_due:
+                if not self._trial_start_transaction():
+                    return None
                 self._transaction_id = (
                     f"pcu-dual-{int(time.time() * 1000)}-{id(self) & 0xffff:x}")
                 self._next_pcu2_due = now + self.config.pcu2_interval_s
@@ -766,6 +1071,9 @@ class PcuDualScheduler:
                 raise ValueError("automatic PCU selector write must be 1 or 2")
             name = action.get("name")
             if name == "select_pcu2":
+                if not self._trial_can_write_target():
+                    raise ValueError(
+                        "bounded trial cannot reserve target+restoration writes")
                 self._begin_restoration_obligation(str(self._transaction_id))
             elif name in ("restore_pcu1", "recover_restore_write"):
                 self._reserve_restore()
@@ -1014,6 +1322,7 @@ class PcuDualScheduler:
         self._phase = "idle"
         self._step = 0
         self._capture = {}
+        self._trial_transaction_finished()
 
     def _apply_write(self, action: Mapping[str, Any], payload: dict[str, Any],
                      now_mono: float) -> None:
@@ -1021,6 +1330,7 @@ class PcuDualScheduler:
         self._selector_writes_attempted += 1
         if payload.get("success"):
             self._selector_writes_acknowledged += 1
+        self._trial_record_write(payload)
         if self._phase == "pcu2":
             if name == "select_pcu2":
                 self._capture["target_write_attempted"] = True
@@ -1116,6 +1426,7 @@ class PcuDualScheduler:
         self._phase = "idle"
         self._step = 0
         self._capture = {}
+        self._trial_mark_stopped("restoration_failed")
 
     def _complete_pcu2_restore(self, payload: Mapping[str, Any]) -> None:
         captured_at = _parse_ts(
@@ -1154,6 +1465,7 @@ class PcuDualScheduler:
             self._phase = "idle"
             self._step = 0
             self._capture = {}
+            self._trial_transaction_finished()
             return
         reason = self._capture.get("fail_reason") or "pcu2_capture_failed"
         self._record_module_failure(2, reason)
@@ -1161,6 +1473,7 @@ class PcuDualScheduler:
         self._phase = "idle"
         self._step = 0
         self._capture = {}
+        self._trial_transaction_finished()
 
     def _apply_recover_read(self, name: str, payload: dict[str, Any],
                             now_mono: float) -> None:
@@ -1238,6 +1551,8 @@ class PcuDualScheduler:
             self._recover_read_failures = 0
             self._recover_write_failures = 0
             self._capture = {}
+            if self.trial is not None:
+                self._trial_transaction_finished()
             return
 
     # -- freshness/snapshot ---------------------------------------------------
@@ -1290,6 +1605,7 @@ class PcuDualScheduler:
             self._phase = "idle"
             self._step = 0
             self._capture = {}
+            self._trial_mark_stopped(str(reason))
 
     def snapshot(self, now_mono: float | None = None) -> dict[str, Any]:
         with self._lock:
@@ -1348,6 +1664,7 @@ class PcuDualScheduler:
                     "pcu2_consecutive_failures": self._pcu2_failures_consecutive,
                 },
                 "blocked_reason": self._blocked_reason,
+                "trial": self._trial_snapshot(),
                 "last_actions": list(self._last_actions),
                 "physical_write_capability": True,
                 "activation_state": "offline_scheduler_active",

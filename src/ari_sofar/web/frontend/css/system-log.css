@@ -308,7 +308,7 @@
 .syslog-col-time { width: 104px; }
 .syslog-col-level { width: 74px; }
 .syslog-col-device { width: 84px; }
-.syslog-col-source { width: 92px; }
+.syslog-col-source { width: 156px; }
 .syslog-row { cursor: pointer; }
 .syslog-row:nth-child(2n) { background: var(--inset); }
 .syslog-row:hover { background: var(--accent-soft); }
@@ -328,6 +328,12 @@
 }
 .syslog-col-time { color: var(--muted); font-variant-numeric: tabular-nums; }
 .syslog-col-device, .syslog-col-source { color: var(--muted); }
+.syslog-row td.syslog-col-source {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  line-height: 1.22;
+}
+.syslog-row td.syslog-col-device { line-height: 1.22; }
 .syslog-message { white-space: normal !important; overflow-wrap: anywhere; }
 .syslog-message .syslog-count {
   display: inline-block;
@@ -478,7 +484,8 @@
   .syslog-table { font-size: .52rem; }
   .syslog-col-time { width: 88px; }
   .syslog-col-level { width: 62px; }
-  .syslog-col-device, .syslog-col-source { width: 68px; }
+  .syslog-col-device { width: 68px; }
+  .syslog-col-source { width: 104px; }
   #system-log-status { white-space: normal; max-width: 52vw; }
   .syslog-head { align-items: flex-start; flex-wrap: wrap; }
   .syslog-head-actions { flex-wrap: wrap; }
@@ -554,7 +561,7 @@
   .syslog-col-time { width: 98px; }
   .syslog-col-level { width: 60px; }
   .syslog-col-device { width: 66px; }
-  .syslog-col-source { width: 70px; }
+  .syslog-col-source { width: 88px; }
 }
 
 .syslog-sources .syslog-source-gap-head { margin: 8px 0 4px; color: var(--accent); font: 800 .58rem var(--mono); letter-spacing: .05em; text-transform: uppercase; }

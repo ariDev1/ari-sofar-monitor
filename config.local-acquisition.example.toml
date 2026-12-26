@@ -107,5 +107,11 @@ fsync = true
 # max_consecutive_failures = 3
 # max_backoff_s = 300.0
 # max_actions_per_cycle = 3
+# Optional locally enforced bounded-trial limits (0 = unlimited; production
+# trials must set all three explicitly and use a fresh trial_state_file):
+# trial_duration_s = 900.0
+# max_selector_transactions = 15
+# max_selector_writes = 30
+# trial_state_file = "~/.local/state/ari-sofar-local-acquisition/pcu-dual-trial.json"
 # journal_file = "~/.local/state/ari-sofar-local-acquisition/pcu-dual-restoration.json"
 # command_token_file = "~/.config/ari-sofar-gateway/pcu_telemetry.token"

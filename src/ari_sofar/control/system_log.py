@@ -3189,6 +3189,20 @@ def classify_transport_failure(transport: Any, error_category: Any,
                   "Communication failure", "WARNING", "communication")
 
 
+_EXCEPTION_PREFIX_RE = re.compile(
+    r"^\s*(?:[A-Za-z_][\w.]*(?:Error|Exception)):\s*")
+_EMPTY_RAW_BYTES_RE = re.compile(r"\s*\[raw_bytes_hex=\s*\]\s*$", re.I)
+
+
+def display_transport_error_text(error: Any) -> str:
+    """Return concise human display text while raw evidence keeps full detail."""
+    text = redact_text(str(error or "")).strip()
+    while _EXCEPTION_PREFIX_RE.match(text):
+        text = _EXCEPTION_PREFIX_RE.sub("", text, count=1)
+    text = _EMPTY_RAW_BYTES_RE.sub("", text).strip()
+    return text
+
+
 _EVENT_SEVERITY_MAP = {
     "debug": "DEBUG", "info": "INFO", "success": "SUCCESS",
     "warning": "WARNING", "warn": "WARNING", "error": "ERROR",
@@ -3352,18 +3366,31 @@ def _project_local_acquisition_events(
             source = classification["source"]
             event_type = classification["event_type"]
             severity = classification["severity"]
-            if name == "block_initial_unavailable":
-                message = (f"{details.get('block')} initially unavailable: "
-                           f"{details.get('error_category') or details.get('outcome')}")
+            outcome = str(details.get("outcome") or "")
+            previous_outcome = details.get("previous_outcome")
+            display_error = display_transport_error_text(
+                details.get("error"))
+            if outcome == "success":
+                # Recovery transitions are healthy operational successes, not
+                # warning communication failures.
+                event_type = "communication_restored"
+                severity = "SUCCESS"
+                message = (f"{block} communication restored"
+                           + (f" ({previous_outcome} → success)"
+                              if previous_outcome else ""))
+                verification = "observed_readback"
+            elif name == "block_initial_unavailable":
+                message = (f"{block} initially unavailable: "
+                           f"{details.get('error_category') or outcome}")
+                if display_error:
+                    message += f" · {display_error}"
             else:
-                message = (f"{details.get('block')} communication changed: "
-                           f"{details.get('previous_outcome')} → "
-                           f"{details.get('outcome')}")
-            if details.get("error"):
-                message += f" · {details.get('error')}"
+                message = (f"{block} communication changed: "
+                           f"{previous_outcome} → {outcome}")
+                if display_error:
+                    message += f" · {display_error}"
+                verification = "observed_failed_request"
             register_address = details.get("address")
-            verification = "observed_failed_request" if details.get(
-                "outcome") != "success" else "observed_readback"
             aggregation_key = (
                 f"remote_comm:{device_id}:{event_type}:{block}:"
                 f"{details.get('address')}")
@@ -3377,6 +3404,8 @@ def _project_local_acquisition_events(
                 "previous_outcome": details.get("previous_outcome"),
                 "error_category": details.get("error_category"),
                 "error": details.get("error"),
+                "display_error": display_error or None,
+                "technical_error_preserved": bool(details.get("error")),
                 "snapshot_sequence": details.get("snapshot_sequence"),
                 "request_started_at": details.get("request_started_at"),
                 "response_received_at": details.get("response_received_at"),
@@ -3974,45 +4003,56 @@ def collect_events(runtime, *, device_ids: list[str] | None = None,
     })
     source_statuses.extend(remote_statuses)
     history_gaps: list[dict[str, Any]] = []
+    seen_gap_keys: set[tuple[Any, str]] = set()
     for status in source_statuses:
         source_key = status.get("source")
+        gap_owner = status.get("gap_owner") or source_key
         label = status.get("label") or source_key
+        def add_gap(kind: str, **fields) -> None:
+            key = (gap_owner, kind)
+            if key in seen_gap_keys:
+                return
+            seen_gap_keys.add(key)
+            history_gaps.append({
+                "source": gap_owner, "label": label, "kind": kind,
+                **fields,
+            })
         if status.get("status") == "unavailable":
-            history_gaps.append({
-                "source": source_key, "label": label, "severity": "warning",
-                "kind": "unavailable_history",
-                "message": status.get("error") or status.get("note") or
-                "History unavailable",
-            })
+            add_gap("unavailable_history", severity="warning",
+                    classification="acquisition_failure",
+                    message=status.get("error") or status.get("note") or
+                    "History unavailable")
         if status.get("truncated_by_limit"):
-            history_gaps.append({
-                "source": source_key, "label": label, "severity": "warning",
-                "kind": "bounded_retention_gap",
-                "message": (f"Retained remote endpoint reached its bounded "
-                            f"{status.get('bounded_limit')} event read; older "
-                            "retained events require narrower/time-filtered "
-                            "retrieval or prepared pagination."),
-            })
+            available = bool(status.get("available")) and not status.get("error")
+            add_gap(
+                "bounded_retention_gap",
+                severity="info" if available else "warning",
+                classification=("retention_boundary" if available else
+                                "acquisition_failure"),
+                retention_only=available, acquisition_failure=not available,
+                message=(f"Remote history window is bounded to the newest "
+                         f"{status.get('bounded_limit')} retained events; "
+                         "this is a retention/retrieval window boundary, not a "
+                         "live acquisition failure. Older retained events "
+                         "require narrower retrieval or pagination."))
         if status.get("sequence_gaps"):
-            history_gaps.append({
-                "source": source_key, "label": label, "severity": "warning",
-                "kind": "sequence_gap",
-                "message": (f"Retained event sequence gaps: "
-                            f"{len(status.get('sequence_gaps'))} gap(s)"),
-            })
+            add_gap("sequence_gap", severity="warning",
+                    classification="event_sequence_gap",
+                    message=(f"Retained event sequence gaps: "
+                             f"{len(status.get('sequence_gaps'))} gap(s)"))
         if status.get("pruned_before_retained"):
-            history_gaps.append({
-                "source": source_key, "label": label, "severity": "info",
-                "kind": "earlier_history_retention",
-                "message": (f"Retained event log begins at sequence "
-                            f"{status.get('oldest_sequence')}; earlier events were rotated/pruned."),
-            })
+            add_gap(
+                "earlier_history_retention", severity="info",
+                classification="retention_boundary", retention_only=True,
+                acquisition_failure=False,
+                message=(f"Retained event log begins at sequence "
+                         f"{status.get('oldest_sequence')}; earlier events "
+                         "were rotated/pruned by the retention window, not a "
+                         "live acquisition failure."))
         if status.get("status") == "limited_history":
-            history_gaps.append({
-                "source": source_key, "label": label, "severity": "info",
-                "kind": "limited_history",
-                "message": status.get("note") or "Source provides limited history",
-            })
+            add_gap("limited_history", severity="info",
+                    classification="limited_history",
+                    message=status.get("note") or "Source provides limited history")
 
     start_ts = parse_timestamp(start) if start else None
     end_ts = parse_timestamp(end) if end else None
@@ -4328,7 +4368,9 @@ class SystemLogService:
                       "authenticated loopback/SSH-tunnel endpoint; projected at query "
                       "time without duplicating raw storage."),
                 extra={"device_id": getattr(device, "id", None),
-                       "transport_path": "ssh_forwarded_loopback"})
+                       "transport_path": "ssh_forwarded_loopback",
+                       "acquisition_failure": False,
+                       "history_window": "bounded_remote_event_read"})
             self._remote_cache_put(key, rows=rows, status=status, failure=False)
             return rows, status, device
         except Exception as exc:
@@ -4440,6 +4482,9 @@ class SystemLogService:
         }
         pcu_status["source"] = "pcu_acquisition_commissioning"
         pcu_status["label"] = "PCU acquisition / commissioning"
+        pcu_status["derived_from"] = "omarchy_local_acquisition"
+        pcu_status["gap_owner"] = "omarchy_local_acquisition"
+        pcu_status["acquisition_failure"] = False
         pcu_status["event_count"] = pcu_count
         pcu_status["note"] = ("Projected from retained Omarchy local-acquisition "
                               "events; routine successful PCU selections are not logged.")

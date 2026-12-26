@@ -132,6 +132,14 @@ updates, browser rendering or successful HTTP requests.
   control/physical command audit is mapped read-only at query time. The
   separate gateway internal process log remains explicitly reported as limited
   history (not streamed).
+* **Presentation qualification**: successful communication recovery
+  transitions are emitted as `SUCCESS`/`communication_restored` (not warnings);
+  human-readable messages remove duplicated source prefixes and repeated
+  exception-class wrappers while the complete technical error string remains
+  preserved in expandable metadata/remote details. Bounded remote reads and
+  rotated earlier history are classified as explicit `retention_boundary`
+  notes (not live acquisition failures), and derived PCU source status shares
+  the local-acquisition retention gap rather than duplicating it.
 * **Occurrence vs reception**: `timestamp_utc` / `observation_timestamp` preserve
   the original source occurrence/observation timestamp (UTC). The separate
   `ingestion_timestamp` records first reception by this Viewer runtime. Remote

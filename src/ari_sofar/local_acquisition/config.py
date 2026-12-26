@@ -167,6 +167,12 @@ class LocalPcuDualConfig:
     max_consecutive_failures: int = 3
     max_backoff_s: float = 300.0
     max_actions_per_cycle: int = 3
+    trial_duration_s: float = 0.0
+    max_selector_transactions: int = 0
+    max_selector_writes: int = 0
+    trial_state_file: str = (
+        "~/.local/state/ari-sofar-local-acquisition/"
+        "pcu-dual-trial.json")
     journal_file: str = (
         "~/.local/state/ari-sofar-local-acquisition/"
         "pcu-dual-restoration.json")
@@ -182,6 +188,10 @@ class LocalPcuDualConfig:
             "max_consecutive_failures": self.max_consecutive_failures,
             "max_backoff_s": self.max_backoff_s,
             "max_actions_per_cycle": self.max_actions_per_cycle,
+            "trial_duration_s": self.trial_duration_s,
+            "max_selector_transactions": self.max_selector_transactions,
+            "max_selector_writes": self.max_selector_writes,
+            "trial_state_file_name": Path(self.trial_state_file).name,
             "journal_file_name": Path(self.journal_file).name,
             "selector_authority": (
                 "dedicated_pcu_telemetry_control_exact_0x6044_fc16_1_2"),
@@ -515,7 +525,9 @@ def _load_pcu_dual(data: Mapping[str, Any],
     _reject_unknown(raw, {
         "enabled", "pcu1_interval_s", "pcu2_interval_s",
         "energy_max_gap_s", "max_consecutive_failures", "max_backoff_s",
-        "max_actions_per_cycle", "journal_file", "command_token_file"},
+        "max_actions_per_cycle", "trial_duration_s",
+        "max_selector_transactions", "max_selector_writes",
+        "trial_state_file", "journal_file", "command_token_file"},
         "pcu_dual")
     enabled = _boolean(raw.get("enabled", False), "pcu_dual.enabled")
     pcu1 = _finite(raw.get("pcu1_interval_s", 30.0),
@@ -536,12 +548,37 @@ def _load_pcu_dual(data: Mapping[str, Any],
     max_actions = _integer(raw.get("max_actions_per_cycle", 3),
                            "pcu_dual.max_actions_per_cycle",
                            minimum=1, maximum=8)
+    trial_duration = _finite(raw.get("trial_duration_s", 0.0),
+                             "pcu_dual.trial_duration_s",
+                             minimum=0.0, maximum=86400.0)
+    max_transactions = _integer(
+        raw.get("max_selector_transactions", 0),
+        "pcu_dual.max_selector_transactions", minimum=0, maximum=1000)
+    max_writes = _integer(
+        raw.get("max_selector_writes", 0),
+        "pcu_dual.max_selector_writes", minimum=0, maximum=1000)
+    if (max_transactions > 0 or max_writes > 0) and \
+            (max_transactions <= 0 or max_writes <= 0):
+        raise ValueError(
+            "pcu_dual.max_selector_transactions and "
+            "pcu_dual.max_selector_writes must both be positive for a "
+            "bounded trial")
+    if max_transactions > 0 and max_writes < max_transactions * 2:
+        raise ValueError(
+            "pcu_dual.max_selector_writes must reserve 2 writes per "
+            "selector transaction (>= max_selector_transactions * 2)")
     journal_file = str(resolve_config_path(
         config_path,
         _string(raw.get("journal_file",
                         "~/.local/state/ari-sofar-local-acquisition/"
                         "pcu-dual-restoration.json"),
                 "pcu_dual.journal_file")))
+    default_trial_state = str(Path(journal_file).with_name(
+        "pcu-dual-trial.json"))
+    trial_state_file = str(resolve_config_path(
+        config_path,
+        _string(raw.get("trial_state_file", default_trial_state),
+                "pcu_dual.trial_state_file")))
     token_file = str(resolve_config_path(
         config_path,
         _string(raw.get("command_token_file",
@@ -552,6 +589,10 @@ def _load_pcu_dual(data: Mapping[str, Any],
         energy_max_gap_s=energy_gap,
         max_consecutive_failures=failures, max_backoff_s=backoff,
         max_actions_per_cycle=max_actions,
+        trial_duration_s=trial_duration,
+        max_selector_transactions=max_transactions,
+        max_selector_writes=max_writes,
+        trial_state_file=trial_state_file,
         journal_file=journal_file, command_token_file=token_file)
 
 

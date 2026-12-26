@@ -2085,3 +2085,197 @@ def test_event_log_retained_cursors_and_routine_lease_renewal_suppression(tmp_pa
         owner.release_control_ownership("ems-test:1", "autonomous_control")
     finally:
         owner.close()
+
+
+def test_system_log_recovery_success_and_clean_error_display_preserve_raw_detail():
+    from ari_sofar.control.system_log import (
+        _project_local_acquisition_events, display_transport_error_text,
+    )
+    from types import SimpleNamespace
+
+    raw_error = (
+        "TransportTimeoutError: TransportTimeoutError: Modbus RTU response "
+        "timeout after 1 s [raw_bytes_hex=]")
+    rows = [
+        {
+            "sequence": 1, "timestamp": "2026-12-26T11:11:08.105461+00:00",
+            "event": "block_communication_changed", "severity": "warning",
+            "hash": "a" * 64, "prev_hash": "0" * 64,
+            "contract": "ari_sofar_ems_controller_shadow_v1",
+            "service_version": "0.11.0",
+            "details": {
+                "device_id": "inverter_home", "block": "load_total",
+                "address": 0x0504, "previous_outcome": "success",
+                "outcome": "communication_error",
+                "error_category": "timeout", "error": raw_error,
+                "generated_at": "2026-12-26T11:11:08.105461+00:00",
+                "response_received_at": "2026-12-26T11:11:08.097105+00:00",
+            },
+        },
+        {
+            "sequence": 2, "timestamp": "2026-12-26T11:11:09.931683+00:00",
+            "event": "block_communication_changed", "severity": "info",
+            "hash": "b" * 64, "prev_hash": "a" * 64,
+            "contract": "ari_sofar_ems_controller_shadow_v1",
+            "service_version": "0.11.0",
+            "details": {
+                "device_id": "inverter_home", "block": "load_total",
+                "address": 0x0504, "previous_outcome": "communication_error",
+                "outcome": "success", "error_category": None, "error": None,
+                "generated_at": "2026-12-26T11:11:09.931683+00:00",
+                "response_received_at": "2026-12-26T11:11:09.539591+00:00",
+            },
+        },
+    ]
+    device = SimpleNamespace(id="inverter_home", name="ARI")
+    projected = _project_local_acquisition_events(
+        rows, device, received_at=lambda _event_id: "2026-12-26T11:11:10+00:00")
+    failure, recovery = projected
+    assert failure["severity"] == "WARNING"
+    assert failure["event_type"] == "communication_timeout"
+    assert failure["message"] == (
+        "load_total communication changed: success → communication_error · "
+        "Modbus RTU response timeout after 1 s")
+    assert "TransportTimeoutError" not in failure["message"]
+    assert "TransportTimeoutError: TransportTimeoutError" in \
+        failure["metadata"]["error"]
+    assert failure["details"]["remote_details"]["error"] == raw_error
+    assert recovery["severity"] == "SUCCESS"
+    assert recovery["event_type"] == "communication_restored"
+    assert "recovered" not in recovery["message"]
+    assert "restored" in recovery["message"]
+    assert display_transport_error_text(
+        "SharedSnapshotTransportError: TransportTimeoutError: "
+        "TransportTimeoutError: Modbus RTU response timeout after 1 s "
+        "[raw_bytes_hex=]") == "Modbus RTU response timeout after 1 s"
+
+
+def test_system_log_transport_event_removes_source_and_exception_duplication(tmp_path):
+    app, home, lab, production = _service(tmp_path)
+    runtime = app[RUNTIME]
+    from types import SimpleNamespace
+    from ari_sofar.measurements import BlockResult
+    started = datetime.now(timezone.utc)
+    raw_error = (
+        "SharedSnapshotTransportError: TransportTimeoutError: "
+        "TransportTimeoutError: Modbus RTU response timeout after 1 s "
+        "[raw_bytes_hex=]")
+    failed = BlockResult("load_total", 0x0504, 1, started, started, 1034.0,
+                         None, "communication_error", raw_error,
+                         error_category="timeout")
+    device = SimpleNamespace(id="inverter_home", name="ARI",
+                             transport="shared_snapshot")
+    runtime._record_cycle_system_events(device, "cycle-x", [failed], False, {})
+    assert runtime.system_log.flush(5.0)
+
+    import asyncio
+    from aiohttp.test_utils import TestServer, TestClient
+
+    async def run():
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            payload = await (await client.get(
+                "/api/v1/system-log", params={"page_size": 100})).json()
+            events = [item for item in payload["events"]
+                      if item["event_type"] == "communication_timeout"]
+            assert events
+            event = events[0]
+            assert event["source"] == "Serial"
+            assert event["message"] == (
+                "Serial response timeout at 0x0504: Modbus RTU response "
+                "timeout after 1 s")
+            assert "Serial Serial" not in event["message"]
+            assert "TransportTimeoutError" not in event["message"]
+            assert event["metadata"]["error"] == raw_error
+            assert event["metadata"]["display_error"] == \
+                "Modbus RTU response timeout after 1 s"
+            assert event["metadata"]["technical_error_preserved"] is True
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_system_log_reports_retention_boundary_without_duplicate_pcu_gap(
+        tmp_path, monkeypatch):
+    app, home, lab, production = _service(tmp_path)
+    runtime = app[RUNTIME]
+    local_events = [
+        {
+            "sequence": 100 + index,
+            "timestamp": f"2026-12-26T10:{index // 60:02d}:{index % 60:02d}+00:00",
+            "event": "local_acquisition_lease_renewal", "severity": "info",
+            "hash": f"{index:064x}", "prev_hash": "0" * 64,
+            "contract": "ari_sofar_ems_controller_shadow_v1",
+            "service_version": "0.11.0",
+            "details": {"mode": "autonomous_control",
+                        "owner_id": "ems-autonomous:inverter_home:1",
+                        "reason": "autonomous supervision lease renewal"},
+        }
+        for index in range(1000)
+    ]
+
+    class FakeSnapshotClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def fetch_events(self, *, limit=1000, **_kwargs):
+            assert limit == 1000
+            return {"contract": "ari_sofar_local_acquisition_snapshot_v1",
+                    "read_only": True, "events": local_events}
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr("ari_sofar.local_acquisition.client.SnapshotClient",
+                        FakeSnapshotClient)
+    monkeypatch.setattr(system_log, "_local_snapshot_interface_for_events",
+                        lambda _device: SimpleNamespace(
+                            token_file="/synthetic/token",
+                            address="127.0.0.1", port=18082,
+                            use_tls=False, ca_file=None,
+                            network_timeout_s=1.0))
+
+    class FakeEmsProxy:
+        config = SimpleNamespace(enabled=True)
+
+        def events_payload(self, *, limit=1000):
+            return {"online": True, "events": [], "count": 0}
+
+    runtime.ems_controller_proxy = FakeEmsProxy()
+
+    import asyncio
+    from aiohttp.test_utils import TestServer, TestClient
+
+    async def run():
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            payload = await (await client.get(
+                "/api/v1/system-log", params={"page_size": 50})).json()
+            statuses = {item["source"]: item for item in payload["source_status"]}
+            assert statuses["omarchy_local_acquisition"]["available"] is True
+            assert statuses["pcu_acquisition_commissioning"]["available"] is True
+            gaps = payload["history_gaps"]
+            bounded = [gap for gap in gaps
+                       if gap["kind"] == "bounded_retention_gap"]
+            earlier = [gap for gap in gaps
+                       if gap["kind"] == "earlier_history_retention"]
+            assert len(bounded) == 1
+            assert bounded[0]["source"] == "omarchy_local_acquisition"
+            assert bounded[0]["severity"] == "info"
+            assert bounded[0]["classification"] == "retention_boundary"
+            assert bounded[0]["acquisition_failure"] is False
+            assert "not a live acquisition failure" in bounded[0]["message"]
+            assert len(earlier) == 1
+            assert earlier[0]["source"] == "omarchy_local_acquisition"
+            assert earlier[0]["severity"] == "info"
+            assert earlier[0]["classification"] == "retention_boundary"
+            assert earlier[0]["acquisition_failure"] is False
+            assert not any(gap["source"] == "pcu_acquisition_commissioning"
+                           for gap in gaps)
+        finally:
+            await client.close()
+
+    asyncio.run(run())

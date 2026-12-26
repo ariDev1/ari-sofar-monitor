@@ -961,3 +961,71 @@ def test_pcu_persistence_owner_rejects_bad_file_and_only_persists_success(tmp_pa
         assert rejected[0]["severity"] == "warning"
     finally:
         restarted.close()
+
+
+def test_pcu_group_uses_poll_deadline_and_does_not_starve_stale(tmp_path):
+    clock = FakeClock()
+
+    def on_read(address, quantity):
+        if address == 0x0480:
+            clock.advance(0.180)
+        elif address in (0x6004, 0x6010, 0x6020, 0x602C, 0x6044):
+            clock.advance(0.064)
+        else:
+            clock.advance(0.063)
+
+    words = dict(PCU_WORDS)
+    transport = FakeReadTransport(words=words, on_read=on_read)
+    owner, _ = _owner(
+        tmp_path, transport, clock,
+        max_control_blocks_per_cycle=3,
+        state_interval_s=3.0, dc_bus_interval_s=3.0,
+        mode_interval_s=5.0, battery_limits_interval_s=5.0,
+        passive_fault_bms_interval_s=5.0,
+        pcu_interval_s=30.0, mask_refresh_s=300.0,
+        cycle_budget_s=0.90, on_demand_margin_s=0.05)
+    protection = ("fault_words_1_18", "fault_words_19_30", "bms_alarms",
+                  "battery_current_limits", "energy_storage_mode",
+                  "passive_schedule", "passive_timeout_action")
+    try:
+        next_target = 0.0
+        previous_pcu = None
+        intervals = []
+        stale_cycles = 0
+        protection_stale = 0
+        warmup_protection_missing = 0
+        protection_warm = False
+        for _ in range(125):
+            if clock.now < next_target:
+                clock.advance(next_target - clock.now)
+            snapshot = owner.run_cycle()
+            next_target = max(next_target + 1.0, clock.now)
+            blocks = snapshot["blocks"]
+            pcu = blocks["pcu_selector"]
+            pcu_attempt = owner._last_attempt_mono.get("pcu_selector")
+            if pcu_attempt != previous_pcu:
+                if previous_pcu is not None and pcu_attempt is not None:
+                    intervals.append(pcu_attempt - previous_pcu)
+                previous_pcu = pcu_attempt
+            if pcu_attempt is not None and pcu_attempt != 0.0 and not (
+                    pcu.get("outcome") == "success" and pcu.get("fresh") is True):
+                stale_cycles += 1
+            missing_protection = any(
+                not (blocks.get(name, {}).get("outcome") == "success" and
+                     blocks.get(name, {}).get("fresh") is True)
+                for name in protection)
+            if missing_protection:
+                if protection_warm:
+                    protection_stale += 1
+                else:
+                    warmup_protection_missing += 1
+            else:
+                protection_warm = True
+        assert stale_cycles == 0
+        assert warmup_protection_missing <= 5
+        assert protection_stale == 0
+        assert len(intervals) >= 3
+        assert max(intervals) < 45.0
+        assert snapshot["scheduling"]["last_control_blocks"] <= 3
+    finally:
+        owner.close()

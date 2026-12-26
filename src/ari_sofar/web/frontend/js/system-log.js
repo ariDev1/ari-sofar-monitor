@@ -718,10 +718,14 @@ async function reload(options = {}) {
     const total = payload.pagination?.total ?? payload.total ?? state.events.size;
     const truncated = payload.history_truncated ? " · history truncated" : "";
     const healthNote = healthWarning(payload.health);
-    const warningGaps = state.historyGaps.filter(gap => gap.severity !== "info");
+    const warningGaps = state.historyGaps.filter(gap =>
+      gap.severity !== "info" && gap.classification !== "retention_boundary");
+    const retentionNotes = state.historyGaps.filter(gap =>
+      gap.classification === "retention_boundary").length;
     const gapNote = warningGaps.length ? ` · ${warningGaps.length} source gap(s)` : "";
+    const retentionNote = retentionNotes ? ` · ${retentionNotes} retention note(s)` : "";
     const liveLabel = state.connected ? "Live follow" : "Live reconnecting";
-    setStatus(`${total} event${total === 1 ? "" : "s"} · showing ${state.events.size}${truncated}${healthNote}${gapNote} · ${liveLabel}`,
+    setStatus(`${total} event${total === 1 ? "" : "s"} · showing ${state.events.size}${truncated}${healthNote}${gapNote}${retentionNote} · ${liveLabel}`,
       (healthNote || gapNote) ? "warning" : "ok");
   } catch (error) {
     if (error?.name === "AbortError") return;
@@ -927,9 +931,12 @@ function renderSourceStatus() {
   if (!body) return;
   const statuses = state.sourceStatus || [];
   const gaps = state.historyGaps || [];
-  const warningGaps = gaps.filter(gap => gap.severity !== "info");
+  const warningGaps = gaps.filter(gap =>
+    gap.severity !== "info" && gap.classification !== "retention_boundary");
+  const retentionNotes = gaps.filter(gap =>
+    gap.classification === "retention_boundary").length;
   if (summaryNode) {
-    summaryNode.textContent = `Sources & gaps${warningGaps.length ? ` · ${warningGaps.length} gap(s)` : ""}`;
+    summaryNode.textContent = `Sources & gaps${warningGaps.length ? ` · ${warningGaps.length} gap(s)` : ""}${retentionNotes ? ` · ${retentionNotes} retention note(s)` : ""}`;
     summaryNode.title = statuses.length
       ? `${statuses.length} source(s); ${gaps.length} explicit availability/gap note(s)`
       : "Available event sources, history bounds and explicit unavailable-history gaps";
@@ -946,10 +953,10 @@ function renderSourceStatus() {
       range,
     ];
     if (item.bounded_limit != null) pieces.push(`bound ${item.bounded_limit}`);
-    if (item.truncated_by_limit) pieces.push("bounded read reached");
+    if (item.truncated_by_limit) pieces.push("bounded read window (retention limit, not failure)");
     if (Array.isArray(item.sequence_gaps) && item.sequence_gaps.length)
       pieces.push(`${item.sequence_gaps.length} sequence gap(s)`);
-    if (item.pruned_before_retained) pieces.push("earlier history rotated");
+    if (item.pruned_before_retained) pieces.push("earlier events outside retention window");
     if (item.error) pieces.push(`error: ${item.error}`);
     if (item.note) pieces.push(item.note);
     storageRow(dl, item.label || item.source || "Source", pieces.join(" · "));
@@ -962,7 +969,16 @@ function renderSourceStatus() {
     for (const gap of gaps) {
       const note = document.createElement("p");
       note.className = `syslog-source-gap ${gap.severity === "info" ? "is-info" : "is-warning"}`;
-      note.textContent = `${gap.label || gap.source || "Source"} · ${String(gap.kind || "gap").replace(/_/g, " ")}: ${gap.message || ""}`;
+      const classification = gap.classification === "retention_boundary"
+        ? "retention boundary"
+        : gap.classification === "acquisition_failure"
+          ? "source failure"
+          : gap.classification === "event_sequence_gap"
+            ? "event sequence gap"
+            : gap.classification === "limited_history"
+              ? "limited history"
+              : "history note";
+      note.textContent = `${gap.label || gap.source || "Source"} · ${classification} · ${String(gap.kind || "gap").replace(/_/g, " ")}: ${gap.message || ""}`;
       body.append(note);
     }
   } else {

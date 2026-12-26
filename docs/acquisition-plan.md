@@ -274,7 +274,17 @@ acquisition deployment enables it.
 The scheduler verifies module population and serial identity for both
 modules, persists a checksummed durable restoration journal before every
 selector write, and bounds actions per owner cycle (`max_actions_per_cycle`,
-default 3) after essential acquisition. Idle schedulers advance only in cycle
+default 3) after essential acquisition. A locally enforced bounded-trial mode
+supports `trial_duration_s` (absolute persisted `expires_at`), positive
+`max_selector_transactions`/`max_selector_writes` (validated so at least two
+writes per transaction are reserved for target + restoration), and a
+checksummed owner-only trial ledger (`pcu-dual-trial.json`); expiry or limits
+stop new actions locally on Omarchy without extending on restart, while any
+already-selected transaction/recovery is still allowed to restore selector 1.
+The optional selected-module read-only PCU group uses the hard poll-interval
+deadline (rather than the ordinary soft control budget) so essential latency
+cannot starve it into false stale intervals; ordinary protection/control reads
+keep their existing `cycle_budget_s` priority. Idle schedulers advance only in cycle
 slack after due protection/control work; while a PCU 2 capture/restoration or
 selector-recovery transaction is active, one bounded control slot is reserved
 so the selector-2 exposure window cannot be starved by due control backlog

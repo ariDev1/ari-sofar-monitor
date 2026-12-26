@@ -42,6 +42,7 @@ from ari_sofar.ems.api import register_ems_routes
 from ari_sofar.control.api import register_control_routes
 from ari_sofar.control.system_log import (SystemLogHandler, SystemLogService,
                                            classify_transport_failure,
+                                           display_transport_error_text,
                                            make_event)
 from .ems_controller import (EmsControllerProxy,
                              register_ems_controller_routes)
@@ -469,6 +470,7 @@ class MonitorRuntime:
             block = failure_blocks[0]
             category_name = str(getattr(block, "error_category", None) or "")
             error_text = redact_text(str(getattr(block, "error", None) or ""))
+            display_error = display_transport_error_text(error_text)
             classified = classify_transport_failure(
                 transport, category_name, error_text, device=device,
                 default_source=source)
@@ -481,11 +483,12 @@ class MonitorRuntime:
                 severity = "WARNING"
             address = getattr(block, "address", None)
             address_hex = (f"0x{address:04X}" if isinstance(address, int) else None)
-            message = f"{event_source} {title}"
+            message = (title if title.lower().startswith(event_source.lower())
+                       else f"{event_source} {title}")
             if block_list and address_hex:
                 message += f" at {address_hex}"
-            if error_text:
-                message += f": {error_text}"
+            if display_error:
+                message += f": {display_error}"
             status = ("degraded" if success_blocks else "offline")
             with self._system_log_state_lock:
                 failure_count = int(state.get("failure_count", 0)) + 1
@@ -516,6 +519,8 @@ class MonitorRuntime:
                     "overrun": bool(overrun),
                     "failure_layer": classified["failure_layer"],
                     "transport_path": classified["transport_path"],
+                    "display_error": display_error or None,
+                    "technical_error_preserved": bool(error_text),
                 })
             if failure_count == 5:
                 self.record_system_event(
@@ -577,14 +582,15 @@ class MonitorRuntime:
             return
         if errors.get("storage_error"):
             error = redact_text(str(errors["storage_error"]))
+            message_text = display_transport_error_text(error)
             self.record_system_event(
                 event_type="storage_write_failure",
-                message=f"Acquisition storage write failure: {error}",
+                message=f"Acquisition storage write failure: {message_text}",
                 category="storage", severity="ERROR",
                 source="Storage", provenance="application",
                 device_id=device.id, verification_status="observed_failure",
                 aggregation_key=f"storage:{device.id}:write",
-                metadata={"error": error})
+                metadata={"error": error, "display_error": message_text})
         for key, severity, event_type, source in (
                 ("identity_mismatch", "ERROR", "identity_mismatch", "Identity"),
                 ("identity_unverified", "WARNING", "identity_unverified", "Identity"),
@@ -592,25 +598,29 @@ class MonitorRuntime:
                  "identity_verification_blocked", "Identity")):
             if errors.get(key):
                 message = redact_text(str(errors[key]))
+                display = display_transport_error_text(message)
                 self.record_system_event(
                     event_type=event_type,
-                    message=f"{event_type.replace('_', ' ').capitalize()}: {message}",
+                    message=(f"{event_type.replace('_', ' ').capitalize()}: "
+                             f"{display}"),
                     category="communication", severity=severity,
                     source=source, provenance="transport",
                     device_id=device.id, verification_status="observed_failure",
                     aggregation_key=f"identity:{device.id}:{event_type}",
-                    metadata={"error": message})
+                    metadata={"error": message, "display_error": display})
         # Startup/connection keys reported by run_worker without block results.
         if errors.get("coordination_error"):
             message = redact_text(str(errors["coordination_error"]))
+            display = display_transport_error_text(message)
             self.record_system_event(
                 event_type="channel_ownership_problem",
-                message=f"Communication channel ownership problem: {message}",
+                message=(f"Communication channel ownership problem: "
+                         f"{display}"),
                 category="gateway_transport", severity="ERROR",
                 source="Transport", provenance="transport",
                 device_id=device.id, verification_status="observed_failure",
                 aggregation_key=f"channel:{device.id}",
-                metadata={"error": message})
+                metadata={"error": message, "display_error": display})
         connection_keys = [key for key in errors
                            if key in ("connection_error", "device_unavailable",
                                       "connection_lost", "inverter_timeout",
@@ -618,6 +628,7 @@ class MonitorRuntime:
         if connection_keys:
             key = connection_keys[0]
             message = redact_text(str(errors[key]))
+            display = display_transport_error_text(message)
             source = self._transport_source(device)
             category = ("gateway_transport" if getattr(device, "transport", "") == "remote_rtu"
                         else "communication")
@@ -625,13 +636,14 @@ class MonitorRuntime:
                           else "communication_failure")
             self.record_system_event(
                 event_type=event_type,
-                message=f"{source} transport failure ({key}): {message}",
+                message=f"{source} transport failure ({key}): {display}",
                 category=category, severity="ERROR",
                 source="Gateway" if category == "gateway_transport" else source,
                 provenance="transport", device_id=device.id,
                 verification_status="observed_failure",
                 aggregation_key=f"{category}:{device.id}:{key}",
                 metadata={"error_key": key, "error": message,
+                          "display_error": display,
                           "transport": getattr(device, "transport", None)})
 
     def publish(self, device_id, cycle_id, **errors):

@@ -166,6 +166,8 @@ class LocalAcquisitionOwner:
         self._last_cycle_duration_s: float | None = None
         self._last_cycle_est_s: float | None = None
         self._last_control_blocks = 0
+        self._pcu_group_deferrals = 0
+        self._last_pcu_deferral_reason: str | None = None
         self._pending: deque[_PendingRead] = deque()
         self._paused_for_ownership = False
         self._gateway_busy = False
@@ -580,6 +582,9 @@ class LocalAcquisitionOwner:
                     "last_cycle_estimated_s": self._last_cycle_est_s,
                     "last_control_blocks": self._last_control_blocks,
                     "timing_basis": "phase3a_measured_defaults_plus_recent_max",
+                    "pcu_group_deferrals": self._pcu_group_deferrals,
+                    "last_pcu_deferral_reason":
+                        self._last_pcu_deferral_reason,
                 },
                 "blocks": blocks,
             }
@@ -787,6 +792,8 @@ class LocalAcquisitionOwner:
                     break
                 if spec is None:
                     if control_reads + len(PCU_SPECS_ORDER) > max_control:
+                        self._pcu_group_deferrals += 1
+                        self._last_pcu_deferral_reason = "control_slots_busy"
                         continue
                     estimate = (sum(self._timing.estimate(item, self.clock())
                                     for item in PCU_SPECS_ORDER) +
@@ -797,9 +804,22 @@ class LocalAcquisitionOwner:
                                         "PCU selector after check"),
                                     self.clock()))
                     elapsed = self.clock() - now_mono
+                    # The optional 4-read selected-PCU group is a single
+                    # periodic unit.  Essential acquisition alone takes
+                    # ~0.60-0.64 s of the 0.90 s soft control budget, so
+                    # applying the ordinary soft budget + on-demand margin
+                    # here starved the group for multiple cycles and caused
+                    # false stale transitions.  Allow this read-only slow
+                    # group up to the hard poll-interval deadline (keeping
+                    # the same margin below 1 s); protection/control reads
+                    # still retain priority under cycle_budget_s.
+                    pcu_deadline = self.config.poll_interval_s
                     if elapsed + estimate + self.config.on_demand_margin_s > \
-                            self.config.cycle_budget_s:
+                            pcu_deadline:
+                        self._pcu_group_deferrals += 1
+                        self._last_pcu_deferral_reason = "poll_deadline"
                         continue
+                    self._last_pcu_deferral_reason = None
                     estimated_total += estimate
                     group_reads, group_errors, group_lost, group_yielded = \
                         self._run_pcu_group(sequence, self.clock())
