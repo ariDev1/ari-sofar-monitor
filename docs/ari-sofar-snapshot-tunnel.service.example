@@ -4,6 +4,9 @@
 # read-only owner-only bearer token; no gateway command credential is needed.
 # Replace REPLACE_USER and OMARCHY_HOST; pin the host key in ~/.ssh/known_hosts
 # first (for example with ssh-keyscan) so StrictHostKeyChecking=yes succeeds.
+# Half-open blackhole detection: ServerAliveInterval=10 x
+# ServerAliveCountMax=2 = 20 s, plus ConnectTimeout=10 and RestartSec=5,
+# bounds detection/reconnection within ~35 s (well below 45 s).
 # %h expands to the service user's home directory in a systemd user unit.
 [Unit]
 Description=ARI SOFAR authenticated SSH tunnel to local acquisition snapshot API
@@ -11,7 +14,7 @@ StartLimitIntervalSec=0
 
 [Service]
 Type=simple
-ExecStart=/usr/bin/ssh -N -i %h/.ssh/id_ed25519 -L 127.0.0.1:18082:127.0.0.1:18082 -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -o ServerAliveCountMax=3 -o ConnectTimeout=10 -o BatchMode=yes -o StrictHostKeyChecking=yes REPLACE_USER@OMARCHY_HOST
+ExecStart=/usr/bin/ssh -N -i %h/.ssh/id_ed25519 -L 127.0.0.1:18082:127.0.0.1:18082 -o ExitOnForwardFailure=yes -o TCPKeepAlive=yes -o ServerAliveInterval=10 -o ServerAliveCountMax=2 -o ConnectTimeout=10 -o BatchMode=yes -o StrictHostKeyChecking=yes REPLACE_USER@OMARCHY_HOST
 Restart=always
 RestartSec=5
 TimeoutStopSec=10

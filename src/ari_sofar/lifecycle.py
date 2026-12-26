@@ -455,8 +455,9 @@ class Lifecycle:
         ssh_command.extend([
             "-L", f"127.0.0.1:{local_port}:{remote_address}:{remote_port}",
             "-o", "ExitOnForwardFailure=yes",
-            "-o", "ServerAliveInterval=30",
-            "-o", "ServerAliveCountMax=3",
+            "-o", "TCPKeepAlive=yes",
+            "-o", "ServerAliveInterval=10",
+            "-o", "ServerAliveCountMax=2",
             "-o", "ConnectTimeout=10",
             "-o", "BatchMode=yes",
             "-o", "StrictHostKeyChecking=yes",

@@ -36,6 +36,10 @@ let loaded = false;
 let storageAvailable = true;
 let focusedPanel = null;
 let savedScrollY = 0;
+let lastKnownScrollY = 0;
+let scrollTrackingBound = false;
+let focusScrollTransition = false;
+let savedOverflowAnchor = null;
 let workspaceSetup = false;
 const SVG_NS = "http://www.w3.org/2000/svg";
 
@@ -262,32 +266,99 @@ function applyFocusLayout() {
   for (const id of FOCUSABLE_PANELS) updateFocusButton(focusButtonFor(id), id);
   updateLayout();
 }
+function currentScrollY() {
+  return Math.max(0, window.scrollY || window.pageYOffset || 0);
+}
+function bindScrollTracking() {
+  if (scrollTrackingBound) return;
+  scrollTrackingBound = true;
+  lastKnownScrollY = focusedPanel === null ? currentScrollY() : savedScrollY;
+  window.addEventListener("scroll", () => {
+    if (focusedPanel !== null || focusScrollTransition) return;
+    lastKnownScrollY = currentScrollY();
+  }, {passive: true});
+}
+function beginFocusScrollTransition() {
+  if (focusScrollTransition) return;
+  focusScrollTransition = true;
+  const html = document.documentElement;
+  const body = document.body;
+  savedOverflowAnchor = {
+    html: html?.style?.overflowAnchor ?? "",
+    body: body?.style?.overflowAnchor ?? "",
+  };
+  // Disable browser scroll anchoring while the workspace layout swaps so
+  // re-rendered panels above the viewport cannot shift the restored position.
+  if (html?.style) html.style.overflowAnchor = "none";
+  if (body?.style) body.style.overflowAnchor = "none";
+}
+function endFocusScrollTransition() {
+  if (!focusScrollTransition) return;
+  const html = document.documentElement;
+  const body = document.body;
+  if (html?.style) html.style.overflowAnchor = savedOverflowAnchor?.html ?? "";
+  if (body?.style) body.style.overflowAnchor = savedOverflowAnchor?.body ?? "";
+  savedOverflowAnchor = null;
+  focusScrollTransition = false;
+}
+function restoreScrollPosition(value) {
+  const target = Math.max(0, Number(value) || 0);
+  try { window.scrollTo(0, target); } catch (error) { /* practical restore */ }
+  if (focusedPanel === null) lastKnownScrollY = target;
+}
 export function enterFocusMode(id) {
   if (!FOCUSABLE_PANELS.includes(id) || focusedPanel === id) return false;
   const previous = focusedPanel;
-  if (!previous) savedScrollY = window.scrollY || window.pageYOffset || 0;
+  if (!previous) {
+    bindScrollTracking();
+    // Use the last stable scroll event position rather than the instantaneous
+    // offset: a click may have auto-scrolled the focus button into view just
+    // before the handler runs.
+    savedScrollY = lastKnownScrollY;
+  }
+  beginFocusScrollTransition();
   focusedPanel = id;
   applyFocusLayout();
   notifyFocusChange(previous);
   // The focused analytical workspace starts at the top; the ordinary scroll
   // position is kept in memory and restored when focus mode exits.
-  try { window.scrollTo(0, 0); } catch (error) { /* layout still works */ }
+  restoreScrollPosition(0);
+  requestAnimationFrame(() => {
+    if (focusedPanel !== id) return;
+    restoreScrollPosition(0);
+    requestAnimationFrame(() => {
+      if (focusedPanel !== id) return;
+      restoreScrollPosition(0);
+      endFocusScrollTransition();
+    });
+  });
   return true;
 }
 export function exitFocusMode({restoreFocus = true} = {}) {
   if (!focusedPanel) return false;
   const previous = focusedPanel;
+  beginFocusScrollTransition();
   focusedPanel = null;
   applyFocusLayout();
   notifyFocusChange(previous);
   const restoreY = savedScrollY;
-  try { window.scrollTo(0, restoreY); } catch (error) { /* practical restore */ }
   if (restoreFocus) {
     const button = focusButtonFor(previous);
     if (button) {
       try { button.focus({preventScroll: true}); } catch (error) { button.focus(); }
     }
   }
+  restoreScrollPosition(restoreY);
+  // Re-assert after layout/focus animations and deferred panel renders settle.
+  requestAnimationFrame(() => {
+    if (focusedPanel !== null) return;
+    restoreScrollPosition(restoreY);
+    requestAnimationFrame(() => {
+      if (focusedPanel !== null) return;
+      restoreScrollPosition(restoreY);
+      endFocusScrollTransition();
+    });
+  });
   return true;
 }
 export function toggleFocusMode(id) {
@@ -324,6 +395,7 @@ export function setupWorkspace() {
   if (workspaceSetup) return;
   workspaceSetup = true;
   readPreferences();
+  bindScrollTracking();
   setupContextHelp();
   for (const id of PANEL_IDS) attachPanel(panelElement(id), id);
   document.addEventListener("click", event => {

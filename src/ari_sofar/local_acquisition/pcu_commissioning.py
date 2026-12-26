@@ -1793,25 +1793,38 @@ class PcuLiveCommissioningCoordinator:
                 wall_clock=self.wall_clock,
                 clock=self.clock)
             source_tx["instance"] = tx
-            # Advance the existing owner cycle-by-cycle without holding the
-            # owner lock across the whole transaction.  Each run_cycle uses its
-            # normal RLock and essential/protection-first plan; the brief yield
-            # lets the snapshot API and controller acquire the lock between
-            # cycles so monitoring is never starved by commissioning.
+            # Advance the existing owner cycle-by-cycle under the owner's
+            # single cycle-driver coordination.  When run_forever is active it
+            # remains the only cycle driver (commissioning only queues the
+            # transaction and waits for scheduled cycles); when no runner is
+            # active the owner explicitly delegates one commissioning driver
+            # slot.  Essential/protection-first scheduling and all safety gates
+            # are unchanged; no cycle is run concurrently or ahead of cadence.
             before_snapshot = self.owner.snapshot()
             adjacent.append(_adjacent_blocks_snapshot(before_snapshot))
-            self.owner.queue_pcu_investigation(tx)
-            cycles = 0
-            while getattr(self.owner, "_pcu_investigation", None) is not None and \
-                    cycles < self.max_cycles:
-                snapshot = self.owner.run_cycle()
+
+            def record_adjacent_cycle(snapshot: Mapping[str, Any]) -> None:
                 adjacent.append(_adjacent_blocks_snapshot(snapshot))
-                cycles += 1
-                time.sleep(0.05)
-            if getattr(self.owner, "_pcu_investigation", None) is not None:
-                tx.interrupt("max_cycles_exhausted", can_restore=False)
-                if callable(getattr(self.owner, "_finish_pcu_investigation_if_done", None)):
-                    self.owner._finish_pcu_investigation_if_done()
+
+            drive = getattr(self.owner, "drive_pcu_investigation", None)
+            if callable(drive):
+                drive(tx, max_cycles=self.max_cycles,
+                      on_cycle=record_adjacent_cycle,
+                      cycle_pause_s=0.05)
+            else:  # compatibility fallback for synthetic test owners
+                self.owner.queue_pcu_investigation(tx)
+                cycles = 0
+                while getattr(self.owner, "_pcu_investigation", None) is not None and \
+                        cycles < self.max_cycles:
+                    snapshot = self.owner.run_cycle()
+                    record_adjacent_cycle(snapshot)
+                    cycles += 1
+                    time.sleep(0.05)
+                if getattr(self.owner, "_pcu_investigation", None) is not None:
+                    tx.interrupt("max_cycles_exhausted", can_restore=False)
+                    if callable(getattr(
+                            self.owner, "_finish_pcu_investigation_if_done", None)):
+                        self.owner._finish_pcu_investigation_if_done()
             transaction_result = tx.result or getattr(
                 self.owner, "_pcu_investigation_result", None)
             final_snapshot = self.owner.snapshot()
@@ -1937,6 +1950,12 @@ class PcuLiveCommissioningCoordinator:
                 # existing owner snapshot (no additional device request).
                 if hasattr(self.owner, "_pcu_investigation_result"):
                     self.owner._pcu_investigation_result = result
+                    republish = getattr(self.owner, "republish_snapshot", None)
+                    if callable(republish):
+                        try:
+                            republish()
+                        except Exception:
+                            pass
         return result
 
     def recover_pending_restoration(self) -> dict[str, Any]:

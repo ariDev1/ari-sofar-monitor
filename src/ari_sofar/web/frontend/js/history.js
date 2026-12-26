@@ -10,7 +10,7 @@ import {electricalPresentation, applyElectricalValue, channelMarker}
 import {FIELDS, GROUPS, PHASES, channelFor, seriesFor, isDiagnosticGroup,
   isCounterGroup, diagnosticField, seriesColor, fieldLabel,
   isCalculatedHistoryChannel, isEstimatedHistoryChannel,
-  isPersistentHistoryGroup, persistentLocalChannels,
+  isPersistentHistoryGroup, persistentSeries,
   PERSISTENT_FIELD_LABELS} from "./history-config.js";
 import {isPanelCollapsed, isPanelContentHidden, isPanelFocused,
   isPanelHiddenByFocus, onPanelExpanded, onFocusChange, setPanelSummary} from "./workspace.js";
@@ -128,7 +128,7 @@ export const state = {
   controlEvents: [], controlEventsAt: 0, controlEventsDevice: null,
   availabilityController: null,
   localError: null, localCoverage: null, localRetention: null,
-  localStorageInfo: null,
+  localStorageInfo: null, localCache: null,
 };
 function layersText() {
   const counter = isCounterGroup(state.group);
@@ -254,6 +254,7 @@ export async function focusHistoryAt(timestampValue, windowSeconds = 300) {
   state.selectedEvidence = null;
   state.end = new Date(target + (chosen * 1000) / 2).toISOString();
   state.pages = new Map();
+  state.localCache = null;
   state.energyAt = 0;
   state.diagnosticError = null;
   clearCopyFeedback();
@@ -310,6 +311,7 @@ export function resetHistory(deviceId, definitions = [], loadAvailability = true
   state.diagnosticError = null;
   state.localError = null; state.localCoverage = null;
   state.localRetention = null; state.localStorageInfo = null;
+  state.localCache = null;
   updatePersistentMeta();
   element("history-group").value = state.group;
   element("history-location").value = state.location;
@@ -476,6 +478,7 @@ function changeContext(change) {
   state.controlEventsDevice = null;
   state.localError = null; state.localCoverage = null;
   state.localRetention = null; state.localStorageInfo = null;
+  state.localCache = null;
   updatePersistentMeta();
   state.selectionGeneration++;
   state.selected = state.selectedEvidence = null; state.pinned = false;
@@ -739,19 +742,81 @@ function deriveLocalSeries(channel, rawByChannel) {
   }
   return [];
 }
-async function loadPersistentHistory(field, start, end, signal) {
-  const channels = persistentLocalChannels(field);
+const PERSISTENT_PAGE_LIMIT = 2000;
+const PERSISTENT_INCREMENTAL_LIMIT = 500;
+const PERSISTENT_MAX_INITIAL_PAGES = 12;
+const PERSISTENT_MAX_INCREMENTAL_PAGES = 10;
+function persistentRequestedChannels(field) {
+  const all = persistentSeries(field);
+  const visible = all.filter(item => state.visible.has(item.phase));
+  const chosen = visible.length ? visible : all;
+  const channels = new Set();
+  for (const item of chosen) {
+    for (const channel of (item.dependencies || [item.channel])) {
+      if (!channel.startsWith("derived_")) channels.add(channel);
+    }
+  }
+  return [...channels].sort();
+}
+function localSampleKey(sample) {
+  return sample.measurement_id ?? `${sample.sequence}:${localRecordedAt(sample)}`;
+}
+function localCursorAfter(samples, previous = null) {
+  let cursor = Number.isFinite(Number(previous)) && previous != null ?
+    Number(previous) : null;
+  for (const sample of samples || []) {
+    const id = Number(sample?.measurement_id);
+    if (Number.isFinite(id) && (cursor == null || id > cursor)) cursor = id;
+  }
+  return cursor;
+}
+function mergeLocalRawByChannel(existing, additions) {
+  const merged = new Map();
+  for (const [channel, entries] of existing || []) {
+    merged.set(channel, new Map(entries));
+  }
+  for (const [channel, entries] of additions || []) {
+    if (!merged.has(channel)) merged.set(channel, new Map());
+    const target = merged.get(channel);
+    for (const [key, sample] of entries) target.set(key, sample);
+  }
+  return merged;
+}
+function filterLocalWindow(rawByChannel, startISO, endISO) {
+  const startMs = Date.parse(startISO), endMs = Date.parse(endISO);
+  for (const [channel, entries] of rawByChannel) {
+    for (const [key, sample] of entries) {
+      const at = Date.parse(localRecordedAt(sample));
+      if (!Number.isFinite(at) || at < startMs || at > endMs) entries.delete(key);
+    }
+    if (!entries.size) rawByChannel.set(channel, entries);
+  }
+}
+function sortedRawByChannel(collected) {
+  const rawByChannel = new Map();
+  for (const [channel, entries] of collected) {
+    rawByChannel.set(channel, [...entries.values()].sort((a, b) =>
+      String(localRecordedAt(a)).localeCompare(String(localRecordedAt(b))) ||
+      (a.measurement_id || 0) - (b.measurement_id || 0)));
+  }
+  return rawByChannel;
+}
+async function loadPersistentFull(field, start, end, channels, signal) {
   let after = null;
   let retention = null, storage = null, hasMore = false;
   const collected = new Map();
-  for (let page = 0; page < 12; page += 1) {
+  let cursor = null;
+  for (let page = 0; page < PERSISTENT_MAX_INITIAL_PAGES; page += 1) {
     const payload = await queryLocalHistory(state.deviceId, {
-      start, end, channels, limit: 2000, after, includeRaw: true,
+      start, end, channels, limit: PERSISTENT_PAGE_LIMIT, after,
+      includeRaw: false,
     }, signal);
     retention = retention || payload.retention || null;
     storage = storage || payload.storage || null;
-    for (const sample of payload.samples || []) {
-      const key = sample.measurement_id ?? `${sample.sequence}:${localRecordedAt(sample)}`;
+    const samples = payload.samples || [];
+    cursor = localCursorAfter(samples, cursor);
+    for (const sample of samples) {
+      const key = localSampleKey(sample);
       if (!collected.has(sample.name)) collected.set(sample.name, new Map());
       collected.get(sample.name).set(key, sample);
     }
@@ -760,13 +825,42 @@ async function loadPersistentHistory(field, start, end, signal) {
     if (payload.next_after === after) break;
     after = payload.next_after;
   }
-  const rawByChannel = new Map();
-  for (const [channel, entries] of collected) {
-    rawByChannel.set(channel, [...entries.values()].sort((a, b) =>
-      String(localRecordedAt(a)).localeCompare(String(localRecordedAt(b))) ||
-      (a.measurement_id || 0) - (b.measurement_id || 0)));
+  return {rawByChannel: collected, retention, storage, hasMore,
+          cursor, partial: hasMore};
+}
+async function loadPersistentIncremental(previous, start, end, channels,
+                                         signal) {
+  let after = previous.cursor ?? 0;
+  let retention = previous.retention || null;
+  let storage = previous.storage || null;
+  let cursor = previous.cursor ?? null;
+  let partial = false;
+  const additions = new Map();
+  for (let page = 0; page < PERSISTENT_MAX_INCREMENTAL_PAGES; page += 1) {
+    const payload = await queryLocalHistory(state.deviceId, {
+      start, end, channels, limit: PERSISTENT_INCREMENTAL_LIMIT, after,
+      includeRaw: false,
+    }, signal);
+    retention = payload.retention || retention;
+    storage = payload.storage || storage;
+    const samples = payload.samples || [];
+    cursor = localCursorAfter(samples, cursor);
+    for (const sample of samples) {
+      const key = localSampleKey(sample);
+      if (!additions.has(sample.name)) additions.set(sample.name, new Map());
+      additions.get(sample.name).set(key, sample);
+    }
+    const hasMore = Boolean(payload.has_more);
+    if (!hasMore) break;
+    const nextAfter = payload.next_after;
+    if (nextAfter == null || nextAfter === after) {
+      partial = true;
+      break;
+    }
+    after = nextAfter;
+    if (page + 1 >= PERSISTENT_MAX_INCREMENTAL_PAGES) partial = true;
   }
-  return {rawByChannel, retention, storage, hasMore};
+  return {rawByChannel: additions, retention, storage, cursor, partial};
 }
 async function refreshPersistentHistory(force = false) {
   if (!state.deviceId || (state.paused && !force) || !state.series.length) return;
@@ -779,17 +873,56 @@ async function refreshPersistentHistory(force = false) {
   state.controller = controller;
   state.lastRefreshAt = Date.now();
   const end = state.follow ? new Date() : new Date(state.end);
-  const start = new Date(end.getTime() - Number(element("history-window").value) * 1000);
+  const windowS = Number(element("history-window").value);
+  const start = new Date(end.getTime() - windowS * 1000);
   const startISO = start.toISOString(), endISO = end.toISOString();
+  const channels = persistentRequestedChannels(state.field);
+  const channelsKey = channels.join(",");
+  const cacheKey = `${deviceId}|${state.field}|${windowS}`;
+  const previous = state.localCache;
+  const incremental = !force && state.follow && previous &&
+    previous.key === cacheKey && previous.channelsKey === channelsKey;
   try {
-    const loaded = await loadPersistentHistory(state.field, startISO, endISO,
-      controller.signal);
-    if (generation !== state.generation || deviceId !== state.deviceId) return;
+    let loaded;
+    if (incremental) {
+      const delta = await loadPersistentIncremental(
+        previous, startISO, endISO, channels, controller.signal);
+      if (generation !== state.generation || deviceId !== state.deviceId) return;
+      const merged = mergeLocalRawByChannel(previous.collectedByChannel,
+                                            delta.rawByChannel);
+      filterLocalWindow(merged, startISO, endISO);
+      loaded = {
+        collectedByChannel: merged,
+        retention: delta.retention,
+        storage: delta.storage,
+        cursor: delta.cursor,
+        partial: Boolean(previous.partial || delta.partial),
+      };
+    } else {
+      const full = await loadPersistentFull(
+        state.field, startISO, endISO, channels, controller.signal);
+      if (generation !== state.generation || deviceId !== state.deviceId) return;
+      filterLocalWindow(full.rawByChannel, startISO, endISO);
+      loaded = {
+        collectedByChannel: full.rawByChannel,
+        retention: full.retention,
+        storage: full.storage,
+        cursor: full.cursor,
+        partial: Boolean(full.partial),
+      };
+    }
+    const rawByChannel = sortedRawByChannel(loaded.collectedByChannel);
+    state.localCache = {
+      key: cacheKey, channelsKey,
+      collectedByChannel: loaded.collectedByChannel,
+      cursor: loaded.cursor, retention: loaded.retention,
+      storage: loaded.storage, partial: loaded.partial,
+    };
     const pages = new Map();
     for (const series of state.series) {
       const samples = series.channel.startsWith("derived_") ?
-        deriveLocalSeries(series.channel, loaded.rawByChannel) :
-        (loaded.rawByChannel.get(series.channel) || [])
+        deriveLocalSeries(series.channel, rawByChannel) :
+        (rawByChannel.get(series.channel) || [])
           .map(raw => localRawSample(series.channel, raw));
       pages.set(series.channel, samples);
     }
@@ -798,7 +931,7 @@ async function refreshPersistentHistory(force = false) {
     state.samples = state.series.flatMap(series =>
       (pages.get(series.channel) || []).map(item => ({
         ...item, phase: series.phase, series_id: series.channel}))).sort(ordered);
-    state.partial = loaded.hasMore;
+    state.partial = loaded.partial;
     state.end = endISO;
     state.localError = null;
     state.localRetention = loaded.retention;
@@ -840,6 +973,7 @@ async function refreshPersistentHistory(force = false) {
   } catch (error) {
     if (error.name === "AbortError") return;
     if (generation !== state.generation || deviceId !== state.deviceId) return;
+    state.localCache = null;
     state.localError = (error.message || "unavailable").slice(0, 160);
     state.localCoverage = null;
     state.pages = new Map();
@@ -1560,6 +1694,39 @@ function setupHistoryResize() {
   }
   window.addEventListener("resize", scheduleHistoryResize);
 }
+async function hydrateLocalRawWords(pinned, selectionGeneration) {
+  const recorded = localRecordedAt(pinned);
+  const at = Date.parse(recorded);
+  if (!Number.isFinite(at) || !pinned.name || !state.deviceId) return;
+  const start = new Date(at - 1000).toISOString();
+  const end = new Date(at + 1000).toISOString();
+  let payload;
+  try {
+    payload = await queryLocalHistory(state.deviceId, {
+      start, end, channels: [pinned.name], limit: 50, includeRaw: true,
+    });
+  } catch (error) {
+    return;
+  }
+  if (selectionGeneration !== state.selectionGeneration ||
+      state.selected !== pinned) return;
+  const match = (payload.samples || []).find(sample =>
+    (pinned.measurement_id != null &&
+     sample.measurement_id === pinned.measurement_id) ||
+    (sample.sequence === pinned.sequence &&
+     localRecordedAt(sample) === recorded));
+  if (!match || match.raw_words === undefined) return;
+  pinned.raw_words = match.raw_words;
+  const cached = state.localCache?.collectedByChannel?.get(pinned.name);
+  if (cached) {
+    const key = localSampleKey(pinned);
+    const item = cached.get(key) ||
+      [...cached.values()].find(sample =>
+        sample.measurement_id === pinned.measurement_id);
+    if (item) item.raw_words = match.raw_words;
+  }
+  renderLocalSelection(pinned);
+}
 function renderLocalSelection(pinned) {
   const persistent = isPersistentHistoryGroup(state.group);
   const fieldText = persistent ?
@@ -1654,6 +1821,10 @@ export async function select(item, pin = true) {
   if (pinned.source === "local_acquisition_history" ||
       pinned.source === "local_acquisition_integration") {
     renderLocalSelection(pinned);
+    if (pinned.source === "local_acquisition_history" &&
+        !pinned.derived_local && pinned.raw_words === undefined) {
+      hydrateLocalRawWords(pinned, state.selectionGeneration).catch(() => {});
+    }
     return;
   }
   if (pinned.source === "diagnostic") {
@@ -1946,7 +2117,7 @@ export function setupHistory() {
     state.selected = state.selectedEvidence = null;
     state.pinned = false;
     state.paused = false; state.follow = true; state.end = null;
-    state.pages = new Map(); state.energyAt = 0;
+    state.pages = new Map(); state.localCache = null; state.energyAt = 0;
     clearCopyFeedback();
     refreshHistory(true).catch(console.error);
     mode();
@@ -1956,12 +2127,13 @@ export function setupHistory() {
     state.follow = false;
     state.end = new Date(Date.parse(state.end) -
       Number(element("history-window").value) * 1000).toISOString();
-    state.pages = new Map(); state.energyAt = 0; state.diagnosticError = null;
+    state.pages = new Map(); state.localCache = null; state.energyAt = 0;
+    state.diagnosticError = null;
     refreshHistory(true).catch(console.error);
     mode();
   });
   element("history-window").addEventListener("change", () => {
-    state.pages = new Map(); state.energyAt = 0;
+    state.pages = new Map(); state.localCache = null; state.energyAt = 0;
     refreshHistory(true).catch(console.error);
   });
   element("history-samples").addEventListener("change", event =>

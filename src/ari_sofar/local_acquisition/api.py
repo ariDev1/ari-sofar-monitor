@@ -2,13 +2,17 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import gzip
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import hashlib
 import hmac
 import json
 from pathlib import Path
+import socket
 import threading
 from typing import Any
 from urllib.parse import parse_qs, urlparse
+import zlib
 
 from ..gateway.security import load_owner_only_token
 from ..transport.channel import is_loopback_host
@@ -24,6 +28,181 @@ from .recorder import (
 )
 
 MAX_REQUEST_BYTES = 4096
+_ETAG_VOLATILE_KEYS = frozenset({"generated_at", "age_s"})
+
+
+def _select_content_encoding(header: str | None) -> str | None:
+    """Negotiate gzip/deflate only when explicitly accepted by the client."""
+    if not header:
+        return None
+    qualities: dict[str, float] = {}
+    for part in header.split(","):
+        token, *params = part.strip().split(";")
+        name = token.strip().lower()
+        if not name:
+            continue
+        quality = 1.0
+        for param in params:
+            key, _, value = param.strip().partition("=")
+            if key.strip().lower() == "q":
+                try:
+                    quality = float(value.strip())
+                except ValueError:
+                    quality = 0.0
+        if not 0.0 <= quality <= 1.0:
+            quality = 0.0
+        qualities[name] = quality
+
+    def accepted(name: str) -> float:
+        if name in qualities:
+            return qualities[name]
+        return qualities.get("*", 0.0)
+
+    candidates = [
+        (accepted("gzip"), 2, "gzip"),
+        (accepted("deflate"), 1, "deflate"),
+    ]
+    quality, _preference, name = max(candidates)
+    return name if quality > 0 else None
+
+
+def _stable_etag_payload(value: Any) -> Any:
+    """Canonical payload for ETag, excluding continuously ticking age fields.
+
+    Block outcome/raw/freshness/sequence changes still alter the digest; only
+    derived wall-clock age and generation timestamps are ignored so repeated
+    reads within an unchanged completed cycle can return 304.
+    """
+    if isinstance(value, dict):
+        return {
+            key: _stable_etag_payload(item)
+            for key, item in value.items()
+            if key not in _ETAG_VOLATILE_KEYS
+        }
+    if isinstance(value, list):
+        return [_stable_etag_payload(item) for item in value]
+    return value
+
+
+def _payload_etag(payload: dict[str, Any]) -> str:
+    canonical = json.dumps(
+        _stable_etag_payload(payload), sort_keys=True,
+        separators=(",", ":")).encode("utf-8")
+    return '"' + hashlib.sha256(canonical).hexdigest() + '"'
+
+
+def _etag_matches(header: str | None, etag: str) -> bool:
+    if not header:
+        return False
+    normalized = etag.strip()
+    for candidate in header.split(","):
+        token = candidate.strip()
+        if token == "*":
+            return True
+        if token.startswith("W/"):
+            token = token[2:].strip()
+        if token == normalized:
+            return True
+    return False
+
+
+class _BoundedThreadingHTTPServer(ThreadingHTTPServer):
+    """Bounded keep-alive HTTP/1.1 server with explicit overload failures."""
+
+    allow_reuse_address = True
+    daemon_threads = True
+
+    def __init__(self, server_address, handler_class, *,
+                 max_workers: int = 8, request_queue_size: int = 64,
+                 socket_timeout_s: float = 4.0):
+        self.request_queue_size = int(request_queue_size)
+        self.max_workers = int(max_workers)
+        self.socket_timeout_s = float(socket_timeout_s)
+        self._worker_slots = threading.BoundedSemaphore(self.max_workers)
+        self._stats_lock = threading.Lock()
+        self._active_requests: set[Any] = set()
+        self.active_worker_count = 0
+        self.total_connection_count = 0
+        self.overload_rejection_count = 0
+        self.not_modified_response_count = 0
+        self.content_encoded_response_count = 0
+        super().__init__(server_address, handler_class)
+
+    def process_request(self, request, client_address):
+        with self._stats_lock:
+            self.total_connection_count += 1
+        with self._stats_lock:
+            self._active_requests.add(request)
+        if not self._worker_slots.acquire(blocking=False):
+            with self._stats_lock:
+                self._active_requests.discard(request)
+                self.overload_rejection_count += 1
+            self._send_overload_response(request)
+            self.shutdown_request(request)
+            return
+        with self._stats_lock:
+            self.active_worker_count += 1
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            with self._stats_lock:
+                self._active_requests.discard(request)
+                self.active_worker_count = max(
+                    0, self.active_worker_count - 1)
+            self._worker_slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            with self._stats_lock:
+                self._active_requests.discard(request)
+                self.active_worker_count = max(
+                    0, self.active_worker_count - 1)
+            self._worker_slots.release()
+
+    def server_close(self):
+        with self._stats_lock:
+            active = list(self._active_requests)
+        for request in active:
+            try:
+                request.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                request.close()
+            except OSError:
+                pass
+        super().server_close()
+
+    @staticmethod
+    def _send_overload_response(request) -> None:
+        try:
+            body = json.dumps({
+                "contract": SNAPSHOT_CONTRACT,
+                "read_only": True,
+                "physical_write_capability": False,
+                "error": "server_overloaded",
+                "error_category": "server_overloaded",
+                "message": "Local acquisition API worker limit reached; retry shortly",
+                "retry_after_s": 1,
+            }, sort_keys=True, separators=(",", ":")).encode("utf-8")
+            response = (
+                b"HTTP/1.1 503 Service Unavailable\r\n"
+                b"Content-Type: application/json\r\n"
+                + f"Content-Length: {len(body)}\r\n".encode("ascii")
+                + b"Cache-Control: no-store\r\n"
+                b"Retry-After: 1\r\n"
+                b"Connection: close\r\n\r\n" + body
+            )
+            try:
+                request.settimeout(0.5)
+            except OSError:
+                pass
+            request.sendall(response)
+        except OSError:
+            pass
 
 
 def load_local_api_token(token_file: str | Path) -> str:
@@ -93,14 +272,38 @@ class LocalApiError(ValueError):
 
 
 class _LocalHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
     server_version = SERVICE_NAME
     sys_version = ""
+
+    def setup(self):
+        super().setup()
+        timeout = getattr(self.server, "socket_timeout_s", 4.0)
+        try:
+            self.connection.settimeout(float(timeout))
+        except OSError:
+            pass
 
     def log_message(self, format, *args):  # noqa: A002
         return
 
+    def _increment_server_stat(self, name: str) -> None:
+        lock = getattr(self.server, "_stats_lock", None)
+        if lock is None:
+            return
+        with lock:
+            setattr(self.server, name,
+                    int(getattr(self.server, name, 0)) + 1)
+
+    def handle(self):
+        try:
+            super().handle()
+        except (OSError, TimeoutError, ConnectionError):
+            self.close_connection = True
+
     def _json(self, status: int, payload: dict[str, Any], *,
               authenticate: bool = False) -> None:
+        serialization_failed = False
         try:
             encoded = json.dumps(payload, sort_keys=True,
                                  separators=(",", ":")).encode("utf-8")
@@ -109,6 +312,7 @@ class _LocalHandler(BaseHTTPRequestHandler):
             # errors tear down the request handler or acquisition process.
             status = 500
             authenticate = False
+            serialization_failed = True
             error = {
                 "contract": SNAPSHOT_CONTRACT,
                 "error": "response_serialization_failed",
@@ -117,14 +321,57 @@ class _LocalHandler(BaseHTTPRequestHandler):
             }
             encoded = json.dumps(error, sort_keys=True,
                                  separators=(",", ":")).encode("utf-8")
+        etag = None
+        request_path = urlparse(getattr(self, "path", "") or "").path
+        if status == 200 and getattr(self, "command", None) == "GET" \
+                and not serialization_failed and request_path in (
+                    "/v1/snapshot", "/v1/status", "/v1/health"):
+            etag = _payload_etag(payload)
+            if _etag_matches(self.headers.get("If-None-Match"), etag):
+                self._increment_server_stat("not_modified_response_count")
+                self.send_response(304)
+                self.send_header("ETag", etag)
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Vary", "Accept-Encoding")
+                if self.close_connection:
+                    self.send_header("Connection", "close")
+                self.end_headers()
+                return
+        body = encoded
+        content_encoding = None
+        selected = _select_content_encoding(
+            self.headers.get("Accept-Encoding"))
+        if selected is not None:
+            try:
+                if selected == "gzip":
+                    body = gzip.compress(encoded, compresslevel=6)
+                else:
+                    body = zlib.compress(encoded, 6)
+                content_encoding = selected
+                self._increment_server_stat(
+                    "content_encoded_response_count")
+            except Exception:
+                body = encoded
+                content_encoding = None
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(encoded)))
+        self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        self.send_header("Vary", "Accept-Encoding")
+        if etag is not None:
+            self.send_header("ETag", etag)
+        if content_encoding is not None:
+            self.send_header("Content-Encoding", content_encoding)
         if authenticate:
             self.send_header("WWW-Authenticate", "Bearer")
+        if self.close_connection:
+            self.send_header("Connection", "close")
         self.end_headers()
-        self.wfile.write(encoded)
+        if body:
+            try:
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                self.close_connection = True
 
     def _authenticated(self) -> bool:
         header = self.headers.get("Authorization", "")
@@ -592,14 +839,17 @@ class LocalAcquisitionApi:
                 raise LocalApiError(
                     "PCU commissioning token must be distinct from the "
                     "read/snapshot API token")
-        self._server: HTTPServer | None = None
+        self._server: _BoundedThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
 
     def start(self) -> "LocalAcquisitionApi":
         if self._server is not None:
             return self
-        server = ThreadingHTTPServer(
-            (self.config.bind_address, self.config.port), _LocalHandler)
+        server = _BoundedThreadingHTTPServer(
+            (self.config.bind_address, self.config.port), _LocalHandler,
+            max_workers=self.config.max_workers,
+            request_queue_size=self.config.request_queue_size,
+            socket_timeout_s=self.config.request_timeout_s)
         server.owner = self.owner  # type: ignore[attr-defined]
         server.api_token = self._token  # type: ignore[attr-defined]
         server.pcu_commissioning_config = self.pcu_commissioning_config  # type: ignore[attr-defined]

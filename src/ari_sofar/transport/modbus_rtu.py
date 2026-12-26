@@ -19,9 +19,11 @@ import hashlib
 import math
 import os
 from pathlib import Path
+import queue
 import tempfile
 import threading
 import time
+from typing import Any
 
 from .base import RegisterTransport
 from .channel import canonical_serial_path
@@ -555,6 +557,65 @@ def map_serial_exception(exc: BaseException, *, opening: bool) -> Exception:
         f"Modbus RTU serial error: {name}: {message}")
 
 
+@dataclass
+class _SerialJob:
+    operation: Any
+    done: threading.Event = field(default_factory=threading.Event)
+    outcome: dict = field(default_factory=dict)
+
+
+class _SerialWorker:
+    """Persistent daemon worker for bounded serial calls.
+
+    One fixed worker is created lazily per transport role (I/O and close) and
+    reused for every transaction, replacing per-read/write/flush/close thread
+    creation. The worker remains daemon so a broken serial handle that ignores
+    close/timeout cannot block process exit; a timed-out call is abandoned and
+    the transport is quarantined, never retried.
+    """
+
+    def __init__(self, name: str):
+        self.name = name
+        self._queue: queue.SimpleQueue = queue.SimpleQueue()
+        self._lock = threading.Lock()
+        self._thread: threading.Thread | None = None
+        self._stop_requested = False
+
+    def submit(self, operation) -> _SerialJob:
+        job = _SerialJob(operation)
+        with self._lock:
+            if self._stop_requested:
+                raise RuntimeError("serial worker is stopped")
+            if self._thread is None or not self._thread.is_alive():
+                self._thread = threading.Thread(
+                    target=self._run, name=self.name, daemon=True)
+                self._thread.start()
+        self._queue.put(job)
+        return job
+
+    def _run(self) -> None:
+        while True:
+            item = self._queue.get()
+            if item is None:
+                return
+            try:
+                item.outcome["value"] = item.operation()
+            except BaseException as exc:  # preserved and mapped by caller
+                item.outcome["error"] = exc
+            finally:
+                item.done.set()
+
+    def stop(self, timeout: float = 0.05) -> None:
+        with self._lock:
+            self._stop_requested = True
+            thread = self._thread
+        if thread is None:
+            return
+        self._queue.put(None)
+        if thread is not threading.current_thread():
+            thread.join(timeout)
+
+
 class ModbusRtuTransport(RegisterTransport):
     """FC03-only native Modbus RTU adapter owning one serial channel session."""
 
@@ -655,6 +716,12 @@ class ModbusRtuTransport(RegisterTransport):
         self._quarantine_reason = None
         self._transaction_lock = threading.Lock()
         self._state_lock = threading.Lock()
+        # Fixed per-transport workers (threads created lazily on first use).
+        worker_suffix = hashlib.sha256(
+            self._canonical_path.encode()).hexdigest()[:8]
+        self._io_worker = _SerialWorker(f"modbus-rtu-io-{worker_suffix}")
+        self._close_worker = _SerialWorker(f"modbus-rtu-close-{worker_suffix}")
+        self._workers_stopped = False
         self._session_thread_lock = None
         self._session_lock_fd = None
         self._session_lock_path = None
@@ -797,20 +864,19 @@ class ModbusRtuTransport(RegisterTransport):
                 pass
             finally:
                 self._tioclex_applied = False
-        finished = threading.Event()
-
         def closer():
             try:
                 serial_port.close()
             except Exception:
                 pass
-            finally:
-                finished.set()
 
-        thread = threading.Thread(target=closer, daemon=True,
-                                  name="modbus-rtu-close")
-        thread.start()
-        finished.wait(max(0.05, min(self.serial_timeout_s, 0.5)))
+        try:
+            job = self._close_worker.submit(closer)
+        except RuntimeError:
+            # Worker already stopped (idempotent shutdown path only).
+            closer()
+            return
+        job.done.wait(max(0.05, min(self.serial_timeout_s, 0.5)))
 
     def _quarantine(self, reason: str) -> None:
         self._quarantined = True
@@ -874,45 +940,37 @@ class ModbusRtuTransport(RegisterTransport):
             else:
                 self._runtime.last_failure = None
 
-    def _bounded_io(self, label: str, operation, timeout: float):
-        """Run write/flush with a hard wall-clock bound and cancellation."""
-        outcome = {}
-        finished = threading.Event()
-
-        def runner():
-            try:
-                outcome["value"] = operation()
-            except BaseException as exc:  # preserved and mapped by caller
-                outcome["error"] = exc
-            finally:
-                finished.set()
-
-        thread = threading.Thread(target=runner, daemon=True,
-                                  name=f"modbus-rtu-{label}")
-        thread.start()
-        deadline = time.monotonic() + timeout
-        while not finished.is_set():
+    def _wait_serial_job(self, job: _SerialJob, *, timeout: float,
+                         label: str, read: bool = False):
+        """Await a persistent-worker job with a monotonic bound/cancel checks."""
+        deadline = time.monotonic() + max(0.0, timeout)
+        while not job.done.is_set():
             if self._cancel_event is not None and self._cancel_event.is_set():
                 self._diagnostics.cancelled += 1
                 self._close_serial_quietly()
-                thread.join(0.01)
                 raise TransportCancelledError(
                     f"Modbus RTU {label} cancelled")
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 self._close_serial_quietly()
-                thread.join(0.01)
+                if read:
+                    return self._READ_DEADLINE
                 raise TransportTimeoutError(
                     f"Modbus RTU {label} exceeded the bounded "
                     f"{timeout:g} s serial timeout")
-            finished.wait(min(remaining, 0.02))
-        if "error" in outcome:
-            exc = outcome["error"]
+            job.done.wait(min(remaining, 0.01))
+        if "error" in job.outcome:
+            exc = job.outcome["error"]
             mapped = map_serial_exception(exc, opening=False)
             if isinstance(mapped, Exception):
                 raise mapped from exc
             raise exc
-        return outcome.get("value")
+        return job.outcome.get("value")
+
+    def _bounded_io(self, label: str, operation, timeout: float):
+        """Run write/flush on the persistent I/O worker with a hard bound."""
+        job = self._io_worker.submit(operation)
+        return self._wait_serial_job(job, timeout=timeout, label=label)
 
     def _set_timeout(self, value: float) -> None:
         serial_port = self._serial
@@ -1072,41 +1130,20 @@ class ModbusRtuTransport(RegisterTransport):
     _READ_DEADLINE = object()
 
     def _bounded_read(self, serial_port, size: int, timeout_s: float):
-        """Read a bounded chunk without allowing a blocking read indefinitely."""
-        outcome = {}
-        finished = threading.Event()
+        """Read a bounded chunk on the persistent I/O worker."""
+        job = self._io_worker.submit(lambda: serial_port.read(size))
+        value = self._wait_serial_job(
+            job, timeout=timeout_s, label="read", read=True)
+        if value is self._READ_DEADLINE:
+            return value
+        return value if value is not None else b""
 
-        def runner():
-            try:
-                outcome["data"] = serial_port.read(size)
-            except BaseException as exc:
-                outcome["error"] = exc
-            finally:
-                finished.set()
-
-        thread = threading.Thread(target=runner, daemon=True,
-                                  name="modbus-rtu-read")
-        thread.start()
-        deadline = time.monotonic() + max(0.0, timeout_s)
-        while not finished.is_set():
-            if self._cancel_event is not None and self._cancel_event.is_set():
-                self._diagnostics.cancelled += 1
-                self._close_serial_quietly()
-                thread.join(0.01)
-                raise TransportCancelledError("Modbus RTU read cancelled")
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                self._close_serial_quietly()
-                thread.join(0.01)
-                return self._READ_DEADLINE
-            finished.wait(min(remaining, 0.01))
-        if "error" in outcome:
-            exc = outcome["error"]
-            mapped = map_serial_exception(exc, opening=False)
-            if isinstance(mapped, Exception):
-                raise mapped from exc
-            raise exc
-        return outcome.get("data", b"")
+    def _stop_workers(self) -> None:
+        if self._workers_stopped:
+            return
+        self._workers_stopped = True
+        self._io_worker.stop(0.05)
+        self._close_worker.stop(0.05)
 
     def _receive_response(self, quantity: int) -> bytes:
         serial_port = self._serial
@@ -1459,6 +1496,7 @@ class ModbusRtuTransport(RegisterTransport):
                 return
             self._disconnected = True
             self._close_serial_quietly()
+            self._stop_workers()
             self._release_session_ownership()
 
     def diagnostics(self) -> dict:

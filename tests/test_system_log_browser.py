@@ -461,11 +461,13 @@ def test_system_log_dock_live_filters_details_copy_exports_and_controls(tmp_path
                            restored_height) < 8
                 page.locator("#system-log-close").click()
                 assert page.locator("#system-log-panel").is_hidden()
-                count_before = page.locator("#system-log-summary").inner_text()
+                # Closed panels are not live subscribers: no stream updates or
+                # polling occur while closed; opening performs a bounded reload.
+                closed_summary = page.locator("#system-log-summary").inner_text()
                 service["record"](message="Closed-panel live event")
-                page.wait_for_function(
-                    """before => (document.getElementById('system-log-summary')?.textContent || '')
-                      !== before""", arg=count_before, timeout=10000)
+                page.wait_for_timeout(600)
+                assert page.locator("#system-log-summary").inner_text() == \
+                    closed_summary
                 page.locator("#system-log-open").click()
                 page.locator("#system-log-panel").wait_for(state="visible", timeout=5000)
                 page.wait_for_function(

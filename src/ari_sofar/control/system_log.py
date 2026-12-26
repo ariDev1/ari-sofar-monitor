@@ -2940,6 +2940,10 @@ def _matches(event: Mapping[str, Any], *, device_ids: list[str] | None,
 REMOTE_EVENT_CACHE_TTL_S = 2.0
 REMOTE_EVENT_FAILURE_CACHE_TTL_S = 5.0
 REMOTE_EVENT_CACHE_MAX_ITEMS = 20000
+REMOTE_DELTA_LIMIT = 500
+REMOTE_DELTA_MAX_PAGES = 12
+REMOTE_STREAM_STATE_MAX_SOURCES = 32
+REMOTE_STREAM_MAX_GAPS = 100
 
 
 def classify_transport_failure(transport: Any, error_category: Any,
@@ -4312,8 +4316,224 @@ class SystemLogService:
         self._remote_received: OrderedDict[str, str] = OrderedDict()
         self._remote_published: OrderedDict[str, None] = OrderedDict()
         self._remote_last_poll_mono: float | None = None
+        self._remote_stream_states: OrderedDict[str, dict[str, Any]] = OrderedDict()
 
     # ---- retained remote event projection (RAM-only, no duplicate store) --
+    def _remote_stream_state(self, key: str) -> dict[str, Any]:
+        with self._lock:
+            state = self._remote_stream_states.get(key)
+            if state is None:
+                state = {
+                    "last_sequence": None,
+                    "initialized": False,
+                    "sequence_gaps": [],
+                    "pruned_before_retained": False,
+                    "last_poll_utc": None,
+                    "last_success_utc": None,
+                    "last_error": None,
+                    "catch_up_pending": False,
+                    "pages_last_poll": 0,
+                    "rows_last_poll": 0,
+                }
+                self._remote_stream_states[key] = state
+            self._remote_stream_states.move_to_end(key)
+            while len(self._remote_stream_states) > REMOTE_STREAM_STATE_MAX_SOURCES:
+                self._remote_stream_states.popitem(last=False)
+            return state
+
+    def _record_stream_gap(self, state: dict[str, Any],
+                           after_sequence: int, before_sequence: int) -> None:
+        missing = int(before_sequence) - int(after_sequence) - 1
+        if missing <= 0:
+            return
+        gap = {"after_sequence": int(after_sequence),
+               "before_sequence": int(before_sequence),
+               "missing_count": missing}
+        gaps = state.setdefault("sequence_gaps", [])
+        if gap not in gaps:
+            gaps.append(gap)
+            if len(gaps) > REMOTE_STREAM_MAX_GAPS:
+                del gaps[:-REMOTE_STREAM_MAX_GAPS]
+
+    def _merge_stream_status(self, key: str,
+                             status: dict[str, Any]) -> dict[str, Any]:
+        with self._lock:
+            state = self._remote_stream_states.get(key)
+            if state is None:
+                return status
+            state = dict(state)
+            state_gaps = list(state.get("sequence_gaps") or [])
+        gaps = list(status.get("sequence_gaps") or [])
+        for gap in state_gaps:
+            if gap not in gaps:
+                gaps.append(gap)
+        gaps.sort(key=lambda item: (
+            int(item.get("after_sequence") or 0),
+            int(item.get("before_sequence") or 0)))
+        if gaps:
+            status["sequence_gaps"] = gaps
+        if state.get("pruned_before_retained"):
+            status["pruned_before_retained"] = True
+        status["stream_cursor_sequence"] = state.get("last_sequence")
+        status["stream_catch_up_pending"] = bool(state.get("catch_up_pending"))
+        status["stream_last_poll_utc"] = state.get("last_poll_utc")
+        if state.get("last_error"):
+            status["stream_last_error"] = state.get("last_error")
+        return status
+
+    @staticmethod
+    def _delta_rows(rows: Iterable[Any], cursor: int) -> list[dict[str, Any]]:
+        """Return valid retained rows strictly after cursor in sequence order."""
+        by_sequence: dict[int, dict[str, Any]] = {}
+        for row in rows:
+            if not isinstance(row, Mapping):
+                continue
+            sequence = row.get("sequence")
+            if isinstance(sequence, bool) or not isinstance(sequence, int):
+                continue
+            if sequence <= cursor or sequence in by_sequence:
+                continue
+            by_sequence[sequence] = dict(row)
+        return [by_sequence[sequence] for sequence in sorted(by_sequence)]
+
+    def _fetch_local_delta_page(self, device: Any, *,
+                                after_sequence: int | None,
+                                limit: int) -> list[Mapping[str, Any]]:
+        interface = _local_snapshot_interface_for_events(device)
+        if interface is None:
+            raise RuntimeError("no shared_snapshot interface with retained events")
+        token_file = getattr(interface, "token_file", None)
+        if not token_file:
+            raise RuntimeError("owner-only snapshot/events token file is not configured")
+        from ari_sofar.local_acquisition.client import SnapshotClient
+        client = SnapshotClient(
+            getattr(interface, "address", None) or "127.0.0.1",
+            port=int(getattr(interface, "port", None) or 18082),
+            token_file=token_file,
+            use_tls=bool(getattr(interface, "use_tls", False)),
+            ca_file=getattr(interface, "ca_file", None),
+            network_timeout_s=float(
+                getattr(interface, "network_timeout_s", 4.0) or 4.0))
+        try:
+            payload = client.fetch_events(
+                limit=int(limit), after_sequence=after_sequence,
+                before_sequence=None, newest_first=False)
+        finally:
+            client.close()
+        if not isinstance(payload, Mapping):
+            raise RuntimeError("events response must be a JSON object")
+        return [row for row in (payload.get("events") or [])
+                if isinstance(row, Mapping)]
+
+    def _fetch_ems_delta_page(self, runtime, *,
+                              after_sequence: int | None,
+                              limit: int) -> list[Mapping[str, Any]]:
+        proxy = getattr(runtime, "ems_controller_proxy", None)
+        config = getattr(proxy, "config", None) if proxy is not None else None
+        if proxy is None or not getattr(config, "enabled", False) or \
+                not hasattr(proxy, "events_payload"):
+            raise RuntimeError("EMS controller event proxy is not configured")
+        kwargs: dict[str, Any] = {"limit": int(limit)}
+        if after_sequence is not None:
+            kwargs["after_sequence"] = int(after_sequence)
+        payload = proxy.events_payload(**kwargs)
+        if not isinstance(payload, Mapping) or payload.get("online") is not True:
+            error = None
+            if isinstance(payload, Mapping):
+                err = payload.get("error")
+                error = (err.get("message") if isinstance(err, Mapping)
+                         else str(err or "EMS controller event history unavailable"))
+            raise RuntimeError(error or "EMS controller event history unavailable")
+        return [row for row in (payload.get("events") or [])
+                if isinstance(row, Mapping)]
+
+    def _poll_delta_pages(self, key: str, *, fetcher) -> list[Mapping[str, Any]]:
+        """Bounded per-source cursor poll with explicit gap detection.
+
+        The first poll establishes a sequence baseline without replaying old
+        retained history (the browser's HTTP query owns full history).  Later
+        polls request only rows after the last processed sequence, paging
+        bounded forward if needed; any sequence skip is recorded explicitly.
+        """
+        state = self._remote_stream_state(key)
+        now = _now_iso()
+        state["last_poll_utc"] = now
+        collected: list[Mapping[str, Any]] = []
+        try:
+            cursor = state.get("last_sequence")
+            if not state.get("initialized") or cursor is None:
+                rows = fetcher(after_sequence=None, limit=1)
+                baseline = [row.get("sequence") for row in rows
+                            if isinstance(row.get("sequence"), int) and
+                            not isinstance(row.get("sequence"), bool)]
+                state["last_sequence"] = max(baseline) if baseline else 0
+                state["initialized"] = True
+                state["catch_up_pending"] = False
+                state["pages_last_poll"] = 1
+                state["rows_last_poll"] = 0
+                state["last_success_utc"] = now
+                state["last_error"] = None
+                return []
+            cursor = int(cursor)
+            pages = 0
+            last_page_full = False
+            while pages < REMOTE_DELTA_MAX_PAGES:
+                rows = fetcher(after_sequence=cursor,
+                               limit=REMOTE_DELTA_LIMIT)
+                pages += 1
+                page_rows = self._delta_rows(rows, cursor)
+                last_page_full = len(rows) >= REMOTE_DELTA_LIMIT
+                if not page_rows:
+                    break
+                previous = cursor
+                for row in page_rows:
+                    sequence = int(row["sequence"])
+                    if sequence > previous + 1:
+                        self._record_stream_gap(state, previous, sequence)
+                    previous = sequence
+                collected.extend(page_rows)
+                cursor = int(page_rows[-1]["sequence"])
+                state["last_sequence"] = cursor
+                if not last_page_full:
+                    break
+            state["catch_up_pending"] = bool(
+                last_page_full and pages >= REMOTE_DELTA_MAX_PAGES)
+            state["pages_last_poll"] = pages
+            state["rows_last_poll"] = len(collected)
+            state["last_success_utc"] = _now_iso()
+            state["last_error"] = None
+            return collected
+        except Exception as exc:
+            state["last_error"] = redact_text(f"{type(exc).__name__}: {exc}")
+            state["last_poll_utc"] = _now_iso()
+            return collected
+
+    def _poll_local_acquisition_delta(self, runtime) -> list[Mapping[str, Any]]:
+        devices = list(getattr(runtime.settings, "devices", ()) or ())
+        device = next((item for item in devices
+                       if getattr(item, "id", None) == "inverter_home"), None)
+        if device is None:
+            return []
+        interface = _local_snapshot_interface_for_events(device)
+        if interface is None or not getattr(interface, "token_file", None):
+            return []
+        key = f"local_acquisition:{getattr(device, 'id', 'unknown')}"
+        return self._poll_delta_pages(
+            key,
+            fetcher=lambda *, after_sequence, limit: self._fetch_local_delta_page(
+                device, after_sequence=after_sequence, limit=limit))
+
+    def _poll_ems_controller_delta(self, runtime) -> list[Mapping[str, Any]]:
+        proxy = getattr(runtime, "ems_controller_proxy", None)
+        config = getattr(proxy, "config", None) if proxy is not None else None
+        if proxy is None or not getattr(config, "enabled", False) or \
+                not hasattr(proxy, "events_payload"):
+            return []
+        return self._poll_delta_pages(
+            "ems_controller",
+            fetcher=lambda *, after_sequence, limit: self._fetch_ems_delta_page(
+                runtime, after_sequence=after_sequence, limit=limit))
+
     def _remote_received_at(self, event_id: str) -> str:
         with self._lock:
             existing = self._remote_received.get(event_id)
@@ -4477,7 +4697,8 @@ class SystemLogService:
             if getattr(device, "id", None) != "inverter_home":
                 continue
             rows, status, device_obj = self._fetch_local_acquisition_remote(runtime, device)
-            statuses.append(status)
+            statuses.append(self._merge_stream_status(
+                f"local_acquisition:{getattr(device, 'id', 'unknown')}", status))
             projected.extend(_project_local_acquisition_events(
                 rows, device_obj, received_at=self._remote_received_at))
         if not any(getattr(d, "id", None) == "inverter_home" for d in devices):
@@ -4490,7 +4711,7 @@ class SystemLogService:
                                if getattr(d, "id", None) == "inverter_home"),
                               devices[0] if devices else None)
         ems_rows, ems_status = self._fetch_ems_controller_remote(runtime)
-        statuses.append(ems_status)
+        statuses.append(self._merge_stream_status("ems_controller", ems_status))
         projected.extend(_project_ems_controller_events(
             ems_rows,
             device_id=getattr(default_device, "id", None),
@@ -4536,8 +4757,25 @@ class SystemLogService:
             if not force and last is not None and now_mono - last < 5.0:
                 return []
             self._remote_last_poll_mono = now_mono
+        projected: list[dict[str, Any]] = []
         try:
-            events, _statuses = self.remote_events(runtime)
+            devices = list(getattr(runtime.settings, "devices", ()) or ())
+            device = next((item for item in devices
+                           if getattr(item, "id", None) == "inverter_home"), None)
+            local_rows = self._poll_local_acquisition_delta(runtime)
+            if local_rows and device is not None:
+                projected.extend(_project_local_acquisition_events(
+                    local_rows, device,
+                    received_at=self._remote_received_at))
+            ems_rows = self._poll_ems_controller_delta(runtime)
+            if ems_rows:
+                default_device = device or (devices[0] if devices else None)
+                projected.extend(_project_ems_controller_events(
+                    ems_rows,
+                    device_id=getattr(default_device, "id", None),
+                    device_name=getattr(default_device, "name", None),
+                    received_at=self._remote_received_at))
+            events = _aggregate_projected_events(projected)
         except Exception:
             return []
         new_events: list[dict[str, Any]] = []

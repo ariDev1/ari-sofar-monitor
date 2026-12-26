@@ -50,6 +50,28 @@ LOAD_REGISTERS = (
 _channel_locks_guard = threading.Lock()
 _channel_locks: dict[tuple, threading.Lock] = {}
 LOCK_TIMEOUT = 5.0
+# Snapshot HTTP timeout/unavailable is a transport-loss signal for the monitor
+# cycle (stop after the first failed fetch and apply the normal backoff),
+# while remaining a distinct error category from channel/ownership errors.
+_TRANSPORT_LOST_CATEGORIES = frozenset({
+    "connection_lost", "gateway_unavailable", "network_timeout",
+    "snapshot_unavailable", "snapshot_timeout",
+})
+
+
+def _transport_lost_category(category: object) -> bool:
+    return category in _TRANSPORT_LOST_CATEGORIES
+
+
+def _channel_lock_exempt(device) -> bool:
+    """A shared-snapshot monitor read does not own the physical RS485 channel.
+
+    The local acquisition owner on Omarchy serializes the physical channel and
+    serves snapshots/on-demand reads; a workstation process must not take the
+    local serial/process lock (which a running Viewer/local owner process may
+    already hold for the same device channel identity).
+    """
+    return getattr(device, "transport", None) == "shared_snapshot"
 
 
 class ChannelLockError(RuntimeError):
@@ -103,6 +125,9 @@ def _channel_lock(device):
 
 @contextmanager
 def _serialized_channel(device, *, timeout=None):
+    if _channel_lock_exempt(device):
+        yield
+        return
     if timeout is None:
         timeout = LOCK_TIMEOUT
     key = device_channel_key(device)
@@ -393,7 +418,7 @@ def acquire_cycle(device, transport, catalogue, store, *, state_scheduler=None,
                 pause_observed = True
                 break
             pending.append({"block": communication})
-            if communication.error_category == "connection_lost":
+            if _transport_lost_category(communication.error_category):
                 connection_lost = True
                 break
         # Signed AC LOAD/EPS extension: mask first, exact per-address gating.
@@ -406,7 +431,7 @@ def acquire_cycle(device, transport, catalogue, store, *, state_scheduler=None,
                 pause_observed = True
             else:
                 pending.append({"block": mask_block})
-                if mask_block.error_category == "connection_lost":
+                if _transport_lost_category(mask_block.error_category):
                     connection_lost = True
                 elif (mask_block.outcome == "success" and
                       mask_block.raw is not None and len(mask_block.raw) == 4):
@@ -432,7 +457,8 @@ def acquire_cycle(device, transport, catalogue, store, *, state_scheduler=None,
                                 pause_observed = True
                                 break
                             pending.append({"block": communication})
-                            if communication.error_category == "connection_lost":
+                            if _transport_lost_category(
+                                    communication.error_category):
                                 connection_lost = True
                                 break
     except ChannelLockError:
@@ -469,6 +495,8 @@ def acquire_cycle(device, transport, catalogue, store, *, state_scheduler=None,
 
     if optional_schedulers is not None:
         for scheduler in optional_schedulers:
+            if connection_lost:
+                break
             if control is not None and not control.requested:
                 break
             if not scheduler.enabled:
@@ -714,9 +742,8 @@ def run_worker(device, transport_factory, catalogue, store, cycles=None, stop_ev
                 notify(cycle_id, blocks, overrun)
                 electrical_ok = all(block.outcome == "success" for block in blocks)
                 transport_lost = any(
-                    getattr(block, "error_category", None) in (
-                        "connection_lost", "gateway_unavailable",
-                        "network_timeout")
+                    _transport_lost_category(
+                        getattr(block, "error_category", None))
                     for block in blocks)
                 if control is not None and hasattr(transport, "diagnostics"):
                     try:
@@ -732,9 +759,9 @@ def run_worker(device, transport_factory, catalogue, store, cycles=None, stop_ev
                                  "transport connection lost")
                     category = next((getattr(block, "error_category", None)
                                      for block in blocks
-                                     if getattr(block, "error_category", None)
-                                     in ("connection_lost", "gateway_unavailable",
-                                         "network_timeout")), None)
+                                     if _transport_lost_category(
+                                         getattr(block, "error_category",
+                                                None))), None)
                     if control is not None:
                         control.mark_offline(error, category)
                 elif any(block.outcome == "success" for block in blocks):

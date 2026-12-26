@@ -57,6 +57,17 @@ class AcquisitionOwnership:
         self.lock_path = self.path.with_name(self.path.name + ".lock")
         self._wall_clock = wall_clock or (lambda: datetime.now(timezone.utc))
         self._lock = threading.RLock()
+        self._mutation_generation = 0
+
+    @property
+    def mutation_generation(self) -> int:
+        """In-memory counter incremented on every durable lease mutation.
+
+        Lets an owner cache a validated lease decision without re-opening the
+        ownership file per block, while still noticing a lease acquired or
+        released through this process immediately (including handover).
+        """
+        return self._mutation_generation
 
     def _now(self) -> datetime:
         value = self._wall_clock()
@@ -91,6 +102,7 @@ class AcquisitionOwnership:
                 self.path.unlink()
             except FileNotFoundError:
                 pass
+            self._mutation_generation += 1
             return
         payload = (json.dumps(data, sort_keys=True, indent=2) + "\n").encode()
         temp = self.path.with_name(f".{self.path.name}.tmp.{os.getpid()}")
@@ -101,6 +113,7 @@ class AcquisitionOwnership:
         finally:
             os.close(fd)
         os.replace(temp, self.path)
+        self._mutation_generation += 1
 
     def _with_lock(self, callback):
         with self._lock:
@@ -212,9 +225,28 @@ class AcquisitionOwnership:
 
         return self._with_lock(mutate)
 
-    def ensure_local(self, owner_id: str, *, ttl_s: float = 30.0
+    def ensure_local(self, owner_id: str, *, ttl_s: float = 30.0,
+                     renew_margin_s: float | None = None
                      ) -> tuple[dict[str, Any] | None, bool]:
-        """Renew/acquire local acquisition lease if no conflicting lease exists."""
+        """Acquire/validate local acquisition lease; renew only near expiry.
+
+        Every call still reads and validates the active lease/conflicts under
+        the file lock (fail-closed yield conflicts, command-only autonomous
+        ownership continues).  The durable lease file is rewritten/fsynced
+        only when absent or when the remaining validity is within the renewal
+        margin, avoiding a per-cycle fsync on every acquisition cycle while
+        preserving the configured TTL and conflict/handover semantics.
+        """
+        if renew_margin_s is None:
+            margin = float(ttl_s) * 0.5
+        else:
+            if isinstance(renew_margin_s, bool) or \
+                    not isinstance(renew_margin_s, (int, float)) or \
+                    renew_margin_s < 0:
+                raise OwnershipError(
+                    "renew_margin_s must be a non-negative number")
+            margin = min(float(renew_margin_s), float(ttl_s))
+
         def mutate():
             existing = self._read_locked()
             now = self._now()
@@ -234,9 +266,14 @@ class AcquisitionOwnership:
                 return self._public(lease), True
             if existing.get("mode") == LOCAL_ACQUISITION and \
                     existing.get("owner_id") == owner_id:
+                expires = _parse(existing.get("expires_at"))
+                if expires is not None and \
+                        (expires - now).total_seconds() > margin:
+                    return self._public(existing), True
                 existing["expires_at"] = (
                     now + timedelta(seconds=float(ttl_s))).isoformat()
                 existing["renewed_at"] = now.isoformat()
+                existing["ttl_s"] = float(ttl_s)
                 self._write_locked(existing)
                 return self._public(existing), True
             # Command-only autonomous ownership does not interrupt normal
@@ -260,8 +297,11 @@ class AcquisitionOwnership:
                 existing.get("mode") == AUTONOMOUS_CONTROL)
         return self._with_lock(read)
 
-    def status(self) -> dict[str, Any]:
-        lease = self.current()
+    @staticmethod
+    def status_for_lease(lease: dict[str, Any] | None) -> dict[str, Any]:
+        if lease is not None:
+            lease = dict(lease)
+            lease["write_authority"] = False
         return {
             "active": lease is not None,
             "lease": lease,
@@ -275,3 +315,6 @@ class AcquisitionOwnership:
                 lease is not None and lease.get("mode") in CONTROL_MODES),
             "write_authority": False,
         }
+
+    def status(self) -> dict[str, Any]:
+        return self.status_for_lease(self.current())

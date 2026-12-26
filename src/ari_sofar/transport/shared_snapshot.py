@@ -45,7 +45,8 @@ class SharedSnapshotTransport(RegisterTransport):
                  client: Any | None = None,
                  clock: Callable[[], float] = time.monotonic,
                  wall_clock: Callable[[], datetime] | None = None,
-                 snapshot_cache_ttl_s: float = 0.5):
+                 snapshot_cache_ttl_s: float = 0.5,
+                 snapshot_negative_cache_s: float = 0.5):
         if expected_device_id != "inverter_home":
             raise TransportConfigurationError(
                 "shared_snapshot is ARI-only; Labor remains on its existing path")
@@ -57,7 +58,18 @@ class SharedSnapshotTransport(RegisterTransport):
         self.expected_device_id = expected_device_id
         self.clock = clock
         self.wall_clock = wall_clock or (lambda: datetime.now(timezone.utc))
+        if isinstance(snapshot_cache_ttl_s, bool) or \
+                not isinstance(snapshot_cache_ttl_s, (int, float)) or \
+                snapshot_cache_ttl_s < 0:
+            raise TransportConfigurationError(
+                "snapshot_cache_ttl_s must be a non-negative number")
+        if isinstance(snapshot_negative_cache_s, bool) or \
+                not isinstance(snapshot_negative_cache_s, (int, float)) or \
+                snapshot_negative_cache_s < 0:
+            raise TransportConfigurationError(
+                "snapshot_negative_cache_s must be a non-negative number")
         self.snapshot_cache_ttl_s = float(snapshot_cache_ttl_s)
+        self.snapshot_negative_cache_s = float(snapshot_negative_cache_s)
         if client is not None:
             self.client = client
         else:
@@ -71,8 +83,11 @@ class SharedSnapshotTransport(RegisterTransport):
                 address, port=self.port, token=token, use_tls=self.use_tls,
                 ca_file=self.ca_file, network_timeout_s=self.network_timeout_s)
         self._lock = threading.RLock()
+        self._condition = threading.Condition(self._lock)
         self._snapshot: dict[str, Any] | None = None
         self._fetched_mono: float | None = None
+        self._fetching = False
+        self._last_failure: tuple[float, SharedSnapshotTransportError] | None = None
         self._provenance: dict[tuple[int, int], dict[str, Any]] = {}
         self._closed = False
         self.statistics = {
@@ -91,32 +106,78 @@ class SharedSnapshotTransport(RegisterTransport):
         return value.astimezone(timezone.utc)
 
     def _refresh(self, *, force: bool = False) -> dict[str, Any]:
-        now = self.clock()
-        if not force and self._snapshot is not None and \
-                self._fetched_mono is not None and \
-                now - self._fetched_mono <= self.snapshot_cache_ttl_s:
-            return self._snapshot
+        """Single-flight snapshot refresh with completion-based cache TTL.
+
+        Concurrent readers wait for one in-flight fetch instead of issuing
+        duplicate requests.  Timeout/unavailable failures are negatively
+        cached for a short bounded interval so a failed cycle cannot turn
+        into a retry storm.  The last successful snapshot buffer/provenance is
+        retained for diagnostics but is never served as if it were fresh after
+        a failed refresh; the next successful refresh replaces it.
+        """
+        while True:
+            with self._condition:
+                now = self.clock()
+                if not force and self._last_failure is not None:
+                    failed_mono, failure = self._last_failure
+                    if now - failed_mono < self.snapshot_negative_cache_s:
+                        raise SharedSnapshotTransportError(
+                            str(failure), category=failure.category) from failure
+                    self._last_failure = None
+                if not force and self._snapshot is not None and \
+                        self._fetched_mono is not None and \
+                        now - self._fetched_mono <= self.snapshot_cache_ttl_s:
+                    return self._snapshot
+                if self._fetching:
+                    self._condition.wait()
+                    continue
+                self._fetching = True
+                break
         try:
-            snapshot = self.client.fetch_snapshot()
-        except SnapshotClientError as exc:
-            self.statistics["snapshot_errors"] += 1
-            self._snapshot = None
-            self._fetched_mono = None
-            raise SharedSnapshotTransportError(
-                str(exc), category=exc.category) from exc
-        if not isinstance(snapshot, dict) or \
-                not isinstance(snapshot.get("blocks"), dict):
-            self.statistics["snapshot_errors"] += 1
-            raise SharedSnapshotTransportError(
-                "invalid snapshot payload", category="snapshot_invalid_response")
-        if snapshot.get("device_id") != self.expected_device_id:
-            self.statistics["snapshot_errors"] += 1
-            raise SharedSnapshotTransportError(
-                "snapshot device identity mismatch",
-                category="snapshot_identity_mismatch")
-        self._snapshot = snapshot
-        self._fetched_mono = now
-        self.statistics["snapshot_fetches"] += 1
+            try:
+                snapshot = self.client.fetch_snapshot()
+            except SnapshotClientError as exc:
+                raise SharedSnapshotTransportError(
+                    str(exc), category=exc.category) from exc
+            if not isinstance(snapshot, dict) or \
+                    not isinstance(snapshot.get("blocks"), dict):
+                raise SharedSnapshotTransportError(
+                    "invalid snapshot payload",
+                    category="snapshot_invalid_response")
+            if snapshot.get("device_id") != self.expected_device_id:
+                raise SharedSnapshotTransportError(
+                    "snapshot device identity mismatch",
+                    category="snapshot_identity_mismatch")
+        except SharedSnapshotTransportError as failure:
+            with self._condition:
+                self.statistics["snapshot_errors"] += 1
+                self._last_failure = (self.clock(), failure)
+                # Keep the last successful snapshot buffer (and provenance)
+                # for diagnostics/raw evidence, but expire it as a cache entry.
+                self._fetched_mono = None
+                self._fetching = False
+                self._condition.notify_all()
+            raise
+        except Exception as exc:
+            failure = SharedSnapshotTransportError(
+                f"snapshot fetch failed: {type(exc).__name__}: {exc}",
+                category="snapshot_unavailable")
+            with self._condition:
+                self.statistics["snapshot_errors"] += 1
+                self._last_failure = (self.clock(), failure)
+                self._fetched_mono = None
+                self._fetching = False
+                self._condition.notify_all()
+            raise failure from exc
+        with self._condition:
+            self._snapshot = snapshot
+            # Timestamp after fetch completion so a slow (>TTL) fetch still
+            # provides a full TTL of cache service once it arrives.
+            self._fetched_mono = self.clock()
+            self._last_failure = None
+            self.statistics["snapshot_fetches"] += 1
+            self._fetching = False
+            self._condition.notify_all()
         return snapshot
 
     @staticmethod

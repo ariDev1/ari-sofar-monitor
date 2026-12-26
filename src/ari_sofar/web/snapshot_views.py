@@ -2,8 +2,12 @@
 from __future__ import annotations
 
 import asyncio
+from collections import OrderedDict
 import copy
 from datetime import datetime, timezone
+import math
+import threading
+import time
 from typing import Any, Mapping
 
 from ari_sofar.auxiliary import mask_self_bits_set, mask_supports
@@ -20,6 +24,24 @@ SELECTED_PCU_BLOCKS = frozenset({
 })
 UNRESOLVED_UNIT_CHANNELS = frozenset({"bms_realtime_capacity"})
 
+# Viewer-side snapshot sharing bounds (NET-02 / RES-01).
+SNAPSHOT_CACHE_TTL_MIN_S = 0.5
+SNAPSHOT_CACHE_TTL_MAX_S = 1.0
+SNAPSHOT_NEGATIVE_BACKOFF_MAX_S = 2.0
+SNAPSHOT_CACHE_MAX_DEVICES = 64
+
+
+def snapshot_cache_ttl(device) -> float:
+    """Cache TTL matched to acquisition cadence, bounded to 0.5..1.0 s."""
+    try:
+        poll = float(getattr(device, "poll_interval", 1.0) or 1.0)
+    except (TypeError, ValueError):
+        poll = 1.0
+    if not math.isfinite(poll) or poll <= 0:
+        poll = 1.0
+    return max(SNAPSHOT_CACHE_TTL_MIN_S,
+               min(SNAPSHOT_CACHE_TTL_MAX_S, poll))
+
 
 def snapshot_client_for_device(device) -> SnapshotClient:
     if getattr(device, "transport", None) != "shared_snapshot" or \
@@ -34,6 +56,474 @@ def snapshot_client_for_device(device) -> SnapshotClient:
         use_tls=bool(getattr(device, "use_tls", False)),
         ca_file=getattr(device, "ca_file", None),
         network_timeout_s=float(getattr(device, "network_timeout_s", 4.0) or 4.0))
+
+
+def snapshot_client_for_interface(interface) -> SnapshotClient:
+    if not getattr(interface, "token_file", None):
+        raise SnapshotClientError(
+            "local snapshot interface has no owner-only token configured",
+            category="configuration_error")
+    return SnapshotClient(
+        getattr(interface, "address", "127.0.0.1") or "127.0.0.1",
+        port=int(getattr(interface, "port", 18082) or 18082),
+        token_file=getattr(interface, "token_file", None),
+        use_tls=bool(getattr(interface, "use_tls", False)),
+        ca_file=getattr(interface, "ca_file", None),
+        network_timeout_s=float(
+            getattr(interface, "network_timeout_s", 4.0) or 4.0))
+
+
+def _endpoint_key(device_id: str, source) -> tuple[Any, ...]:
+    try:
+        port = int(getattr(source, "port", 18082) or 18082)
+    except (TypeError, ValueError):
+        port = 18082
+    try:
+        timeout = round(float(
+            getattr(source, "network_timeout_s", 4.0) or 4.0), 6)
+    except (TypeError, ValueError):
+        timeout = 4.0
+    return (
+        str(device_id),
+        str(getattr(source, "address", "127.0.0.1") or "127.0.0.1"),
+        port,
+        str(getattr(source, "token_file", None) or ""),
+        bool(getattr(source, "use_tls", False)),
+        str(getattr(source, "ca_file", None) or ""),
+        timeout,
+    )
+
+
+def _device_cache_key(device) -> tuple[Any, ...]:
+    return _endpoint_key(str(getattr(device, "id", "")), device)
+
+
+def _interface_cache_key(device, interface) -> tuple[Any, ...]:
+    return _endpoint_key(str(getattr(device, "id", "")), interface)
+
+
+_DROP_CLIENT_CATEGORIES = frozenset({
+    "configuration_error", "snapshot_auth_error", "snapshot_identity_mismatch",
+    "snapshot_invalid_response", "local_snapshot_not_configured",
+})
+
+
+class _DeviceSnapshotCache:
+    """Bounded per-device snapshot + persistent-client state.
+
+    One raw snapshot and one latest projection are retained per device entry;
+    old values are replaced rather than accumulated.  Fetches are single-flight
+    per event loop, and failures use a bounded negative cache that never serves
+    an expired snapshot as if it were current.
+    """
+
+    def __init__(self, key: tuple[Any, ...], device_id: str):
+        self.key = key
+        self.device_id = str(device_id)
+        self._lock = threading.RLock()
+        self._snapshot: dict[str, Any] | None = None
+        self._snapshot_at = 0.0
+        self._snapshot_token: tuple[Any, ...] | None = None
+        self._ttl_s = SNAPSHOT_CACHE_TTL_MAX_S
+        self._negative_until = 0.0
+        self._consecutive_failures = 0
+        self._last_error: str | None = None
+        self._last_error_category: str | None = None
+        self._fetch_in_progress = False
+        self._snapshot_client = None
+        self._history_client = None
+        self._loop = None
+        self._fetch_lock = None
+        self._projection_loop = None
+        self._projection_lock = None
+        self._latest_key: tuple[Any, ...] | None = None
+        self._latest_payload: dict[str, Any] | None = None
+        self.fetch_attempts = 0
+        self.fetch_successes = 0
+        self.fetch_failures = 0
+        self.cache_hits = 0
+        self.negative_hits = 0
+        self.singleflight_joins = 0
+        self.projection_builds = 0
+        self.projection_hits = 0
+
+    def _async_lock_for(self, loop, attr: str):
+        with self._lock:
+            if getattr(self, attr) is not loop or (
+                    loop.is_closed() if hasattr(loop, "is_closed") else False):
+                setattr(self, attr, loop)
+                if attr == "_loop":
+                    self._fetch_lock = asyncio.Lock()
+                else:
+                    self._projection_lock = asyncio.Lock()
+            return self._fetch_lock if attr == "_loop" else self._projection_lock
+
+    def _cached_error(self) -> SnapshotClientError:
+        with self._lock:
+            return SnapshotClientError(
+                self._last_error or "snapshot unavailable",
+                category=self._last_error_category or "snapshot_unavailable")
+
+    def _fetch_snapshot_sync(self, device) -> dict[str, Any]:
+        with self._lock:
+            if self._snapshot_client is None:
+                self._snapshot_client = snapshot_client_for_device(device)
+            client = self._snapshot_client
+        snapshot = client.fetch_snapshot()
+        if not isinstance(snapshot, Mapping):
+            raise SnapshotClientError(
+                "snapshot response must be an object",
+                category="snapshot_invalid_response")
+        if snapshot.get("device_id") != getattr(device, "id", None):
+            raise SnapshotClientError(
+                "snapshot device identity mismatch",
+                category="snapshot_identity_mismatch")
+        return dict(snapshot)
+
+    def discard_snapshot_client(self) -> None:
+        with self._lock:
+            client, self._snapshot_client = self._snapshot_client, None
+        if client is not None:
+            try:
+                client.close()
+            except Exception:
+                pass
+
+    def discard_history_client(self) -> None:
+        with self._lock:
+            client, self._history_client = self._history_client, None
+        if client is not None:
+            try:
+                client.close()
+            except Exception:
+                pass
+
+    def fetch_history_sync(self, interface, kwargs: Mapping[str, Any]
+                           ) -> dict[str, Any]:
+        with self._lock:
+            if self._history_client is None:
+                self._history_client = snapshot_client_for_interface(interface)
+            client = self._history_client
+        return client.fetch_history(**dict(kwargs))
+
+    def clear(self) -> None:
+        with self._lock:
+            self._snapshot = None
+            self._snapshot_at = 0.0
+            self._snapshot_token = None
+            self._latest_key = None
+            self._latest_payload = None
+
+    def close(self) -> None:
+        with self._lock:
+            clients = (self._snapshot_client, self._history_client)
+            self._snapshot_client = None
+            self._history_client = None
+            self._snapshot = None
+            self._snapshot_at = 0.0
+            self._snapshot_token = None
+            self._latest_key = None
+            self._latest_payload = None
+        for client in clients:
+            if client is not None:
+                try:
+                    client.close()
+                except Exception:
+                    pass
+
+    def stats(self) -> dict[str, Any]:
+        with self._lock:
+            now = time.monotonic()
+            return {
+                "device_id": self.device_id,
+                "cached": self._snapshot is not None,
+                "snapshot_sequence": (
+                    self._snapshot.get("sequence")
+                    if isinstance(self._snapshot, Mapping) else None),
+                "snapshot_age_s": (
+                    round(max(0.0, now - self._snapshot_at), 3)
+                    if self._snapshot is not None else None),
+                "ttl_s": self._ttl_s,
+                "negative_backoff_active": now < self._negative_until,
+                "consecutive_failures": self._consecutive_failures,
+                "last_error": self._last_error,
+                "last_error_category": self._last_error_category,
+                "fetch_attempts": self.fetch_attempts,
+                "fetch_successes": self.fetch_successes,
+                "fetch_failures": self.fetch_failures,
+                "cache_hits": self.cache_hits,
+                "negative_hits": self.negative_hits,
+                "singleflight_joins": self.singleflight_joins,
+                "projection_builds": self.projection_builds,
+                "projection_hits": self.projection_hits,
+                "projection_cached": self._latest_payload is not None,
+                "has_snapshot_client": self._snapshot_client is not None,
+                "has_history_client": self._history_client is not None,
+            }
+
+
+class ViewerSnapshotCache:
+    """Lazy, thread-safe bounded registry of per-device snapshot entries."""
+
+    def __init__(self, max_entries: int = SNAPSHOT_CACHE_MAX_DEVICES):
+        self.max_entries = max(1, int(max_entries))
+        self._lock = threading.RLock()
+        self._entries: OrderedDict[tuple[Any, ...], _DeviceSnapshotCache] = \
+            OrderedDict()
+
+    def get_or_create(self, key: tuple[Any, ...], device_id: str
+                      ) -> _DeviceSnapshotCache:
+        evicted = []
+        with self._lock:
+            entry = self._entries.get(key)
+            if entry is not None:
+                self._entries.move_to_end(key)
+                return entry
+            while len(self._entries) >= self.max_entries:
+                _old_key, old = self._entries.popitem(last=False)
+                evicted.append(old)
+            entry = _DeviceSnapshotCache(key, device_id)
+            self._entries[key] = entry
+        for old in evicted:
+            old.close()
+        return entry
+
+    def close_device_ids(self, device_ids: set[str]) -> int:
+        entries = []
+        with self._lock:
+            for key in list(self._entries):
+                entry = self._entries[key]
+                if entry.device_id in device_ids:
+                    entries.append(self._entries.pop(key))
+        for entry in entries:
+            entry.close()
+        return len(entries)
+
+    def close_all(self) -> int:
+        with self._lock:
+            entries = list(self._entries.values())
+            self._entries.clear()
+        for entry in entries:
+            entry.close()
+        return len(entries)
+
+    def stats(self, device_id: str | None = None) -> list[dict[str, Any]]:
+        with self._lock:
+            entries = list(self._entries.values())
+        return [entry.stats() for entry in entries
+                if device_id is None or entry.device_id == device_id]
+
+
+_DEFAULT_SNAPSHOT_CACHE = ViewerSnapshotCache()
+
+
+def _entry_for_device(device) -> _DeviceSnapshotCache:
+    return _DEFAULT_SNAPSHOT_CACHE.get_or_create(
+        _device_cache_key(device), str(getattr(device, "id", "")))
+
+
+def _entry_for_interface(device, interface) -> _DeviceSnapshotCache:
+    return _DEFAULT_SNAPSHOT_CACHE.get_or_create(
+        _interface_cache_key(device, interface), str(getattr(device, "id", "")))
+
+
+def snapshot_cache_stats(device=None) -> list[dict[str, Any]]:
+    device_id = getattr(device, "id", None) if device is not None else None
+    return _DEFAULT_SNAPSHOT_CACHE.stats(device_id)
+
+
+def reset_snapshot_cache() -> int:
+    """Close and remove all entries (test/shutdown helper; no device I/O)."""
+    return _DEFAULT_SNAPSHOT_CACHE.close_all()
+
+
+def close_snapshot_cache_for_devices(devices) -> int:
+    device_ids = {str(getattr(device, "id", "")) for device in devices}
+    return _DEFAULT_SNAPSHOT_CACHE.close_device_ids(device_ids)
+
+
+async def fetch_snapshot_for_device(device) -> dict[str, Any]:
+    """Return a shared cached snapshot, coalescing concurrent refreshes.
+
+    The cache timestamp is recorded after the blocking fetch completes so a
+    slower-than-TTL fetch still gets its full intended TTL.  Failures clear the
+    expired snapshot and establish a bounded negative backoff; an explicit
+    SnapshotClientError is raised rather than serving stale data forever.
+    """
+    entry = _entry_for_device(device)
+    ttl = snapshot_cache_ttl(device)
+    now = time.monotonic()
+    with entry._lock:
+        entry._ttl_s = ttl
+        if entry._snapshot is not None and \
+                now - entry._snapshot_at < entry._ttl_s:
+            entry.cache_hits += 1
+            return entry._snapshot
+        if now < entry._negative_until:
+            entry.negative_hits += 1
+            raise entry._cached_error()
+        if entry._fetch_in_progress:
+            entry.singleflight_joins += 1
+    loop = asyncio.get_running_loop()
+    lock = entry._async_lock_for(loop, "_loop")
+    async with lock:
+        now = time.monotonic()
+        with entry._lock:
+            if entry._snapshot is not None and \
+                    now - entry._snapshot_at < entry._ttl_s:
+                entry.cache_hits += 1
+                return entry._snapshot
+            if now < entry._negative_until:
+                entry.negative_hits += 1
+                raise entry._cached_error()
+            entry._fetch_in_progress = True
+            entry.fetch_attempts += 1
+        try:
+            snapshot = await asyncio.to_thread(
+                entry._fetch_snapshot_sync, device)
+        except Exception as exc:
+            category = (str(getattr(exc, "category", "") or "")
+                        or "snapshot_unavailable")
+            with entry._lock:
+                entry._fetch_in_progress = False
+                entry.fetch_failures += 1
+                entry._consecutive_failures += 1
+                base = max(0.25, entry._ttl_s)
+                backoff = min(
+                    SNAPSHOT_NEGATIVE_BACKOFF_MAX_S,
+                    base * (2 ** min(entry._consecutive_failures - 1, 3)))
+                entry._negative_until = time.monotonic() + backoff
+                entry._last_error = str(exc)
+                entry._last_error_category = category
+                entry._snapshot = None
+                entry._snapshot_at = 0.0
+                entry._snapshot_token = None
+                entry._latest_key = None
+                entry._latest_payload = None
+            if category in _DROP_CLIENT_CATEGORIES:
+                await asyncio.to_thread(entry.discard_snapshot_client)
+            raise
+        with entry._lock:
+            entry._fetch_in_progress = False
+            completed = time.monotonic()
+            token = (snapshot.get("sequence"), snapshot.get("generated_at"),
+                     snapshot.get("catalogue_id"),
+                     snapshot.get("catalogue_version"),
+                     snapshot.get("config_digest"))
+            if entry._snapshot_token != token:
+                entry._latest_key = None
+                entry._latest_payload = None
+            entry._snapshot = snapshot
+            entry._snapshot_at = completed
+            entry._snapshot_token = token
+            entry.fetch_successes += 1
+            entry._consecutive_failures = 0
+            entry._negative_until = 0.0
+            entry._last_error = None
+            entry._last_error_category = None
+        return snapshot
+
+
+async def fetch_local_history_for_device(
+        device, interface, *, start=None, end=None, channels=None,
+        limit=1000, after=None, include_raw=False) -> dict[str, Any]:
+    """Fetch one history page through a persistent per-device connection."""
+    entry = _entry_for_interface(device, interface)
+    kwargs = {
+        "start": start, "end": end, "channels": channels,
+        "limit": limit, "after": after, "include_raw": include_raw,
+    }
+    try:
+        return await asyncio.to_thread(
+            entry.fetch_history_sync, interface, kwargs)
+    except Exception as exc:
+        category = (str(getattr(exc, "category", "") or "")
+                    or "snapshot_unavailable")
+        if category in _DROP_CLIENT_CATEGORIES:
+            await asyncio.to_thread(entry.discard_history_client)
+        raise
+
+
+def _latest_projection_key(snapshot: Mapping[str, Any], device,
+                           catalogue) -> tuple[Any, ...]:
+    blocks = snapshot.get("blocks")
+    block_signature = ()
+    if isinstance(blocks, Mapping):
+        block_signature = tuple(
+            (str(name), block.get("outcome") if isinstance(block, Mapping)
+             else None,
+             block.get("fresh") if isinstance(block, Mapping) else None,
+             block.get("response_received_at")
+             if isinstance(block, Mapping) else None)
+            for name, block in blocks.items())
+    return (
+        snapshot.get("sequence"), snapshot.get("generated_at"),
+        snapshot.get("cycle_started_at"), snapshot.get("cycle_completed_at"),
+        snapshot.get("catalogue_id"), snapshot.get("catalogue_version"),
+        snapshot.get("config_digest"), snapshot.get("communication_outcome"),
+        block_signature,
+        getattr(device, "id", None), getattr(device, "model", None),
+        getattr(device, "firmware", None),
+        getattr(device, "state_interval_s", None),
+        getattr(device, "state_policy", None),
+        getattr(device, "dc_bus_interval_s", None),
+        getattr(catalogue, "id", None), getattr(catalogue, "version", None),
+    )
+
+
+def _build_latest_payload(snapshot: Mapping[str, Any], device,
+                          catalogue) -> dict[str, Any]:
+    from .capability import ac_capability, internal_status, load_capability
+    payload = snapshot_to_latest(snapshot, device, catalogue)
+    by_name = payload.pop("blocks_by_name", {})
+    ac_block = by_name.get("ac")
+    payload["ac_capability"] = ac_capability(
+        ac_block, catalogue.definitions if catalogue else ())
+    load_block = by_name.get("load_mask")
+    if load_block is not None and load_block.get("outcome") != "success":
+        load_block = None
+    payload["load_capability"] = load_capability(
+        load_block, catalogue.definitions if catalogue else ())
+    latest_state = next((item for item in payload["measurements"]
+                         if item["name"] == "inverter_operating_state"), None)
+    latest_bus = next((item for item in payload["measurements"]
+                       if item["name"] == "dc_bus_voltage"), None)
+    state_target = (device.state_interval_s
+                    if device.state_interval_s is not None else
+                    1.0 if device.state_policy in ("adaptive", "catalogue",
+                                                   "every_cycle") else None)
+    payload["internal"] = internal_status(
+        payload, None, latest_state=latest_state, latest_bus=latest_bus,
+        state_block=by_name.get("state"),
+        bus_block=by_name.get("dc_bus_voltage"),
+        bus_target_interval_s=device.dc_bus_interval_s,
+        state_target_interval_s=state_target)
+    return payload
+
+
+async def project_latest_for_device(device, snapshot: Mapping[str, Any],
+                                    catalogue) -> dict[str, Any]:
+    """Offload latest projection and reuse one bounded result per snapshot."""
+    entry = _entry_for_device(device)
+    key = _latest_projection_key(snapshot, device, catalogue)
+    with entry._lock:
+        if entry._latest_key == key and entry._latest_payload is not None:
+            entry.projection_hits += 1
+            return entry._latest_payload
+    loop = asyncio.get_running_loop()
+    lock = entry._async_lock_for(loop, "_projection_loop")
+    async with lock:
+        with entry._lock:
+            if entry._latest_key == key and entry._latest_payload is not None:
+                entry.projection_hits += 1
+                return entry._latest_payload
+        payload = await asyncio.to_thread(
+            _build_latest_payload, snapshot, device, catalogue)
+        with entry._lock:
+            entry._latest_key = key
+            entry._latest_payload = payload
+            entry.projection_builds += 1
+        return payload
 
 
 def _mask_status(words: Any, base: int, address: int) -> str:
@@ -1009,6 +1499,9 @@ def snapshot_to_latest(snapshot: Mapping[str, Any], device, catalogue) -> dict[s
     block_bytes: dict[str, dict[str, Any]] = {}
     ac_mask_words = None
     load_mask_words = None
+    definitions = ({definition.id: definition
+                    for definition in catalogue.definitions}
+                   if catalogue is not None else {})
     for index, (name, block) in enumerate(snapshot_blocks.items(), start=1):
         if not isinstance(block, Mapping):
             continue
@@ -1021,7 +1514,7 @@ def snapshot_to_latest(snapshot: Mapping[str, Any], device, catalogue) -> dict[s
             block_raw_required = list(block.get("withheld_raw_words"))
         block_prov = (block.get("provenance")
                       if isinstance(block.get("provenance"), Mapping) else {})
-        block_prov_copy = copy.deepcopy(dict(block_prov)) if block_prov else {}
+        block_prov_copy = dict(block_prov) if block_prov else {}
         block_errors = list(validation_errors)
         if not block_prov:
             block_errors.append("block_provenance_missing")
@@ -1169,7 +1662,7 @@ def snapshot_to_latest(snapshot: Mapping[str, Any], device, catalogue) -> dict[s
                 else snapshot_gateway_session),
             "decoder_version": DECODER_VERSION,
             "provenance": (block_prov_copy if block_prov_copy else
-                           copy.deepcopy(snapshot_provenance)),
+                           snapshot_provenance),
             "raw_block_reference": {
                 "snapshot_sequence": sequence,
                 "block_name": name,
@@ -1204,7 +1697,7 @@ def snapshot_to_latest(snapshot: Mapping[str, Any], device, catalogue) -> dict[s
                 else block.get("withheld_raw_words"))
         last_success = block.get("last_success")
         if isinstance(last_success, Mapping):
-            last_success_public = copy.deepcopy(dict(last_success))
+            last_success_public = dict(last_success)
             last_success_public["fresh"] = False
             last_success_public["stale"] = bool(
                 not current_communication_fresh or
@@ -1254,8 +1747,6 @@ def snapshot_to_latest(snapshot: Mapping[str, Any], device, catalogue) -> dict[s
         item["decode_error"] = None
         item["fresh"] = bool(current_communication_fresh)
         item["stale"] = not item["fresh"]
-        definitions = {definition.id: definition
-                       for definition in catalogue.definitions}
         for measurement in decoded:
             definition = definitions.get(measurement.measurement_id)
             address = measurement.raw_address
@@ -1288,10 +1779,9 @@ def snapshot_to_latest(snapshot: Mapping[str, Any], device, catalogue) -> dict[s
                 "snapshot_catalogue_version": snapshot_catalogue_version,
                 "config_digest": item["config_digest"],
                 "gateway_session_id": item["gateway_session_id"],
-                "provenance": (copy.deepcopy(block_prov_copy)
-                               if block_prov_copy else
-                               copy.deepcopy(snapshot_provenance)),
-                "raw_block_reference": copy.deepcopy(item["raw_block_reference"]),
+                "provenance": (block_prov_copy if block_prov_copy else
+                               snapshot_provenance),
+                "raw_block_reference": dict(item["raw_block_reference"]),
                 "request_started_at": block.get("request_started_at"),
                 "response_received_at": block.get("response_received_at"),
                 "observed_at": block.get("response_received_at"),
@@ -1393,8 +1883,7 @@ def snapshot_to_latest(snapshot: Mapping[str, Any], device, catalogue) -> dict[s
                                snapshot_catalogue_version)
         measurement.setdefault("config_digest", snapshot_config_digest)
         measurement.setdefault("gateway_session_id", snapshot_gateway_session)
-        measurement.setdefault("provenance",
-                               copy.deepcopy(snapshot_provenance))
+        measurement.setdefault("provenance", snapshot_provenance)
         measurement.setdefault("raw_block_reference", {
             "snapshot_sequence": sequence,
             "block_id": measurement.get("block_id"),
@@ -1445,7 +1934,7 @@ def snapshot_to_latest(snapshot: Mapping[str, Any], device, catalogue) -> dict[s
         "config_digest": snapshot_config_digest,
         "gateway": copy.deepcopy(gateway),
         "gateway_session_id": snapshot_gateway_session,
-        "provenance": copy.deepcopy(snapshot_provenance),
+        "provenance": dict(snapshot_provenance),
         "catalogue_identity_valid": not validation_errors,
         "decode_withheld": bool(validation_errors),
         "validation_errors": list(validation_errors),
@@ -1457,7 +1946,7 @@ def snapshot_to_latest(snapshot: Mapping[str, Any], device, catalogue) -> dict[s
         "blocks": blocks,
         "derived": calculated,
         "snapshot": snapshot_projection,
-        "provenance": copy.deepcopy(snapshot_provenance),
+        "provenance": dict(snapshot_provenance),
         "projection_validation": {
             "assigned_catalogue_id": assigned_catalogue_id,
             "assigned_catalogue_version": assigned_catalogue_version,
@@ -1657,11 +2146,3 @@ def snapshot_diagnostics_unavailable(device, error: Exception, *,
         "snapshot_error": str(error),
         "blocks": [],
     }
-
-
-async def fetch_snapshot_for_device(device) -> dict[str, Any]:
-    client = snapshot_client_for_device(device)
-    try:
-        return await asyncio.to_thread(client.fetch_snapshot)
-    finally:
-        client.close()

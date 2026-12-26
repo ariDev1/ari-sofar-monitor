@@ -6,7 +6,8 @@ import {latest as queryLatest, localHistory as queryLocalHistory,
   from "./api.js";
 import {quantityOf, electricalPresentation, applyElectricalValue,
   activePowerDirection} from "./color-semantics.js";
-import {attachPanel, pcuStateLabel} from "./workspace.js";
+import {attachPanel, pcuStateLabel, isPanelContentHidden,
+  onPanelExpanded} from "./workspace.js";
 import {AcPersistence} from "./ac-persistence.js";
 import {applyMeasurementIndicator, measurementIndicator}
   from "./measurement-presentation.js";
@@ -2907,9 +2908,13 @@ const ENERGY_BALANCE_ROWS = Object.freeze([
   {section: "energy", key: "soc_change_pp", label: "SOC change over selected period"},
 ]);
 let energyBalanceBuilt = false;
+let energyBalanceLifecycleBound = false;
+const ENERGY_BALANCE_REFRESH_MS = 10000;
+const ENERGY_BALANCE_STALE_REFRESH_MS = 30000;
 const energyBalanceState = {
   host: null, rows: {}, meta: null, windowSelect: null, deviceId: null,
-  windowS: 3600, fetchedAt: 0, seq: 0,
+  windowS: 3600, fetchedAt: 0, seq: 0, snapshotKey: null, cachedKey: null,
+  cachedPayload: null, inFlight: false, controller: null, stale: false,
 };
 function buildEnergyBalance(host) {
   host.replaceChildren();
@@ -2933,7 +2938,9 @@ function buildEnergyBalance(host) {
   select.addEventListener("change", () => {
     energyBalanceState.windowS = Math.max(60, Number(select.value) || 3600);
     energyBalanceState.fetchedAt = 0;
-    requestEnergyBalance(true);
+    energyBalanceState.cachedKey = null;
+    energyBalanceState.cachedPayload = null;
+    requestEnergyBalance(true, {snapshotKey: energyBalanceState.snapshotKey});
   });
   label.append(text, select);
   const meta = document.createElement("span");
@@ -3080,33 +3087,118 @@ function renderEnergyBalance(payload) {
     entry.row.title = titleParts.filter(Boolean).join(" · ");
   }
 }
-function requestEnergyBalance(force = false) {
-  const deviceId = energyBalanceState.deviceId;
-  if (!deviceId || !energyBalanceBuilt) return;
-  if (!force && Date.now() - energyBalanceState.fetchedAt < 4000) return;
-  energyBalanceState.fetchedAt = Date.now();
-  const seq = ++energyBalanceState.seq;
-  batteryEnergyBalance(deviceId, {
-    window_s: String(energyBalanceState.windowS),
-  }).then(payload => {
-    if (seq !== energyBalanceState.seq ||
-        deviceId !== energyBalanceState.deviceId) return;
-    renderEnergyBalance(payload);
-  }).catch(error => {
-    if (seq !== energyBalanceState.seq ||
-        deviceId !== energyBalanceState.deviceId) return;
-    renderEnergyBalanceUnavailable((error?.message || "offline").slice(0, 160));
+function energyBalanceKey(deviceId, windowS, snapshotKey) {
+  return `${deviceId}|${windowS}|${snapshotKey || ""}`;
+}
+function energyBalanceSnapshotKey(snapshot, status) {
+  if (!snapshot) return "";
+  const cycle = snapshot.cycle || {};
+  const stale = Boolean(status && status.fresh === false) ||
+    Boolean(cycle.communication_outcome &&
+            cycle.communication_outcome !== "success");
+  return [
+    stale ? "stale" : "fresh",
+    cycle.cycle_id || cycle.completed_at || snapshot.generated_at || "",
+    snapshot.generated_at || "",
+  ].join("|");
+}
+function cancelEnergyBalanceRequest() {
+  const controller = energyBalanceState.controller;
+  energyBalanceState.controller = null;
+  energyBalanceState.inFlight = false;
+  if (controller) {
+    try { controller.abort(); } catch (error) { /* already aborted */ }
+  }
+}
+function bindEnergyBalanceLifecycle() {
+  if (energyBalanceLifecycleBound) return;
+  energyBalanceLifecycleBound = true;
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "hidden") {
+      cancelEnergyBalanceRequest();
+      return;
+    }
+    if (!energyBalanceState.deviceId ||
+        isPanelContentHidden("battery-energy-balance")) return;
+    energyBalanceState.fetchedAt = 0;
+    requestEnergyBalance(false, {snapshotKey: energyBalanceState.snapshotKey});
+  });
+  onPanelExpanded("battery-energy-balance", () => {
+    if (!energyBalanceState.deviceId) return;
+    energyBalanceState.fetchedAt = 0;
+    requestEnergyBalance(false, {snapshotKey: energyBalanceState.snapshotKey});
   });
 }
-function scheduleEnergyBalance(deviceId) {
+function requestEnergyBalance(force = false, {snapshotKey = null} = {}) {
+  const deviceId = energyBalanceState.deviceId;
+  if (!deviceId || !energyBalanceBuilt) return false;
+  const key = energyBalanceKey(deviceId, energyBalanceState.windowS,
+                               snapshotKey || energyBalanceState.snapshotKey);
+  if (!force && snapshotKey && energyBalanceState.cachedKey === key &&
+      energyBalanceState.cachedPayload) {
+    return false;
+  }
+  if (!force && (energyBalanceState.inFlight ||
+      document.visibilityState === "hidden" ||
+      isPanelContentHidden("battery-energy-balance"))) return false;
+  const now = Date.now();
+  const minimumInterval = energyBalanceState.stale ?
+    ENERGY_BALANCE_STALE_REFRESH_MS : ENERGY_BALANCE_REFRESH_MS;
+  if (!force && now - energyBalanceState.fetchedAt < minimumInterval) return false;
+  if (force && energyBalanceState.inFlight) cancelEnergyBalanceRequest();
+  energyBalanceState.fetchedAt = now;
+  const seq = ++energyBalanceState.seq;
+  const controller = new AbortController();
+  energyBalanceState.controller = controller;
+  energyBalanceState.inFlight = true;
+  batteryEnergyBalance(deviceId, {
+    window_s: String(energyBalanceState.windowS),
+  }, controller.signal).then(payload => {
+    if (seq !== energyBalanceState.seq ||
+        deviceId !== energyBalanceState.deviceId ||
+        controller.signal.aborted) return;
+    energyBalanceState.cachedKey = key;
+    energyBalanceState.cachedPayload = payload;
+    renderEnergyBalance(payload);
+  }).catch(error => {
+    if (error?.name === "AbortError" ||
+        seq !== energyBalanceState.seq ||
+        deviceId !== energyBalanceState.deviceId ||
+        controller.signal.aborted) return;
+    energyBalanceState.cachedKey = null;
+    energyBalanceState.cachedPayload = null;
+    renderEnergyBalanceUnavailable((error?.message || "offline").slice(0, 160));
+  }).finally(() => {
+    if (energyBalanceState.controller === controller) {
+      energyBalanceState.controller = null;
+      energyBalanceState.inFlight = false;
+    }
+  });
+  return true;
+}
+function scheduleEnergyBalance(deviceId, snapshot = null, status = null) {
   const host = document.getElementById("battery-energy-balance");
   if (!host) return;
   if (!energyBalanceBuilt || !host.childElementCount) buildEnergyBalance(host);
+  bindEnergyBalanceLifecycle();
+  const snapshotKey = energyBalanceSnapshotKey(snapshot, status);
+  const stale = snapshotKey.startsWith("stale|");
   if (energyBalanceState.deviceId !== deviceId) {
+    cancelEnergyBalanceRequest();
     energyBalanceState.deviceId = deviceId;
     energyBalanceState.fetchedAt = 0;
+    energyBalanceState.snapshotKey = snapshotKey;
+    energyBalanceState.cachedKey = null;
+    energyBalanceState.cachedPayload = null;
+  } else if (snapshotKey) {
+    energyBalanceState.snapshotKey = snapshotKey;
   }
-  requestEnergyBalance();
+  energyBalanceState.stale = stale;
+  // Hidden/collapsed panels or background tabs keep the last rendered values
+  // and stop polling; lifecycle handlers refresh on reveal/visibility return.
+  if (document.visibilityState === "hidden" ||
+      isPanelContentHidden("battery-energy-balance")) return;
+  requestEnergyBalance(false, {snapshotKey});
 }
 
 export function renderMeasurements(snapshot, device = null, status = null) {
@@ -3296,7 +3388,7 @@ export function renderMeasurements(snapshot, device = null, status = null) {
     `${socValue} % · inverter-reported · ${socMeasurement.response_received_at}`;
   renderBatteryInfo(battery.querySelector(".battery-info"), device);
   renderPcuPanel(snapshot, map, deviceId, status, stale);
-  scheduleEnergyBalance(deviceId);
+  scheduleEnergyBalance(deviceId, snapshot, status);
   const derived = snapshot?.derived || {};
   const sums = document.getElementById("phase-sums");
   sums.replaceChildren();

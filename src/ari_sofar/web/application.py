@@ -1018,6 +1018,12 @@ class MonitorRuntime:
         if self.ownership:
             self.ownership.close()
             self.ownership = None
+        try:
+            from .snapshot_views import close_snapshot_cache_for_devices
+            await asyncio.to_thread(
+                close_snapshot_cache_for_devices, self.settings.devices)
+        except Exception:
+            pass
         if self._system_log_app_started:
             self.record_system_event(
                 event_type="application_stopped", message="Monitoring service stopped",

@@ -1,6 +1,8 @@
 """Bounded, owner-only, hash-chained local event journal for the controller."""
 from __future__ import annotations
 
+from collections import deque
+import copy
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -37,6 +39,13 @@ def _canonical(payload: Mapping[str, Any]) -> str:
 class EventLog:
     """Append-only JSONL segments bounded by size, file count and optional fsync."""
 
+    # Bounded recent-row cache for O(limit) tail/cursor reads.  The public
+    # contract exposes at most 1000 rows per read; keeping a slightly larger
+    # contiguous tail allows steady-state deltas and recent pagination without
+    # opening or parsing historical segments.  Older cursors fall back to the
+    # full retained scan.
+    TAIL_CACHE_ROWS = 1024
+
     def __init__(self, directory: str | Path, *, max_bytes: int = 8 * 1024 * 1024,
                  max_files: int = 8, fsync: bool = True,
                  wall_clock: Callable[[], datetime] | None = None,
@@ -53,6 +62,9 @@ class EventLog:
         self._sequence = 0
         self._last_hash = "0" * 64
         self._directory_created = False
+        self._tail_rows: deque[dict[str, Any]] = deque(
+            maxlen=self.TAIL_CACHE_ROWS)
+        self._tail_complete = False
         self._load_tail()
 
     def _segment_path(self, index: int) -> Path:
@@ -64,25 +76,94 @@ class EventLog:
         return sorted(self.directory.glob("events-*.jsonl"),
                       key=lambda path: path.name)
 
+    @staticmethod
+    def _valid_sequence(value: Any) -> int | None:
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            return None
+        return value
+
     def _load_tail(self) -> None:
+        """Load the newest valid rows into the bounded tail cache.
+
+        Corrupt lines are ignored on load exactly as in a full scan.  The
+        newest valid row also restores the hash-chain head used by append.
+        """
         segments = self._segments()
         if not segments:
+            self._tail_complete = True
             return
-        try:
-            with segments[-1].open("r", encoding="utf-8") as stream:
-                lines = [line for line in stream.read().splitlines() if line]
+        collected_rev: list[dict[str, Any]] = []
+        found_head = False
+        for path in reversed(segments):
+            try:
+                with path.open("r", encoding="utf-8") as stream:
+                    lines = [line for line in stream.read().splitlines() if line]
+            except OSError:
+                continue
             for line in reversed(lines):
                 try:
                     row = json.loads(line)
                 except ValueError:
                     continue
-                if isinstance(row, dict) and isinstance(row.get("sequence"), int):
-                    self._sequence = row["sequence"]
+                if not isinstance(row, dict):
+                    continue
+                sequence = self._valid_sequence(row.get("sequence"))
+                if sequence is None:
+                    continue
+                if not found_head:
+                    self._sequence = sequence
                     if isinstance(row.get("hash"), str):
                         self._last_hash = row["hash"]
-                    return
+                    found_head = True
+                collected_rev.append(row)
+                if len(collected_rev) >= self._tail_rows.maxlen:
+                    break
+            if len(collected_rev) >= self._tail_rows.maxlen:
+                break
+        if collected_rev:
+            self._tail_rows.extend(reversed(collected_rev))
+        self._tail_complete = len(collected_rev) < self._tail_rows.maxlen
+
+    @staticmethod
+    def _first_sequence_in_file(path: Path) -> int | None:
+        try:
+            with path.open("r", encoding="utf-8") as stream:
+                for line in stream:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        row = json.loads(line)
+                    except ValueError:
+                        continue
+                    if not isinstance(row, dict):
+                        continue
+                    sequence = EventLog._valid_sequence(row.get("sequence"))
+                    if sequence is not None:
+                        return sequence
         except OSError:
+            return None
+        return None
+
+    def _prune_tail_cache_to_retained(self) -> None:
+        """Drop cached rows from segments that were rotated out."""
+        segments = self._segments()
+        if not segments:
+            self._tail_rows.clear()
+            self._tail_complete = True
             return
+        oldest = self._first_sequence_in_file(segments[0])
+        if oldest is None:
+            return
+        while self._tail_rows:
+            head = self._valid_sequence(self._tail_rows[0].get("sequence"))
+            if head is not None and head < oldest:
+                self._tail_rows.popleft()
+            else:
+                break
+        if len(self._tail_rows) < self._tail_rows.maxlen:
+            # We cannot prove completeness after pruning an incomplete cache.
+            self._tail_complete = False
 
     def _ensure_directory(self) -> None:
         if self._directory_created and self.directory.is_dir():
@@ -115,12 +196,17 @@ class EventLog:
         new_path = self._segment_path(last_index + 1)
         # Enforce file count bound before writing the new segment.
         all_paths = segments + [new_path]
+        rotated_out = False
         while len(all_paths) > self.max_files:
             oldest = all_paths.pop(0)
             try:
                 oldest.unlink()
+                rotated_out = True
             except OSError:
                 pass
+        if rotated_out:
+            self._tail_complete = False
+            self._prune_tail_cache_to_retained()
         return new_path
 
     def append(self, event: str, *, severity: str = "info",
@@ -170,7 +256,106 @@ class EventLog:
                 pass
             self._sequence = next_sequence
             self._last_hash = record["hash"]
+            # Store an isolated copy so callers mutating the returned record
+            # cannot corrupt the retained tail cache.
+            if len(self._tail_rows) >= self._tail_rows.maxlen:
+                self._tail_complete = False
+            self._tail_rows.append(copy.deepcopy(record))
             return record
+
+    def _tail_read(self, *, limit: int, after_sequence: int | None,
+                   before_sequence: int | None,
+                   newest_first: bool) -> list[dict[str, Any]] | None:
+        """Serve a read from the bounded tail cache when provably complete.
+
+        Returns None when the request must fall back to the retained segment
+        scan (an older cursor, or a partial cache with ambiguous history).
+        """
+        tail = self._tail_rows
+        if not tail:
+            return None
+
+        def matches(row: dict[str, Any]) -> bool:
+            sequence = row.get("sequence")
+            if isinstance(sequence, bool) or not isinstance(sequence, int):
+                return False
+            if after_sequence is not None and sequence <= after_sequence:
+                return False
+            if before_sequence is not None and sequence >= before_sequence:
+                return False
+            return True
+
+        if after_sequence is not None:
+            head_sequence = self._valid_sequence(tail[0].get("sequence"))
+            if head_sequence is None or after_sequence < head_sequence - 1:
+                return None
+            selected = [row for row in tail if matches(row)]
+            if not selected:
+                return []
+            if newest_first:
+                selected = selected[-limit:]
+                selected.reverse()
+            else:
+                selected = selected[:limit]
+            return [copy.deepcopy(row) for row in selected]
+
+        selected = [row for row in tail if matches(row)]
+        if before_sequence is not None:
+            if len(selected) < limit and not self._tail_complete:
+                return None
+            selected = selected[-limit:]
+        else:
+            if len(selected) < limit and not self._tail_complete:
+                return None
+            selected = selected[-limit:]
+        if newest_first:
+            selected.reverse()
+        return [copy.deepcopy(row) for row in selected]
+
+    def _scan_read(self, *, limit: int, after_sequence: int | None,
+                   before_sequence: int | None,
+                   newest_first: bool) -> list[dict[str, Any]]:
+        # Forward cursor reads return the earliest bounded page after the
+        # cursor so callers can paginate without silently skipping events;
+        # initial/descending reads keep the newest bounded page.
+        earliest_page = after_sequence is not None and not newest_first
+        if earliest_page:
+            rows: deque[dict[str, Any]] | list[dict[str, Any]] = []
+        else:
+            rows = deque(maxlen=limit)
+        for path in self._segments():
+            try:
+                with path.open("r", encoding="utf-8") as stream:
+                    lines = stream.read().splitlines()
+            except OSError:
+                continue
+            for line in lines:
+                if not line:
+                    continue
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(row, dict):
+                    continue
+                sequence = row.get("sequence")
+                if isinstance(sequence, int) and not isinstance(sequence, bool):
+                    if after_sequence is not None and sequence <= after_sequence:
+                        continue
+                    if before_sequence is not None and sequence >= before_sequence:
+                        continue
+                if earliest_page:
+                    rows.append(row)
+                    if len(rows) >= limit:
+                        break
+                else:
+                    rows.append(row)
+            if earliest_page and len(rows) >= limit:
+                break
+        result = list(rows)
+        if newest_first:
+            result.reverse()
+        return result
 
     def read(self, *, limit: int = 200, after_sequence: int | None = None,
              before_sequence: int | None = None,
@@ -181,6 +366,13 @@ class EventLog:
         reader never fabricates missing rows: if older segments were pruned,
         the returned sequence range simply starts later and callers can report
         the retained gap explicitly.
+
+        ``after_sequence`` reads return the earliest bounded page after the
+        cursor (ascending) so delta callers can page forward without skipping
+        retained rows; unflagged reads and ``before_sequence`` retain the
+        newest bounded page semantics.  Recent tail/cursor reads are served
+        from the in-memory tail cache in O(limit); older cursors fall back to
+        the retained segment scan.
         """
         if isinstance(limit, bool) or not isinstance(limit, int):
             raise ValueError("limit must be an integer")
@@ -191,35 +383,15 @@ class EventLog:
                     isinstance(value, bool) or not isinstance(value, int) or
                     value < 0):
                 raise ValueError(f"{name} must be a non-negative integer")
-        from collections import deque
         with self._lock:
-            rows: deque[dict[str, Any]] = deque(maxlen=limit)
-            for path in self._segments():
-                try:
-                    with path.open("r", encoding="utf-8") as stream:
-                        lines = stream.read().splitlines()
-                except OSError:
-                    continue
-                for line in lines:
-                    if not line:
-                        continue
-                    try:
-                        row = json.loads(line)
-                    except ValueError:
-                        continue
-                    if not isinstance(row, dict):
-                        continue
-                    sequence = row.get("sequence")
-                    if isinstance(sequence, int):
-                        if after_sequence is not None and sequence <= after_sequence:
-                            continue
-                        if before_sequence is not None and sequence >= before_sequence:
-                            continue
-                    rows.append(row)
-            result = list(rows)
-            if newest_first:
-                result.reverse()
-            return result
+            cached = self._tail_read(
+                limit=limit, after_sequence=after_sequence,
+                before_sequence=before_sequence, newest_first=newest_first)
+            if cached is not None:
+                return cached
+            return self._scan_read(
+                limit=limit, after_sequence=after_sequence,
+                before_sequence=before_sequence, newest_first=newest_first)
 
     def storage_bytes(self) -> int:
         total = 0

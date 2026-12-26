@@ -40,6 +40,7 @@ grant authority. See [interactive physical control](interactive-physical-control
 - [Measurement integrity contract](reliability/measurement-integrity-contract.md) — Phase 8.2B provenance/quality/attribution, capability-mask, PCU selector-identity withholding, snapshot validation and unresolved-unit contract.
 - [Energy accounting contract](reliability/energy-accounting-contract.md) — Phase 8.2B exact half-open directional integration, interval summaries, coverage/quality, checkpoints/restart, pagination/rollups and historical analyzer correction.
 - [Phase 8.2B validation record](reliability/phase8-2b-validation.md) — offline/synthetic validation, independent numerical reference results, trial recalculation and pending deployment/live acceptance.
+- [Phase 8.2C WIP handover](reliability/phase8-2c-wip-handover.md) — unfinished Phase 8.2C implementation checkpoint, benchmark results, outstanding tests and unresolved 640 vs 642 snapshot regression for continuation at Labor.
 - [README](../README.md) — installation, operation, CLI, backup and security overview.
 - [Fresh installation and migration](installation.md) — stable release selection, safe missing-config initialization, portable user-relative paths, Viewer-only token/SSH-tunnel setup, preflight validation and migration from another workstation.
 - [Web API](web-api.md) — `/api/v1` and WebSocket contracts, compact/full modes and exports.

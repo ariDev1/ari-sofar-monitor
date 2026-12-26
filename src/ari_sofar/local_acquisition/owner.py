@@ -8,6 +8,7 @@ reads plus on-demand read-only diagnostic reads.  No register writes exist.
 from __future__ import annotations
 
 from collections import deque
+import copy
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 import json
@@ -103,6 +104,40 @@ class _PendingRead:
     result: dict[str, Any] | None = None
 
 
+@dataclass(frozen=True)
+class _PublishedSnapshotState:
+    """Immutable completed-cycle state used to compose snapshot responses.
+
+    The acquisition cycle mutates its own working state under ``_lock``.  At
+    cycle end a stable copy is published under a very short lock; readers
+    compose fresh response dicts from this copy without taking the acquisition
+    lock (dynamic age/freshness/mask gates are recomputed from the copied
+    observation timestamps without touching live mutable state).
+    """
+
+    blocks: Mapping[str, Mapping[str, Any]]
+    mask_invalidated: frozenset[str]
+    sequence: int
+    cycle_started_at: str | None
+    cycle_completed_at: str | None
+    generated_at: str
+    communication_outcome: str
+    overrun: bool
+    last_cycle_duration_s: float | None
+    last_cycle_est_s: float | None
+    last_control_blocks: int
+    pcu_group_deferrals: int
+    last_pcu_deferral_reason: str | None
+    pcu_investigation_pending: Mapping[str, Any] | None
+    pcu_investigation_json: str | None
+    pcu_investigation_last_verified_json: str | None
+    pcu_dual_json: str | None
+    pcu_dual_last_verified_json: str | None
+    pcu_dual_persistence: Mapping[str, Any]
+    gateway_session_id: str | None
+    current_provenance: Mapping[str, Any]
+
+
 class LocalAcquisitionOwner:
     def __init__(self, config: LocalAcquisitionConfig, *,
                  transport: Any | None = None,
@@ -134,6 +169,30 @@ class LocalAcquisitionOwner:
         self._sleeper = sleeper
         self._lock = threading.RLock()
         self._condition = threading.Condition(self._lock)
+        # Published completed snapshot buffer and its very short publication
+        # lock.  Snapshot readers never take the acquisition RLock held during
+        # a serial cycle.
+        self._snapshot_lock = threading.Lock()
+        self._published_state: _PublishedSnapshotState | None = None
+        # Ownership validation is cached for a cycle (or until an explicit
+        # handover invalidation) so the acquisition cycle does not open/flock
+        # the lease file for every block.  Conflict/handover safety is
+        # preserved by refreshing at every cycle start and explicit handover.
+        self._ownership_cache_lock = threading.RLock()
+        self._ownership_cache_status: dict[str, Any] | None = None
+        self._ownership_cache_allowed: bool | None = None
+        self._ownership_cache_valid = False
+        self._ownership_cache_generation: int | None = None
+        # Single-cycle-driver coordination for run_forever vs commissioning.
+        self._cycle_driver: str | None = None
+        self._run_forever_active = False
+        # Canonical provenance cache (one dict per sequence/session) avoids
+        # recomputing/re-serializing base provenance per block while keeping
+        # every block's provenance mapping valid and round-trippable.
+        self._provenance_cache: dict[tuple[int, str | None],
+                                     dict[str, Any]] = {}
+        self._cycle_gateway_session: str | None = None
+        self._cycle_gateway_session_sequence: int | None = None
         self.transport = transport if transport is not None else RemoteRtuTransport(
             config.gateway.address, port=config.gateway.port,
             gateway_channel=config.gateway.channel,
@@ -327,6 +386,11 @@ class LocalAcquisitionOwner:
                 "file_name": self.pcu_dual_capture_store.path.name,
             })
         self._persist()
+        # Publish the initial completed buffer (no device reads) so snapshot
+        # readers before the first cycle use the same non-blocking path.
+        with self._snapshot_lock:
+            self._published_state = None
+        self._publish_snapshot_locked()
         if self._ems_readiness_mode == "background":
             self._ems_readiness_thread = threading.Thread(
                 target=self._ems_readiness_refresh_loop,
@@ -415,7 +479,17 @@ class LocalAcquisitionOwner:
         return None
 
     def _provenance(self, *, sequence: int | None = None) -> dict[str, Any]:
-        return {
+        seq = self.sequence if sequence is None else int(sequence)
+        if seq == self.sequence and \
+                self._cycle_gateway_session_sequence == seq:
+            session = self._cycle_gateway_session
+        else:
+            session = self._gateway_session()
+        key = (seq, session)
+        cached = self._provenance_cache.get(key)
+        if cached is not None:
+            return cached
+        provenance = {
             "source": "local_acquisition",
             "device_id": self.config.device_id,
             "owner_id": self.config.owner_id,
@@ -423,13 +497,17 @@ class LocalAcquisitionOwner:
             "gateway_protocol": "ari-rtu-gateway/1",
             "gateway_channel": self.config.gateway.channel,
             "gateway_slave_id": self.config.gateway.slave_id,
-            "gateway_session_id": self._gateway_session(),
+            "gateway_session_id": session,
             "catalogue_id": self.config.catalogue_id,
             "catalogue_version": self.config.catalogue_version,
             "config_digest": self.config.config_digest,
-            "acquisition_sequence": sequence if sequence is not None else self.sequence,
+            "acquisition_sequence": seq,
             "write_capability": False,
         }
+        if len(self._provenance_cache) >= 256:
+            self._provenance_cache.clear()
+        self._provenance_cache[key] = provenance
+        return provenance
 
     def _block_max_age_s(self, spec: LocalBlockSpec) -> float:
         if spec.interval_group in ("essential",):
@@ -475,11 +553,17 @@ class LocalAcquisitionOwner:
         return self.config.poll_interval_s
 
     # -- capability-mask gating (MI-01) ----------------------------------------
-    def _mask_state(self, mask_name: str, now_mono: float) -> dict[str, Any]:
+    def _mask_state(self, mask_name: str, now_mono: float, *,
+                    blocks: Mapping[str, Mapping[str, Any]] | None = None,
+                    invalidated: frozenset[str] | set[str] | None = None
+                    ) -> dict[str, Any]:
         """Fresh self-bit-valid reviewed capability mask or explicit unknown."""
+        source_blocks = self._blocks if blocks is None else blocks
+        invalidated_set = (self._mask_invalidated if invalidated is None
+                           else invalidated)
         spec = SPEC_BY_NAME.get(mask_name)
         base = spec.address if spec is not None else None
-        internal = self._blocks.get(mask_name) or {}
+        internal = source_blocks.get(mask_name) or {}
         latest = internal.get("latest")
         max_age = self._block_max_age_s(spec) if spec is not None else None
         raw = latest.get("raw_words") if isinstance(latest, Mapping) else None
@@ -536,7 +620,7 @@ class LocalAcquisitionOwner:
                 "reason": "mask_self_bits_invalid",
                 "evidence": evidence, "words": None,
             }
-        if mask_name in self._mask_invalidated:
+        if mask_name in invalidated_set:
             evidence["reason"] = "mask_reacquire_required"
             return {
                 "status": "invalidated", "outcome": "capability_unknown",
@@ -556,8 +640,11 @@ class LocalAcquisitionOwner:
             "evidence": evidence, "words": raw_words,
         }
 
-    def _evaluate_block_gate(self, spec: LocalBlockSpec | None,
-                             now_mono: float) -> dict[str, Any]:
+    def _evaluate_block_gate(
+            self, spec: LocalBlockSpec | None, now_mono: float, *,
+            blocks: Mapping[str, Mapping[str, Any]] | None = None,
+            invalidated: frozenset[str] | set[str] | None = None
+            ) -> dict[str, Any]:
         """Evaluate the reviewed capability gate for one block."""
         if spec is None or spec.name not in GATED_BLOCK_MASKS:
             return {
@@ -568,7 +655,8 @@ class LocalAcquisitionOwner:
                 "unsupported_addresses": None,
             }
         mask_name, base = GATED_BLOCK_MASKS[spec.name]
-        mask = self._mask_state(mask_name, now_mono)
+        mask = self._mask_state(mask_name, now_mono, blocks=blocks,
+                                invalidated=invalidated)
         evidence = dict(mask["evidence"])
         if mask["status"] != "valid":
             evidence["reason"] = mask["reason"]
@@ -925,7 +1013,7 @@ class LocalAcquisitionOwner:
         errors = 0
         connection_lost = False
         yielded = False
-        if not self.ownership.allows_local_acquisition(self.config.owner_id):
+        if not self._cycle_allows_local_acquisition():
             return reads, errors, connection_lost, True
         pre = self._read_raw_spec(selector_spec, sequence, now_mono)
         reads += 1
@@ -948,7 +1036,7 @@ class LocalAcquisitionOwner:
         }
         if pre.outcome != "success" or pre.raw is None:
             state_result = electrical_result = post = None
-        elif not self.ownership.allows_local_acquisition(self.config.owner_id):
+        elif not self._cycle_allows_local_acquisition():
             yielded = True
             state_result = electrical_result = post = None
         else:
@@ -958,7 +1046,7 @@ class LocalAcquisitionOwner:
                 errors += 1
             if state_result.error_category == "connection_lost":
                 connection_lost = True
-            if not self.ownership.allows_local_acquisition(self.config.owner_id):
+            if not self._cycle_allows_local_acquisition():
                 yielded = True
                 electrical_result = post = None
             else:
@@ -969,8 +1057,7 @@ class LocalAcquisitionOwner:
                     errors += 1
                 if electrical_result.error_category == "connection_lost":
                     connection_lost = True
-                if not self.ownership.allows_local_acquisition(
-                        self.config.owner_id):
+                if not self._cycle_allows_local_acquisition():
                     yielded = True
                     post = None
                 else:
@@ -1135,13 +1222,62 @@ class LocalAcquisitionOwner:
             self._invalidate_masks()
         return result
 
-    def _public_block(self, spec: LocalBlockSpec, now_mono: float) -> dict[str, Any]:
-        internal = self._blocks.get(spec.name) or {}
+    @staticmethod
+    def _copy_public_raw(value: Any) -> Any:
+        if isinstance(value, (list, tuple)):
+            return list(value)
+        return value
+
+    @staticmethod
+    def _copy_public_provenance(value: Any) -> dict[str, Any]:
+        if isinstance(value, Mapping):
+            return dict(value)
+        return {}
+
+    @staticmethod
+    def _copy_internal_block_entry(entry: Any) -> Any:
+        if not isinstance(entry, Mapping):
+            return None
+        copied: dict[str, Any] = {}
+        for key, value in entry.items():
+            if key in ("raw_words", "withheld_raw_words"):
+                copied[key] = (list(value)
+                               if isinstance(value, (list, tuple)) else value)
+            elif key == "provenance" and isinstance(value, Mapping):
+                # Canonical provenance mapping is treated as immutable.
+                copied[key] = value
+            else:
+                copied[key] = value
+        return copied
+
+    def _public_block(self, spec: LocalBlockSpec, now_mono: float, *,
+                      state: _PublishedSnapshotState | None = None
+                      ) -> dict[str, Any]:
+        blocks_source: Mapping[str, Mapping[str, Any]] = (
+            state.blocks if state is not None else self._blocks)
+        invalidated = (state.mask_invalidated if state is not None
+                       else self._mask_invalidated)
+        base_sequence = state.sequence if state is not None else self.sequence
+        current_provenance = (state.current_provenance
+                              if state is not None else None)
+        base_provenance_cache: dict[str, Any] | None = None
+
+        def base_provenance() -> dict[str, Any]:
+            nonlocal base_provenance_cache
+            if base_provenance_cache is None:
+                if current_provenance is not None:
+                    base_provenance_cache = dict(current_provenance)
+                else:
+                    base_provenance_cache = dict(
+                        self._provenance(sequence=base_sequence))
+            return dict(base_provenance_cache)
+
+        internal = blocks_source.get(spec.name) or {}
         latest = internal.get("latest")
         last_success = internal.get("last_success")
         max_age = self._block_max_age_s(spec)
-        base_prov = self._provenance(sequence=self.sequence)
-        gate = self._evaluate_block_gate(spec, now_mono)
+        gate = self._evaluate_block_gate(
+            spec, now_mono, blocks=blocks_source, invalidated=invalidated)
         capability_fields = {
             "capability_status": gate["capability_status"],
             "capability_mask": gate["capability_mask"],
@@ -1161,12 +1297,13 @@ class LocalAcquisitionOwner:
                 "latency_ms": None, "error": None, "error_category": None,
                 "observed_sequence": None, "age_s": None,
                 "max_age_s": max_age, "fresh": False, "stale": False,
-                "source": "local_acquisition", "provenance": base_prov,
+                "source": "local_acquisition", "provenance": base_provenance(),
                 "last_success": None,
                 **capability_fields,
             }
             if internal.get("selector_check") is not None:
-                block["selector_check"] = internal["selector_check"]
+                block["selector_check"] = copy.deepcopy(
+                    internal["selector_check"])
             return block
         age = round(max(0.0, now_mono - latest.get("_observed_mono", now_mono)), 3)
         outcome = latest.get("outcome")
@@ -1185,7 +1322,7 @@ class LocalAcquisitionOwner:
                 error_category = gate["skip_outcome"]
             elif age <= max_age:
                 fresh = True
-                raw_words = latest.get("raw_words")
+                raw_words = self._copy_public_raw(latest.get("raw_words"))
             else:
                 outcome = "stale"
                 error_category = error_category or "stale"
@@ -1206,17 +1343,34 @@ class LocalAcquisitionOwner:
                 error_category = gate["skip_outcome"]
         last_success_public = None
         if last_success is not None:
-            success_age = round(
-                max(0.0, now_mono - last_success.get("_observed_mono", now_mono)), 3)
-            last_success_public = {
-                key: value for key, value in last_success.items()
-                if not key.startswith("_")
-            }
-            last_success_public["age_s"] = success_age
-            last_success_public["fresh"] = False
-            last_success_public["stale"] = bool(
-                success_age > self._block_max_age_s(spec) or not fresh or
-                outcome != "success")
+            same_as_current_fresh_success = bool(
+                outcome == "success" and fresh is True and
+                last_success.get("observed_sequence") ==
+                latest.get("observed_sequence") and
+                last_success.get("response_received_at") ==
+                latest.get("response_received_at") and
+                latest.get("raw_words") is not None and
+                last_success.get("raw_words") == latest.get("raw_words"))
+            if not same_as_current_fresh_success:
+                success_age = round(max(
+                    0.0,
+                    now_mono - last_success.get("_observed_mono", now_mono)), 3)
+                last_success_public = {}
+                for key, value in last_success.items():
+                    if key.startswith("_"):
+                        continue
+                    if key in ("raw_words", "withheld_raw_words"):
+                        last_success_public[key] = self._copy_public_raw(value)
+                    elif key == "provenance" and isinstance(value, Mapping):
+                        last_success_public[key] = dict(value)
+                    else:
+                        last_success_public[key] = value
+                last_success_public["age_s"] = success_age
+                last_success_public["fresh"] = False
+                last_success_public["stale"] = bool(
+                    success_age > self._block_max_age_s(spec) or not fresh or
+                    outcome != "success")
+        latest_provenance = latest.get("provenance")
         block = {
             "name": spec.name, "address": spec.address,
             "count": spec.count, "kind": spec.kind,
@@ -1232,140 +1386,315 @@ class LocalAcquisitionOwner:
             "age_s": age, "max_age_s": max_age, "fresh": fresh,
             "stale": bool(not fresh),
             "source": "local_acquisition",
-            "provenance": latest.get("provenance") or base_prov,
+            "provenance": (self._copy_public_provenance(latest_provenance)
+                           if latest_provenance is not None
+                           else base_provenance()),
             "last_success": last_success_public,
             **capability_fields,
         }
         if outcome == "attribution_withheld":
-            block["withheld_raw_words"] = (
-                list(withheld_raw_words)
-                if isinstance(withheld_raw_words, (list, tuple)) else None)
+            block["withheld_raw_words"] = self._copy_public_raw(
+                withheld_raw_words)
             block["attribution_withheld"] = True
             block["withheld_reason"] = error
         if internal.get("selector_check") is not None:
-            block["selector_check"] = internal["selector_check"]
+            block["selector_check"] = copy.deepcopy(
+                internal["selector_check"])
         return block
 
-    def snapshot(self) -> dict[str, Any]:
-        with self._lock:
-            now_mono = self.clock()
-            now_dt = _iso(_utc(self.wall_clock))
-            blocks = {
-                spec.name: self._public_block(spec, now_mono)
-                for spec in ALL_SPECS
-            }
-            ownership = self.ownership.status()
-            paused = (ownership.get("lease") is not None and
-                      not ownership.get("local_acquisition_allowed"))
-            snapshot = {
-                "contract": SNAPSHOT_CONTRACT,
-                "service": SERVICE_NAME,
-                "service_version": VERSION,
-                "generated_at": now_dt,
-                "source": "local_acquisition",
-                "read_only": True,
-                "physical_write_capability": False,
-                "command_credentials_configured": False,
-                "device_id": self.config.device_id,
-                "owner_id": self.config.owner_id,
-                "catalogue_id": self.config.catalogue_id,
-                "catalogue_version": self.config.catalogue_version,
-                "config_digest": self.config.config_digest,
-                "sequence": self.sequence,
-                "cycle_started_at": self._cycle_started_at,
-                "cycle_completed_at": self._cycle_completed_at,
-                "communication_outcome": self._communication_outcome,
-                "overrun": self._overrun,
-                "paused_for_ownership": paused,
-                "ownership": ownership,
-                "gateway": {
-                    "protocol": "ari-rtu-gateway/1",
-                    "channel": self.config.gateway.channel,
-                    "slave_id": self.config.gateway.slave_id,
-                    "gateway_session_id": self._gateway_session(),
-                    "write_capability": False,
-                },
-                "scheduling": {
-                    "poll_interval_s": self.config.poll_interval_s,
-                    "cycle_budget_s": self.config.cycle_budget_s,
-                    "max_control_blocks_per_cycle":
-                        self.config.max_control_blocks_per_cycle,
-                    "last_cycle_duration_s": self._last_cycle_duration_s,
-                    "last_cycle_estimated_s": self._last_cycle_est_s,
-                    "last_control_blocks": self._last_control_blocks,
-                    "timing_basis": "phase3a_measured_defaults_plus_recent_max",
-                    "pcu_group_deferrals": self._pcu_group_deferrals,
-                    "last_pcu_deferral_reason":
-                        self._last_pcu_deferral_reason,
-                },
-                "blocks": blocks,
-            }
-            if self._pcu_investigation is not None:
-                snapshot["pcu_investigation_pending"] = {
-                    "transaction_id": self._pcu_investigation.transaction_id,
-                    "offline": True,
-                    "stage": self._pcu_investigation._stage_index,
-                }
-            if self._pcu_investigation_result is not None:
-                snapshot["pcu_investigation"] = self._pcu_investigation_result
-            if self._pcu_investigation_last_verified_result is not None:
-                snapshot["pcu_investigation_last_verified"] = (
-                    self._pcu_investigation_last_verified_result)
-            if self._pcu_dual is not None:
+    # -- ownership status cache (per cycle / explicit handover) ---------------
+    def _ownership_allowed_from_status(self, status: Mapping[str, Any]) -> bool:
+        lease = status.get("lease") if isinstance(status, Mapping) else None
+        if not isinstance(lease, Mapping):
+            return True
+        mode = lease.get("mode")
+        owner_id = lease.get("owner_id")
+        return bool(
+            (mode == "local_acquisition" and
+             owner_id == self.config.owner_id) or
+            mode == "autonomous_control")
+
+    @staticmethod
+    def _copy_ownership_status(status: Mapping[str, Any]) -> dict[str, Any]:
+        copied = dict(status)
+        lease = copied.get("lease")
+        copied["lease"] = dict(lease) if isinstance(lease, Mapping) else None
+        return copied
+
+    def _set_ownership_cache(self, status: Mapping[str, Any],
+                             allowed: bool) -> None:
+        with self._ownership_cache_lock:
+            self._ownership_cache_status = self._copy_ownership_status(status)
+            self._ownership_cache_allowed = bool(allowed)
+            self._ownership_cache_valid = True
+            self._ownership_cache_generation = \
+                self.ownership.mutation_generation
+
+    def _set_ownership_cache_from_lease(self, lease: Mapping[str, Any] | None,
+                                        allowed: bool) -> None:
+        status = self.ownership.status_for_lease(
+            dict(lease) if isinstance(lease, Mapping) else None)
+        self._set_ownership_cache(status, allowed)
+
+    def _refresh_ownership_cache(self) -> tuple[dict[str, Any], bool]:
+        with self._ownership_cache_lock:
+            status = self.ownership.status()
+            allowed = self._ownership_allowed_from_status(status)
+            self._ownership_cache_status = self._copy_ownership_status(status)
+            self._ownership_cache_allowed = allowed
+            self._ownership_cache_valid = True
+            self._ownership_cache_generation = \
+                self.ownership.mutation_generation
+            return status, allowed
+
+    def _ownership_cache_current(self) -> bool:
+        return bool(
+            self._ownership_cache_valid and
+            self._ownership_cache_generation ==
+            self.ownership.mutation_generation)
+
+    def _ownership_status_snapshot(self) -> dict[str, Any]:
+        with self._ownership_cache_lock:
+            if not self._ownership_cache_current() or \
+                    self._ownership_cache_status is None:
+                self._refresh_ownership_cache()
+            return self._copy_ownership_status(
+                self._ownership_cache_status or {})
+
+    def _cycle_allows_local_acquisition(self) -> bool:
+        with self._ownership_cache_lock:
+            if self._ownership_cache_current() and \
+                    self._ownership_cache_allowed is not None:
+                return self._ownership_cache_allowed
+            _, allowed = self._refresh_ownership_cache()
+            return allowed
+
+    # -- immutable completed snapshot publication ------------------------------
+    def _build_pcu_dual_json_locked(self, now_mono: float) -> str | None:
+        if self._pcu_dual is None:
+            return None
+        try:
+            dual = self._pcu_dual.snapshot(now_mono)
+            if self.runtime is not None:
                 try:
-                    dual = self._pcu_dual.snapshot(now_mono)
-                    if self.runtime is not None:
-                        try:
-                            energy = {}
-                            for module in (1, 2):
-                                prefix = f"integrated_pcu_{module}_lv_"
-                                counters = {}
-                                for kind in ("charge", "discharge", "net"):
-                                    name = f"{prefix}{kind}_wh"
-                                    counter = self.runtime.energy.counters.get(name)
-                                    if counter is not None:
-                                        counters[kind] = {
-                                            "name": name,
-                                            "value_wh": counter.get("value_wh"),
-                                            "last_sample_at": counter.get(
-                                                "last_sample_at"),
-                                            "last_source_value": counter.get(
-                                                "last_source_value"),
-                                        }
-                                energy[str(module)] = counters
-                            dual["energy"] = energy
-                        except Exception as exc:
-                            dual["energy_error"] = f"{type(exc).__name__}: {exc}"
-                    # Optional PCU publication must never block or corrupt the
-                    # essential snapshot. Verify serializability here before
-                    # exposing it through the authenticated HTTP API.
-                    json.dumps(dual, sort_keys=True, separators=(",", ":"))
-                    snapshot["pcu_dual"] = dual
+                    energy = {}
+                    for module in (1, 2):
+                        prefix = f"integrated_pcu_{module}_lv_"
+                        counters = {}
+                        for kind in ("charge", "discharge", "net"):
+                            name = f"{prefix}{kind}_wh"
+                            counter = self.runtime.energy.counters.get(name)
+                            if counter is not None:
+                                counters[kind] = {
+                                    "name": name,
+                                    "value_wh": counter.get("value_wh"),
+                                    "last_sample_at": counter.get(
+                                        "last_sample_at"),
+                                    "last_source_value": counter.get(
+                                        "last_source_value"),
+                                }
+                        energy[str(module)] = counters
+                    dual["energy"] = energy
                 except Exception as exc:
-                    error_text = f"{type(exc).__name__}: {exc}"
-                    snapshot["pcu_dual"] = self._pcu_dual_failure_payload(
-                        error_text)
-                    if error_text != self._pcu_dual_publication_error_emitted:
-                        self._pcu_dual_publication_error_emitted = error_text
-                        self._emit("pcu_dual_publication_failed", "error", {
-                            "error": error_text,
-                            "error_category": "pcu_dual_publication_failed",
-                            "action": "optional PCU publication isolated; "
-                                      "essential acquisition and restoration "
-                                      "state remain active",
-                        })
-            if self._pcu_dual_last_verified_result is not None:
-                snapshot["pcu_dual_last_verified"] = (
-                    self._pcu_dual_last_verified_result)
-            snapshot["pcu_dual_persistence"] = {
-                "file_name": self.pcu_dual_capture_store.path.name,
-                "loaded": self._pcu_dual_last_verified_result is not None,
-                "load_error": self._pcu_dual_last_verified_load_error,
-                "last_save_error": (
-                    self._pcu_dual.capture_persistence_error
-                    if self._pcu_dual is not None else None),
+                    dual["energy_error"] = f"{type(exc).__name__}: {exc}"
+            # Optional PCU publication must never block or corrupt the
+            # essential snapshot. Verify serializability here before
+            # exposing it through the authenticated HTTP API.
+            return json.dumps(dual, sort_keys=True, separators=(",", ":"))
+        except Exception as exc:
+            error_text = f"{type(exc).__name__}: {exc}"
+            failure = self._pcu_dual_failure_payload(error_text)
+            if error_text != self._pcu_dual_publication_error_emitted:
+                self._pcu_dual_publication_error_emitted = error_text
+                self._emit("pcu_dual_publication_failed", "error", {
+                    "error": error_text,
+                    "error_category": "pcu_dual_publication_failed",
+                    "action": "optional PCU publication isolated; "
+                              "essential acquisition and restoration "
+                              "state remain active",
+                })
+            try:
+                return json.dumps(failure, sort_keys=True,
+                                  separators=(",", ":"))
+            except Exception:
+                return None
+
+    def _freeze_published_state_locked(self) -> _PublishedSnapshotState:
+        now_mono = self.clock()
+        now_dt = _iso(_utc(self.wall_clock))
+        blocks_copy: dict[str, dict[str, Any]] = {}
+        for name, internal in self._blocks.items():
+            frozen: dict[str, Any] = {}
+            for key, value in internal.items():
+                if key in ("latest", "last_success"):
+                    frozen[key] = (self._copy_internal_block_entry(value)
+                                   if value is not None else None)
+                elif key == "selector_check":
+                    frozen[key] = copy.deepcopy(value)
+                else:
+                    frozen[key] = value
+            blocks_copy[name] = frozen
+        if self._cycle_gateway_session_sequence == self.sequence:
+            gateway_session = self._cycle_gateway_session
+        else:
+            gateway_session = self._gateway_session()
+        current_provenance = self._provenance(sequence=self.sequence)
+        investigation_pending = None
+        if self._pcu_investigation is not None:
+            investigation_pending = {
+                "transaction_id": self._pcu_investigation.transaction_id,
+                "offline": True,
+                "stage": self._pcu_investigation._stage_index,
             }
-            return snapshot
+        investigation_json = (
+            json.dumps(self._pcu_investigation_result, sort_keys=True,
+                       separators=(",", ":"))
+            if self._pcu_investigation_result is not None else None)
+        investigation_last_json = (
+            json.dumps(self._pcu_investigation_last_verified_result,
+                       sort_keys=True, separators=(",", ":"))
+            if self._pcu_investigation_last_verified_result is not None
+            else None)
+        dual_json = self._build_pcu_dual_json_locked(now_mono)
+        dual_last_json = (
+            json.dumps(self._pcu_dual_last_verified_result, sort_keys=True,
+                       separators=(",", ":"))
+            if self._pcu_dual_last_verified_result is not None else None)
+        if self._pcu_dual is not None:
+            try:
+                last_save_error = self._pcu_dual.capture_persistence_error
+            except Exception:
+                last_save_error = None
+        else:
+            last_save_error = None
+        dual_persistence = {
+            "file_name": self.pcu_dual_capture_store.path.name,
+            "loaded": self._pcu_dual_last_verified_result is not None,
+            "load_error": self._pcu_dual_last_verified_load_error,
+            "last_save_error": last_save_error,
+        }
+        return _PublishedSnapshotState(
+            blocks=blocks_copy,
+            mask_invalidated=frozenset(self._mask_invalidated),
+            sequence=self.sequence,
+            cycle_started_at=self._cycle_started_at,
+            cycle_completed_at=self._cycle_completed_at,
+            generated_at=self._cycle_completed_at or now_dt,
+            communication_outcome=self._communication_outcome,
+            overrun=bool(self._overrun),
+            last_cycle_duration_s=self._last_cycle_duration_s,
+            last_cycle_est_s=self._last_cycle_est_s,
+            last_control_blocks=self._last_control_blocks,
+            pcu_group_deferrals=self._pcu_group_deferrals,
+            last_pcu_deferral_reason=self._last_pcu_deferral_reason,
+            pcu_investigation_pending=investigation_pending,
+            pcu_investigation_json=investigation_json,
+            pcu_investigation_last_verified_json=investigation_last_json,
+            pcu_dual_json=dual_json,
+            pcu_dual_last_verified_json=dual_last_json,
+            pcu_dual_persistence=dual_persistence,
+            gateway_session_id=gateway_session,
+            current_provenance=current_provenance,
+        )
+
+    def _compose_snapshot_from_state(
+            self, state: _PublishedSnapshotState) -> dict[str, Any]:
+        now_mono = self.clock()
+        blocks = {
+            spec.name: self._public_block(spec, now_mono, state=state)
+            for spec in ALL_SPECS
+        }
+        ownership = self._ownership_status_snapshot()
+        paused = (ownership.get("lease") is not None and
+                  not ownership.get("local_acquisition_allowed"))
+        snapshot: dict[str, Any] = {
+            "contract": SNAPSHOT_CONTRACT,
+            "service": SERVICE_NAME,
+            "service_version": VERSION,
+            "generated_at": state.generated_at,
+            "source": "local_acquisition",
+            "read_only": True,
+            "physical_write_capability": False,
+            "command_credentials_configured": False,
+            "device_id": self.config.device_id,
+            "owner_id": self.config.owner_id,
+            "catalogue_id": self.config.catalogue_id,
+            "catalogue_version": self.config.catalogue_version,
+            "config_digest": self.config.config_digest,
+            "sequence": state.sequence,
+            "cycle_started_at": state.cycle_started_at,
+            "cycle_completed_at": state.cycle_completed_at,
+            "communication_outcome": state.communication_outcome,
+            "overrun": state.overrun,
+            "paused_for_ownership": paused,
+            "ownership": ownership,
+            "gateway": {
+                "protocol": "ari-rtu-gateway/1",
+                "channel": self.config.gateway.channel,
+                "slave_id": self.config.gateway.slave_id,
+                "gateway_session_id": state.gateway_session_id,
+                "write_capability": False,
+            },
+            "scheduling": {
+                "poll_interval_s": self.config.poll_interval_s,
+                "cycle_budget_s": self.config.cycle_budget_s,
+                "max_control_blocks_per_cycle":
+                    self.config.max_control_blocks_per_cycle,
+                "last_cycle_duration_s": state.last_cycle_duration_s,
+                "last_cycle_estimated_s": state.last_cycle_est_s,
+                "last_control_blocks": state.last_control_blocks,
+                "timing_basis": "phase3a_measured_defaults_plus_recent_max",
+                "pcu_group_deferrals": state.pcu_group_deferrals,
+                "last_pcu_deferral_reason":
+                    state.last_pcu_deferral_reason,
+            },
+            "blocks": blocks,
+        }
+        if state.pcu_investigation_pending is not None:
+            snapshot["pcu_investigation_pending"] = dict(
+                state.pcu_investigation_pending)
+        if state.pcu_investigation_json is not None:
+            snapshot["pcu_investigation"] = json.loads(
+                state.pcu_investigation_json)
+        if state.pcu_investigation_last_verified_json is not None:
+            snapshot["pcu_investigation_last_verified"] = json.loads(
+                state.pcu_investigation_last_verified_json)
+        if state.pcu_dual_json is not None:
+            snapshot["pcu_dual"] = json.loads(state.pcu_dual_json)
+        if state.pcu_dual_last_verified_json is not None:
+            snapshot["pcu_dual_last_verified"] = json.loads(
+                state.pcu_dual_last_verified_json)
+        snapshot["pcu_dual_persistence"] = dict(state.pcu_dual_persistence)
+        return snapshot
+
+    def _publish_snapshot_locked(self) -> dict[str, Any]:
+        state = self._freeze_published_state_locked()
+        with self._snapshot_lock:
+            self._published_state = state
+        return self._compose_snapshot_from_state(state)
+
+    def republish_snapshot(self) -> dict[str, Any]:
+        """Republish the completed state after a coordinated out-of-cycle update.
+
+        Used only after an explicitly owner-coordinated transaction publishes
+        its consolidated result; normal cycles publish at cycle end.
+        """
+        with self._lock:
+            if self._closed:
+                with self._snapshot_lock:
+                    state = self._published_state
+                if state is not None:
+                    return self._compose_snapshot_from_state(state)
+                raise RuntimeError("local acquisition owner is closed")
+            return self._publish_snapshot_locked()
+
+    def snapshot(self) -> dict[str, Any]:
+        with self._snapshot_lock:
+            state = self._published_state
+        if state is None:
+            with self._lock:
+                return self._publish_snapshot_locked()
+        return self._compose_snapshot_from_state(state)
 
     def _pcu_dual_failure_payload(self, error_text: str) -> dict[str, Any]:
         """Explicit optional-publication error while preserving restoration facts."""
@@ -1438,8 +1767,14 @@ class LocalAcquisitionOwner:
         self._cycle_started_at = _iso(wall)
         self._cycle_started_mono = now_mono
         self._resume_requested = False
+        self._cycle_gateway_session = self._gateway_session()
+        self._cycle_gateway_session_sequence = sequence
         lease, allowed = self.ownership.ensure_local(
             self.config.owner_id, ttl_s=self.config.ownership_ttl_s)
+        # Validate ownership once per cycle (including conflict checks); the
+        # per-block loop uses this cached decision and is invalidated
+        # immediately by explicit ownership handover methods.
+        self._set_ownership_cache_from_lease(lease, allowed)
         if not allowed:
             if not self._paused_for_ownership:
                 self._emit("ownership_yielded", "warning", {
@@ -1451,7 +1786,7 @@ class LocalAcquisitionOwner:
             self._overrun = False
             self._last_cycle_duration_s = round(self.clock() - now_mono, 3)
             self._cycle_completed_at = _iso(_utc(self.wall_clock))
-            return self.snapshot()
+            return self._publish_snapshot_locked()
         if self._paused_for_ownership:
             self._paused_for_ownership = False
             self._emit("ownership_resumed", "info", {
@@ -1471,7 +1806,7 @@ class LocalAcquisitionOwner:
             for spec in ESSENTIAL_SPECS:
                 if connection_lost:
                     break
-                if not self.ownership.allows_local_acquisition(self.config.owner_id):
+                if not self._cycle_allows_local_acquisition():
                     yielded = True
                     break
                 if spec.name in LOAD_REGISTER_NAMES:
@@ -1489,8 +1824,7 @@ class LocalAcquisitionOwner:
                     errors += 1
                 if result.error_category == "connection_lost":
                     connection_lost = True
-                if not self.ownership.allows_local_acquisition(
-                        self.config.owner_id):
+                if not self._cycle_allows_local_acquisition():
                     yielded = True
                     break
 
@@ -1515,8 +1849,7 @@ class LocalAcquisitionOwner:
                     if connection_lost or yielded or \
                             dual_actions_run >= max_dual_actions:
                         break
-                    if not self.ownership.allows_local_acquisition(
-                            self.config.owner_id):
+                    if not self._cycle_allows_local_acquisition():
                         yielded = True
                         break
                     try:
@@ -1621,8 +1954,7 @@ class LocalAcquisitionOwner:
             for _due_at, _priority, _order, spec in candidates:
                 if connection_lost or control_reads >= max_control or yielded:
                     break
-                if not self.ownership.allows_local_acquisition(
-                        self.config.owner_id):
+                if not self._cycle_allows_local_acquisition():
                     yielded = True
                     break
                 if spec is None:
@@ -1737,7 +2069,7 @@ class LocalAcquisitionOwner:
                                "Local acquisition yielded to another ownership lease")
             self._communication_outcome = "paused_for_ownership"
             self._maybe_persist()
-            return self.snapshot()
+            return self._publish_snapshot_locked()
         self._communication_outcome = (
             "success" if reads > 0 and errors == 0
             else "partial_failure" if reads > 0 else "no_reads")
@@ -1746,7 +2078,7 @@ class LocalAcquisitionOwner:
         else:
             self.failed_cycles += 1
         self._maybe_persist()
-        return self.snapshot()
+        return self._publish_snapshot_locked()
 
     def _execute_pcu_dual_action(self, action: dict[str, Any],
                                  sequence: int) -> None:
@@ -1760,7 +2092,8 @@ class LocalAcquisitionOwner:
             # before a NEW optional selector target write.  Loss here refuses
             # dispatch before journal reservation/transmission (zero writes);
             # outstanding restoration/recovery phases remain runnable.
-            pre_dispatch = self._pcu_dual_prerequisites(self.clock())
+            pre_dispatch = self._pcu_dual_prerequisites(
+                self.clock(), refresh_ownership=True)
             scheduler.update_owner_prerequisites(
                 pre_dispatch["ready"], pre_dispatch["blockers"],
                 pre_dispatch["details"])
@@ -2175,7 +2508,9 @@ class LocalAcquisitionOwner:
                 blockers.append(blocker)
         return details, blockers
 
-    def _pcu_dual_prerequisites(self, now_mono: float) -> dict[str, Any]:
+    def _pcu_dual_prerequisites(self, now_mono: float, *,
+                                refresh_ownership: bool = False
+                                ) -> dict[str, Any]:
         """Evaluate startup/runtime prerequisites from fresh local evidence.
 
         Fail closed: no automatic PCU action starts or continues when any
@@ -2207,7 +2542,10 @@ class LocalAcquisitionOwner:
                 blockers.append(f"protection_not_fresh:{name}")
         details["protection"] = protection_status
 
-        ownership_status = self.ownership.status()
+        if refresh_ownership:
+            ownership_status, _ = self._refresh_ownership_cache()
+        else:
+            ownership_status = self._ownership_status_snapshot()
         lease = ownership_status.get("lease")
         lease = lease if isinstance(lease, Mapping) else None
         owner_id = str((lease or {}).get("owner_id") or "")
@@ -2395,6 +2733,7 @@ class LocalAcquisitionOwner:
                 raise RuntimeError("local acquisition owner is closed")
             snapshot = self._run_scheduled_cycle()
             self._record_snapshot(snapshot)
+            self._condition.notify_all()
             return snapshot
 
     # -- offline one-shot PCU investigation (no live write path) ----------------
@@ -2438,6 +2777,10 @@ class LocalAcquisitionOwner:
                 "offline": not live,
                 "live_selector_write_authorized": live,
             })
+            try:
+                self._publish_snapshot_locked()
+            except Exception:
+                pass
             return {
                 "accepted": True,
                 "transaction_id": transaction.transaction_id,
@@ -2485,7 +2828,7 @@ class LocalAcquisitionOwner:
         tx = self._pcu_investigation
         if tx is None:
             return
-        if not self.ownership.allows_local_acquisition(self.config.owner_id):
+        if not self._cycle_allows_local_acquisition():
             tx.interrupt("ownership_paused", can_restore=False)
             self._finish_pcu_investigation_if_done()
             return
@@ -2601,19 +2944,123 @@ class LocalAcquisitionOwner:
                               "operator review required",
                 })
 
+    def _run_commissioning_cycles(
+            self, transaction: PcuInvestigationTransaction, *,
+            max_cycles: int,
+            on_cycle: Callable[[dict[str, Any]], None] | None,
+            cycle_pause_s: float) -> None:
+        cycles = 0
+        while self._pcu_investigation is transaction and cycles < max_cycles:
+            snapshot = self.run_cycle()
+            if on_cycle is not None:
+                try:
+                    on_cycle(snapshot)
+                except Exception:
+                    pass
+            cycles += 1
+            if self._pcu_investigation is transaction and cycle_pause_s > 0:
+                time.sleep(cycle_pause_s)
+        if self._pcu_investigation is transaction:
+            transaction.interrupt("max_cycles_exhausted", can_restore=False)
+            self._finish_pcu_investigation_if_done()
+            try:
+                self.republish_snapshot()
+            except Exception:
+                pass
+
+    def drive_pcu_investigation(
+            self, transaction: PcuInvestigationTransaction, *,
+            max_cycles: int = 64,
+            on_cycle: Callable[[dict[str, Any]], None] | None = None,
+            cycle_pause_s: float = 0.0) -> None:
+        """Advance a queued transaction under the single owner cycle driver.
+
+        If ``run_forever`` is active it remains the sole cycle driver and this
+        method only waits for the scheduled owner cycles to advance the
+        investigation (never calling ``run_cycle`` concurrently).  Otherwise
+        this method explicitly claims the commissioning driver slot and runs
+        the cycles itself; a concurrently starting ``run_forever`` waits for
+        the driver slot.  No automatic selector retry or safety gate is
+        changed by this coordination.
+        """
+        self.queue_pcu_investigation(transaction)
+        claimed_driver = False
+        with self._condition:
+            if not self._run_forever_active:
+                while self._cycle_driver is not None and \
+                        not self._run_forever_active:
+                    self._condition.wait(timeout=0.1)
+                if not self._run_forever_active:
+                    self._cycle_driver = "pcu_commissioning"
+                    claimed_driver = True
+        if claimed_driver:
+            try:
+                self._run_commissioning_cycles(
+                    transaction, max_cycles=max_cycles, on_cycle=on_cycle,
+                    cycle_pause_s=cycle_pause_s)
+            finally:
+                with self._condition:
+                    if self._cycle_driver == "pcu_commissioning":
+                        self._cycle_driver = None
+                    self._condition.notify_all()
+            return
+        # run_forever is the sole cycle driver: observe scheduled cycles only.
+        start_sequence = self.sequence
+        while True:
+            with self._condition:
+                if self._pcu_investigation is not transaction or self._closed:
+                    break
+                if not self._run_forever_active:
+                    break
+                self._condition.wait(timeout=0.05)
+            if self.sequence - start_sequence >= max_cycles:
+                break
+        remaining_driver = False
+        with self._condition:
+            if self._pcu_investigation is transaction and not self._closed \
+                    and not self._run_forever_active:
+                while self._cycle_driver is not None and \
+                        not self._run_forever_active:
+                    self._condition.wait(timeout=0.1)
+                if self._cycle_driver is None and not self._run_forever_active:
+                    self._cycle_driver = "pcu_commissioning"
+                    remaining_driver = True
+        if remaining_driver:
+            try:
+                remaining = max(0, max_cycles - (self.sequence - start_sequence))
+                if remaining <= 0:
+                    if self._pcu_investigation is transaction:
+                        transaction.interrupt(
+                            "max_cycles_exhausted", can_restore=False)
+                        self._finish_pcu_investigation_if_done()
+                        try:
+                            self.republish_snapshot()
+                        except Exception:
+                            pass
+                else:
+                    self._run_commissioning_cycles(
+                        transaction, max_cycles=remaining, on_cycle=on_cycle,
+                        cycle_pause_s=cycle_pause_s)
+            finally:
+                with self._condition:
+                    if self._cycle_driver == "pcu_commissioning":
+                        self._cycle_driver = None
+                    self._condition.notify_all()
+            return
+        if self._pcu_investigation is transaction:
+            transaction.interrupt("max_cycles_exhausted", can_restore=False)
+            self._finish_pcu_investigation_if_done()
+            try:
+                self.republish_snapshot()
+            except Exception:
+                pass
+
     def run_pcu_investigation(
             self, transaction: PcuInvestigationTransaction, *,
             max_cycles: int = 64) -> dict[str, Any]:
         """Convenience runner for a queued offline/live PCU transaction."""
-        self.queue_pcu_investigation(transaction)
-        cycles = 0
-        while self._pcu_investigation is not None and cycles < max_cycles:
-            self.run_cycle()
-            cycles += 1
-        if self._pcu_investigation is not None:
-            self._pcu_investigation.interrupt(
-                "max_cycles_exhausted", can_restore=False)
-            self._finish_pcu_investigation_if_done()
+        self.drive_pcu_investigation(
+            transaction, max_cycles=max_cycles, cycle_pause_s=0.0)
         return self._pcu_investigation_result or {
             "contract": "ari_sofar_pcu_investigation_v1",
             "outcome": "interrupted",
@@ -2643,6 +3090,11 @@ class LocalAcquisitionOwner:
         previous = self.ownership.current()
         lease = self.ownership.acquire(mode, owner_id, ttl_s=ttl_s,
                                        reason=reason)
+        # Immediately reflect the new lease in the cycle/reader ownership
+        # cache so an in-flight cycle yields at its next block boundary and
+        # snapshots report the handover without waiting for another cycle.
+        self._set_ownership_cache_from_lease(
+            lease, allowed=(mode == AUTONOMOUS_CONTROL))
         if mode != AUTONOMOUS_CONTROL:
             deadline = time.monotonic() + max(0.1, float(wait_timeout_s))
             with self._condition:
@@ -2655,12 +3107,17 @@ class LocalAcquisitionOwner:
                                     MANUAL_CONTROL, AUTONOMOUS_CONTROL,
                                     DIAGNOSTICS_RESERVED) and \
                                 previous.get("mode") != mode:
-                            self.ownership.acquire(
+                            restored = self.ownership.acquire(
                                 previous["mode"], owner_id,
                                 ttl_s=float(previous.get("ttl_s", ttl_s)),
                                 reason="restore ownership after failed pause")
+                            self._set_ownership_cache_from_lease(
+                                restored,
+                                allowed=(previous.get("mode") ==
+                                         AUTONOMOUS_CONTROL))
                         else:
                             self.ownership.release(owner_id, mode)
+                            self._refresh_ownership_cache()
                     except Exception:
                         pass
                     raise OwnershipError(
@@ -2702,6 +3159,8 @@ class LocalAcquisitionOwner:
                 "local_acquisition_continues": mode == AUTONOMOUS_CONTROL,
             })
         status = self.ownership.status()
+        self._set_ownership_cache(
+            status, allowed=self._ownership_allowed_from_status(status))
         status["handover"] = {
             "mode": mode, "owner_id": owner_id,
             "local_acquisition_yielded": mode != AUTONOMOUS_CONTROL,
@@ -2721,6 +3180,8 @@ class LocalAcquisitionOwner:
             "owner_id": owner_id, "mode": mode, "released": bool(released),
         })
         status = self.ownership.status()
+        self._set_ownership_cache(
+            status, allowed=self._ownership_allowed_from_status(status))
         status["released"] = bool(released)
         return status
 
@@ -2893,31 +3354,45 @@ class LocalAcquisitionOwner:
     # -- runner / persistence / lifecycle --------------------------------------
     def run_forever(self, *, stop_event: threading.Event | None = None,
                     max_cycles: int | None = None) -> None:
-        cycles = 0
-        next_deadline = self.clock()
-        while not (stop_event is not None and stop_event.is_set()):
-            if not self.config.enabled:
-                return
-            now = self.clock()
-            if self._resume_requested:
-                next_deadline = min(next_deadline, now)
-            if now >= next_deadline:
-                started = now
-                self.run_cycle()
-                cycles += 1
-                if max_cycles is not None and cycles >= max_cycles:
+        with self._condition:
+            while self._cycle_driver is not None:
+                self._condition.wait(timeout=0.1)
+            self._cycle_driver = "run_forever"
+            self._run_forever_active = True
+            self._condition.notify_all()
+        try:
+            cycles = 0
+            next_deadline = self.clock()
+            while not (stop_event is not None and stop_event.is_set()):
+                if not self.config.enabled:
                     return
-                elapsed = self.clock() - started
-                next_deadline = started + self.config.poll_interval_s
-                if elapsed > self.config.poll_interval_s:
-                    next_deadline = self.clock() + self.config.poll_interval_s
-            else:
-                # Drain at most one on-demand read in available slack.
-                self.process_pending_read(deadline_mono=next_deadline)
                 now = self.clock()
-                wait = max(0.005, min(0.05, next_deadline - now))
-                with self._condition:
-                    self._condition.wait(timeout=wait)
+                if self._resume_requested:
+                    next_deadline = min(next_deadline, now)
+                if now >= next_deadline:
+                    started = now
+                    self.run_cycle()
+                    cycles += 1
+                    if max_cycles is not None and cycles >= max_cycles:
+                        return
+                    elapsed = self.clock() - started
+                    next_deadline = started + self.config.poll_interval_s
+                    if elapsed > self.config.poll_interval_s:
+                        next_deadline = self.clock() + self.config.poll_interval_s
+                else:
+                    # Drain at most one on-demand read in available slack.
+                    self.process_pending_read(deadline_mono=next_deadline)
+                    now = self.clock()
+                    wait = max(0.005, min(0.05, next_deadline - now))
+                    with self._condition:
+                        self._condition.wait(timeout=wait)
+
+        finally:
+            with self._condition:
+                if self._cycle_driver == "run_forever":
+                    self._cycle_driver = None
+                self._run_forever_active = False
+                self._condition.notify_all()
 
     def _state_document(self) -> dict[str, Any]:
         return {

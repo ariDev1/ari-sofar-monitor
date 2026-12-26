@@ -103,6 +103,8 @@ class LocalApiConfig:
     port: int = DEFAULT_API_PORT
     token_file: str = "~/.config/ari-sofar-local-acquisition/api.token"
     request_timeout_s: float = 4.0
+    max_workers: int = 8
+    request_queue_size: int = 64
 
     def public_dict(self) -> dict[str, Any]:
         return {
@@ -110,6 +112,8 @@ class LocalApiConfig:
             "port": self.port, "authentication": "bearer_owner_only_token",
             "loopback_only": True, "endpoints": "read_only_snapshot_and_ondemand_read",
             "request_timeout_s": self.request_timeout_s,
+            "max_workers": self.max_workers,
+            "request_queue_size": self.request_queue_size,
         }
 
 
@@ -433,7 +437,8 @@ def _load_gateway(data: Mapping[str, Any], config_path: Path) -> LocalGatewayCon
 def _load_api(data: Mapping[str, Any], config_path: Path) -> LocalApiConfig:
     raw = _table(data, "api")
     _reject_unknown(raw, {"enabled", "bind_address", "port", "token_file",
-                          "request_timeout_s"}, "api")
+                          "request_timeout_s", "max_workers",
+                          "request_queue_size"}, "api")
     enabled = _boolean(raw.get("enabled", False), "api.enabled")
     bind_address = _string(raw.get("bind_address", "127.0.0.1"),
                            "api.bind_address")
@@ -447,10 +452,17 @@ def _load_api(data: Mapping[str, Any], config_path: Path) -> LocalApiConfig:
     request_timeout_s = _finite(raw.get("request_timeout_s", 4.0),
                                 "api.request_timeout_s", minimum=0.1,
                                 maximum=30.0)
+    max_workers = _integer(raw.get("max_workers", 8), "api.max_workers",
+                           minimum=1, maximum=64)
+    request_queue_size = _integer(
+        raw.get("request_queue_size", 64), "api.request_queue_size",
+        minimum=1, maximum=1024)
     token_file = str(resolve_config_path(config_path, token_file))
     return LocalApiConfig(enabled=enabled, bind_address=bind_address, port=port,
                           token_file=token_file,
-                          request_timeout_s=request_timeout_s)
+                          request_timeout_s=request_timeout_s,
+                          max_workers=max_workers,
+                          request_queue_size=request_queue_size)
 
 
 def _load_event_log(data: Mapping[str, Any]) -> LocalEventLogConfig:

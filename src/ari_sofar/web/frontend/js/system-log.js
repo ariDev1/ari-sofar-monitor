@@ -2,6 +2,7 @@
 // filtering, pausing, clearing the visible rows or exporting never sends a
 // physical inverter request and never deletes stored evidence.
 import {systemLog, systemLogExport, systemLogHealth, storageOverview, registry} from "./api.js";
+import {isFocusMode, onFocusChange} from "./workspace.js";
 
 const STORAGE_KEY = "ari-sofar.system-log.v1";
 const PAGE_SIZE = 250;
@@ -778,8 +779,31 @@ async function loadOlder() {
   }
 }
 
+function streamAllowed() {
+  return state.open && document.visibilityState !== "hidden" && !isFocusMode();
+}
+function suspendStream() {
+  if (state.reconnectTimer) {
+    clearTimeout(state.reconnectTimer);
+    state.reconnectTimer = null;
+  }
+  const socket = state.socket;
+  state.socket = null;
+  state.connected = false;
+  if (socket) {
+    // Intentional release: detach handlers before closing so no reconnect
+    // timer or status churn survives a closed/hidden panel.
+    socket.onopen = null;
+    socket.onmessage = null;
+    socket.onclose = null;
+    socket.onerror = null;
+    try { socket.close(); } catch (error) { /* already closed */ }
+  }
+  updateSummary();
+}
+
 async function catchUp() {
-  if (!state.open || document.visibilityState === "hidden") return;
+  if (!state.open || document.visibilityState === "hidden" || isFocusMode()) return;
   if (!state.newest) {
     await reload({silent: true});
     return;
@@ -828,16 +852,21 @@ async function catchUp() {
 }
 
 function connectStream() {
+  if (!streamAllowed()) return;
   if (state.socket && (state.socket.readyState === WebSocket.OPEN ||
       state.socket.readyState === WebSocket.CONNECTING)) return;
   const protocol = location.protocol === "https:" ? "wss:" : "ws:";
   const socket = new WebSocket(`${protocol}//${location.host}/ws/v1/system-log`);
   state.socket = socket;
   socket.onopen = () => {
+    if (state.socket !== socket) return;
     state.connected = true;
+    state.reconnectPending = false;
     const health = state.health ? healthWarning(state.health) : "";
     setStatus(`Live follow · backend recording active${health}`, "ok");
-    if (state.open && state.newest && document.visibilityState !== "hidden")
+    updateSummary();
+    if (state.open && state.newest && document.visibilityState !== "hidden" &&
+        !isFocusMode())
       catchUp();
   };
   socket.onmessage = event => {
@@ -891,11 +920,12 @@ function connectStream() {
     }
   };
   socket.onclose = () => {
-    state.connected = false;
     if (state.socket === socket) state.socket = null;
+    state.connected = false;
+    updateSummary();
     setStatus("Live stream reconnecting…", "warning");
-    if (document.visibilityState === "hidden") {
-      state.reconnectPending = true;
+    if (!streamAllowed()) {
+      state.reconnectPending = state.open;
       return;
     }
     if (!state.reconnectTimer) {
@@ -906,14 +936,16 @@ function connectStream() {
     }
   };
   socket.onerror = () => {
+    if (state.socket !== socket) return;
     state.connected = false;
+    updateSummary();
     setStatus("Live stream error · reconnecting", "warning");
   };
 }
 
 async function pollHealth() {
   if (!state.open || state.collapsed ||
-      document.visibilityState === "hidden") return;
+      document.visibilityState === "hidden" || isFocusMode()) return;
   try {
     const payload = await systemLogHealth();
     state.health = payload.health || state.health;
@@ -1266,6 +1298,7 @@ function openSystemLog() {
   if (!state.open) {
     state.open = true;
     state.full = false;
+    state.reconnectPending = false;
     applyPanelState();
     savePreferences();
     loadRegistryDevices();
@@ -1282,10 +1315,16 @@ function openSystemLog() {
 function closeSystemLog() {
   state.open = false;
   state.full = false;
+  state.reconnectPending = false;
   applyPanelState();
   savePreferences();
-  // Keep the WebSocket open: collapsed/closed panels still receive live events
-  // without additional device requests.
+  if (state.controller) {
+    state.controller.abort();
+    state.controller = null;
+  }
+  // Closed/hidden panels are not live subscribers: release the WebSocket and
+  // refresh with a full bounded query when the panel is opened again.
+  suspendStream();
 }
 function toggleCollapse() {
   state.collapsed = !state.collapsed;
@@ -1498,14 +1537,27 @@ function setupSystemLog() {
         state.controller.abort();
         state.controller = null;
       }
+      if (state.open) state.reconnectPending = true;
+      suspendStream();
       return;
     }
-    if (state.reconnectPending && !state.socket) {
+    if (!state.open || isFocusMode()) return;
+    if (!state.socket && (state.reconnectPending || streamAllowed())) {
       state.reconnectPending = false;
       connectStream();
     }
-    if (!state.open) return;
     if (state.rowsDirty && !state.collapsed) renderAll("top");
+    if (state.connected && state.newest) catchUp();
+  });
+  onFocusChange(() => {
+    if (!streamAllowed()) {
+      if (state.open) state.reconnectPending = true;
+      suspendStream();
+      return;
+    }
+    if (!state.open) return;
+    state.reconnectPending = false;
+    connectStream();
     if (state.connected && state.newest) catchUp();
   });
 }

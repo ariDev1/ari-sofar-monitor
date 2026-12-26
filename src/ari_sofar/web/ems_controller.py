@@ -21,7 +21,7 @@ import time
 from pathlib import Path
 import tomllib
 from typing import Any, Mapping
-from urllib.parse import quote, urlparse
+from urllib.parse import quote, urlencode, urlparse
 
 from aiohttp import web
 
@@ -395,24 +395,59 @@ class EmsControllerProxy:
                 return self._cached_timeout_payload(exc, events_limit)
             return self._offline_payload(exc)
 
-    def events_payload(self, *, limit: int = 50) -> dict[str, Any]:
+    def events_payload(self, *, limit: int = 50,
+                       after_sequence: int | None = None,
+                       before_sequence: int | None = None,
+                       newest_first: bool = False) -> dict[str, Any]:
+        for name, value in (("after_sequence", after_sequence),
+                            ("before_sequence", before_sequence)):
+            if value is not None and (
+                    isinstance(value, bool) or not isinstance(value, int) or
+                    value < 0):
+                raise EmsControllerProxyError(
+                    f"{name} must be a non-negative integer",
+                    category="invalid_query", status=400)
+        bounded_limit = max(1, min(int(limit), 1000))
+        params: list[tuple[str, str]] = [("limit", str(bounded_limit))]
+        if after_sequence is not None:
+            params.append(("after_sequence", str(int(after_sequence))))
+        if before_sequence is not None:
+            params.append(("before_sequence", str(int(before_sequence))))
+        if newest_first:
+            params.append(("order", "desc"))
         try:
             self._require_enabled()
             result = self.client.request(
-                "GET", f"/v1/events?limit={int(limit)}",
+                "GET", "/v1/events?" + urlencode(params),
                 token_file=self.config.status_token_file)
+            events = result.get("events") or []
+            cursor = result.get("retained_cursor")
+            if not isinstance(cursor, Mapping):
+                cursor = {
+                    "after_sequence": after_sequence,
+                    "before_sequence": before_sequence,
+                    "newest_first": bool(newest_first),
+                    "bounded_limit": bounded_limit,
+                }
             return {
                 "contract": "ems_controller_viewer_v1",
                 "configured": True,
                 "online": True,
                 "error": None,
-                "events": result.get("events") or [],
+                "events": events,
                 "count": result.get("count"),
                 "storage_bytes": result.get("storage_bytes"),
+                "retained_cursor": dict(cursor),
             }
         except EmsControllerProxyError as exc:
             payload = self._offline_payload(exc)
-            payload.update({"events": [], "count": 0})
+            payload.update({"events": [], "count": 0,
+                            "retained_cursor": {
+                                "after_sequence": after_sequence,
+                                "before_sequence": before_sequence,
+                                "newest_first": bool(newest_first),
+                                "bounded_limit": bounded_limit,
+                            }})
             return payload
 
     def configuration_payload(self) -> dict[str, Any]:
@@ -571,8 +606,30 @@ def register_ems_controller_routes(app: web.Application) -> None:
             limit = max(1, min(200, int((query.get("limit") or ["50"])[0])))
         except (TypeError, ValueError):
             raise web.HTTPBadRequest(text="limit must be an integer 1..200")
-        result = await asyncio.to_thread(proxy(request).events_payload,
-                                         limit=limit)
+
+        def optional_sequence(name: str) -> int | None:
+            if name not in query:
+                return None
+            try:
+                value = int(query[name][0])
+            except (TypeError, ValueError):
+                raise web.HTTPBadRequest(
+                    text=f"{name} must be a non-negative integer")
+            if value < 0:
+                raise web.HTTPBadRequest(
+                    text=f"{name} must be a non-negative integer")
+            return value
+
+        after_sequence = optional_sequence("after_sequence")
+        before_sequence = optional_sequence("before_sequence")
+        order = (query.get("order") or ["asc"])[0].strip().lower()
+        if order not in ("asc", "desc"):
+            raise web.HTTPBadRequest(text="order must be asc or desc")
+        result = await asyncio.to_thread(
+            proxy(request).events_payload, limit=limit,
+            after_sequence=after_sequence,
+            before_sequence=before_sequence,
+            newest_first=order == "desc")
         return web.json_response(result)
 
     async def configuration_get(request):

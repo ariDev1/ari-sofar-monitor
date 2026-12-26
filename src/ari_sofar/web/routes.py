@@ -535,8 +535,10 @@ async def _ari_snapshot_diagnostics(request, device):
     try:
         snapshot = await fetch_snapshot_for_device(device)
     except Exception as exc:
-        return snapshot_diagnostics_unavailable(device, exc)
-    return snapshot_to_diagnostics(snapshot, device, catalogue)
+        return await asyncio.to_thread(
+            snapshot_diagnostics_unavailable, device, exc)
+    return await asyncio.to_thread(
+        snapshot_to_diagnostics, snapshot, device, catalogue)
 
 
 async def devices(request):
@@ -576,33 +578,12 @@ async def devices(request):
 
 
 async def _ari_snapshot_latest(request, device):
-    from .snapshot_views import fetch_snapshot_for_device, snapshot_to_latest
+    from .snapshot_views import (
+        fetch_snapshot_for_device, project_latest_for_device,
+    )
     snapshot = await fetch_snapshot_for_device(device)
     catalogue = _runtime(request).catalogues.get(device.id)
-    payload = snapshot_to_latest(snapshot, device, catalogue)
-    by_name = payload.pop("blocks_by_name", {})
-    ac_block = by_name.get("ac")
-    payload["ac_capability"] = ac_capability(
-        ac_block, catalogue.definitions if catalogue else ())
-    load_block = by_name.get("load_mask")
-    if load_block is not None and load_block.get("outcome") != "success":
-        load_block = None
-    payload["load_capability"] = load_capability(
-        load_block, catalogue.definitions if catalogue else ())
-    latest_state = next((item for item in payload["measurements"]
-                         if item["name"] == "inverter_operating_state"), None)
-    latest_bus = next((item for item in payload["measurements"]
-                       if item["name"] == "dc_bus_voltage"), None)
-    state_target = (device.state_interval_s
-                    if device.state_interval_s is not None else
-                    1.0 if device.state_policy in ("adaptive", "catalogue",
-                                                   "every_cycle") else None)
-    payload["internal"] = internal_status(
-        payload, None, latest_state=latest_state, latest_bus=latest_bus,
-        state_block=by_name.get("state"), bus_block=by_name.get("dc_bus_voltage"),
-        bus_target_interval_s=device.dc_bus_interval_s,
-        state_target_interval_s=state_target)
-    return payload
+    return await project_latest_for_device(device, snapshot, catalogue)
 
 
 async def latest(request):
@@ -996,7 +977,7 @@ async def _fetch_local_history_paginated(device, *, start=None, end=None,
             truncated = True
             break
         resolution = resolution or last_page.get("resolution")
-        page_samples = list(last_page.get("samples") or [])
+        page_samples = last_page.get("samples") or []
         samples.extend(page_samples)
         if not last_page.get("has_more"):
             break
@@ -1024,7 +1005,8 @@ async def _fetch_local_history_paginated(device, *, start=None, end=None,
 async def _fetch_local_history(device, *, start=None, end=None,
                                channels=None, limit=1000, after=None,
                                include_raw=False):
-    from ari_sofar.local_acquisition.client import SnapshotClient, SnapshotClientError
+    from ari_sofar.local_acquisition.client import SnapshotClientError
+    from .snapshot_views import fetch_local_history_for_device
     interfaces = configured_interfaces(device)
     active = active_communication_interface(device)
     interface = (active if active is not None and
@@ -1036,20 +1018,31 @@ async def _fetch_local_history(device, *, start=None, end=None,
         raise SnapshotClientError(
             "local snapshot interface has no owner-only token configured",
             category="configuration_error")
-    client = SnapshotClient(
-        interface.address or "127.0.0.1",
-        port=int(interface.port or 18082),
-        token_file=interface.token_file,
-        use_tls=bool(interface.use_tls),
-        ca_file=interface.ca_file,
-        network_timeout_s=float(interface.network_timeout_s or 4.0))
+    return await fetch_local_history_for_device(
+        device, interface, start=start, end=end, channels=channels or None,
+        limit=limit, after=after, include_raw=include_raw)
+
+
+def _local_history_cursor(value):
+    """Accept a measurement ID or a composite summary bucket|ID cursor."""
+    if value is None:
+        return None
+    if isinstance(value, int) and not isinstance(value, bool):
+        if value < 0:
+            raise web.HTTPBadRequest(text="Invalid after cursor")
+        return value
+    text = str(value).strip()
+    if not text:
+        return None
+    if "|" in text:
+        text = text.rsplit("|", 1)[1].strip()
     try:
-        return await asyncio.to_thread(
-            client.fetch_history, start=start, end=end,
-            channels=channels or None, limit=limit, after=after,
-            include_raw=include_raw)
-    finally:
-        client.close()
+        cursor = int(text)
+    except (TypeError, ValueError) as exc:
+        raise web.HTTPBadRequest(text="Invalid after cursor") from exc
+    if cursor < 0:
+        raise web.HTTPBadRequest(text="Invalid after cursor")
+    return cursor
 
 
 async def local_history(request):
@@ -1083,8 +1076,9 @@ async def local_history(request):
         })
     start, end = _range(request)
     limit = _bounded_int(request.query.get("limit", "1000"), "limit", 5000, 1)
-    after = (_bounded_int(request.query.get("after"), "after", 2**63 - 1, 0)
-             if "after" in request.query else None)
+    after_source = (request.query.get("after") if "after" in request.query
+                    else request.query.get("cursor"))
+    after = _local_history_cursor(after_source)
     include_raw = request.query.get("include_raw", "").strip().lower() in (
         "1", "true", "yes")
     channels = []
@@ -1100,6 +1094,42 @@ async def local_history(request):
         result = await _fetch_local_history(
             device, start=start, end=end, channels=channels or None,
             limit=limit, after=after, include_raw=include_raw)
+        result = dict(result)
+        samples = list(result.get("samples") or [])
+        if after is not None:
+            # Defensive incremental filter: never repeat an already-seen ID.
+            samples = [
+                sample for sample in samples
+                if isinstance(sample, Mapping) and
+                isinstance(sample.get("measurement_id"), int) and
+                not isinstance(sample.get("measurement_id"), bool) and
+                sample["measurement_id"] > after]
+        if not include_raw:
+            for sample in samples:
+                if isinstance(sample, dict):
+                    sample.pop("raw_words", None)
+        result["samples"] = samples
+        has_more = bool(result.get("has_more"))
+        next_after = result.get("next_after")
+        next_cursor = result.get("next_cursor")
+        if has_more and next_after is None and samples:
+            last_id = samples[-1].get("measurement_id")
+            if isinstance(last_id, int) and not isinstance(last_id, bool):
+                next_after = last_id
+        if has_more and next_cursor is None and next_after is not None:
+            last = samples[-1] if samples else {}
+            recorded = (last.get("recorded_at") or
+                        last.get("response_received_at"))
+            if (isinstance(recorded, str) and recorded and
+                    result.get("resolution") != "raw_ram"):
+                next_cursor = f"{recorded}|{next_after}"
+            else:
+                next_cursor = str(next_after)
+        result["has_more"] = has_more
+        result["next_after"] = next_after
+        result["next_cursor"] = next_cursor
+        result["after"] = after
+        result["incremental"] = after is not None
         result["viewer_source"] = "local_acquisition_history"
         result["online"] = True
         return web.json_response(result)
@@ -1568,11 +1598,139 @@ def _finite_energy(value: Any) -> float | None:
         float("inf"), float("-inf")) else None
 
 
+BALANCE_ENERGY_CHANNELS = (
+    "integrated_battery_net_wh",
+    "integrated_pcu_1_lv_net_wh",
+    "integrated_pcu_2_lv_net_wh",
+)
+BALANCE_SOC_CHANNEL = "battery1_soc"
+
+
+def _balance_history_pagination(payload: Mapping[str, Any]) -> dict[str, Any]:
+    return {
+        key: payload.get(key)
+        for key in ("pages", "page_limit", "rows", "has_more",
+                    "truncated", "complete", "error", "resolution")
+    }
+
+
+async def _fetch_balance_history(device, start_iso, end_iso, start_dt, end_dt):
+    """Retrieve energy + SOC history with one combined bounded query.
+
+    The combined query covers the common summary path in one network round
+    trip.  When the 15-minute RAM ring is the active source the ring carries
+    SOC but not integrated energy rows, so only the energy summaries are
+    queried additionally.  Incomplete/truncated combined results fall back to
+    the prior per-series query semantics so availability is not widened.
+    """
+    from .energy_balance import summarize_soc_samples
+    energy_channels = list(BALANCE_ENERGY_CHANNELS)
+    combined_channels = energy_channels + [BALANCE_SOC_CHANNEL]
+    try:
+        combined = await _fetch_local_history_paginated(
+            device, start=start_iso, end=end_iso,
+            channels=combined_channels, include_raw=False)
+    except Exception as exc:
+        error = f"{type(exc).__name__}: {exc}"
+        return [], {
+            "available": False, "reason": "soc_history_unavailable",
+            "value": None, "unit": "pp", "coverage_fraction": 0.0,
+        }, None, False, error, {
+            "pages": 0, "rows": 0, "truncated": True,
+            "complete": False, "error": error,
+        }
+    if combined.get("complete"):
+        samples = combined.get("samples") or []
+        energy_samples = [
+            sample for sample in samples
+            if isinstance(sample, Mapping) and
+            sample.get("name") != BALANCE_SOC_CHANNEL]
+        soc_samples = [
+            sample for sample in samples
+            if isinstance(sample, Mapping) and
+            sample.get("name") == BALANCE_SOC_CHANNEL]
+        resolution = combined.get("resolution")
+        history_pagination = _balance_history_pagination(combined)
+        soc = summarize_soc_samples(soc_samples, start_dt, end_dt)
+        if not energy_samples and resolution == "raw_ram":
+            try:
+                energy_payload = await _fetch_local_history_paginated(
+                    device, start=start_iso, end=end_iso,
+                    channels=energy_channels, include_raw=False)
+            except Exception as exc:
+                error = f"{type(exc).__name__}: {exc}"
+                return [], soc, resolution, False, error, {
+                    **history_pagination, "complete": False, "error": error,
+                    "truncated": True,
+                }
+            if not energy_payload.get("complete"):
+                error = (energy_payload.get("error") or
+                         "history_pagination_incomplete_or_truncated")
+                return [], soc, energy_payload.get("resolution") or resolution, \
+                    False, error, _balance_history_pagination(energy_payload)
+            return (list(energy_payload.get("samples") or []), soc,
+                    energy_payload.get("resolution") or resolution,
+                    True, None, _balance_history_pagination(energy_payload))
+        return (energy_samples, soc, resolution, True, None,
+                history_pagination)
+    # Complete failure before any page: preserve explicit unavailable results
+    # without issuing two extra failing requests.
+    if not combined.get("pages") and combined.get("error"):
+        error = combined.get("error")
+        return [], {
+            "available": False, "reason": "soc_history_unavailable",
+            "value": None, "unit": "pp", "coverage_fraction": 0.0,
+        }, combined.get("resolution"), False, error, \
+            _balance_history_pagination(combined)
+    # Partial/truncated combined page: preserve prior per-series availability.
+    history_error = None
+    complete = True
+    try:
+        energy_payload = await _fetch_local_history_paginated(
+            device, start=start_iso, end=end_iso,
+            channels=energy_channels, include_raw=False)
+        energy_samples = list(energy_payload.get("samples") or [])
+        resolution = energy_payload.get("resolution")
+        history_pagination = _balance_history_pagination(energy_payload)
+        if not energy_payload.get("complete"):
+            complete = False
+            history_error = (energy_payload.get("error") or
+                             "history_pagination_incomplete_or_truncated")
+    except Exception as exc:
+        complete = False
+        history_error = f"{type(exc).__name__}: {exc}"
+        energy_samples = []
+        resolution = combined.get("resolution")
+        history_pagination = {
+            "pages": 0, "rows": 0, "truncated": True,
+            "complete": False, "error": history_error,
+        }
+    try:
+        soc_payload = await _fetch_local_history_paginated(
+            device, start=start_iso, end=end_iso,
+            channels=[BALANCE_SOC_CHANNEL], include_raw=False)
+        if soc_payload.get("complete"):
+            soc = summarize_soc_samples(
+                list(soc_payload.get("samples") or []), start_dt, end_dt)
+        else:
+            soc = {
+                "available": False,
+                "reason": "soc_history_pagination_incomplete_or_truncated",
+                "value": None, "unit": "pp", "coverage_fraction": 0.0,
+            }
+        resolution = resolution or soc_payload.get("resolution")
+    except Exception as exc:
+        history_error = history_error or f"{type(exc).__name__}: {exc}"
+        soc = {"available": False, "reason": "soc_history_unavailable",
+               "value": None, "unit": "pp", "coverage_fraction": 0.0}
+    return (energy_samples, soc, resolution, complete, history_error,
+            history_pagination)
+
+
 async def battery_energy_balance(request):
     """Read-only Battery Energy Balance using existing snapshots/summaries."""
     from .energy_balance import (
         compute_energy_balance, extract_inverter_power, extract_pcu_modules,
-        summarize_soc_samples,
     )
     device = _device(request)
     now = datetime.now(timezone.utc)
@@ -1591,13 +1749,16 @@ async def battery_energy_balance(request):
     history_complete = True
     history_pagination: dict[str, Any] = {}
     if getattr(device, "transport", None) == "shared_snapshot":
-        from .snapshot_views import fetch_snapshot_for_device, snapshot_to_latest
+        from .snapshot_views import (
+            fetch_snapshot_for_device, project_latest_for_device,
+        )
         catalogue = _runtime(request).catalogues.get(device.id)
         pcu_projection_error = None
         projection_valid = False
         try:
             raw_snapshot = await fetch_snapshot_for_device(device)
-            latest_payload = snapshot_to_latest(raw_snapshot, device, catalogue)
+            latest_payload = await project_latest_for_device(
+                device, raw_snapshot, catalogue)
             projection = latest_payload.get("projection_validation")
             projection_valid = bool(
                 isinstance(projection, Mapping) and
@@ -1606,7 +1767,7 @@ async def battery_energy_balance(request):
         except Exception as exc:
             snapshot_error = f"{type(exc).__name__}: {exc}"
             latest_payload = {"measurements": [], "blocks": []}
-        inverter = extract_inverter_power(latest_payload, now)
+        inverter = await asyncio.to_thread(extract_inverter_power, latest_payload, now)
         modules = {}
         if snapshot_error is not None:
             pcu_projection_error = "snapshot_unavailable:" + snapshot_error
@@ -1614,55 +1775,14 @@ async def battery_energy_balance(request):
             pcu_projection_error = "snapshot_projection_decode_withheld"
         else:
             try:
-                modules = extract_pcu_modules(raw_snapshot, latest_payload, now)
+                modules = await asyncio.to_thread(
+                    extract_pcu_modules, raw_snapshot, latest_payload, now)
             except Exception as exc:
                 modules = {}
                 pcu_projection_error = f"{type(exc).__name__}: {exc}"
-        try:
-            history_payload = await _fetch_local_history_paginated(
-                device, start=start_iso, end=end_iso,
-                channels=["integrated_battery_net_wh",
-                          "integrated_pcu_1_lv_net_wh",
-                          "integrated_pcu_2_lv_net_wh"],
-                include_raw=False)
-            energy_samples = list(history_payload.get("samples") or [])
-            resolution = history_payload.get("resolution")
-            history_pagination = {
-                key: history_payload.get(key)
-                for key in ("pages", "page_limit", "rows", "has_more",
-                            "truncated", "complete", "error", "resolution")
-            }
-            if not history_payload.get("complete"):
-                history_complete = False
-                history_error = history_error or (
-                    history_payload.get("error") or
-                    "history_pagination_incomplete_or_truncated")
-        except Exception as exc:
-            history_error = f"{type(exc).__name__}: {exc}"
-            history_complete = False
-            energy_samples = []
-            history_pagination = {
-                "pages": 0, "rows": 0, "truncated": True,
-                "complete": False, "error": history_error,
-            }
-        try:
-            soc_payload = await _fetch_local_history_paginated(
-                device, start=start_iso, end=end_iso,
-                channels=["battery1_soc"], include_raw=False)
-            if soc_payload.get("complete"):
-                soc = summarize_soc_samples(
-                    list(soc_payload.get("samples") or []), start_dt, end_dt)
-            else:
-                soc = {
-                    "available": False,
-                    "reason": "soc_history_pagination_incomplete_or_truncated",
-                    "value": None, "unit": "pp", "coverage_fraction": 0.0,
-                }
-            resolution = resolution or soc_payload.get("resolution")
-        except Exception as exc:
-            history_error = history_error or f"{type(exc).__name__}: {exc}"
-            soc = {"available": False, "reason": "soc_history_unavailable",
-                   "value": None, "unit": "pp", "coverage_fraction": 0.0}
+        (energy_samples, soc, resolution, history_complete, history_error,
+         history_pagination) = await _fetch_balance_history(
+            device, start_iso, end_iso, start_dt, end_dt)
         source = {
             "snapshot": "omarchy_ram_snapshot",
             "history": "omarchy_compact_summaries",
@@ -1691,7 +1811,8 @@ async def battery_energy_balance(request):
                      "PCU telemetry; unavailable energy/PCU rows are reported "
                      "explicitly as —."),
         }
-    payload = compute_energy_balance(
+    payload = await asyncio.to_thread(
+        compute_energy_balance,
         device_id=device.id, window_start=start_iso, window_end=end_iso,
         resolution=resolution, inverter=inverter, modules=modules,
         energy_history=energy_samples, soc=soc, source=source,

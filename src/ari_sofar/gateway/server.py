@@ -1140,7 +1140,11 @@ def create_gateway_app(config: GatewayConfig, *, token: str | None = None,
             envelope = build_envelope(request_payload, result)
             status = _status_for_envelope(envelope)
             registry.complete(key, (envelope, status))
-            _LOGGER.info(
+            request_done_log = (
+                _LOGGER.debug
+                if envelope.get("request_status") == "success"
+                else _LOGGER.warning)
+            request_done_log(
                 "event=gateway_request_done request_id=%s channel=%s slave=%s "
                 "address=%s quantity=%s outcome=%s category=%s processing_ms=%s",
                 key, channel_id, request_payload["slave_id"],
