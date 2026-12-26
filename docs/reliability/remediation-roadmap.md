@@ -399,7 +399,7 @@ Sources:
 | WP-09 | DEP-05 |
 | WP-10 | DEP-01, DEP-02, DEP-03, DEP-04, DEP-06, DEP-07, DEP-08, DEP-09, DEP-10 |
 | WP-11 | DEP-11 |
-| **Total** | **58 findings** (P0 1, P1 21, P2 27, P3 9) |
+| **Total** | **58 findings** (P0 1, P1 21, P2 28, P3 8) |
 
 Each finding has a unique ID and is assigned to exactly one primary work
 package; all finding fields (classification, source, evidence, consequences,
@@ -430,9 +430,9 @@ Dependencies: WP-01/02 are prerequisite to any physical re-trial; WP-07/09
 storage/backup must precede WP-11 live observation because observation without
 a verified backup/rollback set is not acceptable; WP-03/04 must precede
 scientific energy sign-off; WP-05/06/10 can proceed in parallel with synthetic
-testing but must be deployed before G5. P3 items (ACQ-04, MI-06, MI-08, EN-07,
-NET-05, RES-02/03, STG-06, DEP-10) are scheduled last or alongside their
-related package, but remain required unless the operator explicitly and
+testing but must be deployed before G5. P3 items (ACQ-04, MI-06, EN-07, NET-05, RES-02/03, STG-06, DEP-10)
+are scheduled last or alongside their related package; MI-08 is P2 and is
+handled in WP-03, but remain required unless the operator explicitly and
 knowingly risk-accepts a specific item with documented rationale.
 
 ## 5. Current disposition

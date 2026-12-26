@@ -64,8 +64,8 @@ The most serious findings are:
 |---|---:|---|
 | P0 | 1 | Immediate safety-gate violation; keep affected physical path disabled and fix before any re-trial |
 | P1 | 21 | High-severity safety, recovery, measurement, storage or availability defect |
-| P2 | 27 | Moderate defect/risk requiring correction before unattended acceptance |
-| P3 | 9 | Low-priority hardening, edge-case or evidence-methodology issue |
+| P2 | 28 | Moderate defect/risk requiring correction before unattended acceptance |
+| P3 | 8 | Low-priority hardening, edge-case or evidence-methodology issue |
 
 The exact finding counts by document are: production readiness 43
 (EMS-01..13, ACQ-01..04, NET-01..05, RES-01..03, STG-01..07, DEP-01..11);
