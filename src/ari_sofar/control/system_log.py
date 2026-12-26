@@ -21,8 +21,10 @@ evidence into an operator-facing System Log:
 from __future__ import annotations
 
 from collections import Counter, OrderedDict
+from collections.abc import Mapping as MappingABC
 import csv
 from datetime import datetime, timedelta, timezone
+from functools import lru_cache
 import io
 import json
 import logging
@@ -138,19 +140,31 @@ def _load_json(value: Any, default: Any = None) -> Any:
         return default
 
 
+@lru_cache(maxsize=16384)
+def _is_secret_key(key: str) -> bool:
+    return bool(_SECRET_KEY_RE.search(key))
+
+
+@lru_cache(maxsize=16384)
+def _redact_cached(text: str) -> str:
+    return redact_text(text)
+
+
 def _sanitize(value: Any) -> Any:
-    if isinstance(value, Mapping):
+    value_type = type(value)
+    if value_type is dict or isinstance(value, MappingABC):
         result = {}
         for key, item in value.items():
-            if _SECRET_KEY_RE.search(str(key)):
-                result[str(key)] = "[REDACTED]"
+            key_text = key if type(key) is str else str(key)
+            if _is_secret_key(key_text):
+                result[key_text] = "[REDACTED]"
             else:
-                result[str(key)] = _sanitize(item)
+                result[key_text] = _sanitize(item)
         return result
-    if isinstance(value, (list, tuple)):
+    if value_type is list or value_type is tuple:
         return [_sanitize(item) for item in value]
-    if isinstance(value, str):
-        return redact_text(value)
+    if value_type is str:
+        return _redact_cached(value)
     return value
 
 
@@ -1605,6 +1619,10 @@ def _map_activity_event(event: Mapping[str, Any]) -> dict[str, Any]:
     )
 
 
+_AUDIT_MAP_CACHE: OrderedDict[tuple[Any, ...], list[dict[str, Any]]] = OrderedDict()
+_AUDIT_MAP_CACHE_LOCK = threading.Lock()
+
+
 def _load_audit_events(runtime, devices: list[dict[str, str]],
                        start: str | None, end: str | None) -> list[dict[str, Any]]:
     from ari_sofar.control import activity as activity_module
@@ -1612,6 +1630,18 @@ def _load_audit_events(runtime, devices: list[dict[str, str]],
     path = _audit_path(runtime)
     if not path.is_file() or not devices:
         return []
+    try:
+        stat = path.stat()
+    except OSError:
+        return []
+    cache_key = (str(path), int(stat.st_mtime_ns), int(stat.st_size),
+                 tuple(sorted(str(item["id"]) for item in devices)),
+                 start, end)
+    with _AUDIT_MAP_CACHE_LOCK:
+        cached = _AUDIT_MAP_CACHE.get(cache_key)
+        if cached is not None:
+            _AUDIT_MAP_CACHE.move_to_end(cache_key)
+            return [dict(item) for item in cached]
     snapshot = {"sessions": [], "control_events": [], "physical_events": [],
                 "physical_commands": []}
     try:
@@ -1625,7 +1655,12 @@ def _load_audit_events(runtime, devices: list[dict[str, str]],
             snapshot, {item["id"]: item for item in devices})
     except (sqlite3.Error, OSError, ValueError):
         return []
-    return [_map_activity_event(item) for item in activity_events]
+    mapped = [_map_activity_event(item) for item in activity_events]
+    with _AUDIT_MAP_CACHE_LOCK:
+        _AUDIT_MAP_CACHE[cache_key] = mapped
+        while len(_AUDIT_MAP_CACHE) > 8:
+            _AUDIT_MAP_CACHE.popitem(last=False)
+    return [dict(item) for item in mapped]
 
 
 def _state_event(device_id: str, device_name: str, row: Mapping[str, Any]) -> dict[str, Any]:

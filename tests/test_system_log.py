@@ -2014,6 +2014,7 @@ def test_system_log_explicitly_reports_unavailable_remote_history_gaps(
     runtime.system_log.record_event(make_event(
         event_type="local_viewer_event", message="Local Viewer event preserved",
         category="system", severity="INFO", source="Application"))
+    assert runtime.system_log.flush(5.0)
 
     async def run():
         client = TestClient(TestServer(app))

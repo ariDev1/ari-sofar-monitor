@@ -1265,6 +1265,11 @@ def test_local_history_api_auth_pagination_and_client(tmp_path):
                 limit=10, include_raw=True)
             assert result["samples"][0]["raw_words"] == [4000, 26, 10, 7, 70, 99]
             assert result["samples"][0]["quality"] == "fresh_success"
+            events = client.fetch_events(limit=10)
+            assert events["contract"] == "ari_sofar_local_acquisition_snapshot_v1"
+            assert events["read_only"] is True
+            assert events["events"]
+            assert events["events"][0]["event"] == "local_acquisition_started"
         finally:
             client.close()
     finally:

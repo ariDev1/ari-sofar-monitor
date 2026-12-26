@@ -42,9 +42,13 @@ _DEFAULT_FORMAT = "%(asctime)s %(levelname)s %(name)s %(message)s"
 def redact_text(value: Any) -> str:
     """Remove common credential/serial shapes from an arbitrary log message."""
     text = str(value)
-    text = _BEARER.sub(r"\1[redacted]", text)
-    text = _BASIC.sub(r"\1[redacted]", text)
-    text = _SERIAL.sub(r"\1\2[redacted]", text)
+    lower = text.lower()
+    if "authorization" in lower:
+        text = _BEARER.sub(r"\1[redacted]", text)
+    if "basic" in lower:
+        text = _BASIC.sub(r"\1[redacted]", text)
+    if "serial" in lower:
+        text = _SERIAL.sub(r"\1\2[redacted]", text)
     return text
 
 

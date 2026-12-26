@@ -13,6 +13,7 @@ from urllib.parse import urlencode
 
 from ..gateway.security import TokenFileError, load_owner_only_token
 from ..transport.channel import is_loopback_host
+from . import SNAPSHOT_CONTRACT
 from .recorder import HISTORY_CONTRACT
 
 MAX_RESPONSE_BYTES = 4 * 1024 * 1024
