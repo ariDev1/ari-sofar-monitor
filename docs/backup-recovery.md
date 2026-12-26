@@ -12,7 +12,18 @@ ari-sofar --config /path/to/config.toml backup --output /new/path/evidence-backu
 
 - Uses SQLite's online backup API from a read-only source connection. It is
   safe for a WAL-mode database under active acquisition; it is not a naive copy
-  of `ari-sofar.sqlite` without WAL/shm sidecars.
+  of `ari-sofar.sqlite` without WAL/shm sidecars. A cleanly closed WAL-header
+  main file with no `-wal`/`-shm` sidecars is snapshotted main-file-only with
+  source-change checks and normalized to a self-contained rollback-journal
+  backup; an inconsistent `-wal` without `-shm` is refused without creating
+  sidecars.
+- Preflights destination free space before creating any temporary, destination
+  or metadata file. Required space is the conservative source output size
+  (main plus current WAL) plus a reserve of `max(1 GiB, 5% filesystem total)`
+  (`reserve_bytes`/`minimum_reserve_bytes`/`reserve_fraction` are overridable
+  programmatically). Insufficient capacity fails with required/available/
+  shortfall bytes and guidance to use an external or alternate destination;
+  restore applies the same preflight.
 - Source database comes from the resolved configuration `database` path;
   `--config` is required unless the default config path applies. The destination
   is explicit and must be a **new** file path whose parent directory exists.
@@ -29,6 +40,26 @@ ari-sofar --config /path/to/config.toml backup --output /new/path/evidence-backu
   `PRAGMA foreign_key_check`. `--full-check` uses full `PRAGMA integrity_check`.
 - Return/print report is JSON. Exit code 2 with concise error on failure.
 - The backup command never modifies the source database or its WAL.
+- Backup and restore snapshots are normalized to self-contained
+  rollback-journal mode (`mode=0600`) so they remain readable without creating
+  WAL/SHM sidecars.
+
+### Offline compaction / space reclamation
+
+```text
+ari-sofar compact --source /path/to/existing.sqlite \
+  --output /external/path/compacted-new.sqlite [--full-check] \
+  [--enable-incremental-auto-vacuum]
+```
+
+`compact` / `compact-db` is an explicit operator-approved maintenance tool. It
+refuses an existing destination or insufficient capacity before creating files,
+snapshots the source read-only, runs `VACUUM` only on a private temporary copy,
+verifies integrity/foreign-key/schema and deterministic evidence-digest equality,
+then publishes atomically with mode `0600`. Source bytes/mtime and sidecars are
+not modified. `--enable-incremental-auto-vacuum` changes only the new copy. It is
+never run automatically against a live database; production maintenance still
+requires a verified backup and separate authorization.
 
 ### Sidecars to back up separately
 

@@ -60,6 +60,17 @@ migrations (for example v8→v9) remain synchronous and fail-closed before the
 server starts. CLI/diagnostic `Store` initialization remains synchronous by
 default unless deferral is explicitly requested.
 
+Isolated representative verification (`tests/test_phase8_2d_deferred_indexes.py`)
+exercises a schema-v9 database with all six post-v9 additive indexes dropped and
+realistic seeded measurement volume while a synthetic acquisition writer
+(`acquire_cycle`) concurrently commits new cycles through a deferred `Store`.
+The production background-builder path builds every index in per-index
+transactions under SQLite's busy timeout without losing seeded evidence,
+corrupting the database, or failing acquisition; schema version stays 9 and a
+second attempt is an idempotent no-op. A stop-between-indexes test confirms
+partial progress is preserved and remaining indexes resume without rewriting
+evidence.
+
 ### Avoided redundant indexes
 
 - No second measurement timestamp index was added: `measurements_history` already serves bounded time-range series and operating-state timeline queries; `measurements_latest` specifically serves identity-ordered latest lookup.

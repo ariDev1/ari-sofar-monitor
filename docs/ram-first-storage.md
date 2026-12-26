@@ -132,6 +132,12 @@ poll.
   crash recovery are unchanged.
 * `ari-sofar-control-audit.sqlite`, `control-recovery-snapshots/` and command
   readback/audit evidence remain immutable and are not auto-pruned.
+* Read-only summary/session/status inspectors use the shared WAL/SHM sidecar
+  guard: a WAL-mode database missing its `-shm` sidecar is reported unavailable
+  (`wal_database_shm_sidecar_absent`) without creating `-wal`/`-shm` files; live
+  WAL data is never read with unsafe immutable mode. Summary/min/hour/day
+  databases are created with incremental auto-vacuum and bounded WAL/checkpoint
+  policy; optional offline compaction is a separate authorized operation.
 * Existing measurement, EMS research, local recorder, CHINT and audit databases
   remain in place as evidence archives. Migration never deletes, truncates or
   bulk-rewrites them.

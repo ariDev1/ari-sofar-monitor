@@ -32,7 +32,7 @@ competing with it:
 | Observed inverter/fault/config/BMS transitions | Persisted measurements and auxiliary snapshots | Derived read-only from stored rows and exact timestamps; failed/missing observations never invent states or clearances |
 | New operational events | Application, acquisition, communication, gateway, storage and log bridge | Written to a small dedicated SQLite store `ari-sofar-system-log.sqlite` beside the measurement/control-audit stores |
 | Live delivery | In-process bounded WebSocket queues | `/ws/v1/system-log` sends stable event/update/status messages; browser recovery uses bounded HTTP catch-up |
-| Retained remote sources | Omarchy local-acquisition EventLog, autonomous EMS controller EventLog, PCU acquisition/commissioning events, gateway/command audit and Viewer/device communication evidence | Projected read-only at query time into the System Log response/export; **not duplicated** into another event store. A bounded RAM cache records first-seen reception timestamps and polls at a bounded cadence for live clients |
+| Retained remote sources | Omarchy local-acquisition EventLog (including hash-chained PCU selector write/restoration audit projections), autonomous EMS controller EventLog, gateway/command audit and Viewer/device communication evidence | Projected read-only at query time into the System Log response/export; **not duplicated** into another event store. Retained history is recovered with bounded multi-page sequence cursors (explicit cap/gap reporting). A bounded RAM cache records first-seen reception timestamps and polls at a bounded cadence for live clients; reception metadata is explicitly RAM-only between Viewer restarts |
 | Recording pipeline | Bounded queue + background writer thread | Acquisition, transport, control and measurement persistence never wait for log storage or slow browsers |
 
 The dedicated operational store is necessary because new runtime events have no
@@ -105,7 +105,7 @@ independent events is never inferred.
 | Faults & protection | Newly asserted known faults (`ERROR`), unknown active bits (`WARNING`), cleared faults/warnings (`SUCCESS`), original address/bit/fault ID/name/description/map version | Persisted `diagnostics_fault_status` snapshots | Missing or failed fault observation never clears a fault; firmware fault-map applicability remains explicit; unsupported/unacquired fault words are not assumed clear |
 | Acquisition | Worker started/stopped/unexpected failure, pause/resume request, persistent acquisition degradation, metadata/diagnostic/control-step failures, repeated storage failures | Runtime worker lifecycle, per-cycle failure counter, logging bridge | Scheduling deferral details are not currently persisted as operational events; only reviewed logs/outcomes are bridged |
 | Gateway / transport | Gateway unavailable/timeout/busy/authentication/TLS/network failures, connection interruption/failure/recovery, quarantine/late-response errors, channel ownership/lock problems, transport startup failures; serial vs gateway vs snapshot vs SSH-tunnel vs Viewer failures are classified separately where evidence permits | Per-cycle block error categories, transport path/error text, `classify_transport_failure`, Viewer middleware | The separate gateway process internal log is not streamed; only gateway effects observed by Viewer/local acquisition and hash-chained command audit are integrated |
-| PCU acquisition / commissioning | PCU investigation queued/completed/failed, selector inconsistency, restoration required, scheduler blocked/blocked reason, commissioning preflight/run/recover/refused/failed lifecycle events | Retained Omarchy local-acquisition EventLog events and durable PCU journals | Routine successful routine PCU selections are intentionally not logged; raw selector captures remain in existing PCU evidence/commissioning results |
+| PCU acquisition / commissioning | PCU investigation queued/completed/failed, selector inconsistency, restoration required, scheduler blocked/blocked reason, commissioning preflight/run/recover/refused/failed lifecycle events, and read-only projection of durable hash-chained PCU selector audit entries (write reservation before transmission, ack/readback/failure, restoration verification/failure with audit sequence/hash/prev_hash) | Retained Omarchy local-acquisition EventLog events and durable PCU selector audit journal (`pcu-dual-selector-audit.jsonl` / `pcu-commissioning-selector-audit.jsonl`, projected read-only into EventLog/System Log) | Routine successful routine PCU selections are intentionally not logged; raw selector captures remain in existing PCU evidence/commissioning results; historical pre-audit writes are not backfilled |
 | Storage | Storage ready, schema migration/ownership failures, acquisition storage-write failures, measurement-retention failure/recovery, System Log writer/retention health | Runtime startup, logging bridge, retention monitor, recorder health | System Log storage failure cannot persist itself by definition; it is exposed as visible health/stream warning instead of recursive logging |
 
 The System Log intentionally does **not** log every successful poll, every
@@ -155,13 +155,21 @@ updates, browser rendering or successful HTTP requests.
   unavailable, disabled, bounded limit, sequence gaps, pruned earlier history)
   and `history_gaps`; the Viewer shows a **Sources & gaps** panel and a status
   warning for unavailable/truncated history rather than silently presenting an
-  incomplete log. Exports include every currently available source.
-* **Remote backend preparation**: local-acquisition and EMS-controller `/v1/events`
-  endpoints accept stable sequence cursors (`after_sequence`, `before_sequence`,
-  `order=desc`) and suppress routine same-lease renewal logging. These remote
-  service changes require a separately approved Omarchy service restart before
-  cursor-based pagination/fewer renewal writes take effect; the Viewer remains
-  compatible with the currently deployed bounded `limit` endpoint.
+  incomplete log. Exports include every currently available source. Remote
+  projection/reception metadata is labelled
+  `reception_metadata_persistence=ram_only_between_viewer_restarts` in statuses
+  and projected metadata/exports so restart limitations are not hidden.
+* **Remote cursor pagination**: local-acquisition and EMS-controller
+  `/v1/events` endpoints accept stable sequence cursors (`after_sequence`,
+  `before_sequence`, `order=desc`) and suppress routine same-lease renewal
+  logging. The Viewer on-demand full retained query and live delta polling page
+  forward with bounded page/event caps (`12` pages / `10,000` events on-demand;
+  bounded delta catch-up) and report `pagination.complete`/`truncated_reason`
+  or explicit `sequence_gaps` instead of silently omitting rows. Any cap hit,
+  duplicate/no-progress full page, sequence gap or pruned-earlier range remains
+  explicit in source status and `history_gaps`. These remote endpoint changes
+  require a separately approved Omarchy service restart; Viewer deployment also
+  remains separately authorized.
 * **Configuration-change comparison**: observed configuration transitions compare
   canonical decoded semantic values, ignoring scalar-vs-structured field/block
   wrappers and raw-word/unit metadata. Raw values/evidence remain attached in
@@ -251,8 +259,10 @@ or calling these routes performs no device request.
   unavailable: file sizes are reported normally while occupancy is marked
   `unavailable` without creating sidecars or using immutable mode. The response
   preserves the existing compact fields, optional 50 MB System Log budget and
-  safety flags. It never creates archives, backups, exports or databases and
-  never deletes evidence.
+  safety flags, and adds actionable `warnings`/`storage_guidance` for low disk,
+  reusable freelist pages, external/alternate backup destinations and
+  operator-approved offline compaction (never automatic VACUUM). It never
+  creates archives, backups, exports or databases and never deletes evidence.
 * The System Log toolbar includes a **Storage overview** expandable read-only
   panel showing the same fields and refreshing while open, and a **Sources &
   gaps** panel listing each integrated source, retained event count/range,
@@ -301,10 +311,16 @@ or calling these routes performs no device request.
 * The recorder queue is bounded (default 1,024); dropped-event count and
   storage/retention errors are reported in `health` and live status/health
   messages. A storage failure does not raise into acquisition/control and does
-  not recursively log. Repeated-event aggregation is preserved under both time
-  and size pruning. Non-persisted derived events are recomputed from
-  authoritative evidence after restart, so history remains available across
-  browser, Viewer and service restarts.
+  not recursively log. Failed initial store opens are retried with bounded
+  exponential backoff (`store_open_failures`, `store_open_retries`,
+  `store_next_retry_in_s`, `store_available`, `store_state=open_failed/available/
+  degraded`, `store_recovery_count`, `dropped_storage_events`,
+  `last_dropped_reason`) without requiring a restart; failed appends/updates
+  increment the dropped count instead of silently disappearing, and a later
+  success clears the error and records recovery. Repeated-event aggregation is
+  preserved under both time and size pruning. Non-persisted derived events are
+  recomputed from authoritative evidence after restart, so history remains
+  available across browser, Viewer and service restarts.
 * Blocked checkpoint safeguard: WAL truncation checks run with
   `busy_timeout=0` and inspect the SQLite checkpoint busy result. If a
   concurrent reader holds a WAL snapshot, size pruning stops immediately for
@@ -354,12 +370,15 @@ or calling these routes performs no device request.
   CHINT wire traffic/availability without a configured passive interface,
   undocumented inverter internal firmware logs/status bits, resolved BMS
   permission/bit semantics and scheduling deferral decisions are not currently
-  observable in this System Log. Retained remote event endpoints are bounded to
-  the latest 1,000 events; older retained remote history is reported as a gap
-  until the separately prepared cursor-pagination backend is deployed. Remote
-  retained event projection is RAM-only (no duplicate operational store) so
-  first-reception timestamps reset after a Viewer process restart while original
-  occurrence timestamps and raw remote evidence are preserved.
+  observable in this System Log. Retained remote event recovery uses bounded
+  multi-page sequence cursors with an explicit cap (12 pages / 10,000 events
+  on-demand; bounded live delta catch-up); any cap hit, no-progress page,
+  sequence gap or pruned-earlier range is reported explicitly rather than
+  silently omitted. Remote retained event projection and reception metadata are
+  RAM-only (no duplicate operational store) so first-reception timestamps reset
+  after a Viewer process restart while original occurrence timestamps and raw
+  remote evidence are preserved; this limitation is labelled in statuses,
+  metadata and exports.
 * Observed changes are detection-time observations from polling, not exact
   physical transition instants; missed/failed observations never imply
   clearance or recovery.
@@ -392,6 +411,9 @@ retrieval with stable IDs and occurrence-vs-reception timestamps, explicit
 unavailable-history/source gaps, bounded export including all available
 sources, communication and gateway transitions, queue overflow/storage-failure
 visibility, bounded export and large history, inherited `retention_hours`,
+Phase 8.2D crash-tail/rotation/short-write EventLog recovery, recorder
+open/append retry-drop-recovery health, multi-page remote cursor recovery and
+explicit caps, PCU selector audit chain/System Log projection,
 high-volume synthetic SQLite+WAL+SHM budget enforcement and oldest-event
 pruning, read-only storage overview accounting and file-size/non-mutation
 checks, WebSocket live/update/reconnect behavior and read-only invariants;

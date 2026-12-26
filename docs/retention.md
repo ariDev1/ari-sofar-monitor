@@ -155,11 +155,60 @@ deadline.
 
 ## SQLite storage reuse
 
-The existing database uses WAL, 4096-byte pages, `auto_vacuum = NONE` and
-`wal_autocheckpoint = 1000`. Deletion frees pages into the SQLite freelist; new
-measurements reuse them. The database file may remain at its allocated size, but
-growth stabilizes after the working window is established. No ordinary VACUUM is
-run and no daily rebuild is scheduled.
+Existing legacy databases use WAL, 4096-byte pages and their original
+`auto_vacuum` setting (usually `NONE`). New stores are created with
+`auto_vacuum = INCREMENTAL` before the schema tables so bounded retention can
+reclaim freed pages explicitly without a full rebuild. Every current `Store`
+connection sets an explicit bounded WAL policy: `journal_mode = WAL`,
+`synchronous = FULL` (unchanged durability), `wal_autocheckpoint = 4096` pages
+and `journal_size_limit = 64 MiB`. A larger autocheckpoint interval reduces
+repeated checkpoint rewrites of hot pages while keeping the WAL bounded; a
+synthetic steady-state run measured about a 29.9% reduction in logical SQLite
+write bytes versus the previous `wal_autocheckpoint = 1000` policy. Retention
+runs end with one bounded non-blocking `PRAGMA wal_checkpoint(PASSIVE)` and,
+for fresh/incremental-auto-vacuum stores, a bounded `PRAGMA incremental_vacuum`
+step (default at most 64 pages); legacy `auto_vacuum=NONE` stores skip that
+step. Full `VACUUM` is never automatic.
+
+Deletion frees pages into the SQLite freelist; new measurements reuse them. The
+database file may remain at its allocated size, but growth stabilizes after the
+working window is established. No ordinary VACUUM is run and no daily rebuild
+is scheduled.
+
+### Read-only sidecar safety
+
+Read-only SQLite query and inspection paths share a WAL/SHM sidecar guard. An
+active WAL database whose `-shm` sidecar is missing is refused explicitly
+(`wal_database_shm_sidecar_absent`) without creating `-wal`/`-shm` files; an
+inconsistent `-wal` without `-shm` is always refused. A cleanly closed WAL-header
+main file with neither sidecar at all is not a live WAL database: ordinary
+application query paths may read that complete main file using SQLite
+`mode=ro&immutable=1` (no sidecars created), while storage-overview occupancy,
+retention status/plan inspection and RAM-first summary/session inspection report
+explicit unavailable status and create no files. Manual deletion of sidecars
+while a database may be live is still forbidden.
+
+### Capacity warnings and operator-approved compaction
+
+Storage status/overview warnings report actionable low-disk and substantial
+freelist/reusable-page guidance: use an external or alternate destination with
+sufficient free space, never delete `-wal`/`-shm` manually and never auto-VACUUM
+a live database. Backup and restore preflight destination capacity (source
+output plus a reserve of `max(1 GiB, 5% filesystem)`) and refuse before creating
+any file. To reclaim space without touching the live source, an operator may use
+the offline compaction command against a new path:
+
+```bash
+ari-sofar compact --source /path/to/ari-sofar.sqlite \
+  --output /external/path/ari-sofar-compacted.sqlite --full-check
+```
+
+It snapshots the source read-only, runs `VACUUM` only on the private temporary
+copy, verifies integrity/foreign keys/evidence digest equality and publishes the
+new file atomically with mode `0600`. Optional `--enable-incremental-auto-vacuum`
+sets incremental auto-vacuum on the new copy only. The source is never
+modified; production maintenance still requires separate authorization and a
+verified backup.
 
 Measured synthetic evidence:
 
@@ -255,21 +304,14 @@ this is far below a full copy. Physical compaction is optional and separate.
 ## Optional compaction
 
 Retention reuses pages but does not shrink the database file. `VACUUM` is never
-automatic. If physical size reduction is wanted, plan for downtime and
-temporary space:
-
-```bash
-# Stop the service only with separate authorization.
-# Make an independent backup first (requires ~database size).
-cp --reflink=auto ari-sofar.sqlite ari-sofar-retention-backup.sqlite
-sqlite3 ari-sofar.sqlite "PRAGMA wal_checkpoint(TRUNCATE); VACUUM;"
-# Restart the service and verify /api/v1/storage.
-```
-
-`VACUUM` requires free space roughly equal to the compacted database (a full
-copy or the final size depending on SQLite temp behaviour), takes a write lock
-for the duration and cannot run concurrently with acquisition. It is not needed
-for rolling operation. Do not manually delete WAL or SHM files.
+automatic. If physical size reduction is wanted, make an independent verified
+backup on a destination with capacity, choose an offline maintenance window and
+prefer the new-copy compaction command above (it never modifies the live source).
+`VACUUM` requires writable SQLite temporary storage in addition to the
+destination working copy (the command conservatively preflights enough space for
+the snapshot plus working copy plus reserve), takes a write lock for the
+duration and cannot run concurrently with acquisition. It is not needed for
+rolling operation. Do not manually delete WAL or SHM files.
 
 ## Verification
 
