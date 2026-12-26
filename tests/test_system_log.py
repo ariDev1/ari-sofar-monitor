@@ -2148,6 +2148,14 @@ def test_system_log_recovery_success_and_clean_error_display_preserve_raw_detail
         "SharedSnapshotTransportError: TransportTimeoutError: "
         "TransportTimeoutError: Modbus RTU response timeout after 1 s "
         "[raw_bytes_hex=]") == "Modbus RTU response timeout after 1 s"
+    from ari_sofar.control.system_log import clean_display_message
+    assert clean_display_message(
+        "Serial Serial response timeout at 0x0504: "
+        "SharedSnapshotTransportError: TransportTimeoutError: "
+        "TransportTimeoutError: Modbus RTU response timeout after 1 s "
+        "[raw_bytes_hex=]", "Serial") == (
+        "Serial response timeout at 0x0504: Modbus RTU response timeout "
+        "after 1 s")
 
 
 def test_system_log_transport_event_removes_source_and_exception_duplication(tmp_path):

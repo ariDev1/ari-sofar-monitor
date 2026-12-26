@@ -3194,12 +3194,29 @@ _EXCEPTION_PREFIX_RE = re.compile(
 _EMPTY_RAW_BYTES_RE = re.compile(r"\s*\[raw_bytes_hex=\s*\]\s*$", re.I)
 
 
+_EXCEPTION_CHAIN_RE = re.compile(
+    r"(?:[A-Za-z_][\w.]*(?:Error|Exception):\s*)+")
+
+
 def display_transport_error_text(error: Any) -> str:
     """Return concise human display text while raw evidence keeps full detail."""
     text = redact_text(str(error or "")).strip()
     while _EXCEPTION_PREFIX_RE.match(text):
         text = _EXCEPTION_PREFIX_RE.sub("", text, count=1)
     text = _EMPTY_RAW_BYTES_RE.sub("", text).strip()
+    return text
+
+
+def clean_display_message(message: Any, source: Any = None) -> str:
+    """Normalize presentation-only duplication without altering raw evidence."""
+    text = str(message or "")
+    text = _EXCEPTION_CHAIN_RE.sub("", text)
+    text = _EMPTY_RAW_BYTES_RE.sub("", text).strip()
+    source_text = str(source or "").strip()
+    if source_text:
+        repeated = f"{source_text} {source_text} "
+        if text.startswith(repeated):
+            text = source_text + " " + text[len(repeated):]
     return text
 
 
@@ -4082,7 +4099,18 @@ def collect_events(runtime, *, device_ids: list[str] | None = None,
             return False
         return True
 
-    events = [event for event in events_by_id.values() if in_scope(event)]
+    def presentation_event(event: Mapping[str, Any]) -> dict[str, Any]:
+        item = dict(event)
+        cleaned = clean_display_message(item.get("message"),
+                                        item.get("source"))
+        if cleaned != item.get("message"):
+            item["message"] = cleaned
+            meta = dict(item.get("metadata") or {})
+            meta["message_display_normalized"] = True
+            item["metadata"] = meta
+        return item
+    events = [presentation_event(event)
+              for event in events_by_id.values() if in_scope(event)]
     extra_count = sum(1 for event in events
                       if event.get("event_id") not in persisted_ids)
     total = persisted_count + extra_count if persisted_count or persisted_ids else len(events)
