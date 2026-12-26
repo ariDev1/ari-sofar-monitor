@@ -7,6 +7,8 @@ import json
 import io
 from pathlib import Path
 import sqlite3
+import threading
+import time
 
 from aiohttp.test_utils import TestClient, TestServer
 import pytest
@@ -620,6 +622,56 @@ def test_local_owner_rejects_duplicate_services(tmp_path):
     finally:
         owner.close()
     assert not service_active(OTHER)
+
+
+def test_viewer_startup_defers_heavy_additive_index_build(tmp_path, monkeypatch):
+    from ari_sofar import storage as storage_module
+    additive = {name for name, _statement in
+                storage_module._CONTROL_EVIDENCE_INDEXES}
+    settings, database = fixture(tmp_path)
+    with sqlite3.connect(database) as db:
+        for name in additive:
+            db.execute(f"DROP INDEX IF EXISTS {name}")
+        db.commit()
+    started = threading.Event()
+    release = threading.Event()
+    original = storage_module.Store._create_additive_indexes
+
+    def blocked(self, missing, **kwargs):
+        started.set()
+        assert release.wait(timeout=5.0)
+        return original(self, missing, **kwargs)
+
+    monkeypatch.setattr(storage_module.Store, "_create_additive_indexes",
+                        blocked)
+
+    async def check():
+        app = create_app(settings, {DEVICE.id: CAT}, database,
+                         start_workers=False, defer_additive_indexes=True)
+        async with TestClient(TestServer(app)) as client:
+            response = await asyncio.wait_for(
+                client.get("/api/v1/version"), timeout=1.0)
+            assert response.status == 200
+            assert started.wait(timeout=1.0)
+            with sqlite3.connect(database) as db:
+                existing = {row[0] for row in db.execute(
+                    "SELECT name FROM sqlite_master WHERE type='index'")}
+            assert not (additive & existing)
+            release.set()
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                with sqlite3.connect(database) as db:
+                    existing = {row[0] for row in db.execute(
+                        "SELECT name FROM sqlite_master WHERE type='index'")}
+                if additive <= existing:
+                    break
+                await asyncio.sleep(0.02)
+            assert additive <= existing
+
+    try:
+        asyncio.run(check())
+    finally:
+        release.set()
 
 
 def test_real_service_starts_one_worker_per_device_not_per_client(tmp_path):

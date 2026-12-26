@@ -94,8 +94,11 @@ class MonitorRuntime:
     def __init__(self, settings, catalogues, database, *, transport_factory=transport_for_device,
                   cycles=None, metadata_catalogues=None, diagnostics_catalogues=None,
                   meters=(), meter_catalogues=None, meter_queries=None,
-                  config_path=None, start_retention=False, ems_config=None):
+                  config_path=None, start_retention=False, ems_config=None,
+                  defer_additive_indexes=False):
         self.settings = settings
+        self.defer_additive_indexes = bool(defer_additive_indexes)
+        self._additive_index_thread = None
         self.catalogues = catalogues
         self.metadata_catalogues = metadata_catalogues or {}
         self.diagnostics_catalogues = diagnostics_catalogues or {}
@@ -708,7 +711,8 @@ class MonitorRuntime:
         history_enabled = not (
             getattr(device, "transport", None) == "shared_snapshot" and
             not getattr(self.settings, "shared_snapshot_persist_history", False))
-        store = Store(self.queries.path, history_enabled=history_enabled)
+        store = Store(self.queries.path, history_enabled=history_enabled,
+                      defer_additive_indexes=self.defer_additive_indexes)
         control = self.controls[device.id]
         self.record_system_event(
             event_type="worker_started", message=f"Acquisition worker started for {device.name}",
@@ -876,6 +880,44 @@ class MonitorRuntime:
             except Exception:
                 pass
 
+    def _start_background_additive_indexes(self) -> None:
+        if not self.defer_additive_indexes or \
+                self._additive_index_thread is not None:
+            return
+        database = self.queries.path
+
+        def build() -> None:
+            store = None
+            try:
+                store = Store(database, defer_additive_indexes=True)
+                pending = list(store.pending_additive_indexes)
+                if not pending:
+                    return
+                _LOGGER.info(
+                    "event=additive_indexes_background_start count=%d names=%s",
+                    len(pending), ",".join(pending))
+                created = store.ensure_additive_indexes(
+                    stop_event=self.stop)
+                if created:
+                    _LOGGER.info(
+                        "event=additive_indexes_background_complete created=%s",
+                        ",".join(created))
+            except Exception as exc:
+                _LOGGER.warning(
+                    "event=additive_indexes_background_failed error_class=%s",
+                    type(exc).__name__)
+            finally:
+                if store is not None:
+                    try:
+                        store.close()
+                    except Exception:
+                        pass
+
+        thread = threading.Thread(
+            target=build, name="sofar-additive-indexes", daemon=True)
+        self._additive_index_thread = thread
+        thread.start()
+
     async def start(self):
         self.loop = asyncio.get_running_loop()
         self.configure_read_executor(self.loop)
@@ -917,6 +959,7 @@ class MonitorRuntime:
                     self._regulation_loop())
             for device in devices:
                 self.workers[device.id] = self.loop.run_in_executor(self.executor, self._run, device)
+            self._start_background_additive_indexes()
             _LOGGER.info("event=service_start devices=%d retention=%s ems=%s",
                          len(devices), bool(self.start_retention),
                          bool(self.ems_runner))
@@ -1127,7 +1170,7 @@ def create_app(settings, catalogues, database, *, start_workers=True,
                access_token=None, transport_factory=transport_for_device, cycles=None, bind_host="127.0.0.1",
                metadata_catalogues=None, diagnostics_catalogues=None, meters=(),
                meter_catalogues=None, meter_queries=None, config_path=None,
-               ems_config=None):
+               ems_config=None, defer_additive_indexes=False):
     runtime = MonitorRuntime(settings, catalogues, database,
                               transport_factory=transport_factory, cycles=cycles,
                               metadata_catalogues=metadata_catalogues,
@@ -1135,7 +1178,8 @@ def create_app(settings, catalogues, database, *, start_workers=True,
                               meters=meters, meter_catalogues=meter_catalogues,
                               meter_queries=meter_queries, config_path=config_path,
                               start_retention=start_workers and config_path is not None,
-                              ems_config=ems_config)
+                              ems_config=ems_config,
+                              defer_additive_indexes=defer_additive_indexes)
     if start_workers:
         from ari_sofar.gateway.status_probe import (
             default_gateway_command_capability_probe)
@@ -1281,6 +1325,7 @@ def create_app(settings, catalogues, database, *, start_workers=True,
             runtime.loop = asyncio.get_running_loop()
             runtime.configure_read_executor(runtime.loop)
             runtime._ensure_system_log_runtime()
+            runtime._start_background_additive_indexes()
             try:
                 yield
             finally:
@@ -1347,7 +1392,7 @@ def main(argv=None):
             print("  Fix the TOML or copy config.ems.example.toml; existing "
                   "files are never overwritten.", file=sys.stderr)
             return 2
-    store = Store(settings.database)
+    store = Store(settings.database, defer_additive_indexes=True)
     store.close()
     catalogues = {}
     metadata_catalogues = {}
@@ -1436,7 +1481,8 @@ def main(argv=None):
                                meters=meter_registry.meters,
                                meter_catalogues=meter_catalogues,
                                meter_queries=meter_queries,
-                               config_path=str(config_path)),
+                               config_path=str(config_path),
+                               defer_additive_indexes=True),
                     host=args.host, port=args.port, print=announce,
                     handle_signals=True, shutdown_timeout=10.0)
     except ServiceOwnershipError as exc:

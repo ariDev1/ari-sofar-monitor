@@ -147,6 +147,29 @@ def test_additive_control_evidence_index_restored_without_version_bump(tmp_path)
         reopened.close()
 
 
+def test_deferred_additive_indexes_build_after_initial_open(tmp_path):
+    from ari_sofar.storage import _CONTROL_EVIDENCE_INDEXES
+    additive = {name for name, _statement in _CONTROL_EVIDENCE_INDEXES}
+    path = tmp_path / "deferred-indexes.sqlite"
+    Store(path).close()
+    with sqlite3.connect(path) as db:
+        for name in additive:
+            db.execute(f"DROP INDEX IF EXISTS {name}")
+        db.commit()
+    before_hash = _evidence_hash(path)[0]
+    store = Store(path, defer_additive_indexes=True)
+    try:
+        assert set(store.pending_additive_indexes) == additive
+        assert not (additive & _index_names(path))
+        created = store.ensure_additive_indexes()
+        assert set(created) == additive
+        assert additive <= _index_names(path)
+        assert store.pending_additive_indexes == []
+        assert _evidence_hash(path) == (before_hash, 9)
+    finally:
+        store.close()
+
+
 def test_schema_v8_empty_and_populated_migrate_with_evidence_preservation(
         tmp_path):
     for populated in (False, True):

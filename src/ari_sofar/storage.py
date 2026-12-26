@@ -134,12 +134,19 @@ SCHEMA_INDEXES = (
 
 
 class Store:
-    def __init__(self, path: str | Path, *, history_enabled: bool = True):
+    def __init__(self, path: str | Path, *, history_enabled: bool = True,
+                 defer_additive_indexes: bool = False):
         self.path = str(path)
         # Shared-snapshot ARI workers keep the authoritative history on Omarchy;
         # this switch disables only continuous cycle/measurement inserts while
         # retaining auxiliary diagnostics/control evidence and schema access.
         self.history_enabled = bool(history_enabled)
+        # The Viewer service defers post-v9 additive index builds to a
+        # background thread so a large historical database cannot block HTTP
+        # bind/readiness beyond the lifecycle startup bound.  Schema-version
+        # migrations remain synchronous/fail-closed.
+        self.defer_additive_indexes = bool(defer_additive_indexes)
+        self.pending_additive_indexes: list[str] = []
         self._ephemeral_block_id = 0
         self.db = sqlite3.connect(self.path, timeout=30, check_same_thread=False)
         self.db.execute("PRAGMA busy_timeout=30000")
@@ -213,26 +220,62 @@ class Store:
     def _columns(self, table: str) -> set[str]:
         return {row[1] for row in self.db.execute(f"PRAGMA table_info({table})")}
 
-    def _ensure_additive_indexes(self) -> None:
+    def _missing_additive_indexes(self) -> list[tuple[str, str]]:
+        existing = {row[0] for row in self.db.execute(
+            "SELECT name FROM sqlite_master WHERE type='index'")}
+        return [(name, statement)
+                for name, statement in _CONTROL_EVIDENCE_INDEXES
+                if name not in existing]
+
+    def _create_additive_indexes(
+            self, missing: list[tuple[str, str]], *,
+            stop_event=None) -> list[str]:
+        """Create each missing additive index in its own transaction.
+
+        Per-index commits bound lock duration and preserve completed indexes
+        if a later index build is interrupted or the service stops.
+        """
+        created: list[str] = []
+        for name, statement in missing:
+            if stop_event is not None and stop_event.is_set():
+                break
+            self.db.execute("BEGIN IMMEDIATE")
+            try:
+                self.db.execute(statement)
+                self.db.commit()
+            except BaseException:
+                self.db.rollback()
+                raise
+            created.append(name)
+        return created
+
+    def _ensure_additive_indexes(self) -> list[str]:
         """Apply additive IF NOT EXISTS indexes to an already-current DB.
 
         Existing evidence rows and schema_info.version are preserved. The
         statements are skipped entirely when every index is already present.
         """
-        existing = {row[0] for row in self.db.execute(
-            "SELECT name FROM sqlite_master WHERE type='index'")}
-        missing = [statement for name, statement in _CONTROL_EVIDENCE_INDEXES
-                   if name not in existing]
+        missing = self._missing_additive_indexes()
         if not missing:
-            return
-        self.db.execute("BEGIN IMMEDIATE")
-        try:
-            for statement in missing:
-                self.db.execute(statement)
-            self.db.commit()
-        except BaseException:
-            self.db.rollback()
-            raise
+            self.pending_additive_indexes = []
+            return []
+        created = self._create_additive_indexes(missing)
+        self.pending_additive_indexes = [
+            name for name, _statement in self._missing_additive_indexes()]
+        return created
+
+    def ensure_additive_indexes(self, *, stop_event=None) -> list[str]:
+        """Build any pending additive indexes under migration ownership."""
+        with migration_ownership(self.path):
+            missing = self._missing_additive_indexes()
+            if not missing:
+                self.pending_additive_indexes = []
+                return []
+            created = self._create_additive_indexes(
+                missing, stop_event=stop_event)
+            self.pending_additive_indexes = [
+                name for name, _statement in self._missing_additive_indexes()]
+            return created
 
     def _run_migration(self, expected: int, target: int, body) -> bool:
         """Run one additive migration transactionally, re-checking its version."""
@@ -302,7 +345,12 @@ class Store:
                 if current != SCHEMA_VERSION:
                     raise SchemaVersionError(
                         f"Unsupported database schema version {current}")
-                self._ensure_additive_indexes()
+                if self.defer_additive_indexes:
+                    self.pending_additive_indexes = [
+                        name for name, _statement in
+                        self._missing_additive_indexes()]
+                else:
+                    self._ensure_additive_indexes()
         except MigrationLockError:
             _LOGGER.error("event=migration_ownership_failure database=%s", self.path)
             raise

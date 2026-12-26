@@ -45,6 +45,21 @@ CREATE INDEX IF NOT EXISTS auxiliary_blocks_control_latest
 
 `auxiliary_snapshots` already has the device-prefixed `auxiliary_device_history` index and a primary key on `snapshot_id`; `auxiliary_values` has the unique `block_id` index. Existing v9 databases receive the missing block composite index through the additive startup check when absent; existing rows and schema version stay unchanged.
 
+### Viewer background additive index build
+
+The Viewer service (`ari-sofar serve`) validates the schema version synchronously
+but defers missing post-v9 additive index creation to a bounded background
+thread started after the application runtime and workers are initialized.
+Each index is built in its own `BEGIN IMMEDIATE` transaction under local
+migration ownership, using `CREATE INDEX IF NOT EXISTS`, with a stop check
+between indexes. The HTTP server can therefore bind and serve `/api/v1/version`
+and read-only routes while a large historical database finishes building
+missing additive indexes; completed indexes are preserved if a later index is
+interrupted and remaining indexes resume on the next startup. Schema-version
+migrations (for example v8→v9) remain synchronous and fail-closed before the
+server starts. CLI/diagnostic `Store` initialization remains synchronous by
+default unless deferral is explicitly requested.
+
 ### Avoided redundant indexes
 
 - No second measurement timestamp index was added: `measurements_history` already serves bounded time-range series and operating-state timeline queries; `measurements_latest` specifically serves identity-ordered latest lookup.
