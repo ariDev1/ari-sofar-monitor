@@ -135,6 +135,7 @@ def test_pcu_snapshot_projection_preserves_selected_module_scope(tmp_path):
                      "pcu_selected_hv_voltage_v", "pcu_selected_lv_power_w"):
             assert by_name[name]["fresh"] is True
             assert by_name[name]["source"] == "omarchy_snapshot"
+            assert by_name[name]["measurement_age_s"] is not None
     finally:
         owner.close()
 
@@ -435,8 +436,12 @@ def test_pcu_investigation_owner_priority_snapshot_projection_and_module_energy(
         for name in ("pcu_module_1_state_code", "pcu_module_2_lv_power_w"):
             assert by_name[name]["capture_mode"] == "sequential_one_shot"
             assert by_name[name]["source"] == "omarchy_pcu_investigation"
+            assert by_name[name]["fresh"] is False
+            assert by_name[name]["freshness"] == "last_verified"
+            assert by_name[name]["measurement_age_s"] is not None
         assert latest["pcu_investigation"]["sequential"] is True
         assert latest["pcu_investigation"]["simultaneous"] is False
+        assert latest["pcu_investigation"]["freshness"] == "last_verified"
         assert latest["pcu_investigation"]["restoration_verified"] is True
         # One-shot sequential captures do not create simultaneous energy integration.
         assert not any(name.startswith("integrated_pcu_2_")
@@ -457,10 +462,12 @@ def test_pcu_gateway_example_has_only_minimal_read_only_investigation_additions(
     assert config.command is None
 
 
-def test_pcu_dual_module_viewer_is_sequential_and_not_simultaneous_browser(
+def test_pcu_dual_module_viewer_separates_live_last_verified_and_history_browser(
         workspace_service):
     playwright = pytest.importorskip("playwright.sync_api")
     from test_workspace_browser import open_viewer
+
+    live_state = {"fresh": True}
 
     def add_dual_pcu(route):
         response = route.fetch()
@@ -483,14 +490,17 @@ def test_pcu_dual_module_viewer_is_sequential_and_not_simultaneous_browser(
             "decoder_version": "1",
             "source": "omarchy_pcu_investigation",
             "capture_mode": "sequential_one_shot",
-            "fresh": True,
+            "fresh": False,
+            "freshness": "last_verified",
+            "measurement_age_s": 840.0,
             "snapshot_sequence": body.get("snapshot", {}).get("sequence", 1),
         }
+        # Historical one-shot PCU 1 values deliberately differ from live PCU 1.
         values = {
-            1: {"serial": "ARI-PCU-0001", "state_code": 2, "state_label": "Normal",
+            1: {"serial": "ARI-PCU-0001", "state_code": 3, "state_label": "Active",
                 "internal_temperature_c": 21.0, "radiator1_temperature_c": 21.0,
                 "hv_voltage_v": 399.0, "lv_voltage_v": 53.3,
-                "lv_current_a": 0.1, "lv_power_w": 0.0,
+                "lv_current_a": 0.2, "lv_power_w": 100.0,
                 "captured_at": "2026-12-26T10:00:00+00:00", "order": [1, 2, 3]},
             2: {"serial": "ARI-PCU-0002", "state_code": 3, "state_label": "Active",
                 "internal_temperature_c": 24.0, "radiator1_temperature_c": 25.0,
@@ -524,12 +534,38 @@ def test_pcu_dual_module_viewer_is_sequential_and_not_simultaneous_browser(
                     "capture_order": item["order"],
                     "module_selector": module_id,
                 })
+        live_values = (
+            ("pcu_selector", 1, "code", 0x6044, [1]),
+            ("pcu_selected_state_code", 2, "code", 0x6020, [2, 22, 20]),
+            ("pcu_selected_internal_temperature_c", 22.0, "°C", 0x6020, [2, 22, 20]),
+            ("pcu_selected_radiator1_temperature_c", 20.0, "°C", 0x6020, [2, 22, 20]),
+            ("pcu_selected_hv_voltage_v", 401.5, "V", 0x602C, [4015, 534, 3, 1]),
+            ("pcu_selected_lv_voltage_v", 53.4, "V", 0x602C, [4015, 534, 3, 1]),
+            ("pcu_selected_lv_current_a", 0.3, "A", 0x602C, [4015, 534, 3, 1]),
+            ("pcu_selected_lv_power_w", 30.0, "W", 0x602C, [4015, 534, 3, 1]),
+        )
+        for name, value, unit, address, raw in live_values:
+            next_id += 1
+            body["measurements"].append({
+                **base, "measurement_id": next_id, "name": name,
+                "value": value, "unit": unit, "raw_address": address,
+                "raw_words": raw, "source": "omarchy_snapshot",
+                "capture_mode": None, "freshness": "live",
+                "fresh": live_state["fresh"], "measurement_age_s": 15.0,
+                "request_started_at": now, "response_received_at": now,
+                "semantic_status": "documented_unverified",
+            })
+        body["blocks"] = [{
+            "name": "pcu_selector",
+            "selector_check": {"consistent": True},
+        }]
         body["pcu_investigation"] = {
             "contract": "ari_sofar_pcu_investigation_v1",
             "transaction_id": "synthetic-viewer-txn",
             "outcome": "success", "ok": True,
             "original_selector": 1, "target_selector": 2, "population": 2,
             "capture_mode": "sequential_one_shot",
+            "freshness": "last_verified",
             "sequential": True, "simultaneous": False,
             "restoration_required": False, "restoration_verified": True,
             "modules": {
@@ -548,7 +584,7 @@ def test_pcu_dual_module_viewer_is_sequential_and_not_simultaneous_browser(
 
     with playwright.sync_playwright() as tool:
         browser = tool.chromium.launch()
-        page = browser.new_page(viewport={"width": 1665, "height": 895})
+        page = browser.new_page(viewport={"width": 1665, "height": 1000})
         errors = []
         page.on("pageerror", lambda error: errors.append(str(error)))
         page.on("console", lambda message: errors.append(message.text)
@@ -566,26 +602,68 @@ def test_pcu_dual_module_viewer_is_sequential_and_not_simultaneous_browser(
         open_viewer(page, workspace_service)
         host = page.locator("#pcu-measurements")
         page.locator("[data-pcu-dual]:not([hidden])").wait_for(timeout=15000)
-        assert host.get_attribute("data-pcu-scope") == "sequential-one-shot"
+        assert host.get_attribute("data-pcu-scope") == "live-and-last-verified"
         assert host.get_attribute("data-pcu-simultaneous") == "false"
-        assert host.get_attribute("data-pcu-capture-mode") == "sequential_one_shot"
-        text = host.inner_text()
-        assert "PCU 1" in text and "PCU 2" in text
-        assert "ARI-PCU-0001" in text and "ARI-PCU-0002" in text
-        assert "not simultaneous" in text.lower()
-        assert "sequential" in text.lower()
+        assert host.get_attribute("data-pcu-capture-mode") == "dual-source"
+        assert host.get_attribute("data-pcu-pcu1-status") == "live"
+        assert host.get_attribute("data-pcu-pcu2-status") == "last-verified"
         card1 = page.locator('[data-pcu-module-card="1"]')
         card2 = page.locator('[data-pcu-module-card="2"]')
+        # PCU 1 uses current scheduled telemetry, not historical one-shot values.
+        assert card1.locator('[data-pcu-module-status]').inner_text() == "LIVE"
         assert card1.locator('[data-channel="pcu_module_1_serial"] strong').inner_text() == \
             "ARI-PCU-0001"
+        assert card1.locator('[data-channel="pcu_module_1_state_code"] strong').inner_text() == \
+            "Normal"
+        assert card1.locator('[data-channel="pcu_module_1_lv_power_w"] strong').inner_text() == \
+            "+30"
+        assert card1.locator('[data-channel="pcu_module_1_lv_vi_w"] strong').inner_text() == \
+            "16.02"
+        assert "age" in card1.locator('[data-channel="pcu_module_1_measurement_age"]').inner_text().lower()
+        # PCU 2 uses its last verified investigation capture with real timestamp.
+        assert card2.locator('[data-pcu-module-status]').inner_text() == "LAST VERIFIED"
         assert card2.locator('[data-channel="pcu_module_2_serial"] strong').inner_text() == \
             "ARI-PCU-0002"
+        assert card2.locator('[data-channel="pcu_module_2_state_code"] strong').inner_text() == \
+            "Active"
         assert card2.locator('[data-channel="pcu_module_2_lv_power_w"] strong').inner_text() == \
             "+200"
-        assert "PCU 1" in page.locator('[data-panel-summary="battery-pcu"]').inner_text()
-        assert "PCU 2" in page.locator('[data-panel-summary="battery-pcu"]').inner_text()
-        assert "sequential one-shot" in page.locator(
+        assert card2.locator('[data-channel="pcu_module_2_lv_vi_w"] strong').inner_text() == \
+            "-10.60"
+        age2 = card2.locator('[data-channel="pcu_module_2_measurement_age"]').inner_text()
+        assert "10:00:02Z" in age2 and "14m" in age2
+        # Historical sequential comparison is preserved separately with both
+        # original one-shot PCU 1 and PCU 2 values/timestamps.
+        history = page.locator("[data-pcu-history]")
+        assert history.is_visible()
+        hist1 = history.locator('[data-pcu-history-card="1"]')
+        hist2 = history.locator('[data-pcu-history-card="2"]')
+        assert hist1.locator('[data-channel="pcu_history_module_1_lv_power_w"] strong'
+                             ).inner_text() == "+100"
+        assert hist1.locator('[data-channel="pcu_history_module_1_state_code"] strong'
+                             ).inner_text() == "Active"
+        assert "not simultaneous" in hist1.locator('[data-pcu-module-capture]'
+                                                   ).inner_text().lower()
+        assert hist2.locator('[data-channel="pcu_history_module_2_lv_power_w"] strong'
+                             ).inner_text() == "+200"
+        assert "Historical sequential capture" in hist2.locator(
+            '[data-pcu-module-capture]').inner_text()
+        assert "PCU 1 LIVE" in page.locator('[data-panel-summary="battery-pcu"]').inner_text()
+        assert "PCU 2 LAST VERIFIED" in page.locator(
             '[data-panel-summary="battery-pcu"]').inner_text()
+        assert "historical comparison separate" in page.locator(
+            '[data-panel-summary="battery-pcu"]').inner_text()
+        # If current scheduled PCU 1 becomes stale, PCU 1 is STALE while the
+        # historical PCU 2 capture remains LAST VERIFIED with its actual age.
+        live_state["fresh"] = False
+        page.reload(wait_until="domcontentloaded")
+        page.wait_for_function(
+            "() => document.querySelector('#pcu-measurements')?.dataset.pcuPcu1Status === 'stale'",
+            timeout=20000)
+        card1 = page.locator('[data-pcu-module-card="1"]')
+        card2 = page.locator('[data-pcu-module-card="2"]')
+        assert card1.locator('[data-pcu-module-status]').inner_text() == "STALE"
+        assert card2.locator('[data-pcu-module-status]').inner_text() == "LAST VERIFIED"
         assert not errors, errors
         page.close()
         browser.close()

@@ -699,6 +699,11 @@ let pcuPanelBuilt = false;
 const pcuPanel = {};
 const pcuEnergyRequests = new WeakMap();
 
+function pcuLastVerified(measurement) {
+  return Boolean(measurement && measurement.fresh === false &&
+    (measurement.freshness === "last_verified" ||
+     measurement.source === "omarchy_pcu_investigation"));
+}
 function pcuMeasurementFresh(measurement, stale = false) {
   if (!measurement || stale || measurement.value == null ||
       !Number.isFinite(Number(measurement.value))) return false;
@@ -709,14 +714,58 @@ function pcuMeasurementFresh(measurement, stale = false) {
       measurement.decode_outcome !== "success") return false;
   return true;
 }
-function pcuTextMeasurementAvailable(measurement, stale = false) {
+function pcuTextMeasurementAvailable(measurement, stale = false,
+                                     allowLastVerified = false) {
   if (!measurement || stale || measurement.value == null) return false;
-  if (measurement.fresh === false) return false;
+  if (measurement.fresh === false &&
+      !(allowLastVerified && pcuLastVerified(measurement))) return false;
   if (measurement.communication_outcome != null &&
       measurement.communication_outcome !== "success") return false;
   if (measurement.decode_outcome != null &&
       measurement.decode_outcome !== "success") return false;
   return true;
+}
+function pcuMeasurementTimestamp(measurement) {
+  return measurement?.response_received_at || measurement?.captured_at ||
+    measurement?.recorded_at || null;
+}
+function pcuMeasurementAgeSeconds(measurement, now = Date.now()) {
+  if (!measurement) return null;
+  const supplied = measurement.measurement_age_s ?? measurement.age_s;
+  if (supplied != null && Number.isFinite(Number(supplied)))
+    return Math.max(0, Number(supplied));
+  const timestamp = pcuMeasurementTimestamp(measurement);
+  if (!timestamp) return null;
+  const parsed = new Date(timestamp);
+  if (!Number.isFinite(parsed.getTime())) return null;
+  return Math.max(0, (now - parsed.getTime()) / 1000);
+}
+function pcuFormatAge(seconds) {
+  if (seconds == null || !Number.isFinite(Number(seconds))) return "—";
+  const value = Math.max(0, Number(seconds));
+  if (value < 120) return `${value < 10 ? value.toFixed(1) : value.toFixed(0)} s`;
+  if (value < 3600) {
+    const minutes = Math.floor(value / 60);
+    const remainder = Math.round(value - minutes * 60);
+    return remainder ? `${minutes}m ${remainder}s` : `${minutes}m`;
+  }
+  const hours = Math.floor(value / 3600);
+  const minutes = Math.round((value - hours * 3600) / 60);
+  return minutes ? `${hours}h ${minutes}m` : `${hours}h`;
+}
+function pcuLatestTiming(measurements) {
+  const entries = Object.values(measurements || {}).filter(Boolean)
+    .map(measurement => ({
+      measurement,
+      timestamp: pcuMeasurementTimestamp(measurement),
+      age: pcuMeasurementAgeSeconds(measurement),
+    }))
+    .filter(entry => entry.timestamp || entry.age != null);
+  if (!entries.length) return {timestamp: null, ageSeconds: null};
+  entries.sort((left, right) =>
+    String(left.timestamp || "").localeCompare(String(right.timestamp || "")));
+  const latest = entries[entries.length - 1];
+  return {timestamp: latest.timestamp, ageSeconds: latest.age};
 }
 function pcuShortTime(value) {
   if (!value) return null;
@@ -764,48 +813,70 @@ function buildPcuEnergyGroup(title = "Integrated low-side energy", key = "energy
   energy.append(energyMeta, energyGrid);
   return {energy, energyMeta, energyGrid};
 }
-function buildPcuModuleCard(moduleId) {
+function buildPcuModuleCard(moduleId, {prefix = "pcu_module", includeEnergy = true} = {}) {
+  const channel = suffix => `${prefix}_${moduleId}_${suffix}`;
+  const history = prefix !== "pcu_module";
   const card = document.createElement("section");
   card.className = "pcu-module-card";
-  card.dataset.pcuModuleCard = String(moduleId);
+  if (history) card.dataset.pcuHistoryCard = String(moduleId);
+  else card.dataset.pcuModuleCard = String(moduleId);
   const header = document.createElement("div");
   header.className = "pcu-module-card-header";
   const title = document.createElement("h3");
   title.textContent = `PCU ${moduleId}`;
+  const status = document.createElement("span");
+  status.className = "pcu-module-status";
+  status.dataset.pcuModuleStatus = "";
+  status.textContent = history ? "LAST VERIFIED" : "STALE";
   const capture = document.createElement("span");
   capture.className = "pcu-module-capture";
   capture.dataset.pcuModuleCapture = "";
-  capture.textContent = "Sequential one-shot capture";
-  header.append(title, capture);
+  capture.textContent = history ? "Historical sequential capture" :
+    "Current scheduled telemetry";
+  header.append(title, status, capture);
   card.append(header);
 
   const identity = pcuSection("Module identity / state", "identity");
-  const idRow = createRow("Module identity", `pcu_module_${moduleId}_id`);
-  const serialRow = createRow("Module serial", `pcu_module_${moduleId}_serial`);
-  const stateRow = createRow("Module state", `pcu_module_${moduleId}_state_code`);
+  const idRow = createRow("Module identity", channel("id"));
+  const serialRow = createRow("Module serial", channel("serial"));
+  const stateRow = createRow("Module state", channel("state_code"));
   identity.append(idRow, serialRow, stateRow);
 
   const hv = pcuSection("High-voltage side", "hv");
-  const hvVoltageRow = createRow("DC high-voltage side", `pcu_module_${moduleId}_hv_voltage_v`);
+  const hvVoltageRow = createRow("DC high-voltage side", channel("hv_voltage_v"));
   hv.append(hvVoltageRow);
 
   const lv = pcuSection("Low-voltage side", "lv");
-  const lvVoltageRow = createRow("DC low-voltage side", `pcu_module_${moduleId}_lv_voltage_v`);
-  const lvCurrentRow = createRow("Low-side current", `pcu_module_${moduleId}_lv_current_a`);
-  const lvPowerRow = createRow("Low-side power", `pcu_module_${moduleId}_lv_power_w`);
-  lv.append(lvVoltageRow, lvCurrentRow, lvPowerRow);
+  const lvVoltageRow = createRow("DC low-voltage side", channel("lv_voltage_v"));
+  const lvCurrentRow = createRow("Low-side current", channel("lv_current_a"));
+  const lvPowerRow = createRow("Low-side power", channel("lv_power_w"));
+  const lvViRow = createRow("LV V×I (calculated)", channel("lv_vi_w"));
+  lvViRow.classList.add("derived");
+  lvViRow.dataset.pcuVi = "";
+  lv.append(lvVoltageRow, lvCurrentRow, lvPowerRow, lvViRow);
 
   const thermal = pcuSection("Thermal measurements", "thermal");
-  const internalRow = createRow("PCU internal", `pcu_module_${moduleId}_internal_temperature_c`);
-  const radiatorRow = createRow("PCU radiator 1", `pcu_module_${moduleId}_radiator1_temperature_c`);
+  const internalRow = createRow("PCU internal", channel("internal_temperature_c"));
+  const radiatorRow = createRow("PCU radiator 1", channel("radiator1_temperature_c"));
   thermal.append(internalRow, radiatorRow);
 
-  const energyParts = buildPcuEnergyGroup("Module low-side energy", "energy");
-  card.append(identity, hv, lv, thermal, energyParts.energy);
+  const timing = pcuSection("Measurement age", "age");
+  const ageRow = createRow("Latest reading age", channel("measurement_age"));
+  timing.append(ageRow);
+
+  let energyParts = null;
+  if (includeEnergy) {
+    energyParts = buildPcuEnergyGroup("Module low-side energy", "energy");
+    card.append(identity, hv, lv, thermal, timing, energyParts.energy);
+  } else {
+    card.append(identity, hv, lv, thermal, timing);
+  }
   return {
-    card, capture, idRow, serialRow, stateRow, hvVoltageRow,
-    lvVoltageRow, lvCurrentRow, lvPowerRow, internalRow, radiatorRow,
-    energyGrid: energyParts.energyGrid, energyMeta: energyParts.energyMeta,
+    card, status, capture, idRow, serialRow, stateRow, hvVoltageRow,
+    lvVoltageRow, lvCurrentRow, lvPowerRow, lvViRow, internalRow,
+    radiatorRow, ageRow,
+    energyGrid: energyParts?.energyGrid || null,
+    energyMeta: energyParts?.energyMeta || null,
   };
 }
 function buildPcuPanel(host) {
@@ -865,27 +936,47 @@ function buildPcuPanel(host) {
   const dualNote = document.createElement("p");
   dualNote.className = "pcu-scope-note pcu-dual-note";
   dualNote.dataset.pcuDualNote = "";
-  dualNote.textContent = "Sequential one-shot investigation captures (PCU 1 then PCU 2) · readings are not simultaneous · selector restored and verified before display.";
+  dualNote.textContent = "PCU 1 uses current scheduled telemetry · PCU 2 uses its last verified one-shot capture · not simultaneous · historical comparison preserved below.";
   const cards = {};
-  for (const moduleId of PCU_MODULE_IDS) cards[moduleId] = buildPcuModuleCard(moduleId);
-  dual.append(dualNote, cards[1].card, cards[2].card);
+  for (const moduleId of PCU_MODULE_IDS)
+    cards[moduleId] = buildPcuModuleCard(moduleId, {includeEnergy: true});
+  const history = document.createElement("section");
+  history.className = "pcu-history";
+  history.dataset.pcuHistory = "";
+  history.hidden = true;
+  const historyTitle = document.createElement("h3");
+  historyTitle.textContent = "Historical sequential comparison · one-shot captures (not simultaneous)";
+  const historyNote = document.createElement("p");
+  historyNote.className = "pcu-scope-note";
+  historyNote.dataset.pcuHistoryNote = "";
+  historyNote.textContent = "Original verified one-shot PCU 1 then PCU 2 capture, preserved separately with its actual historical timestamps. These are not live measurements.";
+  const historyCards = {};
+  for (const moduleId of PCU_MODULE_IDS)
+    historyCards[moduleId] = buildPcuModuleCard(moduleId, {
+      prefix: "pcu_history_module", includeEnergy: false});
+  history.append(historyTitle, historyNote,
+    historyCards[1].card, historyCards[2].card);
+  dual.append(dualNote, cards[1].card, cards[2].card, history);
 
   host.append(meta, single, dual);
   Object.assign(pcuPanel, {
     host, meta, selected, freshness, scope, single, dual, dualNote, cards,
+    history, historyNote, historyCards,
     selectedRow, stateRow, hvVoltageRow, lvVoltageRow, lvCurrentRow,
     lvPowerRow, internalRow, radiatorRow, batteryTempRow, deltaRow,
     energyMeta: singleEnergy.energyMeta, energyGrid: singleEnergy.energyGrid,
   });
   pcuPanelBuilt = true;
 }
-function setPcuDisplayRow(row, text, measurement, title, {stale = false, unit = ""} = {}) {
+function setPcuDisplayRow(row, text, measurement, title,
+                         {stale = false, unit = "", allowLastVerified = false} = {}) {
   if (!row) return;
   const strong = row.querySelector("strong");
   const unitEl = row.querySelector(".unit");
   const indicator = row.querySelector(".measurement-indicator");
   const available = Boolean(text && measurement &&
-    pcuMeasurementFresh(measurement, stale) && !(measurement.fresh === false));
+    (allowLastVerified ? pcuTextMeasurementAvailable(measurement, stale, true) :
+      (pcuMeasurementFresh(measurement, stale) && !(measurement.fresh === false))));
   strong.textContent = text || "—";
   if (unitEl) unitEl.textContent = available ? unit : "";
   const info = measurementIndicator(available ? measurement : null, {valueText: strong.textContent});
@@ -906,13 +997,14 @@ function setPcuDisplayRow(row, text, measurement, title, {stale = false, unit = 
     ["candidate", "documented_unverified", "provisional", "unvalidated"].includes(
       measurement.semantic_status)));
 }
-function setPcuTextRow(row, text, measurement, title, {stale = false} = {}) {
+function setPcuTextRow(row, text, measurement, title,
+                      {stale = false, allowLastVerified = false} = {}) {
   if (!row) return;
   const strong = row.querySelector("strong");
   const unitEl = row.querySelector(".unit");
   const indicator = row.querySelector(".measurement-indicator");
   const available = Boolean(text && measurement &&
-    pcuTextMeasurementAvailable(measurement, stale));
+    pcuTextMeasurementAvailable(measurement, stale, allowLastVerified));
   strong.textContent = available ? text : "—";
   if (unitEl) unitEl.textContent = "";
   const info = measurementIndicator(available ? measurement : null, {valueText: strong.textContent});
@@ -933,10 +1025,14 @@ function setPcuTextRow(row, text, measurement, title, {stale = false} = {}) {
     ["candidate", "documented_unverified", "provisional", "unvalidated"].includes(
       measurement.semantic_status)));
 }
-function setPcuMeasurementRow(row, measurement, title, stale, scope = "selected-module") {
+function setPcuMeasurementRow(row, measurement, title, stale, scope = "selected-module",
+                              {allowLastVerified = false} = {}) {
   if (!row) return;
-  const rowStale = Boolean(stale || (measurement && measurement.fresh === false));
-  setRow(row, measurement, {stale: rowStale});
+  const lastVerified = allowLastVerified && pcuLastVerified(measurement);
+  const rowStale = Boolean(stale ||
+    (measurement && measurement.fresh === false && !lastVerified));
+  setRow(row, measurement && measurement.value != null ? measurement : null,
+    {stale: rowStale});
   const label = row.querySelector(".label");
   if (label) label.title = title;
   const strong = row.querySelector("strong");
@@ -946,6 +1042,134 @@ function setPcuMeasurementRow(row, measurement, title, stale, scope = "selected-
     strong.title = `${prefix}${prefix ? "; " : ""}${title}${suffix}`;
   }
   row.dataset.pcuScope = scope;
+  row.dataset.measurementStatus = lastVerified ? "last_verified" : "live";
+  row.dataset.measuredAt = pcuMeasurementTimestamp(measurement) || "";
+  row.dataset.measurementAgeS = pcuMeasurementAgeSeconds(measurement) == null ? "" :
+    String(pcuMeasurementAgeSeconds(measurement));
+}
+function setPcuCardDisplayRow(row, text, measurement, title,
+                              {stale = false, unit = "", allowLastVerified = false} = {}) {
+  if (!row) return;
+  const strong = row.querySelector("strong");
+  const unitEl = row.querySelector(".unit");
+  const indicator = row.querySelector(".measurement-indicator");
+  const available = Boolean(text && measurement && measurement.value != null &&
+    (measurement.communication_outcome == null ||
+      measurement.communication_outcome === "success") &&
+    (measurement.decode_outcome == null ||
+      measurement.decode_outcome === "success"));
+  strong.textContent = available ? text : "—";
+  if (unitEl) unitEl.textContent = available ? unit : "";
+  const info = measurementIndicator(available ? measurement : null, {valueText: strong.textContent});
+  const rawTitle = available ?
+    `${measurement.semantic_status || "measurement"}; ${pcuMeasurementTimestamp(measurement) || "timestamp unavailable"}; ${title}` :
+    `${title}; measurement unavailable`;
+  strong.title = `${rawTitle}${info.description ? `; ${info.description}` : ""}`;
+  applyMeasurementIndicator(row, available ? measurement : null, {
+    indicator, info, prefix: rawTitle,
+  });
+  row.dataset.stale = stale ? "true" : "false";
+  row.dataset.valueAvailable = available ? "true" : "false";
+  row.dataset.measurementStatus = allowLastVerified ? "last_verified" : "live";
+  row.dataset.measuredAt = pcuMeasurementTimestamp(measurement) || "";
+  row.dataset.measurementAgeS = pcuMeasurementAgeSeconds(measurement) == null ? "" :
+    String(pcuMeasurementAgeSeconds(measurement));
+  row.dataset.origin = info.origin;
+  row.dataset.qualification = info.qualification || "";
+  row.dataset.indicator = info.symbols;
+  row.classList.toggle("unavailable", !available);
+  row.classList.toggle("provisional", Boolean(available && measurement &&
+    ["candidate", "documented_unverified", "provisional", "unvalidated"].includes(
+      measurement.semantic_status)));
+}
+function setPcuCardTextRow(row, text, measurement, title,
+                           {stale = false, allowLastVerified = false} = {}) {
+  if (!row) return;
+  const strong = row.querySelector("strong");
+  const unitEl = row.querySelector(".unit");
+  const indicator = row.querySelector(".measurement-indicator");
+  const available = Boolean(text && measurement && measurement.value != null &&
+    (measurement.communication_outcome == null ||
+      measurement.communication_outcome === "success") &&
+    (measurement.decode_outcome == null ||
+      measurement.decode_outcome === "success"));
+  strong.textContent = available ? text : "—";
+  if (unitEl) unitEl.textContent = "";
+  const info = measurementIndicator(available ? measurement : null, {valueText: strong.textContent});
+  const rawTitle = available ?
+    `${measurement.semantic_status || "measurement"}; ${pcuMeasurementTimestamp(measurement) || "timestamp unavailable"}; ${title}` :
+    `${title}; measurement unavailable`;
+  strong.title = `${rawTitle}${info.description ? `; ${info.description}` : ""}`;
+  applyMeasurementIndicator(row, available ? measurement : null, {
+    indicator, info, prefix: rawTitle,
+  });
+  row.dataset.stale = stale ? "true" : "false";
+  row.dataset.valueAvailable = available ? "true" : "false";
+  row.dataset.measurementStatus = allowLastVerified ? "last_verified" : "live";
+  row.dataset.measuredAt = pcuMeasurementTimestamp(measurement) || "";
+  row.dataset.measurementAgeS = pcuMeasurementAgeSeconds(measurement) == null ? "" :
+    String(pcuMeasurementAgeSeconds(measurement));
+  row.dataset.origin = info.origin;
+  row.dataset.qualification = info.qualification || "";
+  row.dataset.indicator = info.symbols;
+  row.classList.toggle("unavailable", !available);
+  row.classList.toggle("provisional", Boolean(available && measurement &&
+    ["candidate", "documented_unverified", "provisional", "unvalidated"].includes(
+      measurement.semantic_status)));
+}
+function setPcuCalculatedRow(row, value, unit, title, timestamp, stale) {
+  if (!row) return;
+  const strong = row.querySelector("strong");
+  const unitEl = row.querySelector(".unit");
+  const indicator = row.querySelector(".measurement-indicator");
+  const available = value != null && Number.isFinite(Number(value));
+  const valueText = available ? Number(value).toFixed(2) : "—";
+  strong.textContent = valueText;
+  if (unitEl) unitEl.textContent = available ? unit : "";
+  const calculation = available ? {
+    name: row.dataset.channel, value: Number(value), unit,
+    calculated: true, semantic_status: "calculated",
+    formula: title, response_received_at: timestamp,
+  } : null;
+  const info = measurementIndicator(calculation, {valueText});
+  strong.title = `${title}${timestamp ? `; from ${timestamp}` : ""}${info.description ? `; ${info.description}` : ""}`;
+  applyMeasurementIndicator(row, calculation, {indicator, info, prefix: title});
+  row.dataset.stale = stale ? "true" : "false";
+  row.dataset.valueAvailable = available ? "true" : "false";
+  row.dataset.measuredAt = timestamp || "";
+  row.dataset.origin = info.origin;
+  row.dataset.qualification = info.qualification || "";
+  row.dataset.indicator = info.symbols;
+  row.classList.toggle("unavailable", !available);
+  row.classList.toggle("provisional", available);
+}
+function setPcuAgeRow(row, timestamp, ageSeconds, title, stale) {
+  if (!row) return;
+  const strong = row.querySelector("strong");
+  const unitEl = row.querySelector(".unit");
+  const indicator = row.querySelector(".measurement-indicator");
+  const available = Boolean(timestamp || ageSeconds != null);
+  const ageText = pcuFormatAge(ageSeconds);
+  strong.textContent = available ?
+    `${ageText}${timestamp ? ` · ${pcuShortTime(timestamp)}` : ""}` : "—";
+  if (unitEl) unitEl.textContent = "";
+  const info = measurementIndicator(available ? {
+    value: ageSeconds, unit: "s", calculated: true,
+    semantic_status: "calculated", response_received_at: timestamp,
+  } : null, {valueText: ageText});
+  strong.title = `${title}${timestamp ? `; actual timestamp ${timestamp}` : ""}; age ${ageText}${info.description ? `; ${info.description}` : ""}`;
+  applyMeasurementIndicator(row, available ? {
+    value: ageSeconds, unit: "s", calculated: true,
+    semantic_status: "calculated", response_received_at: timestamp,
+  } : null, {indicator, info, prefix: title});
+  row.dataset.stale = stale ? "true" : "false";
+  row.dataset.valueAvailable = available ? "true" : "false";
+  row.dataset.measuredAt = timestamp || "";
+  row.dataset.measurementAge = ageText;
+  row.dataset.origin = info.origin;
+  row.dataset.qualification = info.qualification || "";
+  row.dataset.indicator = info.symbols;
+  row.classList.toggle("unavailable", !available);
 }
 function setPcuDeltaRow(row, delta, title, calculation, stale) {
   if (!row) return;
@@ -973,8 +1197,8 @@ function setPcuDeltaRow(row, delta, title, calculation, stale) {
   row.dataset.qualification = info.qualification || "";
   row.dataset.indicator = info.symbols;
 }
-function pcuModuleMeasurementMap(get, moduleId) {
-  const channel = suffix => `pcu_module_${moduleId}_${suffix}`;
+function pcuModuleMeasurementMap(get, moduleId, prefix = "pcu_module") {
+  const channel = suffix => `${prefix}_${moduleId}_${suffix}`;
   return {
     id: get(channel(PCU_MODULE_CHANNELS.id)),
     serial: get(channel(PCU_MODULE_CHANNELS.serial)),
@@ -992,61 +1216,120 @@ function pcuModuleMeasurementMap(get, moduleId) {
 function pcuModuleHasData(m) {
   return Boolean(m && Object.values(m).some(Boolean));
 }
-function renderPcuDualModule(card, moduleId, m, snapshot, stale) {
+function renderPcuCard(card, moduleId, m, {
+  mode = "live", stale = false, summary = null, history = false,
+} = {}) {
   if (!card) return;
-  const summary = snapshot?.pcu_investigation?.modules?.[String(moduleId)] || null;
+  const live = mode === "live";
+  const allowLastVerified = mode !== "live";
   const hasData = pcuModuleHasData(m);
-  card.card.hidden = !hasData && moduleId === 2 && !summary;
-  const times = Object.values(m || {}).map(x => x?.response_received_at || x?.captured_at)
-    .filter(Boolean).sort();
-  const capturedAt = summary?.captured_at || (times.length ? times.at(-1) : null);
+  card.card.hidden = history ? !hasData : false;
+  const timing = pcuLatestTiming(m);
+  const ageText = pcuFormatAge(timing.ageSeconds);
+  const timeText = pcuShortTime(timing.timestamp);
   const order = Array.isArray(summary?.capture_order) && summary.capture_order.length ?
     summary.capture_order.join(",") : null;
-  const serialText = summary?.serial_ascii || m.serial?.value || null;
-  const idValue = m.id?.value ?? summary?.module_id ?? null;
-  const stateCode = m.state?.value != null ? Number(m.state.value) : null;
-  const stateLabel = m.stateLabel?.value || (stateCode != null ? pcuStateLabel(stateCode) : null);
+  const statusText = history ? "LAST VERIFIED" :
+    live ? (stale || !hasData ? "STALE" : "LIVE") :
+      (stale || !hasData ? "STALE" : "LAST VERIFIED");
+  const statusKind = statusText === "LIVE" ? "live" :
+    statusText === "LAST VERIFIED" ? "last-verified" : "stale";
+  card.status.textContent = statusText;
+  card.status.dataset.status = statusKind;
+  card.card.dataset.pcuMeasurementStatus = statusKind;
+  card.card.dataset.pcuModuleAgeS = timing.ageSeconds == null ? "" :
+    String(timing.ageSeconds);
 
-  card.capture.textContent = capturedAt ?
-    `Sequential capture ${pcuShortTime(capturedAt)}${order ? ` · #${order}` : ""} · not simultaneous` :
-    "Sequential one-shot capture · not simultaneous";
-  card.capture.title = "Read sequentially while the selector was switched for this one-shot investigation; not a simultaneous sample. Raw words and timestamps remain per block.";
+  if (live) {
+    card.capture.textContent = timing.timestamp ?
+      `Current scheduled telemetry · ${timeText} · age ${ageText}` :
+      "Current scheduled telemetry · stale or not acquired";
+    card.capture.title = "PCU 1 uses current scheduled acquisition telemetry. Each row retains its own response timestamp; no historical one-shot value is substituted.";
+  } else if (history) {
+    card.capture.textContent = timing.timestamp ?
+      `Historical sequential capture · ${timeText}${order ? ` · #${order}` : ""} · age ${ageText} · not simultaneous` :
+      "Historical sequential capture · not simultaneous";
+    card.capture.title = "Historical one-shot capture from the verified sequential investigation; timestamp/age are historical, not live.";
+  } else {
+    card.capture.textContent = timing.timestamp ?
+      `Last verified capture · ${timeText}${order ? ` · #${order}` : ""} · age ${ageText} · not live` :
+      "No verified historical capture";
+    card.capture.title = "PCU 2 uses its last verified one-shot investigation capture; timestamp/age are historical, not live.";
+  }
+
+  const idValue = m.id?.value ?? summary?.module_id ?? null;
+  const serialText = summary?.serial_ascii || m.serial?.value || null;
+  const stateCode = m.state?.value != null ? Number(m.state.value) : null;
+  const stateLabel = m.stateLabel?.value ||
+    (stateCode != null ? pcuStateLabel(stateCode) : null);
+  const identityLastVerified = live || allowLastVerified;
+
   card.idRow.dataset.pcuScope = `module-${moduleId}`;
   card.serialRow.dataset.pcuScope = `module-${moduleId}`;
   card.stateRow.dataset.pcuScope = `module-${moduleId}`;
+  card.idRow.dataset.pcuIdentityAgeS = pcuMeasurementAgeSeconds(m.id) == null ? "" :
+    String(pcuMeasurementAgeSeconds(m.id));
+  card.serialRow.dataset.pcuIdentityAgeS = pcuMeasurementAgeSeconds(m.serial || m.serialWords) == null ? "" :
+    String(pcuMeasurementAgeSeconds(m.serial || m.serialWords));
 
-  setPcuDisplayRow(card.idRow,
-    idValue != null ? `PCU ${moduleId} · ID ${idValue}` : (hasData ? `PCU ${moduleId}` : null),
-    m.id || summary ? { ...(m.id || {}), value: idValue ?? 0,
-      semantic_status: m.id?.semantic_status || "documented_unverified" } : null,
-    `PCU ${moduleId} one-shot module identity 0x6010; firmware echoes the selected ordinal here, so serial and selector/population checks are required`,
-    {stale, unit: idValue != null ? `ID ${idValue}` : ""});
-  setPcuTextRow(card.serialRow, serialText, m.serial || m.serialWords,
-    `PCU ${moduleId} serial 0x6011–0x601A candidate ASCII high-byte-first (raw words preserved; ASCII/U16 conflict documented); module-specific one-shot capture`,
-    {stale});
-  setPcuDisplayRow(card.stateRow, stateLabel, m.state,
-    `PCU ${moduleId} state 0x6020 (enum: 0 Update, 1 Check, 2 Normal, 3 Active, 4 Fault, 5 Permanent fault; raw code ${stateCode ?? "—"}); sequential one-shot capture`,
-    {stale, unit: stateCode != null ? `code ${stateCode}` : ""});
+  setPcuCardDisplayRow(card.idRow,
+    idValue != null ? `PCU ${moduleId} · ID ${idValue}` :
+      (hasData ? `PCU ${moduleId}` : null),
+    m.id ? {...m.id, value: idValue ?? m.id.value ?? 0} : null,
+    live ?
+      `PCU ${moduleId} identity from last verified investigation capture; current live selector/state rows are scheduled separately` :
+      `PCU ${moduleId} one-shot module identity 0x6010; firmware echoes the selected ordinal here, so serial and selector/population checks are required`,
+    {stale: live ? false : stale, unit: idValue != null ? `ID ${idValue}` : "",
+      allowLastVerified: identityLastVerified});
+  setPcuCardTextRow(card.serialRow, serialText, m.serial || m.serialWords,
+    live ?
+      `PCU ${moduleId} serial from last verified investigation capture (0x6011–0x601A candidate ASCII high-byte-first); not a live scheduled read` :
+      `PCU ${moduleId} serial 0x6011–0x601A candidate ASCII high-byte-first (raw words preserved; ASCII/U16 conflict documented); module-specific one-shot capture`,
+    {stale: live ? false : stale, allowLastVerified: identityLastVerified});
+  setPcuCardDisplayRow(card.stateRow, stateLabel, m.state ?
+    {...m.state, value: stateCode ?? m.state.value} : null,
+    `PCU ${moduleId} state 0x6020 (enum: 0 Update, 1 Check, 2 Normal, 3 Active, 4 Fault, 5 Permanent fault; raw code ${stateCode ?? "—"}); ${live ? "current scheduled telemetry" : "historical one-shot capture"}`,
+    {stale, unit: stateCode != null ? `code ${stateCode}` : "",
+      allowLastVerified});
+
+  const rowStale = live ? stale : false;
+  const fieldOptions = {allowLastVerified};
   setPcuMeasurementRow(card.hvVoltageRow, m.hv,
-    `PCU ${moduleId} DC high-voltage side voltage 0x602C; one-shot capture; no high-side current/power register documented`,
-    stale, `module-${moduleId}`);
+    `PCU ${moduleId} DC high-voltage side voltage 0x602C; ${live ? "current scheduled telemetry" : "one-shot capture"}; no high-side current/power register documented`,
+    rowStale, `module-${moduleId}`, fieldOptions);
   setPcuMeasurementRow(card.lvVoltageRow, m.lvVoltage,
-    `PCU ${moduleId} DC low-voltage side voltage 0x602D; one-shot capture`,
-    stale, `module-${moduleId}`);
+    `PCU ${moduleId} DC low-voltage side voltage 0x602D; ${live ? "current scheduled telemetry" : "one-shot capture"}`,
+    rowStale, `module-${moduleId}`, fieldOptions);
   setPcuMeasurementRow(card.lvCurrentRow, m.lvCurrent,
-    `PCU ${moduleId} DC low-side current 0x602E (charging positive, discharging negative); one-shot capture`,
-    stale, `module-${moduleId}`);
+    `PCU ${moduleId} DC low-side current 0x602E (charging positive, discharging negative); ${live ? "current scheduled telemetry" : "one-shot capture"}`,
+    rowStale, `module-${moduleId}`, fieldOptions);
   setPcuMeasurementRow(card.lvPowerRow, m.lvPower,
-    `PCU ${moduleId} DC low-side power 0x602F (10 W/LSB; charging positive, discharging negative); module-scoped one-shot only, not aggregate battery power`,
-    stale, `module-${moduleId}`);
+    `PCU ${moduleId} DC low-side power 0x602F (10 W/LSB; charging positive, discharging negative); ${live ? "current scheduled telemetry" : "module-scoped one-shot capture"}; not aggregate battery power`,
+    rowStale, `module-${moduleId}`, fieldOptions);
   setPcuMeasurementRow(card.internalRow, m.internal,
-    `PCU ${moduleId} chassis internal temperature 0x6021; one-shot capture`,
-    stale, `module-${moduleId}`);
+    `PCU ${moduleId} chassis internal temperature 0x6021; ${live ? "current scheduled telemetry" : "one-shot capture"}`,
+    rowStale, `module-${moduleId}`, fieldOptions);
   setPcuMeasurementRow(card.radiatorRow, m.radiator,
-    `PCU ${moduleId} radiator 1 temperature 0x6022; one-shot capture`,
-    stale, `module-${moduleId}`);
-  schedulePcuEnergy(card.energyGrid, card.energyMeta, deviceIdForPcu,
-    hasData, moduleId);
+    `PCU ${moduleId} radiator 1 temperature 0x6022; ${live ? "current scheduled telemetry" : "one-shot capture"}`,
+    rowStale, `module-${moduleId}`, fieldOptions);
+
+  const lvVoltage = m.lvVoltage?.value != null ? Number(m.lvVoltage.value) : null;
+  const lvCurrent = m.lvCurrent?.value != null ? Number(m.lvCurrent.value) : null;
+  const vi = lvVoltage != null && lvCurrent != null &&
+    Number.isFinite(lvVoltage) && Number.isFinite(lvCurrent) ?
+    lvVoltage * lvCurrent : null;
+  const viTimestamp = [pcuMeasurementTimestamp(m.lvVoltage),
+    pcuMeasurementTimestamp(m.lvCurrent)].filter(Boolean).sort().at(-1) || null;
+  setPcuCalculatedRow(card.lvViRow, vi, "W",
+    `Calculated PCU ${moduleId} low-side V×I = 0x602D voltage × 0x602E current; derived from quantized words; descriptive only, not conversion loss or efficiency`,
+    viTimestamp, rowStale);
+  setPcuAgeRow(card.ageRow, timing.timestamp, timing.ageSeconds,
+    live ? `Current scheduled telemetry age for PCU ${moduleId}` :
+      `Historical capture age for PCU ${moduleId}`, rowStale);
+  if (card.energyGrid) {
+    schedulePcuEnergy(card.energyGrid, card.energyMeta, deviceIdForPcu,
+      hasData && (live ? !stale : true), moduleId);
+  }
 }
 let deviceIdForPcu = null;
 function renderPcuPanel(snapshot, map, deviceId, status, stale) {
@@ -1070,49 +1353,104 @@ function renderPcuPanel(snapshot, map, deviceId, status, stale) {
     [id, pcuModuleMeasurementMap(get, id)]));
   const hasModuleData = PCU_MODULE_IDS.some(id => pcuModuleHasData(moduleMaps[id]));
   const investigation = snapshot?.pcu_investigation;
-  const sequentialMode = hasModuleData &&
-    (investigation?.capture_mode === "sequential_one_shot" ||
-      investigation?.simultaneous === false);
+  const dualMode = Boolean(investigation &&
+    (investigation.capture_mode === "sequential_one_shot" ||
+      investigation.simultaneous === false) &&
+    (hasModuleData || (investigation.modules &&
+      Object.keys(investigation.modules).length)));
 
-  if (sequentialMode) {
+  if (dualMode) {
     pcuPanel.single.hidden = true;
     pcuPanel.dual.hidden = false;
-    const modules = PCU_MODULE_IDS.flatMap(id => Object.values(moduleMaps[id]))
-      .filter(Boolean);
-    const freshCount = modules.filter(m => pcuMeasurementFresh(m, stale) ||
-      pcuTextMeasurementAvailable(m, stale)).length;
-    const latestTimestamp = modules.map(m => m.response_received_at || m.captured_at)
-      .filter(Boolean).sort().at(-1) || null;
-    const timeText = pcuShortTime(latestTimestamp);
-    pcuPanel.selected.textContent = "Sequential one-shot: PCU 1 + PCU 2";
-    pcuPanel.selected.title = "PCU 1 and PCU 2 are separate sequential one-shot captures from a bounded offline/approved investigation; they are not simultaneous samples.";
-    pcuPanel.freshness.textContent = stale || !freshCount ?
-      `Freshness: stale${timeText ? ` · last ${timeText}` : ""}` :
-      freshCount === modules.length ?
-        `Freshness: fresh${timeText ? ` · ${timeText}` : ""}` :
-        `Freshness: partial${timeText ? ` · ${timeText}` : ""}`;
-    pcuPanel.freshness.title = "Each module row preserves its own one-shot capture timestamp; no simultaneous-sample claim is made.";
-    pcuPanel.scope.textContent = "Scope: PCU 1 and PCU 2 · sequential one-shot";
-    pcuPanel.scope.title = "Separate module-scoped PCU 1 and PCU 2 measurements from a one-shot investigation; sequential, not simultaneous; selector restoration verified before display; energy integration remains strictly module-specific.";
+    const selectorBlock = (snapshot?.blocks || []).find(
+      item => item.name === "pcu_selector") || null;
+    const selectorConsistent = selectorBlock?.selector_check?.consistent;
+    const selectorValue = selector && Number.isFinite(Number(selector.value)) ?
+      Math.trunc(Number(selector.value)) : null;
+    const liveCore = {
+      state, internal, radiator,
+      hv: electrode.hv,
+      lvVoltage: electrode.lvVoltage,
+      lvCurrent: electrode.lvCurrent,
+      lvPower: electrode.lvPower,
+    };
+    const liveMeasurements = Object.values(liveCore).filter(Boolean);
+    const liveFresh = !stale && selectorConsistent !== false &&
+      selectorValue === 1 && liveMeasurements.length > 0 &&
+      liveMeasurements.every(measurement => pcuMeasurementFresh(measurement, false));
+    const pcu1Summary = investigation?.modules?.["1"] || null;
+    const pcu2Summary = investigation?.modules?.["2"] || null;
+    const historical1 = moduleMaps[1];
+    const pcu1Map = {
+      ...historical1,
+      state,
+      stateLabel: null,
+      internal,
+      radiator,
+      hv: electrode.hv,
+      lvVoltage: electrode.lvVoltage,
+      lvCurrent: electrode.lvCurrent,
+      lvPower: electrode.lvPower,
+    };
+    const verified = investigation?.ok === true &&
+      investigation?.outcome === "success" &&
+      investigation?.restoration_verified === true &&
+      investigation?.sequential === true &&
+      investigation?.simultaneous === false;
+    const pcu2Map = moduleMaps[2];
+    const pcu2Verified = verified && pcuModuleHasData(pcu2Map);
+    const liveStatus = liveFresh ? "LIVE" : "STALE";
+    const pcu2Status = pcu2Verified ? "LAST VERIFIED" : "STALE";
+    const liveTiming = pcuLatestTiming(liveCore);
+    const pcu2Timing = pcuLatestTiming(pcu2Map);
+    pcuPanel.selected.textContent = `PCU 1: ${liveStatus} · PCU 2: ${pcu2Status}`;
+    pcuPanel.selected.title = "PCU 1 comes from current scheduled acquisition telemetry (selector 0x6044 read-only). PCU 2 comes from its last verified one-shot investigation capture. Historical sequential comparison is preserved separately.";
+    pcuPanel.freshness.textContent =
+      `Age: PCU 1 ${liveTiming.ageSeconds == null ? "—" : pcuFormatAge(liveTiming.ageSeconds)} · PCU 2 ${pcu2Timing.ageSeconds == null ? "—" : pcuFormatAge(pcu2Timing.ageSeconds)}`;
+    pcuPanel.freshness.title = "Per-module measurement age. PCU 1 age is from current scheduled telemetry; PCU 2 age is from the last verified historical capture. Historical values are never labelled as fresh live measurements.";
+    pcuPanel.scope.textContent = "Scope: PCU 1 live scheduled · PCU 2 last verified · historical comparison separate";
+    pcuPanel.scope.title = "PCU 1 uses current scheduled acquisition telemetry; PCU 2 uses its last verified investigation capture; the original sequential one-shot comparison is preserved separately with its actual timestamps; no simultaneous claim or cross-module aggregation is made.";
     pcuPanel.dualNote.textContent = investigation?.restoration_verified ?
-      "Sequential one-shot investigation captures (PCU 1 then PCU 2) · readings are not simultaneous · original selector restored and verified." :
-      "Sequential one-shot investigation captures (PCU 1 then PCU 2) · readings are not simultaneous.";
-    host.dataset.pcuSelectorConsistent = "not_applicable";
+      "PCU 1: current scheduled telemetry · PCU 2: last verified one-shot capture · not simultaneous · selector restoration verified for historical capture." :
+      "PCU 1: current scheduled telemetry · PCU 2: last verified one-shot capture · not simultaneous.";
+    host.dataset.pcuSelectorConsistent = selectorConsistent === false ? "false" :
+      selectorConsistent === true ? "true" : "unknown";
     host.dataset.pcuModule = "1,2";
-    host.dataset.pcuFreshness = stale || !freshCount ? "stale" :
-      freshCount === modules.length ? "fresh" : "partial";
-    host.dataset.pcuScope = "sequential-one-shot";
+    host.dataset.pcuPcu1Status = liveStatus.toLowerCase();
+    host.dataset.pcuPcu2Status = pcu2Status.toLowerCase().replace(" ", "-");
+    host.dataset.pcuFreshness = liveFresh ? "live" : "stale";
+    host.dataset.pcuScope = "live-and-last-verified";
     host.dataset.pcuSimultaneous = "false";
-    host.dataset.pcuCaptureMode = "sequential_one_shot";
-    for (const id of PCU_MODULE_IDS)
-      renderPcuDualModule(pcuPanel.cards[id], id, moduleMaps[id], snapshot, stale);
+    host.dataset.pcuCaptureMode = "dual-source";
+    renderPcuCard(pcuPanel.cards[1], 1, pcu1Map, {
+      mode: "live", stale: !liveFresh, summary: pcu1Summary,
+    });
+    renderPcuCard(pcuPanel.cards[2], 2, pcu2Map, {
+      mode: "last_verified", stale: !pcu2Verified, summary: pcu2Summary,
+    });
+    const historyHasData = PCU_MODULE_IDS.some(id => pcuModuleHasData(moduleMaps[id]));
+    pcuPanel.history.hidden = !historyHasData;
+    pcuPanel.historyNote.textContent = investigation?.restoration_verified ?
+      "Original verified one-shot PCU 1 then PCU 2 capture, preserved separately with actual historical timestamps; selector restoration verified. Not live measurements." :
+      "Original one-shot PCU 1 then PCU 2 capture, preserved separately with actual historical timestamps; not simultaneous and not live.";
+    if (historyHasData) {
+      for (const id of PCU_MODULE_IDS) {
+        renderPcuCard(pcuPanel.historyCards[id], id, moduleMaps[id], {
+          mode: "historical", stale: false,
+          summary: investigation?.modules?.[String(id)] || null,
+          history: true,
+        });
+      }
+    }
     return;
   }
 
   pcuPanel.single.hidden = false;
   pcuPanel.dual.hidden = true;
+  pcuPanel.history.hidden = true;
   host.dataset.pcuSimultaneous = "not_applicable";
   host.dataset.pcuCaptureMode = "selected-module";
+  host.dataset.pcuScope = "selected-module";
   const measurements = PCU_TELEMETRY_CHANNELS.map(get);
   const available = measurements.filter(Boolean);
   const freshCount = measurements.filter(m => pcuMeasurementFresh(m, stale)).length;
@@ -1153,12 +1491,13 @@ function renderPcuPanel(snapshot, map, deviceId, status, stale) {
   pcuPanel.scope.textContent = "Scope: selected module only";
   pcuPanel.scope.title = "Selected PCU module telemetry only; selector 0x6044 is read-only and never written. Module 2 values are not acquired or fabricated. High-side current/power and conversion efficiency are not documented or estimated.";
   host.dataset.pcuModule = selectorValue != null ? String(selectorValue) : "";
+  host.dataset.pcuPcu1Status = "";
+  host.dataset.pcuPcu2Status = "";
   host.dataset.pcuFreshness = freshnessText.includes("selector inconsistent") ?
     "selector_inconsistent" :
     freshnessText.includes("partial") ? "partial" :
     freshnessText.includes("not acquired") ? "not_acquired" :
     freshnessText.includes("stale") ? "stale" : "fresh";
-  host.dataset.pcuScope = "selected-module";
 
   const stateLabel = state ? pcuStateLabel(state.value) : null;
   const stateCode = state && state.value != null ? Number(state.value) : null;

@@ -49,6 +49,26 @@ def _pcu_investigation_fresh(result: Mapping[str, Any]) -> bool:
         result.get("simultaneous") is False)
 
 
+def _age_seconds(reference: Any, timestamp: Any) -> float | None:
+    reference_dt = _snapshot_timestamp(reference)
+    stamp_dt = _snapshot_timestamp(timestamp)
+    if reference_dt is None or stamp_dt is None:
+        return None
+    return round(max(0.0, (reference_dt - stamp_dt).total_seconds()), 3)
+
+
+def _snapshot_timestamp(value: Any) -> datetime | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
 def _pcu_investigation_summary(result: Mapping[str, Any]) -> dict[str, Any]:
     modules = {}
     raw_modules = result.get("modules") if isinstance(result.get("modules"), Mapping) else {}
@@ -77,6 +97,7 @@ def _pcu_investigation_summary(result: Mapping[str, Any]) -> dict[str, Any]:
         "target_selector": result.get("target_selector"),
         "population": result.get("population"),
         "capture_mode": "sequential_one_shot",
+        "freshness": "last_verified",
         "sequential": True,
         "simultaneous": False,
         "restoration_required": bool(result.get("restoration_required")),
@@ -90,7 +111,7 @@ def _pcu_investigation_summary(result: Mapping[str, Any]) -> dict[str, Any]:
 def _pcu_investigation_measurements(
         result: Mapping[str, Any], device, catalogue, *,
         cycle_id: str, sequence: int,
-        compatibility: str) -> list[dict[str, Any]]:
+        compatibility: str, reference_time: Any = None) -> list[dict[str, Any]]:
     if not _pcu_investigation_fresh(result):
         return []
     raw_modules = result.get("modules")
@@ -130,7 +151,10 @@ def _pcu_investigation_measurements(
             "catalogue_compatibility_status": compatibility,
             "capability_status": "not_applicable",
             "snapshot_sequence": sequence,
-            "fresh": True,
+            "fresh": False,
+            "freshness": "last_verified",
+            "measurement_age_s": _age_seconds(
+                reference_time, block.get("response_received_at")),
             "source": "omarchy_pcu_investigation",
             "capture_mode": "sequential_one_shot",
             "capture_order": list(module.get("capture_order") or []),
@@ -294,15 +318,22 @@ def snapshot_to_latest(snapshot: Mapping[str, Any], device, catalogue) -> dict[s
                 "capability_status": capability,
                 "snapshot_sequence": sequence,
                 "fresh": bool(block.get("fresh")),
+                "measurement_age_s": (
+                    block.get("age_s") if block.get("age_s") is not None else
+                    _age_seconds(snapshot.get("generated_at"),
+                                 block.get("response_received_at"))),
                 "source": "omarchy_snapshot",
             })
-    pcu_result = snapshot.get("pcu_investigation")
+    pcu_result = (snapshot.get("pcu_investigation_last_verified") or
+                  snapshot.get("pcu_investigation"))
     pcu_summary = None
     if isinstance(pcu_result, Mapping):
         pcu_summary = _pcu_investigation_summary(pcu_result)
         measurements.extend(_pcu_investigation_measurements(
             pcu_result, device, catalogue, cycle_id=cycle_id,
-            sequence=sequence, compatibility=compatibility))
+            sequence=sequence, compatibility=compatibility,
+            reference_time=snapshot.get("generated_at") or
+            snapshot.get("cycle_completed_at") or started))
     reference = completed or started
     try:
         calculated = derived(measurements, reference_time=reference)

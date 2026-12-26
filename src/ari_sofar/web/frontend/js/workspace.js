@@ -484,21 +484,27 @@ export function updateSummaries({snapshot, status, quadrant} = {}) {
       "SOC ", valuePart(soc, "battery1_soc", {stale}), " · ",
       valuePart(power, "battery1_power", {stale}), statusText(power || soc, status)]);
   if (!isPanelHiddenByFocus("battery-pcu")) {
-    const module1State = find(snapshot, "pcu_module_1_state_code");
+    const pcuSelector = find(snapshot, "pcu_selector");
+    const pcuState = find(snapshot, "pcu_selected_state_code");
+    const pcuPower = find(snapshot, "pcu_selected_lv_power_w");
     const module2State = find(snapshot, "pcu_module_2_state_code");
-    const module1Power = find(snapshot, "pcu_module_1_lv_power_w");
     const module2Power = find(snapshot, "pcu_module_2_lv_power_w");
-    if (module1State || module2State || module1Power || module2Power) {
-      const label = item => item ? (pcuStateLabel(item.value) || "—") : "—";
+    const label = item => item ? (pcuStateLabel(item.value) || "—") : "—";
+    const hasDualHistory = Boolean(snapshot?.pcu_investigation ||
+      module2State || module2Power);
+    if (hasDualHistory) {
+      const liveFresh = !stale && Boolean(pcuState || pcuPower) &&
+        Boolean(pcuState?.fresh !== false) && Boolean(pcuPower?.fresh !== false);
+      const pcu2Verified = Boolean(module2State || module2Power) &&
+        snapshot?.pcu_investigation?.restoration_verified === true;
       setPanelSummaryParts("battery-pcu", [
-        "PCU 1 ", label(module1State), " ", valuePart(module1Power, "pcu_module_1_lv_power_w", {stale}),
-        " · PCU 2 ", label(module2State), " ", valuePart(module2Power, "pcu_module_2_lv_power_w", {stale}),
-        " · sequential one-shot",
-        statusText(module1Power || module2Power || module1State || module2State, status)]);
+        "PCU 1 ", liveFresh ? "LIVE " : "STALE ", label(pcuState), " ",
+        valuePart(pcuPower, "pcu_selected_lv_power_w", {stale: !liveFresh}),
+        " · PCU 2 ", pcu2Verified ? "LAST VERIFIED " : "STALE ",
+        label(module2State), " ",
+        valuePart(module2Power, "pcu_module_2_lv_power_w", {stale: !pcu2Verified}),
+        " · historical comparison separate"]);
     } else {
-      const pcuSelector = find(snapshot, "pcu_selector");
-      const pcuState = find(snapshot, "pcu_selected_state_code");
-      const pcuPower = find(snapshot, "pcu_selected_lv_power_w");
       const selectorValue = pcuSelector && Number.isFinite(Number(pcuSelector.value)) ?
         Math.trunc(Number(pcuSelector.value)) : null;
       const stateLabel = pcuState ? pcuStateLabel(pcuState.value) : null;
