@@ -1145,6 +1145,18 @@ class EnergyIntegrator:
                            if source_name.startswith("pcu_module_")
                            else NORMAL_ENERGY_MAX_GAP_S)
                 if current is None:
+                    if last_at is not None and \
+                            source_name.startswith("pcu_module_"):
+                        try:
+                            module_id = int(source_name.split("_")[2])
+                        except (IndexError, ValueError):
+                            module_id = None
+                        if module_id is not None:
+                            previous_event = self._pcu_last_event_at.get(
+                                module_id)
+                            if previous_event is None or \
+                                    generated > previous_event:
+                                self._pcu_last_event_at[module_id] = generated
                     gap_minute = (self._minute_of(last_at)
                                   if last_at is not None else minute)
                     if gap_minute < self.bucket_start:
