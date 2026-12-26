@@ -157,8 +157,8 @@ def _write_payload(result: Any, error: BaseException | None,
             "serial_write_attempted": serial_attempted,
             "error": f"{type(error).__name__}: {error}",
             "error_category": category,
-            "request_started_at": request_started_at,
-            "response_received_at": response_received_at,
+            "request_started_at": _iso(request_started_at),
+            "response_received_at": _iso(response_received_at),
             "latency_ms": latency_ms,
         }
     if isinstance(result, Mapping):
@@ -167,6 +167,10 @@ def _write_payload(result: Any, error: BaseException | None,
                    result.get("outcome") not in (
                        "write_failed", "not_transmitted",
                        "unknown_execution_outcome", "readback_failed"))
+        started = _parse_ts(result.get("request_started_at")) or \
+            request_started_at
+        received = _parse_ts(result.get("response_received_at")) or \
+            response_received_at
         return {
             "success": bool(success),
             "outcome": result.get("outcome") or (
@@ -180,10 +184,8 @@ def _write_payload(result: Any, error: BaseException | None,
             "readback_match": result.get("readback_match"),
             "error": result.get("error_message", result.get("error")),
             "error_category": result.get("error_category"),
-            "request_started_at": _parse_ts(result.get("request_started_at")) or
-            request_started_at,
-            "response_received_at": _parse_ts(result.get("response_received_at")) or
-            response_received_at,
+            "request_started_at": _iso(started),
+            "response_received_at": _iso(received),
             "latency_ms": result.get("latency_ms", latency_ms),
         }
     return {
@@ -196,8 +198,8 @@ def _write_payload(result: Any, error: BaseException | None,
         "readback_match": None,
         "error": None,
         "error_category": None,
-        "request_started_at": request_started_at,
-        "response_received_at": response_received_at,
+        "request_started_at": _iso(request_started_at),
+        "response_received_at": _iso(response_received_at),
         "latency_ms": latency_ms,
     }
 

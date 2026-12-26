@@ -243,6 +243,9 @@ def test_pcu_dual_scheduler_reads_both_modules_restores_selector_and_isolates_en
         assert dual["restoration"]["verified"] is True
         assert dual["captures"]["pcu1_success"] >= 4
         assert dual["captures"]["pcu2_success"] >= 2
+        # The published owner snapshot must be JSON-serializable after a
+        # completed PCU 2 transaction, including its write/restore evidence.
+        assert json.loads(json.dumps(snapshot))["pcu_dual"] == dual
         energy = owner.runtime.energy.counters
         assert energy["integrated_pcu_1_lv_charge_wh"]["value_wh"] > 0
         assert energy["integrated_pcu_2_lv_charge_wh"]["value_wh"] > 0
@@ -1090,6 +1093,8 @@ def test_pcu_dual_production_schedule_with_observed_latencies_keeps_priority(
         assert snapshot["pcu_dual"]["captures"]["pcu2_success"] >= 5
         assert snapshot["pcu_dual"]["restoration"]["required"] is False
         assert snapshot["pcu_dual"]["restoration"]["verified"] is True
+        assert json.loads(json.dumps(snapshot))["pcu_dual"] == \
+            snapshot["pcu_dual"]
         for module in ("1", "2"):
             marks = capture_marks[module]
             gaps = [b - a for a, b in zip(marks, marks[1:])]
