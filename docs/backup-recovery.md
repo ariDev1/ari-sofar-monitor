@@ -1,8 +1,8 @@
 # Backup, integrity verification and recovery
 
-**Baseline:** v0.9.1 (`bc5c263`), schema v8. **v0.9.2 release:** schema v9, application version 0.9.2. Existing schema-v8 deployments remain on v8 until a separately authorized migration.
-**Implementation:** `src/ari_sofar/backup.py`, CLI commands in `src/ari_sofar/cli.py`.
-**Scope:** SQLite inverter evidence database. Integrity verification checks database structure and stored evidence relationships; it **does not** prove physical measurement accuracy.
+**Baseline:** v0.9.1 (`bc5c263`), schema v8. **Current release:** schema v9, application version 0.11.0.
+**Implementation:** `src/ari_sofar/backup.py`, `src/ari_sofar/recovery.py`, CLI commands in `src/ari_sofar/cli.py` and `python -m ari_sofar.recovery`.
+**Scope:** single SQLite evidence database backups plus complete per-host recovery sets (measurement/System Log/control-audit/EMS/summary/recorder/meter stores, private configs/state/tokens, directories and durable selector audit/restoration journals). Integrity verification checks database structure, stored evidence relationships, audit chains and restoration obligations; it **does not** prove physical measurement accuracy.
 
 ## Backup command
 
@@ -61,6 +61,69 @@ not modified. `--enable-incremental-auto-vacuum` changes only the new copy. It i
 never run automatically against a live database; production maintenance still
 requires a verified backup and separate authorization.
 
+## Complete host backup, verification and restore rehearsal
+
+Complete recovery sets use explicit per-host profiles and manifests; a set can
+never report complete with a required role missing:
+
+- `workstation_viewer`: measurement/EMS/control-audit/System Log DBs, configs,
+  acquisition/retention state, tokens, restoration attempt/events/unresolved
+  recovery records, authorization templates/records, catalogues, deployment
+  manifests, control snapshots/profiles, systemd units and SSH/tunnel config.
+- `omarchy_control`: gateway/local-acquisition/EMS-controller configs and
+  tokens, local state/ownership, summaries/energy/protection checkpoints,
+  events/sessions directories, PCU restoration/trial/last-verified journals,
+  both durable selector audit journals (`pcu-dual-selector-audit.jsonl` and
+  `pcu-commissioning-selector-audit.jsonl`), commissioning authorization and
+  controller execution/original-snapshot/events state.
+
+Directory assets (such as `control-recovery-snapshots/`, `control-profiles/`,
+events and sessions trees) are copied as explicit private directory trees with
+per-member hashes/sizes/modes; symlinks and unsafe paths are refused. SQLite
+backups support the known companion store kinds automatically (`measurement`
+with strict v8/v9 schema checks, `system_log`, `control_audit`,
+`ems_research`, `summaries`, `recording`, `meter`) and explicit `store_kind`
+overrides for other stores; existing measurement validation remains strict.
+
+```bash
+# Create a verified new set with capacity preflight (never overwrites)
+python -m ari_sofar.recovery backup-set \
+  --destination /external/ari-sofar-backup/NEW-SET \
+  --profile workstation_viewer \
+  --source measurement_db=/path/ari-sofar.sqlite \
+  --source ems_research_db=/path/ari-sofar-ems.sqlite \
+  --source control_audit_db=/path/ari-sofar-control-audit.sqlite \
+  --source system_log_db=/path/ari-sofar-system-log.sqlite \
+  ...explicit --source ROLE=PATH for every required role...
+
+# Automated full verification: hashes, SQLite integrity/FK/schema, control
+# audit hash chains, selector audit chains and restoration obligations
+python -m ari_sofar.recovery verify \
+  --manifest /external/ari-sofar-backup/NEW-SET/RECOVERY-MANIFEST.json \
+  --profile workstation_viewer
+
+# Isolated restore rehearsal into a NEW directory; restores every store to new
+# paths, re-verifies hashes/modes/integrity/chains/obligations and writes a
+# private RESTORE-REHEARSAL-REPORT.json
+python -m ari_sofar.recovery rehearsal \
+  --manifest /external/ari-sofar-backup/NEW-SET/RECOVERY-MANIFEST.json \
+  --destination /external/ari-sofar-restore/NEW-REHEARSAL \
+  --profile workstation_viewer
+```
+
+`backup-set` refuses insufficient capacity, same-filesystem operation when
+`--require-independent` is requested, missing required roles, existing
+destinations and filesystems without no-overwrite hard links before publishing
+any output. `validate`/`verify` fail closed on hash/size/mode mismatches,
+missing roles, corrupt databases, broken control-audit or selector-audit chains
+and malformed restoration journals; manifests contain metadata and hashes only,
+never credential contents. Sanitized systemd user-unit/timer placeholders for a
+separately authorized scheduled backup live in
+`docs/ari-sofar-backup.service.example` and
+`docs/ari-sofar-backup.timer.example`; nothing is enabled automatically and
+production backup execution/scheduling still requires explicit approval and an
+independent external destination.
+
 ### Sidecars to back up separately
 
 A complete installation restore also needs the local private configuration and
@@ -72,8 +135,9 @@ the repository):
   operational state but needed for faithful restored scheduling/status).
 - `<config>.acquisition-state.json` (persisted acquisition Pause/Resume gate).
 - Separate CHINT meter database (`meter_database`) and meter registry
-  (`meter_registry`) if configured; the inverter backup command covers only the
-  configured inverter evidence database.
+  (`meter_registry`) if configured; the single-DB inverter backup command covers
+  only the configured main evidence database, while the complete profiles include
+  configured companion stores/configs explicitly.
 - Assigned register catalogues under `registers/` are versioned project files;
   a deployed installation should retain the same catalogue files (and any
   custom auxiliary/catalogue paths) alongside the backup.
@@ -91,7 +155,7 @@ Checks and cost:
 |---|---|---|
 | `PRAGMA quick_check` (default) | SQLite B-tree consistency, skipping full index cross-checking | Large DB scan; cheaper than full integrity_check |
 | `PRAGMA integrity_check` (`--full`) | Full B-tree and index consistency | Most expensive; scans/verifies all pages and indexes |
-| Schema/tables/indexes | `schema_info` version, required tables, required indexes for known schema version (v8/v9) | Reads `sqlite_master` only; negligible |
+| Schema/tables/indexes | Strict measurement `schema_info` v8/v9 tables/indexes, or known companion store schema (`system_log`, `control_audit`, `ems_research`, `summaries`, `recording`, `meter`) / explicit generic store kind | Reads `sqlite_master` only; negligible |
 | `PRAGMA foreign_key_check` (default) | Declared FK consistency across stored relationships | Scans child tables/lookups; can be expensive on large databases; `--skip-foreign-keys` available |
 | Backup/restore structure | Backup metadata + same checks on backup copy | Performed by backup/restore |
 
@@ -153,8 +217,13 @@ measurements/auxiliary/catalogue/timestamps/values), schema version, integrity
 checks, historical query and export byte equality after restore, backup while a
 simulated writer is actively acquiring, refusal to overwrite existing
 destinations, invalid/corrupt restore sources, incomplete-backup cleanup, and
-CLI `check-db`/`backup`/`restore` flows. No production database/config/service
-was touched and no physical device request was made.
+CLI `check-db`/`backup`/`restore` flows. `tests/test_phase8_2e_recovery.py`
+adds complete multi-store profile backup/validate/verify/rehearsal coverage
+(directory assets, companion/generic stores, control-audit and selector-audit
+chains, restoration obligations, capacity/missing-role refusal and corruption
+detection). `tests/test_recovery_tooling.py` covers earlier capacity, manifest,
+mode, no-hardlink and read-only inventory checks. No production
+database/config/service was touched and no physical device request was made.
 
 
 ## Isolated upgrade/rollback rehearsal commands

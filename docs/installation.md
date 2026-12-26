@@ -187,7 +187,9 @@ systemctl --user enable --now ari-sofar-snapshot-tunnel.service
 ```
 
 Or install the existing sanitized templates manually (replace placeholders and
-pin the host key first):
+pin the host key first; all shipped service examples are systemd **user** units
+with `%h` paths, `UMask=0077`, `--check` preflight and no blocking
+`ProtectHome=yes`):
 
 ```bash
 install -m 0644 docs/ari-sofar-snapshot-tunnel.service.example \
@@ -197,6 +199,12 @@ install -m 0644 docs/ari-sofar-controller-tunnel.service.example \
 systemctl --user daemon-reload
 systemctl --user enable --now ari-sofar-snapshot-tunnel.service
 ```
+
+The gateway, local-acquisition and EMS-controller examples install to
+`~/.config/systemd/user/` using `~/.config/ari-sofar-monitor/...` config paths
+and service-specific state directories under `~/.local/state/`. The gateway
+example configuration token path defaults to
+`~/.config/ari-sofar-gateway/token` for portable user-unit deployment.
 
 Tunnels bind only `127.0.0.1` and forward to loopback on Omarchy
 (`18082` snapshot API, `18090` controller API). Never expose these ports

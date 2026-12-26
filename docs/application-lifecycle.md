@@ -50,6 +50,10 @@ auto_start = false
 # tunnel_unit = "ari-sofar-tunnel.service"
 ```
 
+- Main configuration keys and `[service]` keys are validated strictly: unknown
+  keys (for example a `retention_hour` typo) and wrong types are rejected
+  before start/activation instead of being silently ignored. Existing documented
+  keys and device tables remain accepted.
 - Manual viewer startup is the default for new installations (`auto_start =
   false`, and a newly generated systemd user unit is left disabled).
 - Automatic viewer startup is opt-in (`auto_start = true`). Change the value
@@ -59,9 +63,12 @@ auto_start = false
   changes configuration; a backup of a migrated legacy unit is kept under
   `.ari-sofar-runtime/backups/`.
 - Dedicated communication gateways and required tunnels (for example
-  `ari-sofar-tunnel.service`) are independent services. Lifecycle commands
-  never stop or reconfigure them; the generated viewer unit keeps a
-  `Wants`/`After` relationship only when the tunnel unit already exists.
+  `ari-sofar-snapshot-tunnel.service`, `ari-sofar-controller-tunnel.service`
+  or the configured `tunnel_unit`) are independent services. Lifecycle commands
+  never stop or reconfigure them; the generated viewer unit automatically adds
+  `Wants`/`After` ordering for existing configured snapshot/controller tunnel
+  units (not only the generic gateway tunnel). Status reports tunnel-unit
+  hardening drift and enabled unmanaged extra `ari-sofar-*` units.
 - Configured devices use the existing multi-device, SOLARMAN v5, local RS485
   and remote RS485 configuration; no central server or container is required.
 
@@ -102,16 +109,33 @@ local lifecycle health/shutdown checks and is never displayed.
 
 `start` creates/reuses an immutable deployment snapshot under
 `.ari-sofar-runtime/deployments/` (ignored by Git) containing the backend
-package, frontend assets, registers and `release.json` manifest. The service
-executes the backend from that snapshot (`PYTHONPATH=<snapshot>/src`) and
-serves the frontend from the same snapshot. Updating/pulling files in the Git
-working tree therefore cannot mix a new frontend with an old backend while the
-application is running.
+package, frontend assets, registers, `requirements.lock` and `release.json`
+manifest. A stable state-owned launcher (`.ari-sofar-runtime/launcher.py`, mode
+`0700`, hash-bound in the manifest) resolves and validates the active snapshot
+and executes the backend from that snapshot with `PYTHONPATH=<snapshot>/src`
+only (no mutable root fallback or inherited `PYTHONPATH`). The frontend is
+served from the same snapshot. A dirty or corrupt Git working tree therefore
+cannot affect startup or restart of an already verified active deployment; the
+existing snapshot is reused instead of resnapshotting the dirty tree.
+
+Dependency environments are per-deployment/transactional: when target version,
+packaging or dependency pins change, a staged virtual environment is prepared
+and validated with the exact pinned lock and recorded Python/freeze/distribution
+versions before activation. A failed update removes its staging environment and
+leaves the previous working/rollback environment untouched. Snapshots are pruned
+after successful verified activation while retaining the active and previous
+verified deployments (configurable with `ARI_SOFAR_DEPLOYMENT_RETENTION`,
+minimum 2), and unreferenced failed staging/archive directories are cleaned.
 
 The running revision is recorded only in the immutable manifest and is returned
 by `/api/v1/application` and displayed in Technical / Diagnostics. It is kept
 distinct from the **local repository revision** and the **last-fetched upstream
 revision**; the working tree revision is never presented as the running one.
+`/api/v1/compatibility` and lifecycle status expose the machine-readable
+cross-host compatibility matrix, component contract/minimum versions and
+explicitly approved mixed-revision exceptions. Snapshot, EMS controller proxy
+and gateway clients validate received service versions/contracts and reject
+unsupported combinations.
 
 ## Safe update procedure
 
@@ -124,13 +148,21 @@ revision**; the working tree revision is never presented as the running one.
 4. Fetches `origin`, verifies fast-forward ancestry, and prepares an exact
    `git archive` snapshot of the target revision under a staging directory.
 5. Validates the prepared snapshot (Python compilation, package/frontend
-   presence, database schema compatibility) while the running version is
-   untouched.
-6. Installs dependencies only when the target dependency specification hash
-   differs from the installed marker.
+   presence, strict configuration and fail-closed database schema
+   compatibility) while the running version is untouched. An existing database
+   whose schema cannot be read/locked/corrupt/unknown refuses update/start/
+   rollback without changing the active pointer; a genuinely absent database is
+   allowed for fresh installation.
+6. Prepares a transactional per-deployment Python environment when the target
+   dependency specification (including project version and packaging metadata)
+   or lock differs, validating exact pinned dependency versions and the Python
+   requirement before activation. A failed preparation leaves the prior
+   environment and rollback target untouched.
 7. Stops the running application if needed, atomically activates the prepared
-   snapshot, starts it, verifies the running deployment ID/revision and checks
-   configured acquisition workers/devices.
+   snapshot, starts it through the immutable launcher, verifies the running
+   deployment ID/revision, requires fresh expected acquisition devices to be
+   online (or explicit degraded readiness override), and prunes old snapshots
+   while preserving active/previous rollback targets.
 8. Preserves the previous deployment snapshot and pointer. On startup failure
    the previous deployment is restarted/restored automatically when compatible
    with the current database schema; otherwise the previous build remains
@@ -152,11 +184,28 @@ state.
 ## Status overview
 
 `./status-sofar-monitor.sh` reports: running/stopped, PID and runtime, running
-version and commit, viewer URL, automatic startup enabled/disabled, configured
-inverter installations, per-inverter acquisition state, active communication
-interfaces, gateway/tunnel availability, active physical sessions and
-outstanding restoration requirements. It also shows running, local repository
-and last-fetched upstream revisions separately.
+version and commit, viewer URL, automatic startup enabled/disabled (including
+systemd user linger verification when auto-start is required, expected vs
+enabled unit contradictions and unmanaged enabled extra `ari-sofar-*` units),
+configured inverter installations, per-inverter acquisition state, active
+communication interfaces, gateway/tunnel availability and hardening drift,
+deployment snapshot count/size, compatibility matrix, active physical sessions
+and outstanding restoration requirements. It also shows running, local
+repository and last-fetched upstream revisions separately.
+
+Private files (SQLite databases/WAL/SHM sidecars, state, logs, backups,
+retention and audit files) are created owner-only (`0600`, directories `0700`);
+shipped and generated service units use `UMask=0077`. An offline permission
+audit/remediation command is available without touching production
+automatically:
+
+```bash
+.venv/bin/python -m ari_sofar.lifecycle audit-permissions
+.venv/bin/python -m ari_sofar.lifecycle remediate-permissions --confirm
+```
+
+Remediation is a no-op unless `--confirm` is supplied and never follows
+symlinks; existing production files require explicit operator approval.
 
 ## Tests
 

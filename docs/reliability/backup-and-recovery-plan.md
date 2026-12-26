@@ -1,11 +1,15 @@
 # Backup and Recovery Plan — Phase 8.2A Baseline
 
-Status: **planning, read-only assessment and isolated synthetic tooling only**,
-2026-12-26. No production backup was created; no production database,
-configuration, service, backup or filesystem maintenance was performed; no
-checkpoint, `VACUUM`, compaction, deletion or service restart was run; no
-network, gateway, serial or Modbus request was issued. WP-00 containment
-remains in force. This document is sanitized: it records file names, modes,
+Status: **planning/assessment plus offline-verified Phase 8.2E recovery
+tooling only**, updated 2026-12-26. No production backup was created; no
+production database, configuration, service, backup or filesystem maintenance
+was performed; no checkpoint, `VACUUM`, compaction, deletion or service restart
+was run; no network, gateway, serial or Modbus request was issued. WP-00
+containment remains in force. Phase 8.2E implements the complete profile
+manifests (including Phase 8.2D selector audit journals, restoration state,
+directory assets and companion store verification), automated integrity/audit-
+chain verification and isolated restore rehearsal tooling; production capacity,
+execution and sign-off obligations in Section 11 remain outstanding. This document is sanitized: it records file names, modes,
 sizes and counts, not credential contents, serials, private network details or
 user paths.
 
@@ -485,9 +489,16 @@ open work until verified:
   reconciliation (DEP-07/DEP-08/DEP-09).
 - [ ] Separately authorized scheduled recurring backup timer/service,
   retention/rotation and off-site copy verification; none exists today.
-- [ ] WP-07 backup capacity-refusal integration/deployment verification and
-  WP-09 exit sign-off; until then do not claim a verified complete backup or
-  production-ready restore.
+- [ ] Deploy WP-07 backup capacity-refusal integration and verify it with the
+  actual independent destination; WP-09 offline tooling is implemented and
+  synthetically verified, but no production complete backup or restore
+  rehearsal exists. Until an authorized external backup is produced, verified
+  and rehearsed, do not claim a verified complete backup or production-ready
+  restore.
+- [ ] Explicitly authorize and install the placeholder backup user timer/service
+  (`docs/ari-sofar-backup.service.example`,
+  `docs/ari-sofar-backup.timer.example`) and decide backup generation retention;
+  nothing is scheduled or enabled in code or production.
 
 ## 12. Tooling and tests
 
@@ -509,3 +520,19 @@ open work until verified:
   deliberately ignores active WAL frames; full evidence/audit-chain checks and
   human-reviewed restore remain required. The tooling is not itself a
   production backup and does not grant authorization to run one.
+
+## 13. Phase 8.2E offline tooling update
+
+- Profiles now include restoration attempt/events/unresolved-session recovery,
+authorization templates/records, catalogues, deployment manifests, PCU
+commissioning authorization/journal, local ownership/authorization and both
+selector audit journals (`pcu_dual_selector_audit`,
+`pcu_commissioning_selector_audit`). Directory roles are supported as explicit
+private directory assets with per-member hashes/modes.
+- `backup.py` detects/validates known companion SQLite store kinds while
+preserving strict schema-v9 measurement validation; `recovery.py` adds the
+`verify` CLI, read-only control-audit and selector-audit chain verification,
+restoration obligation checks, and restore-rehearsal verification.
+- Focused synthetic coverage: `tests/test_phase8_2e_recovery.py`; all
+previous recovery/storage/migration tests still pass. No production backup,
+restore, scheduling or permission remediation was performed.
