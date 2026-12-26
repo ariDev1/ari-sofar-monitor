@@ -308,8 +308,22 @@ estimator/latency-model tolerance that was corrected by recording clock-
 measured latency and conservative PCU step estimates), still comfortably below
 the 1 s poll interval and 4 s snapshot/API request timeout; essential reads are
 not dropped to satisfy optional slack.
-Automatic captures are published end-to-end through the existing authenticated
-snapshot API and Viewer projection. `snapshot_views.py` exposes the current
+Automatic operation is gated at cold startup and on every acquisition cycle.
+No automatic PCU 1/PCU 2 action or selector transaction is permitted until:
+essential and required protection evidence are fresh; a verified active
+`autonomous_control` lease owned by the EMS (`ems-autonomous:*`) is present;
+the Passive profile remains exactly mode=3, GDes=0, Blo=100, Bup=400 with
+timeout/action=0/0; no selector restoration obligation is pending; and
+read-only startup probes have verified selector raw `[1]` plus PCU 1 identity
+raw words/serial. These probes are read-only and consume no trial transaction
+or write budget. A fresh bounded-trial ledger is not created and its
+`started_at`/`expires_at` clock does not begin until all startup readiness
+checks pass; restart preserves an already-started ledger without extension.
+Loss of any prerequisite after readiness fails closed (stops the trial and
+blocks new actions), while any already-selected selector-2 transaction and
+restoration/recovery path remains enabled until selector `[1]` and original
+PCU 1 identity are verified. Automatic captures are published end-to-end
+through the existing authenticated snapshot API and Viewer projection. `snapshot_views.py` exposes the current
 automatic modules as `pcu_module_1_*` / `pcu_module_2_*` measurements
 (`source=omarchy_pcu_dual`, `freshness=live` while valid), while the optional
 historical one-shot investigation remains separately available as

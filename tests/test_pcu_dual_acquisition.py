@@ -197,6 +197,9 @@ def _dual_owner(tmp_path: Path, clock: FakeClock | None = None, **overrides):
     owner = LocalAcquisitionOwner(
         config, transport=transport, clock=clock.monotonic,
         wall_clock=clock.wall, pcu_selector_authority=authority)
+    owner.ownership.acquire(
+        "autonomous_control", "ems-autonomous:inverter_home:1",
+        ttl_s=3600.0, reason="synthetic autonomous EMS ownership")
     return owner, transport, authority, clock
 
 
@@ -324,6 +327,9 @@ def test_pcu_dual_corrupt_restoration_journal_fails_closed(tmp_path):
     owner = LocalAcquisitionOwner(
         config, transport=transport, clock=clock.monotonic,
         wall_clock=clock.wall, pcu_selector_authority=authority)
+    owner.ownership.acquire(
+        "autonomous_control", "ems-autonomous:inverter_home:1",
+        ttl_s=3600.0, reason="synthetic autonomous EMS ownership")
     try:
         snapshot = _advance(owner, clock, 10.0)
         assert authority.calls == []
@@ -349,6 +355,9 @@ def test_pcu_dual_restoration_journal_recovery_after_restart(tmp_path):
     owner = LocalAcquisitionOwner(
         config, transport=transport, clock=clock.monotonic,
         wall_clock=clock.wall, pcu_selector_authority=authority)
+    owner.ownership.acquire(
+        "autonomous_control", "ems-autonomous:inverter_home:1",
+        ttl_s=3600.0, reason="synthetic autonomous EMS ownership")
     try:
         snapshot = _advance(owner, clock, 12.0)
         assert transport.selector == 1
@@ -479,6 +488,9 @@ def test_pcu_dual_restoration_failure_stays_durable_and_bounded(tmp_path):
     owner2 = LocalAcquisitionOwner(
         _dual_config(tmp_path), transport=transport, clock=clock.monotonic,
         wall_clock=clock.wall, pcu_selector_authority=authority2)
+    owner2.ownership.acquire(
+        "autonomous_control", "ems-autonomous:inverter_home:1",
+        ttl_s=3600.0, reason="synthetic autonomous EMS ownership")
     try:
         snapshot = _advance(owner2, clock, 10.0)
         assert transport.selector == 2
@@ -583,6 +595,9 @@ def _ownership_store_authority_owner(tmp_path, scenario):
     owner = LocalAcquisitionOwner(
         config, transport=transport, clock=clock.monotonic,
         wall_clock=clock.wall, pcu_selector_authority=authority)
+    owner.ownership.acquire(
+        "autonomous_control", "ems-autonomous:inverter_home:1",
+        ttl_s=3600.0, reason="synthetic autonomous EMS ownership")
     return owner, transport, authority, clock, holder, identity
 
 
@@ -999,6 +1014,9 @@ def test_pcu_dual_production_schedule_with_observed_latencies_keeps_priority(
     owner = LocalAcquisitionOwner(
         config, transport=transport, clock=clock.monotonic,
         wall_clock=clock.wall, pcu_selector_authority=authority)
+    owner.ownership.acquire(
+        "autonomous_control", "ems-autonomous:inverter_home:1",
+        ttl_s=3600.0, reason="synthetic autonomous EMS ownership")
     essential_names = tuple(spec.name for spec in ESSENTIAL_SPECS)
     protection_names = (
         "fault_words_1_18", "fault_words_19_30", "bms_alarms",

@@ -48,6 +48,16 @@ from .pcu_dual import (
 STATE_SCHEMA = "ari_sofar_local_acquisition_state_v1"
 MAX_PENDING_READS = 32
 STATE_SAVE_INTERVAL_S = 60.0
+PCU_DUAL_STARTUP_PROTECTION_BLOCKS = (
+    "fault_words_1_18", "fault_words_19_30", "bms_alarms", "bms_realtime",
+    "bms_version", "battery_current_limits", "energy_storage_mode",
+    "passive_schedule", "passive_timeout_action",
+)
+PCU_DUAL_EXPECTED_PROFILE = {
+    "mode_raw": [3],
+    "schedule_raw": [0, 0, 0, 100, 0, 400],  # GDes=0, Blo=100, Bup=400
+    "timeout_action_raw": [0, 0],
+}
 
 
 def _utc(wall_clock: Callable[[], datetime]) -> datetime:
@@ -193,6 +203,7 @@ class LocalAcquisitionOwner:
         self._pcu_dual_last_verified_load_error: str | None = None
         self._pcu_dual_persistence_error_emitted: str | None = None
         self._pcu_dual_publication_error_emitted: str | None = None
+        self._pcu_dual_startup_last: tuple[Any, ...] | None = None
         try:
             loaded_dual_capture = self.pcu_dual_capture_store.load()
         except PcuPersistenceError as exc:
@@ -817,6 +828,11 @@ class LocalAcquisitionOwner:
                 if connection_lost or yielded or self._pcu_dual is None or \
                         self._pcu_investigation is not None:
                     return
+                prerequisites = self._pcu_dual_prerequisites(self.clock())
+                self._pcu_dual.update_owner_prerequisites(
+                    prerequisites["ready"], prerequisites["blockers"],
+                    prerequisites["details"])
+                self._track_pcu_dual_startup()
                 for _ in range(max(0, int(limit))):
                     if connection_lost or yielded or \
                             dual_actions_run >= max_dual_actions:
@@ -1121,6 +1137,122 @@ class LocalAcquisitionOwner:
                 self._pcu_dual_persistence_error_emitted = None
         except Exception:
             pass
+        self._track_pcu_dual_startup()
+
+    def _pcu_dual_prerequisites(self, now_mono: float) -> dict[str, Any]:
+        """Evaluate startup/runtime prerequisites from fresh local evidence.
+
+        Fail closed: no automatic PCU action starts or continues when any
+        prerequisite is missing, stale, inconsistent or changed.
+        """
+        blockers: list[str] = []
+        details: dict[str, Any] = {}
+        for spec in ESSENTIAL_SPECS:
+            block = self._public_block(spec, now_mono)
+            if not (block.get("outcome") == "success" and
+                    block.get("fresh") is True):
+                blockers.append(f"essential_not_fresh:{spec.name}")
+        protection_status: dict[str, Any] = {}
+        for name in PCU_DUAL_STARTUP_PROTECTION_BLOCKS:
+            spec = SPEC_BY_NAME.get(name)
+            if spec is None:
+                blockers.append(f"protection_block_unconfigured:{name}")
+                continue
+            block = self._public_block(spec, now_mono)
+            fresh_ok = bool(block.get("outcome") == "success" and
+                            block.get("fresh") is True)
+            protection_status[name] = {
+                "fresh": fresh_ok,
+                "outcome": block.get("outcome"),
+                "age_s": block.get("age_s"),
+                "max_age_s": block.get("max_age_s"),
+            }
+            if not fresh_ok:
+                blockers.append(f"protection_not_fresh:{name}")
+        details["protection"] = protection_status
+
+        ownership_status = self.ownership.status()
+        lease = ownership_status.get("lease")
+        lease = lease if isinstance(lease, Mapping) else None
+        owner_id = str((lease or {}).get("owner_id") or "")
+        ownership_ok = bool(
+            ownership_status.get("active") is True and
+            lease is not None and
+            lease.get("mode") == "autonomous_control" and
+            owner_id.startswith("ems-autonomous:"))
+        details["ownership"] = {
+            "active": ownership_status.get("active"),
+            "mode": (lease or {}).get("mode"),
+            "owner_id": owner_id or None,
+            "lease_id": (lease or {}).get("lease_id"),
+            "expires_at": (lease or {}).get("expires_at"),
+            "verified_active_autonomous_ems": ownership_ok,
+        }
+        if not ownership_ok:
+            blockers.append("autonomous_ems_ownership_not_active")
+
+        profile_raw: dict[str, Any] = {}
+        for block_name, key in (
+                ("energy_storage_mode", "mode_raw"),
+                ("passive_schedule", "schedule_raw"),
+                ("passive_timeout_action", "timeout_action_raw")):
+            spec = SPEC_BY_NAME.get(block_name)
+            block = self._public_block(spec, now_mono) if spec else {}
+            raw = block.get("raw_words")
+            profile_raw[block_name] = (
+                list(raw) if isinstance(raw, list) else None)
+        profile_ok = bool(
+            profile_raw.get("energy_storage_mode") ==
+            PCU_DUAL_EXPECTED_PROFILE["mode_raw"] and
+            profile_raw.get("passive_schedule") ==
+            PCU_DUAL_EXPECTED_PROFILE["schedule_raw"] and
+            profile_raw.get("passive_timeout_action") ==
+            PCU_DUAL_EXPECTED_PROFILE["timeout_action_raw"])
+        details["profile"] = {
+            "actual": profile_raw,
+            "expected": dict(PCU_DUAL_EXPECTED_PROFILE),
+            "passive_3_0_100_400_unchanged": profile_ok,
+        }
+        if not profile_ok:
+            blockers.append("passive_profile_mismatch_3_0_100_400")
+        return {"ready": not blockers, "blockers": blockers,
+                "details": details}
+
+    def _track_pcu_dual_startup(self) -> None:
+        scheduler = self._pcu_dual
+        if scheduler is None:
+            return
+        try:
+            status = scheduler.startup_summary()
+        except Exception:
+            return
+        key = (
+            status.get("ready"), status.get("reason"),
+            tuple(status.get("blockers") or []),
+            status.get("probe_error"),
+            status.get("runtime_prerequisite_loss"),
+        )
+        if key == self._pcu_dual_startup_last:
+            return
+        self._pcu_dual_startup_last = key
+        details = {
+            "ready": status.get("ready"),
+            "reason": status.get("reason"),
+            "blockers": status.get("blockers"),
+            "probe_phase": status.get("probe_phase"),
+            "probe_error": status.get("probe_error"),
+            "pcu1_serial": status.get("pcu1_serial"),
+            "runtime_prerequisite_loss": status.get(
+                "runtime_prerequisite_loss"),
+            "trial_clock_started_at": status.get("trial_clock_started_at"),
+        }
+        if status.get("ready"):
+            self._emit("pcu_dual_startup_ready", "info", details)
+        elif status.get("runtime_prerequisite_loss") or \
+                status.get("probe_error"):
+            self._emit("pcu_dual_startup_blocked", "error", details)
+        else:
+            self._emit("pcu_dual_startup_waiting", "info", details)
 
     def _drain_pcu_dual_energy_events(self) -> None:
         if self._pcu_dual is None or self.runtime is None:

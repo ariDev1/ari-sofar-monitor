@@ -489,6 +489,26 @@ class PcuDualScheduler:
         self._next_recover_due_mono = 0.0
         self._recover_read_failures = 0
         self._recover_write_failures = 0
+        # Automatic startup gating: no automatic PCU action or trial clock/budget
+        # consumption occurs until owner prerequisites and read-only selector /
+        # PCU 1 identity probes are verified.
+        self._owner_prerequisites_ready = False
+        self._owner_prerequisite_blockers: list[str] = [
+            "startup_prerequisites_not_evaluated"]
+        self._owner_prerequisite_details: dict[str, Any] = {}
+        self._startup_ready = False
+        self._startup_reason = "waiting_for_prerequisites"
+        self._startup_blockers: list[str] = [
+            "startup_prerequisites_not_evaluated"]
+        self._startup_probe_phase = "idle"
+        self._startup_probe_blocks: dict[str, dict[str, Any]] = {}
+        self._startup_probe_error: str | None = None
+        self._next_startup_probe_due_mono = 0.0
+        self._startup_verified_at: str | None = None
+        self._startup_pcu1_serial: str | None = None
+        self._startup_pcu1_identity_raw: list[int] | None = None
+        self._startup_selector_raw: list[int] | None = None
+        self._runtime_prerequisite_loss_reason: str | None = None
         self.trial: dict[str, Any] | None = None
         self.trial_ledger: PcuDualTrialLedger | None = None
         self._load_initial_journal()
@@ -512,15 +532,14 @@ class PcuDualScheduler:
             self.trial = {"status": "invalid", "error": str(exc)}
             return
         if record is None:
-            now = _utc(self.wall_clock())
+            # Do not create or start the durable trial clock until automatic
+            # startup readiness has been fully verified.
             duration = float(self.config.trial_duration_s or 0)
-            expires = (now + timedelta(seconds=duration)
-                       if duration > 0 else None)
             record = {
                 "schema": PCU_DUAL_TRIAL_SCHEMA,
-                "status": "active",
-                "started_at": _iso(now),
-                "expires_at": _iso(expires) if expires else None,
+                "status": "pending_readiness",
+                "started_at": None,
+                "expires_at": None,
                 "trial_duration_s": duration,
                 "max_selector_transactions": int(
                     self.config.max_selector_transactions or 0),
@@ -534,12 +553,6 @@ class PcuDualScheduler:
                 "stopped_reason": None,
                 "last_error": None,
             }
-            try:
-                record = self.trial_ledger.save(record)
-            except OSError as exc:
-                self._blocked_reason = "trial_state_persist_failed"
-                self.trial = {"status": "invalid", "error": str(exc)}
-                return
         else:
             if (float(record.get("trial_duration_s") or 0) !=
                     float(self.config.trial_duration_s or 0) or
@@ -554,6 +567,9 @@ class PcuDualScheduler:
 
     def _trial_update(self, mutate) -> dict[str, Any] | None:
         if self.trial_ledger is None or self.trial is None:
+            return None
+        if self.trial.get("status") == "pending_readiness" and \
+                self.trial.get("started_at") is None:
             return None
         record = dict(self.trial)
         mutate(record)
@@ -705,6 +721,245 @@ class PcuDualScheduler:
             "stopped_reason": record.get("stopped_reason"),
             "last_error": record.get("last_error"),
         }
+
+    # -- automatic startup gating ---------------------------------------------
+    def update_owner_prerequisites(self, ready: bool, blockers: list[str],
+                                   details: Mapping[str, Any] | None = None
+                                   ) -> None:
+        """Receive current owner prerequisites; fail closed on loss after ready."""
+        with self._lock:
+            self._owner_prerequisites_ready = bool(ready)
+            self._owner_prerequisite_blockers = [str(item) for item in blockers]
+            self._owner_prerequisite_details = dict(details or {})
+            if not self._startup_ready:
+                if not ready:
+                    self._startup_reason = "waiting_for_prerequisites"
+                    self._startup_blockers = list(
+                        self._owner_prerequisite_blockers)
+                    if self._startup_probe_phase != "idle":
+                        self._reset_startup_probe("prerequisites_lost")
+                elif self._startup_probe_error is None:
+                    self._startup_blockers = []
+                return
+            if ready:
+                return
+            reasons = self._owner_prerequisite_blockers or ["prerequisites_lost"]
+            self._fail_closed_for_prerequisites(
+                "runtime_prerequisite_lost:" + ",".join(reasons))
+
+    def _reset_startup_probe(self, reason: str | None = None) -> None:
+        self._startup_probe_phase = "idle"
+        self._startup_probe_blocks = {}
+        self._startup_pcu1_identity_raw = None
+        self._startup_selector_raw = None
+        self._startup_pcu1_serial = None
+        if reason is not None:
+            self._startup_probe_error = reason
+        self._next_startup_probe_due_mono = (
+            float(self.clock()) + max(float(self.poll_interval_s), 1.0))
+
+    def _startup_probe_failed(self, reason: str) -> None:
+        self._startup_probe_error = reason
+        self._startup_reason = "startup_probe_failed"
+        self._startup_blockers = [reason]
+        self._reset_startup_probe(reason)
+
+    def _fail_closed_for_prerequisites(self, reason: str) -> None:
+        if self._blocked_reason is not None:
+            return
+        self._startup_ready = False
+        self._startup_reason = "runtime_prerequisite_lost"
+        self._startup_blockers = [reason]
+        if self._phase == "recover":
+            # Restoration always retains priority; block new actions after it.
+            self._runtime_prerequisite_loss_reason = reason
+            self._trial_mark_stopped(reason)
+            return
+        if self._phase == "pcu2":
+            if self._capture.get("target_write_attempted") is True or \
+                    self._step >= 5:
+                self._runtime_prerequisite_loss_reason = reason
+                self._trial_mark_stopped(reason)
+                self._enter_capture_restore_failure(
+                    reason, allow_restore=True)
+                return
+            # Before any selector write: abort cleanly without selector writes.
+            self._pcu2_read_failure(
+                "prerequisite_lost", reason,
+                {"response_received_at": _iso(_utc(self.wall_clock()))})
+            self._trial_mark_stopped(reason)
+            self._runtime_prerequisite_loss_reason = reason
+            self._blocked_reason = reason
+            self._phase = "idle"
+            self._step = 0
+            self._capture = {}
+            return
+        if self._phase == "pcu1":
+            self._finish_pcu1_failure(reason)
+        self._runtime_prerequisite_loss_reason = reason
+        self._trial_mark_stopped(reason)
+        self._blocked_reason = reason
+        self._phase = "idle"
+        self._step = 0
+        self._capture = {}
+
+    def _arm_after_ready(self, now_mono: float) -> bool:
+        if self._blocked_reason is not None:
+            return False
+        if self._restoration_required or bool(
+                (self._journal_record or {}).get("restoration_required")):
+            self._startup_reason = "waiting_for_restoration"
+            self._startup_blockers = ["pending_selector_restoration"]
+            return False
+        if not self._owner_prerequisites_ready:
+            self._startup_reason = "waiting_for_prerequisites"
+            self._startup_blockers = list(self._owner_prerequisite_blockers)
+            return False
+        if self._trial_bounded():
+            if self.trial is None or self.trial_ledger is None:
+                self._blocked_reason = "trial_state_invalid"
+                return False
+            if self.trial.get("status") == "pending_readiness" or \
+                    self.trial.get("started_at") is None:
+                now = _utc(self.wall_clock())
+                duration = float(self.config.trial_duration_s or 0)
+                expires = (now + timedelta(seconds=duration)
+                           if duration > 0 else None)
+                record = dict(self.trial)
+                record.update({
+                    "status": "active",
+                    "started_at": _iso(now),
+                    "expires_at": _iso(expires) if expires else None,
+                    "updated_at": _iso(now),
+                    "last_error": None,
+                })
+                try:
+                    saved = self.trial_ledger.save(record)
+                except OSError as exc:
+                    self._blocked_reason = "trial_state_persist_failed"
+                    self.trial = {"status": "invalid", "error": str(exc)}
+                    return False
+                self.trial = saved
+        self._startup_ready = True
+        self._startup_reason = "ready"
+        self._startup_verified_at = _iso(_utc(self.wall_clock()))
+        self._startup_blockers = []
+        return True
+
+    def _next_startup_action(self, now: float) -> dict[str, Any] | None:
+        if not self._owner_prerequisites_ready:
+            self._startup_reason = "waiting_for_prerequisites"
+            self._startup_blockers = list(self._owner_prerequisite_blockers)
+            return None
+        if self._restoration_required or bool(
+                (self._journal_record or {}).get("restoration_required")):
+            self._startup_reason = "waiting_for_restoration"
+            self._startup_blockers = ["pending_selector_restoration"]
+            return None
+        if self._startup_probe_phase == "verified":
+            self._arm_after_ready(now)
+            if not self._startup_ready:
+                return None
+            return None
+        if now < self._next_startup_probe_due_mono:
+            return None
+        if self._startup_probe_phase == "idle":
+            self._startup_probe_phase = "selector_before"
+            self._startup_probe_blocks = {}
+            self._startup_probe_error = None
+            self._startup_reason = "probing_selector_identity"
+            self._startup_blockers = []
+        if self._startup_probe_phase == "selector_before":
+            return self._action(
+                "startup_selector_before", "fc03_read",
+                address=PCU_SELECTOR_ADDRESS, quantity=PCU_SELECTOR_COUNT)
+        if self._startup_probe_phase == "identity":
+            return self._action(
+                "startup_identity", "fc03_read",
+                address=PCU_IDENTITY_ADDRESS, quantity=PCU_IDENTITY_COUNT)
+        if self._startup_probe_phase == "selector_after":
+            return self._action(
+                "startup_selector_after", "fc03_read",
+                address=PCU_SELECTOR_ADDRESS, quantity=PCU_SELECTOR_COUNT)
+        return None
+
+    def _apply_startup_probe_read(self, action: Mapping[str, Any],
+                                  payload: Mapping[str, Any],
+                                  now_mono: float) -> None:
+        name = str(action.get("name") or "")
+        quantity = (PCU_IDENTITY_COUNT if name == "startup_identity"
+                    else PCU_SELECTOR_COUNT)
+        okay, reason = self._read_ok(payload, quantity)
+        if not okay:
+            self._startup_probe_failed(f"{name}:{reason}")
+            return
+        raw = list(payload["raw_words"])
+        self._startup_probe_blocks[name] = {
+            "raw_words": raw,
+            "outcome": "success",
+            "request_started_at": _iso(payload["request_started_at"]),
+            "response_received_at": _iso(payload["response_received_at"]),
+            "latency_ms": payload.get("latency_ms"),
+        }
+        if name == "startup_selector_before":
+            if raw != [1]:
+                self._startup_probe_failed("startup_selector_not_1")
+                return
+            self._startup_probe_phase = "identity"
+            return
+        if name == "startup_identity":
+            decoded = decode_pcu_identity(raw)
+            serial = decoded.get("serial_ascii")
+            if decoded.get("module_id") != 1 or not isinstance(serial, str) \
+                    or not serial.strip():
+                self._startup_probe_failed("startup_pcu1_identity_invalid")
+                return
+            self._startup_pcu1_identity_raw = raw
+            self._startup_pcu1_serial = serial
+            self._startup_probe_phase = "selector_after"
+            return
+        if name == "startup_selector_after":
+            before = self._startup_probe_blocks.get(
+                "startup_selector_before", {}).get("raw_words")
+            if raw != [1] or raw != before:
+                self._startup_probe_failed("startup_selector_mismatch")
+                return
+            self._startup_selector_raw = raw
+            self._startup_probe_phase = "verified"
+            self._startup_probe_error = None
+            self._startup_reason = "prerequisites_verified_waiting_arm"
+            self._startup_blockers = []
+            self._next_startup_probe_due_mono = 0.0
+
+    def startup_summary(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "ready": bool(self._startup_ready),
+                "reason": self._startup_reason,
+                "blockers": list(
+                    self._startup_blockers or
+                    self._owner_prerequisite_blockers),
+                "probe_phase": self._startup_probe_phase,
+                "probe_error": self._startup_probe_error,
+                "verified_at": self._startup_verified_at,
+                "pcu1_serial": self._startup_pcu1_serial,
+                "selector_raw": (list(self._startup_selector_raw)
+                                 if self._startup_selector_raw is not None
+                                 else None),
+                "identity_raw_words": (
+                    list(self._startup_pcu1_identity_raw)
+                    if self._startup_pcu1_identity_raw is not None else None),
+                "owner_prerequisites_ready": bool(
+                    self._owner_prerequisites_ready),
+                "owner_prerequisite_blockers": list(
+                    self._owner_prerequisite_blockers),
+                "prerequisites": dict(self._owner_prerequisite_details),
+                "runtime_prerequisite_loss": (
+                    self._runtime_prerequisite_loss_reason),
+                "trial_clock_started_at": (
+                    (self.trial or {}).get("started_at")
+                    if isinstance(self.trial, Mapping) else None),
+            }
 
     def _load_initial_journal(self) -> None:
         try:
@@ -894,6 +1149,12 @@ class PcuDualScheduler:
                 if now < self._next_recover_due_mono:
                     return None
                 return self._next_recover_action()
+            if not self._startup_ready:
+                action = self._next_startup_action(now)
+                if action is not None:
+                    return action
+                if not self._startup_ready:
+                    return None
             if self._phase == "pcu1":
                 if self.trial is not None and self._trial_stop_if_expired():
                     self._finish_pcu1_failure("trial_expired")
@@ -1128,6 +1389,9 @@ class PcuDualScheduler:
     def _apply_read(self, action: Mapping[str, Any], payload: dict[str, Any],
                     now_mono: float) -> None:
         name = action.get("name")
+        if self._startup_probe_phase not in ("idle", "verified"):
+            self._apply_startup_probe_read(action, payload, now_mono)
+            return
         if self._phase == "pcu1":
             if not self._apply_pcu1_read(name, payload, now_mono):
                 return
@@ -1625,6 +1889,10 @@ class PcuDualScheduler:
             self._capture = {}
             if self.trial is not None:
                 self._trial_transaction_finished()
+            if self._runtime_prerequisite_loss_reason is not None:
+                self._blocked_reason = self._runtime_prerequisite_loss_reason
+                self._startup_reason = "runtime_prerequisite_lost"
+                self._startup_blockers = [self._blocked_reason]
             return
 
     # -- freshness/snapshot ---------------------------------------------------
@@ -1737,6 +2005,34 @@ class PcuDualScheduler:
                 },
                 "blocked_reason": self._blocked_reason,
                 "trial": self._trial_snapshot(),
+                "startup_gate": {
+                    "ready": bool(self._startup_ready),
+                    "reason": self._startup_reason,
+                    "blockers": list(
+                        self._startup_blockers or
+                        self._owner_prerequisite_blockers),
+                    "probe_phase": self._startup_probe_phase,
+                    "probe_error": self._startup_probe_error,
+                    "verified_at": self._startup_verified_at,
+                    "pcu1_serial": self._startup_pcu1_serial,
+                    "selector_raw": (
+                        list(self._startup_selector_raw)
+                        if self._startup_selector_raw is not None else None),
+                    "identity_raw_words": (
+                        list(self._startup_pcu1_identity_raw)
+                        if self._startup_pcu1_identity_raw is not None
+                        else None),
+                    "owner_prerequisites_ready": bool(
+                        self._owner_prerequisites_ready),
+                    "owner_prerequisite_blockers": list(
+                        self._owner_prerequisite_blockers),
+                    "prerequisites": dict(self._owner_prerequisite_details),
+                    "runtime_prerequisite_loss": (
+                        self._runtime_prerequisite_loss_reason),
+                    "trial_clock_started_at": (
+                        (self.trial or {}).get("started_at")
+                        if isinstance(self.trial, Mapping) else None),
+                },
                 "last_actions": list(self._last_actions),
                 "last_verified_capture": {
                     "available": self._last_verified_capture is not None,

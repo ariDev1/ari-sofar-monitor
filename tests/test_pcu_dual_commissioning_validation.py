@@ -80,10 +80,13 @@ def _seed_historical_capture(config) -> dict:
 def _owner(config, clock, transport=None, authority=None):
     transport = transport or DualPcuTransport(clock)
     authority = authority or FakeSelectorAuthority(transport)
-    return (LocalAcquisitionOwner(
+    owner = LocalAcquisitionOwner(
         config, transport=transport, clock=clock.monotonic,
-        wall_clock=clock.wall, pcu_selector_authority=authority), transport,
-        authority)
+        wall_clock=clock.wall, pcu_selector_authority=authority)
+    owner.ownership.acquire(
+        "autonomous_control", "ems-autonomous:inverter_home:1",
+        ttl_s=3600.0, reason="synthetic autonomous EMS ownership")
+    return owner, transport, authority
 
 
 def test_automatic_pcu_projection_precedence_persistence_and_restart(tmp_path):
@@ -326,6 +329,9 @@ def test_pcu_dual_trial_ledger_transaction_count_explains_aborted_attempt(
     owner = LocalAcquisitionOwner(
         config, transport=transport, clock=clock.monotonic,
         wall_clock=clock.wall, pcu_selector_authority=authority)
+    owner.ownership.acquire(
+        "autonomous_control", "ems-autonomous:inverter_home:1",
+        ttl_s=3600.0, reason="synthetic autonomous EMS ownership")
     try:
         snapshot = _advance(owner, clock, 45.0)
         assert transport.selector == 1
@@ -513,6 +519,9 @@ def test_accelerated_900s_production_paths_authenticated_http_viewer_browser(
     owner = LocalAcquisitionOwner(
         config, transport=transport, clock=clock.monotonic,
         wall_clock=clock.wall, pcu_selector_authority=authority)
+    owner.ownership.acquire(
+        "autonomous_control", "ems-autonomous:inverter_home:1",
+        ttl_s=3600.0, reason="synthetic autonomous EMS ownership")
     api = None
     viewer_loop = viewer_thread = viewer_result = None
     browser = page = client = None
@@ -642,7 +651,8 @@ def test_accelerated_900s_production_paths_authenticated_http_viewer_browser(
                         "serial": module2.get("serial_ascii"),
                     })
             trial = dual.get("trial") or {}
-            if trial.get("status") not in (None, "active") and \
+            if trial.get("status") not in (
+                    None, "active", "pending_readiness") and \
                     trial_complete_at is None:
                 trial_complete_at = clock.now
                 writes_at_trial_complete = len(authority.calls)

@@ -507,6 +507,7 @@ def _pcu_dual_summary(
         "captures": dual_map.get("captures"),
         "trial": dual_map.get("trial"),
         "blocked_reason": dual_map.get("blocked_reason"),
+        "startup_gate": dual_map.get("startup_gate"),
         "publication_error": dual_map.get("publication_error"),
         "energy_error": dual_map.get("energy_error"),
         "last_persistence_error": (
