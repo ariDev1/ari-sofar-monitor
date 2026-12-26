@@ -151,10 +151,23 @@ class _LocalHandler(BaseHTTPRequestHandler):
             raw_limit = (query.get("limit") or ["200"])[0]
             try:
                 limit = int(raw_limit)
-                result = owner.events(limit=limit)
+                after = (int(query["after_sequence"][0])
+                         if "after_sequence" in query else None)
+                before = (int(query["before_sequence"][0])
+                          if "before_sequence" in query else None)
+                newest_first = (query.get("order") or ["asc"])[0].lower() == "desc"
+                result = owner.events(
+                    limit=limit, after_sequence=after,
+                    before_sequence=before, newest_first=newest_first)
+                result["retained_cursor"] = {
+                    "after_sequence": after,
+                    "before_sequence": before,
+                    "newest_first": newest_first,
+                    "bounded_limit": min(max(1, limit), 1000),
+                }
             except (TypeError, ValueError):
                 self._json(400, {"contract": SNAPSHOT_CONTRACT,
-                                 "error": "invalid_limit"})
+                                 "error": "invalid_event_query"})
                 return
             self._json(200, result)
             return
@@ -280,14 +293,40 @@ class _LocalHandler(BaseHTTPRequestHandler):
                 command_client=command_client,
                 journal=SelectorRestorationJournal(cfg.journal_file),
                 controller_handover=controller)
-            if path.endswith("/preflight"):
+            operation = ("preflight" if path.endswith("/preflight") else
+                         "recover" if path.endswith("/recover") else "run")
+            if operation == "preflight":
                 result = coordinator.preflight()
-            elif path.endswith("/recover"):
+            elif operation == "recover":
                 result = coordinator.recover_pending_restoration()
             else:
                 result = coordinator.run()
+            try:
+                owner._emit(
+                    f"pcu_commissioning_{operation}", "info",
+                    {"operation": operation,
+                     "outcome": result.get("outcome"),
+                     "ok": bool(result.get("ok")),
+                     "request_status": result.get("request_status"),
+                     "transaction_id": result.get("transaction_id"),
+                     "restoration_required": bool(
+                         result.get("restoration_required")),
+                     "restoration_verified": bool(
+                         result.get("restoration_verified")),
+                     "selector_write_count": result.get("selector_write_count"),
+                     "blockers": list(result.get("blockers") or [])})
+            except Exception:
+                pass
             self._json(200, result)
         except PcuCommissioningError as exc:
+            try:
+                owner._emit(
+                    "pcu_commissioning_refused", "warning",
+                    {"operation": path.rsplit("/", 1)[-1],
+                     "error_category": exc.category,
+                     "blockers": list(exc.blockers or [])})
+            except Exception:
+                pass
             self._json(409, {
                 "contract": "ari_sofar_pcu_commissioning_v1",
                 "request_status": "failure",
@@ -297,6 +336,13 @@ class _LocalHandler(BaseHTTPRequestHandler):
                 "physical_write_capability": False,
             })
         except Exception as exc:
+            try:
+                owner._emit(
+                    "pcu_commissioning_failed", "error",
+                    {"operation": path.rsplit("/", 1)[-1],
+                     "error_type": type(exc).__name__})
+            except Exception:
+                pass
             self._json(500, {
                 "contract": "ari_sofar_pcu_commissioning_v1",
                 "request_status": "failure",

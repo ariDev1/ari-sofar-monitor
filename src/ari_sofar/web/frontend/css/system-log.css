@@ -556,3 +556,8 @@
   .syslog-col-device { width: 66px; }
   .syslog-col-source { width: 70px; }
 }
+
+.syslog-sources .syslog-source-gap-head { margin: 8px 0 4px; color: var(--accent); font: 800 .58rem var(--mono); letter-spacing: .05em; text-transform: uppercase; }
+.syslog-sources .syslog-source-gap { margin: 2px 0; font: .56rem/1.45 var(--mono); overflow-wrap: anywhere; }
+.syslog-sources .syslog-source-gap.is-warning { color: var(--warning); }
+.syslog-sources .syslog-source-gap.is-info { color: var(--muted); }

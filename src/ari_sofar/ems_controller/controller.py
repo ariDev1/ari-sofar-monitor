@@ -1515,8 +1515,12 @@ class ShadowController:
                     "error": f"{type(exc).__name__}: {exc}"[:300]})
             self._state_write_failed = True
 
-    def events(self, *, limit: int = 200) -> dict[str, Any]:
-        rows = self.event_log.read(limit=limit)
+    def events(self, *, limit: int = 200, after_sequence: int | None = None,
+               before_sequence: int | None = None,
+               newest_first: bool = False) -> dict[str, Any]:
+        rows = self.event_log.read(
+            limit=limit, after_sequence=after_sequence,
+            before_sequence=before_sequence, newest_first=newest_first)
         return {
             "contract": CONTROLLER_CONTRACT,
             "shadow_only": True,

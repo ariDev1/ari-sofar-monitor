@@ -32,6 +32,7 @@ competing with it:
 | Observed inverter/fault/config/BMS transitions | Persisted measurements and auxiliary snapshots | Derived read-only from stored rows and exact timestamps; failed/missing observations never invent states or clearances |
 | New operational events | Application, acquisition, communication, gateway, storage and log bridge | Written to a small dedicated SQLite store `ari-sofar-system-log.sqlite` beside the measurement/control-audit stores |
 | Live delivery | In-process bounded WebSocket queues | `/ws/v1/system-log` sends stable event/update/status messages; browser recovery uses bounded HTTP catch-up |
+| Retained remote sources | Omarchy local-acquisition EventLog, autonomous EMS controller EventLog, PCU acquisition/commissioning events, gateway/command audit and Viewer/device communication evidence | Projected read-only at query time into the System Log response/export; **not duplicated** into another event store. A bounded RAM cache records first-seen reception timestamps and polls at a bounded cadence for live clients |
 | Recording pipeline | Bounded queue + background writer thread | Acquisition, transport, control and measurement persistence never wait for log storage or slow browsers |
 
 The dedicated operational store is necessary because new runtime events have no
@@ -103,12 +104,62 @@ independent events is never inferred.
 | Meter / PCC | Passive meter capture session started/stopped (when a passive meter interface is configured), PCC source-mode and CT-ratio observed changes, meter-related fault words mapped to `meter_pcc` | `meter_queries` metadata and auxiliary `pcc_source`/fault snapshots | Physical CHINT wiring, native meter register traffic and availability are not observable without a configured passive capture/interface; PCC sample mode is a configuration readback, not meter presence proof |
 | Faults & protection | Newly asserted known faults (`ERROR`), unknown active bits (`WARNING`), cleared faults/warnings (`SUCCESS`), original address/bit/fault ID/name/description/map version | Persisted `diagnostics_fault_status` snapshots | Missing or failed fault observation never clears a fault; firmware fault-map applicability remains explicit; unsupported/unacquired fault words are not assumed clear |
 | Acquisition | Worker started/stopped/unexpected failure, pause/resume request, persistent acquisition degradation, metadata/diagnostic/control-step failures, repeated storage failures | Runtime worker lifecycle, per-cycle failure counter, logging bridge | Scheduling deferral details are not currently persisted as operational events; only reviewed logs/outcomes are bridged |
-| Gateway / transport | Gateway unavailable/timeout/busy/authentication/TLS/network failures, connection interruption/failure/recovery, quarantine/late-response errors via transport text, channel ownership/lock problems, transport startup failures | Per-cycle block error categories and startup/coordination errors | The separate gateway process has its own log; only gateway effects observed by this monitor process are available, no gateway service log streaming or tunnel control |
+| Gateway / transport | Gateway unavailable/timeout/busy/authentication/TLS/network failures, connection interruption/failure/recovery, quarantine/late-response errors, channel ownership/lock problems, transport startup failures; serial vs gateway vs snapshot vs SSH-tunnel vs Viewer failures are classified separately where evidence permits | Per-cycle block error categories, transport path/error text, `classify_transport_failure`, Viewer middleware | The separate gateway process internal log is not streamed; only gateway effects observed by Viewer/local acquisition and hash-chained command audit are integrated |
+| PCU acquisition / commissioning | PCU investigation queued/completed/failed, selector inconsistency, restoration required, scheduler blocked/blocked reason, commissioning preflight/run/recover/refused/failed lifecycle events | Retained Omarchy local-acquisition EventLog events and durable PCU journals | Routine successful routine PCU selections are intentionally not logged; raw selector captures remain in existing PCU evidence/commissioning results |
 | Storage | Storage ready, schema migration/ownership failures, acquisition storage-write failures, measurement-retention failure/recovery, System Log writer/retention health | Runtime startup, logging bridge, retention monitor, recorder health | System Log storage failure cannot persist itself by definition; it is exposed as visible health/stream warning instead of recursive logging |
 
 The System Log intentionally does **not** log every successful poll, every
 register read, continuous voltage/current/power/SOC values, repeated unchanged
-states, routine WebSocket updates, browser rendering or HTTP requests.
+states, routine successful PCU selections, routine same-lease acquisition
+renewals (retained remote renewals are compacted as DEBUG), routine WebSocket
+updates, browser rendering or successful HTTP requests.
+
+### Unified retained sources, identity and reception timestamps
+
+* **Local acquisition and PCU events**: the Viewer reads bounded retained events
+  from the configured Omarchy local-acquisition `/v1/events` endpoint through
+  the existing authenticated loopback/SSH-tunnel client. Events carry source
+  identity `Omarchy local acquisition` or `PCU acquisition` / `PCU commissioning`
+  and stable source-specific IDs
+  `omarchy_local_acquisition:<device_id>:<sequence>:<hash-prefix>`.
+* **Autonomous EMS controller events**: read through the existing authenticated
+  controller proxy `/v1/events` endpoint and projected with stable IDs
+  `ems_controller:<sequence>:<hash-prefix>`, preserving the controller's source
+  identity and raw details.
+* **Gateway communication and command audit**: Viewer-observed transport/cycle
+  failures are classified as `Serial`, `Gateway`, `Snapshot`, `SSH tunnel` or
+  `Solarmann`/device failures as evidence permits, and the hash-chained
+  control/physical command audit is mapped read-only at query time. The
+  separate gateway internal process log remains explicitly reported as limited
+  history (not streamed).
+* **Occurrence vs reception**: `timestamp_utc` / `observation_timestamp` preserve
+  the original source occurrence/observation timestamp (UTC). The separate
+  `ingestion_timestamp` records first reception by this Viewer runtime. Remote
+  retained events are projected without duplicating raw storage; while retained
+  in RAM, the first reception timestamp remains stable across repeated queries.
+  Events that occurred while the workstation/Viewer was offline are retrieved
+  from the remote retained logs on reconnection/query, with their original
+  timestamps.
+* **Deduplication and gaps**: deduplication uses the stable source-specific event
+  IDs above plus existing audit/derived IDs; repeated communication failures are
+  consolidated by aggregation key and occurrence window with occurrence counts
+  and first/last timestamps. The response carries `source_status` (available,
+  unavailable, disabled, bounded limit, sequence gaps, pruned earlier history)
+  and `history_gaps`; the Viewer shows a **Sources & gaps** panel and a status
+  warning for unavailable/truncated history rather than silently presenting an
+  incomplete log. Exports include every currently available source.
+* **Remote backend preparation**: local-acquisition and EMS-controller `/v1/events`
+  endpoints accept stable sequence cursors (`after_sequence`, `before_sequence`,
+  `order=desc`) and suppress routine same-lease renewal logging. These remote
+  service changes require a separately approved Omarchy service restart before
+  cursor-based pagination/fewer renewal writes take effect; the Viewer remains
+  compatible with the currently deployed bounded `limit` endpoint.
+* **Configuration-change comparison**: observed configuration transitions compare
+  canonical decoded semantic values, ignoring scalar-vs-structured field/block
+  wrappers and raw-word/unit metadata. Raw values/evidence remain attached in
+  `metadata.raw_value_evidence` and `raw_words`; genuine decoded value changes
+  still notify. Repeated communication failures and routine lease renewals are
+  not inflated into new events.
 
 ### Control verification distinction
 
@@ -149,8 +200,11 @@ or calling these routes performs no device request.
 * `GET /api/v1/system-log` and `GET /api/v1/devices/{device_id}/system-log`
   return `system_log_v1` JSON: `read_only: true`, `events`, `pagination`
   (`page`, `page_size` ≤500, `total`, `total_pages`, `has_more`,
-  `has_previous`), echoed `filters`, `devices`, `facets`, `history_truncated`
-  and `health`.
+  `has_previous`), echoed `filters`, `devices`, `facets`, `history_truncated`,
+  `source_status`, `history_gaps` and `health`. Source filters include the
+  unified sources (`Omarchy local acquisition`, `EMS controller`,
+  `PCU acquisition`, `PCU commissioning`, `Serial`, `Gateway`, `Snapshot`,
+  `SSH tunnel`, `Viewer`, `BMS`, `Inverter`, etc.).
 * Filters: `device`/`device_id` (`all`, configured IDs, or `system` for
   system-wide events), `severity` (comma-separated), `min_severity`,
   `category`, `source`, `search`, `session_id`, `start`, `end`.
@@ -192,8 +246,10 @@ or calling these routes performs no device request.
   safety flags. It never creates archives, backups, exports or databases and
   never deletes evidence.
 * The System Log toolbar includes a **Storage overview** expandable read-only
-  panel showing the same fields and refreshing while open. No POST route exists;
-  POST returns 405.
+  panel showing the same fields and refreshing while open, and a **Sources &
+  gaps** panel listing each integrated source, retained event count/range,
+  bounded-read state, sequence gaps/pruning and explicit unavailable-history
+  notes. No POST route exists; POST returns 405.
 * `WS /ws/v1/system-log` is a read-only stream: initial `status` message with
   contract/health, then `event`, `event_update`, `overflow` or `health`
   messages. Client text messages are ignored; no command or logging input is
@@ -265,7 +321,11 @@ or calling these routes performs no device request.
 * Table columns: `TIME`, `LEVEL`, `DEVICE`, `SOURCE`, `MESSAGE`; compact rows,
   monospace technical values, millisecond local times, UTC titles, local date
   separators, severity text/colors and theme-token styling for Dark, Light and
-  Instrument themes.
+  Instrument themes. Details distinguish **Occurrence timestamp (local/UTC)**,
+  occurrence observation time and **Reception / ingestion timestamp (UTC)**.
+* Source filters cover the unified remote/local/gateway/PCU/BMS/Viewer sources;
+  event details preserve raw remote details, source-specific IDs and history
+  gap information.
 * Controls: Live Follow, Pause display, Resume display, Jump to latest, Clear
   visible log, Search, Device filter, Severity filter (DEBUG off by default),
   Category/Source filter, local From/To range, Reload, Load older, Copy selected
@@ -282,10 +342,16 @@ or calling these routes performs no device request.
 ## 8. Known limitations
 
 * Pre-runtime configuration-load errors, CPU/memory resource sampling, separate
-  gateway-service internal logs, native CHINT wire traffic/availability without
-  a configured passive interface, undocumented inverter internal firmware
-  logs/status bits, resolved BMS permission/bit semantics and scheduling
-  deferral decisions are not currently observable in this System Log.
+  gateway-service internal logs (explicitly shown as limited history), native
+  CHINT wire traffic/availability without a configured passive interface,
+  undocumented inverter internal firmware logs/status bits, resolved BMS
+  permission/bit semantics and scheduling deferral decisions are not currently
+  observable in this System Log. Retained remote event endpoints are bounded to
+  the latest 1,000 events; older retained remote history is reported as a gap
+  until the separately prepared cursor-pagination backend is deployed. Remote
+  retained event projection is RAM-only (no duplicate operational store) so
+  first-reception timestamps reset after a Viewer process restart while original
+  occurrence timestamps and raw remote evidence are preserved.
 * Observed changes are detection-time observations from polling, not exact
   physical transition instants; missed/failed observations never imply
   clearance or recovery.
@@ -310,18 +376,23 @@ or calling these routes performs no device request.
 Backend and browser coverage: `tests/test_system_log.py` and
 `tests/test_system_log_browser.py` cover normalization/severity/redaction,
 aggregation, persistence/restart, retention scope, filters/pagination/cursors,
+canonical scalar-vs-structured configuration comparisons and raw evidence,
 control audit mapping and verification distinction, state/fault/BMS/config/
-meter events, missing-observation no-clearance, communication and gateway
-transitions, queue overflow/storage-failure visibility, bounded export and large
-history, inherited `retention_hours`, high-volume synthetic SQLite+WAL+SHM
-budget enforcement and oldest-event pruning, read-only storage overview
-accounting and file-size/non-mutation checks, WebSocket live/update/reconnect
-behavior and read-only invariants; browser tests cover dock open/close, live
-rendering, filters, details, copy, exports, storage overview panel,
-pause/resume, scrolling/pending indicator, follow, clear, load older,
-resize/collapse/full/restore, all three themes, keyboard navigation, responsive
-layout, large event volume, and preservation of measurement/Activity Log
-functionality.
+meter events, missing-observation no-clearance, serial/gateway/snapshot/SSH/
+Viewer failure distinction, retained remote local-acquisition/EMS/PCU event
+retrieval with stable IDs and occurrence-vs-reception timestamps, explicit
+unavailable-history/source gaps, bounded export including all available
+sources, communication and gateway transitions, queue overflow/storage-failure
+visibility, bounded export and large history, inherited `retention_hours`,
+high-volume synthetic SQLite+WAL+SHM budget enforcement and oldest-event
+pruning, read-only storage overview accounting and file-size/non-mutation
+checks, WebSocket live/update/reconnect behavior and read-only invariants;
+browser tests cover dock open/close, live rendering, filters, details,
+occurrence/reception labels, Sources & gaps panel, copy, exports, storage
+overview panel, pause/resume, scrolling/pending indicator, follow, clear, load
+older, resize/collapse/full/restore, all three themes, keyboard navigation,
+responsive layout, large event volume, and preservation of measurement/Activity
+Log functionality.
 
 ### Compact console navigation
 

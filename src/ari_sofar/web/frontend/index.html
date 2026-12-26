@@ -275,6 +275,10 @@
           <button type="button" id="system-log-export-jsonl" title="Export currently filtered history as JSONL">Export JSONL</button>
         </div>
       </div>
+      <details class="syslog-storage syslog-sources" id="system-log-sources">
+        <summary id="system-log-sources-summary" title="Available event sources, retained history bounds and explicit unavailable-history gaps">Sources &amp; gaps</summary>
+        <div class="syslog-storage-menu" id="system-log-sources-body">Not loaded</div>
+      </details>
       <details class="syslog-storage" id="system-log-storage">
         <summary id="system-log-storage-summary" title="Read-only storage overview: database, WAL/SHM, filesystem, retention and estimates">Storage overview</summary>
         <div class="syslog-storage-menu" id="system-log-storage-body">Not loaded</div>

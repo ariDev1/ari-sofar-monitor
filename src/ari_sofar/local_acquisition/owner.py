@@ -1205,12 +1205,19 @@ class LocalAcquisitionOwner:
                 })
         # Autonomous control owns command-writing authority only; normal
         # read-only local acquisition/Viewer measurements continue serialized
-        # through the gateway and are not paused by this lease.
-        self._emit("ownership_acquired_for_control", "info", {
-            "mode": mode, "owner_id": owner_id, "ttl_s": float(ttl_s),
-            "reason": reason, "write_authority": False,
-            "local_acquisition_continues": mode == AUTONOMOUS_CONTROL,
-        })
+        # through the gateway and are not paused by this lease.  Routine
+        # same-lease renewals are not logged repeatedly; state transitions and
+        # initial acquisitions remain explicit events.
+        renewal = bool(
+            previous and previous.get("owner_id") == owner_id and
+            previous.get("mode") == mode and
+            isinstance(reason, str) and "renewal" in reason.lower())
+        if not renewal:
+            self._emit("ownership_acquired_for_control", "info", {
+                "mode": mode, "owner_id": owner_id, "ttl_s": float(ttl_s),
+                "reason": reason, "write_authority": False,
+                "local_acquisition_continues": mode == AUTONOMOUS_CONTROL,
+            })
         status = self.ownership.status()
         status["handover"] = {
             "mode": mode, "owner_id": owner_id,
@@ -1469,8 +1476,12 @@ class LocalAcquisitionOwner:
             else:
                 self._persist()
 
-    def events(self, *, limit: int = 200) -> dict[str, Any]:
-        rows = self.event_log.read(limit=limit)
+    def events(self, *, limit: int = 200, after_sequence: int | None = None,
+               before_sequence: int | None = None,
+               newest_first: bool = False) -> dict[str, Any]:
+        rows = self.event_log.read(
+            limit=limit, after_sequence=after_sequence,
+            before_sequence=before_sequence, newest_first=newest_first)
         return {
             "contract": SNAPSHOT_CONTRACT,
             "read_only": True,

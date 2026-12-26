@@ -94,11 +94,24 @@ class _StatusHandler(BaseHTTPRequestHandler):
             raw_limit = (query.get("limit") or ["200"])[0]
             try:
                 limit = int(raw_limit)
-                result = controller.events(limit=limit)
+                after = (int(query["after_sequence"][0])
+                         if "after_sequence" in query else None)
+                before = (int(query["before_sequence"][0])
+                          if "before_sequence" in query else None)
+                newest_first = (query.get("order") or ["asc"])[0].lower() == "desc"
+                result = controller.events(
+                    limit=limit, after_sequence=after,
+                    before_sequence=before, newest_first=newest_first)
+                result["retained_cursor"] = {
+                    "after_sequence": after,
+                    "before_sequence": before,
+                    "newest_first": newest_first,
+                    "bounded_limit": min(max(1, limit), 1000),
+                }
             except (TypeError, ValueError):
                 self._json(400, {
                     "contract": CONTROLLER_CONTRACT,
-                    "error": "invalid_limit",
+                    "error": "invalid_event_query",
                 })
                 return
             self._json(200, result)

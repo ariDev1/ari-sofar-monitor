@@ -172,10 +172,25 @@ class EventLog:
             self._last_hash = record["hash"]
             return record
 
-    def read(self, *, limit: int = 200) -> list[dict[str, Any]]:
+    def read(self, *, limit: int = 200, after_sequence: int | None = None,
+             before_sequence: int | None = None,
+             newest_first: bool = False) -> list[dict[str, Any]]:
+        """Read bounded retained events with optional stable sequence cursors.
+
+        Sequences are monotonically increasing across rotated segments.  The
+        reader never fabricates missing rows: if older segments were pruned,
+        the returned sequence range simply starts later and callers can report
+        the retained gap explicitly.
+        """
         if isinstance(limit, bool) or not isinstance(limit, int):
             raise ValueError("limit must be an integer")
         limit = max(1, min(limit, 1000))
+        for name, value in (("after_sequence", after_sequence),
+                            ("before_sequence", before_sequence)):
+            if value is not None and (
+                    isinstance(value, bool) or not isinstance(value, int) or
+                    value < 0):
+                raise ValueError(f"{name} must be a non-negative integer")
         from collections import deque
         with self._lock:
             rows: deque[dict[str, Any]] = deque(maxlen=limit)
@@ -192,9 +207,19 @@ class EventLog:
                         row = json.loads(line)
                     except ValueError:
                         continue
-                    if isinstance(row, dict):
-                        rows.append(row)
-            return list(rows)
+                    if not isinstance(row, dict):
+                        continue
+                    sequence = row.get("sequence")
+                    if isinstance(sequence, int):
+                        if after_sequence is not None and sequence <= after_sequence:
+                            continue
+                        if before_sequence is not None and sequence >= before_sequence:
+                            continue
+                    rows.append(row)
+            result = list(rows)
+            if newest_first:
+                result.reverse()
+            return result
 
     def storage_bytes(self) -> int:
         total = 0

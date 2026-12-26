@@ -24,7 +24,9 @@ const CATEGORY_LABELS = {
 const SOURCE_OPTIONS = [
   "Application", "System", "Acquisition", "Storage", "Retention", "Control",
   "Operator", "Inverter", "BMS", "Meter", "Gateway", "RS485", "Solarman",
-  "Identity", "Transport", "Modbus", "Communication",
+  "Identity", "Transport", "Modbus", "Communication", "Omarchy local acquisition",
+  "EMS controller", "PCU acquisition", "PCU commissioning", "Serial",
+  "Snapshot", "SSH tunnel", "Viewer",
 ];
 
 const state = {
@@ -61,6 +63,8 @@ const state = {
   devicesLoaded: false,
   deviceNames: new Map(),
   health: null,
+  sourceStatus: [],
+  historyGaps: [],
   filterTimer: null,
   healthTimer: null,
   storageTimer: null,
@@ -635,10 +639,10 @@ function renderDetails() {
   fragment.append(head);
   const dl = document.createElement("dl");
   dl.className = "syslog-detail-list";
-  detailRow(dl, "Timestamp (local)", localTimeText(event.timestamp_utc));
-  detailRow(dl, "Timestamp (UTC)", utcText(event.timestamp_utc));
-  detailRow(dl, "Observation timestamps", event.observation_timestamp ? utcText(event.observation_timestamp) : null);
-  detailRow(dl, "Ingestion timestamp", event.ingestion_timestamp ? utcText(event.ingestion_timestamp) : null);
+  detailRow(dl, "Occurrence timestamp (local)", localTimeText(event.timestamp_utc));
+  detailRow(dl, "Occurrence timestamp (UTC)", utcText(event.timestamp_utc));
+  detailRow(dl, "Occurrence observation timestamp (UTC)", event.observation_timestamp ? utcText(event.observation_timestamp) : null);
+  detailRow(dl, "Reception / ingestion timestamp (UTC)", event.ingestion_timestamp ? utcText(event.ingestion_timestamp) : null);
   detailRow(dl, "Event ID", event.event_id);
   detailRow(dl, "Severity", event.severity);
   detailRow(dl, "Category", event.category_label || CATEGORY_LABELS[event.category] || event.category);
@@ -696,6 +700,9 @@ async function reload(options = {}) {
     if (sequence !== state.loadSequence) return;
     populateFacetSelects(payload);
     state.health = payload.health || state.health;
+    state.sourceStatus = Array.isArray(payload.source_status) ? payload.source_status : [];
+    state.historyGaps = Array.isArray(payload.history_gaps) ? payload.history_gaps : [];
+    renderSourceStatus();
     state.events.clear();
     state.selected.clear();
     state.selectedId = null;
@@ -711,9 +718,11 @@ async function reload(options = {}) {
     const total = payload.pagination?.total ?? payload.total ?? state.events.size;
     const truncated = payload.history_truncated ? " · history truncated" : "";
     const healthNote = healthWarning(payload.health);
+    const warningGaps = state.historyGaps.filter(gap => gap.severity !== "info");
+    const gapNote = warningGaps.length ? ` · ${warningGaps.length} source gap(s)` : "";
     const liveLabel = state.connected ? "Live follow" : "Live reconnecting";
-    setStatus(`${total} event${total === 1 ? "" : "s"} · showing ${state.events.size}${truncated}${healthNote} · ${liveLabel}`,
-      healthNote ? "warning" : "ok");
+    setStatus(`${total} event${total === 1 ? "" : "s"} · showing ${state.events.size}${truncated}${healthNote}${gapNote} · ${liveLabel}`,
+      (healthNote || gapNote) ? "warning" : "ok");
   } catch (error) {
     if (error?.name === "AbortError") return;
     if (sequence !== state.loadSequence) return;
@@ -787,6 +796,14 @@ async function catchUp() {
       payload = await systemLog(params);
     } catch (error) {
       return;
+    }
+    if (Array.isArray(payload.source_status)) {
+      state.sourceStatus = payload.source_status;
+      renderSourceStatus();
+    }
+    if (Array.isArray(payload.history_gaps)) {
+      state.historyGaps = payload.history_gaps;
+      renderSourceStatus();
     }
     const events = payload.events || [];
     if (!events.length) break;
@@ -904,6 +921,57 @@ async function pollHealth() {
   if (el("system-log-storage")?.open) await loadStorageOverview();
 }
 
+function renderSourceStatus() {
+  const body = el("system-log-sources-body");
+  const summaryNode = el("system-log-sources-summary");
+  if (!body) return;
+  const statuses = state.sourceStatus || [];
+  const gaps = state.historyGaps || [];
+  const warningGaps = gaps.filter(gap => gap.severity !== "info");
+  if (summaryNode) {
+    summaryNode.textContent = `Sources & gaps${warningGaps.length ? ` · ${warningGaps.length} gap(s)` : ""}`;
+    summaryNode.title = statuses.length
+      ? `${statuses.length} source(s); ${gaps.length} explicit availability/gap note(s)`
+      : "Available event sources, history bounds and explicit unavailable-history gaps";
+  }
+  const dl = document.createElement("dl");
+  dl.className = "syslog-storage-list";
+  for (const item of statuses) {
+    const range = item.oldest_occurrence_utc || item.newest_occurrence_utc
+      ? `${item.oldest_occurrence_utc || "—"} → ${item.newest_occurrence_utc || "—"}`
+      : "no events in retained source";
+    const pieces = [
+      `${String(item.status || "unknown").replace(/_/g, " ")}`,
+      `${item.event_count ?? 0} event(s)`,
+      range,
+    ];
+    if (item.bounded_limit != null) pieces.push(`bound ${item.bounded_limit}`);
+    if (item.truncated_by_limit) pieces.push("bounded read reached");
+    if (Array.isArray(item.sequence_gaps) && item.sequence_gaps.length)
+      pieces.push(`${item.sequence_gaps.length} sequence gap(s)`);
+    if (item.pruned_before_retained) pieces.push("earlier history rotated");
+    if (item.error) pieces.push(`error: ${item.error}`);
+    if (item.note) pieces.push(item.note);
+    storageRow(dl, item.label || item.source || "Source", pieces.join(" · "));
+  }
+  if (gaps.length) {
+    const head = document.createElement("h4");
+    head.textContent = "Explicit history gaps / limitations";
+    head.className = "syslog-source-gap-head";
+    body.replaceChildren(dl, head);
+    for (const gap of gaps) {
+      const note = document.createElement("p");
+      note.className = `syslog-source-gap ${gap.severity === "info" ? "is-info" : "is-warning"}`;
+      note.textContent = `${gap.label || gap.source || "Source"} · ${String(gap.kind || "gap").replace(/_/g, " ")}: ${gap.message || ""}`;
+      body.append(note);
+    }
+  } else {
+    const note = document.createElement("p");
+    note.className = "syslog-storage-note";
+    note.textContent = "All configured sources are available within their retained bounds.";
+    body.replaceChildren(dl, note);
+  }
+}
 function formatBytes(value) {
   if (value === null || value === undefined || !Number.isFinite(Number(value)))
     return "—";

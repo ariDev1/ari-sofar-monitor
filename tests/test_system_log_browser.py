@@ -228,8 +228,9 @@ def test_system_log_dock_live_filters_details_copy_exports_and_controls(tmp_path
                 details = page.locator("#system-log-details")
                 details.wait_for(state="visible", timeout=5000)
                 detail_text = details.inner_text()
-                assert "Timestamp (UTC)" in detail_text
-                assert "Timestamp (local)" in detail_text
+                assert "Occurrence timestamp (UTC)" in detail_text
+                assert "Occurrence timestamp (local)" in detail_text
+                assert "Reception / ingestion timestamp (UTC)" in detail_text
                 assert "Event ID" in detail_text
                 assert "Application" in detail_text
                 assert "INFO" in detail_text
@@ -652,5 +653,47 @@ def test_compact_log_preserves_controls_and_navigation(tmp_path):
                 export.wait_for(state="hidden")
             assert not errors
             browser.close()
+    finally:
+        service["stop"]()
+
+
+def test_system_log_sources_gaps_new_source_filters_and_occurrence_reception_labels(
+        tmp_path):
+    playwright = pytest.importorskip("playwright.sync_api")
+    service = _start_system_log_service(tmp_path)
+    try:
+        with playwright.sync_playwright() as tool:
+            browser = tool.chromium.launch()
+            page = browser.new_page(viewport={"width": 1440, "height": 900})
+            errors = []
+            page.on("pageerror", lambda error: errors.append(str(error)))
+            try:
+                _open_log(page, service)
+                options = page.locator("#system-log-source option").evaluate_all(
+                    "nodes => nodes.map(node => node.value)")
+                for source in ("Omarchy local acquisition", "EMS controller",
+                               "PCU acquisition", "PCU commissioning", "Serial",
+                               "Snapshot", "SSH tunnel", "Viewer"):
+                    assert source in options
+                sources = page.locator("#system-log-sources")
+                assert sources.is_visible()
+                assert "Sources" in page.locator(
+                    "#system-log-sources-summary").inner_text()
+                page.locator("#system-log-sources summary").click()
+                body = page.locator("#system-log-sources-body").inner_text()
+                assert "Gateway process internal log" in body
+                assert "limited history" in body.lower()
+                # Close the overlay before interacting with the table beneath it.
+                page.locator("#system-log-sources summary").click()
+                row = page.locator("#system-log-rows .syslog-row",
+                                   has_text="Synthetic system started").first
+                row.click()
+                details = page.locator("#system-log-details").inner_text()
+                assert "Occurrence timestamp (UTC)" in details
+                assert "Reception / ingestion timestamp (UTC)" in details
+                assert not errors, errors
+            finally:
+                page.close()
+                browser.close()
     finally:
         service["stop"]()

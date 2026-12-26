@@ -41,6 +41,7 @@ from ari_sofar.ems.supervisor import SupervisedRegulationService
 from ari_sofar.ems.api import register_ems_routes
 from ari_sofar.control.api import register_control_routes
 from ari_sofar.control.system_log import (SystemLogHandler, SystemLogService,
+                                           classify_transport_failure,
                                            make_event)
 from .ems_controller import (EmsControllerProxy,
                              register_ems_controller_routes)
@@ -468,57 +469,16 @@ class MonitorRuntime:
             block = failure_blocks[0]
             category_name = str(getattr(block, "error_category", None) or "")
             error_text = redact_text(str(getattr(block, "error", None) or ""))
-            error_lower = error_text.lower()
-            if category_name in ("gateway_unavailable", "gateway_timeout",
-                                 "gateway_busy", "authentication_error",
-                                 "tls_error", "network_timeout"):
-                event_category = "gateway_transport"
-                event_source = "Gateway"
-                event_type = {
-                    "gateway_unavailable": "gateway_unavailable",
-                    "gateway_timeout": "gateway_timeout",
-                    "gateway_busy": "gateway_busy",
-                    "authentication_error": "gateway_authentication_failure",
-                    "tls_error": "gateway_tls_failure",
-                    "network_timeout": "gateway_network_timeout",
-                }.get(category_name, "gateway_transport_failure")
-                severity = "ERROR"
-                title = event_type.replace("_", " ")
-            else:
-                event_category = "communication"
-                event_source = source
-                if category_name == "modbus_exception":
-                    event_type = "communication_modbus_exception"
-                    title = "Modbus exception"
-                    severity = "ERROR"
-                elif category_name in ("timeout", "serial_timeout") or \
-                        "timeout" in error_lower:
-                    event_type = "communication_timeout"
-                    title = "Response timeout"
-                    severity = "WARNING"
-                elif category_name in ("invalid_response", "malformed_response") or \
-                        "invalid response" in error_lower or "malformed" in error_lower:
-                    event_type = "communication_invalid_response"
-                    title = "Invalid response"
-                    severity = "WARNING"
-                elif "quarantin" in error_lower:
-                    event_type = "transport_quarantined"
-                    title = "Transport quarantined"
-                    severity = "WARNING"
-                elif category_name == "protocol_error" or "crc" in error_lower or \
-                        "protocol" in error_lower:
-                    event_type = "communication_crc_failure"
-                    title = "CRC/protocol failure"
-                    severity = "WARNING"
-                elif category_name in ("connection_lost", "connection_error",
-                                       "device_unavailable"):
-                    event_type = "communication_interrupted"
-                    title = "Connection interrupted"
-                    severity = "ERROR"
-                else:
-                    event_type = "communication_failure"
-                    title = "Communication failure"
-                    severity = "WARNING"
+            classified = classify_transport_failure(
+                transport, category_name, error_text, device=device,
+                default_source=source)
+            event_category = classified["category"]
+            event_source = classified["source"]
+            event_type = classified["event_type"]
+            title = classified["title"]
+            severity = classified["severity"]
+            if not category_name and not error_text:
+                severity = "WARNING"
             address = getattr(block, "address", None)
             address_hex = (f"0x{address:04X}" if isinstance(address, int) else None)
             message = f"{event_source} {title}"
@@ -554,6 +514,8 @@ class MonitorRuntime:
                     "cycle_id": cycle,
                     "failure_count": failure_count,
                     "overrun": bool(overrun),
+                    "failure_layer": classified["failure_layer"],
+                    "transport_path": classified["transport_path"],
                 })
             if failure_count == 5:
                 self.record_system_event(
@@ -1064,6 +1026,34 @@ class MonitorRuntime:
         _LOGGER.info("event=service_stop")
 
 
+def _record_viewer_failure(runtime, request, status: int, message: str) -> None:
+    try:
+        if getattr(runtime, "_shutdown_started", False):
+            return
+        device_id = request.match_info.get("device_id") if hasattr(request, "match_info") else None
+        if not device_id:
+            path = getattr(request, "path", "") or ""
+            parts = [part for part in path.split("/") if part]
+            if len(parts) >= 4 and parts[0] == "api" and parts[1] == "v1" and parts[2] == "devices":
+                candidate = parts[3]
+                if candidate in runtime.device_names:
+                    device_id = candidate
+        runtime.record_system_event(
+            event_type="viewer_request_failed",
+            message=(f"Viewer {getattr(request, 'method', 'REQUEST')} "
+                     f"{getattr(request, 'path', '')} failed with HTTP {status}: "
+                     f"{redact_text(message)}"),
+            category="viewer", severity="ERROR", source="Viewer",
+            provenance="viewer", device_id=device_id,
+            verification_status="viewer_error",
+            aggregation_key=f"viewer:request_failed:{status}:{getattr(request, 'path', '')}",
+            metadata={"method": getattr(request, "method", None),
+                      "path": getattr(request, "path", None),
+                      "status": status})
+    except Exception:
+        pass
+
+
 def create_app(settings, catalogues, database, *, start_workers=True,
                access_token=None, transport_factory=transport_for_device, cycles=None, bind_host="127.0.0.1",
                metadata_catalogues=None, diagnostics_catalogues=None, meters=(),
@@ -1082,7 +1072,26 @@ def create_app(settings, catalogues, database, *, start_workers=True,
             default_gateway_command_capability_probe)
         runtime.interactive_control.gateway_command_capability_probe = (
             default_gateway_command_capability_probe)
-    app = web.Application(middlewares=[local_security], client_max_size=16_384)
+    @web.middleware
+    async def viewer_error_capture(request, handler):
+        try:
+            response = await handler(request)
+        except web.HTTPException as exc:
+            if exc.status >= 500:
+                _record_viewer_failure(runtime, request, exc.status,
+                                       f"HTTPException: {exc.reason or exc.status}")
+            raise
+        except Exception as exc:
+            _record_viewer_failure(runtime, request, 500,
+                                   f"{type(exc).__name__}: {exc}")
+            raise
+        if response.status >= 500:
+            _record_viewer_failure(runtime, request, response.status,
+                                   f"HTTP {response.status}")
+        return response
+
+    app = web.Application(middlewares=[viewer_error_capture, local_security],
+                          client_max_size=16_384)
     app[RUNTIME] = runtime
     app[ACCESS_TOKEN] = access_token
     app[BIND_HOST] = bind_host

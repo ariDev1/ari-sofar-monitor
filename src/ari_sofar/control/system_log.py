@@ -93,6 +93,8 @@ CATEGORY_LABELS = {
     "acquisition": "Acquisition",
     "gateway_transport": "Gateway / transport",
     "storage": "Storage",
+    "pcu": "PCU acquisition / commissioning",
+    "viewer": "Viewer",
 }
 
 PROVENANCE_LABELS = {
@@ -105,6 +107,10 @@ PROVENANCE_LABELS = {
     "gateway": "Gateway",
     "derived_state_transition": "Derived state transition",
     "existing_audit_record": "Existing audit record",
+    "local_acquisition": "Omarchy local acquisition",
+    "ems_controller": "EMS controller",
+    "viewer": "Viewer",
+    "remote_retained_event": "Retained remote event",
 }
 
 SOURCE_DEFAULT = "Application"
@@ -2030,6 +2036,50 @@ def _extract_aux_value(parameter_id: str, value: Any) -> Any:
     return value
 
 
+def _canonical_config_value(parameter_id: str, value: Any) -> Any:
+    """Return the decoded semantic configuration value for change detection.
+
+    The same persisted parameter may arrive as a scalar or as a structured
+    block/field mapping depending on the diagnostic catalogue or source.  Raw
+    words, field wrappers and unit metadata are preserved as evidence but do
+    not by themselves constitute a configuration change.  Genuine decoded
+    value changes still compare unequal.
+    """
+    if isinstance(value, Mapping):
+        fields = value.get("fields")
+        if isinstance(fields, Mapping):
+            if parameter_id in fields:
+                field = fields[parameter_id]
+                if isinstance(field, Mapping) and "value" in field:
+                    return _canonical_config_value(parameter_id, field.get("value"))
+                if isinstance(field, Mapping):
+                    raw = field.get("raw_words")
+                    return ("raw_words", tuple(raw)) if isinstance(raw, (list, tuple)) else None
+                return _canonical_config_value(parameter_id, field)
+            return {
+                str(key): _canonical_config_value(str(key), item)
+                for key, item in sorted(fields.items(),
+                                        key=lambda pair: str(pair[0]))
+            }
+        if "value" in value:
+            return _canonical_config_value(parameter_id, value.get("value"))
+        if "raw_words" in value and isinstance(value.get("raw_words"), (list, tuple)):
+            return ("raw_words", tuple(value.get("raw_words")))
+        return {
+            str(key): _canonical_config_value(str(key), item)
+            for key, item in sorted(value.items(), key=lambda pair: str(pair[0]))
+            if str(key) not in ("block", "address", "count", "kind", "unit",
+                                "scale", "data_type", "semantic_status",
+                                "sign_status", "definition_source",
+                                "firmware_applicability", "decoder_version",
+                                "raw_words", "parameter_id", "word_offset",
+                                "word_count")
+        }
+    if isinstance(value, (list, tuple)):
+        return [_canonical_config_value(parameter_id, item) for item in value]
+    return value
+
+
 def _derive_config_events(queries_path, devices, start, end,
                           *, with_status: bool = False):
     if not queries_path or not Path(queries_path).is_file() or not devices:
@@ -2109,26 +2159,24 @@ def _derive_config_events(queries_path, devices, start, end,
         parameter_id = row["parameter_id"]
         key = (row["device_id"], parameter_id)
         value = _load_json(row["value_json"], None)
-        previous_state[key] = _extract_aux_value(parameter_id, value)
+        previous_state[key] = _canonical_config_value(parameter_id, value)
     for row in rows:
         parameter_id = row["parameter_id"]
         spec = CONFIG_PARAMETER_SPECS[parameter_id]
         value = _load_json(row["value_json"], None)
         extracted = _extract_aux_value(parameter_id, value)
+        canonical = _canonical_config_value(parameter_id, value)
         key = (row["device_id"], parameter_id)
         previous = previous_state.get(key)
         observed_at = row["observed_at"]
         in_window = ((start is None or (observed_at and observed_at >= start)) and
                      (end is None or (observed_at and observed_at <= end)))
-        if previous is not None and extracted != previous and in_window:
-            summary = extracted
-            if isinstance(extracted, Mapping):
-                summary = {k: v for k, v in extracted.items() if k != "raw_words"}
+        if previous is not None and canonical != previous and in_window:
             events.append(make_event(
                 event_id=f"observed_config:{row['device_id']}:{parameter_id}:{row['block_id']}",
                 event_type=spec["event_type"],
                 message=(f"Observed {spec['label']} changed: "
-                         f"{previous} → {summary}"),
+                         f"{previous} → {canonical}"),
                 category=spec["category"],
                 severity=spec["severity"],
                 source=spec["source"],
@@ -2138,7 +2186,7 @@ def _derive_config_events(queries_path, devices, start, end,
                 device_id=row["device_id"],
                 device_name=names.get(row["device_id"]),
                 previous_value=previous,
-                observed_value=extracted,
+                observed_value=canonical,
                 unit=spec["unit"],
                 register_address=spec["address"],
                 verification_status="observed_readback",
@@ -2148,6 +2196,8 @@ def _derive_config_events(queries_path, devices, start, end,
                     "parameter_id": parameter_id,
                     "register_hex": _register_hex(spec["address"]),
                     "raw_words": _load_json(row["raw_words_json"], []) or [],
+                    "raw_value_evidence": extracted,
+                    "comparison_basis": "canonical_decoded_value_ignores_scalar_vs_structured_wrapper",
                     "snapshot_id": row["snapshot_id"],
                     "block_id": row["block_id"],
                     "note": ("Observed persisted readback change; not proof of "
@@ -2162,7 +2212,7 @@ def _derive_config_events(queries_path, devices, start, end,
                     "exact_stored_measurement": False,
                 }},
             ))
-        previous_state[key] = extracted
+        previous_state[key] = canonical
     return (events, truncated) if with_status else events
 
 
@@ -2870,6 +2920,862 @@ def _matches(event: Mapping[str, Any], *, device_ids: list[str] | None,
     return True
 
 
+
+# ---- failure-layer classification and retained remote event projection -----
+
+REMOTE_EVENT_CACHE_TTL_S = 2.0
+REMOTE_EVENT_FAILURE_CACHE_TTL_S = 5.0
+REMOTE_EVENT_CACHE_MAX_ITEMS = 20000
+
+
+def classify_transport_failure(transport: Any, error_category: Any,
+                               error_text: Any, *, device: Any = None,
+                               default_source: str | None = None) -> dict[str, Any]:
+    """Classify one transport/block failure without overclaiming its layer.
+
+    Serial/Modbus failures returned by a gateway are kept distinct from
+    gateway, snapshot, SSH-tunnel and Viewer failures.  When the evidence is
+    only a wrapped transport message, the original message remains attached
+    and the most specific supported layer is reported.
+    """
+    category = str(error_category or "")
+    text = str(error_text or "")
+    lower = text.lower()
+    transport_name = str(transport or "")
+    gateway_categories = {
+        "gateway_unavailable", "gateway_timeout", "gateway_busy",
+        "authentication_error", "tls_error", "network_timeout",
+        "gateway_protocol_error", "unsupported_protocol",
+    }
+    gateway_events = {
+        "gateway_unavailable": "gateway_unavailable",
+        "gateway_timeout": "gateway_timeout",
+        "gateway_busy": "gateway_busy",
+        "authentication_error": "gateway_authentication_failure",
+        "tls_error": "gateway_tls_failure",
+        "network_timeout": "gateway_network_timeout",
+        "gateway_protocol_error": "gateway_protocol_failure",
+        "unsupported_protocol": "gateway_protocol_failure",
+    }
+    serial_timeout = (
+        "timeout" in category.lower() or "timeout" in lower or
+        "timed out" in lower)
+    serial_invalid = (
+        category in ("invalid_response", "malformed_response") or
+        "invalid response" in lower or "malformed" in lower or
+        "incomplete modbus" in lower)
+    serial_protocol = (
+        category in ("protocol_error", "modbus_exception") or
+        "modbus exception" in lower or "crc" in lower or "protocol" in lower)
+    quarantined = "quarantin" in lower
+    serial_like = serial_timeout or serial_invalid or serial_protocol or \
+        "modbus rtu response timeout" in lower or "incomplete modbus rtu" in lower
+
+    def result(category_out: str, source: str, event_type: str, title: str,
+               severity: str, layer: str, route: str | None = None):
+        return {
+            "category": category_out, "source": source,
+            "event_type": event_type, "title": title,
+            "severity": severity, "failure_layer": layer,
+            "transport_path": route or transport_name or None,
+        }
+
+    if transport_name == "shared_snapshot":
+        if "snapshot request timeout" in lower or category in (
+                "snapshot_timeout", "snapshot_unavailable") and "timeout" in lower:
+            return result("communication", "Snapshot", "snapshot_timeout",
+                          "Snapshot request timeout", "WARNING", "snapshot",
+                          "ssh_forwarded_loopback")
+        if category in ("snapshot_auth_error", "snapshot_authentication_failed") or \
+                "snapshot authentication" in lower or "authentication_required" in lower:
+            return result("communication", "Snapshot", "snapshot_authentication_failure",
+                          "Snapshot authentication failure", "ERROR", "snapshot",
+                          "ssh_forwarded_loopback")
+        if category in ("snapshot_invalid_response", "snapshot_identity_mismatch") or \
+                "snapshot returned invalid json" in lower or \
+                "snapshot response" in lower or "identity mismatch" in lower:
+            return result("communication", "Snapshot", "snapshot_invalid_response",
+                          "Snapshot invalid response", "WARNING", "snapshot",
+                          "ssh_forwarded_loopback")
+        # Unwrap the inner transport failure propagated through the snapshot.
+        if serial_like:
+            if quarantined:
+                return result("communication", "Serial", "transport_quarantined",
+                              "Transport quarantined", "WARNING", "serial",
+                              "shared_snapshot_to_local_gateway")
+            if category == "modbus_exception" or "modbus exception" in lower:
+                return result("communication", "Serial", "communication_modbus_exception",
+                              "Modbus exception", "ERROR", "serial",
+                              "shared_snapshot_to_local_gateway")
+            if serial_timeout:
+                return result("communication", "Serial", "communication_timeout",
+                              "Serial response timeout", "WARNING", "serial",
+                              "shared_snapshot_to_local_gateway")
+            if serial_protocol:
+                return result("communication", "Serial", "communication_crc_failure",
+                              "CRC/protocol failure", "WARNING", "serial",
+                              "shared_snapshot_to_local_gateway")
+            return result("communication", "Serial", "communication_invalid_response",
+                          "Serial invalid response", "WARNING", "serial",
+                          "shared_snapshot_to_local_gateway")
+        if any(token in lower for token in (
+                "transportgatewayunavailable", "gateway unavailable",
+                "gateway timeout", "gateway_busy", "gateway busy",
+                "gateway authentication", "tls_error", "network timeout")):
+            if "gateway_busy" in category or "gateway busy" in lower:
+                event_type, title = "gateway_busy", "Gateway busy"
+            elif "gateway_timeout" in category or "gateway timeout" in lower:
+                event_type, title = "gateway_timeout", "Gateway timeout"
+            elif "tls" in category or "tls" in lower:
+                event_type, title = "gateway_tls_failure", "Gateway TLS failure"
+            elif "auth" in category or "auth" in lower:
+                event_type, title = "gateway_authentication_failure", "Gateway authentication failure"
+            else:
+                event_type, title = "gateway_unavailable", "Gateway unavailable"
+            return result("gateway_transport", "Gateway", event_type, title,
+                          "ERROR", "gateway",
+                          "shared_snapshot_to_local_gateway")
+        if "snapshot request failed" in lower or "snapshot unavailable" in lower or \
+                any(token in lower for token in (
+                    "connectionreset", "connection reset", "connectionrefused",
+                    "connection refused", "remotedisconnected", "broken pipe")):
+            return result("communication", "Snapshot", "snapshot_unavailable",
+                          "Snapshot connection failure", "ERROR", "snapshot",
+                          "ssh_forwarded_loopback")
+        if category == "snapshot_stale" or "stale" in lower:
+            return result("communication", "Snapshot", "snapshot_stale",
+                          "Snapshot stale block", "WARNING", "snapshot",
+                          "shared_snapshot_to_local_gateway")
+        return result("communication", "Snapshot", "snapshot_failure",
+                      "Snapshot failure", "WARNING", "snapshot",
+                      "shared_snapshot_to_local_gateway")
+
+    if transport_name == "remote_rtu":
+        if category in gateway_categories:
+            return result("gateway_transport", "Gateway",
+                          gateway_events.get(category, "gateway_transport_failure"),
+                          gateway_events.get(category, "gateway transport failure").replace("_", " ").title(),
+                          "ERROR", "gateway")
+        if category in ("connection_lost", "connection_error", "device_unavailable") or \
+                any(token in lower for token in (
+                    "remotedisconnected", "connection reset", "connectionreset",
+                    "broken pipe", "connection refused", "connectionrefused",
+                    "tunnel")) and str(getattr(device, "address", "") or "") in (
+                        "127.0.0.1", "::1", "localhost"):
+            return result("gateway_transport", "SSH tunnel", "ssh_tunnel_failure",
+                          "SSH tunnel/gateway connection interrupted", "ERROR",
+                          "ssh", "loopback_ssh_tunnel_to_gateway")
+        if quarantined:
+            return result("communication", "Serial", "transport_quarantined",
+                          "Transport quarantined", "WARNING", "serial",
+                          "remote_gateway_serial")
+        if category == "modbus_exception" or "modbus exception" in lower:
+            return result("communication", "Serial", "communication_modbus_exception",
+                          "Modbus exception", "ERROR", "serial",
+                          "remote_gateway_serial")
+        if serial_timeout:
+            return result("communication", "Serial", "communication_timeout",
+                          "Serial response timeout", "WARNING", "serial",
+                          "remote_gateway_serial")
+        if serial_invalid:
+            return result("communication", "Serial", "communication_invalid_response",
+                          "Serial invalid response", "WARNING", "serial",
+                          "remote_gateway_serial")
+        if serial_protocol:
+            return result("communication", "Serial", "communication_crc_failure",
+                          "CRC/protocol failure", "WARNING", "serial",
+                          "remote_gateway_serial")
+        if category in ("connection_lost", "connection_error", "device_unavailable"):
+            return result("gateway_transport", "Gateway", "gateway_connection_lost",
+                          "Gateway connection interrupted", "ERROR", "gateway")
+        return result("communication", "Serial", "communication_failure",
+                      "Serial communication failure", "WARNING", "serial",
+                      "remote_gateway_serial")
+
+    if transport_name in ("local_acquisition_gateway", "local_gateway"):
+        if category in gateway_categories:
+            return result("gateway_transport", "Gateway",
+                          gateway_events.get(category, "gateway_transport_failure"),
+                          gateway_events.get(category, "gateway transport failure").replace("_", " ").title(),
+                          "ERROR", "gateway", "local_gateway")
+        if quarantined:
+            return result("communication", "Serial", "transport_quarantined",
+                          "Transport quarantined", "WARNING", "serial",
+                          "local_gateway_serial")
+        if category == "modbus_exception" or "modbus exception" in lower:
+            return result("communication", "Serial", "communication_modbus_exception",
+                          "Modbus exception", "ERROR", "serial",
+                          "local_gateway_serial")
+        if serial_timeout:
+            return result("communication", "Serial", "communication_timeout",
+                          "Serial response timeout", "WARNING", "serial",
+                          "local_gateway_serial")
+        if serial_invalid:
+            return result("communication", "Serial", "communication_invalid_response",
+                          "Serial invalid response", "WARNING", "serial",
+                          "local_gateway_serial")
+        if serial_protocol:
+            return result("communication", "Serial", "communication_crc_failure",
+                          "CRC/protocol failure", "WARNING", "serial",
+                          "local_gateway_serial")
+        return result("communication", "Serial", "communication_failure",
+                      "Serial communication failure", "WARNING", "serial",
+                      "local_gateway_serial")
+
+    if transport_name in ("modbus_rtu", "rs485"):
+        if category == "modbus_exception":
+            return result("communication", "Serial", "communication_modbus_exception",
+                          "Modbus exception", "ERROR", "serial", "direct_rs485")
+        if "timeout" in category.lower() or "timeout" in lower:
+            return result("communication", "Serial", "communication_timeout",
+                          "Serial response timeout", "WARNING", "serial", "direct_rs485")
+        if category in ("invalid_response", "malformed_response") or "invalid response" in lower:
+            return result("communication", "Serial", "communication_invalid_response",
+                          "Serial invalid response", "WARNING", "serial", "direct_rs485")
+        if category == "protocol_error" or "crc" in lower or "protocol" in lower:
+            return result("communication", "Serial", "communication_crc_failure",
+                          "CRC/protocol failure", "WARNING", "serial", "direct_rs485")
+        return result("communication", "Serial", "communication_failure",
+                      "Serial communication failure", "WARNING", "serial", "direct_rs485")
+
+    if transport_name == "solarman_v5":
+        if "timeout" in category.lower() or "timeout" in lower:
+            return result("communication", "Solarman", "communication_timeout",
+                          "Solarman response timeout", "WARNING", "network",
+                          "solarman_logger")
+        if category in ("invalid_response", "protocol_error") or "crc" in lower:
+            return result("communication", "Solarman", "communication_protocol_failure",
+                          "Solarman protocol failure", "WARNING", "network",
+                          "solarman_logger")
+        return result("communication", "Solarman", "communication_failure",
+                      "Solarman communication failure", "WARNING", "network",
+                      "solarman_logger")
+
+    # Cross-process EMS controller or generic communication client.
+    if category.startswith("snapshot") or "snapshot" in lower:
+        return result("communication", "Snapshot",
+                      "snapshot_timeout" if "timeout" in lower or "timeout" in category else
+                      "snapshot_unavailable",
+                      "Snapshot failure", "WARNING", "snapshot",
+                      "ems_controller_snapshot_client")
+    if category in gateway_categories:
+        return result("gateway_transport", "Gateway",
+                      gateway_events.get(category, "gateway_transport_failure"),
+                      gateway_events.get(category, "gateway transport failure").replace("_", " ").title(),
+                      "ERROR", "gateway")
+    if serial_like:
+        return result("communication", "Serial",
+                      "communication_timeout" if serial_timeout else
+                      "communication_invalid_response" if serial_invalid else
+                      "communication_modbus_exception" if category == "modbus_exception" else
+                      "communication_crc_failure",
+                      "Serial communication failure", "WARNING", "serial")
+    source = default_source or "Communication"
+    return result("communication", source, "communication_failure",
+                  "Communication failure", "WARNING", "communication")
+
+
+_EVENT_SEVERITY_MAP = {
+    "debug": "DEBUG", "info": "INFO", "success": "SUCCESS",
+    "warning": "WARNING", "warn": "WARNING", "error": "ERROR",
+    "critical": "CRITICAL",
+}
+
+
+def _remote_severity(raw: Mapping[str, Any], default: str = "INFO") -> str:
+    return normalize_severity(raw.get("severity") or default)
+
+
+def _remote_message_title(name: str) -> str:
+    return " ".join(part.capitalize() for part in str(name).split("_") if part)
+
+
+_LOCAL_CONFIG_BLOCKS = {
+    "energy_storage_mode": (
+        "inverter", "Inverter", "inverter_operating_mode_changed", "INFO",
+        "Operating mode", "mode", 0x1110),
+    "passive_timeout_action": (
+        "control", "Inverter", "inverter_passive_timeout_changed", "INFO",
+        "Passive timeout", "s", 0x1184),
+    "passive_schedule": (
+        "control", "Inverter", "inverter_passive_schedule_changed", "INFO",
+        "Passive schedule", "W", 0x1187),
+    "passive_scheduling_block": (
+        "control", "Inverter", "inverter_passive_schedule_changed", "INFO",
+        "Passive scheduling block", "W", 0x1187),
+    "passive_setpoints": (
+        "control", "Inverter", "inverter_passive_schedule_changed", "INFO",
+        "Passive schedule", "W", 0x1187),
+    "battery_current_limits": (
+        "battery_bms", "Inverter", "battery_current_limit_changed", "INFO",
+        "Reported battery current limit", "A", 0x0644),
+}
+
+
+def _project_local_acquisition_events(
+        rows: Iterable[Mapping[str, Any]], device: Any, *,
+        received_at: Any) -> list[dict[str, Any]]:
+    device_id = getattr(device, "id", None) or "inverter_home"
+    device_name = getattr(device, "name", None) or device_id
+    events: list[dict[str, Any]] = []
+    for raw in rows:
+        if not isinstance(raw, Mapping):
+            continue
+        sequence = raw.get("sequence")
+        chain_hash = str(raw.get("hash") or "")
+        timestamp = raw.get("timestamp")
+        if not timestamp:
+            continue
+        event_id = (f"omarchy_local_acquisition:{device_id}:{sequence or 'na'}:"
+                    f"{chain_hash[:16] or 'nohash'}")
+        received = received_at(event_id)
+        name = str(raw.get("event") or "local_acquisition_event")
+        details = raw.get("details") if isinstance(raw.get("details"), Mapping) else {}
+        severity = _remote_severity(raw)
+        category = "acquisition"
+        source = "Omarchy local acquisition"
+        event_type = name
+        message = _remote_message_title(name)
+        aggregation_key = None
+        verification = "observed_event"
+        observation_ts = timestamp
+        metadata: dict[str, Any] = {
+            "source_system": "omarchy_local_acquisition",
+            "remote_sequence": sequence,
+            "remote_hash": chain_hash or None,
+            "remote_prev_hash": raw.get("prev_hash"),
+            "remote_contract": raw.get("contract"),
+            "remote_service_version": raw.get("service_version"),
+            "remote_event": name,
+            "remote_details": dict(details),
+        }
+        previous_value = None
+        observed_value = None
+        register_address = None
+        function_code = None
+        if name == "ownership_acquired_for_control":
+            renewal = "renewal" in str(details.get("reason") or "").lower()
+            category = "control"
+            event_type = ("local_acquisition_lease_renewal" if renewal
+                          else "local_acquisition_ownership_acquired")
+            if renewal:
+                severity = "DEBUG"
+                message = (f"Routine acquisition lease renewal ({details.get('mode')} · "
+                           f"{details.get('owner_id')})")
+                aggregation_key = (
+                    f"local_acq:lease_renewal:{details.get('mode')}:"
+                    f"{details.get('owner_id')}")
+                metadata["aggregation_window_s"] = 120.0
+                metadata["routine_renewal"] = True
+            else:
+                message = (f"Local acquisition ownership acquired for control: "
+                           f"{details.get('mode')} by {details.get('owner_id')}"
+                           + (f" ({details.get('reason')})" if details.get("reason") else ""))
+        elif name == "ownership_released_for_control":
+            category = "control"
+            event_type = "local_acquisition_ownership_released"
+            message = (f"Local acquisition ownership released for control: "
+                       f"{details.get('mode')} ({details.get('owner_id')})")
+        elif name == "ownership_yielded":
+            category = "control"
+            event_type = "local_acquisition_ownership_yielded"
+            message = ("Local acquisition yielded to another ownership lease: "
+                       + str(details.get("reason") or details.get("owner_id") or "lease preempted"))
+        elif name == "ownership_resumed":
+            category = "control"
+            event_type = "local_acquisition_ownership_resumed"
+            message = ("Local acquisition resumed after ownership lease: "
+                       + str(details.get("reason") or details.get("owner_id") or "lease released"))
+        elif name in ("local_acquisition_started", "local_acquisition_stopped"):
+            category = "system"
+            severity = "SUCCESS" if name.endswith("started") else "INFO"
+            message = ("Local acquisition owner started" if name.endswith("started")
+                       else "Local acquisition owner stopped")
+        elif name.startswith("pcu_commissioning_"):
+            category = "pcu"
+            source = "PCU commissioning"
+            event_type = name
+            message = _remote_message_title(name)
+            if details.get("outcome") or details.get("ok") is not None:
+                message += (f" · outcome={details.get('outcome')}"
+                            f" · ok={details.get('ok')}")
+            if details.get("error_category"):
+                message += f" · {details.get('error_category')}"
+            if details.get("blockers"):
+                message += f" · blockers={len(details.get('blockers') or [])}"
+        elif name.startswith("pcu_"):
+            category = "pcu"
+            source = ("PCU commissioning" if "restoration" in name else
+                      "PCU acquisition")
+            event_type = name
+            if name == "pcu_investigation_queued":
+                message = (f"PCU investigation queued · transaction "
+                           f"{details.get('transaction_id') or '—'} · "
+                           f"{'offline' if details.get('offline', True) else 'live'}")
+            elif name == "pcu_investigation_completed":
+                message = (f"PCU investigation completed · outcome="
+                           f"{details.get('outcome')} · restoration_verified="
+                           f"{details.get('restoration_verified')}")
+            elif name == "pcu_investigation_failed":
+                message = (f"PCU investigation failed · outcome="
+                           f"{details.get('outcome')} · errors={len(details.get('errors') or [])}")
+            elif name == "pcu_restoration_required":
+                message = "PCU selector restoration required (durable obligation pending)"
+            elif name == "pcu_selector_inconsistent":
+                message = "PCU selector readback inconsistent before/after measurement"
+            elif name == "pcu_dual_scheduler_blocked":
+                message = f"Automatic PCU scheduler blocked: {details.get('reason')}"
+            else:
+                message = _remote_message_title(name)
+            observed_value = details.get("outcome") or details.get("reason")
+        elif name in ("block_communication_changed", "block_initial_unavailable"):
+            block = details.get("block") or "block"
+            classification = classify_transport_failure(
+                "local_acquisition_gateway",
+                details.get("error_category"),
+                details.get("error") or "", device=device)
+            category = classification["category"]
+            source = classification["source"]
+            event_type = classification["event_type"]
+            severity = classification["severity"]
+            if name == "block_initial_unavailable":
+                message = (f"{details.get('block')} initially unavailable: "
+                           f"{details.get('error_category') or details.get('outcome')}")
+            else:
+                message = (f"{details.get('block')} communication changed: "
+                           f"{details.get('previous_outcome')} → "
+                           f"{details.get('outcome')}")
+            if details.get("error"):
+                message += f" · {details.get('error')}"
+            register_address = details.get("address")
+            verification = "observed_failed_request" if details.get(
+                "outcome") != "success" else "observed_readback"
+            aggregation_key = (
+                f"remote_comm:{device_id}:{event_type}:{block}:"
+                f"{details.get('address')}")
+            observation_ts = details.get("response_received_at") or details.get(
+                "generated_at") or timestamp
+            metadata.update({
+                "block_name": block,
+                "failure_layer": classification["failure_layer"],
+                "transport_path": classification["transport_path"],
+                "outcome": details.get("outcome"),
+                "previous_outcome": details.get("previous_outcome"),
+                "error_category": details.get("error_category"),
+                "error": details.get("error"),
+                "snapshot_sequence": details.get("snapshot_sequence"),
+                "request_started_at": details.get("request_started_at"),
+                "response_received_at": details.get("response_received_at"),
+            })
+            previous_value = details.get("previous_outcome")
+            observed_value = details.get("outcome")
+        elif name == "state_or_protection_changed":
+            block = str(details.get("block") or "")
+            raw_words = details.get("raw_words")
+            previous_raw = details.get("previous_raw_words")
+            observation_ts = details.get("response_received_at") or details.get(
+                "generated_at") or timestamp
+            if block == "bms_alarms":
+                category, source, event_type, severity = (
+                    "battery_bms", "BMS", "bms_alarm_word_changed", "WARNING")
+                message = (f"BMS alarm register changed {previous_raw} → {raw_words} "
+                           "(raw words preserved; bit meanings unresolved)")
+            elif block == "bms_realtime":
+                category, source, event_type, severity = (
+                    "battery_bms", "BMS", "bms_protection_word_changed", "WARNING")
+                message = (f"BMS protection words changed {previous_raw} → "
+                           f"{raw_words} (raw words preserved)")
+            elif block.startswith("fault_words"):
+                category, source, event_type, severity = (
+                    "faults_protection", "Inverter",
+                    "inverter_fault_word_changed", "WARNING")
+                message = (f"Inverter {block} changed {previous_raw} → {raw_words} "
+                           "(raw words preserved; see decoded fault evidence)")
+            elif block in _LOCAL_CONFIG_BLOCKS:
+                category, source, event_type, severity, label, unit, address = \
+                    _LOCAL_CONFIG_BLOCKS[block]
+                message = (f"Observed {label} changed: {previous_raw} → {raw_words} "
+                           "(raw words preserved)")
+                register_address = address
+            else:
+                category, source, event_type, severity = (
+                    "system", "Omarchy local acquisition",
+                    "configuration_block_changed", "INFO")
+                message = (f"{block or 'configuration block'} changed "
+                           f"{previous_raw} → {raw_words}")
+            previous_value = previous_raw
+            observed_value = raw_words
+            metadata.update({
+                "block_name": block,
+                "address": details.get("address"),
+                "count": details.get("count"),
+                "failure_layer": "firmware_readback",
+                "snapshot_sequence": details.get("snapshot_sequence"),
+                "request_started_at": details.get("request_started_at"),
+                "response_received_at": details.get("response_received_at"),
+                "raw_words": raw_words,
+                "previous_raw_words": previous_raw,
+                "raw_evidence_preserved": True,
+            })
+        elif name == "measurement_changed":
+            channel = str(details.get("channel") or "")
+            observation_ts = details.get("response_received_at") or details.get(
+                "generated_at") or timestamp
+            category = "inverter"
+            source = "Inverter"
+            event_type = "inverter_operating_state_changed"
+            previous_value = details.get("previous_value")
+            observed_value = details.get("value")
+            message = (f"Operating state readback changed: {previous_value} → "
+                       f"{observed_value}")
+            metadata.update({
+                "channel": channel,
+                "failure_layer": "firmware_readback",
+                "snapshot_sequence": details.get("snapshot_sequence"),
+                "unit": details.get("unit"),
+            })
+        else:
+            message = _remote_message_title(name)
+            if details.get("reason"):
+                message += f": {details.get('reason')}"
+        events.append(make_event(
+            event_id=event_id,
+            event_type=event_type,
+            message=message,
+            category=category,
+            severity=severity,
+            source=source,
+            provenance="local_acquisition",
+            timestamp_utc=timestamp,
+            observation_timestamp=observation_ts,
+            ingestion_timestamp=received,
+            device_id=device_id if device_id else None,
+            device_name=device_name if device_id else None,
+            previous_value=previous_value,
+            observed_value=observed_value,
+            unit=details.get("unit") if isinstance(details, Mapping) else None,
+            register_address=register_address,
+            function_code=function_code,
+            verification_status=verification,
+            evidence_reference=(
+                f"omarchy_local_acquisition:events:{sequence or 'na'}:"
+                f"{chain_hash[:16] or 'nohash'}"),
+            metadata=metadata,
+            details={"remote_details": dict(details)},
+            aggregation_key=aggregation_key,
+        ))
+    return events
+
+
+_EMS_EVENT_OVERRIDES = {
+    "controller_started": ("system", "controller", "success", "Controller started"),
+    "controller_stopped": ("system", "controller", "info", "Controller stopped"),
+    "communication_lost": ("communication", "communication", "warning",
+                           "EMS controller communication lost"),
+    "communication_recovered": ("communication", "communication", "success",
+                                "EMS controller communication recovered"),
+    "autonomous_communication_lost": ("communication", "communication", "warning",
+                                      "Autonomous supervision communication lost"),
+    "autonomous_communication_recovered": ("communication", "communication", "success",
+                                           "Autonomous supervision communication recovered"),
+    "status_changed": ("system", "controller", "info", "Controller status changed"),
+    "desired_configuration_updated": ("control", "configuration", "info",
+                                      "EMS desired configuration changed"),
+    "ems_profile_transferred": ("control", "configuration", "info",
+                                "EMS profile transferred"),
+    "state_persistence_failed": ("storage", "controller", "warning",
+                                 "EMS controller state persistence failed"),
+}
+_EMS_CONTROL_EVENTS = {
+    "autonomous_original_snapshot_persisted",
+    "autonomous_ownership_acquired", "autonomous_ownership_released",
+    "autonomous_ownership_release_failed", "autonomous_gateway_ownership_already_lost",
+    "autonomous_command_transaction_reserved", "autonomous_command_transaction_released",
+    "autonomous_command_transaction_blocked", "autonomous_command_verified",
+    "autonomous_command_refused", "autonomous_write_outcome_uncertain_no_retry",
+    "supervised_commissioning_attempt_started", "autonomous_handover_failed",
+    "autonomous_start_blocked", "autonomous_activation_failed",
+    "autonomous_ems_activated", "supervised_ems_activated",
+    "autonomous_manual_transfer_activated", "autonomous_ems_paused",
+    "autonomous_manual_handover_ready", "autonomous_restoration_ownership_conflict",
+    "autonomous_restoration_failed", "autonomous_restoration_verified",
+    "supervised_monitoring_blocked", "supervised_prewrite_snapshot_ignored",
+    "external_operator_change_detected", "autonomous_yielded_to_manual_ownership",
+    "autonomous_supervision_blocked", "autonomous_recovery_verified",
+    "autonomous_write_reconciled_read_only", "autonomous_writes_stopped",
+    "inverter_restart_or_state_transition_detected",
+}
+_EMS_SOURCE_OVERRIDES = {
+    "snapshot_unavailable": "Snapshot", "snapshot_stale": "Snapshot",
+    "snapshot_invalid_response": "Snapshot", "snapshot_auth_error": "Snapshot",
+    "gateway_unavailable": "Gateway", "gateway_timeout": "Gateway",
+    "gateway_busy": "Gateway", "timeout": "Serial",
+    "connection_lost": "SSH tunnel", "connection_error": "SSH tunnel",
+}
+
+
+def _project_ems_controller_events(
+        rows: Iterable[Mapping[str, Any]], *, device_id: str | None,
+        device_name: str | None, received_at: Any) -> list[dict[str, Any]]:
+    events: list[dict[str, Any]] = []
+    for raw in rows:
+        if not isinstance(raw, Mapping):
+            continue
+        sequence = raw.get("sequence")
+        chain_hash = str(raw.get("hash") or "")
+        timestamp = raw.get("timestamp")
+        if not timestamp:
+            continue
+        event_id = (f"ems_controller:{sequence or 'na'}:"
+                    f"{chain_hash[:16] or 'nohash'}")
+        received = received_at(event_id)
+        name = str(raw.get("event") or "ems_controller_event")
+        details = raw.get("details") if isinstance(raw.get("details"), Mapping) else {}
+        severity = _remote_severity(raw)
+        event_device = details.get("device_id") or device_id
+        category = "control"
+        source = "EMS controller"
+        event_type = name
+        message = _remote_message_title(name)
+        aggregation_key = None
+        verification = "observed_event"
+        metadata: dict[str, Any] = {
+            "source_system": "ems_controller",
+            "remote_sequence": sequence,
+            "remote_hash": chain_hash or None,
+            "remote_prev_hash": raw.get("prev_hash"),
+            "remote_contract": raw.get("contract"),
+            "remote_service_version": raw.get("service_version"),
+            "remote_event": name,
+            "remote_details": dict(details),
+        }
+        previous_value = None
+        observed_value = None
+        if name in _EMS_EVENT_OVERRIDES:
+            category, kind, sev_default, title = _EMS_EVENT_OVERRIDES[name]
+            event_type = f"ems_controller_{name}"
+            severity = _remote_severity(raw, sev_default.upper())
+            if name in ("communication_lost", "autonomous_communication_lost"):
+                cat = str(details.get("category") or "")
+                source = _EMS_SOURCE_OVERRIDES.get(cat)
+                if source is None:
+                    cls = classify_transport_failure(
+                        "ems_controller_client", cat,
+                        details.get("message") or "")
+                    source = cls["source"]
+                    category = cls["category"]
+                    event_type = f"ems_controller_{cls['event_type']}"
+                    metadata["failure_layer"] = cls["failure_layer"]
+                    metadata["transport_path"] = cls["transport_path"]
+                else:
+                    metadata["failure_layer"] = {
+                        "Snapshot": "snapshot", "Gateway": "gateway",
+                        "Serial": "serial", "SSH tunnel": "ssh",
+                    }.get(source, "communication")
+                    if source == "Snapshot":
+                        category = "communication"
+                    elif source in ("Gateway", "SSH tunnel"):
+                        category = "gateway_transport"
+                    else:
+                        category = "communication"
+                    metadata["source_category"] = cat
+                message = (f"EMS controller {title.lower()}: "
+                           f"{cat or 'communication error'}"
+                           + (f" · {details.get('message')}" if details.get("message") else ""))
+                aggregation_key = (f"remote_comm:ems_controller:{event_type}:"
+                                   f"{cat}:{details.get('message')}")
+            elif name == "status_changed":
+                message = (f"Controller status changed: overall="
+                           f"{details.get('overall_status')} · configuration="
+                           f"{details.get('configuration_status')}")
+                observed_value = {
+                    "overall_status": details.get("overall_status"),
+                    "configuration_status": details.get("configuration_status"),
+                }
+            elif name == "desired_configuration_updated":
+                previous_value = details.get("previous")
+                observed_value = details.get("desired")
+                message = str(details.get("message") or
+                              f"EMS desired configuration changed: {previous_value} → {observed_value}")
+            elif name == "ems_profile_transferred":
+                message = ("EMS profile transferred to controller desired reference"
+                           + (f" · {details.get('reason')}" if details.get("reason") else ""))
+            elif name == "state_persistence_failed":
+                category = "storage"
+                source = "EMS controller"
+                message = (f"EMS controller state persistence failed: "
+                           f"{details.get('error') or 'unknown error'}")
+            else:
+                if details.get("message"):
+                    message = str(details.get("message"))
+                elif name == "communication_recovered":
+                    message = "EMS controller communication recovered"
+                elif name == "communication_lost":
+                    message = "EMS controller communication lost"
+            metadata["event_group"] = kind
+        elif name in _EMS_CONTROL_EVENTS:
+            category = "control"
+            source = "EMS controller"
+            event_type = name
+            if name in ("autonomous_restoration_verified", "autonomous_recovery_verified",
+                        "autonomous_ems_activated", "autonomous_command_verified"):
+                severity = "SUCCESS"
+            elif any(token in name for token in ("failed", "blocked", "uncertain",
+                                                 "conflict")):
+                severity = _remote_severity(raw, "ERROR") if raw.get("severity") else "ERROR"
+            else:
+                severity = _remote_severity(raw, "INFO")
+            detail_message = details.get("message") or details.get("reason")
+            if detail_message:
+                message = f"{_remote_message_title(name)}: {detail_message}"
+            else:
+                message = _remote_message_title(name)
+            if details.get("state"):
+                message += f" · state={details.get('state')}"
+            if name in ("autonomous_communication_lost",) and details.get("category"):
+                metadata["source_category"] = details.get("category")
+        else:
+            source = "EMS controller"
+            message = _remote_message_title(name)
+            if details.get("message") or details.get("reason"):
+                message += f": {details.get('message') or details.get('reason')}"
+        events.append(make_event(
+            event_id=event_id,
+            event_type=event_type,
+            message=message,
+            category=category,
+            severity=severity,
+            source=source,
+            provenance="ems_controller",
+            timestamp_utc=timestamp,
+            observation_timestamp=timestamp,
+            ingestion_timestamp=received,
+            device_id=event_device,
+            device_name=(device_name if event_device == device_id else
+                         details.get("device_id")),
+            previous_value=previous_value,
+            observed_value=observed_value,
+            verification_status=verification,
+            evidence_reference=(
+                f"ems_controller:events:{sequence or 'na'}:"
+                f"{chain_hash[:16] or 'nohash'}"),
+            metadata=metadata,
+            details={"remote_details": dict(details)},
+            aggregation_key=aggregation_key,
+        ))
+    return events
+
+
+def _sequence_gap_summary(rows: list[Mapping[str, Any]]) -> dict[str, Any]:
+    sequences = sorted({
+        int(row.get("sequence")) for row in rows
+        if isinstance(row, Mapping) and
+        isinstance(row.get("sequence"), int) and
+        not isinstance(row.get("sequence"), bool)
+    })
+    gaps = []
+    for previous, current in zip(sequences, sequences[1:]):
+        if current > previous + 1:
+            gaps.append({"after_sequence": previous, "before_sequence": current,
+                         "missing_count": current - previous - 1})
+    return {
+        "oldest_sequence": sequences[0] if sequences else None,
+        "newest_sequence": sequences[-1] if sequences else None,
+        "sequence_gaps": gaps,
+        "pruned_before_retained": bool(sequences and sequences[0] > 1),
+    }
+
+
+def _aggregate_projected_events(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    if not events:
+        return events
+    ordered = sorted(events, key=_sort_key)
+    result: list[dict[str, Any]] = []
+    active: dict[str, dict[str, Any]] = {}
+    for event in ordered:
+        key = event.get("aggregation_key")
+        window = float((event.get("metadata") or {}).get(
+            "aggregation_window_s") or AGGREGATION_WINDOW_S)
+        existing = active.get(key) if key else None
+        current_ts = parse_timestamp(event.get("timestamp_utc"))
+        existing_ts = parse_timestamp(
+            existing.get("last_occurrence_utc")) if existing else None
+        if existing is not None and current_ts is not None and \
+                existing_ts is not None and \
+                0 <= (current_ts - existing_ts).total_seconds() <= window:
+            count = int(existing.get("occurrence_count") or 1) + 1
+            meta = existing.setdefault("metadata", {})
+            base_message = meta.get("base_message") or existing.get("message")
+            existing["occurrence_count"] = count
+            existing["last_occurrence_utc"] = event.get("timestamp_utc")
+            existing["message"] = f"{base_message} (repeated {count} times)"
+            meta["base_message"] = base_message
+            meta["occurrence_count"] = count
+            meta["last_occurrence_utc"] = event.get("timestamp_utc")
+            ids = meta.setdefault("aggregated_event_ids", [existing.get("event_id")])
+            if len(ids) < 100:
+                ids.append(event.get("event_id"))
+            continue
+        meta = event.setdefault("metadata", {})
+        meta["base_message"] = event.get("message")
+        meta["occurrence_count"] = 1
+        meta["first_occurrence_utc"] = event.get("timestamp_utc")
+        meta["last_occurrence_utc"] = event.get("timestamp_utc")
+        result.append(event)
+        if key:
+            active[key] = event
+    return result
+
+
+def _local_snapshot_interface_for_events(device: Any):
+    interfaces = tuple(getattr(device, "interfaces", ()) or ())
+    active_id = getattr(device, "active_interface", None)
+    candidates = [
+        interface for interface in interfaces
+        if getattr(interface, "enabled", False) and
+        getattr(interface, "transport", None) == "shared_snapshot"
+    ]
+    if active_id:
+        for interface in candidates:
+            if getattr(interface, "id", None) == active_id:
+                return interface
+    if candidates:
+        return candidates[0]
+    if getattr(device, "transport", None) == "shared_snapshot":
+        return device
+    return None
+
+
+def _remote_source_status(
+        key: str, label: str, *, status: str, available: bool,
+        rows: list[Mapping[str, Any]] | None = None,
+        error: str | None = None, note: str | None = None,
+        fetched_at: str | None = None, bounded_limit: int | None = None,
+        extra: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    rows = list(rows or [])
+    times = [str(row.get("timestamp")) for row in rows
+             if isinstance(row, Mapping) and row.get("timestamp")]
+    result = {
+        "source": key,
+        "label": label,
+        "status": status,
+        "available": bool(available),
+        "event_count": len(rows),
+        "oldest_occurrence_utc": min(times) if times else None,
+        "newest_occurrence_utc": max(times) if times else None,
+        "bounded_limit": bounded_limit,
+        "truncated_by_limit": bool(
+            bounded_limit is not None and len(rows) >= bounded_limit),
+        "last_attempt_utc": fetched_at or _now_iso(),
+        "error": redact_text(str(error)) if error else None,
+        "note": note,
+    }
+    result.update(_sequence_gap_summary(rows))
+    if extra:
+        result.update(extra)
+    return result
+
+
 def collect_events(runtime, *, device_ids: list[str] | None = None,
                    start: str | None = None, end: str | None = None,
                    severity: str | None = None,
@@ -2926,6 +3832,8 @@ def collect_events(runtime, *, device_ids: list[str] | None = None,
     events_by_id: dict[str, dict[str, Any]] = {}
     persisted_ids: set[str] = set()
     persisted_count = 0
+    persisted_range = {"oldest": None, "newest": None, "count": 0}
+    store_error = None
     truncated = False
     service = getattr(runtime, "system_log", None)
     store_path = getattr(service, "path", None)
@@ -2946,14 +3854,16 @@ def collect_events(runtime, *, device_ids: list[str] | None = None,
                     **filter_kwargs, limit=MAX_SCAN_EVENTS,
                     order="asc" if not descending else "desc")
                 persisted_count = store.count_events(**filter_kwargs)
+                persisted_range = store.range()
                 truncated = truncated or persisted_truncated
                 for event in persisted:
                     persisted_ids.add(event["event_id"])
                     events_by_id[event["event_id"]] = event
             finally:
                 store.close()
-        except (sqlite3.Error, OSError):
+        except (sqlite3.Error, OSError) as exc:
             truncated = True
+            store_error = redact_text(f"{type(exc).__name__}: {exc}")
     audit_events = _load_audit_events(runtime, selected_devices, start, end)
     for event in audit_events:
         if event["event_id"] not in persisted_ids:
@@ -2964,6 +3874,131 @@ def collect_events(runtime, *, device_ids: list[str] | None = None,
     for event in derived:
         if event["event_id"] not in persisted_ids:
             events_by_id.setdefault(event["event_id"], event)
+    remote_events: list[dict[str, Any]] = []
+    remote_statuses: list[dict[str, Any]] = []
+    if service is not None and hasattr(service, "remote_events"):
+        try:
+            remote_events, remote_statuses = service.remote_events(runtime)
+        except Exception as exc:
+            remote_statuses = [_remote_source_status(
+                "remote_sources", "Retained remote sources",
+                status="unavailable", available=False, rows=[],
+                error=f"{type(exc).__name__}: {exc}",
+                note="Retained remote event history could not be retrieved.")]
+    for event in remote_events:
+        if event["event_id"] not in persisted_ids:
+            events_by_id.setdefault(event["event_id"], event)
+    source_statuses: list[dict[str, Any]] = []
+    audit_path = _audit_path(runtime)
+    source_statuses.append({
+        "source": "operational_store",
+        "label": "Viewer operational System Log store",
+        "status": "available" if store_error is None else "unavailable",
+        "available": store_error is None,
+        "event_count": persisted_count,
+        "oldest_occurrence_utc": persisted_range.get("oldest"),
+        "newest_occurrence_utc": persisted_range.get("newest"),
+        "last_attempt_utc": _now_iso(),
+        "error": store_error,
+        "note": "Bounded retained Viewer operational events; no measurement logging.",
+    })
+    source_statuses.append({
+        "source": "audit_chains",
+        "label": "Hash-chained control / physical command audit",
+        "status": "available" if audit_path.is_file() else "not_configured",
+        "available": audit_path.is_file(),
+        "event_count": len(audit_events),
+        "last_attempt_utc": _now_iso(),
+        "error": None,
+        "note": "Immutable command/physical audit projected read-only at query time.",
+    })
+    source_statuses.append({
+        "source": "gateway_command_audit",
+        "label": "Gateway communication / command audit",
+        "status": "available" if audit_path.is_file() else "not_configured",
+        "available": audit_path.is_file(),
+        "event_count": len(audit_events),
+        "last_attempt_utc": _now_iso(),
+        "error": None,
+        "note": ("Hash-chained control/physical command audit and Viewer-observed "
+                 "gateway/serial/SSH communication events are integrated; separate "
+                 "gateway process internal logs are not streamed."),
+    })
+    source_statuses.append({
+        "source": "viewer",
+        "label": "Viewer application and API",
+        "status": "available" if store_error is None else "unavailable",
+        "available": store_error is None,
+        "event_count": sum(1 for event in events_by_id.values()
+                           if event.get("source") == "Viewer"),
+        "last_attempt_utc": _now_iso(),
+        "error": store_error,
+        "note": "Viewer lifecycle/API failures and application events.",
+    })
+    source_statuses.append({
+        "source": "observed_evidence",
+        "label": "Existing measurement / auxiliary evidence",
+        "status": "available",
+        "available": True,
+        "event_count": len(derived),
+        "truncated_by_limit": bool(derived_truncated),
+        "last_attempt_utc": _now_iso(),
+        "error": None,
+        "note": "Derived transitions from existing persisted evidence only.",
+    })
+    source_statuses.append({
+        "source": "gateway_internal_log",
+        "label": "Gateway process internal log",
+        "status": "limited_history",
+        "available": False,
+        "event_count": 0,
+        "last_attempt_utc": _now_iso(),
+        "error": None,
+        "note": ("Separate gateway process internal logs are not streamed; "
+                 "gateway communication effects and the hash-chained command "
+                 "audit are integrated instead."),
+    })
+    source_statuses.extend(remote_statuses)
+    history_gaps: list[dict[str, Any]] = []
+    for status in source_statuses:
+        source_key = status.get("source")
+        label = status.get("label") or source_key
+        if status.get("status") == "unavailable":
+            history_gaps.append({
+                "source": source_key, "label": label, "severity": "warning",
+                "kind": "unavailable_history",
+                "message": status.get("error") or status.get("note") or
+                "History unavailable",
+            })
+        if status.get("truncated_by_limit"):
+            history_gaps.append({
+                "source": source_key, "label": label, "severity": "warning",
+                "kind": "bounded_retention_gap",
+                "message": (f"Retained remote endpoint reached its bounded "
+                            f"{status.get('bounded_limit')} event read; older "
+                            "retained events require narrower/time-filtered "
+                            "retrieval or prepared pagination."),
+            })
+        if status.get("sequence_gaps"):
+            history_gaps.append({
+                "source": source_key, "label": label, "severity": "warning",
+                "kind": "sequence_gap",
+                "message": (f"Retained event sequence gaps: "
+                            f"{len(status.get('sequence_gaps'))} gap(s)"),
+            })
+        if status.get("pruned_before_retained"):
+            history_gaps.append({
+                "source": source_key, "label": label, "severity": "info",
+                "kind": "earlier_history_retention",
+                "message": (f"Retained event log begins at sequence "
+                            f"{status.get('oldest_sequence')}; earlier events were rotated/pruned."),
+            })
+        if status.get("status") == "limited_history":
+            history_gaps.append({
+                "source": source_key, "label": label, "severity": "info",
+                "kind": "limited_history",
+                "message": status.get("note") or "Source provides limited history",
+            })
 
     start_ts = parse_timestamp(start) if start else None
     end_ts = parse_timestamp(end) if end else None
@@ -3054,6 +4089,8 @@ def collect_events(runtime, *, device_ids: list[str] | None = None,
         "has_more": start_index + len(page_events) < total,
         "has_previous": page_value > 1,
         "history_truncated": truncated,
+        "source_status": source_statuses,
+        "history_gaps": history_gaps,
         "facets": {
             "category_labels": CATEGORY_LABELS,
             "provenance_labels": PROVENANCE_LABELS,
@@ -3189,6 +4226,244 @@ class SystemLogService:
         self._stale_since: dict[str, float] = {}
         self._stale_reported: dict[str, bool] = {}
         self._last_success: dict[str, float] = {}
+        self._remote_cache: dict[str, dict[str, Any]] = {}
+        self._remote_received: OrderedDict[str, str] = OrderedDict()
+        self._remote_published: OrderedDict[str, None] = OrderedDict()
+        self._remote_last_poll_mono: float | None = None
+
+    # ---- retained remote event projection (RAM-only, no duplicate store) --
+    def _remote_received_at(self, event_id: str) -> str:
+        with self._lock:
+            existing = self._remote_received.get(event_id)
+            if existing:
+                return existing
+            now = _now_iso()
+            self._remote_received[event_id] = now
+            while len(self._remote_received) > REMOTE_EVENT_CACHE_MAX_ITEMS:
+                self._remote_received.popitem(last=False)
+            return now
+
+    def _remote_cache_get(self, key: str) -> dict[str, Any] | None:
+        with self._lock:
+            entry = self._remote_cache.get(key)
+        if entry is None:
+            return None
+        ttl = (REMOTE_EVENT_FAILURE_CACHE_TTL_S if entry.get("failure")
+               else REMOTE_EVENT_CACHE_TTL_S)
+        if time.monotonic() - float(entry.get("mono") or 0.0) <= ttl:
+            return entry
+        return None
+
+    def _remote_cache_put(self, key: str, *, rows: list[Mapping[str, Any]],
+                          status: dict[str, Any], failure: bool) -> None:
+        with self._lock:
+            self._remote_cache[key] = {
+                "mono": time.monotonic(), "rows": [dict(row) for row in rows],
+                "status": dict(status), "failure": bool(failure),
+            }
+
+    def _fetch_local_acquisition_remote(
+            self, runtime, device: Any) -> tuple[list[Mapping[str, Any]], dict[str, Any], Any]:
+        key = f"local_acquisition:{getattr(device, 'id', 'unknown')}"
+        cached = self._remote_cache_get(key)
+        if cached is not None:
+            return cached["rows"], cached["status"], device
+        now = _now_iso()
+        interface = _local_snapshot_interface_for_events(device)
+        if interface is None:
+            status = _remote_source_status(
+                "omarchy_local_acquisition",
+                "Omarchy local acquisition / PCU events",
+                status="not_configured", available=False, rows=[],
+                note="No shared_snapshot interface with retained event access is configured.",
+                fetched_at=now,
+                extra={"device_id": getattr(device, "id", None)})
+            return [], status, device
+        token_file = getattr(interface, "token_file", None)
+        if not token_file:
+            status = _remote_source_status(
+                "omarchy_local_acquisition",
+                "Omarchy local acquisition / PCU events",
+                status="unavailable", available=False,
+                error="owner-only snapshot/events token file is not configured",
+                fetched_at=now,
+                extra={"device_id": getattr(device, "id", None)})
+            self._remote_cache_put(key, rows=[], status=status, failure=True)
+            return [], status, device
+        try:
+            from ari_sofar.local_acquisition.client import SnapshotClient
+            client = SnapshotClient(
+                getattr(interface, "address", None) or "127.0.0.1",
+                port=int(getattr(interface, "port", None) or 18082),
+                token_file=token_file,
+                use_tls=bool(getattr(interface, "use_tls", False)),
+                ca_file=getattr(interface, "ca_file", None),
+                network_timeout_s=float(getattr(interface, "network_timeout_s", 4.0) or 4.0))
+            try:
+                payload = client.fetch_events(limit=1000)
+            finally:
+                client.close()
+            rows = [row for row in (payload.get("events") or [])
+                    if isinstance(row, Mapping)]
+            status = _remote_source_status(
+                "omarchy_local_acquisition",
+                "Omarchy local acquisition / PCU events",
+                status="available", available=True, rows=rows,
+                fetched_at=now, bounded_limit=1000,
+                note=("Retained Omarchy local-acquisition EventLog read through the "
+                      "authenticated loopback/SSH-tunnel endpoint; projected at query "
+                      "time without duplicating raw storage."),
+                extra={"device_id": getattr(device, "id", None),
+                       "transport_path": "ssh_forwarded_loopback"})
+            self._remote_cache_put(key, rows=rows, status=status, failure=False)
+            return rows, status, device
+        except Exception as exc:
+            status = _remote_source_status(
+                "omarchy_local_acquisition",
+                "Omarchy local acquisition / PCU events",
+                status="unavailable", available=False, rows=[], error=str(exc),
+                fetched_at=now, note="Retained remote event history is currently unavailable; local persisted evidence remains complete.",
+                extra={"device_id": getattr(device, "id", None),
+                       "transport_path": "ssh_forwarded_loopback"})
+            self._remote_cache_put(key, rows=[], status=status, failure=True)
+            return [], status, device
+
+    def _fetch_ems_controller_remote(
+            self, runtime) -> tuple[list[Mapping[str, Any]], dict[str, Any]]:
+        key = "ems_controller"
+        cached = self._remote_cache_get(key)
+        if cached is not None:
+            return cached["rows"], cached["status"]
+        now = _now_iso()
+        proxy = getattr(runtime, "ems_controller_proxy", None)
+        config = getattr(proxy, "config", None) if proxy is not None else None
+        if proxy is None or not getattr(config, "enabled", False) or \
+                not hasattr(proxy, "events_payload"):
+            status = _remote_source_status(
+                "ems_controller", "Autonomous EMS controller events",
+                status="not_configured", available=False, rows=[],
+                note="EMS controller event proxy is not configured for this Viewer.",
+                fetched_at=now)
+            return [], status
+        try:
+            payload = proxy.events_payload(limit=1000)
+            if not isinstance(payload, Mapping) or payload.get("online") is not True:
+                error = None
+                if isinstance(payload, Mapping):
+                    err = payload.get("error")
+                    error = (err.get("message") if isinstance(err, Mapping)
+                             else str(err or payload.get("error_category") or
+                                      "EMS controller event history unavailable"))
+                status = _remote_source_status(
+                    "ems_controller", "Autonomous EMS controller events",
+                    status="unavailable", available=False, rows=[],
+                    error=error or "EMS controller event history unavailable",
+                    fetched_at=now,
+                    note="Retained controller event history is unavailable while the controller is offline; other sources remain available.")
+                self._remote_cache_put(key, rows=[], status=status, failure=True)
+                return [], status
+            rows = [row for row in (payload.get("events") or [])
+                    if isinstance(row, Mapping)]
+            status = _remote_source_status(
+                "ems_controller", "Autonomous EMS controller events",
+                status="available", available=True, rows=rows,
+                fetched_at=now, bounded_limit=1000,
+                note=("Retained EMS controller EventLog read through the authenticated "
+                      "controller proxy; projected at query time without duplicating raw storage."),
+                extra={"transport_path": "ssh_forwarded_loopback"})
+            self._remote_cache_put(key, rows=rows, status=status, failure=False)
+            return rows, status
+        except Exception as exc:
+            status = _remote_source_status(
+                "ems_controller", "Autonomous EMS controller events",
+                status="unavailable", available=False, rows=[], error=str(exc),
+                fetched_at=now,
+                note="Retained controller event history is currently unavailable; other sources remain available.")
+            self._remote_cache_put(key, rows=[], status=status, failure=True)
+            return [], status
+
+    def remote_events(self, runtime, *, force: bool = False) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        if force:
+            with self._lock:
+                self._remote_cache.clear()
+        projected: list[dict[str, Any]] = []
+        statuses: list[dict[str, Any]] = []
+        devices = list(getattr(runtime.settings, "devices", ()) or ())
+        for device in devices:
+            if getattr(device, "id", None) != "inverter_home":
+                continue
+            rows, status, device_obj = self._fetch_local_acquisition_remote(runtime, device)
+            statuses.append(status)
+            projected.extend(_project_local_acquisition_events(
+                rows, device_obj, received_at=self._remote_received_at))
+        if not any(getattr(d, "id", None) == "inverter_home" for d in devices):
+            statuses.append(_remote_source_status(
+                "omarchy_local_acquisition",
+                "Omarchy local acquisition / PCU events",
+                status="not_configured", available=False, rows=[],
+                note="No ARI device is configured for local-acquisition retained events."))
+        default_device = next((d for d in devices
+                               if getattr(d, "id", None) == "inverter_home"),
+                              devices[0] if devices else None)
+        ems_rows, ems_status = self._fetch_ems_controller_remote(runtime)
+        statuses.append(ems_status)
+        projected.extend(_project_ems_controller_events(
+            ems_rows,
+            device_id=getattr(default_device, "id", None),
+            device_name=getattr(default_device, "name", None),
+            received_at=self._remote_received_at))
+        # PCU acquisition/commissioning is sourced from the retained Omarchy
+        # local-acquisition event log; expose its status explicitly so filters
+        # and gaps remain clear even when no PCU events occurred in the window.
+        local_status = next((st for st in statuses if st["source"] ==
+                             "omarchy_local_acquisition"), None)
+        pcu_count = sum(1 for event in projected if event.get("category") == "pcu")
+        pcu_status = dict(local_status) if local_status is not None else {
+            "source": "pcu_acquisition_commissioning", "label": "PCU acquisition / commissioning",
+            "status": "not_configured", "available": False, "event_count": 0,
+            "oldest_occurrence_utc": None, "newest_occurrence_utc": None,
+            "error": None, "note": "No retained PCU source configured.",
+        }
+        pcu_status["source"] = "pcu_acquisition_commissioning"
+        pcu_status["label"] = "PCU acquisition / commissioning"
+        pcu_status["event_count"] = pcu_count
+        pcu_status["note"] = ("Projected from retained Omarchy local-acquisition "
+                              "events; routine successful PCU selections are not logged.")
+        statuses.append(pcu_status)
+        return _aggregate_projected_events(projected), statuses
+
+    def poll_remote_events(self, runtime, *, force: bool = False) -> list[dict[str, Any]]:
+        """Poll retained remote sources at a bounded cadence and publish new events.
+
+        Events are kept only in RAM between queries; no second event store or
+        measurement log is created.  The browser's bounded HTTP catch-up also
+        retrieves everything that occurred while the workstation was offline.
+        """
+        now_mono = time.monotonic()
+        with self._lock:
+            last = self._remote_last_poll_mono
+            if not force and last is not None and now_mono - last < 5.0:
+                return []
+            self._remote_last_poll_mono = now_mono
+        try:
+            events, _statuses = self.remote_events(runtime)
+        except Exception:
+            return []
+        new_events: list[dict[str, Any]] = []
+        with self._lock:
+            for event in events:
+                event_id = event.get("event_id")
+                if not event_id or event_id in self._remote_published:
+                    continue
+                self._remote_published[event_id] = None
+                new_events.append(event)
+            while len(self._remote_published) > REMOTE_EVENT_CACHE_MAX_ITEMS:
+                self._remote_published.popitem(last=False)
+        subscribers = bool(getattr(runtime, "system_log_subscribers", None))
+        if subscribers and new_events:
+            for event in new_events[-100:]:
+                self.broadcast_derived(event)
+        return new_events
 
     def _recorder_message(self, message: Mapping[str, Any]) -> None:
         kind = message.get("type")
@@ -3363,8 +4638,9 @@ class SystemLogService:
                 tuple(CONFIG_PARAMETER_SPECS)).fetchall()
             for row in config_rows:
                 self._last_config[(row["device_id"], row["parameter_id"])] = \
-                    _extract_aux_value(row["parameter_id"],
-                                       _load_json(row["value_json"], None))
+                    _canonical_config_value(
+                        row["parameter_id"],
+                        _load_json(row["value_json"], None))
             bms_rows = db.execute(
                 """SELECT s.device_id,b.parameter_id,b.block_id,b.outcome,
                           b.raw_words_json,v.value_json
@@ -3499,25 +4775,22 @@ class SystemLogService:
                             and row["value_json"]:
                         value = _load_json(row["value_json"], None)
                         extracted = _extract_aux_value(parameter_id, value)
+                        canonical = _canonical_config_value(parameter_id, value)
                         key = (device_id, parameter_id)
                         previous = self._last_config.get(key)
-                        if previous is not None and extracted != previous:
+                        if previous is not None and canonical != previous:
                             spec = CONFIG_PARAMETER_SPECS[parameter_id]
-                            summary = extracted
-                            if isinstance(extracted, Mapping):
-                                summary = {k: v for k, v in extracted.items()
-                                           if k != "raw_words"}
                             new_events.append(make_event(
                                 event_id=f"observed_config:{device_id}:{parameter_id}:{row['block_id']}",
                                 event_type=spec["event_type"],
                                 message=(f"Observed {spec['label']} changed: "
-                                         f"{previous} → {summary}"),
+                                         f"{previous} → {canonical}"),
                                 category=spec["category"], severity=spec["severity"],
                                 source=spec["source"], provenance=spec["provenance"],
                                 timestamp_utc=observed_at,
                                 observation_timestamp=observed_at,
                                 device_id=device_id, device_name=names.get(device_id),
-                                previous_value=previous, observed_value=extracted,
+                                previous_value=previous, observed_value=canonical,
                                 unit=spec["unit"], register_address=spec["address"],
                                 verification_status="observed_readback",
                                 evidence_reference=f"auxiliary_block:{row['block_id']}",
@@ -3525,10 +4798,12 @@ class SystemLogService:
                                     "parameter_id": parameter_id,
                                     "register_hex": _register_hex(spec["address"]),
                                     "raw_words": _load_json(row["raw_words_json"], []) or [],
+                                    "raw_value_evidence": extracted,
+                                    "comparison_basis": "canonical_decoded_value_ignores_scalar_vs_structured_wrapper",
                                     "snapshot_id": row["snapshot_id"],
                                     "block_id": row["block_id"],
                                 }))
-                        self._last_config[key] = extracted
+                        self._last_config[key] = canonical
                     elif parameter_id in BMS_BLOCK_PARAMETERS or \
                             row["kind"] in ("diagnostics_bms", "diagnostics_battery_limits"):
                         outcome = "success" if row["outcome"] == "success" else "failure"
@@ -3754,6 +5029,10 @@ class SystemLogService:
             pass
         try:
             self._recorder.prune_due()
+        except Exception:
+            pass
+        try:
+            self.poll_remote_events(runtime)
         except Exception:
             pass
 

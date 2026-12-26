@@ -20,6 +20,7 @@ from ari_sofar.control.audit import ControlAuditStore
 from ari_sofar.control.system_log import (
     SystemLogRecorder, SystemLogStore, export_events, make_event,
     normalize_event, normalize_severity, _map_activity_event,
+    classify_transport_failure,
 )
 from ari_sofar.devices import (load_settings, parse_system_log_max_size_mb)
 from ari_sofar.measurements import BlockResult
@@ -746,8 +747,10 @@ def test_system_log_runtime_communication_transitions_aggregation_and_errors(tmp
                 by_type.setdefault(event["event_type"], []).append(event)
             timeout = by_type["communication_timeout"][0]
             assert timeout["severity"] == "WARNING"
-            assert timeout["source"] == "Gateway"
+            assert timeout["source"] == "Serial"
             assert timeout["register_hex"] == "0x0480"
+            assert timeout["metadata"]["failure_layer"] == "serial"
+            assert timeout["metadata"]["transport_path"] == "remote_gateway_serial"
             assert timeout["occurrence_count"] == 2
             assert "repeated 2 times" in timeout["message"]
             restored = by_type["communication_restored"][0]
@@ -1630,3 +1633,454 @@ def test_system_log_websocket_live_events_updates_and_no_device_requests(tmp_pat
         assert db.execute("SELECT count(*) FROM cycles").fetchone()[0] == cycles_before
         assert db.execute(
             "SELECT count(*) FROM measurements").fetchone()[0] == measurements_before
+
+
+def test_system_log_config_comparison_ignores_scalar_structured_wrapper(tmp_path):
+    app, home, lab, production = _service(tmp_path)
+    now = datetime.now(timezone.utc)
+    store = Store(production)
+    try:
+        def structured(value):
+            return {"fields": {"energy_storage_mode": {
+                "parameter_id": "energy_storage_mode", "address": 0x1110,
+                "raw_words": [value], "value": value, "unit": "mode"}}}
+
+        _add_aux(store, home.id, now - timedelta(seconds=40),
+                 "diagnostics_energy_storage_mode", [
+                     ("energy_storage_mode", 0x1110, 1, (3,), structured(3), "success")])
+        # Scalar representation of the same decoded value must not be a change.
+        _add_aux(store, home.id, now - timedelta(seconds=30),
+                 "diagnostics_energy_storage_mode", [
+                     ("energy_storage_mode", 0x1110, 1, (3,), 3, "success")])
+        # Structured representation with same value and raw words again.
+        _add_aux(store, home.id, now - timedelta(seconds=20),
+                 "diagnostics_energy_storage_mode", [
+                     ("energy_storage_mode", 0x1110, 1, (3,), structured(3), "success")])
+        # Genuine decoded change must still notify.
+        _add_aux(store, home.id, now - timedelta(seconds=10),
+                 "diagnostics_energy_storage_mode", [
+                     ("energy_storage_mode", 0x1110, 1, (4,), 4, "success")])
+    finally:
+        store.close()
+
+    async def run():
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            response = await client.get("/api/v1/system-log", params={
+                "page_size": 500,
+                "start": (now - timedelta(minutes=2)).isoformat(),
+                "end": (now + timedelta(seconds=5)).isoformat(),
+            })
+            payload = await response.json()
+            mode_events = [event for event in payload["events"]
+                           if event["event_type"] == "inverter_operating_mode_changed"]
+            genuine = [event for event in mode_events
+                       if event["previous_value"] == 3 and
+                       event["observed_value"] == 4]
+            assert len(genuine) == 1
+            assert not any(event["previous_value"] == 3 and
+                           event["observed_value"] == 3 for event in mode_events)
+            event = genuine[0]
+            assert event["verification_status"] == "observed_readback"
+            assert event["metadata"]["raw_words"] == [4]
+            assert event["metadata"]["raw_value_evidence"] is not None
+            assert event["metadata"]["comparison_basis"] == \
+                "canonical_decoded_value_ignores_scalar_vs_structured_wrapper"
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_system_log_distinguishes_serial_gateway_snapshot_ssh_and_viewer_failures(
+        tmp_path):
+    serial_snapshot = classify_transport_failure(
+        "shared_snapshot", "timeout",
+        "SharedSnapshotTransportError: TransportTimeoutError: Modbus RTU response timeout after 1 s")
+    assert serial_snapshot["source"] == "Serial"
+    assert serial_snapshot["failure_layer"] == "serial"
+    assert serial_snapshot["transport_path"] == "shared_snapshot_to_local_gateway"
+    snapshot_failure = classify_transport_failure(
+        "shared_snapshot", "snapshot_unavailable", "snapshot request timeout: timed out")
+    assert snapshot_failure["source"] == "Snapshot"
+    assert snapshot_failure["failure_layer"] == "snapshot"
+    gateway_via_snapshot = classify_transport_failure(
+        "shared_snapshot", "gateway_unavailable",
+        "SharedSnapshotTransportError: TransportGatewayUnavailableError: Gateway unavailable: BrokenPipeError")
+    assert gateway_via_snapshot["source"] == "Gateway"
+    assert gateway_via_snapshot["failure_layer"] == "gateway"
+    loopback_device = SimpleNamespace(address="127.0.0.1")
+    ssh_failure = classify_transport_failure(
+        "remote_rtu", "connection_lost",
+        "RemoteDisconnected: remote end closed connection", device=loopback_device)
+    assert ssh_failure["source"] == "SSH tunnel"
+    assert ssh_failure["failure_layer"] == "ssh"
+    serial_labor = classify_transport_failure(
+        "remote_rtu", "timeout", "Modbus RTU response timeout after 1 s",
+        device=SimpleNamespace(address="127.0.0.1"))
+    assert serial_labor["source"] == "Serial"
+    assert serial_labor["failure_layer"] == "serial"
+    gateway_labor = classify_transport_failure(
+        "remote_rtu", "gateway_busy", "Gateway busy")
+    assert gateway_labor["source"] == "Gateway"
+    assert gateway_labor["category"] == "gateway_transport"
+
+    app, home, lab, production = _service(tmp_path)
+    runtime = app[RUNTIME]
+    # Inject a failing Viewer route to exercise the Viewer failure middleware.
+    async def viewer_failure_route(_request):
+        raise RuntimeError("synthetic viewer internal failure")
+
+    app.router.add_get("/api/v1/viewer-synthetic-failure", viewer_failure_route)
+
+    async def run():
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            response = await client.get("/api/v1/viewer-synthetic-failure")
+            assert response.status == 500
+            assert runtime.system_log.flush(5.0)
+            payload = await (await client.get("/api/v1/system-log", params={
+                "page_size": 200, "source": "Viewer"})).json()
+            viewer_events = [event for event in payload["events"]
+                             if event["event_type"] == "viewer_request_failed"]
+            assert viewer_events
+            assert viewer_events[0]["source"] == "Viewer"
+            assert viewer_events[0]["category"] == "viewer"
+            assert viewer_events[0]["severity"] == "ERROR"
+            assert "HTTP 500" in viewer_events[0]["message"]
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_system_log_retained_remote_events_dedupe_reception_filters_and_export(
+        tmp_path, monkeypatch):
+    app, home, lab, production = _service(tmp_path)
+    runtime = app[RUNTIME]
+    local_events = [
+        {
+            "sequence": 10, "timestamp": "2026-12-26T08:00:00+00:00",
+            "event": "block_communication_changed", "severity": "warning",
+            "hash": "a" * 64, "prev_hash": "0" * 64,
+            "contract": "ari_sofar_ems_controller_shadow_v1",
+            "service_version": "test",
+            "details": {
+                "device_id": home.id, "block": "pv", "address": 0x0584,
+                "previous_outcome": "success", "outcome": "communication_error",
+                "error_category": "timeout",
+                "error": "Modbus RTU response timeout after 1 s",
+                "generated_at": "2026-12-26T08:00:00+00:00",
+                "response_received_at": "2026-12-26T08:00:00.900000+00:00",
+            },
+        },
+        {
+            "sequence": 11, "timestamp": "2026-12-26T08:00:03+00:00",
+            "event": "block_communication_changed", "severity": "warning",
+            "hash": "b" * 64, "prev_hash": "a" * 64,
+            "details": {
+                "device_id": home.id, "block": "pv", "address": 0x0584,
+                "previous_outcome": "success", "outcome": "communication_error",
+                "error_category": "timeout",
+                "error": "Modbus RTU response timeout after 1 s",
+                "generated_at": "2026-12-26T08:00:03+00:00",
+                "response_received_at": "2026-12-26T08:00:03.900000+00:00",
+            },
+        },
+        {
+            "sequence": 12, "timestamp": "2026-12-26T08:01:00+00:00",
+            "event": "state_or_protection_changed", "severity": "warning",
+            "hash": "c" * 64, "details": {
+                "device_id": home.id, "block": "bms_alarms", "address": 0x9016,
+                "previous_raw_words": [0, 0], "raw_words": [4, 0],
+                "generated_at": "2026-12-26T08:01:00+00:00",
+                "response_received_at": "2026-12-26T08:01:00+00:00",
+            },
+        },
+        {
+            "sequence": 13, "timestamp": "2026-12-26T08:02:00+00:00",
+            "event": "pcu_investigation_queued", "severity": "info",
+            "hash": "d" * 64, "details": {
+                "device_id": home.id, "transaction_id": "synthetic-pcu",
+                "offline": True,
+            },
+        },
+        {
+            "sequence": 14, "timestamp": "2026-12-26T08:03:00+00:00",
+            "event": "ownership_acquired_for_control", "severity": "info",
+            "hash": "e" * 64, "details": {
+                "mode": "autonomous_control",
+                "owner_id": "ems-autonomous:inverter_home:1",
+                "reason": "autonomous supervision lease renewal",
+            },
+        },
+        {
+            "sequence": 15, "timestamp": "2026-12-26T08:03:10+00:00",
+            "event": "ownership_acquired_for_control", "severity": "info",
+            "hash": "f" * 64, "details": {
+                "mode": "autonomous_control",
+                "owner_id": "ems-autonomous:inverter_home:1",
+                "reason": "autonomous supervision lease renewal",
+            },
+        },
+        {
+            "sequence": 16, "timestamp": "2026-12-26T08:04:00+00:00",
+            "event": "pcu_commissioning_run", "severity": "info",
+            "hash": "1" * 64, "details": {
+                "device_id": home.id, "operation": "run", "outcome": "success",
+                "ok": True, "restoration_verified": True,
+            },
+        },
+    ]
+    ems_events = [
+        {
+            "sequence": 5, "timestamp": "2026-12-26T07:59:00+00:00",
+            "event": "communication_lost", "severity": "warning",
+            "hash": "2" * 64, "details": {
+                "device_id": home.id, "category": "snapshot_unavailable",
+                "message": "snapshot unavailable: Connection refused",
+                "consecutive_failures": 1,
+            },
+        },
+        {
+            "sequence": 6, "timestamp": "2026-12-26T08:04:30+00:00",
+            "event": "desired_configuration_updated", "severity": "info",
+            "hash": "3" * 64, "details": {
+                "device_id": home.id, "previous": {"gdes_w": 0, "blo_w": 100, "bup_w": 400},
+                "desired": {"gdes_w": 50, "blo_w": 100, "bup_w": 400},
+                "message": "Shadow desired reference updated: shadow-only, no inverter writes",
+            },
+        },
+    ]
+
+    class FakeSnapshotClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def fetch_events(self, *, limit=1000, **_kwargs):
+            assert limit == 1000
+            return {"contract": "ari_sofar_local_acquisition_snapshot_v1",
+                    "read_only": True, "events": local_events}
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr("ari_sofar.local_acquisition.client.SnapshotClient",
+                        FakeSnapshotClient)
+    monkeypatch.setattr(system_log, "_local_snapshot_interface_for_events",
+                        lambda _device: SimpleNamespace(token_file="/synthetic/token",
+                                                        address="127.0.0.1",
+                                                        port=18082, use_tls=False,
+                                                        ca_file=None,
+                                                        network_timeout_s=1.0))
+
+    class FakeEmsProxy:
+        config = SimpleNamespace(enabled=True)
+
+        def events_payload(self, *, limit=1000):
+            assert limit == 1000
+            return {"online": True, "events": ems_events, "count": len(ems_events)}
+
+    runtime.ems_controller_proxy = FakeEmsProxy()
+
+    async def run():
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            response = await client.get("/api/v1/system-log", params={
+                "start": "2026-12-26T07:00:00Z",
+                "end": "2026-12-26T09:00:00Z",
+                "page_size": 500,
+            })
+            assert response.status == 200
+            payload = await response.json()
+            events = payload["events"]
+            by_type = {}
+            for event in events:
+                by_type.setdefault(event["event_type"], []).append(event)
+
+            timeout = by_type["communication_timeout"][0]
+            assert timeout["event_id"].startswith(
+                "omarchy_local_acquisition:inverter_home:10:")
+            assert timeout["source"] == "Serial"
+            assert timeout["timestamp_utc"].startswith("2026-12-26T08:00:00")
+            assert timeout["observation_timestamp"].startswith(
+                "2026-12-26T08:00:00.900")
+            assert timeout["ingestion_timestamp"] != timeout["timestamp_utc"]
+            assert timeout["occurrence_count"] == 2
+            assert "repeated 2 times" in timeout["message"]
+            assert timeout["metadata"]["failure_layer"] == "serial"
+
+            alarm = by_type["bms_alarm_word_changed"][0]
+            assert alarm["source"] == "BMS"
+            assert alarm["category"] == "battery_bms"
+            assert alarm["observed_value"] == [4, 0]
+            assert alarm["details"]["remote_details"]["raw_words"] == [4, 0]
+
+            pcu_queued = by_type["pcu_investigation_queued"][0]
+            assert pcu_queued["category"] == "pcu"
+            assert pcu_queued["source"] == "PCU acquisition"
+            pcu_commissioning = by_type["pcu_commissioning_run"][0]
+            assert pcu_commissioning["source"] == "PCU commissioning"
+            assert pcu_commissioning["category"] == "pcu"
+
+            renewals = by_type["local_acquisition_lease_renewal"]
+            assert len(renewals) == 1
+            assert renewals[0]["severity"] == "DEBUG"
+            assert renewals[0]["occurrence_count"] == 2
+
+            ems_comm = by_type["ems_controller_communication_lost"][0]
+            assert ems_comm["source"] == "Snapshot"
+            assert ems_comm["category"] == "communication"
+            desired = by_type["ems_controller_desired_configuration_updated"][0]
+            assert desired["source"] == "EMS controller"
+            assert desired["category"] == "control"
+            assert desired["observed_value"]["gdes_w"] == 50
+
+            statuses = {item["source"]: item for item in payload["source_status"]}
+            assert statuses["omarchy_local_acquisition"]["status"] == "available"
+            assert statuses["ems_controller"]["status"] == "available"
+            assert statuses["pcu_acquisition_commissioning"]["event_count"] >= 2
+            assert statuses["gateway_internal_log"]["status"] == "limited_history"
+            assert any(gap["source"] == "gateway_internal_log"
+                       for gap in payload["history_gaps"])
+
+            # Source and device filters work across projected remote sources.
+            filtered = await (await client.get(
+                "/api/v1/system-log",
+                params={"source": "BMS", "start": "2026-12-26T07:00:00Z",
+                        "end": "2026-12-26T09:00:00Z"})).json()
+            assert [event["event_type"] for event in filtered["events"]] == [
+                "bms_alarm_word_changed"]
+            ems_filtered = await (await client.get(
+                "/api/v1/system-log",
+                params={"source": "EMS controller", "start": "2026-12-26T07:00:00Z",
+                        "end": "2026-12-26T09:00:00Z"})).json()
+            assert len(ems_filtered["events"]) == 1
+            # Export includes all available sources (remote + persisted).
+            exported = await client.get("/api/v1/system-log", params={
+                "format": "jsonl", "start": "2026-12-26T07:00:00Z",
+                "end": "2026-12-26T09:00:00Z"})
+            assert exported.status == 200
+            rows = [json.loads(line) for line in
+                    (await exported.text()).splitlines() if line.strip()]
+            exported_sources = {row["source"] for row in rows}
+            assert {"Serial", "BMS", "PCU acquisition", "PCU commissioning",
+                    "Snapshot", "EMS controller"}.issubset(exported_sources)
+            exported_ids = {row["event_id"] for row in rows}
+            assert len(exported_ids) == len(rows)  # dedupe stable IDs
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_system_log_explicitly_reports_unavailable_remote_history_gaps(
+        tmp_path, monkeypatch):
+    app, home, lab, production = _service(tmp_path)
+    runtime = app[RUNTIME]
+
+    class FailingSnapshotClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def fetch_events(self, **_kwargs):
+            raise ConnectionError("synthetic snapshot tunnel unavailable")
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr("ari_sofar.local_acquisition.client.SnapshotClient",
+                        FailingSnapshotClient)
+    monkeypatch.setattr(system_log, "_local_snapshot_interface_for_events",
+                        lambda _device: SimpleNamespace(token_file="/synthetic/token",
+                                                        address="127.0.0.1",
+                                                        port=18082, use_tls=False,
+                                                        ca_file=None,
+                                                        network_timeout_s=1.0))
+
+    class OfflineEmsProxy:
+        config = SimpleNamespace(enabled=True)
+
+        def events_payload(self, *, limit=1000):
+            return {"online": False,
+                    "error": {"category": "timeout",
+                              "message": "synthetic controller offline"},
+                    "events": []}
+
+    runtime.ems_controller_proxy = OfflineEmsProxy()
+    runtime.system_log.record_event(make_event(
+        event_type="local_viewer_event", message="Local Viewer event preserved",
+        category="system", severity="INFO", source="Application"))
+
+    async def run():
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            payload = await (await client.get("/api/v1/system-log",
+                                              params={"page_size": 200})).json()
+            statuses = {item["source"]: item for item in payload["source_status"]}
+            assert statuses["omarchy_local_acquisition"]["status"] == "unavailable"
+            assert "snapshot tunnel unavailable" in (
+                statuses["omarchy_local_acquisition"]["error"] or "")
+            assert statuses["ems_controller"]["status"] == "unavailable"
+            assert "controller offline" in (
+                statuses["ems_controller"]["error"] or "")
+            gaps = payload["history_gaps"]
+            gap_sources = {gap["source"] for gap in gaps
+                           if gap["severity"] == "warning"}
+            assert {"omarchy_local_acquisition", "ems_controller"}.issubset(gap_sources)
+            # Local persisted history remains available and is not fabricated away.
+            assert any(event["event_type"] == "local_viewer_event"
+                       for event in payload["events"])
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_event_log_retained_cursors_and_routine_lease_renewal_suppression(tmp_path):
+    from ari_sofar.ems_controller.events import EventLog
+    from ari_sofar.local_acquisition.ownership import AcquisitionOwnership
+
+    log = EventLog(tmp_path / "events", fsync=False)
+    for index in range(4):
+        log.append("synthetic_event", details={"index": index})
+    assert [row["sequence"] for row in log.read(limit=2)] == [3, 4]
+    assert [row["sequence"] for row in log.read(limit=10, after_sequence=1)] == [2, 3, 4]
+    assert [row["sequence"] for row in log.read(limit=10, before_sequence=3)] == [1, 2]
+    assert [row["sequence"] for row in log.read(limit=2, newest_first=True)] == [4, 3]
+
+    # The local owner suppresses repeated same-lease renewal noise while still
+    # emitting initial ownership acquisition and real handover changes.
+    from test_shared_acquisition import FakeClock, FakeReadTransport
+    from ari_sofar.local_acquisition.owner import LocalAcquisitionOwner
+    from ari_sofar.local_acquisition.config import load_local_acquisition_config
+    from test_shared_acquisition import _write_local_config
+    clock = FakeClock()
+    owner_dir = tmp_path / "owner"
+    owner_dir.mkdir()
+    owner = LocalAcquisitionOwner(
+        load_local_acquisition_config(_write_local_config(owner_dir)),
+        transport=FakeReadTransport(), clock=clock.monotonic,
+        wall_clock=clock.wall)
+    try:
+        owner.acquire_control_ownership(
+            "autonomous_control", "ems-test:1", ttl_s=30.0,
+            reason="initial acquisition")
+        owner.acquire_control_ownership(
+            "autonomous_control", "ems-test:1", ttl_s=30.0,
+            reason="autonomous supervision lease renewal")
+        owner.acquire_control_ownership(
+            "autonomous_control", "ems-test:1", ttl_s=30.0,
+            reason="autonomous supervision lease renewal")
+        rows = owner.event_log.read(limit=50)
+        acquired = [row for row in rows
+                    if row["event"] == "ownership_acquired_for_control"]
+        assert len(acquired) == 1
+        assert acquired[0]["details"]["reason"] == "initial acquisition"
+        owner.release_control_ownership("ems-test:1", "autonomous_control")
+    finally:
+        owner.close()

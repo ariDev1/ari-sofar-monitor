@@ -276,6 +276,33 @@ class SnapshotClient:
                 category="snapshot_invalid_response")
         return parsed
 
+    def fetch_events(self, *, limit: int = 1000,
+                     after_sequence: int | None = None,
+                     before_sequence: int | None = None,
+                     newest_first: bool = False) -> dict[str, Any]:
+        """Read bounded retained remote operational events without device I/O."""
+        params: list[tuple[str, str]] = [("limit", str(int(limit)))]
+        if after_sequence is not None:
+            params.append(("after_sequence", str(int(after_sequence))))
+        if before_sequence is not None:
+            params.append(("before_sequence", str(int(before_sequence))))
+        if newest_first:
+            params.append(("order", "desc"))
+        parsed = self._request("GET", "/v1/events?" + urlencode(params))
+        if parsed.get("contract") != SNAPSHOT_CONTRACT:
+            raise SnapshotClientError(
+                "events response contract mismatch",
+                category="snapshot_invalid_response")
+        if not isinstance(parsed.get("events"), list):
+            raise SnapshotClientError(
+                "events response missing events",
+                category="snapshot_invalid_response")
+        if parsed.get("read_only") is not True:
+            raise SnapshotClientError(
+                "events response does not declare read-only",
+                category="snapshot_invalid_response")
+        return parsed
+
     def sessions(self) -> dict[str, Any]:
         return self._request("GET", "/v1/sessions")
 
