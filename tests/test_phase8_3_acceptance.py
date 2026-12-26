@@ -463,12 +463,7 @@ def test_wp11_accelerated_72h_and_seven_day_profiles(tmp_path):
         _cycle, store = _seed_cycle(database)
         store.close()
         clock = FakeClock(time.time())
-        inserted = {"done": False}
-
         def insert_cycle(epoch):
-            if inserted["done"]:
-                return
-            inserted["done"] = True
             writer = Store(database)
             try:
                 cycle_id, _b, _o = acquire_cycle(
@@ -856,6 +851,112 @@ def test_wp11_acceptance_profile_requires_liveness_and_seven_day_backup(
     assert "backup_manifest_required_for_7d_acceptance" in failures
     assert any(item.startswith("recovery_validation_not_configured")
                for item in failures)
+
+
+def test_wp11_trailing_acquisition_silence_fails_acceptance(tmp_path):
+    database = tmp_path / "trailing.sqlite"
+    start = time.time()
+    clock = FakeClock(start)
+    preseed = Store(database)
+    c1, _b, _o = acquire_cycle(
+        DEVICE, GoodTransport(), CATALOGUE, preseed)
+    preseed.db.execute(
+        "UPDATE cycles SET started_at=?,completed_at=? WHERE cycle_id=?",
+        (_iso(start), _iso(start + 0.1), c1))
+    preseed.db.commit()
+    preseed.close()
+    inserted = {"done": False}
+
+    def insert_early_cycle(epoch):
+        if inserted["done"]:
+            return
+        inserted["done"] = True
+        writer = Store(database)
+        try:
+            cycle_id, _b, _o = acquire_cycle(
+                DEVICE, GoodTransport(), CATALOGUE, writer)
+            writer.db.execute(
+                "UPDATE cycles SET started_at=?,completed_at=? "
+                "WHERE cycle_id=?",
+                (_iso(epoch), _iso(epoch + 0.1), cycle_id))
+            writer.db.commit()
+        finally:
+            writer.close()
+
+    clock.on_sleep = insert_early_cycle
+    with fake_service() as (base_url, _requests):
+        summary = run_observation(
+            ObservationOptions(
+                base_url=base_url,
+                run_dir=tmp_path / "run-trailing",
+                duration_seconds=100.0,
+                interval_seconds=10.0,
+                profile="custom",
+                databases=(database,),
+                thresholds=_thresholds(
+                    interval_s=10.0,
+                    max_collector_gap_s=30.0,
+                    max_cycle_gap_s=15.0),
+                validate_recovery=False),
+            clock=clock, sleep=clock.sleep)
+    assert summary["ok"] is False
+    assert any(item.startswith("unexplained_measurement_gaps")
+               for item in summary["failures"])
+    assert any(
+        gap.get("trailing") is True and
+        gap.get("classification") == "unexplained"
+        for gap in summary["measurement"]["gaps"])
+
+
+def test_wp11_mid_run_monitoring_metric_disappearance_fails(
+        tmp_path, monkeypatch):
+    database = tmp_path / "monitoring.sqlite"
+    _cycle, store = _seed_cycle(database)
+    store.close()
+    retention_state = tmp_path / "retention-state.json"
+    retention_state.write_text(json.dumps({
+        "last_success_at": _iso(time.time()),
+        "consecutive_failures": 0,
+        "backlog": False,
+        "last_error": None,
+    }))
+    retention_state.chmod(0o600)
+    clock = FakeClock(time.time())
+    original_metrics = acceptance_module._filesystem_metrics
+    fs_calls = {"count": 0}
+
+    def disappear_after_first(path):
+        fs_calls["count"] += 1
+        if fs_calls["count"] > 1:
+            return None
+        return original_metrics(path)
+
+    def delete_retention_after_first_sleep(_epoch):
+        if retention_state.exists():
+            retention_state.unlink()
+
+    monkeypatch.setattr(
+        acceptance_module, "_filesystem_metrics", disappear_after_first)
+    clock.on_sleep = delete_retention_after_first_sleep
+    with fake_service() as (base_url, _requests):
+        summary = run_observation(
+            ObservationOptions(
+                base_url=base_url,
+                run_dir=tmp_path / "run-monitoring-gap",
+                duration_seconds=0.3,
+                interval_seconds=0.1,
+                profile="custom",
+                databases=(database,),
+                thresholds=_thresholds(
+                    interval_s=0.1, max_collector_gap_s=5.0),
+                retention_state=retention_state,
+                validate_recovery=False),
+            clock=clock, sleep=clock.sleep)
+    assert summary["ok"] is False
+    assert any(item.startswith("monitoring_metrics_missing_samples")
+               for item in summary["failures"])
+    assert any(item.startswith("retention_state_missing_samples")
+               for item in summary["failures"])
 
 
 # ---------------------------------------------------------------------------

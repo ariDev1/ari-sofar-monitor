@@ -98,6 +98,7 @@ DEFAULT_THRESHOLDS: dict[str, Any] = {
     "max_database_growth_bytes": 0,
     "max_retention_failure_samples": 0,
     "max_retention_success_age_s": None,
+    "max_monitoring_missing_samples": 0,
     "require_recovery_validation": True,
     "require_measurement_database": True,
     "require_enabled_device": True,
@@ -226,7 +227,7 @@ def load_thresholds(path: str | Path | None = None,
             "max_storage_errors", "max_measurement_db_errors",
             "max_thread_growth", "max_fd_growth", "min_free_bytes",
             "max_wal_bytes", "max_database_growth_bytes",
-            "max_retention_failure_samples"):
+            "max_retention_failure_samples", "max_monitoring_missing_samples"):
         value = thresholds.get(key)
         if isinstance(value, bool) or not isinstance(value, int) or value < 0:
             raise AcceptanceError(f"Threshold {key} must be a non-negative integer")
@@ -1542,7 +1543,10 @@ def run_observation(
     using_custom_clock = clock is not time.time
     if using_custom_clock:
         time.time = clock  # type: ignore[assignment]
-    end_tolerance = max(1e-6, abs(end_epoch) * 1e-12)
+    end_tolerance = max(1e-6, min(
+        abs(end_epoch) * 1e-10,
+        float(options.interval_seconds) * 1e-4,
+    ))
     try:
         completed = bool(
             samples and isinstance(samples[-1].get("epoch"), (int, float)) and
@@ -2025,6 +2029,59 @@ def evaluate_run(
                 f"external:{cause}" if cause else "unexplained")
             if cause is None:
                 measurement["db_errors"].append(record)
+    # Detect trailing acquisition silence: the gap analyzer only sees cycles
+    # that exist, so compare each device's latest cycle against observation end.
+    latest_device_states: dict[str, dict[str, Any]] = {}
+    for sample in samples:
+        sample_measurement = sample.get("measurement")
+        if not isinstance(sample_measurement, Mapping):
+            continue
+        databases = sample_measurement.get("databases")
+        if not isinstance(databases, Mapping):
+            continue
+        for report in databases.values():
+            if not isinstance(report, Mapping):
+                continue
+            cursor = report.get("cursor")
+            devices = cursor.get("devices") if isinstance(cursor, Mapping) else None
+            if not isinstance(devices, Mapping):
+                continue
+            for device_id, state in devices.items():
+                if isinstance(state, Mapping) and isinstance(
+                        state.get("started_epoch"), (int, float)):
+                    latest_device_states[str(device_id)] = dict(state)
+    trailing_reference = pre.get("planned_end_epoch")
+    if not isinstance(trailing_reference, (int, float)):
+        trailing_reference = last_epoch
+    for device_id, state in latest_device_states.items():
+        if not isinstance(trailing_reference, (int, float)):
+            continue
+        previous_epoch = float(state.get("started_epoch"))
+        trailing_gap_s = float(trailing_reference) - previous_epoch
+        if trailing_gap_s <= float(thresholds["max_cycle_gap_s"]):
+            continue
+        outcome = state.get("outcome")
+        classified = (
+            "recorded_communication_failure"
+            if str(outcome or "") != "success" else "unexplained")
+        gap = {
+            "device_id": device_id,
+            "previous_started_at": state.get("started_at"),
+            "current_started_at": None,
+            "previous_epoch": previous_epoch,
+            "current_epoch": float(trailing_reference),
+            "gap_s": round(trailing_gap_s, 3),
+            "previous_outcome": outcome,
+            "current_outcome": "observation_end",
+            "classification": classified,
+            "trailing": True,
+        }
+        if classified == "unexplained":
+            cause = _annotation_for_range(
+                previous_epoch, float(trailing_reference), annotation_items)
+            if cause:
+                gap["classification"] = f"external:{cause}"
+        measurement["gaps"].append(gap)
     unexplained_gaps = [
         gap for gap in measurement["gaps"]
         if gap.get("classification") == "unexplained"]
@@ -2109,23 +2166,44 @@ def evaluate_run(
     retention_failures = []
     retention_age_failures = []
     retention_observed_samples = 0
+    retention_missing_samples = 0
+    monitoring_missing_samples: list[dict[str, Any]] = []
     retention_state_configured = bool(pre.get("retention_state"))
     retention_age_limit = thresholds.get("max_retention_success_age_s")
+    expected_watch_paths = [str(path) for path in pre.get("watch_paths") or []]
+    expected_databases = [str(path) for path in pre.get("databases") or []]
     for sample in samples:
         resources = sample.get("resources")
         if not isinstance(resources, Mapping):
-            continue
+            resources = {}
         process = resources.get("process")
         if isinstance(process, Mapping):
             process_samples.append({
                 "epoch": sample.get("epoch"), **dict(process)})
+        sample_fs_paths: set[str] = set()
         for item in resources.get("filesystems") or ():
             if isinstance(item, Mapping) and item.get("path"):
+                sample_fs_paths.add(str(item["path"]))
                 fs_samples.setdefault(str(item["path"]), []).append(dict(item))
+        sample_db_paths: set[str] = set()
         for item in resources.get("databases") or ():
             if isinstance(item, Mapping) and item.get("path"):
+                sample_db_paths.add(str(item["path"]))
                 db_samples.setdefault(str(item["path"]), []).append(dict(item))
+        missing_paths = (
+            [path for path in expected_watch_paths
+             if path not in sample_fs_paths] +
+            [path for path in expected_databases
+             if path not in sample_db_paths])
+        if missing_paths:
+            monitoring_missing_samples.append({
+                "timestamp": sample.get("timestamp"),
+                "missing_paths": missing_paths,
+            })
         retention = resources.get("retention")
+        if retention_state_configured and not (
+                isinstance(retention, Mapping) and retention.get("exists")):
+            retention_missing_samples += 1
         if isinstance(retention, Mapping) and retention.get("exists"):
             retention_observed_samples += 1
             if retention.get("error") or retention.get("last_error") or \
@@ -2225,10 +2303,18 @@ def evaluate_run(
                 failures.append(
                     f"fd_growth_exceeds_threshold:{max_fd_growth}>"
                     f"{thresholds['max_fd_growth']}")
-    configured_watch_paths = [str(path) for path in pre.get("watch_paths") or []]
-    for expected_path in configured_watch_paths:
+    if len(monitoring_missing_samples) > int(
+            thresholds["max_monitoring_missing_samples"]):
+        failures.append(
+            f"monitoring_metrics_missing_samples:"
+            f"{len(monitoring_missing_samples)}>"
+            f"{thresholds['max_monitoring_missing_samples']}")
+    for expected_path in expected_watch_paths:
         if expected_path not in fs_samples:
-            failures.append(f"filesystem_metrics_missing:{expected_path}")
+            if not any(
+                    expected_path in item.get("missing_paths", [])
+                    for item in monitoring_missing_samples):
+                failures.append(f"filesystem_metrics_missing:{expected_path}")
     filesystem_summary = {}
     min_reserve_violations = 0
     for path, items in sorted(fs_samples.items()):
@@ -2252,10 +2338,13 @@ def evaluate_run(
             failures.append(
                 f"disk_reserve_below_required:{path}:{minimum_free}<{reserve}")
     resource_summary["filesystems"] = filesystem_summary
-    for expected_database in pre.get("databases") or []:
-        if str(expected_database) not in db_samples:
-            failures.append(
-                f"database_metrics_missing:{expected_database}")
+    for expected_database in expected_databases:
+        if expected_database not in db_samples:
+            if not any(
+                    expected_database in item.get("missing_paths", [])
+                    for item in monitoring_missing_samples):
+                failures.append(
+                    f"database_metrics_missing:{expected_database}")
     database_summary = {}
     for path, items in sorted(db_samples.items()):
         sizes = [int(item.get("bytes") or 0) for item in items]
@@ -2287,8 +2376,16 @@ def evaluate_run(
     resource_summary["retention_failures"] = retention_failures[:100]
     resource_summary["retention_age_failures"] = retention_age_failures[:100]
     resource_summary["retention_observed_samples"] = retention_observed_samples
+    resource_summary["retention_missing_samples"] = retention_missing_samples
+    resource_summary["monitoring_missing_samples"] = (
+        monitoring_missing_samples[:100])
     if retention_state_configured and retention_observed_samples == 0:
         failures.append("retention_state_missing")
+    elif retention_missing_samples > int(
+            thresholds["max_monitoring_missing_samples"]):
+        failures.append(
+            f"retention_state_missing_samples:{retention_missing_samples}>"
+            f"{thresholds['max_monitoring_missing_samples']}")
     if len(retention_failures) > int(
             thresholds["max_retention_failure_samples"]):
         failures.append(
