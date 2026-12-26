@@ -28,8 +28,9 @@ Latencies used were actual observed Stage 1 snapshot/evidence transactions
 and the Stage 2 observed selector FC16 write/readback 131.305 ms. The
 simulation emulated the production owner loop's 1 s deadline/overrun rebase.
 
-Two-hour replay (`7200 s`, **7,201 cycles**) result preserved under
-`.private-evidence/pcu-dual-production-timing-20261226/summary-with-jitter.json`:
+Two-hour replay (`7200 s`, **7,202 cycles**) result preserved under
+`.private-evidence/pcu-dual-production-timing-20261226/summary-with-jitter.json`
+(refreshed after the bounded multi-action dwell/budget refinement):
 
 - Control blocks/cycle maximum: **3** (production limit exactly).
 - Essential acquisition failures: **0** across every cycle.
@@ -38,15 +39,20 @@ Two-hour replay (`7200 s`, **7,201 cycles**) result preserved under
   sampled at max 3/cycle); after warm-up, **0 protection failures across all
   7,196 remaining cycles**, including **232 selector-change cycles**, and
   **0 failures during selector 2 dwell**.
-- Selector writes: **232** exact `[2,1]` pairs; final selector **1**;
-  restoration required **false**, verified **true**; PCU 1 successes **231**,
-  PCU 2 successes **116**, failures **0**.
-- Maximum simulated cycle duration / owner lock hold: **0.900961 s**; maximum
-  cumulative estimate **0.782 s**. The owner snapshot API takes the same lock
-  across the cycle, so the modeled maximum snapshot API blocking bound is
-  **0.901 s**, below the 1 s poll interval and 4 s API request timeout. A
-  separate real-thread check with actual latency sleeps measured **0.8079 s**
-  snapshot blocking for a heavy cycle (`snapshot-blocking.json`).
+- Selector writes: **236** exact `[2,1]` pairs; final selector **1**;
+  restoration required **false**, verified **true**; PCU 1 successes **236**,
+  PCU 2 successes **118**, failures **0**; max selector-2 dwell **5.042 s**.
+- Maximum simulated cycle duration / owner lock hold: **0.869059 s**; maximum
+  cumulative estimate **0.876 s**; both below the configured 0.90 s soft
+  budget and 1 s poll interval. The earlier 0.900961 s run exposed an
+  estimator/latency-model tolerance (the replay transport did not feed its
+  simulated latency into the block latency estimator); the owner now records
+  clock-measured latency consistently and uses a conservative 70 ms PCU-read
+  floor and 160 ms selector-write estimate. The owner snapshot API takes the
+  same lock across the cycle, so the modeled maximum snapshot API blocking
+  bound is **0.869 s**, below 4 s API request timeout. A separate real-thread
+  check with actual latency sleeps measured **0.8079 s** snapshot blocking for
+  a heavy cycle (`snapshot-blocking.json`).
 - Focused regression test
   `test_pcu_dual_production_schedule_with_observed_latencies_keeps_priority`
   replays 600 s/601 cycles with these exact production settings and asserts
@@ -58,10 +64,11 @@ Two-hour replay (`7200 s`, **7,201 cycles**) result preserved under
 
 Using the same production replay, actual PCU capture-to-capture spacing was:
 
-- PCU 1: **23.002–39.000 s**, none >65 s.
-- PCU 2: **57.997–69.953 s**, with **13 of 115 intervals >65 s** under normal
-  production scheduling jitter. Therefore the original **65 s** automatic-mode
-  default was too tight for a nominal 60 s PCU 2 cadence when control/protection
+- PCU 1: **24.967–37.036 s**, none >65 s.
+- PCU 2: **58.984–66.031 s**, with **2 of 117 intervals >65 s** under normal
+  production scheduling jitter (the pre-refinement run reached 69.953 s with
+  13 intervals >65 s). Therefore the original **65 s** automatic-mode default
+  was too tight for a nominal 60 s PCU 2 cadence when control/protection
   priority can defer scheduler actions.
 
 Resolution:
@@ -157,8 +164,11 @@ Resolved/verified before live use:
 - production schedule reproduced with max control 3 and observed latencies;
 - essential reads stay first every cycle; protection freshness holds after a
   5.8 s cold-start warm-up, including across every selector change;
-- max snapshot API blocking measured ~0.81 s real / 0.90 s modeled (well below
-  4 s API timeout);
+- max snapshot API blocking measured ~0.81 s real / 0.869 s modeled after the
+  latency-recording refinement (well below 4 s API timeout; the earlier
+  0.900961 s reading was the pre-refinement estimator/latency-model
+  tolerance). The configured 0.90 s cycle budget remains an estimate-based
+  soft gate; essential reads are never dropped to satisfy optional slack;
 - PCU 2 jitter exceeds 65 s -> automatic-mode energy gap default corrected to
   90 s with continuity resets;
 - restore recursion after autonomous lease loss/manual takeover/gateway
@@ -171,9 +181,27 @@ Resolved/verified before live use:
   evidence.
 
 Remaining live risks: manufacturer has no documented repeated-selection rate;
-other Modbus readers can see selector 2 during the ~14 s PCU 2 transaction
+other Modbus readers can see selector 2 during the bounded PCU 2 transaction
 window; cold-start protection requires ~6 s warm-up before enabling; real
 serial gateway/logger behavior under repeated writes is not yet field-tested.
+
+### Post-review refinement (Viewer engineering pass, 2026-12-26)
+
+The owner now advances up to `max_actions_per_cycle` (default 3) bounded PCU
+scheduler steps only within remaining control slots and measured cycle slack.
+While a PCU 2 capture/restoration or selector-recovery transaction is active,
+one bounded control slot is reserved immediately after essential reads so the
+exact 13-step precheck/write/identity/restore sequence cannot be starved by due
+control backlog; protection freshness, essential-first ordering and the max
+3 control-block cap remain verified. In the production observed-latency replay
+maximum selector-2 dwell fell from about 14 s to **5.042 s**; the refreshed
+two-hour production replay measured max cycle **0.869 s** (below the 0.90 s
+soft budget), max control blocks **3**, zero essential or post-warm-up
+protection failures, and exact `[2,1]` selector writes. Automatic
+selector switching remains disabled and undeployed; the Viewer System Log,
+compact Battery PCU comparison table and Battery Energy Balance panel were
+refined separately without any physical writes, selector writes or Omarchy
+service restarts.
 
 ## 7. Exact bounded live commissioning proposal (for separate approval; not executed)
 
@@ -225,7 +253,8 @@ Bounded active trial:
 6. Throughout trial monitor every cycle: essential outcome/freshness,
    protection blocks fresh within max age, controller `active_regulation`,
    autonomous lease renewals, gateway command counters only +2 per PCU 2
-   capture, selector always 1 outside selector-2 dwell (~14 s bounded),
+   capture, selector always 1 outside selector-2 dwell (~5 s observed /
+   <=8 s abort/review threshold after refinement),
    snapshot API blocking/health, PCU capture spacing <90 s, energy counters
    only increment from valid captures.
 

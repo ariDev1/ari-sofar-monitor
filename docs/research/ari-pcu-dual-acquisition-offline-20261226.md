@@ -124,7 +124,8 @@ Focused tests (`tests/test_pcu_dual_acquisition.py`) cover:
 * both module captures, serial identity verification, exact `[2,1]` write
   pattern, restoration, independent energy counters and essential reads first;
 * actual-sample energy integration, repeated cached snapshots adding zero,
-  invalid-sample continuity break and 60 s vs 65 s / 120 s gap behavior;
+  invalid-sample continuity break and 60 s vs 90 s / 120 s gap behavior
+  (the original 24 h fixture used the earlier 65 s threshold);
 * selector mismatch and electrical-read failure after target selection with
   restore-once verification;
 * module disappearance stopping writes and recovering after bounded backoff;
@@ -150,5 +151,5 @@ Summary:
 - Typical capture cadence: PCU 1 **30.0 s**, PCU 2 **60.0 s** (observed PCU 1 unique spacings sample `[17.0, 30.0, 40.0, 120.0, 243.0]`, PCU 2 `[36.0, 60.0, 61.0, 129.0, 132.0, 240.0, 242.0]`; fault/backoff windows excluded from typical mode).
 - Injected faults: selector mismatch at 06:00 (**True**), electrical-read failure after selection at 10:00 (**True**), population/module disappearance window `[[14400.0, 14580.0]]`, PCU communication failure window `[[28800.0, 28890.0]]`.
 - Protection/essential priority: **288** sampled freshness checks, **0** failures; max control blocks/cycle **17** in this fixture because the test helper's default `max_control_blocks_per_cycle=20` was inherited; production is configured for **3**, and the final review corrects/replays production with max 3 and observed latencies (link below). The fixture's fake transport executes in zero time, so measured cycle duration was **0.0 s** and the elapsed-time budget gate was not exercised with physical latencies; the final review did exercise that gate.
-- Energy counters after 24 h: PCU 1 charge/net **2389.083 / 2389.083 Wh**, PCU 2 charge/net **4755.389 / 4755.389 Wh** (independent actual-sample trapezoidal integration, 65 s maximum gap, invalid captures break continuity).
+- Energy counters after 24 h: PCU 1 charge/net **2389.083 / 2389.083 Wh**, PCU 2 charge/net **4755.389 / 4755.389 Wh** (independent actual-sample trapezoidal integration; this historical fixture used the earlier 65 s maximum gap, later corrected to 90 s for automatic mode after production-jitter review; invalid captures break continuity).
 - Resource use (measured process): wall **372.246 s**, user CPU **344.784 s**, system CPU **85.001 s**, max RSS **153484 KiB** for **881165** synthetic owner transport calls and **2868** selector authority writes.

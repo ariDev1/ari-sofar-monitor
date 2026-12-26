@@ -8,7 +8,7 @@ reads plus on-demand read-only diagnostic reads.  No register writes exist.
 from __future__ import annotations
 
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 import threading
 import time
@@ -36,7 +36,9 @@ from .plan import (
 from .pcu_investigation import (
     PcuInvestigationError, PcuInvestigationTransaction,
 )
-from .pcu_dual import PCU_DUAL_CONTRACT, PcuDualScheduler
+from .pcu_dual import (
+    PCU_DUAL_CONTRACT, PCU_DUAL_SELECTOR_WRITE_ESTIMATE_S, PcuDualScheduler,
+)
 
 STATE_SCHEMA = "ari_sofar_local_acquisition_state_v1"
 MAX_PENDING_READS = 32
@@ -420,6 +422,7 @@ class LocalAcquisitionOwner:
 
     def _read_spec(self, spec: LocalBlockSpec, sequence: int,
                    now_mono: float) -> BlockResult:
+        started_clock = self.clock()
         try:
             result = _read_block(self._device, self.transport, spec.name,
                                  spec.address, spec.count)
@@ -431,6 +434,9 @@ class LocalAcquisitionOwner:
                 error_category=("coordination_error"
                                 if isinstance(exc, ChannelLockError)
                                 else "communication_error"))
+        measured_ms = max(0.0, (self.clock() - started_clock) * 1000.0)
+        if result.latency_ms is not None and measured_ms > result.latency_ms:
+            result = replace(result, latency_ms=round(measured_ms, 3))
         self._record_result(spec, result, sequence, now_mono)
         self._last_attempt_mono[spec.name] = now_mono
         return result
@@ -657,6 +663,69 @@ class LocalAcquisitionOwner:
                     break
 
             # Optional state/DC bus and control blocks in measured budget slack.
+            max_control = self.config.max_control_blocks_per_cycle
+            max_dual_actions = max(1, int(
+                self.config.pcu_dual.max_actions_per_cycle))
+            dual_actions_run = 0
+
+            def advance_dual_actions(limit: int) -> None:
+                nonlocal reads, control_reads, estimated_total, \
+                    connection_lost, yielded, dual_actions_run
+                if connection_lost or yielded or self._pcu_dual is None or \
+                        self._pcu_investigation is not None:
+                    return
+                for _ in range(max(0, int(limit))):
+                    if connection_lost or yielded or \
+                            dual_actions_run >= max_dual_actions:
+                        break
+                    if not self.ownership.allows_local_acquisition(
+                            self.config.owner_id):
+                        yielded = True
+                        break
+                    action = self._pcu_dual.next_action(self.clock())
+                    if action is None:
+                        break
+                    if action["operation"] == "fc03_read":
+                        # PCU identity/population reads are not in the fixed
+                        # block spec map; keep a conservative measured floor.
+                        step_estimate = max(
+                            0.070,
+                            self._timing.estimate_range(
+                                action["address"], action["quantity"],
+                                self.clock()))
+                    else:
+                        step_estimate = max(
+                            PCU_DUAL_SELECTOR_WRITE_ESTIMATE_S,
+                            self._timing.estimate_range(
+                                0x6044, 1, self.clock()))
+                    elapsed = self.clock() - now_mono
+                    if control_reads >= max_control or \
+                            elapsed + step_estimate + \
+                            self.config.on_demand_margin_s > \
+                            self.config.cycle_budget_s:
+                        break
+                    estimated_total += step_estimate
+                    control_reads += 1
+                    dual_actions_run += 1
+                    self._execute_pcu_dual_action(action, sequence)
+                    reads += 1
+                    self._drain_pcu_dual_energy_events()
+                    if self._pcu_dual.blocked_reason is not None:
+                        break
+
+            # While a PCU 2 capture/restoration or selector-recovery
+            # transaction is active, reserve one bounded control slot and run
+            # one scheduler step immediately after essential acquisition so
+            # the selector-2 exposure window cannot be starved by due control
+            # backlog.  Essential reads still run first, protection/control
+            # blocks retain the remaining control slots and cycle budget, and
+            # the exact precheck/write/identity/restore sequence is unchanged.
+            if self._pcu_dual is not None and \
+                    self._pcu_investigation is None and \
+                    max_control >= 2 and \
+                    self._pcu_dual.selector_transaction_active:
+                advance_dual_actions(1)
+
             now = self.clock()
             candidates: list[tuple[float, int, LocalBlockSpec | None]] = []
             if not yielded:
@@ -678,7 +747,6 @@ class LocalAcquisitionOwner:
                     candidates.append((pcu_due,
                                        ALL_SPECS.index(PCU_SPECS_ORDER[0]), None))
                 candidates.sort(key=lambda item: (item[0], item[1]))
-            max_control = self.config.max_control_blocks_per_cycle
             for _due_at, _order, spec in candidates:
                 if connection_lost or control_reads >= max_control or yielded:
                     break
@@ -726,30 +794,10 @@ class LocalAcquisitionOwner:
                 if result.error_category == "connection_lost":
                     connection_lost = True
 
-            # Optional automatic dual-PCU scheduler advances at most one action
-            # per cycle after essential + due protection/control reads, only
-            # in cycle slack and only with the exclusive owner transport and a
-            # dedicated injected selector authority.  Disabled by default.
-            if not connection_lost and not yielded and \
-                    self._pcu_dual is not None and \
-                    self._pcu_investigation is None:
-                action = self._pcu_dual.next_action(self.clock())
-                if action is not None:
-                    if action["operation"] == "fc03_read":
-                        step_estimate = self._timing.estimate_range(
-                            action["address"], action["quantity"], self.clock())
-                    else:
-                        step_estimate = 0.080
-                    elapsed = self.clock() - now_mono
-                    if control_reads < max_control and \
-                            elapsed + step_estimate + \
-                            self.config.on_demand_margin_s <= \
-                            self.config.cycle_budget_s:
-                        estimated_total += step_estimate
-                        control_reads += 1
-                        self._execute_pcu_dual_action(action, sequence)
-                        reads += 1
-                        self._drain_pcu_dual_energy_events()
+            # Remaining bounded automatic dual-PCU actions share any residual
+            # control slots and measured cycle slack after essential and due
+            # protection/control work.
+            advance_dual_actions(max_dual_actions - dual_actions_run)
 
             # An offline one-shot PCU investigation is advanced by at most one
             # step per cycle, only after essential + due protection/control

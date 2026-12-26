@@ -166,6 +166,7 @@ class LocalPcuDualConfig:
     energy_max_gap_s: float = 90.0
     max_consecutive_failures: int = 3
     max_backoff_s: float = 300.0
+    max_actions_per_cycle: int = 3
     journal_file: str = (
         "~/.local/state/ari-sofar-local-acquisition/"
         "pcu-dual-restoration.json")
@@ -180,6 +181,7 @@ class LocalPcuDualConfig:
             "energy_max_gap_s": self.energy_max_gap_s,
             "max_consecutive_failures": self.max_consecutive_failures,
             "max_backoff_s": self.max_backoff_s,
+            "max_actions_per_cycle": self.max_actions_per_cycle,
             "journal_file_name": Path(self.journal_file).name,
             "selector_authority": (
                 "dedicated_pcu_telemetry_control_exact_0x6044_fc16_1_2"),
@@ -508,7 +510,8 @@ def _load_pcu_dual(data: Mapping[str, Any],
     _reject_unknown(raw, {
         "enabled", "pcu1_interval_s", "pcu2_interval_s",
         "energy_max_gap_s", "max_consecutive_failures", "max_backoff_s",
-        "journal_file", "command_token_file"}, "pcu_dual")
+        "max_actions_per_cycle", "journal_file", "command_token_file"},
+        "pcu_dual")
     enabled = _boolean(raw.get("enabled", False), "pcu_dual.enabled")
     pcu1 = _finite(raw.get("pcu1_interval_s", 30.0),
                    "pcu_dual.pcu1_interval_s", minimum=1.0, maximum=3600.0)
@@ -525,6 +528,9 @@ def _load_pcu_dual(data: Mapping[str, Any],
     backoff = _finite(raw.get("max_backoff_s", 300.0),
                       "pcu_dual.max_backoff_s",
                       minimum=pcu2, maximum=3600.0)
+    max_actions = _integer(raw.get("max_actions_per_cycle", 3),
+                           "pcu_dual.max_actions_per_cycle",
+                           minimum=1, maximum=8)
     journal_file = str(resolve_config_path(
         config_path,
         _string(raw.get("journal_file",
@@ -540,6 +546,7 @@ def _load_pcu_dual(data: Mapping[str, Any],
         enabled=enabled, pcu1_interval_s=pcu1, pcu2_interval_s=pcu2,
         energy_max_gap_s=energy_gap,
         max_consecutive_failures=failures, max_backoff_s=backoff,
+        max_actions_per_cycle=max_actions,
         journal_file=journal_file, command_token_file=token_file)
 
 

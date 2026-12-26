@@ -44,6 +44,11 @@ DEFAULT_ENERGY_MAX_GAP_S = 65.0
 DEFAULT_MAX_CONSECUTIVE_FAILURES = 3
 DEFAULT_MAX_BACKOFF_S = 300.0
 DEFAULT_MAX_RESTORE_ATTEMPTS = 1
+# Conservative upper estimate for one dedicated gateway FC16 selector write
+# with immediate readback (Stage 2 observed 131.3 ms).  Used only by the owner
+# cycle-budget gate so multiple sequential scheduler actions can share slack
+# without risking an over-budget cycle.
+PCU_DUAL_SELECTOR_WRITE_ESTIMATE_S = 0.160
 
 
 def _utc(value: datetime) -> datetime:
@@ -1263,6 +1268,18 @@ class PcuDualScheduler:
     @property
     def blocked_reason(self) -> str | None:
         return self._blocked_reason
+
+    @property
+    def selector_transaction_active(self) -> bool:
+        """True while PCU 2 capture/restoration or selector recovery is active.
+
+        The owner reserves one bounded control slot for these phases so the
+        selector-2 exposure window shortens promptly without exceeding the
+        configured per-cycle control cap or delaying essential reads.
+        """
+        with self._lock:
+            return self._phase in ("pcu2", "recover") and \
+                self._blocked_reason is None
 
     def mark_blocked(self, reason: str, *,
                      restoration_required: bool = True) -> None:

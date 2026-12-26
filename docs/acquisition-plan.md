@@ -190,14 +190,15 @@ decodes the blocks from snapshots and derives module-scoped
 `integrated_pcu_<module>_lv_discharge_wh` and
 `integrated_pcu_<module>_lv_net_wh` from the selected module's low-side power
 with the existing gap-safe integrator and compact summaries (only observed
-modules are activated; PCU integration accepts the 30 s acquisition cadence
-with a bounded 65 s gap threshold and never bridges failed/stale/missing PCU
-samples). The Viewer shows a collapsible **Battery PCU** panel below DC input
-in the left column while preserving the existing **Battery** panel in the right
-column. It identifies the selected module, freshness and selected-module
-scope, computes the PCU-internal minus battery temperature difference only when
-both inputs are fresh, and does not fabricate module 2 values, high-side
-current/power or conversion-efficiency estimates. See
+modules are activated; selected-module integration keeps its existing bounded
+gap; automatic dual-mode integration uses the reviewed 90 s default described
+below and never bridges failed/stale/missing PCU samples). The Viewer shows a
+collapsible **Battery PCU** panel below DC input in the left column while
+preserving the existing **Battery** panel and a read-only **Battery Energy
+Balance** panel beneath it in the right column. The PCU panel identifies
+selected-module scope, computes the PCU-internal minus battery temperature
+difference only when both inputs are fresh, and does not fabricate module 2
+values, high-side current/power or conversion-efficiency estimates. See
 [research/ari-pcu-population-identity-acquisition-plan-20261225](research/ari-pcu-population-identity-acquisition-plan-20261225.md)
 and [research/ari-pcu-candidate-registers-readonly-20261225](research/ari-pcu-candidate-registers-readonly-20261225.md).
 
@@ -228,14 +229,19 @@ timestamps/ages. The Viewer Battery PCU panel now distinguishes:
 * **PCU 2 LAST VERIFIED** — the last verified one-shot investigation capture;
 * **STALE** — independently when current scheduled PCU 1 is stale/inconsistent
   or no verified PCU 2 capture is available;
-* a separate **Historical sequential comparison** section preserving the
+* collapsible **Historical sequential comparison** details preserving the
   original PCU 1/PCU 2 one-shot values, order, timestamps, ages and
   `not simultaneous` qualification.
 
-Each module card shows voltage, current, power, calculated V×I, temperatures,
-serial and measurement age independently. Continuous module-scoped energy
-integration remains unchanged and never blends modules or integrates one-shot
-captures. See
+In dual-source mode the duplicated module cards are replaced by one compact
+comparison table with columns `Measurement | PCU 1 | PCU 2` and rows State,
+High-side voltage, Low-side voltage, Low-side current, Low-side power,
+Calculated V×I, Internal temperature, Radiator temperature, Integrated charge,
+Integrated discharge, Integrated net energy and Measurement age, with
+independent LIVE / LAST VERIFIED / STALE indicators per module. Serial numbers,
+technical provenance and the historical one-shot comparison live in
+collapsible details. Continuous module-scoped energy integration remains
+unchanged and never blends modules or integrates one-shot captures. See
 [research/ari-pcu-offline-investigation-and-commissioning-proposal-20261226](research/ari-pcu-offline-investigation-and-commissioning-proposal-20261226.md).
 
 ### Optional automatic dual-PCU scheduler (offline implementation only; disabled by default)
@@ -251,18 +257,36 @@ ownership is unchanged and no EMS manual handover occurs. No live gateway or
 acquisition deployment enables it.
 
 The scheduler verifies module population and serial identity for both
-modules, advances at most one action per owner cycle only after essential and
-protection/control work in cycle slack, and persists a checksummed durable
-restoration journal before every selector write. Failed/uncertain restoration
-is blocked after a bounded one-restore-attempt budget and requires fresh
-selector 1 + original PCU 1 identity verification. Per-module energy counters
+modules, persists a checksummed durable restoration journal before every
+selector write, and bounds actions per owner cycle (`max_actions_per_cycle`,
+default 3) after essential acquisition. Idle schedulers advance only in cycle
+slack after due protection/control work; while a PCU 2 capture/restoration or
+selector-recovery transaction is active, one bounded control slot is reserved
+so the selector-2 exposure window cannot be starved by due control backlog
+while essential reads still run first and protection cadence/freshness and the
+per-cycle control cap remain intact. The exact precheck, selector-write,
+identity-verification and restoration sequence is unchanged; the production
+observed-latency replay reduced maximum selector-2 dwell from about 14 s to
+about 5 s. Failed/uncertain restoration is blocked after a bounded
+one-restore-attempt budget and requires fresh selector 1 + original PCU 1
+identity verification. Per-module energy counters
 are updated only on actual valid capture timestamps; cached snapshots never
 refresh them and invalid/missing captures or process restarts break continuity.
 The production-latency review found 60 s PCU 2 capture spacing jitter reaching
 69.953 s under max-3/production scheduling, so the automatic-mode default gap
 was raised from 65 s to **90 s** (still below 120 s for one missed capture);
 communication-delay intervals exceeding the gap are explicitly skipped, not
-bridged.
+bridged. The configured 0.90 s cycle budget is an estimate-based soft target:
+the refreshed production latency replay measured a worst cycle of 0.869 s
+below the 0.90 s soft target (the earlier 0.900961 s reading exposed an
+estimator/latency-model tolerance that was corrected by recording clock-
+measured latency and conservative PCU step estimates), still comfortably below
+the 1 s poll interval and 4 s snapshot/API request timeout; essential reads are
+not dropped to satisfy optional slack.
+The Viewer provides a read-only Battery Energy Balance panel (15 min / 1 h /
+6 h / 24 h common windows) using existing snapshots and RAM-first summaries,
+with explicit `—` unavailable states and aligned-bucket deltas only; see
+[energy-balance](energy-balance.md).
 See
 [research/ari-pcu-selector-firmware-memory-analysis-20261226](research/ari-pcu-selector-firmware-memory-analysis-20261226.md)
 and

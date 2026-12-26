@@ -106,5 +106,6 @@ fsync = true
 # energy_max_gap_s = 90.0
 # max_consecutive_failures = 3
 # max_backoff_s = 300.0
+# max_actions_per_cycle = 3
 # journal_file = "~/.local/state/ari-sofar-local-acquisition/pcu-dual-restoration.json"
 # command_token_file = "~/.config/ari-sofar-gateway/pcu_telemetry.token"
