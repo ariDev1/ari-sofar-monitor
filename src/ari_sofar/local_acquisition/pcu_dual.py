@@ -415,10 +415,14 @@ class PcuDualScheduler:
     def __init__(self, config, *, journal: PcuDualRestorationJournal | None = None,
                  clock=time.monotonic,
                  wall_clock=lambda: datetime.now(timezone.utc),
-                 poll_interval_s: float = 1.0):
+                 poll_interval_s: float = 1.0,
+                 capture_store: Any | None = None):
         if not config.enabled:
             raise ValueError("PcuDualScheduler requires pcu_dual.enabled=true")
         self.config = config
+        self.capture_store = capture_store
+        self._last_verified_capture: dict[str, Any] | None = None
+        self._capture_persistence_error: str | None = None
         self.clock = clock
         self.wall_clock = wall_clock
         self.poll_interval_s = float(poll_interval_s)
@@ -1430,6 +1434,71 @@ class PcuDualScheduler:
         self._capture = {}
         self._trial_mark_stopped("restoration_failed")
 
+    def _persist_verified_capture(self, blocks: Mapping[str, Any]) -> None:
+        """Best-effort durable preservation of the latest verified PCU 2 capture.
+
+        Persistence/validation failure is reported explicitly and never
+        crashes acquisition or suppresses the already verified restoration.
+        The previous persisted capture remains intact on failure.
+        """
+        if self.capture_store is None:
+            return
+        journal = self._journal_record or {}
+        capture = {
+            "module": 2,
+            "selector": 2,
+            "transaction_id": self._transaction_id,
+            "capture_order": [1, 2, 3],
+            "captured_at": blocks["electrical_pcu2"].get("response_received_at"),
+            "identity": blocks["identity_pcu2"],
+            "state_temperature": blocks["state_temperature_pcu2"],
+            "electrical": blocks["electrical_pcu2"],
+            "restoration": {
+                "journal": {
+                    "status": journal.get("status"),
+                    "transaction_id": journal.get("transaction_id"),
+                    "restoration_required": journal.get("restoration_required"),
+                    "restoration_verified": journal.get("restoration_verified"),
+                    "original_selector": journal.get("original_selector"),
+                    "target_selector": journal.get("target_selector"),
+                    "original_pcu1_identity_raw_words": journal.get(
+                        "original_pcu1_identity_raw_words"),
+                    "restore_attempts": journal.get("restore_attempts"),
+                    "completed_at": journal.get("completed_at"),
+                },
+                "selector_after_select_raw_words": list(
+                    (blocks.get("selector_after_select") or {}).get("raw_words") or []),
+                "selector_before_restore_raw_words": list(
+                    (blocks.get("selector_before_restore") or {}).get("raw_words") or []),
+                "selector_after_restore_raw_words": list(
+                    (blocks.get("selector_after_restore") or {}).get("raw_words") or []),
+                "identity_after_restore_raw_words": list(
+                    (blocks.get("identity_after_restore") or {}).get("raw_words") or []),
+                "select_write": self._capture.get("target_write"),
+                "restore_write": self._capture.get("restore_write"),
+            },
+        }
+        try:
+            compact = self.capture_store.save_capture(capture)
+        except Exception as exc:
+            # Preserve any previously saved valid capture; expose explicit error.
+            self._capture_persistence_error = f"{type(exc).__name__}: {exc}"
+            return
+        self._last_verified_capture = compact
+        self._capture_persistence_error = None
+
+    @property
+    def last_verified_capture(self) -> dict[str, Any] | None:
+        with self._lock:
+            return (dict(self._last_verified_capture)
+                    if isinstance(self._last_verified_capture, Mapping)
+                    else None)
+
+    @property
+    def capture_persistence_error(self) -> str | None:
+        with self._lock:
+            return self._capture_persistence_error
+
     def _complete_pcu2_restore(self, payload: Mapping[str, Any]) -> None:
         captured_at = _parse_ts(
             self._capture.get("blocks", {}).get(
@@ -1463,6 +1532,7 @@ class PcuDualScheduler:
                     "target_write": self._capture.get("target_write"),
                     "restore_write": self._capture.get("restore_write"),
                 })
+            self._persist_verified_capture(blocks)
             self._schedule_after_success(2, float(self.clock()))
             self._phase = "idle"
             self._step = 0
@@ -1668,6 +1738,18 @@ class PcuDualScheduler:
                 "blocked_reason": self._blocked_reason,
                 "trial": self._trial_snapshot(),
                 "last_actions": list(self._last_actions),
+                "last_verified_capture": {
+                    "available": self._last_verified_capture is not None,
+                    "captured_at": (
+                        self._last_verified_capture.get("captured_at")
+                        if isinstance(self._last_verified_capture, Mapping)
+                        else None),
+                    "transaction_id": (
+                        self._last_verified_capture.get("transaction_id")
+                        if isinstance(self._last_verified_capture, Mapping)
+                        else None),
+                    "last_persistence_error": self._capture_persistence_error,
+                },
                 "physical_write_capability": True,
                 "activation_state": "offline_scheduler_active",
             }

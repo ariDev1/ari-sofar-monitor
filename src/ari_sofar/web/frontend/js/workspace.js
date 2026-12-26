@@ -488,12 +488,45 @@ export function updateSummaries({snapshot, status, quadrant} = {}) {
     const pcuSelector = find(snapshot, "pcu_selector");
     const pcuState = find(snapshot, "pcu_selected_state_code");
     const pcuPower = find(snapshot, "pcu_selected_lv_power_w");
+    const module1State = find(snapshot, "pcu_module_1_state_code");
+    const module1Power = find(snapshot, "pcu_module_1_lv_power_w");
     const module2State = find(snapshot, "pcu_module_2_state_code");
     const module2Power = find(snapshot, "pcu_module_2_lv_power_w");
+    const auto1 = Boolean(module1Power?.source?.startsWith("omarchy_pcu_dual"));
+    const auto2 = Boolean(module2Power?.source?.startsWith("omarchy_pcu_dual"));
+    const automaticPresent = Boolean(snapshot?.pcu_dual || auto1 || auto2);
     const label = item => item ? (pcuStateLabel(item.value) || "—") : "—";
     const hasDualHistory = Boolean(snapshot?.pcu_investigation ||
+      snapshot?.pcu_dual || module1State || module1Power ||
       module2State || module2Power);
-    if (hasDualHistory) {
+    if (hasDualHistory && automaticPresent) {
+      const selectedPcu1Fresh = !stale && Boolean(pcuState || pcuPower) &&
+        Boolean(pcuState?.fresh !== false) && Boolean(pcuPower?.fresh !== false);
+      const pcu1Fresh = auto1 ? (!stale &&
+        module1Power?.fresh !== false &&
+        snapshot?.pcu_dual?.modules?.["1"]?.fresh === true) : selectedPcu1Fresh;
+      const pcu2Fresh = !stale && auto2 &&
+        module2Power?.fresh !== false &&
+        snapshot?.pcu_dual?.modules?.["2"]?.fresh === true;
+      const pcu2Verified = Boolean(
+        pcu2Fresh ||
+        (auto2 && (module2Power?.freshness === "last_verified" ||
+          snapshot?.pcu_dual?.modules?.["2"]?.freshness === "last_verified")) ||
+        (!auto2 && (module2State || module2Power) &&
+          snapshot?.pcu_investigation?.restoration_verified === true));
+      setPanelSummaryParts("battery-pcu", [
+        "PCU 1 ", pcu1Fresh ? "LIVE " : "STALE ",
+        label(auto1 ? module1State : (pcuState || module1State)), " ",
+        valuePart(auto1 ? module1Power : (pcuPower || module1Power),
+          auto1 ? "pcu_module_1_lv_power_w" : "pcu_selected_lv_power_w",
+          {stale: !pcu1Fresh}),
+        " · PCU 2 ", pcu2Fresh ? "LIVE " :
+          (pcu2Verified ? "LAST VERIFIED " : "STALE "),
+        label(module2State), " ",
+        valuePart(module2Power, "pcu_module_2_lv_power_w",
+          {stale: !pcu2Verified}),
+        " · historical comparison separate"]);
+    } else if (hasDualHistory) {
       const liveFresh = !stale && Boolean(pcuState || pcuPower) &&
         Boolean(pcuState?.fresh !== false) && Boolean(pcuPower?.fresh !== false);
       const pcu2Verified = Boolean(module2State || module2Power) &&

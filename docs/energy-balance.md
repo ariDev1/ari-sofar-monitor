@@ -25,6 +25,11 @@ apparent energy residual and SOC change over the selected common window.
 * Inverter battery power and V×I must be present, successful and fresh/current;
   PCU values are displayed from live or last-verified capture according to their
   source qualification.
+* Automatic sequential `pcu_dual` captures are the preferred live source when
+  valid; the historical one-shot investigation and any preserved automatic
+  `pcu_dual_last_verified` capture remain qualified last-verified values and are
+  never substituted as live or combined. Per-module RAM-first energy integration
+  remains independent for PCU 1 and PCU 2.
 * Combined PCU power/V×I and apparent power residual are withheld unless both
   modules are live/fresh, their module identity is verified, and the relevant
   capture/inverter timestamps align within the configured alignment window

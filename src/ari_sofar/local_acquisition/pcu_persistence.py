@@ -37,6 +37,9 @@ PCU_COMMISSIONING_RESULT_CONTRACT = "ari_sofar_pcu_commissioning_v1"
 PCU_LAST_VERIFIED_SCHEMA = "ari_sofar_pcu_last_verified_v1"
 PCU_LAST_VERIFIED_FILENAME = "pcu-investigation-last-verified.json"
 PCU_LAST_VERIFIED_MAX_BYTES = 512 * 1024
+PCU_DUAL_LAST_VERIFIED_SCHEMA = "ari_sofar_pcu_dual_last_verified_v1"
+PCU_DUAL_LAST_VERIFIED_FILENAME = "pcu-dual-last-verified.json"
+PCU_DUAL_LAST_VERIFIED_MAX_BYTES = 256 * 1024
 
 VERIFIED_CONTRACTS = frozenset({
     PCU_INVESTIGATION_CONTRACT,
@@ -659,5 +662,383 @@ class PcuLastVerifiedStore:
             if normalized != dict(result):
                 raise PcuPersistenceError(
                     "persisted PCU capture contains non-canonical or extra fields",
+                    category="incompatible_schema")
+            return normalized
+
+
+_DUAL_BLOCK_SPECS = {
+    "identity": (
+        PCU_IDENTITY_ADDRESS, PCU_IDENTITY_COUNT, decode_pcu_identity,
+    ),
+    "state_temperature": (
+        PCU_STATE_TEMPERATURE_ADDRESS, PCU_STATE_TEMPERATURE_COUNT,
+        decode_pcu_state_temperature,
+    ),
+    "electrical": (
+        PCU_ELECTRICAL_ADDRESS, PCU_ELECTRICAL_COUNT, decode_pcu_electrical,
+    ),
+}
+
+
+def _normalize_dual_block(block: Any, kind: str,
+                          module_key: int) -> tuple[dict[str, Any], datetime, datetime]:
+    if not isinstance(block, Mapping):
+        raise PcuPersistenceError(
+            f"automatic module {module_key} {kind} block must be an object",
+            category="invalid_evidence")
+    if block.get("outcome") != "success":
+        raise PcuPersistenceError(
+            f"automatic module {module_key} {kind} outcome is not success",
+            category="incompatible_evidence")
+    address, count, decode = _DUAL_BLOCK_SPECS[kind]
+    raw = _require_words(block.get("raw_words"),
+                         f"module{module_key}.{kind}", count)
+    req_at, resp_at = _validate_timing(block, f"module{module_key}.{kind}")
+    decoded = decode(raw)
+    if kind == "identity":
+        if decoded.get("module_id") != module_key:
+            raise PcuPersistenceError(
+                f"automatic module {module_key} identity contradicts selector",
+                category="identity_mismatch")
+        serial = decoded.get("serial_ascii")
+        if not isinstance(serial, str) or not serial.strip():
+            raise PcuPersistenceError(
+                f"automatic module {module_key} has no decodable serial identity",
+                category="identity_mismatch")
+    canonical: dict[str, Any] = {
+        "address": address,
+        "quantity": count,
+        "raw_words": raw,
+        "outcome": "success",
+        "request_started_at": block.get("request_started_at"),
+        "response_received_at": block.get("response_received_at"),
+        "latency_ms": block.get("latency_ms"),
+    }
+    if block.get("request_id") is not None:
+        canonical["request_id"] = str(block.get("request_id"))
+    canonical.update(decoded)
+    return canonical, req_at, resp_at
+
+
+def _validate_dual_write(payload: Any, expected_value: int,
+                         name: str) -> dict[str, Any]:
+    if not isinstance(payload, Mapping):
+        raise PcuPersistenceError(
+            f"{name} write record is missing", category="invalid_evidence")
+    if payload.get("success") is not True or \
+            payload.get("write_acknowledged") is not True or \
+            payload.get("outcome_unknown") is not False or \
+            payload.get("serial_write_attempted") is not True or \
+            payload.get("readback_match") is not True or \
+            payload.get("readback_raw_words") != [expected_value] or \
+            payload.get("error") is not None:
+        raise PcuPersistenceError(
+            f"{name} write was not acknowledged with verified readback",
+            category="incompatible_evidence")
+    if payload.get("outcome") not in (
+            "write_acknowledged", "write_acknowledged_readback_verified"):
+        raise PcuPersistenceError(
+            f"{name} write outcome is not acknowledged",
+            category="incompatible_evidence")
+    req_at, resp_at = _validate_timing(payload, f"{name}.write")
+    if resp_at < req_at:
+        raise PcuPersistenceError(
+            f"{name} write response predates request", category="invalid_evidence")
+    return {
+        "success": True,
+        "outcome": payload.get("outcome"),
+        "write_acknowledged": True,
+        "outcome_unknown": False,
+        "serial_write_attempted": True,
+        "readback_raw_words": [expected_value],
+        "readback_match": True,
+        "error": None,
+        "error_category": payload.get("error_category"),
+        "request_started_at": payload.get("request_started_at"),
+        "response_received_at": payload.get("response_received_at"),
+        "latency_ms": payload.get("latency_ms"),
+    }
+
+
+def normalize_verified_pcu_dual_capture(capture: Any) -> dict[str, Any]:
+    """Validate the compact last automatic identity- and restoration-verified
+    PCU 2 capture. Only raw-validated measurements are accepted."""
+    if not isinstance(capture, Mapping):
+        raise PcuPersistenceError("automatic PCU capture must be an object",
+                                  category="invalid_evidence")
+    if capture.get("module") != 2 or capture.get("selector") != 2:
+        raise PcuPersistenceError(
+            "automatic PCU capture must be module/selector 2",
+            category="identity_mismatch")
+    transaction_id = capture.get("transaction_id")
+    if not isinstance(transaction_id, str) or not transaction_id.strip():
+        raise PcuPersistenceError("automatic PCU transaction_id is required",
+                                  category="invalid_evidence")
+    captured_at = _parse_timestamp(capture.get("captured_at"),
+                                   "capture.captured_at")
+    identity, identity_req, identity_resp = _normalize_dual_block(
+        capture.get("identity"), "identity", 2)
+    state, state_req, state_resp = _normalize_dual_block(
+        capture.get("state_temperature"), "state_temperature", 2)
+    electrical, electrical_req, electrical_resp = _normalize_dual_block(
+        capture.get("electrical"), "electrical", 2)
+    if identity_resp > state_req or state_resp > electrical_req:
+        raise PcuPersistenceError(
+            "automatic module 2 block timestamps are not sequential",
+            category="invalid_evidence")
+    if electrical_resp != captured_at:
+        raise PcuPersistenceError(
+            "automatic PCU captured_at does not match electrical response timestamp",
+            category="invalid_evidence")
+    restoration = capture.get("restoration")
+    if not isinstance(restoration, Mapping):
+        raise PcuPersistenceError("automatic PCU restoration evidence is required",
+                                  category="incompatible_evidence")
+    journal = restoration.get("journal")
+    if not isinstance(journal, Mapping):
+        raise PcuPersistenceError("automatic PCU restoration journal is required",
+                                  category="incompatible_evidence")
+    if journal.get("status") != "completed" or \
+            journal.get("transaction_id") != transaction_id:
+        raise PcuPersistenceError(
+            "automatic PCU restoration journal is not completed for this transaction",
+            category="incompatible_evidence")
+    _require_bool(journal.get("restoration_required"),
+                  "restoration.journal.restoration_required", False)
+    _require_bool(journal.get("restoration_verified"),
+                  "restoration.journal.restoration_verified", True)
+    if journal.get("original_selector") != 1 or \
+            journal.get("target_selector") != 2:
+        raise PcuPersistenceError(
+            "automatic PCU restoration must be original selector 1 -> target 2",
+            category="incompatible_evidence")
+    attempts = _require_int(journal.get("restore_attempts"),
+                            "restoration.journal.restore_attempts",
+                            minimum=1, maximum=1)
+    completed_at = _parse_timestamp(journal.get("completed_at"),
+                                    "restoration.journal.completed_at")
+    if completed_at < electrical_resp:
+        raise PcuPersistenceError(
+            "restoration completed before PCU 2 capture response",
+            category="invalid_evidence")
+    original_raw = _require_words(
+        journal.get("original_pcu1_identity_raw_words"),
+        "restoration.journal.original_pcu1_identity_raw_words",
+        PCU_IDENTITY_COUNT)
+    original_identity = decode_pcu_identity(original_raw)
+    if original_identity.get("module_id") != 1 or \
+            not original_identity.get("serial_ascii"):
+        raise PcuPersistenceError(
+            "original PCU 1 identity is invalid",
+            category="identity_mismatch")
+    selector_after_restore = _require_words(
+        restoration.get("selector_after_restore_raw_words"),
+        "restoration.selector_after_restore_raw_words", 1)
+    if selector_after_restore != [1]:
+        raise PcuPersistenceError(
+            "restoration selector after restore is not [1]",
+            category="incompatible_evidence")
+    if restoration.get("selector_after_select_raw_words") not in (None, [2]):
+        raise PcuPersistenceError(
+            "target selector after select is not [2]",
+            category="incompatible_evidence")
+    if restoration.get("selector_before_restore_raw_words") not in (None, [2]):
+        raise PcuPersistenceError(
+            "selector before restore is not [2]",
+            category="incompatible_evidence")
+    identity_after_raw = _require_words(
+        restoration.get("identity_after_restore_raw_words"),
+        "restoration.identity_after_restore_raw_words", PCU_IDENTITY_COUNT)
+    identity_after = decode_pcu_identity(identity_after_raw)
+    if identity_after.get("module_id") != 1 or \
+            identity_after_raw[1:] != original_raw[1:]:
+        raise PcuPersistenceError(
+            "PCU 1 identity after restore does not match original",
+            category="identity_mismatch")
+    select_write = _validate_dual_write(
+        restoration.get("select_write"), 2, "select_pcu2")
+    restore_write = _validate_dual_write(
+        restoration.get("restore_write"), 1, "restore_pcu1")
+    if _parse_timestamp(select_write["response_received_at"],
+                        "select_pcu2.write.response_received_at") > \
+            _parse_timestamp(restore_write["request_started_at"],
+                             "restore_pcu1.write.request_started_at"):
+        raise PcuPersistenceError(
+            "selector write timestamps are not sequential",
+            category="invalid_evidence")
+    if _parse_timestamp(restore_write["response_received_at"],
+                        "restore_pcu1.write.response_received_at") > completed_at:
+        raise PcuPersistenceError(
+            "restoration completion predates restore write",
+            category="invalid_evidence")
+    capture_order = capture.get("capture_order", [1, 2, 3])
+    if not isinstance(capture_order, list) or not capture_order or any(
+            isinstance(value, bool) or not isinstance(value, int)
+            for value in capture_order):
+        raise PcuPersistenceError(
+            "automatic PCU capture_order must be a non-empty integer list",
+            category="invalid_evidence")
+    return {
+        "module": 2,
+        "selector": 2,
+        "transaction_id": transaction_id,
+        "capture_order": list(capture_order),
+        "captured_at": electrical["response_received_at"],
+        "identity": identity,
+        "state_temperature": state,
+        "electrical": electrical,
+        "calculated_lv_vi_w": round(
+            float(electrical["lv_voltage_v"]) *
+            float(electrical["lv_current_a"]), 4),
+        "restoration": {
+            "journal": {
+                "status": "completed",
+                "transaction_id": transaction_id,
+                "restoration_required": False,
+                "restoration_verified": True,
+                "original_selector": 1,
+                "target_selector": 2,
+                "original_pcu1_identity_raw_words": original_raw,
+                "restore_attempts": attempts,
+                "completed_at": journal.get("completed_at"),
+            },
+            "selector_after_select_raw_words": [2] if restoration.get(
+                "selector_after_select_raw_words") == [2] else None,
+            "selector_before_restore_raw_words": [2] if restoration.get(
+                "selector_before_restore_raw_words") == [2] else None,
+            "selector_after_restore_raw_words": [1],
+            "identity_after_restore_raw_words": identity_after_raw,
+            "select_write": select_write,
+            "restore_write": restore_write,
+            "restoration_verified": True,
+            "restoration_required": False,
+        },
+    }
+
+
+class PcuDualLastVerifiedStore:
+    """Atomic owner-only store for the latest verified automatic PCU 2 capture."""
+
+    def __init__(self, path: str | Path, *, device_id: str,
+                 gateway_channel: str, slave_id: int,
+                 wall_clock: Callable[[], datetime] | None = None):
+        self.path = Path(path).expanduser()
+        self.device_id = str(device_id)
+        self.gateway_channel = str(gateway_channel)
+        self.slave_id = int(slave_id)
+        self._wall_clock = wall_clock or (lambda: datetime.now(timezone.utc))
+        self._lock = threading.RLock()
+        self._write_count = 0
+
+    @property
+    def write_count(self) -> int:
+        with self._lock:
+            return self._write_count
+
+    def _device_identity(self) -> dict[str, Any]:
+        return {
+            "device_id": self.device_id,
+            "gateway_channel": self.gateway_channel,
+            "slave_id": self.slave_id,
+        }
+
+    def save_capture(self, capture: Mapping[str, Any]) -> dict[str, Any]:
+        compact = normalize_verified_pcu_dual_capture(capture)
+        payload: dict[str, Any] = {
+            "schema": PCU_DUAL_LAST_VERIFIED_SCHEMA,
+            "device_id": self.device_id,
+            "device_identity": self._device_identity(),
+            "persisted_at": _utc_iso(self._wall_clock()),
+            "capture": compact,
+        }
+        payload["capture_sha256"] = _canonical_digest(compact)
+        payload["record_sha256"] = _canonical_digest(payload)
+        with self._lock:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                self.path.parent.chmod(0o700)
+            except OSError:
+                pass
+            encoded = (json.dumps(payload, sort_keys=True, indent=2,
+                                  ensure_ascii=True) + "\n").encode("utf-8")
+            if len(encoded) > PCU_DUAL_LAST_VERIFIED_MAX_BYTES:
+                raise PcuPersistenceError(
+                    "automatic PCU capture exceeds bounded file size",
+                    category="incompatible_evidence")
+            temp = self.path.with_name(
+                f".{self.path.name}.tmp.{os.getpid()}.{threading.get_ident()}")
+            fd = os.open(temp, os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o600)
+            try:
+                os.write(fd, encoded)
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            try:
+                temp.chmod(0o600)
+            except OSError:
+                pass
+            os.replace(temp, self.path)
+            _fsync_directory(self.path.parent)
+            self._write_count += 1
+        return compact
+
+    def load(self) -> dict[str, Any] | None:
+        with self._lock:
+            if not self.path.exists() and not self.path.is_symlink():
+                return None
+            try:
+                info = self.path.lstat()
+            except OSError as exc:
+                raise PcuPersistenceError(
+                    f"cannot stat automatic PCU capture: {exc}",
+                    category="corrupt_file") from exc
+            if not stat.S_ISREG(info.st_mode):
+                raise PcuPersistenceError(
+                    "automatic PCU capture must be a regular file",
+                    category="corrupt_file")
+            if stat.S_IMODE(info.st_mode) & 0o077:
+                raise PcuPersistenceError(
+                    "automatic PCU capture must be owner-only (0600)",
+                    category="permissions")
+            if info.st_size > PCU_DUAL_LAST_VERIFIED_MAX_BYTES:
+                raise PcuPersistenceError(
+                    "automatic PCU capture exceeds bounded size",
+                    category="corrupt_file")
+            try:
+                data = json.loads(self.path.read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError, ValueError) as exc:
+                raise PcuPersistenceError(
+                    f"automatic PCU capture unreadable or corrupt: {exc}",
+                    category="corrupt_file") from exc
+            if not isinstance(data, dict) or \
+                    data.get("schema") != PCU_DUAL_LAST_VERIFIED_SCHEMA:
+                raise PcuPersistenceError(
+                    "automatic PCU capture schema is incompatible",
+                    category="incompatible_schema")
+            digest = data.get("record_sha256")
+            unsigned = {key: value for key, value in data.items()
+                        if key != "record_sha256"}
+            if not isinstance(digest, str) or \
+                    digest != _canonical_digest(unsigned):
+                raise PcuPersistenceError(
+                    "automatic PCU capture checksum failed",
+                    category="integrity_mismatch")
+            if data.get("device_id") != self.device_id or \
+                    data.get("device_identity") != self._device_identity():
+                raise PcuPersistenceError(
+                    "automatic PCU capture device identity mismatch",
+                    category="identity_mismatch")
+            capture = data.get("capture")
+            capture_digest = data.get("capture_sha256")
+            if not isinstance(capture, Mapping) or \
+                    not isinstance(capture_digest, str) or \
+                    capture_digest != _canonical_digest(capture):
+                raise PcuPersistenceError(
+                    "automatic PCU capture payload checksum failed",
+                    category="integrity_mismatch")
+            normalized = normalize_verified_pcu_dual_capture(capture)
+            if normalized != dict(capture):
+                raise PcuPersistenceError(
+                    "automatic PCU capture contains non-canonical or extra fields",
                     category="incompatible_schema")
             return normalized

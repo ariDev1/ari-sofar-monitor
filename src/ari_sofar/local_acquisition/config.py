@@ -303,6 +303,11 @@ class LocalAcquisitionConfig:
                 "pcu-investigation-last-verified.json")
 
     @property
+    def pcu_dual_last_verified_path(self) -> Path:
+        return (expand_portable_path(self.state_dir) /
+                "pcu-dual-last-verified.json")
+
+    @property
     def resolved_api_token_file(self) -> str:
         return str(expand_portable_path(self.api.token_file))
 

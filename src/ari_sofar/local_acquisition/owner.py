@@ -10,6 +10,7 @@ from __future__ import annotations
 from collections import deque
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
+import json
 import threading
 import time
 from types import SimpleNamespace
@@ -37,7 +38,7 @@ from .pcu_investigation import (
     PcuInvestigationError, PcuInvestigationTransaction,
 )
 from .pcu_persistence import (
-    PcuLastVerifiedStore, PcuPersistenceError,
+    PcuDualLastVerifiedStore, PcuLastVerifiedStore, PcuPersistenceError,
     normalize_verified_pcu_investigation,
 )
 from .pcu_dual import (
@@ -121,6 +122,10 @@ class LocalAcquisitionOwner:
             config.pcu_last_verified_path, device_id=config.device_id,
             gateway_channel=config.gateway.channel,
             slave_id=config.gateway.slave_id, wall_clock=self.wall_clock)
+        self.pcu_dual_capture_store = PcuDualLastVerifiedStore(
+            config.pcu_dual_last_verified_path, device_id=config.device_id,
+            gateway_channel=config.gateway.channel,
+            slave_id=config.gateway.slave_id, wall_clock=self.wall_clock)
         self.ownership = AcquisitionOwnership(config.ownership_path,
                                               wall_clock=self.wall_clock)
         self.recorder: LocalAcquisitionRecorder | None = None
@@ -184,12 +189,24 @@ class LocalAcquisitionOwner:
             self._pcu_last_verified_load_error = str(exc)
         if loaded_capture is not None:
             self._pcu_investigation_last_verified_result = loaded_capture
+        self._pcu_dual_last_verified_result: dict[str, Any] | None = None
+        self._pcu_dual_last_verified_load_error: str | None = None
+        self._pcu_dual_persistence_error_emitted: str | None = None
+        self._pcu_dual_publication_error_emitted: str | None = None
+        try:
+            loaded_dual_capture = self.pcu_dual_capture_store.load()
+        except PcuPersistenceError as exc:
+            loaded_dual_capture = None
+            self._pcu_dual_last_verified_load_error = str(exc)
+        if loaded_dual_capture is not None:
+            self._pcu_dual_last_verified_result = loaded_dual_capture
         self._pcu_dual: PcuDualScheduler | None = None
         if config.pcu_dual.enabled:
             self._pcu_dual = PcuDualScheduler(
                 config.pcu_dual, clock=self.clock,
                 wall_clock=self.wall_clock,
-                poll_interval_s=config.poll_interval_s)
+                poll_interval_s=config.poll_interval_s,
+                capture_store=self.pcu_dual_capture_store)
             # Drain the startup continuity-reset events before any persisted
             # energy counter can be extended after a process restart.
             self._drain_pcu_dual_energy_events()
@@ -217,6 +234,22 @@ class LocalAcquisitionOwner:
                 "completed_at": capture.get("completed_at"),
                 "modules": sorted((capture.get("modules") or {}).keys()),
                 "freshness": "last_verified",
+            })
+        if self._pcu_dual_last_verified_load_error is not None:
+            self._emit("pcu_dual_last_verified_rejected", "warning", {
+                "reason": self._pcu_dual_last_verified_load_error,
+                "file_name": self.pcu_dual_capture_store.path.name,
+                "action": "kept previous automatic PCU capture absent; no fabrication",
+            })
+        elif self._pcu_dual_last_verified_result is not None:
+            capture = self._pcu_dual_last_verified_result
+            self._emit("pcu_dual_last_verified_loaded", "info", {
+                "module": capture.get("module"),
+                "transaction_id": capture.get("transaction_id"),
+                "captured_at": capture.get("captured_at"),
+                "restoration_verified": True,
+                "freshness": "last_verified",
+                "file_name": self.pcu_dual_capture_store.path.name,
             })
         self._persist()
 
@@ -600,27 +633,101 @@ class LocalAcquisitionOwner:
                 snapshot["pcu_investigation_last_verified"] = (
                     self._pcu_investigation_last_verified_result)
             if self._pcu_dual is not None:
-                dual = self._pcu_dual.snapshot(now_mono)
-                if self.runtime is not None:
-                    energy = {}
-                    for module in (1, 2):
-                        prefix = f"integrated_pcu_{module}_lv_"
-                        counters = {}
-                        for kind in ("charge", "discharge", "net"):
-                            name = f"{prefix}{kind}_wh"
-                            counter = self.runtime.energy.counters.get(name)
-                            if counter is not None:
-                                counters[kind] = {
-                                    "name": name,
-                                    "value_wh": counter.get("value_wh"),
-                                    "last_sample_at": counter.get("last_sample_at"),
-                                    "last_source_value": counter.get(
-                                        "last_source_value"),
-                                }
-                        energy[str(module)] = counters
-                    dual["energy"] = energy
-                snapshot["pcu_dual"] = dual
+                try:
+                    dual = self._pcu_dual.snapshot(now_mono)
+                    if self.runtime is not None:
+                        try:
+                            energy = {}
+                            for module in (1, 2):
+                                prefix = f"integrated_pcu_{module}_lv_"
+                                counters = {}
+                                for kind in ("charge", "discharge", "net"):
+                                    name = f"{prefix}{kind}_wh"
+                                    counter = self.runtime.energy.counters.get(name)
+                                    if counter is not None:
+                                        counters[kind] = {
+                                            "name": name,
+                                            "value_wh": counter.get("value_wh"),
+                                            "last_sample_at": counter.get(
+                                                "last_sample_at"),
+                                            "last_source_value": counter.get(
+                                                "last_source_value"),
+                                        }
+                                energy[str(module)] = counters
+                            dual["energy"] = energy
+                        except Exception as exc:
+                            dual["energy_error"] = f"{type(exc).__name__}: {exc}"
+                    # Optional PCU publication must never block or corrupt the
+                    # essential snapshot. Verify serializability here before
+                    # exposing it through the authenticated HTTP API.
+                    json.dumps(dual, sort_keys=True, separators=(",", ":"))
+                    snapshot["pcu_dual"] = dual
+                except Exception as exc:
+                    error_text = f"{type(exc).__name__}: {exc}"
+                    snapshot["pcu_dual"] = self._pcu_dual_failure_payload(
+                        error_text)
+                    if error_text != self._pcu_dual_publication_error_emitted:
+                        self._pcu_dual_publication_error_emitted = error_text
+                        self._emit("pcu_dual_publication_failed", "error", {
+                            "error": error_text,
+                            "error_category": "pcu_dual_publication_failed",
+                            "action": "optional PCU publication isolated; "
+                                      "essential acquisition and restoration "
+                                      "state remain active",
+                        })
+            if self._pcu_dual_last_verified_result is not None:
+                snapshot["pcu_dual_last_verified"] = (
+                    self._pcu_dual_last_verified_result)
+            snapshot["pcu_dual_persistence"] = {
+                "file_name": self.pcu_dual_capture_store.path.name,
+                "loaded": self._pcu_dual_last_verified_result is not None,
+                "load_error": self._pcu_dual_last_verified_load_error,
+                "last_save_error": (
+                    self._pcu_dual.capture_persistence_error
+                    if self._pcu_dual is not None else None),
+            }
             return snapshot
+
+    def _pcu_dual_failure_payload(self, error_text: str) -> dict[str, Any]:
+        """Explicit optional-publication error while preserving restoration facts."""
+        scheduler = self._pcu_dual
+        restoration: dict[str, Any] = {
+            "required": False, "verified": False, "status": None,
+            "transaction_id": None, "restore_attempts": 0,
+            "blocked_reason": None, "journal_file_name": None,
+        }
+        blocked_reason = None
+        if scheduler is not None:
+            try:
+                record = getattr(scheduler, "_journal_record", None) or {}
+                journal = getattr(scheduler, "journal", None)
+                restoration = {
+                    "required": bool(getattr(
+                        scheduler, "_restoration_required", False)),
+                    "verified": bool(getattr(
+                        scheduler, "_restoration_verified", False)),
+                    "status": record.get("status"),
+                    "transaction_id": record.get("transaction_id"),
+                    "restore_attempts": record.get("restore_attempts", 0),
+                    "blocked_reason": getattr(scheduler, "_blocked_reason", None),
+                    "journal_file_name": (
+                        getattr(getattr(journal, "path", None), "name", None)),
+                }
+                blocked_reason = getattr(scheduler, "_blocked_reason", None)
+            except Exception:
+                pass
+        return {
+            "contract": PCU_DUAL_CONTRACT,
+            "enabled": True,
+            "capture_mode": "unavailable",
+            "publication_error": error_text,
+            "error_category": "pcu_dual_publication_failed",
+            "modules": {},
+            "restoration": restoration,
+            "blocked_reason": blocked_reason,
+            "physical_write_capability": True,
+            "activation_state": "publication_error",
+        }
 
     # -- scheduled cycle --------------------------------------------------------
     def _emit(self, event: str, severity: str,
@@ -718,7 +825,18 @@ class LocalAcquisitionOwner:
                             self.config.owner_id):
                         yielded = True
                         break
-                    action = self._pcu_dual.next_action(self.clock())
+                    try:
+                        action = self._pcu_dual.next_action(self.clock())
+                    except Exception as exc:
+                        # Optional scheduler failure must never crash essential
+                        # acquisition; fail closed and preserve restoration state.
+                        self._pcu_dual.mark_blocked(
+                            f"scheduler_next_action_failed:{type(exc).__name__}: {exc}")
+                        self._emit("pcu_dual_scheduler_blocked", "error", {
+                            "reason": self._pcu_dual.blocked_reason,
+                            "action": "next_action",
+                        })
+                        break
                     if action is None:
                         break
                     if action["operation"] == "fc03_read":
@@ -756,10 +874,22 @@ class LocalAcquisitionOwner:
             # backlog.  Essential reads still run first, protection/control
             # blocks retain the remaining control slots and cycle budget, and
             # the exact precheck/write/identity/restore sequence is unchanged.
+            try:
+                selector_transaction_active = bool(
+                    self._pcu_dual is not None and
+                    self._pcu_dual.selector_transaction_active)
+            except Exception as exc:
+                if self._pcu_dual is not None:
+                    self._pcu_dual.mark_blocked(
+                        f"scheduler_state_failed:{type(exc).__name__}: {exc}")
+                    self._emit("pcu_dual_scheduler_blocked", "error", {
+                        "reason": self._pcu_dual.blocked_reason,
+                        "action": "selector_transaction_active",
+                    })
+                selector_transaction_active = False
             if self._pcu_dual is not None and \
                     self._pcu_investigation is None and \
-                    max_control >= 2 and \
-                    self._pcu_dual.selector_transaction_active:
+                    max_control >= 2 and selector_transaction_active:
                 advance_dual_actions(1)
 
             now = self.clock()
@@ -973,15 +1103,38 @@ class LocalAcquisitionOwner:
                 "reason": scheduler.blocked_reason,
                 "action": action.get("name"),
             })
+        try:
+            capture = scheduler.last_verified_capture
+            if capture is not None:
+                self._pcu_dual_last_verified_result = capture
+            persistence_error = scheduler.capture_persistence_error
+            if persistence_error and \
+                    persistence_error != self._pcu_dual_persistence_error_emitted:
+                self._pcu_dual_persistence_error_emitted = persistence_error
+                self._emit("pcu_dual_capture_persistence_failed", "warning", {
+                    "error": persistence_error,
+                    "file_name": self.pcu_dual_capture_store.path.name,
+                    "action": "kept previous valid persisted capture; "
+                              "restoration state remains authoritative",
+                })
+            elif persistence_error is None and capture is not None:
+                self._pcu_dual_persistence_error_emitted = None
+        except Exception:
+            pass
 
     def _drain_pcu_dual_energy_events(self) -> None:
         if self._pcu_dual is None or self.runtime is None:
             return
-        for event in self._pcu_dual.drain_energy_events():
-            module = int(event["module"])
-            captured = _parse_ts(event.get("captured_at")) or \
-                _utc(self.wall_clock)
+        try:
+            events = self._pcu_dual.drain_energy_events()
+        except Exception as exc:
+            self._last_recording_error = f"{type(exc).__name__}: {exc}"
+            return
+        for event in events:
             try:
+                module = int(event["module"])
+                captured = _parse_ts(event.get("captured_at")) or \
+                    _utc(self.wall_clock)
                 self.runtime.energy.record_pcu_module_sample(
                     module, event.get("power_w"),
                     captured_at=captured, valid=bool(event.get("valid")),

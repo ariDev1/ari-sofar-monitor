@@ -101,8 +101,22 @@ class _LocalHandler(BaseHTTPRequestHandler):
 
     def _json(self, status: int, payload: dict[str, Any], *,
               authenticate: bool = False) -> None:
-        encoded = json.dumps(payload, sort_keys=True,
-                             separators=(",", ":")).encode("utf-8")
+        try:
+            encoded = json.dumps(payload, sort_keys=True,
+                                 separators=(",", ":")).encode("utf-8")
+        except (TypeError, ValueError) as exc:
+            # Explicit isolated failure; never let optional serialization
+            # errors tear down the request handler or acquisition process.
+            status = 500
+            authenticate = False
+            error = {
+                "contract": SNAPSHOT_CONTRACT,
+                "error": "response_serialization_failed",
+                "error_category": "response_serialization_failed",
+                "message": f"{type(exc).__name__}: {exc}",
+            }
+            encoded = json.dumps(error, sort_keys=True,
+                                 separators=(",", ":")).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(encoded)))

@@ -706,6 +706,20 @@ function pcuLastVerified(measurement) {
     (measurement.freshness === "last_verified" ||
      measurement.source === "omarchy_pcu_investigation"));
 }
+function pcuIsAutomaticMeasurement(measurement) {
+  return Boolean(measurement && typeof measurement.source === "string" &&
+    measurement.source.startsWith("omarchy_pcu_dual"));
+}
+function pcuModuleMapAutomatic(map) {
+  return Boolean(map && Object.values(map).some(pcuIsAutomaticMeasurement));
+}
+function pcuMeasurementsAllFresh(map, stale = false) {
+  if (!map || stale) return false;
+  const core = [map.state, map.internal, map.radiator, map.hv,
+    map.lvVoltage, map.lvCurrent, map.lvPower].filter(Boolean);
+  return core.length > 0 &&
+    core.every(measurement => pcuMeasurementFresh(measurement, false));
+}
 function pcuMeasurementFresh(measurement, stale = false) {
   if (!measurement || stale || measurement.value == null ||
       !Number.isFinite(Number(measurement.value))) return false;
@@ -1504,13 +1518,23 @@ function renderPcuPanel(snapshot, map, deviceId, status, stale) {
   const batteryTemp = get("battery1_temperature");
   const moduleMaps = Object.fromEntries(PCU_MODULE_IDS.map(id =>
     [id, pcuModuleMeasurementMap(get, id)]));
+  const automatic = snapshot?.pcu_dual && typeof snapshot.pcu_dual === "object" ?
+    snapshot.pcu_dual : null;
+  const automaticModules = automatic?.modules && typeof automatic.modules === "object" ?
+    automatic.modules : null;
+  const auto1 = pcuModuleMapAutomatic(moduleMaps[1]);
+  const auto2 = pcuModuleMapAutomatic(moduleMaps[2]);
+  const automaticPresent = Boolean(automatic && (automatic.enabled === true ||
+    auto1 || auto2 || automaticModules));
   const hasModuleData = PCU_MODULE_IDS.some(id => pcuModuleHasData(moduleMaps[id]));
   const investigation = snapshot?.pcu_investigation;
-  const dualMode = Boolean(investigation &&
+  const historicalSequential = Boolean(investigation &&
     (investigation.capture_mode === "sequential_one_shot" ||
       investigation.simultaneous === false) &&
     (hasModuleData || (investigation.modules &&
       Object.keys(investigation.modules).length)));
+  const dualMode = Boolean(historicalSequential ||
+    (automaticPresent && hasModuleData));
 
   if (dualMode) {
     pcuPanel.single.hidden = true;
@@ -1528,14 +1552,23 @@ function renderPcuPanel(snapshot, map, deviceId, status, stale) {
       lvPower: electrode.lvPower,
     };
     const liveMeasurements = Object.values(liveCore).filter(Boolean);
-    const liveFresh = !stale && selectorConsistent !== false &&
+    const selectedLiveFresh = !stale && selectorConsistent !== false &&
       selectorValue === 1 && liveMeasurements.length > 0 &&
       liveMeasurements.every(measurement => pcuMeasurementFresh(measurement, false));
-    const pcu1Summary = investigation?.modules?.["1"] || null;
-    const pcu2Summary = investigation?.modules?.["2"] || null;
-    const historical1 = moduleMaps[1];
-    const pcu1Map = {
-      ...historical1,
+    const autoSummary = moduleId => {
+      const item = automaticModules?.[moduleId];
+      return item && (item.serial_ascii || item.fresh === true ||
+        item.captured_at) ? item : null;
+    };
+    const pcu1Summary = autoSummary("1") ||
+      investigation?.modules?.["1"] || automaticModules?.["1"] || null;
+    const pcu2Summary = autoSummary("2") ||
+      investigation?.modules?.["2"] || automaticModules?.["2"] || null;
+    // Automatic measurements take precedence over the historical one-shot
+    // capture whenever valid. Only fall back to selected live telemetry for
+    // PCU 1 when no automatic module 1 measurement exists.
+    const pcu1Map = auto1 ? moduleMaps[1] : {
+      ...moduleMaps[1],
       state,
       stateLabel: null,
       internal,
@@ -1545,45 +1578,74 @@ function renderPcuPanel(snapshot, map, deviceId, status, stale) {
       lvCurrent: electrode.lvCurrent,
       lvPower: electrode.lvPower,
     };
+    const auto1Fresh = auto1 &&
+      pcu1Summary?.fresh === true &&
+      pcuMeasurementsAllFresh(pcu1Map, stale) &&
+      selectorConsistent !== false;
+    const liveFresh = auto1 ? Boolean(auto1Fresh) : selectedLiveFresh;
     const verified = investigation?.ok === true &&
       investigation?.outcome === "success" &&
       investigation?.restoration_verified === true &&
       investigation?.sequential === true &&
       investigation?.simultaneous === false;
     const pcu2Map = moduleMaps[2];
-    const pcu2Verified = verified && pcuModuleHasData(pcu2Map);
+    const auto2Fresh = auto2 &&
+      pcu2Summary?.fresh === true &&
+      pcuMeasurementsAllFresh(pcu2Map, stale);
+    const auto2LastVerified = auto2 && pcuModuleHasData(pcu2Map) &&
+      (pcu2Summary?.freshness === "last_verified" ||
+       pcu2Map.lvPower?.freshness === "last_verified" ||
+       automatic?.restoration?.verified === true);
+    const pcu2Verified = Boolean(
+      auto2Fresh || auto2LastVerified ||
+      (!auto2 && verified && pcuModuleHasData(pcu2Map)));
+    const pcu2Live = Boolean(auto2Fresh);
     const liveStatus = liveFresh ? "LIVE" : "STALE";
-    const pcu2Status = pcu2Verified ? "LAST VERIFIED" : "STALE";
-    const liveTiming = pcuLatestTiming(liveCore);
+    const pcu2Status = pcu2Live ? "LIVE" :
+      (pcu2Verified ? "LAST VERIFIED" : "STALE");
+    const liveTiming = pcuLatestTiming(auto1 ? pcu1Map : liveCore);
     const pcu2Timing = pcuLatestTiming(pcu2Map);
     pcuPanel.selected.textContent = `PCU 1: ${liveStatus} · PCU 2: ${pcu2Status}`;
-    pcuPanel.selected.title = "PCU 1 comes from current scheduled acquisition telemetry (selector 0x6044 read-only). PCU 2 comes from its last verified one-shot investigation capture. Historical sequential comparison is preserved separately in collapsible details.";
+    pcuPanel.selected.title = auto1 || auto2 ?
+      "PCU 1 and PCU 2 use automatic sequential scheduled dual-PCU capture telemetry when valid (never simultaneous); the historical one-shot investigation capture remains separate." :
+      "PCU 1 comes from current scheduled acquisition telemetry (selector 0x6044 read-only). PCU 2 comes from its last verified one-shot investigation capture. Historical sequential comparison is preserved separately in collapsible details.";
     pcuPanel.freshness.textContent =
       `Age: PCU 1 ${liveTiming.ageSeconds == null ? "—" : pcuFormatAge(liveTiming.ageSeconds)} · PCU 2 ${pcu2Timing.ageSeconds == null ? "—" : pcuFormatAge(pcu2Timing.ageSeconds)}`;
-    pcuPanel.freshness.title = "Independent per-module measurement ages; PCU 1 from current scheduled telemetry and PCU 2 from its last verified historical capture. Historical values are never labelled as fresh live measurements.";
-    pcuPanel.scope.textContent = "Scope: PCU 1 live scheduled · PCU 2 last verified · historical comparison separate";
-    pcuPanel.scope.title = "PCU 1 uses current scheduled acquisition telemetry; PCU 2 uses its last verified investigation capture; the original sequential one-shot comparison is preserved in collapsible details with actual timestamps; no simultaneous claim or cross-module aggregation is made.";
-    pcuPanel.dualNote.textContent = investigation?.restoration_verified ?
-      "PCU 1: current scheduled telemetry · PCU 2: last verified one-shot capture · not simultaneous · selector restoration verified for historical capture." :
-      "PCU 1: current scheduled telemetry · PCU 2: last verified one-shot capture · not simultaneous.";
+    pcuPanel.freshness.title = "Independent per-module measurement ages. Automatic sequential captures are never simultaneous; historical values are never labelled as fresh live measurements.";
+    const scopeText = pcu2Live && liveStatus === "LIVE" ? "live" :
+      (pcu2Verified ? "live-and-last-verified" : "stale");
+    pcuPanel.scope.textContent = auto1 || auto2 ?
+      "Scope: automatic sequential PCU 1 / PCU 2 · historical comparison separate" :
+      "Scope: PCU 1 live scheduled · PCU 2 last verified · historical comparison separate";
+    pcuPanel.scope.title = "Automatic sequential dual-PCU captures and/or the last verified investigation capture are shown with their actual timestamps; no simultaneous claim or cross-module aggregation is made.";
+    pcuPanel.dualNote.textContent = auto1 || auto2 ?
+      "PCU 1 and PCU 2: automatic sequential captures with selector restoration verification; not simultaneous; historical one-shot comparison remains separate." :
+      (investigation?.restoration_verified ?
+        "PCU 1: current scheduled telemetry · PCU 2: last verified one-shot capture · not simultaneous · selector restoration verified for historical capture." :
+        "PCU 1: current scheduled telemetry · PCU 2: last verified one-shot capture · not simultaneous.");
     host.dataset.pcuSelectorConsistent = selectorConsistent === false ? "false" :
       selectorConsistent === true ? "true" : "unknown";
     host.dataset.pcuModule = "1,2";
     host.dataset.pcuPcu1Status = liveStatus.toLowerCase();
     host.dataset.pcuPcu2Status = pcu2Status.toLowerCase().replace(" ", "-");
     host.dataset.pcuFreshness = liveFresh ? "live" : "stale";
-    host.dataset.pcuScope = "live-and-last-verified";
+    host.dataset.pcuScope = scopeText;
     host.dataset.pcuSimultaneous = "false";
-    host.dataset.pcuCaptureMode = "dual-source";
+    host.dataset.pcuCaptureMode = auto1 || auto2 ? "automatic-dual" : "dual-source";
 
     renderPcuComparison(pcuPanel.comparison, "pcu_module", 1, pcu1Map, {
       live: true, stale: !liveFresh, allowLastVerified: false,
-      summary: pcu1Summary, titleScope: "current scheduled telemetry",
+      summary: pcu1Summary,
+      titleScope: auto1 ? "automatic sequential PCU 1 capture" :
+        "current scheduled telemetry",
       provenance: pcuPanel.provenance[1],
     });
     renderPcuComparison(pcuPanel.comparison, "pcu_module", 2, pcu2Map, {
-      live: false, stale: !pcu2Verified, allowLastVerified: true,
-      summary: pcu2Summary, titleScope: "last verified one-shot capture",
+      live: pcu2Live, stale: !pcu2Verified,
+      allowLastVerified: !pcu2Live,
+      summary: pcu2Summary,
+      titleScope: pcu2Live ? "automatic live scheduled PCU 2 capture" :
+        "last verified PCU 2 capture",
       provenance: pcuPanel.provenance[2],
     });
     renderPcuCardSelection({status: pcuPanel.comparison.statuses[1],
@@ -1591,19 +1653,26 @@ function renderPcuPanel(snapshot, map, deviceId, status, stale) {
       {mode: "live", stale: !liveFresh, summary: pcu1Summary});
     renderPcuCardSelection({status: pcuPanel.comparison.statuses[2],
       header: pcuPanel.comparison.headers[2]}, 2, pcu2Map,
-      {mode: "last_verified", stale: !pcu2Verified, summary: pcu2Summary});
+      {mode: pcu2Live ? "live" : "last_verified", stale: !pcu2Verified,
+       summary: pcu2Summary});
     schedulePcuTableEnergy(pcuPanel.comparison.table, deviceId, 1,
       pcuModuleHasData(pcu1Map) && liveFresh);
     schedulePcuTableEnergy(pcuPanel.comparison.table, deviceId, 2,
       pcuModuleHasData(pcu2Map) && pcu2Verified);
 
-    const historyHasData = PCU_MODULE_IDS.some(id => pcuModuleHasData(moduleMaps[id]));
+    const historyMaps = Object.fromEntries(PCU_MODULE_IDS.map(id =>
+      [id, pcuModuleMeasurementMap(get, id, "pcu_history_module")]));
+    const hasSeparateHistory = PCU_MODULE_IDS.some(id =>
+      pcuModuleHasData(historyMaps[id]));
+    const displayHistoryMaps = hasSeparateHistory ? historyMaps : moduleMaps;
+    const historyHasData = PCU_MODULE_IDS.some(id =>
+      pcuModuleHasData(displayHistoryMaps[id]));
     pcuPanel.history.hidden = !historyHasData;
     pcuPanel.historyNote.textContent = investigation?.restoration_verified ?
       "Original verified one-shot PCU 1 then PCU 2 capture, preserved separately with actual historical timestamps; selector restoration verified. Not live measurements." :
       "Original one-shot PCU 1 then PCU 2 capture, preserved separately with actual historical timestamps; not simultaneous and not live.";
     pcuPanel.historyMeta.textContent = PCU_MODULE_IDS.map(id => {
-      const timing = pcuLatestTiming(moduleMaps[id]);
+      const timing = pcuLatestTiming(displayHistoryMaps[id]);
       const summary = investigation?.modules?.[String(id)] || null;
       const order = Array.isArray(summary?.capture_order) && summary.capture_order.length ?
         ` · order #${summary.capture_order.join(",")}` : "";
@@ -1613,13 +1682,14 @@ function renderPcuPanel(snapshot, map, deviceId, status, stale) {
       for (const id of PCU_MODULE_IDS) {
         const summary = investigation?.modules?.[String(id)] || null;
         renderPcuComparison(pcuPanel.historyTable, "pcu_history_module", id,
-          moduleMaps[id], {
+          displayHistoryMaps[id], {
             live: false, stale: false, allowLastVerified: true,
             summary, titleScope: "historical sequential one-shot capture (not live)",
             provenance: null,
           });
         renderPcuCardSelection({status: pcuPanel.historyTable.statuses[id],
-          header: pcuPanel.historyTable.headers[id]}, id, moduleMaps[id],
+          header: pcuPanel.historyTable.headers[id]}, id,
+          displayHistoryMaps[id],
           {mode: "last_verified", stale: false, summary});
       }
     }

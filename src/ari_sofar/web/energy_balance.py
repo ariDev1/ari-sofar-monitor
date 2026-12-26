@@ -86,7 +86,8 @@ def _measurement_timestamp(item: Mapping[str, Any] | None) -> str | None:
 
 
 def _usable_measurement(item: Mapping[str, Any] | None, now: datetime, *,
-                        require_fresh_flag: bool = False) -> dict[str, Any]:
+                        require_fresh_flag: bool = False,
+                        allow_last_verified: bool = False) -> dict[str, Any]:
     if not isinstance(item, Mapping):
         return {"usable": False, "reason": "measurement_missing", "value": None}
     value = _finite(item.get("value"))
@@ -96,22 +97,31 @@ def _usable_measurement(item: Mapping[str, Any] | None, now: datetime, *,
         return {"usable": False, "reason": "communication_failed", "value": None}
     if item.get("decode_outcome") not in (None, "success"):
         return {"usable": False, "reason": "decode_failed", "value": None}
-    if item.get("fresh") is False:
-        return {"usable": False, "reason": "stale", "value": None}
-    if require_fresh_flag and item.get("fresh") is not True:
-        return {"usable": False, "reason": "not_live_fresh", "value": None}
     timestamp = _measurement_timestamp(item)
     parsed = _dt(timestamp)
     if parsed is None:
         return {"usable": False, "reason": "timestamp_missing", "value": None}
     age = max(0.0, (now - parsed).total_seconds())
+    last_verified = bool(
+        item.get("fresh") is False and
+        item.get("freshness") in ("last_verified", "stale") and
+        (allow_last_verified or item.get("freshness") == "last_verified"))
+    if item.get("fresh") is False and not last_verified:
+        return {"usable": False, "reason": "stale", "value": None}
+    if require_fresh_flag and item.get("fresh") is not True:
+        return {"usable": False, "reason": "not_live_fresh", "value": None}
     limit = _finite(item.get("measurement_age_s"))
     effective_age = age if limit is None else max(age, float(limit))
-    if effective_age > FRESHNESS_MAX_AGE_S and item.get("fresh") is not True:
+    if not last_verified and effective_age > FRESHNESS_MAX_AGE_S and \
+            item.get("fresh") is not True:
         return {"usable": False, "reason": "stale_age", "value": None}
     return {
         "usable": True, "reason": None, "value": value,
         "timestamp": timestamp, "age_s": round(age, 3),
+        "live": bool(item.get("fresh") is True and
+                     effective_age <= FRESHNESS_MAX_AGE_S),
+        "freshness": "live" if item.get("fresh") is True and
+                     effective_age <= FRESHNESS_MAX_AGE_S else "last_verified",
         "raw": dict(item),
     }
 
@@ -171,9 +181,9 @@ def _module_from_measurements(payload: Mapping[str, Any], module_id: int,
     current_item = get("lv_current_a")
     serial_item = get("serial")
     id_item = get("id")
-    power = _usable_measurement(power_item, now)
-    voltage = _usable_measurement(voltage_item, now)
-    current = _usable_measurement(current_item, now)
+    power = _usable_measurement(power_item, now, allow_last_verified=True)
+    voltage = _usable_measurement(voltage_item, now, allow_last_verified=True)
+    current = _usable_measurement(current_item, now, allow_last_verified=True)
     serial = serial_item.get("value") if isinstance(serial_item, Mapping) else None
     module_identity = id_item.get("value") if isinstance(id_item, Mapping) else None
     try:
@@ -183,6 +193,10 @@ def _module_from_measurements(payload: Mapping[str, Any], module_id: int,
     identity_verified = bool(
         isinstance(serial, str) and serial.strip() and
         module_identity == module_id)
+    live = bool(
+        power["usable"] and power.get("live") is True and
+        voltage["usable"] and voltage.get("live") is True and
+        current["usable"] and current.get("live") is True)
     vi = None
     vi_reason = None
     vi_timestamp = None
@@ -197,33 +211,48 @@ def _module_from_measurements(payload: Mapping[str, Any], module_id: int,
         else:
             vi = voltage["value"] * current["value"]
             vi_timestamp = voltage["timestamp"]
+    source_from_measurement = None
+    for item in (power_item, voltage_item, current_item, serial_item):
+        if isinstance(item, Mapping) and isinstance(item.get("source"), str):
+            source_from_measurement = item["source"]
+            break
+    effective_source = source_from_measurement or source
+    value_freshness = "live" if live else (
+        "last_verified" if power["usable"] else "unavailable")
     return {
         "module": module_id,
-        "source": source,
+        "source": effective_source,
         "serial_ascii": serial,
         "module_identity": module_identity,
         "identity_verified": identity_verified,
         "identity_reason": None if identity_verified else "module_identity_not_verified",
-        "fresh": bool(power["usable"]),
-        "freshness": "live" if power["usable"] else "stale_or_last_verified",
+        "fresh": live,
+        "freshness": "live" if live else (
+            "last_verified" if power["usable"] else "stale_or_unavailable"),
         "captured_at": power.get("timestamp") or _measurement_timestamp(power_item),
         "low_side_power_w": _row(
             power.get("value") if power["usable"] else None, "W",
-            reason=power["reason"], timestamp=power.get("timestamp"),
-            freshness="live" if power["usable"] else "unavailable",
+            reason=None if power["usable"] else power["reason"],
+            timestamp=power.get("timestamp"),
+            freshness=value_freshness,
             formula="pcu low-side power 0x602F",
             sources=[{"name": f"{prefix}_{module_id}_lv_power_w",
                       "value": power.get("value"),
                       "timestamp": power.get("timestamp")}]),
         "lv_voltage_v": _row(
             voltage.get("value") if voltage["usable"] else None, "V",
-            reason=voltage["reason"], timestamp=voltage.get("timestamp")),
+            reason=voltage["reason"], timestamp=voltage.get("timestamp"),
+            freshness="live" if voltage.get("live") else (
+                "last_verified" if voltage["usable"] else "unavailable")),
         "lv_current_a": _row(
             current.get("value") if current["usable"] else None, "A",
-            reason=current["reason"], timestamp=current.get("timestamp")),
+            reason=current["reason"], timestamp=current.get("timestamp"),
+            freshness="live" if current.get("live") else (
+                "last_verified" if current["usable"] else "unavailable")),
         "calculated_lv_vi_w": _row(
             vi, "W", reason=vi_reason, timestamp=vi_timestamp,
-            freshness="live" if vi is not None and voltage["usable"] and current["usable"] else "unavailable",
+            freshness="live" if vi is not None and live else (
+                "last_verified" if vi is not None else "unavailable"),
             formula="PCU low-side voltage × current",
             sources=[
                 {"name": f"{prefix}_{module_id}_lv_voltage_v",
@@ -253,6 +282,10 @@ def extract_pcu_modules(raw_snapshot: Mapping[str, Any] | None,
             state_temp = data.get("state_temperature") if isinstance(data.get("state_temperature"), Mapping) else {}
             identity = data.get("identity") if isinstance(data.get("identity"), Mapping) else {}
             raw_blocks = entry.get("raw_blocks") if isinstance(entry.get("raw_blocks"), Mapping) else {}
+            if not (data and electrical and state_temp and identity and raw_blocks):
+                # No valid automatic module measurement yet; allow historical /
+                # preserved last-verified fallback below.
+                continue
             electrical_block = raw_blocks.get("electrical") if isinstance(raw_blocks.get("electrical"), Mapping) else {}
             state_block = raw_blocks.get("state_temperature") if isinstance(raw_blocks.get("state_temperature"), Mapping) else {}
             identity_block = raw_blocks.get("identity") if isinstance(raw_blocks.get("identity"), Mapping) else {}
@@ -266,9 +299,10 @@ def extract_pcu_modules(raw_snapshot: Mapping[str, Any] | None,
                 isinstance(serial, str) and serial.strip() and
                 module_identity == module_id and
                 identity_block.get("outcome") == "success")
+            electrical_ok = electrical_block.get("outcome") == "success"
+            state_ok = state_block.get("outcome") == "success"
             fresh = bool(entry.get("fresh") is True and
-                         electrical_block.get("outcome") == "success" and
-                         state_block.get("outcome") == "success")
+                         electrical_ok and state_ok)
             timestamp = electrical_block.get("response_received_at") or \
                 state_block.get("response_received_at") or entry.get("captured_at")
             power = _finite(electrical.get("lv_power_w"))
@@ -282,6 +316,9 @@ def extract_pcu_modules(raw_snapshot: Mapping[str, Any] | None,
                 captured_parsed is not None and
                 max(0.0, (now - captured_parsed).total_seconds()) <= FRESHNESS_MAX_AGE_S)
             live = fresh and age_ok
+            displayable = bool(identity_verified and electrical_ok and state_ok)
+            power_value = power if displayable else None
+            vi_value = vi if displayable else None
             modules[module_id] = {
                 "module": module_id,
                 "source": "omarchy_pcu_dual",
@@ -290,12 +327,17 @@ def extract_pcu_modules(raw_snapshot: Mapping[str, Any] | None,
                 "identity_verified": identity_verified,
                 "identity_reason": None if identity_verified else "module_identity_not_verified",
                 "fresh": live,
-                "freshness": "live" if live else "stale_or_last_verified",
+                "freshness": "live" if live else (
+                    "last_verified" if displayable else "stale_or_unavailable"),
                 "captured_at": timestamp,
                 "low_side_power_w": _row(
-                    power if live else None, "W",
-                    reason=None if live else ("module_not_fresh" if power is not None else "measurement_missing"),
-                    timestamp=timestamp, freshness="live" if live else "unavailable",
+                    power_value, "W",
+                    reason=(None if displayable else
+                            "module_not_fresh" if power is not None else
+                            "measurement_missing"),
+                    timestamp=timestamp, freshness=(
+                        "live" if live else
+                        "last_verified" if displayable else "unavailable"),
                     formula="pcu low-side power 0x602F",
                     sources=[{"name": f"pcu_module_{module_id}_lv_power_w",
                               "value": power, "timestamp": timestamp,
@@ -303,9 +345,11 @@ def extract_pcu_modules(raw_snapshot: Mapping[str, Any] | None,
                 "lv_voltage_v": _row(lv_v, "V", timestamp=timestamp),
                 "lv_current_a": _row(lv_i, "A", timestamp=timestamp),
                 "calculated_lv_vi_w": _row(
-                    vi if live else None, "W",
-                    reason=None if live else "module_not_fresh",
-                    timestamp=timestamp, freshness="live" if live else "unavailable",
+                    vi_value, "W",
+                    reason=(None if displayable else "module_not_fresh"),
+                    timestamp=timestamp, freshness=(
+                        "live" if live else
+                        "last_verified" if displayable else "unavailable"),
                     formula="PCU low-side voltage × current"),
                 "raw_evidence": {
                     "identity_raw_words": identity_block.get("raw_words"),
@@ -400,13 +444,17 @@ def extract_pcu_modules(raw_snapshot: Mapping[str, Any] | None,
                                                source="omarchy_pcu_investigation")
         summary = inv_modules.get(str(module_id)) if isinstance(
             inv_modules.get(str(module_id)), Mapping) else {}
-        historical["serial_ascii"] = summary.get("serial_ascii") or historical.get("serial_ascii")
+        summary_serial = summary.get("serial_ascii")
         summary_id = summary.get("module_id")
         try:
             summary_id = int(summary_id) if summary_id is not None else None
         except (TypeError, ValueError):
             summary_id = None
-        if summary_id is not None:
+        # Automatic last-verified measurements carry their own identity; only
+        # fill missing identity from the historical investigation summary.
+        if not historical.get("serial_ascii"):
+            historical["serial_ascii"] = summary_serial
+        if historical.get("module_identity") is None and summary_id is not None:
             historical["module_identity"] = summary_id
         historical["identity_verified"] = bool(
             isinstance(historical.get("serial_ascii"), str) and
@@ -416,7 +464,7 @@ def extract_pcu_modules(raw_snapshot: Mapping[str, Any] | None,
             "module_identity_or_serial_not_visible"
         historical["fresh"] = False
         historical["freshness"] = "last_verified"
-        # Historical values are preserved for display but never combined as fresh.
+        # Last-verified values are preserved for display but never combined as fresh.
         historical["low_side_power_w"]["freshness"] = "last_verified" if \
             historical["low_side_power_w"]["value"] is not None else "unavailable"
         historical["calculated_lv_vi_w"]["freshness"] = "last_verified" if \

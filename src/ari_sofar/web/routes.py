@@ -1429,7 +1429,12 @@ async def battery_energy_balance(request):
             snapshot_error = f"{type(exc).__name__}: {exc}"
             latest_payload = {"measurements": [], "blocks": []}
         inverter = extract_inverter_power(latest_payload, now)
-        modules = extract_pcu_modules(raw_snapshot, latest_payload, now)
+        pcu_projection_error = None
+        try:
+            modules = extract_pcu_modules(raw_snapshot, latest_payload, now)
+        except Exception as exc:
+            modules = {}
+            pcu_projection_error = f"{type(exc).__name__}: {exc}"
         try:
             history_payload = await _fetch_local_history(
                 device, start=start_iso, end=end_iso,
@@ -1461,6 +1466,7 @@ async def battery_energy_balance(request):
             "additional_modbus_requests": False,
             "snapshot_error": snapshot_error,
             "history_error": history_error,
+            "pcu_projection_error": pcu_projection_error,
         }
     else:
         latest_payload = await _query(request, "latest", device.id)

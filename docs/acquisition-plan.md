@@ -308,9 +308,24 @@ estimator/latency-model tolerance that was corrected by recording clock-
 measured latency and conservative PCU step estimates), still comfortably below
 the 1 s poll interval and 4 s snapshot/API request timeout; essential reads are
 not dropped to satisfy optional slack.
-The Viewer provides a read-only Battery Energy Balance panel (15 min / 1 h /
-6 h / 24 h common windows) using existing snapshots and RAM-first summaries,
-with explicit `—` unavailable states and aligned-bucket deltas only; see
+Automatic captures are published end-to-end through the existing authenticated
+snapshot API and Viewer projection. `snapshot_views.py` exposes the current
+automatic modules as `pcu_module_1_*` / `pcu_module_2_*` measurements
+(`source=omarchy_pcu_dual`, `freshness=live` while valid), while the optional
+historical one-shot investigation remains separately available as
+`pcu_history_module_*` measurements and in collapsible Viewer details.
+Automatic measurements take precedence over historical one-shot values when
+valid; historical values are never substituted for live data. Each successful
+identity- and restoration-verified automatic PCU 2 capture is also preserved in
+a compact, checksummed, owner-only bounded store (`pcu-dual-last-verified.json`,
+single atomic record, no continuous detailed database) and reloaded before any
+cycle after a restart as `pcu_dual_last_verified` (qualified `last_verified`,
+never live). PCU publication, serialization, persistence, recording and Viewer
+projection failures are isolated and reported explicitly without stopping
+essential acquisition or suppressing restoration state. The Viewer provides a
+read-only Battery Energy Balance panel (15 min / 1 h / 6 h / 24 h common
+windows) using existing snapshots and RAM-first summaries, with explicit `—`
+unavailable states and aligned-bucket deltas only; see
 [energy-balance](energy-balance.md).
 See
 [research/ari-pcu-selector-firmware-memory-analysis-20261226](research/ari-pcu-selector-firmware-memory-analysis-20261226.md)
