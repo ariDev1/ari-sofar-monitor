@@ -1,0 +1,47 @@
+# Battery Energy Balance (read-only Viewer panel)
+
+The right column beneath the existing **Battery** panel contains a compact
+**Battery Energy Balance** panel. Authoritative computation lives in
+`src/ari_sofar/web/energy_balance.py`; the read-only route is
+`GET /api/v1/devices/{device_id}/battery-energy-balance?window_s=...` (60 s to
+24 h, default 1 h). The Viewer offers 15 min, 1 h, 6 h and 24 h common windows
+and refreshes at a bounded cadence. No additional Modbus requests, writes or
+continuous measurement logging are introduced; it reuses the existing latest
+snapshot and RAM-first summaries.
+
+## Displayed quantities
+
+Power comparison: inverter reported battery power, inverter calculated battery
+V×I, PCU 1 low-side power and calculated V×I, PCU 2 low-side power and
+calculated V×I, combined PCU low-side power, combined calculated low-side V×I
+and apparent power residual. Energy/SOC comparison: integrated inverter
+battery net energy, integrated PCU 1 and PCU 2 energy, combined PCU energy,
+apparent energy residual and SOC change over the selected common window.
+
+## Qualification rules
+
+* Unavailable values are displayed as `—` with the explicit reason in the
+  tooltip/title.
+* Inverter battery power and V×I must be present, successful and fresh/current;
+  PCU values are displayed from live or last-verified capture according to their
+  source qualification.
+* Combined PCU power/V×I and apparent power residual are withheld unless both
+  modules are live/fresh, their module identity is verified, and the relevant
+  capture/inverter timestamps align within the configured alignment window
+  (currently 10 s; maximum observed skew is reported). Historical PCU 2
+  one-shot values are never combined as live data.
+* Integrated energy uses aligned **same-bucket deltas** over the common
+  observation window from existing RAM-first summaries. Cumulative counters
+  are never compared across different integration periods. Common aligned
+  bucket ratio and coverage fraction must meet the documented thresholds; PCU 2
+  history absence makes combined PCU energy and residual unavailable rather
+  than partially summed.
+* SOC change uses first/last usable values over the selected window only when
+  coverage is sufficient.
+* Residuals are apparent differences only (inverter reported power minus
+  combined PCU low-side power; aligned inverter net energy minus aligned
+  combined PCU net energy). They are never labelled or interpreted as confirmed
+  conversion losses, efficiency or excess energy.
+* Labor has no Omarchy local integrated-energy summaries or PCU telemetry on
+  its Viewer SQLite path; those rows are explicitly unavailable while inverter
+  latest values and Viewer SQLite SOC change remain available where qualified.

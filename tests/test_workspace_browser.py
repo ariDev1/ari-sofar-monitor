@@ -21,7 +21,7 @@ from test_history_layers_browser import (ROOT, HistoryTransport,
                                          build_history_database)
 
 PANELS = ("ac-inverter", "ac-pcc", "ac-load", "dc-input", "battery", "battery-pcu",
-          "internal", "quadrant", "history")
+          "battery-energy-balance", "internal", "quadrant", "history")
 STORAGE_KEY = "ari-sofar.workspace.panels.v1"
 
 

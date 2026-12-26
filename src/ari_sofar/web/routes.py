@@ -3,6 +3,7 @@ import asyncio
 from datetime import datetime, timedelta, timezone
 import queue
 import threading
+from typing import Any, Mapping
 
 from aiohttp import web
 from ari_sofar import __version__
@@ -1340,6 +1341,152 @@ async def energy(request):
                                            start, end, maximum_gap))
 
 
+def _energy_balance_soc_summary_labor(summary: Mapping[str, Any],
+                                       start: datetime, end: datetime) -> dict[str, Any]:
+    first = summary.get("first") if isinstance(summary.get("first"), Mapping) else None
+    last = summary.get("last") if isinstance(summary.get("last"), Mapping) else None
+    count = int(summary.get("count") or 0)
+    if not first or not last or count < 2:
+        return {"available": False, "reason": "soc_history_unavailable",
+                "value": None, "unit": "pp", "coverage_fraction": 0.0}
+    first_ts = _dt_energy(first.get("response_received_at"))
+    last_ts = _dt_energy(last.get("response_received_at"))
+    first_value = _finite_energy(first.get("value"))
+    last_value = _finite_energy(last.get("value"))
+    if first_ts is None or last_ts is None or first_value is None or last_value is None:
+        return {"available": False, "reason": "soc_value_missing",
+                "value": None, "unit": "pp", "coverage_fraction": 0.0}
+    duration = max(0.0, (end - start).total_seconds())
+    span = max(0.0, (last_ts - first_ts).total_seconds())
+    coverage = min(1.0, span / duration) if duration > 0 else 0.0
+    if coverage < 0.5:
+        return {"available": False,
+                "reason": f"insufficient_soc_coverage_{coverage:.3f}",
+                "value": None, "unit": "pp",
+                "coverage_fraction": round(coverage, 4)}
+    return {
+        "available": True, "reason": None,
+        "value": round(last_value - first_value, 2), "unit": "pp",
+        "first_value": first_value, "last_value": last_value,
+        "first_timestamp": first_ts.isoformat(),
+        "last_timestamp": last_ts.isoformat(),
+        "coverage_fraction": round(coverage, 4),
+        "sample_count": count,
+        "formula": "battery1_soc(last) − battery1_soc(first) over the selected window",
+    }
+
+
+def _dt_energy(value: Any) -> datetime | None:
+    if value in (None, ""):
+        return None
+    try:
+        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def _finite_energy(value: Any) -> float | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if number == number and number not in (
+        float("inf"), float("-inf")) else None
+
+
+async def battery_energy_balance(request):
+    """Read-only Battery Energy Balance using existing snapshots/summaries."""
+    from .energy_balance import (
+        compute_energy_balance, extract_inverter_power, extract_pcu_modules,
+        summarize_soc_samples,
+    )
+    device = _device(request)
+    now = datetime.now(timezone.utc)
+    window_s = _bounded_int(request.query.get("window_s", "3600"),
+                            "window_s", 86400, 60)
+    end_dt = _time(request.query["end"]) if "end" in request.query else now
+    start_dt = _time(request.query["start"]) if "start" in request.query else \
+        end_dt - timedelta(seconds=window_s)
+    if start_dt >= end_dt:
+        raise web.HTTPBadRequest(text="start must be before end")
+    start_iso, end_iso = start_dt.isoformat(), end_dt.isoformat()
+    raw_snapshot = None
+    snapshot_error = None
+    resolution = None
+    history_error = None
+    if getattr(device, "transport", None) == "shared_snapshot":
+        from .snapshot_views import fetch_snapshot_for_device, snapshot_to_latest
+        catalogue = _runtime(request).catalogues.get(device.id)
+        try:
+            raw_snapshot = await fetch_snapshot_for_device(device)
+            latest_payload = snapshot_to_latest(raw_snapshot, device, catalogue)
+        except Exception as exc:
+            snapshot_error = f"{type(exc).__name__}: {exc}"
+            latest_payload = {"measurements": [], "blocks": []}
+        inverter = extract_inverter_power(latest_payload, now)
+        modules = extract_pcu_modules(raw_snapshot, latest_payload, now)
+        try:
+            history_payload = await _fetch_local_history(
+                device, start=start_iso, end=end_iso,
+                channels=["integrated_battery_net_wh",
+                          "integrated_pcu_1_lv_net_wh",
+                          "integrated_pcu_2_lv_net_wh"],
+                limit=5000, after=None, include_raw=False)
+            energy_samples = list(history_payload.get("samples") or [])
+            resolution = history_payload.get("resolution")
+        except Exception as exc:
+            history_error = f"{type(exc).__name__}: {exc}"
+            energy_samples = []
+        try:
+            soc_payload = await _fetch_local_history(
+                device, start=start_iso, end=end_iso,
+                channels=["battery1_soc"], limit=5000, after=None,
+                include_raw=False)
+            soc = summarize_soc_samples(
+                list(soc_payload.get("samples") or []), start_dt, end_dt)
+            resolution = resolution or soc_payload.get("resolution")
+        except Exception as exc:
+            history_error = history_error or f"{type(exc).__name__}: {exc}"
+            soc = {"available": False, "reason": "soc_history_unavailable",
+                   "value": None, "unit": "pp", "coverage_fraction": 0.0}
+        source = {
+            "snapshot": "omarchy_ram_snapshot",
+            "history": "omarchy_compact_summaries",
+            "read_only": True,
+            "additional_modbus_requests": False,
+            "snapshot_error": snapshot_error,
+            "history_error": history_error,
+        }
+    else:
+        latest_payload = await _query(request, "latest", device.id)
+        inverter = extract_inverter_power(latest_payload, now)
+        modules = {}
+        energy_samples = []
+        summary = await _query(request, "measurement_period_summary",
+                               device.id, "battery1_soc", start_iso, end_iso)
+        soc = _energy_balance_soc_summary_labor(summary, start_dt, end_dt)
+        resolution = "viewer_sqlite_measurements"
+        source = {
+            "snapshot": "viewer_sqlite_latest",
+            "history": "viewer_sqlite_measurements",
+            "read_only": True,
+            "additional_modbus_requests": False,
+            "note": ("Labor has no Omarchy local integrated-energy summaries or "
+                     "PCU telemetry; unavailable energy/PCU rows are reported "
+                     "explicitly as —."),
+        }
+    payload = compute_energy_balance(
+        device_id=device.id, window_start=start_iso, window_end=end_iso,
+        resolution=resolution, inverter=inverter, modules=modules,
+        energy_history=energy_samples, soc=soc, source=source)
+    return web.json_response(payload)
+
+
 async def auxiliary_snapshots(request):
     device = _device(request)
     limit = _bounded_int(request.query.get("limit", 30), "limit", 100, 1)
@@ -1803,6 +1950,8 @@ def register_routes(app):
                        diagnostic_history)
     app.router.add_get("/api/v1/devices/{device_id}/derived", derived)
     app.router.add_get("/api/v1/devices/{device_id}/energy", energy)
+    app.router.add_get("/api/v1/devices/{device_id}/battery-energy-balance",
+                       battery_energy_balance)
     app.router.add_get("/api/v1/devices/{device_id}/auxiliary/snapshots", auxiliary_snapshots)
     app.router.add_get("/api/v1/devices/{device_id}/auxiliary/snapshots/{snapshot_id}",
                        auxiliary_snapshot)

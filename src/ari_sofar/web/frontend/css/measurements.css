@@ -346,3 +346,63 @@
   pointer-events: none;
 }
 .measurement-origin-tooltip[hidden] { display: none; }
+
+/* Compact PCU 1 / PCU 2 comparison table (replaces duplicated module cards) */
+.pcu-single { display: contents; }
+.pcu-dual { grid-column: 1 / -1; display: grid; gap: 6px; min-width: 0; }
+.pcu-dual[hidden] { display: none !important; }
+.pcu-comparison-table { width: 100%; border-collapse: collapse; table-layout: fixed; font-family: var(--mono); font-size: .58rem; font-variant-numeric: tabular-nums; }
+.pcu-comparison-table thead th { padding: 4px 5px; border-bottom: 1px solid var(--border-strong); background: var(--inset); color: var(--muted); font-size: .54rem; font-weight: 600; text-transform: uppercase; letter-spacing: .04em; text-align: right; vertical-align: baseline; }
+.pcu-comparison-table thead th:first-child { width: 34%; text-align: left; }
+.pcu-comparison-table tbody th { padding: 3px 5px; border-bottom: 1px solid var(--row-divider); color: var(--muted); font-size: .57rem; font-weight: 500; text-align: left; line-height: 1.25; white-space: normal; }
+.pcu-comparison-table tbody tr.calc { border-top: 1px solid var(--border); }
+.pcu-comparison-table tbody tr.calc th { color: var(--accent); }
+.pcu-comparison-cell { padding: 2px 5px; border-bottom: 1px solid var(--row-divider); text-align: right; vertical-align: baseline; white-space: nowrap; min-width: 0; }
+.pcu-comparison-cell strong { color: var(--text); font-size: .62rem; font-weight: 700; }
+.pcu-comparison-cell .unit { display: inline-block; min-width: 22px; margin-left: 3px; color: var(--muted); font-size: .52rem; text-align: left; }
+.pcu-comparison-cell[data-value-available=false] strong,
+.pcu-comparison-cell.unavailable strong { color: var(--electrical-unavailable); }
+.pcu-comparison-cell .measurement-indicator { margin-left: 2px; }
+.pcu-module-column-title { display: inline-block; margin-right: 5px; color: var(--accent); }
+.pcu-module-column-title + .pcu-module-status { display: inline-block; padding: 1px 5px; border: 1px solid var(--border); background: var(--surface-2); color: var(--muted); font: 700 .50rem/1.3 var(--mono); letter-spacing: .04em; }
+.pcu-module-status[data-status=live] { color: var(--quantity-soc); border-color: var(--quantity-soc); }
+.pcu-module-status[data-status=last-verified] { color: var(--accent); }
+.pcu-module-status[data-status=stale] { color: var(--danger); border-color: var(--danger); }
+.pcu-details { border: 1px solid var(--border); background: var(--inset); padding: 4px 7px; min-width: 0; }
+.pcu-details > summary { color: var(--accent); cursor: pointer; font: 700 .58rem/1.5 var(--mono); }
+.pcu-details[hidden] { display: none !important; }
+.pcu-provenance-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px 12px; margin-top: 4px; }
+.pcu-provenance-card { min-width: 0; }
+.pcu-provenance-card h4 { margin: 0 0 3px; color: var(--accent); font-size: .60rem; }
+.pcu-provenance-row { grid-template-columns: minmax(86px, 1fr) auto auto auto; font-size: .56rem; }
+.pcu-provenance-row .label { font-size: .54rem; }
+.pcu-provenance-line, .pcu-history-meta { margin: 4px 0 0; color: var(--muted); font: .53rem/1.45 var(--mono); overflow-wrap: anywhere; }
+.pcu-history > h4 { margin: 5px 0 2px; color: var(--accent); font-size: .60rem; }
+.pcu-history .pcu-comparison-table { margin-top: 5px; }
+.pcu-history .pcu-scope-note { padding-left: 0; }
+@media (max-width: 760px) {
+  .pcu-provenance-grid { grid-template-columns: 1fr; }
+  .pcu-comparison-table thead th:first-child { width: 40%; }
+}
+
+/* Battery Energy Balance panel (right column beneath Battery) */
+.energy-balance-body { padding: 6px 10px 7px; min-width: 0; display: grid; gap: 6px; }
+.energy-balance-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; min-width: 0; }
+.energy-balance-window { display: inline-flex; align-items: center; gap: 4px; color: var(--muted); font: .56rem var(--mono); }
+.energy-balance-window select { min-height: 22px; padding: 1px 4px; font: .56rem var(--mono); }
+.energy-balance-meta { color: var(--muted); font: .52rem/1.4 var(--mono); overflow-wrap: anywhere; min-width: 0; }
+.energy-balance-table { width: 100%; border-collapse: collapse; table-layout: fixed; font-family: var(--mono); font-size: .58rem; font-variant-numeric: tabular-nums; }
+.energy-balance-table thead th { padding: 2px 4px; border-bottom: 1px solid var(--border-strong); color: var(--muted); font-size: .52rem; font-weight: 600; text-transform: uppercase; letter-spacing: .04em; text-align: right; }
+.energy-balance-table thead th:first-child { width: 58%; text-align: left; }
+.energy-balance-table tbody th { padding: 2px 4px; border-bottom: 1px solid var(--row-divider); color: var(--muted); font-size: .56rem; font-weight: 500; text-align: left; white-space: normal; line-height: 1.25; }
+.energy-balance-table tbody tr.derived { border-top: 1px solid var(--border); }
+.energy-balance-table tbody tr.derived th { color: var(--accent); }
+.energy-balance-table td { padding: 2px 4px; border-bottom: 1px solid var(--row-divider); text-align: right; white-space: nowrap; min-width: 0; }
+.energy-balance-table td strong { color: var(--text); font-size: .62rem; font-weight: 700; }
+.energy-balance-table td .unit { display: inline-block; min-width: 24px; margin-left: 3px; color: var(--muted); font-size: .52rem; text-align: left; }
+.energy-balance-table td[data-available=false] strong { color: var(--electrical-unavailable); }
+.energy-balance-table td .measurement-indicator { margin-left: 2px; }
+.energy-balance-note { margin: 0; color: var(--muted); font: .52rem/1.45 var(--mono); }
+@media (max-width: 760px) {
+  .energy-balance-table thead th:first-child { width: 62%; }
+}

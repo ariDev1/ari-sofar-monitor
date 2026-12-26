@@ -1,7 +1,8 @@
 // SOFAR labels map to stable catalogue IDs, never to inferred flow directions.
 import {formatValue} from "./formatting.js";
 import {latest as queryLatest, localHistory as queryLocalHistory,
-  series as querySeries, auxiliarySnapshots, auxiliarySnapshot}
+  series as querySeries, auxiliarySnapshots, auxiliarySnapshot,
+  batteryEnergyBalance}
   from "./api.js";
 import {quantityOf, electricalPresentation, applyElectricalValue,
   activePowerDirection} from "./color-semantics.js";
@@ -697,6 +698,7 @@ function pcuEnergyChannels(moduleId) {
 const PCU_TEMPERATURE_DELTA_CHANNEL = "pcu_temperature_delta";
 let pcuPanelBuilt = false;
 const pcuPanel = {};
+let deviceIdForPcu = null;
 const pcuEnergyRequests = new WeakMap();
 
 function pcuLastVerified(measurement) {
@@ -813,71 +815,111 @@ function buildPcuEnergyGroup(title = "Integrated low-side energy", key = "energy
   energy.append(energyMeta, energyGrid);
   return {energy, energyMeta, energyGrid};
 }
-function buildPcuModuleCard(moduleId, {prefix = "pcu_module", includeEnergy = true} = {}) {
-  const channel = suffix => `${prefix}_${moduleId}_${suffix}`;
-  const history = prefix !== "pcu_module";
-  const card = document.createElement("section");
-  card.className = "pcu-module-card";
-  if (history) card.dataset.pcuHistoryCard = String(moduleId);
-  else card.dataset.pcuModuleCard = String(moduleId);
-  const header = document.createElement("div");
-  header.className = "pcu-module-card-header";
-  const title = document.createElement("h3");
-  title.textContent = `PCU ${moduleId}`;
-  const status = document.createElement("span");
-  status.className = "pcu-module-status";
-  status.dataset.pcuModuleStatus = "";
-  status.textContent = history ? "LAST VERIFIED" : "STALE";
-  const capture = document.createElement("span");
-  capture.className = "pcu-module-capture";
-  capture.dataset.pcuModuleCapture = "";
-  capture.textContent = history ? "Historical sequential capture" :
-    "Current scheduled telemetry";
-  header.append(title, status, capture);
-  card.append(header);
-
-  const identity = pcuSection("Module identity / state", "identity");
-  const idRow = createRow("Module identity", channel("id"));
-  const serialRow = createRow("Module serial", channel("serial"));
-  const stateRow = createRow("Module state", channel("state_code"));
-  identity.append(idRow, serialRow, stateRow);
-
-  const hv = pcuSection("High-voltage side", "hv");
-  const hvVoltageRow = createRow("DC high-voltage side", channel("hv_voltage_v"));
-  hv.append(hvVoltageRow);
-
-  const lv = pcuSection("Low-voltage side", "lv");
-  const lvVoltageRow = createRow("DC low-voltage side", channel("lv_voltage_v"));
-  const lvCurrentRow = createRow("Low-side current", channel("lv_current_a"));
-  const lvPowerRow = createRow("Low-side power", channel("lv_power_w"));
-  const lvViRow = createRow("LV V×I (calculated)", channel("lv_vi_w"));
-  lvViRow.classList.add("derived");
-  lvViRow.dataset.pcuVi = "";
-  lv.append(lvVoltageRow, lvCurrentRow, lvPowerRow, lvViRow);
-
-  const thermal = pcuSection("Thermal measurements", "thermal");
-  const internalRow = createRow("PCU internal", channel("internal_temperature_c"));
-  const radiatorRow = createRow("PCU radiator 1", channel("radiator1_temperature_c"));
-  thermal.append(internalRow, radiatorRow);
-
-  const timing = pcuSection("Measurement age", "age");
-  const ageRow = createRow("Latest reading age", channel("measurement_age"));
-  timing.append(ageRow);
-
-  let energyParts = null;
-  if (includeEnergy) {
-    energyParts = buildPcuEnergyGroup("Module low-side energy", "energy");
-    card.append(identity, hv, lv, thermal, timing, energyParts.energy);
-  } else {
-    card.append(identity, hv, lv, thermal, timing);
+const PCU_COMPARISON_ROWS = Object.freeze([
+  {key: "state", label: "State", suffix: "state_code", kind: "state",
+   title: "PCU state 0x6020 (enum: 0 Update, 1 Check, 2 Normal, 3 Active, 4 Fault, 5 Permanent fault)"},
+  {key: "hv", label: "High-side voltage", suffix: "hv_voltage_v", kind: "measurement",
+   unit: "V", title: "DC high-voltage side voltage 0x602C; no high-side current/power register documented"},
+  {key: "lv_voltage", label: "Low-side voltage", suffix: "lv_voltage_v", kind: "measurement",
+   unit: "V", title: "DC low-voltage side voltage 0x602D"},
+  {key: "lv_current", label: "Low-side current", suffix: "lv_current_a", kind: "measurement",
+   unit: "A", title: "DC low-side current 0x602E (charging positive, discharging negative)"},
+  {key: "lv_power", label: "Low-side power", suffix: "lv_power_w", kind: "measurement",
+   unit: "W", title: "DC low-side power 0x602F (10 W/LSB; charging positive, discharging negative); not aggregate battery power"},
+  {key: "lv_vi", label: "Calculated V×I", suffix: "lv_vi_w", kind: "calculated_vi",
+   unit: "W", title: "Calculated low-side V×I = 0x602D voltage × 0x602E current; derived from quantized words; descriptive only, not conversion loss or efficiency"},
+  {key: "internal", label: "Internal temperature", suffix: "internal_temperature_c", kind: "measurement",
+   unit: "°C", title: "Chassis internal temperature 0x6021"},
+  {key: "radiator", label: "Radiator temperature", suffix: "radiator1_temperature_c", kind: "measurement",
+   unit: "°C", title: "Radiator 1 temperature 0x6022"},
+  {key: "charge", label: "Integrated charge", suffix: "integrated_charge_wh", kind: "energy",
+   unit: "Wh", energyKind: "charge", title: "RAM-first locally integrated PCU module low-side charge; not a device counter; gaps are not bridged"},
+  {key: "discharge", label: "Integrated discharge", suffix: "integrated_discharge_wh", kind: "energy",
+   unit: "Wh", energyKind: "discharge", title: "RAM-first locally integrated PCU module low-side discharge; not a device counter; gaps are not bridged"},
+  {key: "net", label: "Integrated net energy", suffix: "integrated_net_wh", kind: "energy",
+   unit: "Wh", energyKind: "net", title: "RAM-first locally integrated PCU module low-side net energy; not a device counter; gaps are not bridged"},
+  {key: "age", label: "Measurement age", suffix: "measurement_age", kind: "age",
+   title: "Age since the actual capture/response timestamp; timestamps are shown in details"},
+]);
+function pcuComparisonCell(channel, moduleId = null) {
+  const cell = document.createElement("td");
+  cell.className = "pcu-comparison-cell";
+  cell.dataset.channel = channel || "";
+  if (moduleId != null) cell.dataset.pcuModule = String(moduleId);
+  const strong = document.createElement("strong");
+  strong.textContent = "—";
+  const unit = document.createElement("span");
+  unit.className = "unit";
+  const indicator = document.createElement("sup");
+  indicator.className = "measurement-indicator is-empty";
+  indicator.setAttribute("aria-hidden", "true");
+  cell.append(strong, unit, indicator);
+  return cell;
+}
+function pcuComparisonChannel(prefix, moduleId, row) {
+  if (row.kind === "energy") {
+    return `integrated_pcu_${moduleId}_lv_${row.energyKind}_wh`;
   }
-  return {
-    card, status, capture, idRow, serialRow, stateRow, hvVoltageRow,
-    lvVoltageRow, lvCurrentRow, lvPowerRow, lvViRow, internalRow,
-    radiatorRow, ageRow,
-    energyGrid: energyParts?.energyGrid || null,
-    energyMeta: energyParts?.energyMeta || null,
-  };
+  return `${prefix}_${moduleId}_${row.suffix}`;
+}
+function buildPcuComparisonTable(prefix, {includeEnergy = true, history = false} = {}) {
+  const table = document.createElement("table");
+  table.className = "pcu-comparison-table";
+  table.dataset.pcuComparisonTable = prefix;
+  const thead = document.createElement("thead");
+  const headRow = document.createElement("tr");
+  const corner = document.createElement("th");
+  corner.scope = "col";
+  corner.textContent = "Measurement";
+  headRow.append(corner);
+  const statuses = {};
+  const headers = {};
+  for (const moduleId of PCU_MODULE_IDS) {
+    const th = document.createElement("th");
+    th.scope = "col";
+    th.dataset.pcuModuleHeader = String(moduleId);
+    const label = document.createElement("span");
+    label.className = "pcu-module-column-title";
+    label.textContent = `PCU ${moduleId}`;
+    const status = document.createElement("span");
+    status.className = "pcu-module-status";
+    status.dataset.pcuModuleStatus = String(moduleId);
+    status.textContent = history ? "LAST VERIFIED" : "STALE";
+    th.append(label, status);
+    if (history) th.dataset.pcuHistoryCard = String(moduleId);
+    headRow.append(th);
+    statuses[moduleId] = status;
+    headers[moduleId] = th;
+  }
+  thead.append(headRow);
+  const tbody = document.createElement("tbody");
+  const cells = {};
+  for (const row of PCU_COMPARISON_ROWS) {
+    if (row.kind === "energy" && !includeEnergy) continue;
+    const tr = document.createElement("tr");
+    tr.dataset.pcuRow = row.key;
+    if (row.kind === "calculated_vi" || row.kind === "energy") tr.classList.add("calc");
+    const th = document.createElement("th");
+    th.scope = "row";
+    th.textContent = row.label;
+    th.title = row.title;
+    tr.append(th);
+    for (const moduleId of PCU_MODULE_IDS) {
+      const channel = pcuComparisonChannel(prefix, moduleId, row);
+      const cell = pcuComparisonCell(channel, moduleId);
+      if (row.kind === "energy") cell.dataset.pcuEnergyModule = String(moduleId);
+      tr.append(cell);
+      cells[`${moduleId}:${row.key}`] = cell;
+    }
+    tbody.append(tr);
+  }
+  table.append(thead, tbody);
+  return {table, statuses, headers, cells};
+}
+function pcuComparisonDetailRow(label, channel) {
+  const row = createRow(label, channel);
+  row.classList.add("pcu-provenance-row");
+  return row;
 }
 function buildPcuPanel(host) {
   host.replaceChildren();
@@ -936,35 +978,65 @@ function buildPcuPanel(host) {
   const dualNote = document.createElement("p");
   dualNote.className = "pcu-scope-note pcu-dual-note";
   dualNote.dataset.pcuDualNote = "";
-  dualNote.textContent = "PCU 1 uses current scheduled telemetry · PCU 2 uses its last verified one-shot capture · not simultaneous · historical comparison preserved below.";
-  const cards = {};
-  for (const moduleId of PCU_MODULE_IDS)
-    cards[moduleId] = buildPcuModuleCard(moduleId, {includeEnergy: true});
-  const history = document.createElement("section");
-  history.className = "pcu-history";
+  dualNote.textContent = "PCU 1: current scheduled telemetry · PCU 2: last verified one-shot capture · not simultaneous · selector restoration verified for historical capture.";
+  const comparison = buildPcuComparisonTable("pcu_module", {includeEnergy: true});
+  comparison.table.dataset.pcuComparison = "";
+  comparison.table.setAttribute("aria-label", "Battery PCU 1 and PCU 2 comparison");
+
+  const provenanceDetails = document.createElement("details");
+  provenanceDetails.className = "pcu-details pcu-provenance-details";
+  provenanceDetails.dataset.pcuProvenanceDetails = "";
+  const provenanceSummary = document.createElement("summary");
+  provenanceSummary.textContent = "Serial numbers & technical provenance";
+  const provenanceBody = document.createElement("div");
+  provenanceBody.className = "pcu-provenance-grid";
+  const provenance = {};
+  for (const moduleId of PCU_MODULE_IDS) {
+    const section = document.createElement("section");
+    section.className = "pcu-provenance-card";
+    section.dataset.pcuProvenanceCard = String(moduleId);
+    const heading = document.createElement("h4");
+    heading.textContent = `PCU ${moduleId}`;
+    const idRow = pcuComparisonDetailRow("Module identity", `pcu_module_${moduleId}_id`);
+    const serialRow = pcuComparisonDetailRow("Serial number", `pcu_module_${moduleId}_serial`);
+    const serialWordsRow = pcuComparisonDetailRow("Serial raw words", `pcu_module_${moduleId}_serial_words`);
+    const provenanceLine = document.createElement("p");
+    provenanceLine.className = "pcu-provenance-line";
+    provenanceLine.dataset.pcuProvenanceLine = String(moduleId);
+    section.append(heading, idRow, serialRow, serialWordsRow, provenanceLine);
+    provenanceBody.append(section);
+    provenance[moduleId] = {section, idRow, serialRow, serialWordsRow, provenanceLine};
+  }
+  provenanceDetails.append(provenanceSummary, provenanceBody);
+
+  const history = document.createElement("details");
+  history.className = "pcu-details pcu-history";
   history.dataset.pcuHistory = "";
   history.hidden = true;
-  const historyTitle = document.createElement("h3");
+  const historySummary = document.createElement("summary");
+  historySummary.textContent = "Historical sequential one-shot comparison (not live)";
+  const historyTitle = document.createElement("h4");
   historyTitle.textContent = "Historical sequential comparison · one-shot captures (not simultaneous)";
   const historyNote = document.createElement("p");
   historyNote.className = "pcu-scope-note";
   historyNote.dataset.pcuHistoryNote = "";
   historyNote.textContent = "Original verified one-shot PCU 1 then PCU 2 capture, preserved separately with its actual historical timestamps. These are not live measurements.";
-  const historyCards = {};
-  for (const moduleId of PCU_MODULE_IDS)
-    historyCards[moduleId] = buildPcuModuleCard(moduleId, {
-      prefix: "pcu_history_module", includeEnergy: false});
-  history.append(historyTitle, historyNote,
-    historyCards[1].card, historyCards[2].card);
-  dual.append(dualNote, cards[1].card, cards[2].card, history);
+  const historyMeta = document.createElement("p");
+  historyMeta.className = "pcu-history-meta";
+  historyMeta.dataset.pcuHistoryMeta = "";
+  const historyTable = buildPcuComparisonTable("pcu_history_module", {
+    includeEnergy: false, history: true});
+  history.append(historySummary, historyTitle, historyNote, historyMeta, historyTable.table);
+  dual.append(dualNote, comparison.table, provenanceDetails, history);
 
   host.append(meta, single, dual);
   Object.assign(pcuPanel, {
-    host, meta, selected, freshness, scope, single, dual, dualNote, cards,
-    history, historyNote, historyCards,
-    selectedRow, stateRow, hvVoltageRow, lvVoltageRow, lvCurrentRow,
-    lvPowerRow, internalRow, radiatorRow, batteryTempRow, deltaRow,
-    energyMeta: singleEnergy.energyMeta, energyGrid: singleEnergy.energyGrid,
+    host, meta, selected, freshness, scope, single, dual, dualNote, comparison,
+    provenanceDetails, provenance, history, historyNote, historyMeta,
+    historyTable, selectedRow, stateRow, hvVoltageRow, lvVoltageRow,
+    lvCurrentRow, lvPowerRow, internalRow, radiatorRow, batteryTempRow,
+    deltaRow, energyMeta: singleEnergy.energyMeta,
+    energyGrid: singleEnergy.energyGrid,
   });
   pcuPanelBuilt = true;
 }
@@ -1216,103 +1288,123 @@ function pcuModuleMeasurementMap(get, moduleId, prefix = "pcu_module") {
 function pcuModuleHasData(m) {
   return Boolean(m && Object.values(m).some(Boolean));
 }
-function renderPcuCard(card, moduleId, m, {
-  mode = "live", stale = false, summary = null, history = false,
-} = {}) {
-  if (!card) return;
-  const live = mode === "live";
-  const allowLastVerified = mode !== "live";
-  const hasData = pcuModuleHasData(m);
-  card.card.hidden = history ? !hasData : false;
-  const timing = pcuLatestTiming(m);
-  const ageText = pcuFormatAge(timing.ageSeconds);
-  const timeText = pcuShortTime(timing.timestamp);
-  const order = Array.isArray(summary?.capture_order) && summary.capture_order.length ?
-    summary.capture_order.join(",") : null;
-  const statusText = history ? "LAST VERIFIED" :
-    live ? (stale || !hasData ? "STALE" : "LIVE") :
-      (stale || !hasData ? "STALE" : "LAST VERIFIED");
-  const statusKind = statusText === "LIVE" ? "live" :
-    statusText === "LAST VERIFIED" ? "last-verified" : "stale";
-  card.status.textContent = statusText;
-  card.status.dataset.status = statusKind;
-  card.card.dataset.pcuMeasurementStatus = statusKind;
-  card.card.dataset.pcuModuleAgeS = timing.ageSeconds == null ? "" :
-    String(timing.ageSeconds);
-
-  if (live) {
-    card.capture.textContent = timing.timestamp ?
-      `Current scheduled telemetry · ${timeText} · age ${ageText}` :
-      "Current scheduled telemetry · stale or not acquired";
-    card.capture.title = "PCU 1 uses current scheduled acquisition telemetry. Each row retains its own response timestamp; no historical one-shot value is substituted.";
-  } else if (history) {
-    card.capture.textContent = timing.timestamp ?
-      `Historical sequential capture · ${timeText}${order ? ` · #${order}` : ""} · age ${ageText} · not simultaneous` :
-      "Historical sequential capture · not simultaneous";
-    card.capture.title = "Historical one-shot capture from the verified sequential investigation; timestamp/age are historical, not live.";
-  } else {
-    card.capture.textContent = timing.timestamp ?
-      `Last verified capture · ${timeText}${order ? ` · #${order}` : ""} · age ${ageText} · not live` :
-      "No verified historical capture";
-    card.capture.title = "PCU 2 uses its last verified one-shot investigation capture; timestamp/age are historical, not live.";
+function setPcuTableAgeCell(cell, timestamp, ageSeconds, title, stale) {
+  if (!cell) return;
+  const strong = cell.querySelector("strong");
+  const unitEl = cell.querySelector(".unit");
+  const indicator = cell.querySelector(".measurement-indicator");
+  const available = Boolean(timestamp || ageSeconds != null);
+  const ageText = pcuFormatAge(ageSeconds);
+  strong.textContent = available ? ageText : "—";
+  if (unitEl) unitEl.textContent = "";
+  const measurement = available ? {
+    value: ageSeconds, unit: "s", calculated: true,
+    semantic_status: "calculated", response_received_at: timestamp,
+  } : null;
+  const info = measurementIndicator(measurement, {valueText: ageText});
+  strong.title = `${title}${timestamp ? `; actual timestamp ${timestamp}` : ""}; age ${ageText}${info.description ? `; ${info.description}` : ""}`;
+  applyMeasurementIndicator(cell, measurement, {indicator, info, prefix: title});
+  cell.dataset.stale = stale ? "true" : "false";
+  cell.dataset.valueAvailable = available ? "true" : "false";
+  cell.dataset.measuredAt = timestamp || "";
+  cell.dataset.measurementAge = ageText;
+  cell.dataset.measurementAgeS = ageSeconds == null ? "" : String(ageSeconds);
+  cell.dataset.origin = info.origin;
+  cell.dataset.qualification = info.qualification || "";
+  cell.dataset.indicator = info.symbols;
+  cell.classList.toggle("unavailable", !available);
+}
+const pcuTableEnergyRequests = new WeakMap();
+function schedulePcuTableEnergy(table, deviceId, moduleId, available) {
+  if (!table) return;
+  const cells = [...table.querySelectorAll(
+    `[data-pcu-energy-module="${moduleId}"][data-channel]`)];
+  if (!cells.length) return;
+  let states = pcuTableEnergyRequests.get(table);
+  if (!states) {
+    states = {};
+    pcuTableEnergyRequests.set(table, states);
   }
-
-  const idValue = m.id?.value ?? summary?.module_id ?? null;
-  const serialText = summary?.serial_ascii || m.serial?.value || null;
+  let current = states[moduleId];
+  if (!current) {
+    current = {deviceId: null, available: null, fetchedAt: 0, seq: 0};
+    states[moduleId] = current;
+  }
+  const reset = message => {
+    for (const cell of cells) setComparisonCell(cell, null, message);
+  };
+  if (!deviceId || !available) {
+    if (current.deviceId !== deviceId || current.available !== available ||
+        current.fetchedAt !== 0) {
+      current.deviceId = deviceId;
+      current.available = available;
+      current.fetchedAt = 0;
+      current.seq += 1;
+      reset("No fresh locally integrated PCU low-side energy sample available for combined-freshness window");
+    }
+    return;
+  }
+  const now = Date.now();
+  if (current.deviceId === deviceId && current.available === true &&
+      now - current.fetchedAt < 10000) return;
+  current.deviceId = deviceId;
+  current.available = true;
+  current.fetchedAt = now;
+  const requestSeq = ++current.seq;
+  const end = new Date();
+  const start = new Date(end.getTime() - 6 * 60 * 60 * 1000);
+  queryLocalHistory(deviceId, {
+    start: start.toISOString(), end: end.toISOString(),
+    channels: pcuEnergyChannels(moduleId), limit: 2000,
+  }).then(payload => {
+    if (requestSeq !== current.seq || current.deviceId !== deviceId ||
+        current.available !== true) return;
+    const samples = [...(Array.isArray(payload?.samples) ? payload.samples : [])]
+      .sort((a, b) => String(a.recorded_at || a.response_received_at || "")
+        .localeCompare(String(b.recorded_at || b.response_received_at || "")));
+    const usable = latestUsableComparisons(samples);
+    for (const cell of cells) {
+      const channel = cell.dataset.channel;
+      const sample = usable.latest.get(channel);
+      const measurement = comparisonMeasurement(sample);
+      setComparisonCell(cell, measurement,
+        `Locally integrated by the Omarchy RAM-first runtime from PCU module ${moduleId} low-side power; not a device counter; gaps are not bridged; module-scoped only`);
+    }
+  }).catch(error => {
+    if (requestSeq !== current.seq || current.deviceId !== deviceId ||
+        current.available !== true) return;
+    reset(`Local PCU low-side energy integration unavailable · ${(error?.message || "offline").slice(0, 120)}`);
+  });
+}
+function renderPcuComparison(tablePack, prefix, moduleId, m, {
+  live = false, stale = false, allowLastVerified = false, summary = null,
+  titleScope = "current scheduled telemetry", provenance = null,
+} = {}) {
+  if (!tablePack) return;
+  const cells = tablePack.cells;
+  const rowStale = live ? stale : false;
+  const fieldOptions = {allowLastVerified};
+  const cellFor = key => cells[`${moduleId}:${key}`];
   const stateCode = m.state?.value != null ? Number(m.state.value) : null;
   const stateLabel = m.stateLabel?.value ||
     (stateCode != null ? pcuStateLabel(stateCode) : null);
-  const identityLastVerified = live || allowLastVerified;
-
-  card.idRow.dataset.pcuScope = `module-${moduleId}`;
-  card.serialRow.dataset.pcuScope = `module-${moduleId}`;
-  card.stateRow.dataset.pcuScope = `module-${moduleId}`;
-  card.idRow.dataset.pcuIdentityAgeS = pcuMeasurementAgeSeconds(m.id) == null ? "" :
-    String(pcuMeasurementAgeSeconds(m.id));
-  card.serialRow.dataset.pcuIdentityAgeS = pcuMeasurementAgeSeconds(m.serial || m.serialWords) == null ? "" :
-    String(pcuMeasurementAgeSeconds(m.serial || m.serialWords));
-
-  setPcuCardDisplayRow(card.idRow,
-    idValue != null ? `PCU ${moduleId} · ID ${idValue}` :
-      (hasData ? `PCU ${moduleId}` : null),
-    m.id ? {...m.id, value: idValue ?? m.id.value ?? 0} : null,
-    live ?
-      `PCU ${moduleId} identity from last verified investigation capture; current live selector/state rows are scheduled separately` :
-      `PCU ${moduleId} one-shot module identity 0x6010; firmware echoes the selected ordinal here, so serial and selector/population checks are required`,
-    {stale: live ? false : stale, unit: idValue != null ? `ID ${idValue}` : "",
-      allowLastVerified: identityLastVerified});
-  setPcuCardTextRow(card.serialRow, serialText, m.serial || m.serialWords,
-    live ?
-      `PCU ${moduleId} serial from last verified investigation capture (0x6011–0x601A candidate ASCII high-byte-first); not a live scheduled read` :
-      `PCU ${moduleId} serial 0x6011–0x601A candidate ASCII high-byte-first (raw words preserved; ASCII/U16 conflict documented); module-specific one-shot capture`,
-    {stale: live ? false : stale, allowLastVerified: identityLastVerified});
-  setPcuCardDisplayRow(card.stateRow, stateLabel, m.state ?
-    {...m.state, value: stateCode ?? m.state.value} : null,
-    `PCU ${moduleId} state 0x6020 (enum: 0 Update, 1 Check, 2 Normal, 3 Active, 4 Fault, 5 Permanent fault; raw code ${stateCode ?? "—"}); ${live ? "current scheduled telemetry" : "historical one-shot capture"}`,
+  setPcuCardDisplayRow(cellFor("state"), stateLabel,
+    m.state ? {...m.state, value: stateCode ?? m.state.value} : null,
+    `PCU ${moduleId} state 0x6020 (enum: 0 Update, 1 Check, 2 Normal, 3 Active, 4 Fault, 5 Permanent fault; raw code ${stateCode ?? "—"}); ${titleScope}`,
     {stale, unit: stateCode != null ? `code ${stateCode}` : "",
       allowLastVerified});
-
-  const rowStale = live ? stale : false;
-  const fieldOptions = {allowLastVerified};
-  setPcuMeasurementRow(card.hvVoltageRow, m.hv,
-    `PCU ${moduleId} DC high-voltage side voltage 0x602C; ${live ? "current scheduled telemetry" : "one-shot capture"}; no high-side current/power register documented`,
+  setPcuMeasurementRow(cellFor("hv"), m.hv,
+    `PCU ${moduleId} DC high-voltage side voltage 0x602C; ${titleScope}; no high-side current/power register documented`,
     rowStale, `module-${moduleId}`, fieldOptions);
-  setPcuMeasurementRow(card.lvVoltageRow, m.lvVoltage,
-    `PCU ${moduleId} DC low-voltage side voltage 0x602D; ${live ? "current scheduled telemetry" : "one-shot capture"}`,
+  setPcuMeasurementRow(cellFor("lv_voltage"), m.lvVoltage,
+    `PCU ${moduleId} DC low-voltage side voltage 0x602D; ${titleScope}`,
     rowStale, `module-${moduleId}`, fieldOptions);
-  setPcuMeasurementRow(card.lvCurrentRow, m.lvCurrent,
-    `PCU ${moduleId} DC low-side current 0x602E (charging positive, discharging negative); ${live ? "current scheduled telemetry" : "one-shot capture"}`,
+  setPcuMeasurementRow(cellFor("lv_current"), m.lvCurrent,
+    `PCU ${moduleId} DC low-side current 0x602E (charging positive, discharging negative); ${titleScope}`,
     rowStale, `module-${moduleId}`, fieldOptions);
-  setPcuMeasurementRow(card.lvPowerRow, m.lvPower,
-    `PCU ${moduleId} DC low-side power 0x602F (10 W/LSB; charging positive, discharging negative); ${live ? "current scheduled telemetry" : "module-scoped one-shot capture"}; not aggregate battery power`,
+  setPcuMeasurementRow(cellFor("lv_power"), m.lvPower,
+    `PCU ${moduleId} DC low-side power 0x602F (10 W/LSB; charging positive, discharging negative); ${titleScope}; not aggregate battery power`,
     rowStale, `module-${moduleId}`, fieldOptions);
-  setPcuMeasurementRow(card.internalRow, m.internal,
-    `PCU ${moduleId} chassis internal temperature 0x6021; ${live ? "current scheduled telemetry" : "one-shot capture"}`,
-    rowStale, `module-${moduleId}`, fieldOptions);
-  setPcuMeasurementRow(card.radiatorRow, m.radiator,
-    `PCU ${moduleId} radiator 1 temperature 0x6022; ${live ? "current scheduled telemetry" : "one-shot capture"}`,
-    rowStale, `module-${moduleId}`, fieldOptions);
-
   const lvVoltage = m.lvVoltage?.value != null ? Number(m.lvVoltage.value) : null;
   const lvCurrent = m.lvCurrent?.value != null ? Number(m.lvCurrent.value) : null;
   const vi = lvVoltage != null && lvCurrent != null &&
@@ -1320,18 +1412,79 @@ function renderPcuCard(card, moduleId, m, {
     lvVoltage * lvCurrent : null;
   const viTimestamp = [pcuMeasurementTimestamp(m.lvVoltage),
     pcuMeasurementTimestamp(m.lvCurrent)].filter(Boolean).sort().at(-1) || null;
-  setPcuCalculatedRow(card.lvViRow, vi, "W",
+  setPcuCalculatedRow(cellFor("lv_vi"), vi, "W",
     `Calculated PCU ${moduleId} low-side V×I = 0x602D voltage × 0x602E current; derived from quantized words; descriptive only, not conversion loss or efficiency`,
     viTimestamp, rowStale);
-  setPcuAgeRow(card.ageRow, timing.timestamp, timing.ageSeconds,
-    live ? `Current scheduled telemetry age for PCU ${moduleId}` :
-      `Historical capture age for PCU ${moduleId}`, rowStale);
-  if (card.energyGrid) {
-    schedulePcuEnergy(card.energyGrid, card.energyMeta, deviceIdForPcu,
-      hasData && (live ? !stale : true), moduleId);
+  setPcuMeasurementRow(cellFor("internal"), m.internal,
+    `PCU ${moduleId} chassis internal temperature 0x6021; ${titleScope}`,
+    rowStale, `module-${moduleId}`, fieldOptions);
+  setPcuMeasurementRow(cellFor("radiator"), m.radiator,
+    `PCU ${moduleId} radiator 1 temperature 0x6022; ${titleScope}`,
+    rowStale, `module-${moduleId}`, fieldOptions);
+  const timing = pcuLatestTiming(m);
+  setPcuTableAgeCell(cellFor("age"), timing.timestamp, timing.ageSeconds,
+    `Measurement age for PCU ${moduleId} (${titleScope})`, rowStale);
+  if (provenance) {
+    const idValue = m.id?.value ?? summary?.module_id ?? null;
+    const serialText = summary?.serial_ascii || m.serial?.value || null;
+    const serialWords = summary?.serial_words ||
+      (Array.isArray(m.serialWords?.value) ? m.serialWords.value.join(", ") :
+        m.serialWords?.value || null);
+    setPcuCardDisplayRow(provenance.idRow,
+      idValue != null ? `PCU ${moduleId} · ID ${idValue}` :
+        (pcuModuleHasData(m) ? `PCU ${moduleId}` : null),
+      m.id ? {...m.id, value: idValue ?? m.id.value ?? 0} : null,
+      `PCU ${moduleId} one-shot module identity 0x6010; firmware echoes the selected ordinal here, so serial and selector/population checks are required`,
+      {stale: live ? false : stale, unit: idValue != null ? `ID ${idValue}` : "",
+        allowLastVerified: true});
+    setPcuCardTextRow(provenance.serialRow, serialText, m.serial || m.serialWords,
+      `PCU ${moduleId} serial 0x6011–0x601A candidate ASCII high-byte-first (raw words preserved; ASCII/U16 conflict documented); module-specific capture`,
+      {stale: live ? false : stale, allowLastVerified: true});
+    setPcuCardTextRow(provenance.serialWordsRow,
+      Array.isArray(m.serialWords?.value) ? m.serialWords.value.join(", ") :
+        m.serialWords?.value || null,
+      m.serialWords || m.serial,
+      `PCU ${moduleId} serial raw words 0x6011–0x601A preserved for technical provenance`,
+      {stale: live ? false : stale, allowLastVerified: true});
+    const bits = [];
+    const provenanceTiming = pcuLatestTiming({
+      id: m.id, serial: m.serial, serialWords: m.serialWords,
+    });
+    const capturedAt = summary?.captured_at || provenanceTiming.timestamp;
+    if (capturedAt) bits.push(`captured ${capturedAt}`);
+    if (summary?.capture_order?.length) bits.push(`capture order #${summary.capture_order.join(",")}`);
+    const raw = (m.serial || m.serialWords);
+    if (raw?.source) bits.push(`source ${raw.source}`);
+    if (raw?.freshness) bits.push(`freshness ${raw.freshness}`);
+    if (raw?.semantic_status) bits.push(`semantics ${raw.semantic_status}`);
+    if (raw?.raw_words?.length) bits.push(`raw words ${JSON.stringify(raw.raw_words)}`);
+    provenance.provenanceLine.textContent = bits.join(" · ") ||
+      "No verified module capture available";
   }
 }
-let deviceIdForPcu = null;
+function renderPcuCardSelection(card, moduleId, m, {
+  mode = "live", stale = false, summary = null,
+} = {}) {
+  const live = mode === "live";
+  const hasData = pcuModuleHasData(m);
+  const timing = pcuLatestTiming(m);
+  const statusText = live ? (stale || !hasData ? "STALE" : "LIVE") :
+    (stale || !hasData ? "STALE" : "LAST VERIFIED");
+  const statusKind = statusText === "LIVE" ? "live" :
+    statusText === "LAST VERIFIED" ? "last-verified" : "stale";
+  const statusNode = card.status;
+  if (statusNode) {
+    statusNode.textContent = statusText;
+    statusNode.dataset.status = statusKind;
+  }
+  const header = card.header;
+  if (header) {
+    header.title = timing.timestamp ?
+      `PCU ${moduleId} · ${statusText} · captured ${timing.timestamp} · age ${pcuFormatAge(timing.ageSeconds)}` :
+      `PCU ${moduleId} · ${statusText} · no capture timestamp available`;
+  }
+  return {statusText, statusKind, timing, hasData};
+}
 function renderPcuPanel(snapshot, map, deviceId, status, stale) {
   const host = document.getElementById("pcu-measurements");
   if (!host) return;
@@ -1404,12 +1557,12 @@ function renderPcuPanel(snapshot, map, deviceId, status, stale) {
     const liveTiming = pcuLatestTiming(liveCore);
     const pcu2Timing = pcuLatestTiming(pcu2Map);
     pcuPanel.selected.textContent = `PCU 1: ${liveStatus} · PCU 2: ${pcu2Status}`;
-    pcuPanel.selected.title = "PCU 1 comes from current scheduled acquisition telemetry (selector 0x6044 read-only). PCU 2 comes from its last verified one-shot investigation capture. Historical sequential comparison is preserved separately.";
+    pcuPanel.selected.title = "PCU 1 comes from current scheduled acquisition telemetry (selector 0x6044 read-only). PCU 2 comes from its last verified one-shot investigation capture. Historical sequential comparison is preserved separately in collapsible details.";
     pcuPanel.freshness.textContent =
       `Age: PCU 1 ${liveTiming.ageSeconds == null ? "—" : pcuFormatAge(liveTiming.ageSeconds)} · PCU 2 ${pcu2Timing.ageSeconds == null ? "—" : pcuFormatAge(pcu2Timing.ageSeconds)}`;
-    pcuPanel.freshness.title = "Per-module measurement age. PCU 1 age is from current scheduled telemetry; PCU 2 age is from the last verified historical capture. Historical values are never labelled as fresh live measurements.";
+    pcuPanel.freshness.title = "Independent per-module measurement ages; PCU 1 from current scheduled telemetry and PCU 2 from its last verified historical capture. Historical values are never labelled as fresh live measurements.";
     pcuPanel.scope.textContent = "Scope: PCU 1 live scheduled · PCU 2 last verified · historical comparison separate";
-    pcuPanel.scope.title = "PCU 1 uses current scheduled acquisition telemetry; PCU 2 uses its last verified investigation capture; the original sequential one-shot comparison is preserved separately with its actual timestamps; no simultaneous claim or cross-module aggregation is made.";
+    pcuPanel.scope.title = "PCU 1 uses current scheduled acquisition telemetry; PCU 2 uses its last verified investigation capture; the original sequential one-shot comparison is preserved in collapsible details with actual timestamps; no simultaneous claim or cross-module aggregation is made.";
     pcuPanel.dualNote.textContent = investigation?.restoration_verified ?
       "PCU 1: current scheduled telemetry · PCU 2: last verified one-shot capture · not simultaneous · selector restoration verified for historical capture." :
       "PCU 1: current scheduled telemetry · PCU 2: last verified one-shot capture · not simultaneous.";
@@ -1422,24 +1575,52 @@ function renderPcuPanel(snapshot, map, deviceId, status, stale) {
     host.dataset.pcuScope = "live-and-last-verified";
     host.dataset.pcuSimultaneous = "false";
     host.dataset.pcuCaptureMode = "dual-source";
-    renderPcuCard(pcuPanel.cards[1], 1, pcu1Map, {
-      mode: "live", stale: !liveFresh, summary: pcu1Summary,
+
+    renderPcuComparison(pcuPanel.comparison, "pcu_module", 1, pcu1Map, {
+      live: true, stale: !liveFresh, allowLastVerified: false,
+      summary: pcu1Summary, titleScope: "current scheduled telemetry",
+      provenance: pcuPanel.provenance[1],
     });
-    renderPcuCard(pcuPanel.cards[2], 2, pcu2Map, {
-      mode: "last_verified", stale: !pcu2Verified, summary: pcu2Summary,
+    renderPcuComparison(pcuPanel.comparison, "pcu_module", 2, pcu2Map, {
+      live: false, stale: !pcu2Verified, allowLastVerified: true,
+      summary: pcu2Summary, titleScope: "last verified one-shot capture",
+      provenance: pcuPanel.provenance[2],
     });
+    renderPcuCardSelection({status: pcuPanel.comparison.statuses[1],
+      header: pcuPanel.comparison.headers[1]}, 1, pcu1Map,
+      {mode: "live", stale: !liveFresh, summary: pcu1Summary});
+    renderPcuCardSelection({status: pcuPanel.comparison.statuses[2],
+      header: pcuPanel.comparison.headers[2]}, 2, pcu2Map,
+      {mode: "last_verified", stale: !pcu2Verified, summary: pcu2Summary});
+    schedulePcuTableEnergy(pcuPanel.comparison.table, deviceId, 1,
+      pcuModuleHasData(pcu1Map) && liveFresh);
+    schedulePcuTableEnergy(pcuPanel.comparison.table, deviceId, 2,
+      pcuModuleHasData(pcu2Map) && pcu2Verified);
+
     const historyHasData = PCU_MODULE_IDS.some(id => pcuModuleHasData(moduleMaps[id]));
     pcuPanel.history.hidden = !historyHasData;
     pcuPanel.historyNote.textContent = investigation?.restoration_verified ?
       "Original verified one-shot PCU 1 then PCU 2 capture, preserved separately with actual historical timestamps; selector restoration verified. Not live measurements." :
       "Original one-shot PCU 1 then PCU 2 capture, preserved separately with actual historical timestamps; not simultaneous and not live.";
+    pcuPanel.historyMeta.textContent = PCU_MODULE_IDS.map(id => {
+      const timing = pcuLatestTiming(moduleMaps[id]);
+      const summary = investigation?.modules?.[String(id)] || null;
+      const order = Array.isArray(summary?.capture_order) && summary.capture_order.length ?
+        ` · order #${summary.capture_order.join(",")}` : "";
+      return `PCU ${id}: ${timing.timestamp || "timestamp unavailable"}${order}`;
+    }).join(" · ");
     if (historyHasData) {
       for (const id of PCU_MODULE_IDS) {
-        renderPcuCard(pcuPanel.historyCards[id], id, moduleMaps[id], {
-          mode: "historical", stale: false,
-          summary: investigation?.modules?.[String(id)] || null,
-          history: true,
-        });
+        const summary = investigation?.modules?.[String(id)] || null;
+        renderPcuComparison(pcuPanel.historyTable, "pcu_history_module", id,
+          moduleMaps[id], {
+            live: false, stale: false, allowLastVerified: true,
+            summary, titleScope: "historical sequential one-shot capture (not live)",
+            provenance: null,
+          });
+        renderPcuCardSelection({status: pcuPanel.historyTable.statuses[id],
+          header: pcuPanel.historyTable.headers[id]}, id, moduleMaps[id],
+          {mode: "last_verified", stale: false, summary});
       }
     }
     return;
@@ -2526,6 +2707,232 @@ function renderDcMeters(deviceId, stale = false) {
   scheduleAcAnimation();
 }
 
+
+// Battery Energy Balance panel: read-only projection of existing snapshots and
+// RAM-first summaries. No additional Modbus requests; residuals are apparent
+// differences only, never labelled conversion loss, efficiency or excess energy.
+const ENERGY_BALANCE_ROWS = Object.freeze([
+  {section: "power", key: "inverter_reported_battery_power_w", label: "Inverter reported battery power"},
+  {section: "power", key: "inverter_calculated_battery_vi_w", label: "Inverter calculated battery V×I"},
+  {section: "power", key: "pcu_1_low_side_power_w", label: "PCU 1 low-side power"},
+  {section: "power", key: "pcu_1_calculated_lv_vi_w", label: "PCU 1 calculated low-side V×I"},
+  {section: "power", key: "pcu_2_low_side_power_w", label: "PCU 2 low-side power"},
+  {section: "power", key: "pcu_2_calculated_lv_vi_w", label: "PCU 2 calculated low-side V×I"},
+  {section: "power", key: "combined_pcu_low_side_power_w", label: "Combined PCU low-side power"},
+  {section: "power", key: "combined_calculated_lv_vi_w", label: "Combined calculated low-side V×I"},
+  {section: "power", key: "apparent_power_residual_w", label: "Apparent power residual", derived: true,
+   title: "Inverter reported battery power − combined PCU low-side power; apparent residual only, not confirmed conversion loss, efficiency or excess energy"},
+  {section: "energy", key: "integrated_inverter_battery_net_wh", label: "Integrated inverter battery energy"},
+  {section: "energy", key: "integrated_pcu_1_lv_net_wh", label: "Integrated PCU 1 energy"},
+  {section: "energy", key: "integrated_pcu_2_lv_net_wh", label: "Integrated PCU 2 energy"},
+  {section: "energy", key: "combined_pcu_lv_net_wh", label: "Combined PCU energy"},
+  {section: "energy", key: "apparent_energy_residual_wh", label: "Apparent energy residual", derived: true,
+   title: "Aligned inverter battery net energy − aligned combined PCU low-side net energy over common buckets; apparent residual only, not confirmed conversion loss, efficiency or excess energy"},
+  {section: "energy", key: "soc_change_pp", label: "SOC change over selected period"},
+]);
+let energyBalanceBuilt = false;
+const energyBalanceState = {
+  host: null, rows: {}, meta: null, windowSelect: null, deviceId: null,
+  windowS: 3600, fetchedAt: 0, seq: 0,
+};
+function buildEnergyBalance(host) {
+  host.replaceChildren();
+  const controls = document.createElement("div");
+  controls.className = "energy-balance-controls";
+  const label = document.createElement("label");
+  label.className = "energy-balance-window";
+  const text = document.createElement("span");
+  text.textContent = "Observation window";
+  const select = document.createElement("select");
+  select.dataset.energyWindow = "";
+  select.setAttribute("aria-label", "Battery energy balance observation window");
+  for (const [value, title] of [[900, "15 minutes"], [3600, "1 hour"],
+                                [21600, "6 hours"], [86400, "24 hours"]]) {
+    const option = document.createElement("option");
+    option.value = String(value);
+    option.textContent = title;
+    if (value === 3600) option.selected = true;
+    select.append(option);
+  }
+  select.addEventListener("change", () => {
+    energyBalanceState.windowS = Math.max(60, Number(select.value) || 3600);
+    energyBalanceState.fetchedAt = 0;
+    requestEnergyBalance(true);
+  });
+  label.append(text, select);
+  const meta = document.createElement("span");
+  meta.className = "energy-balance-meta";
+  meta.dataset.energyBalanceMeta = "";
+  meta.textContent = "Loading battery energy balance…";
+  controls.append(label, meta);
+  const rows = {};
+  const tables = {};
+  for (const [section, heading] of [["power", "Power comparison"],
+                                   ["energy", "Aligned energy & SOC"]] ) {
+    const table = document.createElement("table");
+    table.className = "energy-balance-table";
+    table.dataset.energyBalanceSection = section;
+    const thead = document.createElement("thead");
+    const headRow = document.createElement("tr");
+    for (const title of ["Quantity", "Value"]) {
+      const th = document.createElement("th");
+      th.scope = "col";
+      th.textContent = title;
+      headRow.append(th);
+    }
+    thead.append(headRow);
+    const tbody = document.createElement("tbody");
+    tbody.dataset.energyBalanceRows = section;
+    table.append(thead, tbody);
+    tables[section] = table;
+  }
+  for (const spec of ENERGY_BALANCE_ROWS) {
+    const tr = document.createElement("tr");
+    tr.dataset.energyBalanceKey = spec.key;
+    if (spec.derived) tr.classList.add("derived");
+    const th = document.createElement("th");
+    th.scope = "row";
+    th.textContent = spec.label;
+    if (spec.title) th.title = spec.title;
+    const td = document.createElement("td");
+    const strong = document.createElement("strong");
+    strong.textContent = "—";
+    const unit = document.createElement("span");
+    unit.className = "unit";
+    const indicator = document.createElement("sup");
+    indicator.className = "measurement-indicator is-empty";
+    indicator.setAttribute("aria-hidden", "true");
+    td.append(strong, unit, indicator);
+    tr.append(th, td);
+    tables[spec.section].querySelector("tbody").append(tr);
+    rows[spec.key] = {row: tr, cell: td, strong, unit, indicator, spec};
+  }
+  const note = document.createElement("p");
+  note.className = "energy-balance-note";
+  note.textContent = "Combined values are shown only when timestamps, freshness, coverage and module identity align. Residuals are apparent differences — not confirmed conversion losses, efficiency or excess energy. Uses existing snapshots and RAM-first summaries; no additional Modbus requests.";
+  host.append(controls, tables.power, tables.energy, note);
+  Object.assign(energyBalanceState, {host, rows, meta, windowSelect: select});
+  energyBalanceBuilt = true;
+}
+function renderEnergyBalanceUnavailable(message) {
+  const {rows, meta} = energyBalanceState;
+  if (meta) {
+    meta.textContent = `Battery energy balance unavailable · ${message}`;
+    meta.title = "Existing live battery/PCU panels remain displayed; no additional device request was made";
+  }
+  for (const entry of Object.values(rows || {})) {
+    entry.strong.textContent = "—";
+    entry.unit.textContent = "";
+    entry.cell.dataset.valueAvailable = "false";
+    entry.cell.dataset.available = "false";
+    entry.cell.dataset.reason = message;
+    entry.strong.title = `Unavailable · ${message}`;
+    const info = {symbols: "", description: "", origin: "unavailable"};
+    applyMeasurementIndicator(entry.cell, null,
+      {indicator: entry.indicator, info, prefix: message});
+  }
+}
+function renderEnergyBalance(payload) {
+  const {rows, meta} = energyBalanceState;
+  if (!rows) return;
+  const window = payload?.window || {};
+  const source = payload?.source || {};
+  const sections = {power: payload?.instantaneous || {}, energy: payload?.energy || {}};
+  const resolution = window.resolution ? ` · ${window.resolution}` : "";
+  const windowText = window.start && window.end ?
+    `${window.start} → ${window.end}${resolution}` : "Selected window unavailable";
+  const sourceNote = source.snapshot_error || source.history_error ?
+    ` · partial source gap: ${source.snapshot_error || source.history_error}` : "";
+  if (meta) {
+    meta.textContent = `Window ${windowText}${sourceNote}`;
+    meta.title = "Common observation window; integrated energy uses aligned same-bucket RAM-first summary deltas, never cumulative counters from different periods.";
+  }
+  for (const [key, entry] of Object.entries(rows)) {
+    const spec = entry.spec;
+    const valueRow = sections[spec.section]?.[key] || {};
+    const available = valueRow.available === true && valueRow.value != null &&
+      Number.isFinite(Number(valueRow.value));
+    const unit = valueRow.unit || (spec.section === "power" ? "W" :
+      key === "soc_change_pp" ? "pp" : "Wh");
+    if (!available) {
+      entry.strong.textContent = "—";
+      entry.unit.textContent = "";
+      entry.cell.dataset.valueAvailable = "false";
+      entry.cell.dataset.available = "false";
+      entry.cell.dataset.reason = valueRow.reason || "unavailable";
+      entry.row.title = `${spec.label} unavailable: ${valueRow.reason || "unavailable"}`;
+      entry.strong.title = `Unavailable · ${valueRow.reason || "unavailable"}`;
+      const info = {symbols: "", description: "", origin: "unavailable"};
+      applyMeasurementIndicator(entry.cell, null,
+        {indicator: entry.indicator, info, prefix: spec.label});
+      continue;
+    }
+    const number = Number(valueRow.value);
+    const digits = spec.section === "energy" || key.includes("_vi_") ? 2 : 1;
+    const prefix = key === "soc_change_pp" && number > 0 ? "+" : "";
+    const text = `${prefix}${number.toFixed(digits)}`;
+    entry.strong.textContent = text;
+    entry.unit.textContent = unit;
+    entry.cell.dataset.valueAvailable = "true";
+    entry.cell.dataset.available = "true";
+    entry.cell.dataset.reason = "";
+    entry.cell.dataset.value = String(number);
+    entry.cell.dataset.unit = unit;
+    const calculation = {
+      name: key, channel: key, value: number, unit,
+      calculated: true, semantic_status: "calculated",
+      formula: valueRow.formula || null,
+      response_received_at: valueRow.timestamp || null,
+      timestamp: valueRow.timestamp || null,
+      coverage_fraction: valueRow.coverage_fraction,
+      freshness: valueRow.freshness,
+      interpretation: valueRow.interpretation,
+    };
+    const info = measurementIndicator(calculation, {valueText: text});
+    applyMeasurementIndicator(entry.cell, calculation,
+      {indicator: entry.indicator, info, prefix: spec.label});
+    const titleParts = [spec.title, valueRow.formula,
+      valueRow.interpretation,
+      valueRow.timestamp ? `timestamp ${valueRow.timestamp}` : null,
+      valueRow.coverage_fraction != null ?
+        `coverage ${(Number(valueRow.coverage_fraction) * 100).toFixed(1)}%` : null,
+      valueRow.gap_count ? `${valueRow.gap_count} gap(s)` : null,
+      valueRow.freshness ? `freshness ${valueRow.freshness}` : null,
+      info.description];
+    entry.strong.textContent = prefix + number.toFixed(digits);
+    entry.strong.title = titleParts.filter(Boolean).join(" · ");
+    entry.row.title = titleParts.filter(Boolean).join(" · ");
+  }
+}
+function requestEnergyBalance(force = false) {
+  const deviceId = energyBalanceState.deviceId;
+  if (!deviceId || !energyBalanceBuilt) return;
+  if (!force && Date.now() - energyBalanceState.fetchedAt < 4000) return;
+  energyBalanceState.fetchedAt = Date.now();
+  const seq = ++energyBalanceState.seq;
+  batteryEnergyBalance(deviceId, {
+    window_s: String(energyBalanceState.windowS),
+  }).then(payload => {
+    if (seq !== energyBalanceState.seq ||
+        deviceId !== energyBalanceState.deviceId) return;
+    renderEnergyBalance(payload);
+  }).catch(error => {
+    if (seq !== energyBalanceState.seq ||
+        deviceId !== energyBalanceState.deviceId) return;
+    renderEnergyBalanceUnavailable((error?.message || "offline").slice(0, 160));
+  });
+}
+function scheduleEnergyBalance(deviceId) {
+  const host = document.getElementById("battery-energy-balance");
+  if (!host) return;
+  if (!energyBalanceBuilt || !host.childElementCount) buildEnergyBalance(host);
+  if (energyBalanceState.deviceId !== deviceId) {
+    energyBalanceState.deviceId = deviceId;
+    energyBalanceState.fetchedAt = 0;
+  }
+  requestEnergyBalance();
+}
+
 export function renderMeasurements(snapshot, device = null, status = null) {
   const map = byName(snapshot);
   const support = snapshot?.ac_capability;
@@ -2713,6 +3120,7 @@ export function renderMeasurements(snapshot, device = null, status = null) {
     `${socValue} % · inverter-reported · ${socMeasurement.response_received_at}`;
   renderBatteryInfo(battery.querySelector(".battery-info"), device);
   renderPcuPanel(snapshot, map, deviceId, status, stale);
+  scheduleEnergyBalance(deviceId);
   const derived = snapshot?.derived || {};
   const sums = document.getElementById("phase-sums");
   sums.replaceChildren();

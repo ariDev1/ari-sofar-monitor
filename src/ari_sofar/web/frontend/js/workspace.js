@@ -8,11 +8,12 @@ import {electricalPresentation} from "./color-semantics.js";
 
 export const PANEL_IDS = Object.freeze([
   "ac-inverter", "ac-pcc", "ac-load", "dc-input", "battery", "battery-pcu",
-  "internal", "quadrant", "history",
+  "battery-energy-balance", "internal", "quadrant", "history",
 ]);
 const TITLES = Object.freeze({
   "ac-inverter": "Inverter AC", "ac-pcc": "Grid (PCC)", "ac-load": "AC LOAD / EPS",
   "dc-input": "DC input", battery: "Battery", "battery-pcu": "Battery PCU",
+  "battery-energy-balance": "Battery Energy Balance",
   internal: "Internal measurements",
   quadrant: "Four-quadrant power diagram", history: "Measurement history",
 });

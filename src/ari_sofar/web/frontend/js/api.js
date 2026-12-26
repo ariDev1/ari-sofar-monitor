@@ -237,6 +237,8 @@ export const controlEvents = (id, start, end, signal) => get(
   })}`, signal);
 export const activityLog = (params, signal) => get(
   `/api/v1/activity?${new URLSearchParams(params)}`, signal);
+export const batteryEnergyBalance = (id, params, signal) => get(
+  `${path(id)}/battery-energy-balance?${new URLSearchParams(params)}`, signal);
 export const systemLog = (params, signal) => get(
   `/api/v1/system-log?${new URLSearchParams(params)}`, signal);
 export const systemLogHealth = (signal) => get("/api/v1/system-log/health", signal);

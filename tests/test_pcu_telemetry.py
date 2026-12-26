@@ -601,53 +601,81 @@ def test_pcu_dual_module_viewer_separates_live_last_verified_and_history_browser
         page.route("**/diagnostics", fresh_diagnostics)
         open_viewer(page, workspace_service)
         host = page.locator("#pcu-measurements")
-        page.locator("[data-pcu-dual]:not([hidden])").wait_for(timeout=15000)
+        page.locator("[data-pcu-dual]:not([hidden]) [data-pcu-comparison]").wait_for(
+            timeout=15000)
         assert host.get_attribute("data-pcu-scope") == "live-and-last-verified"
         assert host.get_attribute("data-pcu-simultaneous") == "false"
         assert host.get_attribute("data-pcu-capture-mode") == "dual-source"
         assert host.get_attribute("data-pcu-pcu1-status") == "live"
         assert host.get_attribute("data-pcu-pcu2-status") == "last-verified"
-        card1 = page.locator('[data-pcu-module-card="1"]')
-        card2 = page.locator('[data-pcu-module-card="2"]')
+        # One compact comparison table replaces duplicated module cards.
+        assert page.locator("[data-pcu-module-card]").count() == 0
+        table = page.locator("[data-pcu-comparison]")
+        assert table.locator("thead th").all_inner_texts()[0].strip().upper() == "MEASUREMENT"
+        status1 = table.locator('[data-pcu-module-status="1"]')
+        status2 = table.locator('[data-pcu-module-status="2"]')
+        assert status1.inner_text() == "LIVE"
+        assert status2.inner_text() == "LAST VERIFIED"
         # PCU 1 uses current scheduled telemetry, not historical one-shot values.
-        assert card1.locator('[data-pcu-module-status]').inner_text() == "LIVE"
-        assert card1.locator('[data-channel="pcu_module_1_serial"] strong').inner_text() == \
-            "ARI-PCU-0001"
-        assert card1.locator('[data-channel="pcu_module_1_state_code"] strong').inner_text() == \
-            "Normal"
-        assert card1.locator('[data-channel="pcu_module_1_lv_power_w"] strong').inner_text() == \
-            "+30"
-        assert card1.locator('[data-channel="pcu_module_1_lv_vi_w"] strong').inner_text() == \
-            "16.02"
-        assert "age" in card1.locator('[data-channel="pcu_module_1_measurement_age"]').inner_text().lower()
-        # PCU 2 uses its last verified investigation capture with real timestamp.
-        assert card2.locator('[data-pcu-module-status]').inner_text() == "LAST VERIFIED"
-        assert card2.locator('[data-channel="pcu_module_2_serial"] strong').inner_text() == \
-            "ARI-PCU-0002"
-        assert card2.locator('[data-channel="pcu_module_2_state_code"] strong').inner_text() == \
-            "Active"
-        assert card2.locator('[data-channel="pcu_module_2_lv_power_w"] strong').inner_text() == \
-            "+200"
-        assert card2.locator('[data-channel="pcu_module_2_lv_vi_w"] strong').inner_text() == \
-            "-10.60"
-        age2 = card2.locator('[data-channel="pcu_module_2_measurement_age"]').inner_text()
-        assert "10:00:02Z" in age2 and "14m" in age2
-        # Historical sequential comparison is preserved separately with both
-        # original one-shot PCU 1 and PCU 2 values/timestamps.
+        assert table.locator('[data-channel="pcu_module_1_state_code"] strong'
+                             ).inner_text() == "Normal"
+        assert table.locator('[data-channel="pcu_module_1_hv_voltage_v"] strong'
+                             ).inner_text() == "401.5"
+        assert table.locator('[data-channel="pcu_module_1_lv_power_w"] strong'
+                             ).inner_text() == "+30"
+        assert table.locator('[data-channel="pcu_module_1_lv_vi_w"] strong'
+                             ).inner_text() == "16.02"
+        # PCU 2 uses its last verified investigation capture with real age.
+        assert table.locator('[data-channel="pcu_module_2_state_code"] strong'
+                             ).inner_text() == "Active"
+        assert table.locator('[data-channel="pcu_module_2_lv_power_w"] strong'
+                             ).inner_text() == "+200"
+        assert table.locator('[data-channel="pcu_module_2_lv_vi_w"] strong'
+                             ).inner_text() == "-10.60"
+        age2 = table.locator('[data-channel="pcu_module_2_measurement_age"]')
+        assert "14m" in age2.inner_text()
+        assert "10:00:02" in (age2.locator("strong").get_attribute("title") or "")
+        # All required compact table rows are present, including energy rows.
+        for label in ("State", "High-side voltage", "Low-side voltage",
+                      "Low-side current", "Low-side power", "Calculated V×I",
+                      "Internal temperature", "Radiator temperature",
+                      "Integrated charge", "Integrated discharge",
+                      "Integrated net energy", "Measurement age"):
+            assert table.locator("tbody th", has_text=label).count() == 1
+        for module_id in (1, 2):
+            for kind in ("charge", "discharge", "net"):
+                assert table.locator(
+                    f'[data-channel="integrated_pcu_{module_id}_lv_{kind}_wh"]'
+                ).count() == 1
+        # Serial numbers and technical provenance are collapsible and closed by default.
+        provenance = page.locator("[data-pcu-provenance-details]")
+        assert provenance.get_attribute("open") is None
+        assert page.locator('[data-channel="pcu_module_1_serial"] strong'
+                            ).text_content() == "ARI-PCU-0001"
+        provenance.locator("summary").click()
+        assert provenance.locator('[data-channel="pcu_module_1_serial"] strong'
+                                  ).is_visible()
+        assert provenance.locator('[data-channel="pcu_module_1_serial"] strong'
+                                  ).inner_text() == "ARI-PCU-0001"
+        assert provenance.locator('[data-channel="pcu_module_2_serial"] strong'
+                                  ).inner_text() == "ARI-PCU-0002"
+        assert "captured 2026-12-26T10:00:00+00:00" in provenance.locator(
+            '[data-pcu-provenance-line="1"]').inner_text()
+        # Historical sequential comparison is preserved in collapsible details.
         history = page.locator("[data-pcu-history]")
         assert history.is_visible()
-        hist1 = history.locator('[data-pcu-history-card="1"]')
-        hist2 = history.locator('[data-pcu-history-card="2"]')
-        assert hist1.locator('[data-channel="pcu_history_module_1_lv_power_w"] strong'
-                             ).inner_text() == "+100"
-        assert hist1.locator('[data-channel="pcu_history_module_1_state_code"] strong'
-                             ).inner_text() == "Active"
-        assert "not simultaneous" in hist1.locator('[data-pcu-module-capture]'
-                                                   ).inner_text().lower()
-        assert hist2.locator('[data-channel="pcu_history_module_2_lv_power_w"] strong'
-                             ).inner_text() == "+200"
-        assert "Historical sequential capture" in hist2.locator(
-            '[data-pcu-module-capture]').inner_text()
+        assert history.get_attribute("open") is None
+        history.locator("summary").click()
+        assert history.locator('[data-channel="pcu_history_module_1_lv_power_w"] strong'
+                               ).inner_text() == "+100"
+        assert history.locator('[data-channel="pcu_history_module_1_state_code"] strong'
+                               ).inner_text() == "Active"
+        assert history.locator('[data-channel="pcu_history_module_2_lv_power_w"] strong'
+                               ).inner_text() == "+200"
+        assert "not live" in history.locator("[data-pcu-history-note]"
+                                             ).inner_text().lower()
+        assert "2026-12-26T10:00:00+00:00" in history.locator(
+            "[data-pcu-history-meta]").inner_text()
         assert "PCU 1 LIVE" in page.locator('[data-panel-summary="battery-pcu"]').inner_text()
         assert "PCU 2 LAST VERIFIED" in page.locator(
             '[data-panel-summary="battery-pcu"]').inner_text()
@@ -660,10 +688,9 @@ def test_pcu_dual_module_viewer_separates_live_last_verified_and_history_browser
         page.wait_for_function(
             "() => document.querySelector('#pcu-measurements')?.dataset.pcuPcu1Status === 'stale'",
             timeout=20000)
-        card1 = page.locator('[data-pcu-module-card="1"]')
-        card2 = page.locator('[data-pcu-module-card="2"]')
-        assert card1.locator('[data-pcu-module-status]').inner_text() == "STALE"
-        assert card2.locator('[data-pcu-module-status]').inner_text() == "LAST VERIFIED"
+        table = page.locator("[data-pcu-comparison]")
+        assert table.locator('[data-pcu-module-status="1"]').inner_text() == "STALE"
+        assert table.locator('[data-pcu-module-status="2"]').inner_text() == "LAST VERIFIED"
         assert not errors, errors
         page.close()
         browser.close()

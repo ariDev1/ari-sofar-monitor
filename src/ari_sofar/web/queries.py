@@ -1801,6 +1801,50 @@ class EvidenceQueries:
                 "recent_max_latency_ms": max((r[3] for r in recent if r[3] is not None), default=None),
                 "blocks": block_details}
 
+    def measurement_period_summary(self, device_id, name, start, end):
+        """First/last usable stored values within an inclusive time window."""
+        with self.connect() as db:
+            first = db.execute(
+                f"""SELECT {MEASUREMENT_COLUMNS}
+                FROM measurements m INDEXED BY measurements_history
+                JOIN cycles c ON c.cycle_id=m.cycle_id
+                LEFT JOIN blocks b ON b.block_id=m.block_id
+                WHERE m.device_id=? AND m.name=?
+                  AND m.response_received_at>=? AND m.response_received_at<=?
+                  AND m.value IS NOT NULL
+                  AND (b.outcome IS NULL OR b.outcome='success')
+                  AND (b.decode_outcome IS NULL OR b.decode_outcome='success')
+                ORDER BY m.response_received_at,m.measurement_id LIMIT 1""",
+                (device_id, name, start, end)).fetchone()
+            last = db.execute(
+                f"""SELECT {MEASUREMENT_COLUMNS}
+                FROM measurements m INDEXED BY measurements_history
+                JOIN cycles c ON c.cycle_id=m.cycle_id
+                LEFT JOIN blocks b ON b.block_id=m.block_id
+                WHERE m.device_id=? AND m.name=?
+                  AND m.response_received_at>=? AND m.response_received_at<=?
+                  AND m.value IS NOT NULL
+                  AND (b.outcome IS NULL OR b.outcome='success')
+                  AND (b.decode_outcome IS NULL OR b.decode_outcome='success')
+                ORDER BY m.response_received_at DESC,m.measurement_id DESC LIMIT 1""",
+                (device_id, name, start, end)).fetchone()
+            count = db.execute(
+                """SELECT COUNT(*) FROM measurements m INDEXED BY measurements_history
+                JOIN cycles c ON c.cycle_id=m.cycle_id
+                LEFT JOIN blocks b ON b.block_id=m.block_id
+                WHERE m.device_id=? AND m.name=?
+                  AND m.response_received_at>=? AND m.response_received_at<=?
+                  AND m.value IS NOT NULL
+                  AND (b.outcome IS NULL OR b.outcome='success')
+                  AND (b.decode_outcome IS NULL OR b.decode_outcome='success')""",
+                (device_id, name, start, end)).fetchone()[0]
+            return {
+                "device_id": device_id, "name": name,
+                "first": _measurement(first) if first is not None else None,
+                "last": _measurement(last) if last is not None else None,
+                "count": int(count or 0),
+            }
+
     def energy(self, device_id, name, start, end, max_interval_seconds):
         """Bounded scientific integration with per-sample historical mask eligibility.
 
