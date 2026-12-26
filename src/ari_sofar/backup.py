@@ -219,7 +219,9 @@ def _destination_path(destination: str | os.PathLike[str]) -> Path:
 
 def create_backup(source: str | os.PathLike[str],
                   destination: str | os.PathLike[str], *,
-                  full_check: bool = False) -> dict[str, Any]:
+                  full_check: bool = False,
+                  metadata_extra: dict[str, Any] | None = None
+                  ) -> dict[str, Any]:
     """Create and verify an atomic private backup of a SQLite database."""
     started = time.perf_counter()
     source_path = Path(source).expanduser().resolve()
@@ -256,6 +258,19 @@ def create_backup(source: str | os.PathLike[str],
             "note": ("Integrity verification checks database structure and "
                      "stored evidence relationships, not physical measurement accuracy."),
         }
+        if metadata_extra is not None:
+            if not isinstance(metadata_extra, dict):
+                raise BackupError("metadata_extra must be a dictionary")
+            protected = {"format", "created_at", "source_database",
+                         "backup_database", "schema_version", "bytes",
+                         "verification", "sqlite_version", "restore_policy",
+                         "note"}
+            conflicts = sorted(protected & set(metadata_extra))
+            if conflicts:
+                raise BackupError(
+                    "metadata_extra may not replace protected fields: "
+                    + ", ".join(conflicts))
+            metadata.update(metadata_extra)
         with metadata_temp.open("w", encoding="utf-8") as handle:
             json.dump(metadata, handle, indent=2, sort_keys=True)
             handle.write("\n")
