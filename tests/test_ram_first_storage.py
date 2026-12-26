@@ -68,6 +68,16 @@ def test_ram_ring_energy_summaries_events_and_no_continuous_db(tmp_path):
             limit=100)
         assert history["contract"] == HISTORY_CONTRACT
         assert history["read_only"] is True
+        assert history["history_source"] == "raw_ram"
+        assert history["resolution"] == "raw_ram"
+        assert history["history_session"]
+        summary_history = owner.history(
+            start=clock.base.isoformat(),
+            end=(clock.base + timedelta(seconds=700)).isoformat(),
+            channels=["integrated_battery_charge_wh"], limit=100)
+        assert summary_history["history_source"] == "summaries"
+        assert summary_history["resolution"] == "minute"
+        assert summary_history["history_session"] == history["history_session"]
         # Energy was integrated continuously in RAM and persisted as minute summary.
         assert owner.runtime.energy.counters["integrated_battery_charge_wh"]["value_wh"] > 0
         status = owner.status()["recording"]

@@ -183,6 +183,7 @@ class LocalAcquisitionOwner:
         self._ownership_cache_allowed: bool | None = None
         self._ownership_cache_valid = False
         self._ownership_cache_generation: int | None = None
+        self._ownership_cache_file_signature: tuple[int, int, int] | None = None
         # Single-cycle-driver coordination for run_forever vs commissioning.
         self._cycle_driver: str | None = None
         self._run_forever_active = False
@@ -1421,6 +1422,13 @@ class LocalAcquisitionOwner:
         copied["lease"] = dict(lease) if isinstance(lease, Mapping) else None
         return copied
 
+    def _ownership_file_signature(self) -> tuple[int, int, int] | None:
+        try:
+            stat = self.ownership.path.stat()
+        except OSError:
+            return None
+        return (int(stat.st_mtime_ns), int(stat.st_size), int(stat.st_ino))
+
     def _set_ownership_cache(self, status: Mapping[str, Any],
                              allowed: bool) -> None:
         with self._ownership_cache_lock:
@@ -1429,6 +1437,8 @@ class LocalAcquisitionOwner:
             self._ownership_cache_valid = True
             self._ownership_cache_generation = \
                 self.ownership.mutation_generation
+            self._ownership_cache_file_signature = \
+                self._ownership_file_signature()
 
     def _set_ownership_cache_from_lease(self, lease: Mapping[str, Any] | None,
                                         allowed: bool) -> None:
@@ -1445,13 +1455,27 @@ class LocalAcquisitionOwner:
             self._ownership_cache_valid = True
             self._ownership_cache_generation = \
                 self.ownership.mutation_generation
+            self._ownership_cache_file_signature = \
+                self._ownership_file_signature()
             return status, allowed
 
     def _ownership_cache_current(self) -> bool:
-        return bool(
-            self._ownership_cache_valid and
-            self._ownership_cache_generation ==
-            self.ownership.mutation_generation)
+        if not (self._ownership_cache_valid and
+                self._ownership_cache_generation ==
+                self.ownership.mutation_generation):
+            return False
+        # Observe cross-process lease changes and expiries without re-reading
+        # the lease file/acquiring the file lock on every block or snapshot.
+        if self._ownership_file_signature() != \
+                self._ownership_cache_file_signature:
+            return False
+        status = self._ownership_cache_status or {}
+        lease = status.get("lease") if isinstance(status, Mapping) else None
+        if isinstance(lease, Mapping) and lease.get("expires_at"):
+            expires = _parse_ts(lease.get("expires_at"))
+            if expires is not None and expires <= _utc(self.wall_clock):
+                return False
+        return True
 
     def _ownership_status_snapshot(self) -> dict[str, Any]:
         with self._ownership_cache_lock:
@@ -2944,6 +2968,26 @@ class LocalAcquisitionOwner:
                               "operator review required",
                 })
 
+    def _interrupt_pcu_investigation(self,
+                                     transaction: PcuInvestigationTransaction,
+                                     reason: str) -> None:
+        """Interrupt/complete only while no acquisition cycle is in flight.
+
+        ``run_cycle`` holds the owner lock across pre-dispatch, the serial
+        action and ``apply_result``.  Taking the same lock before interrupting
+        prevents a timeout/max-cycle fallback from racing an in-flight selector
+        write and dropping its restoration accounting.
+        """
+        with self._lock:
+            if self._pcu_investigation is not transaction:
+                return
+            transaction.interrupt(reason, can_restore=False)
+            self._finish_pcu_investigation_if_done()
+            try:
+                self._publish_snapshot_locked()
+            except Exception:
+                pass
+
     def _run_commissioning_cycles(
             self, transaction: PcuInvestigationTransaction, *,
             max_cycles: int,
@@ -2961,12 +3005,8 @@ class LocalAcquisitionOwner:
             if self._pcu_investigation is transaction and cycle_pause_s > 0:
                 time.sleep(cycle_pause_s)
         if self._pcu_investigation is transaction:
-            transaction.interrupt("max_cycles_exhausted", can_restore=False)
-            self._finish_pcu_investigation_if_done()
-            try:
-                self.republish_snapshot()
-            except Exception:
-                pass
+            self._interrupt_pcu_investigation(
+                transaction, "max_cycles_exhausted")
 
     def drive_pcu_investigation(
             self, transaction: PcuInvestigationTransaction, *,
@@ -3006,6 +3046,7 @@ class LocalAcquisitionOwner:
             return
         # run_forever is the sole cycle driver: observe scheduled cycles only.
         start_sequence = self.sequence
+        last_observed_sequence = start_sequence
         while True:
             with self._condition:
                 if self._pcu_investigation is not transaction or self._closed:
@@ -3013,6 +3054,14 @@ class LocalAcquisitionOwner:
                 if not self._run_forever_active:
                     break
                 self._condition.wait(timeout=0.05)
+            current_sequence = self.sequence
+            if current_sequence != last_observed_sequence:
+                last_observed_sequence = current_sequence
+                if on_cycle is not None:
+                    try:
+                        on_cycle(self.snapshot())
+                    except Exception:
+                        pass
             if self.sequence - start_sequence >= max_cycles:
                 break
         remaining_driver = False
@@ -3029,14 +3078,8 @@ class LocalAcquisitionOwner:
             try:
                 remaining = max(0, max_cycles - (self.sequence - start_sequence))
                 if remaining <= 0:
-                    if self._pcu_investigation is transaction:
-                        transaction.interrupt(
-                            "max_cycles_exhausted", can_restore=False)
-                        self._finish_pcu_investigation_if_done()
-                        try:
-                            self.republish_snapshot()
-                        except Exception:
-                            pass
+                    self._interrupt_pcu_investigation(
+                        transaction, "max_cycles_exhausted")
                 else:
                     self._run_commissioning_cycles(
                         transaction, max_cycles=remaining, on_cycle=on_cycle,
@@ -3048,12 +3091,8 @@ class LocalAcquisitionOwner:
                     self._condition.notify_all()
             return
         if self._pcu_investigation is transaction:
-            transaction.interrupt("max_cycles_exhausted", can_restore=False)
-            self._finish_pcu_investigation_if_done()
-            try:
-                self.republish_snapshot()
-            except Exception:
-                pass
+            self._interrupt_pcu_investigation(
+                transaction, "max_cycles_exhausted")
 
     def run_pcu_investigation(
             self, transaction: PcuInvestigationTransaction, *,

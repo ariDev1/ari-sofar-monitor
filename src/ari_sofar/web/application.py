@@ -141,6 +141,21 @@ class MonitorRuntime:
         self.loop = None
         self.executor = ThreadPoolExecutor(max_workers=max(2, len(catalogues) + 1),
                                            thread_name_prefix="sofar-worker")
+        # Read-only Viewer offloads use a fixed, pre-warmed bounded pool so
+        # repeated requests never grow the interpreter default executor over
+        # time (RES-01 thread stability) and cannot consume unbounded threads.
+        self.read_executor_workers = max(
+            4, min(8, len(catalogues) + 3))
+        self.read_executor = ThreadPoolExecutor(
+            max_workers=self.read_executor_workers,
+            thread_name_prefix="sofar-read")
+        # System Log remote polling performs blocking network I/O with bounded
+        # timeouts; keep it off the read-only API offload pool.
+        self.monitor_executor_workers = 2
+        self.monitor_executor = ThreadPoolExecutor(
+            max_workers=self.monitor_executor_workers,
+            thread_name_prefix="sofar-monitor")
+        self._read_executor_configured = False
         # Mutating control operations get a dedicated bounded pool so slow
         # gateway/preflight waits cannot occupy the default asyncio worker
         # pool used by read-only state, history and unrelated API requests.
@@ -397,8 +412,11 @@ class MonitorRuntime:
             try:
                 if getattr(self, "executor", None) is None:
                     break
-                await asyncio.to_thread(self.system_log.tick, self)
-                await asyncio.to_thread(self._check_system_log_stale)
+                loop = asyncio.get_running_loop()
+                await loop.run_in_executor(
+                    self.monitor_executor, self.system_log.tick, self)
+                await loop.run_in_executor(
+                    self.monitor_executor, self._check_system_log_stale)
             except asyncio.CancelledError:
                 raise
             except Exception:
@@ -828,8 +846,39 @@ class MonitorRuntime:
                 service.prune_now()
         return policy, self.storage_status(force=True)
 
+    def configure_read_executor(self, loop) -> None:
+        """Install and pre-warm the bounded default executor for Viewer I/O."""
+        if self._read_executor_configured:
+            return
+        self._read_executor_configured = True
+        loop.set_default_executor(self.read_executor)
+        # Pre-start every bounded worker so the thread count is deterministic
+        # from startup instead of lazily ramping under request load.
+        gate = threading.Event()
+        workers = self.read_executor_workers + self.monitor_executor_workers
+        barrier = threading.Barrier(workers + 1)
+
+        def hold() -> None:
+            barrier.wait(timeout=5.0)
+            gate.wait(timeout=5.0)
+
+        futures = [self.read_executor.submit(hold)
+                   for _ in range(self.read_executor_workers)]
+        futures.extend(self.monitor_executor.submit(hold)
+                       for _ in range(self.monitor_executor_workers))
+        try:
+            barrier.wait(timeout=5.0)
+        finally:
+            gate.set()
+        for future in futures:
+            try:
+                future.result(timeout=5.0)
+            except Exception:
+                pass
+
     async def start(self):
         self.loop = asyncio.get_running_loop()
+        self.configure_read_executor(self.loop)
         self._async_stop = asyncio.Event()
         if self.start_retention:
             self.retention.start()
@@ -1041,6 +1090,8 @@ class MonitorRuntime:
             self.system_log.close()
         except Exception:
             pass
+        self.monitor_executor.shutdown(wait=True)
+        self.read_executor.shutdown(wait=True)
         _LOGGER.info("event=service_stop")
 
 
@@ -1228,6 +1279,7 @@ def create_app(settings, catalogues, database, *, start_workers=True,
     else:
         async def context_without_workers(app):
             runtime.loop = asyncio.get_running_loop()
+            runtime.configure_read_executor(runtime.loop)
             runtime._ensure_system_log_runtime()
             try:
                 yield

@@ -319,6 +319,47 @@ def test_snapshot_cache_single_flight_ttl_and_failure_backoff(
     asyncio.run(check())
 
 
+def test_snapshot_cache_invalidates_when_source_clock_advances(
+        tmp_path, monkeypatch):
+    """A stepped/simulated source clock cannot be served from a stale TTL."""
+    device = _device(tmp_path, poll_interval=1.0)
+    first_snapshot = _fresh_snapshot(tmp_path)
+    provider = _FakeSnapshotProvider(first_snapshot)
+    _install_fake_client(monkeypatch, provider=provider)
+    clock = {"now": datetime.now(timezone.utc)}
+
+    class _SteppedDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            value = clock["now"]
+            return value if tz is not None else value.replace(tzinfo=None)
+
+    monkeypatch.setattr(snapshot_views, "datetime", _SteppedDateTime)
+
+    async def check():
+        first = await fetch_snapshot_for_device(device)
+        assert provider.fetch_calls == 1
+        # Same wall time and real monotonic time: coalesced cache hit.
+        same = await fetch_snapshot_for_device(device)
+        assert same["sequence"] == first["sequence"]
+        assert provider.fetch_calls == 1
+        # Source clock advances while real monotonic time stays inside the
+        # TTL; the cache must not serve the previous sequence.
+        clock["now"] += timedelta(seconds=2)
+        next_snapshot = copy.deepcopy(first_snapshot)
+        next_snapshot["sequence"] = int(first_snapshot["sequence"]) + 1
+        next_snapshot["generated_at"] = clock["now"].isoformat()
+        next_snapshot["cycle_completed_at"] = clock["now"].isoformat()
+        provider.snapshot = next_snapshot
+        refreshed = await fetch_snapshot_for_device(device)
+        assert provider.fetch_calls == 2
+        assert refreshed["sequence"] == next_snapshot["sequence"]
+        stats = snapshot_cache_stats(device)[0]
+        assert stats["cache_hits"] == 1
+
+    asyncio.run(check())
+
+
 def test_snapshot_cache_isolates_devices_and_bounds_entries(
         tmp_path, monkeypatch):
     device_a = _device(tmp_path, device_id="inverter_home", port=18082)
@@ -889,6 +930,28 @@ def test_cached_stale_snapshot_keeps_explicit_stale_state(
             assert latest["snapshot"]["generated_at"] == old.isoformat()
             assert latest["cycle"]["completed_at"] == old.isoformat()
             assert provider.fetch_calls == 1
+
+    asyncio.run(check())
+
+
+def test_projection_cache_refreshes_republished_pcu_fields_same_sequence(
+        tmp_path):
+    device = _device(tmp_path, poll_interval=1.0)
+    snapshot = _fresh_snapshot(tmp_path)
+    snapshot["pcu_dual"] = {
+        "enabled": True, "contract": "ari_sofar_pcu_dual_acquisition_v1",
+        "blocked_reason": None, "modules": {},
+    }
+
+    async def check():
+        first = await project_latest_for_device(device, snapshot, V06)
+        assert first["pcu_dual"]["blocked_reason"] is None
+        updated = copy.deepcopy(snapshot)
+        updated["pcu_dual"]["blocked_reason"] = "republished_blocker"
+        second = await project_latest_for_device(device, updated, V06)
+        assert second["pcu_dual"]["blocked_reason"] == "republished_blocker"
+        stats = snapshot_cache_stats(device)[0]
+        assert stats["projection_builds"] >= 2
 
     asyncio.run(check())
 

@@ -1642,10 +1642,15 @@ function renderPcuPanel(snapshot, map, deviceId, status, stale) {
       lvCurrent: electrode.lvCurrent,
       lvPower: electrode.lvPower,
     };
+    // Automatic dual-PCU captures carry their own identity and restoration
+    // qualification; withholding the separate selected-module blocks (for
+    // example a missing selected-module selector_check) must not hide valid
+    // automatic module telemetry. Selected-module fallback remains gated by
+    // attributionWithheld below.
     const auto1Fresh = auto1 &&
       pcu1Summary?.fresh === true &&
       pcuMeasurementsAllFresh(pcu1Map, stale) &&
-      selectorConsistent !== false && !attributionWithheld;
+      selectorConsistent !== false;
     const liveFresh = auto1 ? Boolean(auto1Fresh) : selectedLiveFresh;
     const verified = investigation?.ok === true &&
       investigation?.outcome === "success" &&
@@ -1692,11 +1697,20 @@ function renderPcuPanel(snapshot, map, deviceId, status, stale) {
     host.dataset.pcuModule = "1,2";
     host.dataset.pcuPcu1Status = liveStatus.toLowerCase();
     host.dataset.pcuPcu2Status = pcu2Status.toLowerCase().replace(" ", "-");
-    host.dataset.pcuFreshness = attributionWithheld ?
+    const automaticFreshForAttribution = Boolean(
+      (auto1 && auto1Fresh) || (auto2 && pcu2Live));
+    const panelAttributionWithheld = attributionWithheld &&
+      !automaticFreshForAttribution;
+    host.dataset.pcuFreshness = panelAttributionWithheld ?
       (selectorConsistent === false ? "selector_inconsistent" :
         "attribution_withheld") : (liveFresh ? "live" : "stale");
-    host.dataset.pcuAttribution = attributionWithheld ? "withheld" : "verified";
-    if (attributionWithheld) host.dataset.pcuWithheldReason = attributionReason;
+    host.dataset.pcuAttribution = panelAttributionWithheld ?
+      "withheld" : "verified";
+    if (panelAttributionWithheld) {
+      host.dataset.pcuWithheldReason = attributionReason;
+    } else {
+      delete host.dataset.pcuWithheldReason;
+    }
     host.dataset.pcuScope = scopeText;
     host.dataset.pcuSimultaneous = "false";
     host.dataset.pcuCaptureMode = auto1 || auto2 ? "automatic-dual" : "dual-source";

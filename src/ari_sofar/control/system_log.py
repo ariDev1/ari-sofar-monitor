@@ -35,7 +35,7 @@ import re
 import sqlite3
 import threading
 import time
-from typing import Any, Iterable, Mapping
+from typing import Any, Callable, Iterable, Mapping
 import uuid
 
 from ari_sofar.observability import redact_text
@@ -4447,15 +4447,28 @@ class SystemLogService:
         return [row for row in (payload.get("events") or [])
                 if isinstance(row, Mapping)]
 
-    def _poll_delta_pages(self, key: str, *, fetcher) -> list[Mapping[str, Any]]:
+    def _commit_stream_state(self, key: str, state: Mapping[str, Any]) -> None:
+        with self._lock:
+            live = self._remote_stream_state(key)
+            live.clear()
+            live.update(state)
+
+    def _poll_delta_pages(self, key: str, *, fetcher,
+                          projector: Callable[..., Any] | None = None
+                          ) -> list[Any]:
         """Bounded per-source cursor poll with explicit gap detection.
 
         The first poll establishes a sequence baseline without replaying old
         retained history (the browser's HTTP query owns full history).  Later
         polls request only rows after the last processed sequence, paging
         bounded forward if needed; any sequence skip is recorded explicitly.
+        The cursor advances only after optional projection succeeds, so a
+        projection failure never drops events permanently.
         """
-        state = self._remote_stream_state(key)
+        with self._lock:
+            live = self._remote_stream_state(key)
+            state = dict(live)
+            state["sequence_gaps"] = list(live.get("sequence_gaps") or [])
         now = _now_iso()
         state["last_poll_utc"] = now
         collected: list[Mapping[str, Any]] = []
@@ -4473,6 +4486,7 @@ class SystemLogService:
                 state["rows_last_poll"] = 0
                 state["last_success_utc"] = now
                 state["last_error"] = None
+                self._commit_stream_state(key, state)
                 return []
             cursor = int(cursor)
             pages = 0
@@ -4496,19 +4510,25 @@ class SystemLogService:
                 state["last_sequence"] = cursor
                 if not last_page_full:
                     break
+            projected = (projector(collected) if projector is not None
+                         else collected)
             state["catch_up_pending"] = bool(
                 last_page_full and pages >= REMOTE_DELTA_MAX_PAGES)
             state["pages_last_poll"] = pages
             state["rows_last_poll"] = len(collected)
             state["last_success_utc"] = _now_iso()
             state["last_error"] = None
-            return collected
+            self._commit_stream_state(key, state)
+            return projected
         except Exception as exc:
-            state["last_error"] = redact_text(f"{type(exc).__name__}: {exc}")
-            state["last_poll_utc"] = _now_iso()
-            return collected
+            with self._lock:
+                live = self._remote_stream_state(key)
+                live["last_error"] = redact_text(
+                    f"{type(exc).__name__}: {exc}")
+                live["last_poll_utc"] = _now_iso()
+            return []
 
-    def _poll_local_acquisition_delta(self, runtime) -> list[Mapping[str, Any]]:
+    def _poll_local_acquisition_delta(self, runtime) -> list[dict[str, Any]]:
         devices = list(getattr(runtime.settings, "devices", ()) or ())
         device = next((item for item in devices
                        if getattr(item, "id", None) == "inverter_home"), None)
@@ -4518,21 +4538,40 @@ class SystemLogService:
         if interface is None or not getattr(interface, "token_file", None):
             return []
         key = f"local_acquisition:{getattr(device, 'id', 'unknown')}"
+
+        def project(rows):
+            return _project_local_acquisition_events(
+                rows, device, received_at=self._remote_received_at)
+
         return self._poll_delta_pages(
             key,
             fetcher=lambda *, after_sequence, limit: self._fetch_local_delta_page(
-                device, after_sequence=after_sequence, limit=limit))
+                device, after_sequence=after_sequence, limit=limit),
+            projector=project)
 
-    def _poll_ems_controller_delta(self, runtime) -> list[Mapping[str, Any]]:
+    def _poll_ems_controller_delta(self, runtime) -> list[dict[str, Any]]:
         proxy = getattr(runtime, "ems_controller_proxy", None)
         config = getattr(proxy, "config", None) if proxy is not None else None
         if proxy is None or not getattr(config, "enabled", False) or \
                 not hasattr(proxy, "events_payload"):
             return []
+        devices = list(getattr(runtime.settings, "devices", ()) or ())
+        device = next((item for item in devices
+                       if getattr(item, "id", None) == "inverter_home"), None)
+        default_device = device or (devices[0] if devices else None)
+
+        def project(rows):
+            return _project_ems_controller_events(
+                rows,
+                device_id=getattr(default_device, "id", None),
+                device_name=getattr(default_device, "name", None),
+                received_at=self._remote_received_at)
+
         return self._poll_delta_pages(
             "ems_controller",
             fetcher=lambda *, after_sequence, limit: self._fetch_ems_delta_page(
-                runtime, after_sequence=after_sequence, limit=limit))
+                runtime, after_sequence=after_sequence, limit=limit),
+            projector=project)
 
     def _remote_received_at(self, event_id: str) -> str:
         with self._lock:
@@ -4759,22 +4798,12 @@ class SystemLogService:
             self._remote_last_poll_mono = now_mono
         projected: list[dict[str, Any]] = []
         try:
-            devices = list(getattr(runtime.settings, "devices", ()) or ())
-            device = next((item for item in devices
-                           if getattr(item, "id", None) == "inverter_home"), None)
-            local_rows = self._poll_local_acquisition_delta(runtime)
-            if local_rows and device is not None:
-                projected.extend(_project_local_acquisition_events(
-                    local_rows, device,
-                    received_at=self._remote_received_at))
-            ems_rows = self._poll_ems_controller_delta(runtime)
-            if ems_rows:
-                default_device = device or (devices[0] if devices else None)
-                projected.extend(_project_ems_controller_events(
-                    ems_rows,
-                    device_id=getattr(default_device, "id", None),
-                    device_name=getattr(default_device, "name", None),
-                    received_at=self._remote_received_at))
+            local_events = self._poll_local_acquisition_delta(runtime)
+            if local_events:
+                projected.extend(local_events)
+            ems_events = self._poll_ems_controller_delta(runtime)
+            if ems_events:
+                projected.extend(ems_events)
             events = _aggregate_projected_events(projected)
         except Exception:
             return []

@@ -267,6 +267,37 @@ def test_system_log_remote_delta_cursors_recovery_gaps_order_and_payload(
                for call in _FakeSnapshotClient.calls)
 
 
+def test_system_log_remote_projection_failure_preserves_cursor_for_retry(
+        remote_service, monkeypatch):
+    import ari_sofar.control.system_log as system_log_module
+    service, runtime, _messages = remote_service
+    _FakeSnapshotClient.rows = _local_rows(range(1, 4))
+    _FakeEmsProxy.rows = _ems_rows([1])
+    assert service.poll_remote_events(runtime, force=True) == []
+    _FakeSnapshotClient.rows = _local_rows(range(1, 7))
+    _FakeEmsProxy.rows = _ems_rows([1, 2])
+
+    original = system_log_module._project_local_acquisition_events
+
+    def failing_projector(*args, **kwargs):
+        raise RuntimeError("synthetic projection failure")
+
+    monkeypatch.setattr(system_log_module, "_project_local_acquisition_events",
+                        failing_projector)
+    events = service.poll_remote_events(runtime, force=True)
+    assert not [event for event in events
+                if event["event_id"].startswith("omarchy_local_acquisition:")]
+    # Cursor stayed at baseline 3 because projection failed; restoration must
+    # deliver the unprojected rows on the next successful poll.
+    monkeypatch.setattr(system_log_module, "_project_local_acquisition_events",
+                        original)
+    recovered = service.poll_remote_events(runtime, force=True)
+    local_sequences = [
+        event["metadata"]["remote_sequence"] for event in recovered
+        if event["event_id"].startswith("omarchy_local_acquisition:")]
+    assert local_sequences == [4, 5, 6]
+
+
 def test_event_log_tail_cache_cursor_reads_corruption_and_large_log(tmp_path):
     log = EventLog(tmp_path / "events", max_bytes=32_768, max_files=5,
                    fsync=False)

@@ -1040,6 +1040,94 @@ def test_res03_slow_ownership_lock_does_not_stale_essential_or_overrun(
         owner.close()
 
 
+def test_acq04_interrupt_waits_for_inflight_cycle_lock(tmp_path):
+    clock = FakeClock()
+    owner, _ = _owner(tmp_path, clock=clock)
+    try:
+        clock.advance(1.0)
+        owner.run_cycle()
+
+        class _Transaction:
+            done = False
+            result = None
+
+            def __init__(self):
+                self.interrupt_calls = []
+
+            def interrupt(self, reason, can_restore=True):
+                self.interrupt_calls.append((reason, can_restore))
+                self.done = True
+
+        transaction = _Transaction()
+        owner._pcu_investigation = transaction
+        holder_ready = threading.Event()
+        release = threading.Event()
+        interrupt_done = threading.Event()
+        observed = {}
+
+        def hold_cycle_lock():
+            with owner._lock:
+                holder_ready.set()
+                release.wait(timeout=2.0)
+
+        def interrupt_from_timeout():
+            owner._interrupt_pcu_investigation(
+                transaction, "max_cycles_exhausted")
+            observed["owner_tx"] = owner._pcu_investigation
+            interrupt_done.set()
+
+        holder = threading.Thread(target=hold_cycle_lock)
+        holder.start()
+        assert holder_ready.wait(2.0)
+        waiter = threading.Thread(target=interrupt_from_timeout)
+        waiter.start()
+        # While the in-flight cycle lock is held, timeout/fallback must not
+        # interrupt the transaction or drop restoration accounting.
+        assert not interrupt_done.wait(0.05)
+        assert transaction.interrupt_calls == []
+        release.set()
+        holder.join(timeout=2.0)
+        waiter.join(timeout=2.0)
+        assert interrupt_done.is_set()
+        assert transaction.interrupt_calls == [
+            ("max_cycles_exhausted", False)]
+        assert observed["owner_tx"] is None
+    finally:
+        owner.close()
+
+
+def test_res03_ownership_cache_observes_external_lease_change_and_expiry(
+        tmp_path):
+    clock = FakeClock()
+    owner, _ = _owner(tmp_path, clock=clock)
+    try:
+        clock.advance(1.0)
+        owner.run_cycle()
+        assert owner.snapshot()["paused_for_ownership"] is False
+        # Another process (same durable lease contract) preempts local
+        # acquisition; snapshot/cycle must observe it without waiting for a
+        # local mutation generation.
+        owner.ownership.acquire(
+            MANUAL_CONTROL, "external-operator", ttl_s=30.0,
+            reason="synthetic external handover")
+        immediate = owner.snapshot()
+        assert immediate["paused_for_ownership"] is True
+        assert immediate["ownership"]["lease"]["mode"] == MANUAL_CONTROL
+        assert owner._cycle_allows_local_acquisition() is False
+        clock.advance(1.0)
+        paused = owner.run_cycle()
+        assert paused["paused_for_ownership"] is True
+        assert paused["communication_outcome"] == "paused_for_ownership"
+        # Lease expiry is also observed via the cached expiry timestamp.
+        clock.advance(31.0)
+        assert owner._cycle_allows_local_acquisition() is True
+        assert owner.snapshot()["paused_for_ownership"] is False
+        resumed = owner.run_cycle()
+        assert resumed["paused_for_ownership"] is False
+    finally:
+        owner.close()
+
+
 def test_res03_slow_renewal_fsync_overrun_reports_and_stays_fresh(tmp_path):
     clock = FakeClock()
     transport = FakeReadTransport()

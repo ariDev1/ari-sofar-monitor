@@ -314,6 +314,151 @@ def test_integrator_missing_source_breaks_continuity_and_pcu_sparse_coverage():
         pytest.approx(expected_each)
 
 
+def test_pcu_sparse_capture_interval_across_minute_boundary_is_preserved(
+        tmp_path):
+    """A PCU capture tail crossing UTC minutes is finalized after sealing."""
+    integrator = EnergyIntegrator(device_id="inverter_home")
+    t0 = BASE + timedelta(seconds=30)
+    t1 = BASE + timedelta(seconds=90)
+    integrator.record_pcu_module_sample(
+        1, 100.0, captured_at=t0, valid=True, max_gap_s=90.0)
+    snap1 = _snapshot(1, BASE + timedelta(seconds=40))
+    snap1["pcu_dual"] = {
+        "enabled": True,
+        "modules": {"1": {"data": {"identity": {}}}},
+    }
+    integrator.ingest(snap1, [], BASE + timedelta(seconds=40))
+    # Crossing the minute boundary before the next sparse capture must not
+    # emit a truncated/partial bucket row without the exact tail interval.
+    snap2 = _snapshot(2, BASE + timedelta(seconds=65))
+    snap2["pcu_dual"] = snap1["pcu_dual"]
+    completed, _ = integrator.ingest(
+        snap2, [], BASE + timedelta(seconds=65))
+    channel = "integrated_pcu_1_lv_net_wh"
+    assert not [row for row in completed
+                if row["channel"] == channel and
+                row["bucket_start"] == BASE.isoformat()]
+    # The next capture seals the first bucket and splits the linear interval
+    # exactly at the minute boundary.
+    integrator.record_pcu_module_sample(
+        1, 100.0, captured_at=t1, valid=True, max_gap_s=90.0)
+    snap3 = _snapshot(3, BASE + timedelta(seconds=95))
+    snap3["pcu_dual"] = snap1["pcu_dual"]
+    completed2, _ = integrator.ingest(
+        snap3, [], BASE + timedelta(seconds=95))
+    rows = [row for row in completed2
+            if row["channel"] == channel and
+            row["bucket_start"] == BASE.isoformat()]
+    assert len(rows) == 1
+    row = rows[0]
+    assert row["delta_start_at"] == t0.isoformat()
+    assert row["delta_end_at"] == (BASE + timedelta(minutes=1)).isoformat()
+    assert row["delta_wh"] == pytest.approx(100.0 * 30.0 / 3600.0)
+    assert row["covered_seconds"] == pytest.approx(30.0)
+    assert row["gap_count"] == 0
+    store = SummaryStore(
+        tmp_path / "summaries.sqlite3", device_id="inverter_home")
+    try:
+        store.write_minute([row])
+        query = store.query(
+            start=BASE, end=BASE + timedelta(minutes=1),
+            channels=[channel], limit=10, after=None)
+        acc = accumulate_energy_samples(
+            query["samples"], [channel],
+            BASE, BASE + timedelta(minutes=1),
+            require_coverage_fraction=0.5)
+        assert acc["available"] is True
+        assert acc["deltas"][channel] == pytest.approx(
+            100.0 * 30.0 / 3600.0)
+        assert acc["coverage_fraction_raw"] == pytest.approx(0.5)
+    finally:
+        store.close()
+
+
+def test_pcu_staggered_module_sealing_emits_each_channel_once(tmp_path):
+    """Sealing module 1 before module 2 must not replace module 1 with missing."""
+    integrator = EnergyIntegrator(device_id="inverter_home")
+    dual = {
+        "enabled": True,
+        "modules": {
+            "1": {"data": {"identity": {}}},
+            "2": {"data": {"identity": {}}},
+        },
+    }
+    integrator.record_pcu_module_sample(
+        1, 100.0, captured_at=BASE + timedelta(seconds=30), valid=True,
+        max_gap_s=90.0)
+    integrator.record_pcu_module_sample(
+        2, 50.0, captured_at=BASE + timedelta(seconds=45), valid=True,
+        max_gap_s=90.0)
+    snap1 = _snapshot(1, BASE + timedelta(seconds=50))
+    snap1["pcu_dual"] = dual
+    integrator.ingest(snap1, [], BASE + timedelta(seconds=50))
+    snap2 = _snapshot(2, BASE + timedelta(seconds=65))
+    snap2["pcu_dual"] = dual
+    integrator.ingest(snap2, [], BASE + timedelta(seconds=65))
+
+    # Module 1 seals the 12:00 bucket first.
+    integrator.record_pcu_module_sample(
+        1, 100.0, captured_at=BASE + timedelta(seconds=80), valid=True,
+        max_gap_s=90.0)
+    snap3 = _snapshot(3, BASE + timedelta(seconds=85))
+    snap3["pcu_dual"] = dual
+    completed1, _ = integrator.ingest(
+        snap3, [], BASE + timedelta(seconds=85))
+    first_bucket_rows = [
+        row for row in completed1
+        if row["bucket_start"] == BASE.isoformat() and
+        row["channel"].startswith("integrated_pcu_")]
+    assert {row["channel"] for row in first_bucket_rows} == {
+        "integrated_pcu_1_lv_charge_wh",
+        "integrated_pcu_1_lv_discharge_wh",
+        "integrated_pcu_1_lv_net_wh",
+    }
+
+    # Module 2 seals the same bucket later; already-finalized module 1 rows
+    # must not be re-emitted as missing/duplicate.
+    integrator.record_pcu_module_sample(
+        2, 50.0, captured_at=BASE + timedelta(seconds=105), valid=True,
+        max_gap_s=90.0)
+    snap4 = _snapshot(4, BASE + timedelta(seconds=110))
+    snap4["pcu_dual"] = dual
+    completed2, _ = integrator.ingest(
+        snap4, [], BASE + timedelta(seconds=110))
+    second_bucket_rows = [
+        row for row in completed2
+        if row["bucket_start"] == BASE.isoformat() and
+        row["channel"].startswith("integrated_pcu_")]
+    assert {row["channel"] for row in second_bucket_rows} == {
+        "integrated_pcu_2_lv_charge_wh",
+        "integrated_pcu_2_lv_discharge_wh",
+        "integrated_pcu_2_lv_net_wh",
+    }
+    assert all(row["quality"] != "missing" for row in
+               first_bucket_rows + second_bucket_rows)
+    store = SummaryStore(
+        tmp_path / "summaries.sqlite3", device_id="inverter_home")
+    try:
+        store.write_minute(first_bucket_rows)
+        store.write_minute(second_bucket_rows)
+        rows = store.db.execute(
+            """SELECT channel, quality, delta_wh, covered_seconds
+               FROM summary_rows WHERE resolution='minute' AND bucket_start=?
+                 AND channel IN ('integrated_pcu_1_lv_net_wh',
+                                 'integrated_pcu_2_lv_net_wh')
+               ORDER BY channel""",
+            (BASE.isoformat(),)).fetchall()
+        assert [row["channel"] for row in rows] == [
+            "integrated_pcu_1_lv_net_wh",
+            "integrated_pcu_2_lv_net_wh",
+        ]
+        assert all(row["quality"] != "missing" for row in rows)
+        assert rows[0]["delta_wh"] == pytest.approx(100.0 * 30.0 / 3600.0)
+        assert rows[1]["delta_wh"] == pytest.approx(50.0 * 15.0 / 3600.0)
+    finally:
+        store.close()
+
+
 # --- EN-01 / EN-06 summary intervals, legacy rows, trial fixture ---------------
 
 def test_exact_interval_selection_and_trial_873s_reference():

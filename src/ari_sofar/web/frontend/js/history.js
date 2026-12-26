@@ -801,16 +801,34 @@ function sortedRawByChannel(collected) {
   }
   return rawByChannel;
 }
+function localHistoryIdentity(payload, fallback = {}) {
+  return {
+    historySession: payload.history_session ?? fallback.historySession ?? null,
+    historySource: payload.history_source ?? fallback.historySource ?? null,
+    resolution: payload.resolution ?? fallback.resolution ?? null,
+  };
+}
+function localHistoryIdentityChanged(previous, next) {
+  return Boolean(
+    (previous.historySession && next.historySession &&
+     previous.historySession !== next.historySession) ||
+    (previous.historySource && next.historySource &&
+     previous.historySource !== next.historySource) ||
+    (previous.resolution && next.resolution &&
+     previous.resolution !== next.resolution));
+}
 async function loadPersistentFull(field, start, end, channels, signal) {
   let after = null;
   let retention = null, storage = null, hasMore = false;
   const collected = new Map();
   let cursor = null;
+  let identity = {};
   for (let page = 0; page < PERSISTENT_MAX_INITIAL_PAGES; page += 1) {
     const payload = await queryLocalHistory(state.deviceId, {
       start, end, channels, limit: PERSISTENT_PAGE_LIMIT, after,
       includeRaw: false,
     }, signal);
+    identity = localHistoryIdentity(payload, identity);
     retention = retention || payload.retention || null;
     storage = storage || payload.storage || null;
     const samples = payload.samples || [];
@@ -826,7 +844,7 @@ async function loadPersistentFull(field, start, end, channels, signal) {
     after = payload.next_after;
   }
   return {rawByChannel: collected, retention, storage, hasMore,
-          cursor, partial: hasMore};
+          cursor, partial: hasMore, ...identity};
 }
 async function loadPersistentIncremental(previous, start, end, channels,
                                          signal) {
@@ -835,12 +853,21 @@ async function loadPersistentIncremental(previous, start, end, channels,
   let storage = previous.storage || null;
   let cursor = previous.cursor ?? null;
   let partial = false;
+  let identity = localHistoryIdentity({}, previous);
   const additions = new Map();
   for (let page = 0; page < PERSISTENT_MAX_INCREMENTAL_PAGES; page += 1) {
     const payload = await queryLocalHistory(state.deviceId, {
       start, end, channels, limit: PERSISTENT_INCREMENTAL_LIMIT, after,
       includeRaw: false,
     }, signal);
+    const nextIdentity = localHistoryIdentity(payload, identity);
+    if (localHistoryIdentityChanged(previous, nextIdentity)) {
+      // Owner restart/reset or raw-RAM <-> summaries switch: numeric cursors
+      // are not comparable across sources; request a full window instead of
+      // freezing or skipping rows.
+      return {resetRequired: true, ...nextIdentity};
+    }
+    identity = nextIdentity;
     retention = payload.retention || retention;
     storage = payload.storage || storage;
     const samples = payload.samples || [];
@@ -860,7 +887,8 @@ async function loadPersistentIncremental(previous, start, end, channels,
     after = nextAfter;
     if (page + 1 >= PERSISTENT_MAX_INCREMENTAL_PAGES) partial = true;
   }
-  return {rawByChannel: additions, retention, storage, cursor, partial};
+  return {rawByChannel: additions, retention, storage, cursor, partial,
+          ...identity};
 }
 async function refreshPersistentHistory(force = false) {
   if (!state.deviceId || (state.paused && !force) || !state.series.length) return;
@@ -880,25 +908,42 @@ async function refreshPersistentHistory(force = false) {
   const channelsKey = channels.join(",");
   const cacheKey = `${deviceId}|${state.field}|${windowS}`;
   const previous = state.localCache;
+  // Summary rows can be updated in place with the same ID; reconcile the full
+  // window periodically while keeping ordinary polls incremental.
+  const summaryReconcileDue = Boolean(
+    previous && previous.resolution && previous.resolution !== "raw_ram" &&
+    Date.now() - (previous.lastFullAt || 0) >= 30000);
   const incremental = !force && state.follow && previous &&
-    previous.key === cacheKey && previous.channelsKey === channelsKey;
+    previous.key === cacheKey && previous.channelsKey === channelsKey &&
+    !summaryReconcileDue;
   try {
     let loaded;
+    let fullLoaded = false;
     if (incremental) {
       const delta = await loadPersistentIncremental(
         previous, startISO, endISO, channels, controller.signal);
       if (generation !== state.generation || deviceId !== state.deviceId) return;
-      const merged = mergeLocalRawByChannel(previous.collectedByChannel,
-                                            delta.rawByChannel);
-      filterLocalWindow(merged, startISO, endISO);
-      loaded = {
-        collectedByChannel: merged,
-        retention: delta.retention,
-        storage: delta.storage,
-        cursor: delta.cursor,
-        partial: Boolean(previous.partial || delta.partial),
-      };
+      if (!delta.resetRequired) {
+        const merged = mergeLocalRawByChannel(previous.collectedByChannel,
+                                              delta.rawByChannel);
+        filterLocalWindow(merged, startISO, endISO);
+        loaded = {
+          collectedByChannel: merged,
+          retention: delta.retention,
+          storage: delta.storage,
+          cursor: delta.cursor,
+          partial: Boolean(previous.partial || delta.partial),
+          historySession: delta.historySession,
+          historySource: delta.historySource,
+          resolution: delta.resolution,
+        };
+      } else {
+        fullLoaded = true;
+      }
     } else {
+      fullLoaded = true;
+    }
+    if (fullLoaded) {
       const full = await loadPersistentFull(
         state.field, startISO, endISO, channels, controller.signal);
       if (generation !== state.generation || deviceId !== state.deviceId) return;
@@ -909,6 +954,9 @@ async function refreshPersistentHistory(force = false) {
         storage: full.storage,
         cursor: full.cursor,
         partial: Boolean(full.partial),
+        historySession: full.historySession,
+        historySource: full.historySource,
+        resolution: full.resolution,
       };
     }
     const rawByChannel = sortedRawByChannel(loaded.collectedByChannel);
@@ -917,6 +965,10 @@ async function refreshPersistentHistory(force = false) {
       collectedByChannel: loaded.collectedByChannel,
       cursor: loaded.cursor, retention: loaded.retention,
       storage: loaded.storage, partial: loaded.partial,
+      historySession: loaded.historySession,
+      historySource: loaded.historySource,
+      resolution: loaded.resolution,
+      lastFullAt: fullLoaded ? Date.now() : (previous?.lastFullAt || Date.now()),
     };
     const pages = new Map();
     for (const series of state.series) {

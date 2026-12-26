@@ -21,7 +21,8 @@ from test_system_log_browser import (  # noqa: F401
 from test_workspace_browser import open_viewer, workspace_service  # noqa: F401
 
 
-def _install_cursor_local_history_route(page, samples, requests):
+def _install_cursor_local_history_route(page, samples, requests,
+                                        identity=None):
     def handler(route):
         parsed = urlparse(route.request.url)
         query = parse_qs(parsed.query)
@@ -81,6 +82,8 @@ def _install_cursor_local_history_route(page, samples, requests):
             "storage": {"measurement_rows": 12345, "block_rows": 1234,
                         "cycle_rows": 100, "db_bytes": 1048576},
         }
+        if identity:
+            payload.update(identity)
         body = json.dumps(payload, separators=(",", ":"))
         requests.append({
             "after": after,
@@ -103,6 +106,8 @@ def test_persistent_history_incremental_cursor_no_duplicates_and_small_payload(
     playwright = pytest.importorskip("playwright.sync_api")
     samples = persistent_service["samples"]
     requests = []
+    identity = {"history_session": "owner-session-1",
+                "history_source": "raw_ram", "resolution": "raw_ram"}
     with playwright.sync_playwright() as tool:
         browser = tool.chromium.launch()
         page = browser.new_page(viewport={"width": 1665, "height": 1000})
@@ -111,7 +116,8 @@ def test_persistent_history_incremental_cursor_no_duplicates_and_small_payload(
         page.on("console", lambda message: errors.append(message.text)
                 if message.type == "error" else None)
         try:
-            _install_cursor_local_history_route(page, samples, requests)
+            _install_cursor_local_history_route(
+                page, samples, requests, identity=identity)
             _open_persistent(page, persistent_service)
             page.locator("#history-window").select_option("3600")
             page.locator("#history-group").select_option("omarchy")
@@ -196,6 +202,32 @@ def test_persistent_history_incremental_cursor_no_duplicates_and_small_payload(
             }""")
             assert len(state_ids_after) == len(set(state_ids_after))
 
+            # Owner restart/source change invalidates the numeric cursor: the
+            # next incremental response triggers a full window reload instead
+            # of freezing on the old ID namespace.
+            identity["history_session"] = "owner-session-2"
+            mark = len(requests)
+            page.evaluate("""async () => {
+              const h = await import('/static/js/history.js');
+              h.state.lastRefreshAt = 0;
+              await h.refreshHistory();
+            }""")
+            page.wait_for_timeout(350)
+            reset_requests = [item for item in requests[mark:]
+                              if (item["span_s"] or 0) >= 1000]
+            assert len(reset_requests) >= 2, reset_requests
+            assert reset_requests[0]["after"] == max(new_ids)
+            assert reset_requests[-1]["after"] is None
+            assert reset_requests[-1]["sample_count"] > 0
+            state_ids_reset = page.evaluate("""async () => {
+              const h = await import('/static/js/history.js');
+              return h.state.samples
+                .filter(s => s.series_id === 'battery1_soc' ||
+                             s.series_id === 'bms_soc')
+                .map(s => s.measurement_id);
+            }""")
+            assert set(new_ids).issubset(set(state_ids_reset))
+
             # Selecting a local sample hydrates its raw words on demand with a
             # narrow include_raw request instead of transferring raw words for
             # the whole window during polling.
@@ -234,6 +266,128 @@ def test_persistent_history_incremental_cursor_no_duplicates_and_small_payload(
                             if (item["span_s"] or 0) >= 1000]
             assert visible_only, requests[mark:]
             assert visible_only[-1]["channels"] == ["battery1_soc"]
+        finally:
+            page.close()
+            browser.close()
+
+
+def test_automatic_dual_pcu_live_survives_unrelated_selected_block_withheld(
+        workspace_service):
+    """Selected-module withholding must not hide independent automatic data."""
+    playwright = pytest.importorskip("playwright.sync_api")
+    with playwright.sync_playwright() as tool:
+        browser = tool.chromium.launch()
+        page = browser.new_page(viewport={"width": 1665, "height": 1000})
+        errors = []
+        page.on("pageerror", lambda error: errors.append(str(error)))
+        page.on("console", lambda message: errors.append(message.text)
+                if message.type == "error" else None)
+        try:
+            open_viewer(page, workspace_service, theme=None)
+            result = page.evaluate("""async () => {
+              const api = await import('/static/js/api.js');
+              const m = await import('/static/js/measurements.js');
+              const registry = await api.registry();
+              const device = registry.devices[0];
+              const snapshot = await api.latest(device.id, undefined,
+                                                {compact: true});
+              const status = {...(await api.diagnostic(device.id)),
+                              fresh: true};
+              const now = new Date().toISOString();
+              const fields = {
+                state_code: [2, "code"], internal_temperature_c: [21, "°C"],
+                radiator1_temperature_c: [20, "°C"],
+                hv_voltage_v: [400, "V"], lv_voltage_v: [53.3, "V"],
+                lv_current_a: [1.0, "A"], lv_power_w: [100, "W"],
+              };
+              const extra = [];
+              for (const id of ["1", "2"]) {
+                for (const [suffix, [value, unit]] of Object.entries(fields)) {
+                  extra.push({
+                    measurement_id: 9_000_000 + extra.length,
+                    name: `pcu_module_${id}_${suffix}`,
+                    value, unit, fresh: true, freshness: "live",
+                    source: "omarchy_pcu_dual",
+                    communication_outcome: "success",
+                    decode_outcome: "success",
+                    captured_at: now,
+                    response_received_at: now,
+                    measurement_age_s: 0,
+                    semantic_status: "documented_unverified",
+                    sign_status: "not_applicable",
+                  });
+                }
+              }
+              snapshot.measurements = [...(snapshot.measurements || [])
+                .filter(item => !String(item.name || "")
+                  .startsWith("pcu_module_")), ...extra];
+              snapshot.pcu_dual = {
+                enabled: true, capture_mode: "automatic_sequential",
+                sequential: true, simultaneous: false,
+                freshness: "live",
+                modules: {
+                  "1": {fresh: true, freshness: "live",
+                        captured_at: now, serial_ascii: "ARI-PCU-0001"},
+                  "2": {fresh: true, freshness: "live",
+                        captured_at: now, serial_ascii: "ARI-PCU-0002"},
+                },
+              };
+              snapshot.blocks = [...(snapshot.blocks || [])
+                .filter(block => !["pcu_selector",
+                  "pcu_state_temperature", "pcu_electrical"]
+                  .includes(block.name)),
+                {name: "pcu_selector", outcome: "attribution_withheld",
+                 attribution_withheld: true,
+                 withheld_reason: "selector_check_missing"}];
+              m.renderMeasurements(snapshot, device, status);
+              const statusText = (document.querySelector(
+                '[data-pcu-module-status="1"]')?.textContent || "").trim();
+              const host = document.getElementById("pcu-measurements");
+              const liveResult = {
+                statusText,
+                freshness: host?.dataset.pcuFreshness,
+                attribution: host?.dataset.pcuAttribution,
+              };
+              // Automatic present but not fresh must not mark the panel as
+              // verified while selected attribution is withheld.
+              snapshot.pcu_dual = {
+                ...snapshot.pcu_dual,
+                modules: {
+                  "1": {fresh: false, freshness: "stale", captured_at: now},
+                  "2": {fresh: false, freshness: "stale", captured_at: now},
+                },
+              };
+              snapshot.measurements = snapshot.measurements.map(item =>
+                String(item.name || "").startsWith("pcu_module_") ?
+                  {...item, fresh: false, freshness: "stale"} : item);
+              m.renderMeasurements(snapshot, device, status);
+              const staleHost = document.getElementById("pcu-measurements");
+              const staleAutomatic = {
+                freshness: staleHost?.dataset.pcuFreshness,
+                attribution: staleHost?.dataset.pcuAttribution,
+              };
+              // Selected-only path remains explicitly withheld.
+              snapshot.pcu_dual = null;
+              snapshot.measurements = snapshot.measurements.filter(item =>
+                !String(item.name || "").startsWith("pcu_module_"));
+              m.renderMeasurements(snapshot, device, status);
+              const host2 = document.getElementById("pcu-measurements");
+              return {
+                live: liveResult,
+                staleAutomatic,
+                selected: {freshness: host2?.dataset.pcuFreshness,
+                           attribution: host2?.dataset.pcuAttribution},
+              };
+            }""")
+            assert result["live"] == {
+                "statusText": "LIVE", "freshness": "live",
+                "attribution": "verified"}, result
+            assert result["staleAutomatic"] == {
+                "freshness": "attribution_withheld",
+                "attribution": "withheld"}, result
+            assert result["selected"]["freshness"] == "attribution_withheld"
+            assert result["selected"]["attribution"] == "withheld"
+            assert not errors, errors
         finally:
             page.close()
             browser.close()

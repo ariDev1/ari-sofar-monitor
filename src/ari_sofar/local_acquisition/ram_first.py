@@ -596,6 +596,10 @@ class EnergyIntegrator:
         self.bucket_failed = False
         self.bucket_observed = False
         self._pcu_bucket_stats: dict[datetime, dict[str, dict[str, Any]]] = {}
+        self._pcu_bucket_observed: dict[datetime, bool] = {}
+        self._pcu_bucket_finalized: dict[datetime, set[str]] = {}
+        self._pcu_last_event_at: dict[int, datetime] = {}
+        self._pcu_max_gap_s: dict[int, float] = {}
         self._restart_markers: dict[str, str] = {}
         self._integrated_until: dict[str, str] = {}
         self._last_sequence: int | None = None
@@ -676,6 +680,35 @@ class EnergyIntegrator:
                         for name, stat in stats.items()
                         if isinstance(stat, Mapping)
                     }
+            raw_pcu_observed = previous.get("pcu_bucket_observed")
+            if isinstance(raw_pcu_observed, Mapping):
+                for minute_key, observed in raw_pcu_observed.items():
+                    minute = _maybe_ts(minute_key)
+                    if minute is None:
+                        continue
+                    self._pcu_bucket_observed[minute] = bool(observed)
+            raw_pcu_gap = previous.get("pcu_max_gap_s")
+            if isinstance(raw_pcu_gap, Mapping):
+                for module_key, gap in raw_pcu_gap.items():
+                    try:
+                        module = int(module_key)
+                        gap_value = float(gap)
+                    except (TypeError, ValueError):
+                        continue
+                    if 1 <= module <= 32 and math.isfinite(gap_value) and \
+                            gap_value > 0:
+                        self._pcu_max_gap_s[module] = gap_value
+            raw_pcu_finalized = previous.get("pcu_bucket_finalized")
+            if isinstance(raw_pcu_finalized, Mapping):
+                for minute_key, channels in raw_pcu_finalized.items():
+                    minute = _maybe_ts(minute_key)
+                    if minute is None or not isinstance(channels, (list, tuple)):
+                        continue
+                    self._pcu_bucket_finalized[minute] = {
+                        str(channel) for channel in channels
+                        if isinstance(channel, str) and channel}
+            for minute in self._pcu_bucket_stats:
+                self._pcu_bucket_observed.setdefault(minute, True)
             raw_markers = previous.get("restart_markers")
             if isinstance(raw_markers, Mapping):
                 for name, value in raw_markers.items():
@@ -884,6 +917,11 @@ class EnergyIntegrator:
             sample_at = _utc(captured_at)
             minute = self._minute_of(sample_at)
             gap_limit = float(max_gap_s)
+            previous_event = self._pcu_last_event_at.get(module)
+            if previous_event is None or sample_at > previous_event:
+                self._pcu_last_event_at[module] = sample_at
+            self._pcu_max_gap_s[module] = max(
+                float(self._pcu_max_gap_s.get(module) or 0.0), gap_limit)
             channels = [pcu_energy_channel(module, kind)
                         for kind in PCU_ENERGY_KINDS]
             primary = self.counters[channels[0]]
@@ -1075,6 +1113,12 @@ class EnergyIntegrator:
                             self._ensure_pcu_module(int(key))
             elif pcu_module is not None:
                 self._ensure_pcu_module(pcu_module)
+                previous_event = self._pcu_last_event_at.get(pcu_module)
+                if previous_event is None or generated > previous_event:
+                    self._pcu_last_event_at[pcu_module] = generated
+                self._pcu_max_gap_s[pcu_module] = max(
+                    float(self._pcu_max_gap_s.get(pcu_module) or 0.0),
+                    PCU_ENERGY_MAX_GAP_S)
             valid = {item["name"]: item for item in samples
                      if item.get("outcome") == "success"
                      and item.get("fresh")
@@ -1312,6 +1356,7 @@ class EnergyIntegrator:
                 self.bucket_observed = True
                 if failed:
                     self.bucket_failed = True
+            completed.extend(self._finalize_pcu_rows(now=generated))
             if self._last_checkpoint_at is None:
                 self._last_checkpoint_at = generated
             checkpoint_due = (
@@ -1399,136 +1444,229 @@ class EnergyIntegrator:
             sources[f"pcu_module_{pcu_module}_lv_power_w"] = pcu_power
         return sources, pcu_module
 
+    def _build_summary_row(
+            self, bucket_start: datetime, name: str,
+            stat: Mapping[str, Any] | None, *,
+            bucket_observed: bool,
+            pcu_present: bool = False) -> dict[str, Any] | None:
+        expected = 60.0
+        is_counter = name in self.counters
+        unit = "Wh" if is_counter else _CHANNEL_UNIT.get(name, "")
+        has_interval = bool(
+            stat is not None and (
+                float(stat.get("covered") or 0.0) > 0 or
+                stat.get("delta_start_at") is not None or
+                stat.get("delta_end_at") is not None))
+        if stat is None or (int(stat.get("count") or 0) == 0 and
+                            not has_interval):
+            if not bucket_observed and not pcu_present:
+                return None
+            gaps = int((stat or {}).get("gaps") or 0)
+            return {
+                "device_id": self.device_id,
+                "bucket_start": _iso(bucket_start),
+                "channel": name, "unit": unit, "value": None,
+                "min_value": None, "max_value": None,
+                "first_value": None, "last_value": None,
+                "sample_count": 0, "covered_seconds": 0.0,
+                "expected_seconds": expected,
+                "gap_count": max(1, gaps),
+                "quality": "missing", "delta_wh": None,
+                "first_seen_at": None, "last_seen_at": None,
+                "delta_start_at": None, "delta_end_at": None,
+                "integration_basis": "missing_no_valid_source",
+                "max_gap_s": (stat or {}).get("max_gap_s"),
+                "quality_details": {
+                    "expected_seconds": expected,
+                    "covered_seconds": 0.0,
+                    "valid_source_count": 0,
+                    "max_gap_s": (stat or {}).get("max_gap_s"),
+                    "duplicates": int((stat or {}).get("duplicates") or 0),
+                    "conflicts": int((stat or {}).get("conflicts") or 0),
+                },
+            }
+        covered = float(stat.get("covered") or 0.0)
+        gap_count = int(stat.get("gaps") or 0)
+        duplicates = int(stat.get("duplicates") or 0)
+        conflicts = int(stat.get("conflicts") or 0)
+        reset_count = int(stat.get("reset") or 0)
+        max_gap_value = stat.get("max_gap_s")
+        last_covered_raw = (
+            stat.get("last_covered_at") or
+            (stat.get("delta_end_at") if is_counter else None) or
+            stat.get("last_at"))
+        last_covered = _maybe_ts(last_covered_raw) \
+            if last_covered_raw else None
+        bucket_end = bucket_start + timedelta(seconds=expected)
+        if last_covered is not None and last_covered < bucket_end:
+            trailing_s = (bucket_end - last_covered).total_seconds()
+            if trailing_s > 1e-6:
+                gap_count += 1
+                if max_gap_value is None or \
+                        trailing_s > float(max_gap_value):
+                    max_gap_value = trailing_s
+        if is_counter:
+            value = float(stat.get("last") or 0.0)
+            delta = float(stat.get("delta_accum") or 0.0)
+            delta_start_at = stat.get("delta_start_at")
+            delta_end_at = stat.get("delta_end_at")
+            if delta_start_at is None or delta_end_at is None:
+                # Keep explicit row boundaries unavailable rather than
+                # pretending a bucket label is an integration interval.
+                delta = delta if covered > 0 else 0.0
+            integration_basis = (
+                ENERGY_SUMMARY_INTEGRATION_BASIS
+                if delta_start_at is not None and delta_end_at is not None
+                else "no_integrated_interval_valid_samples_only")
+            delta_start_row = delta_start_at
+            delta_end_row = delta_end_at
+        else:
+            value = float(stat.get("sum") or 0.0) / int(stat.get("count") or 1)
+            delta = None
+            delta_start_row = stat.get("first_at")
+            delta_end_row = stat.get("last_at")
+            integration_basis = "mean_of_valid_samples_sample_bounds"
+        if covered >= 0.8 * expected and gap_count == 0 and \
+                conflicts == 0 and reset_count == 0:
+            quality = "complete"
+        elif int(stat.get("count") or 0) > 0 or covered > 0 or \
+                delta_start_row is not None:
+            quality = "partial"
+        else:
+            quality = "missing"
+        return {
+            "device_id": self.device_id,
+            "bucket_start": _iso(bucket_start),
+            "channel": name, "unit": unit, "value": value,
+            "min_value": stat.get("min"), "max_value": stat.get("max"),
+            "first_value": stat.get("first"),
+            "last_value": stat.get("last"),
+            "sample_count": int(stat.get("count") or 0),
+            "covered_seconds": round(covered, 6),
+            "expected_seconds": expected,
+            "gap_count": gap_count, "quality": quality,
+            "delta_wh": delta,
+            "first_seen_at": stat.get("first_at"),
+            "last_seen_at": stat.get("last_at"),
+            "delta_start_at": delta_start_row,
+            "delta_end_at": delta_end_row,
+            "integration_basis": integration_basis,
+            "max_gap_s": max_gap_value,
+            "quality_details": {
+                "expected_seconds": expected,
+                "covered_seconds": covered,
+                "valid_source_count": int(stat.get("count") or 0),
+                "max_gap_s": max_gap_value,
+                "duplicates": duplicates,
+                "conflicts": conflicts,
+                "reset_count": reset_count,
+                "invalid": int(stat.get("invalid") or 0),
+                "delta_accum_wh": (
+                    float(stat.get("delta_accum") or 0.0)
+                    if is_counter else None),
+            },
+        }
+
+    def _finalize_pcu_rows(self, *, final: bool = False,
+                           now: datetime | None = None
+                           ) -> list[dict[str, Any]]:
+        """Finalize PCU capture buckets once a later capture seals the tail.
+
+        PCU captures are sparse (up to 60-90 s apart) and a linear segment can
+        cross a UTC minute boundary.  The tail segment for bucket B is only
+        known when the next capture arrives after B's end, so PCU rows remain
+        pending until that capture (or the bounded max-gap timeout, or an
+        explicit flush/shutdown) instead of emitting a prematurely truncated
+        bucket that would lose exact interval energy/coverage.
+        """
+        rows: list[dict[str, Any]] = []
+        pcu_channels = [
+            name for name in self._summary_channels()
+            if pcu_energy_module_id(name) is not None]
+        if not pcu_channels:
+            return rows
+        buckets = sorted(
+            set(self._pcu_bucket_stats) | set(self._pcu_bucket_observed) |
+            set(self._pcu_bucket_finalized))
+        for bucket_start in buckets:
+            stats = self._pcu_bucket_stats.get(bucket_start) or {}
+            observed = (
+                self.bucket_observed if bucket_start == self.bucket_start
+                else self._pcu_bucket_observed.get(bucket_start, False))
+            bucket_end = bucket_start + timedelta(seconds=60)
+            finalized = set(self._pcu_bucket_finalized.get(bucket_start, ()))
+            pending_any = False
+            for name in pcu_channels:
+                if name in finalized:
+                    continue
+                module = pcu_energy_module_id(name)
+                if not final:
+                    last_event = self._pcu_last_event_at.get(module)
+                    max_gap = float(self._pcu_max_gap_s.get(
+                        module, PCU_ENERGY_MAX_GAP_S))
+                    sealed = bool(
+                        last_event is not None and last_event >= bucket_end)
+                    if not sealed and now is not None:
+                        sealed = now >= bucket_end + timedelta(seconds=max_gap)
+                    if not sealed:
+                        pending_any = True
+                        continue
+                stat = stats.get(name)
+                row = self._build_summary_row(
+                    bucket_start, name, stat,
+                    bucket_observed=observed,
+                    pcu_present=bool(stats))
+                if row is not None:
+                    rows.append(row)
+                stats.pop(name, None)
+                finalized.add(name)
+            if finalized:
+                self._pcu_bucket_finalized[bucket_start] = finalized
+            if bucket_start == self.bucket_start and not final:
+                # Never consume the active bucket's pending state.
+                if not stats:
+                    self._pcu_bucket_stats.pop(bucket_start, None)
+                if not finalized:
+                    self._pcu_bucket_finalized.pop(bucket_start, None)
+                continue
+            if pending_any and not final:
+                if bucket_start != self.bucket_start:
+                    self._pcu_bucket_observed[bucket_start] = observed
+                else:
+                    self._pcu_bucket_stats[bucket_start] = stats
+                continue
+            self._pcu_bucket_stats.pop(bucket_start, None)
+            self._pcu_bucket_observed.pop(bucket_start, None)
+            self._pcu_bucket_finalized.pop(bucket_start, None)
+        return rows
+
     def _finalize_bucket(self) -> list[dict[str, Any]]:
         with self._lock:
             if self.bucket_start is None:
                 return []
             bucket_start = self.bucket_start
-            expected = 60.0
-            pcu_stats = self._pcu_bucket_stats.pop(bucket_start, {})
+            # Move any single-selected-PCU bucket stats into the deferred
+            # capture bucket store so sparse PCU intervals crossing minute
+            # boundaries are finalized only after their tail is sealed.
+            for name in list(self.bucket_stats):
+                if pcu_energy_module_id(name) is not None:
+                    stat = self.bucket_stats.pop(name)
+                    self._pcu_bucket_stats.setdefault(
+                        bucket_start, {})[name] = stat
+            if self.pcu_modules or bucket_start in self._pcu_bucket_stats:
+                self._pcu_bucket_observed[bucket_start] = bool(
+                    self._pcu_bucket_observed.get(bucket_start, False) or
+                    self.bucket_observed)
             rows = []
             for name in self._summary_channels():
-                is_counter = name in self.counters
-                is_pcu = pcu_energy_module_id(name) is not None
-                if is_pcu:
-                    stat = self.bucket_stats.get(name) or pcu_stats.get(name)
-                else:
-                    stat = self.bucket_stats.get(name)
-                if is_counter:
-                    unit = "Wh"
-                else:
-                    unit = _CHANNEL_UNIT.get(name, "")
-                if stat is None or int(stat.get("count") or 0) == 0:
-                    if not self.bucket_observed and not pcu_stats:
-                        continue
-                    gaps = int((stat or {}).get("gaps") or 0)
-                    rows.append({
-                        "device_id": self.device_id,
-                        "bucket_start": _iso(bucket_start),
-                        "channel": name, "unit": unit, "value": None,
-                        "min_value": None, "max_value": None,
-                        "first_value": None, "last_value": None,
-                        "sample_count": 0, "covered_seconds": 0.0,
-                        "expected_seconds": expected,
-                        "gap_count": max(1, gaps),
-                        "quality": "missing", "delta_wh": None,
-                        "first_seen_at": None, "last_seen_at": None,
-                        "delta_start_at": None, "delta_end_at": None,
-                        "integration_basis": "missing_no_valid_source",
-                        "max_gap_s": (stat or {}).get("max_gap_s"),
-                        "quality_details": {
-                            "expected_seconds": expected,
-                            "covered_seconds": 0.0,
-                            "valid_source_count": 0,
-                            "max_gap_s": (stat or {}).get("max_gap_s"),
-                            "duplicates": int((stat or {}).get("duplicates") or 0),
-                            "conflicts": int((stat or {}).get("conflicts") or 0),
-                        },
-                    })
+                if pcu_energy_module_id(name) is not None:
                     continue
-                covered = float(stat.get("covered") or 0.0)
-                gap_count = int(stat.get("gaps") or 0)
-                duplicates = int(stat.get("duplicates") or 0)
-                conflicts = int(stat.get("conflicts") or 0)
-                reset_count = int(stat.get("reset") or 0)
-                max_gap_value = stat.get("max_gap_s")
-                last_covered_raw = (
-                    stat.get("last_covered_at") or
-                    (stat.get("delta_end_at") if is_counter else None) or
-                    stat.get("last_at"))
-                last_covered = _maybe_ts(last_covered_raw) \
-                    if last_covered_raw else None
-                bucket_end = bucket_start + timedelta(seconds=expected)
-                if last_covered is not None and last_covered < bucket_end:
-                    trailing_s = (bucket_end - last_covered).total_seconds()
-                    if trailing_s > 1e-6:
-                        gap_count += 1
-                        if max_gap_value is None or \
-                                trailing_s > float(max_gap_value):
-                            max_gap_value = trailing_s
-                if is_counter:
-                    value = float(stat.get("last") or 0.0)
-                    delta = float(stat.get("delta_accum") or 0.0)
-                    delta_start_at = stat.get("delta_start_at")
-                    delta_end_at = stat.get("delta_end_at")
-                    if delta_start_at is None or delta_end_at is None:
-                        # Keep explicit row boundaries unavailable rather than
-                        # pretending a bucket label is an integration interval.
-                        delta = delta if covered > 0 else 0.0
-                    integration_basis = (
-                        ENERGY_SUMMARY_INTEGRATION_BASIS
-                        if delta_start_at is not None and delta_end_at is not None
-                        else "no_integrated_interval_valid_samples_only")
-                    delta_start_row = delta_start_at
-                    delta_end_row = delta_end_at
-                else:
-                    value = float(stat.get("sum") or 0.0) / int(stat.get("count") or 1)
-                    delta = None
-                    delta_start_row = stat.get("first_at")
-                    delta_end_row = stat.get("last_at")
-                    if delta_start_row is not None and delta_end_row == delta_start_row:
-                        delta_start_row = stat.get("first_at")
-                        delta_end_row = stat.get("last_at")
-                    integration_basis = "mean_of_valid_samples_sample_bounds"
-                if covered >= 0.8 * expected and gap_count == 0 and \
-                        conflicts == 0 and reset_count == 0:
-                    quality = "complete"
-                elif int(stat.get("count") or 0) > 0:
-                    quality = "partial"
-                else:
-                    quality = "missing"
-                rows.append({
-                    "device_id": self.device_id,
-                    "bucket_start": _iso(bucket_start),
-                    "channel": name, "unit": unit, "value": value,
-                    "min_value": stat.get("min"), "max_value": stat.get("max"),
-                    "first_value": stat.get("first"),
-                    "last_value": stat.get("last"),
-                    "sample_count": int(stat.get("count") or 0),
-                    "covered_seconds": round(covered, 6),
-                    "expected_seconds": expected,
-                    "gap_count": gap_count, "quality": quality,
-                    "delta_wh": delta,
-                    "first_seen_at": stat.get("first_at"),
-                    "last_seen_at": stat.get("last_at"),
-                    "delta_start_at": delta_start_row,
-                    "delta_end_at": delta_end_row,
-                    "integration_basis": integration_basis,
-                    "max_gap_s": max_gap_value,
-                    "quality_details": {
-                        "expected_seconds": expected,
-                        "covered_seconds": covered,
-                        "valid_source_count": int(stat.get("count") or 0),
-                        "max_gap_s": max_gap_value,
-                        "duplicates": duplicates,
-                        "conflicts": conflicts,
-                        "reset_count": reset_count,
-                        "invalid": int(stat.get("invalid") or 0),
-                        "delta_accum_wh": (
-                            float(stat.get("delta_accum") or 0.0)
-                            if is_counter else None),
-                    },
-                })
+                stat = self.bucket_stats.get(name)
+                row = self._build_summary_row(
+                    bucket_start, name, stat,
+                    bucket_observed=self.bucket_observed)
+                if row is not None:
+                    rows.append(row)
             return rows
 
     def flush(self, snapshot: Mapping[str, Any] | None = None,
@@ -1539,12 +1677,14 @@ class EnergyIntegrator:
                 rows = list(completed)
                 if self.bucket_start is not None:
                     rows.extend(self._finalize_bucket())
+                    rows.extend(self._finalize_pcu_rows(final=True))
                     self.bucket_start = None
                     self.bucket_stats = {}
                     self.bucket_failed = False
                     self.bucket_observed = False
                 return rows
             rows = self._finalize_bucket()
+            rows.extend(self._finalize_pcu_rows(final=True))
             if self.bucket_start is not None:
                 self.bucket_start = None
                 self.bucket_stats = {}
@@ -1579,6 +1719,18 @@ class EnergyIntegrator:
                 "pcu_bucket_stats": {
                     _iso(minute): copy.deepcopy(stats)
                     for minute, stats in self._pcu_bucket_stats.items()
+                },
+                "pcu_bucket_observed": {
+                    _iso(minute): bool(observed)
+                    for minute, observed in self._pcu_bucket_observed.items()
+                },
+                "pcu_bucket_finalized": {
+                    _iso(minute): sorted(channels)
+                    for minute, channels in self._pcu_bucket_finalized.items()
+                },
+                "pcu_max_gap_s": {
+                    str(module): float(gap)
+                    for module, gap in self._pcu_max_gap_s.items()
                 },
             }
             payload["checksum"] = _energy_checkpoint_checksum(payload)
@@ -2681,6 +2833,7 @@ class RamFirstRuntime:
         self.catalogue_version = config.catalogue_version
         self._wall_clock = wall_clock
         self._lock = threading.RLock()
+        self.history_session_id = uuid.uuid4().hex
         self.ring = RamHistory(history_seconds=config.recording.history_seconds)
         self.detector = ChangeDetector()
         self.sessions = SessionManager(
@@ -3013,10 +3166,12 @@ class RamFirstRuntime:
              end_dt - start_dt > timedelta(seconds=self.ring.history_seconds)))
         result = None
         resolution = "raw_ram"
+        result_source = "raw_ram"
         if use_summaries:
             result = self.store.query(start=start_dt, end=end_dt,
                                       channels=channel_list, limit=limit, after=after)
             resolution = result.get("resolution", "minute")
+            result_source = "summaries"
             if not result["samples"] and not result.get("query_error") and \
                     self._queue.unfinished_tasks:
                 # A just-finalized minute summary may still be queued for the
@@ -3034,6 +3189,8 @@ class RamFirstRuntime:
                                        after=after, include_raw=include_raw)
             if result is None or fallback["samples"]:
                 result = fallback
+                resolution = "raw_ram"
+                result_source = "raw_ram"
         samples = result["samples"]
         summary_status = self.store.status() if self.store is not None else {
             "enabled": False, "measurement_rows": 0, "db_bytes": 0}
@@ -3047,6 +3204,8 @@ class RamFirstRuntime:
             "query_error": result.get("query_error"),
             "has_more": bool(result.get("has_more")), "count": len(samples),
             "samples": samples, "resolution": resolution,
+            "history_source": result_source,
+            "history_session": self.history_session_id,
             "retention": {
                 "mode": self.config.recording.mode,
                 "history_seconds": self.ring.history_seconds,
