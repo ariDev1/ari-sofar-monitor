@@ -2955,7 +2955,7 @@ class AutonomousExecutionManager:
             "block_response_received_at": block_response_received_at,
         }
         eligibility = supervised_charging_eligibility(
-            snapshot, self._current_desired())
+            snapshot, self._active_profile())
         if isinstance(protection, dict):
             protection["charging_eligibility"] = eligibility
         blockers.extend(eligibility["blockers"])
@@ -3517,10 +3517,18 @@ class AutonomousExecutionManager:
         if not isinstance(original, Mapping) or \
                 not self._validate_original_snapshot_dict(original):
             return MAX_RESTORATION_WRITE_STEPS
-        target = (desired if isinstance(desired, Mapping)
-                  else self._current_desired())
         try:
-            return len(self._restoration_steps(target, original))
+            # A draft cannot free a live restoration slot. Protect both
+            # the existing obligation and the proposed post-write state.
+            targets = [desired] if desired is not None else []
+            if self._state.get("restoration_required") or not targets:
+                active = self._stored_active_profile()
+                if active is not None:
+                    targets.append(active)
+                elif not targets:
+                    return MAX_RESTORATION_WRITE_STEPS
+            return max(len(self._restoration_steps(target, original))
+                       for target in targets)
         except Exception:
             # Restoration planning must remain fail-closed without breaking
             # status publication when synthetic/planner errors occur.
@@ -4060,6 +4068,36 @@ class AutonomousExecutionManager:
                             f"reserve ({authorization_used}/"
                             f"{authorization_limit} used); no write sent"),
                     }
+            # Check both directions before the first change. A narrower
+            # authorization can allow mode 3 but exclude either schedule.
+            # Keep all live per-command revalidation in _write_words.
+            original = (self._original.get("original")
+                        if isinstance(self._original, Mapping) else None)
+            if not self._validate_original_snapshot_dict(original):
+                return False, current, {
+                    "error_category": "restoration_snapshot_invalid",
+                    "physical_transmission": False,
+                    "message": "Cannot validate the restoration plan before activation",
+                }
+            if original["mode"] not in authorization.get("restoration_allowed_modes", []):
+                return False, current, {
+                    "error_category": "restoration_mode_not_authorized",
+                    "physical_transmission": False,
+                    "message": "Original mode is outside restoration authorization",
+                }
+            # The existing planner orders entry into Passive before 0x1187.
+            for direction, steps in (
+                    ("activation", self._restoration_steps(current, desired)),
+                    ("restoration", self._restoration_steps(desired, original))):
+                for step in steps:
+                    scope = self._authorization_scope(authorization, step["address"])
+                    if scope is None or not _scope_words_valid(scope, step["words"]):
+                        return False, current, {
+                            "error_category": "command_scope_or_value_rejected",
+                            "physical_transmission": False,
+                            "message": (f"{direction} step {step['kind']} outside "
+                                        "authorized scope. No write sent."),
+                        }
         if current.get("mode") != desired["mode"]:
             result = combine(self._write_words(
                 authorization, 0x1110, [desired["mode"]],
@@ -4262,6 +4300,23 @@ class AutonomousExecutionManager:
         stored = self._stored_active_profile()
         return stored if stored is not None else self._current_desired()
 
+    def _start_target_profile(self) -> dict[str, int]:
+        """Return the profile Start EMS should target in the current state.
+
+        Returning from manual ownership, pause or fault resumes the last
+        explicitly activated profile; a saved-but-pending desired reference is
+        only applied by explicit Activate reference.  A fresh Start from
+        monitoring uses the stored desired reference when no active profile
+        exists.
+        """
+        state = self._state.get("state")
+        stored = self._stored_active_profile()
+        if stored is not None and state in (
+                STATE_ACTIVE, STATE_MANUAL_OWNERSHIP, STATE_PAUSED,
+                STATE_FAULT):
+            return stored
+        return self._current_desired()
+
     def start_ems(self, payload: Mapping[str, Any] | None = None) -> dict[str, Any]:
         with self._lock:
             payload = dict(payload or {})
@@ -4293,7 +4348,8 @@ class AutonomousExecutionManager:
                     [f"state_{current_state}"])
             try:
                 desired = (validate_desired_payload(payload["desired"])
-                           if "desired" in payload else self._current_desired())
+                           if "desired" in payload else
+                           self._start_target_profile())
             except (DesiredConfigError, KeyError, TypeError) as exc:
                 return self._blocked_result(
                     "desired_profile_invalid", str(exc))
@@ -4923,6 +4979,14 @@ class AutonomousExecutionManager:
             except (DesiredConfigError, KeyError, TypeError) as exc:
                 return self._blocked_result(
                     "desired_profile_invalid", str(exc))
+            # Compare the operator's confirmed values with the same local
+            # copy used for dispatch, even if another editor saves later.
+            expected = self._validated_profile((payload or {}).get("expected_desired"))
+            if expected != desired:
+                return self._blocked_result(
+                    "reference_confirmation_mismatch",
+                    "Refresh and confirm the current stored reference before activation.",
+                    ["reference_confirmation_mismatch"])
             previous_active = self._active_profile()
             lease_ok, lease_reason = self._ownership_lease_valid_for_active()
             if not lease_ok:
@@ -7264,7 +7328,7 @@ class AutonomousExecutionManager:
             snapshot, read_blockers, _comm_failure = \
                 self._read_fresh_snapshot(
                     read_client=self._readiness_read_client())
-            desired = self._current_desired()
+            desired = self._start_target_profile()
             if authorization is not None:
                 preflight_blockers = self._preflight(
                     snapshot, read_blockers, authorization, desired)
@@ -7403,8 +7467,8 @@ class AutonomousExecutionManager:
             stop_restore_states = stop_restore_states + (
                 STATE_RECOVERY_REQUIRED,)
         try:
-            pending_reference = self._active_profile() != \
-                self._current_desired()
+            pending_target = self._current_desired()
+            pending_reference = self._active_profile() != pending_target
         except Exception:
             pending_reference = False
         if supervised:
@@ -7419,15 +7483,19 @@ class AutonomousExecutionManager:
                 "not_active: use Start EMS or return to autonomous regulation")
         elif not pending_reference:
             activate_reference_reason = "no_pending_reference_change"
+        elif restoration_failed:
+            activate_reference_reason = "restoration_failed"
+        elif (self._write_count_boot + 1 +
+              self._restoration_write_reserve(pending_target) >
+              self.execution_config.max_writes_per_boot):
+            activate_reference_reason = "write_budget_reserved_for_restoration"
         else:
             activate_reference_reason = None
         return {
             "start": action(
                 start_available, start_reason, start_blockers or None),
             "activate-reference": action(
-                configured and not supervised and state == STATE_ACTIVE and
-                pending_reference and not restoration_failed and
-                not persistence_blocked,
+                activate_reference_reason is None,
                 activate_reference_reason),
             "transfer-activate": action(
                 (not supervised) and configured and

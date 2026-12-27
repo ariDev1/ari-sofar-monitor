@@ -202,6 +202,8 @@ function actionAvailability(execution, action) {
     already_active_or_recovery_required: "Not available in the current state",
     preflight_blocked: "Preflight conditions are not met",
     not_active: "EMS is not active",
+    write_budget_reserved_for_restoration:
+      "Activation would consume the write reserve for Stop & Restore",
     no_pending_reference_change: "Stored reference already matches the active applied profile",
     restoration_not_available: "No captured restoration obligation is available",
     no_unresolved_write: "No unresolved write requires reconciliation",
@@ -809,7 +811,9 @@ function renderPanel() {
           primary: true,
           title: supervised
             ? "Start one bounded supervised Fixed Passive commissioning attempt with fresh preflight, readback verification and continuous battery/protection monitoring"
-            : "Load stored Fixed Passive profile, capture original obligation and start",
+            : (execution.active_profile
+              ? "Return to the last active Fixed Passive profile with fresh preflight; pending stored reference changes require Activate reference"
+              : "Load stored Fixed Passive profile, capture original obligation and start"),
           confirmText: supervised
             ? "Start supervised EMS commissioning? Consumes the single bounded attempt, writes only Fixed Passive 0/100/400 differences after fresh preflight/readback, monitors battery/protection continuously, and requires manual Stop & Restore. No retry or unattended reactivation."
             : "Start autonomous Fixed Passive EMS? Exclusive ownership is acquired and only differing settings are written.",
@@ -1108,6 +1112,7 @@ function renderPanel() {
       activate.addEventListener("click", () => {
         const target = desired;
         runExecutionAction("activate-reference", "Activate reference", {
+          payload: {expected_desired: {...target}},
           confirmText: `Activate stored reference (Mode ${target.mode}, ` +
             `Gdes ${target.gdes_w} W, Blo ${target.blo_w} W, Bup ` +
             `${target.bup_w} W)? The controller runs fresh preflight and ` +

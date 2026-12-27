@@ -37,8 +37,9 @@ The Phase 4B panel is deliberately compact (no default scrolling target at
   validity/limit/expiry; stored desired versus active applied profile is
   explicit, and a saved differing reference is pending until **Activate
   reference** (change-only fresh-preflight action, subject to the same budget,
-  authorization and restoration reserve; refused before write when headroom is
-  insufficient);
+  authorization and restoration reserve; requires exact `expected_desired`
+  confirmation, and is unavailable with
+  `write_budget_reserved_for_restoration` when headroom is insufficient);
 * collapsible `Local acquisition details`, technical/communication/rollback
   details, stored-reference editor and human-readable recent events.
 
@@ -120,10 +121,22 @@ external-change yield. Explicit `POST /v1/actions/activate-reference` applies
 the stored reference through fresh preflight, ownership validation,
 change-only writes, immediate/fresh readback and the same per-boot/
 authorization budget and guaranteed restoration reserve, and preserves the
-captured original obligation. A changed reference that would consume the
-reserve is refused before dispatch with
+captured original obligation. The payload must include `expected_desired`
+equal to the current stored desired reference; missing or outdated confirmation
+is rejected with `reference_confirmation_mismatch` before lease/read/write,
+preventing an old Viewer or stale tab from activating an unintended reference.
+The restoration reserve is the maximum restore plan from both the existing
+active profile and the proposed post-activation state, so saving a draft equal
+to the original cannot release `Stop & Restore`'s reserved slot. Activation
+planning validates both activation and restoration steps against mode/scope/
+value authorization before the first physical write. A changed reference that
+would consume the reserve is unavailable/refused before dispatch with
 `write_budget_reserved_for_restoration`. Invalid fields/bounds/order are
-rejected without changing persisted values.
+rejected without changing persisted values. Pending references never alter
+active supervision/BMS eligibility; manual return to autonomous resumes the
+previously active profile and leaves pending changes pending for explicit
+Activate reference. Mixed-version behavior is fail-closed as documented in
+[Phase 9C operator workflow](engineering/phase9c-operator-workflow.md).
 
 ## Verified manual settings transfer to EMS
 

@@ -376,6 +376,53 @@ def test_inverter_control_explicit_ems_takeover_and_return_workflow(
         service["stop"]()
 
 
+class _LegacyEmsProxy(_FakeEmsProxy):
+    """Simulate the previous controller without the new confirmation contract."""
+
+    def status_payload(self, *, events_limit=50):
+        payload = super().status_payload(events_limit=events_limit)
+        execution = payload["controller"]["execution"]
+        for key in ("active_profile", "pending_reference_change",
+                    "pending_reference_change_fields"):
+            execution.pop(key, None)
+        execution["actions"].pop("activate-reference", None)
+        return payload
+
+
+def test_ems_panel_with_legacy_controller_hides_new_activation_contract(
+        tmp_path):
+    playwright = pytest.importorskip("playwright.sync_api")
+    service = _start_control_service(tmp_path, with_template=True)
+    legacy_proxy = _LegacyEmsProxy()
+    service["runtime"].ems_controller_proxy = legacy_proxy
+    try:
+        with playwright.sync_playwright() as tool:
+            browser = tool.chromium.launch()
+            page = browser.new_page(viewport={"width": 960, "height": 1000})
+            errors = []
+            page.on("pageerror", lambda error: errors.append(str(error)))
+            page.on("console", lambda message: errors.append(message.text)
+                    if message.type == "error" else None)
+            try:
+                page.goto(service["url"])
+                page.locator("#device-select option").nth(1).wait_for(
+                    state="attached", timeout=20000)
+                page.locator("#ems-controller-open").click()
+                page.locator("#ems-controller-panel").wait_for(
+                    state="visible", timeout=10000)
+                page.locator("#ems-controller-actions").wait_for(
+                    state="visible", timeout=10000)
+                assert page.locator("#ems-manual-control-open").is_visible()
+                assert page.locator("#ems-activate-reference").count() == 0
+                assert page.locator("#ems-reference-status").count() == 0
+                assert not errors, errors
+            finally:
+                page.close()
+                browser.close()
+    finally:
+        service["stop"]()
+
+
 def test_ems_panel_save_pending_reference_and_explicit_activation(tmp_path):
     playwright = pytest.importorskip("playwright.sync_api")
     service = _start_control_service(tmp_path, with_template=True)
@@ -433,6 +480,8 @@ def test_ems_panel_save_pending_reference_and_explicit_activation(tmp_path):
                     "the stored desired reference')", timeout=15000)
                 assert fake_proxy.execution.calls[-1][0] == (
                     "activate-reference")
+                assert fake_proxy.execution.calls[-1][1][
+                    "expected_desired"]["blo_w"] == 150
                 assert fake_proxy.execution.active_profile[
                     "blo_w"] == 150
                 assert page.locator("#ems-activate-reference").count() == 0

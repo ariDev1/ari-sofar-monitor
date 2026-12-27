@@ -63,17 +63,40 @@ Observed running state on the deployed `65374f8` revision:
    - New authenticated controller action `activate-reference` (controller API
      and Viewer proxy), available for permanent autonomous operation while
      `active_regulation` is verified and a pending stored reference exists.
+   - Requires the Viewer confirmation payload
+     `expected_desired` matching the controller's current stored desired
+     reference exactly. Missing, stale or differing confirmation values are
+     rejected before ownership/lease validation, reads or any physical write
+     with `reference_confirmation_mismatch`.
    - Uses the existing fresh snapshot preflight, ownership lease validation,
      change-only ordered write path, immediate/fresh readback, per-boot write
      budget, authorization command limit and guaranteed restoration reserve.
+   - Before the first change, validates the complete activation and
+     restoration command plans against the original restoration snapshot,
+     allowed restoration modes and authorization scope/value bounds in both
+     directions. A narrower authorization that permits mode 3 but excludes
+     either schedule transition is refused before any mode write.
+   - The restoration reserve is the maximum restore plan required from both the
+     existing active profile and the proposed post-activation state. Saving a
+     draft equal to the original cannot free the live restoration slot;
+     `Stop & Restore` retains access to its reserved write.
    - Refuses before any write with `write_budget_reserved_for_restoration` when
-     the budget cannot preserve the restoration reserve; leaves active
-     regulation, ownership and the original obligation unchanged.
+     the budget cannot preserve the restoration reserve; the action is
+     unavailable with that reason in status, and active regulation, ownership
+     and the original obligation remain unchanged.
    - Never changes the captured original restoration snapshot. A repeated
      activation is a zero-write no-op.
    - Controller status now publishes `active_profile`,
      `pending_reference_change[_fields]`, `normal_write_headroom` and an
      explicit note on the historical restart-recovery counter basis.
+   - Active supervision and snapshot eligibility use the active applied
+     profile; a pending reference (for example a higher Bup) cannot change or
+     block active BMS supervision until explicit activation.
+   - Manual return-to-autonomous (`Start EMS` / **Return to autonomous
+     regulation**) targets the last explicitly active profile and leaves any
+     saved pending reference pending for explicit Activate reference. A
+     zero-write return remains possible even with zero normal headroom when
+     current settings already match that active profile.
 
 3. **Coordinated manual workflow**
    - Viewer operator status/API now reports `manual_handover_required` with the
@@ -128,8 +151,9 @@ Observed running state on the deployed `65374f8` revision:
 | Restore manual starting baseline | Working | **Restore & finish** restores exact captured manual original (or classified Peak Shaving mode-only rule), verifies readback and closes session/revokes authorization. Restoration renewal flow remains for expired/exhausted authorization. |
 | Return to autonomous regulation | Corrected / working (synthetic) | After manual session ends, explicit **Return to autonomous regulation** (or EMS Start EMS) reacquires ownership and runs fresh preflight; no write if profile already matches, otherwise guarded by budget/reserve. |
 | Edit/save EMS desired reference | Working | EMS Controller editor saves validated stored reference; no inverter write; pending state shown. |
-| Activate changed EMS reference | Corrected / working (synthetic, budget-limited in production) | Explicit **Activate reference** applies change-only while active through fresh preflight/readback. In current production 7/8 + reserve 1 + headroom 0, it correctly refuses with `write_budget_reserved_for_restoration`; no counter/reserve bypass is added. |
-| Stop & Restore autonomous original | Working | Ordered fresh-preflight restoration (mode/schedule sequencing), consumes only reserved slots, clears obligation after verified readback. |
+| Activate changed EMS reference | Corrected / working (synthetic, budget-limited in production) | Explicit **Activate reference** sends current `expected_desired`; missing/outdated values fail closed with `reference_confirmation_mismatch`. Applies change-only while active through fresh preflight/readback and bidirectional authorization planning. In current production 7/8 + reserve 1 + headroom 0, it is unavailable with `write_budget_reserved_for_restoration`; no counter/reserve bypass is added. |
+| Stop & Restore autonomous original | Working | Ordered fresh-preflight restoration (mode/schedule sequencing), consumes only reserved slots, retains access to its reserved write even when a saved draft equals the original, clears obligation after verified readback. |
+| Return to autonomous with pending reference | Corrected; synthetically verified | Targets the previously active profile, not the pending stored reference; zero-write when current settings match active profile, and pending reference remains pending for explicit Activate reference. |
 | Unsupported settings/scope | Unsupported / disabled | Modes 1/2/other uncommissioned functions, timeout/action writes, ten-word extended Passive semantics and generic register writes are not exposed or authorized; each disabled control explains why. |
 | Live active-reference activation after budget renewal | Requires operator-reviewed budget lifecycle | Current production has no normal headroom; activation requires a separately reviewed operator/maintenance lifecycle and fresh verification, not an automatic reset. |
 | Physical verification of any new setting | Requires physical verification | Software/synthetic verification is not a physical claim; supervise any physical change with the documented preflight/readback/restoration and independent shutdown readiness. |
@@ -164,6 +188,10 @@ it remains preserved and is not reset by this change. Current code does not
 create new spurious increments and does not block a verified matching recovery
 based solely on this historical counter. The response now exposes
 `normal_write_headroom` (currently `0`) and a note explaining the counter basis.
+Saving a pending reference equal to the captured original does not release the
+live restoration reserve: the reserve is computed from both the existing active
+profile and the proposed post-write plan (maximum), so `Stop & Restore` still
+retains its reserved write slot.
 
 ### Authorization and budget lifecycle
 
@@ -191,16 +219,40 @@ based solely on this historical counter. The response now exposes
 Focused isolated synthetic tests (no production service/device access):
 
 ```text
-tests/test_phase9c_operator_workflow.py (5 passed)
-tests/test_phase9c_operator_workflow_browser.py (3 passed)
+tests/test_ems_plan_scope.py (11 review regression tests passed)
+tests/test_phase9c_operator_workflow.py + browser workflows (8 backend + 4 browser passed)
 tests/test_phase9b_lifecycle.py + tests/test_phase9_manual.py (40 passed)
-tests/test_ems_controller.py + tests/test_ems_autonomous_execution.py (25 passed)
-tests/test_ems_controller_viewer.py + panel browser (14 passed)
+tests/test_ems_controller.py + tests/test_ems_autonomous_execution.py +
+  8.7D restoration sequencing (72 passed)
+tests/test_ems_controller_panel_browser.py (1 passed)
+tests/test_ems_controller_viewer.py (13 passed)
 tests/test_supervised_ems_commissioning.py (20 passed)
-tests/test_phase8_2a.py + 8.7D restoration + recovery integrity (78 passed)
+tests/test_phase8_2a.py + recovery integrity (previous focused run)
 tests/test_interactive_control_browser.py (18 passed)
 peak/passive/operator-header browser suites (18 passed)
 ```
+
+## Mixed-version compatibility and confirmation contract rollback
+
+- **New Viewer with an older controller (no `active_profile` / pending fields
+  or `activate-reference` action):** the Viewer hides the pending-reference
+  status and Activate reference control; existing manual-control, Start,
+  Transfer, Pause and Stop & Restore flows remain usable. No new required field
+  is added to existing controller status payloads consumed by the Viewer.
+- **Older Viewer (`3ff976c`) with the new controller:** the older Viewer sends
+  an empty `activate-reference` payload without `expected_desired`. The new
+  controller rejects it with `reference_confirmation_mismatch` before ownership
+  lease validation, reads or writes. Activation remains safely unavailable
+  until the Viewer is updated; no unintended reference change can occur.
+- **Rollback controller to older version while keeping new Viewer:** the new
+  Viewer sees the older additive-field absence and hides Activate reference;
+  manual workflows continue, and older controller behavior applies.
+- **Rollback Viewer to older version while keeping new controller:** Activate
+  reference is refused fail-closed by the confirmation contract; manual
+  workflows and Stop & Restore remain available. To restore pending-reference
+  activation under a mixed rollback, roll back Viewer and controller together
+  or use the matching compatible pair. No software rollback implies physical
+  restoration.
 
 ## Smallest deployment and rollback plan (not executed)
 

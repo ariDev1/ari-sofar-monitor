@@ -33,6 +33,17 @@ def _changed_profile():
     }
 
 
+def _default_profile():
+    return {
+        "mode": 3,
+        "gdes_w": 0,
+        "blo_w": 100,
+        "bup_w": 400,
+        "timeout_s": 0,
+        "timeout_action": 0,
+    }
+
+
 def test_configured_fixed_passive_reference_can_start_and_activate_explicitly(
         tmp_path):
     controller, gateway, ownership, clock = _controller(
@@ -66,7 +77,7 @@ def test_configured_fixed_passive_reference_can_start_and_activate_explicitly(
 
         # Explicit activation applies the pending reference through the same
         # preflight/readback/budget path and preserves the obligation.
-        activated = controller.execution_action("activate-reference", {})
+        activated = controller.execution_action("activate-reference", {"expected_desired": desired})
         assert activated["request_status"] == "success", activated
         assert gateway.write_attempts[-1] == (
             0x1187, encode_schedule(desired))
@@ -80,7 +91,7 @@ def test_configured_fixed_passive_reference_can_start_and_activate_explicitly(
         assert original_path.read_bytes() == original_bytes
 
         # Repeating explicit activation is a zero-write no-change operation.
-        repeated = controller.execution_action("activate-reference", {})
+        repeated = controller.execution_action("activate-reference", {"expected_desired": desired})
         assert repeated["request_status"] == "success", repeated
         assert repeated.get("no_change") is True
         assert len(gateway.write_attempts) == writes_after_start + 1
@@ -146,7 +157,7 @@ def test_persisted_changed_reference_reloads_after_restart_and_can_activate(
         assert status["active_profile"]["blo_w"] == 100
         assert status["pending_reference_change"] is True
         assert len(gateway.write_attempts) == writes_before_restart
-        activated = restarted.execution_action("activate-reference", {})
+        activated = restarted.execution_action("activate-reference", {"expected_desired": desired})
         assert activated["request_status"] == "success", activated
         assert gateway.schedule() == {
             "gdes_w": -50, "blo_w": 150, "bup_w": 350}
@@ -178,13 +189,13 @@ def test_exact_production_budget_blocks_reference_activation_without_writes(
         from ari_sofar.web.ems_controller import EmsControllerProxyError
 
         try:
-            h.proxy.execution_action("activate-reference", {})
+            h.proxy.execution_action("activate-reference", {"expected_desired": desired})
         except EmsControllerProxyError as exc:
             assert "restoration reserve" in str(exc)
             assert "no write sent" in str(exc)
         else:
             raise AssertionError("reserved-budget activation must be refused")
-        refused = h.controller.execution_action("activate-reference", {})
+        refused = h.controller.execution_action("activate-reference", {"expected_desired": desired})
         assert refused["request_status"] == "failure", refused
         assert refused["error_category"] == (
             "write_budget_reserved_for_restoration")
@@ -243,5 +254,118 @@ def test_active_viewer_operator_status_reports_ems_manual_takeover_required(
                     "locked", "authorized_inactive")
 
         asyncio.run(run())
+    finally:
+        h.close()
+
+
+def test_activation_confirmation_contract_rejects_missing_or_outdated_values(
+        tmp_path):
+    controller, gateway, ownership, clock = _controller(
+        tmp_path / "confirmation")
+    desired = _changed_profile()
+    try:
+        assert controller.start_ems()["request_status"] == "success"
+        controller.update_desired(desired)
+        writes_before = len(gateway.write_attempts)
+        for payload in (
+                {},
+                {"expected_desired": _default_profile()},
+                {"expected_desired": {**desired, "blo_w": 999}}):
+            result = controller.execution_action(
+                "activate-reference", payload)
+            assert result["request_status"] == "failure", result
+            assert result["error_category"] == (
+                "reference_confirmation_mismatch")
+            assert result["physical_transmission"] is False
+            assert len(gateway.write_attempts) == writes_before
+        status = controller.execution_status()
+        assert status["state"] == "active_regulation"
+        assert status["active_profile"] == _default_profile()
+        assert status["pending_reference_change"] is True
+
+        activated = controller.execution_action(
+            "activate-reference", {"expected_desired": dict(desired)})
+        assert activated["request_status"] == "success", activated
+        assert len(gateway.write_attempts) == writes_before + 1
+        assert gateway.schedule() == {
+            "gdes_w": -50, "blo_w": 150, "bup_w": 350}
+    finally:
+        controller.close()
+
+
+def test_saved_zero_reference_while_active_keeps_reserve_and_stop_restore_slot(
+        tmp_path, monkeypatch):
+    h, snapshot_path, original_bytes = _exact_ari_harness(
+        tmp_path / "zero-draft-reserve", monkeypatch)
+    zero_draft = {
+        "mode": 3, "gdes_w": 0, "blo_w": 0, "bup_w": 0,
+        "timeout_s": 0, "timeout_action": 0,
+    }
+    try:
+        h.controller.update_desired(zero_draft)
+        status = h.controller.execution.supervise()
+        assert status["state"] == "active_regulation", status
+        assert status["active_profile"] == _default_profile()
+        assert status["pending_reference_change"] is True
+        assert status["restoration_write_reserve"] == 1
+        assert status["write_count_boot"] == 7
+        assert status["normal_write_headroom"] == 0
+        actions = status["actions"]
+        assert actions["activate-reference"]["available"] is False
+        assert actions["activate-reference"]["reason"] == (
+            "write_budget_reserved_for_restoration")
+        assert actions["stop-restore"]["available"] is True
+
+        writes_before = len(h.gateway.write_attempts)
+        stopped = h.proxy.execution_action("stop-restore", {})
+        assert stopped["request_status"] == "success", stopped
+        assert stopped.get("restored_verified") is True
+        assert len(h.gateway.write_attempts) == writes_before + 1
+        assert h.gateway.schedule() == {
+            "gdes_w": 0, "blo_w": 0, "bup_w": 0}
+        final = h.controller.execution_status()
+        assert final["state"] == "monitoring"
+        assert final["write_count_boot"] == 8
+        assert final["restoration_required"] is False
+        assert final["restoration_verified"] is True
+        assert snapshot_path.read_bytes() == original_bytes
+    finally:
+        h.close()
+
+
+def test_manual_return_with_pending_reference_resumes_active_without_writes(
+        tmp_path, monkeypatch):
+    h, snapshot_path, original_bytes = _exact_ari_harness(
+        tmp_path / "return-pending-reference", monkeypatch)
+    desired = _changed_profile()
+    try:
+        h.controller.update_desired(desired)
+        handover = h.proxy.execution_action("manual-control", {})
+        assert handover["request_status"] == "success", handover
+        h.sync()
+        writes_before = len(h.gateway.write_attempts)
+
+        returned = h.proxy.execution_action("start", {})
+        assert returned["request_status"] == "success", returned
+        assert returned.get("no_change") is True
+        assert returned.get("physical_transmission") is False
+        assert len(h.gateway.write_attempts) == writes_before
+        assert h.gateway.schedule() == {
+            "gdes_w": 0, "blo_w": 100, "bup_w": 400}
+        status = h.controller.execution_status()
+        assert status["state"] == "active_regulation"
+        assert status["active_profile"] == _default_profile()
+        assert status["desired"] == desired
+        assert status["pending_reference_change"] is True
+        assert status["write_count_boot"] == 7
+        assert status["restoration_write_reserve"] == 1
+        assert status["normal_write_headroom"] == 0
+        assert snapshot_path.read_bytes() == original_bytes
+
+        monitored = h.controller.execution.supervise()
+        assert monitored["state"] == "active_regulation", monitored
+        assert len(h.gateway.write_attempts) == writes_before
+        assert monitored["active_profile"] == _default_profile()
+        assert monitored["pending_reference_change"] is True
     finally:
         h.close()

@@ -2231,8 +2231,9 @@ function mountSkeleton() {
   emsReturn.addEventListener("click", () => runEmsWorkflowAction(
     "start", "Return to autonomous regulation",
     "Return control to autonomous EMS? The controller acquires ownership, " +
-    "runs fresh preflight, and applies the stored Fixed Passive reference " +
-    "only if permitted by the write budget and restoration reserve.").catch(
+    "runs fresh preflight, and resumes the previously active Fixed Passive " +
+    "profile. Any stored reference change remains pending until explicit " +
+    "Activate reference; no write is sent when the settings already match.").catch(
     console.error));
   emsTransferOpen.addEventListener("click", () => {
     openEmsTransfer().catch(console.error);
