@@ -2931,15 +2931,53 @@ def _owner_ems_execution_summary(payload: Any,
                     ownership_errors.append("generation_invalid")
                 else:
                     ownership_generation = int(suffix)
+            if gateway_lease is None:
+                ownership_errors.append("gateway_lease_missing")
+        elif held is False and gateway_lease is not None:
+            ownership_errors.append("gateway_lease_present_while_not_held")
         if gateway_lease is not None:
             if not isinstance(gateway_lease, Mapping):
                 ownership_errors.append("gateway_lease_invalid")
             else:
-                if gateway_lease.get("owner_id") not in (None, owner_id):
-                    ownership_errors.append("gateway_owner_mismatch")
-                if gateway_lease.get("mode") not in (
-                        None, "autonomous_control"):
-                    ownership_errors.append("gateway_mode_mismatch")
+                lease_errors: list[str] = []
+                lease_id = gateway_lease.get("lease_id")
+                if not _nonempty_text(lease_id):
+                    lease_errors.append("lease_id_missing")
+                if gateway_lease.get("owner_id") != owner_id or \
+                        not _nonempty_text(gateway_lease.get("owner_id")):
+                    lease_errors.append("owner_mismatch")
+                if gateway_lease.get("mode") != "autonomous_control":
+                    lease_errors.append("mode_mismatch")
+                ttl_s = _numeric(gateway_lease.get("ttl_s"))
+                if ttl_s is None or ttl_s <= 0 or ttl_s > 3600.0 + 1e-9:
+                    lease_errors.append("ttl_invalid")
+                acquired = _parse_iso(gateway_lease.get("acquired_at"))
+                renewed = _parse_iso(gateway_lease.get("renewed_at"))
+                if acquired is None:
+                    lease_errors.append("acquired_at_invalid")
+                if renewed is None:
+                    lease_errors.append("renewed_at_invalid")
+                if acquired is not None and renewed is not None and \
+                        renewed + 0.001 < acquired:
+                    lease_errors.append("renewed_before_acquired")
+                remaining_raw = gateway_lease.get("remaining_s")
+                if remaining_raw is not None:
+                    remaining = _numeric(remaining_raw)
+                    if remaining is None or remaining < 0:
+                        lease_errors.append("remaining_invalid")
+                    elif remaining <= 0:
+                        lease_errors.append("expired")
+                    elif ttl_s is not None and ttl_s > 0 and \
+                            remaining > ttl_s + 1.0:
+                        lease_errors.append("remaining_exceeds_ttl")
+                for marker in ("expired", "released", "revoked"):
+                    if gateway_lease.get(marker) is True:
+                        lease_errors.append(f"{marker}_marker_true")
+                if gateway_lease.get("active") is False:
+                    lease_errors.append("active_marker_false")
+                if lease_errors:
+                    ownership_errors.extend(
+                        f"gateway_lease:{error}" for error in lease_errors)
         if ownership_errors:
             inc("ems_ownership", "ems_ownership_invalid:" +
                 ",".join(ownership_errors))
@@ -4954,6 +4992,15 @@ class _EmsStreamState:
             "ownership_held_samples": 0,
             "ownership_owner_ids": set(),
             "ownership_changes": 0,
+            "gateway_lease_samples": 0,
+            "gateway_lease_present_samples": 0,
+            "gateway_lease_missing_samples": 0,
+            "gateway_lease_invalid_samples": 0,
+            "gateway_lease_expired_samples": 0,
+            "gateway_lease_renewals": 0,
+            "gateway_lease_renewal_regressions": 0,
+            "gateway_lease_renewal_gaps": 0,
+            "gateway_lease_identity_changes": 0,
             "restoration_required_samples": 0,
             "restoration_verified_samples": 0,
             "restoration_failed_samples": 0,
@@ -4990,6 +5037,7 @@ class _EmsStreamState:
             "last_restoration": None,
             "last_original_snapshot": None,
             "last_status_publication": None,
+            "_gateway_lease_prev": None,
             "_prev_write_count": None,
             "_pending_dispatch_events": [],
             "_prev_owner_id": None,
@@ -5156,6 +5204,158 @@ class _EmsStreamState:
             self.stats["_pending_overflow"] = False
         self.stats["event_last_sequence"] = self.stats["_seen_event_sequence"]
         self.stats["event_last_hash"] = self.stats["_seen_event_hash"]
+
+    def _validate_gateway_lease(self, execution: Mapping[str, Any],
+                                sample: Mapping[str, Any],
+                                sample_epoch: float | None) -> None:
+        """Independently validate the EMS controller's gateway lease.
+
+        The observer does not trust the controller's own ownership flag: while
+        ownership is held a matching autonomous gateway lease must be present,
+        structurally valid, unexpired at the evidence and observation times,
+        and continuously renewed under the same lease identity.
+        """
+        ownership = execution.get("ownership")
+        if not isinstance(ownership, Mapping):
+            return
+        held = ownership.get("held") is True
+        lease = ownership.get("gateway_lease")
+        if not held:
+            if isinstance(lease, Mapping):
+                self.stats["gateway_lease_invalid_samples"] += 1
+                self._add("ems_ownership",
+                          "ems_gateway_lease_present_without_ownership",
+                          sample)
+            self.stats["_gateway_lease_prev"] = None
+            return
+        self.stats["gateway_lease_samples"] += 1
+        if not isinstance(lease, Mapping):
+            self.stats["gateway_lease_missing_samples"] += 1
+            self._add("ems_ownership", "ems_gateway_lease_missing", sample)
+            return
+        self.stats["gateway_lease_present_samples"] += 1
+        owner_id = ownership.get("owner_id")
+        lease_id = lease.get("lease_id")
+        errors: list[str] = []
+        if not _nonempty_text(lease_id):
+            errors.append("lease_id_missing")
+        if lease.get("owner_id") != owner_id or \
+                not _nonempty_text(lease.get("owner_id")):
+            errors.append("owner_mismatch")
+        if lease.get("mode") != "autonomous_control":
+            errors.append("mode_mismatch")
+        ttl_s = _numeric(lease.get("ttl_s"))
+        if ttl_s is None or ttl_s <= 0 or ttl_s > 3600.0 + 1e-9:
+            errors.append("ttl_invalid")
+        acquired_epoch = _parse_iso(lease.get("acquired_at"))
+        renewed_epoch = _parse_iso(lease.get("renewed_at"))
+        if acquired_epoch is None:
+            errors.append("acquired_at_invalid")
+        if renewed_epoch is None:
+            errors.append("renewed_at_invalid")
+        if acquired_epoch is not None and renewed_epoch is not None and \
+                renewed_epoch + 0.001 < acquired_epoch:
+            errors.append("renewed_before_acquired")
+        remaining_raw = lease.get("remaining_s")
+        if remaining_raw is not None:
+            remaining = _numeric(remaining_raw)
+            if remaining is None or remaining < 0:
+                errors.append("remaining_invalid")
+            elif remaining <= 0:
+                errors.append("expired")
+            elif ttl_s is not None and ttl_s > 0 and \
+                    remaining > ttl_s + 1.0:
+                errors.append("remaining_exceeds_ttl")
+        for marker in ("expired", "released", "revoked"):
+            if lease.get(marker) is True:
+                errors.append(f"{marker}_marker_true")
+        if lease.get("active") is False:
+            errors.append("active_marker_false")
+        publication = execution.get("status_publication")
+        evaluation_epoch = None
+        if isinstance(publication, Mapping):
+            for field_name in (
+                    "execution_status_evaluated_at", "evaluated_at",
+                    "published_at"):
+                parsed = _parse_iso(publication.get(field_name))
+                if parsed is not None:
+                    evaluation_epoch = parsed
+                    break
+        if evaluation_epoch is None:
+            evaluation_epoch = _parse_iso(execution.get("evaluated_at"))
+        reference_epochs = [
+            float(value) for value in (sample_epoch, evaluation_epoch)
+            if isinstance(value, (int, float)) and not isinstance(value, bool)
+        ]
+        reference_epoch = max(reference_epochs) if reference_epochs else None
+        tolerance = 0.05
+        if renewed_epoch is not None and reference_epoch is not None and \
+                renewed_epoch > reference_epoch + 5.0:
+            errors.append("renewed_at_in_future")
+        if renewed_epoch is not None and ttl_s is not None and ttl_s > 0 and \
+                reference_epoch is not None:
+            expiry_epoch = renewed_epoch + ttl_s
+            if reference_epoch > expiry_epoch + tolerance:
+                errors.append(
+                    f"expired:expires_at={_utc_iso(expiry_epoch)}")
+        if errors:
+            self.stats["gateway_lease_invalid_samples"] += 1
+            if any(error.startswith("expired") or error == "remaining_expired"
+                   for error in errors):
+                self.stats["gateway_lease_expired_samples"] += 1
+            self._add("ems_ownership",
+                      "ems_gateway_lease_invalid:" + ",".join(errors),
+                      sample)
+        if not (_nonempty_text(lease_id) and acquired_epoch is not None and
+                renewed_epoch is not None and ttl_s is not None and
+                ttl_s > 0 and _nonempty_text(owner_id) and
+                lease.get("owner_id") == owner_id and
+                lease.get("mode") == "autonomous_control"):
+            return
+        previous = self.stats.get("_gateway_lease_prev")
+        if isinstance(previous, Mapping) and \
+                previous.get("owner_id") == owner_id:
+            if lease_id != previous.get("lease_id"):
+                self.stats["gateway_lease_identity_changes"] += 1
+                self._add(
+                    "ems_ownership",
+                    f"ems_gateway_lease_identity_changed:"
+                    f"{previous.get('lease_id')}->{lease_id}", sample)
+            else:
+                if abs(acquired_epoch -
+                       float(previous.get("acquired_epoch") or 0.0)) > 0.001:
+                    self._add(
+                        "ems_ownership",
+                        "ems_gateway_lease_acquired_at_changed", sample)
+                previous_renewed = float(
+                    previous.get("renewed_epoch") or 0.0)
+                if renewed_epoch + 0.001 < previous_renewed:
+                    self.stats["gateway_lease_renewal_regressions"] += 1
+                    self._add(
+                        "ems_ownership",
+                        f"ems_gateway_lease_renewed_at_regressed:"
+                        f"{previous_renewed}->{renewed_epoch}", sample)
+                elif renewed_epoch > previous_renewed + 0.001:
+                    self.stats["gateway_lease_renewals"] += 1
+                    previous_ttl = _numeric(previous.get("ttl_s"))
+                    if previous_ttl is not None and previous_ttl > 0 and \
+                            renewed_epoch > previous_renewed + \
+                            previous_ttl + tolerance:
+                        self.stats["gateway_lease_renewal_gaps"] += 1
+                        self._add(
+                            "ems_ownership",
+                            f"ems_gateway_lease_renewal_gap:"
+                            f"previous_renewed_at={previous_renewed}:"
+                            f"renewed_at={renewed_epoch}:"
+                            f"ttl_s={previous_ttl}", sample)
+        self.stats["_gateway_lease_prev"] = {
+            "owner_id": owner_id,
+            "lease_id": lease_id,
+            "acquired_epoch": acquired_epoch,
+            "renewed_epoch": renewed_epoch,
+            "ttl_s": ttl_s,
+            "sample_epoch": sample_epoch,
+        }
 
     def _reconcile_write_counts(self, execution: Mapping[str, Any],
                                 sample: Mapping[str, Any]) -> None:
@@ -5398,6 +5598,8 @@ class _EmsStreamState:
                 if self.stats["_prev_owner_id"] is not None:
                     self.stats["ownership_changes"] += 1
                     self.stats["_prev_owner_id"] = None
+            self._validate_gateway_lease(
+                execution_summary, sample, sample_epoch)
             restoration = execution_summary.get("restoration")
             if isinstance(restoration, Mapping):
                 if restoration.get("required") is True:
@@ -5537,7 +5739,8 @@ class _EmsStreamState:
         stats["service_versions"] = sorted(stats["service_versions"])
         stats["ownership_owner_ids"] = sorted(stats["ownership_owner_ids"])
         for key in ("_prev_write_count", "_pending_dispatch_events",
-                    "_prev_owner_id", "_original_digest",
+                    "_prev_owner_id", "_gateway_lease_prev",
+                    "_original_digest",
                     "_seen_event_sequence", "_seen_event_hash",
                     "request_ids", "_baseline_write_dispatch_count",
                     "_baseline_max_verified_write_count",

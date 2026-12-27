@@ -765,6 +765,24 @@ def _ems_owner_setup(tmp_path: Path, *, with_ems: bool = True):
         tmp_path / "local", device_id="inverter_home", clock=clock)
     ems_status, ems_execution, events_payload = _captured_ems(tmp_path)
     owner_id = ems_execution["ownership"]["owner_id"]
+    lease_stamp = _stamp(clock)
+    gateway_lease = {
+        "lease_id": "gw-lease-ems-test",
+        "channel": "inverter_1",
+        "slave_id": 1,
+        "device_id": "inverter_home",
+        "firmware": "V120005",
+        "protocol_version": "01.36",
+        "mode": "autonomous_control",
+        "owner_id": owner_id,
+        "ttl_s": 30.0,
+        "acquired_at": lease_stamp,
+        "renewed_at": lease_stamp,
+        "remaining_s": 29.9,
+    }
+    for document in (ems_execution, ems_status["execution"]):
+        document["ownership"]["gateway_lease"] = copy.deepcopy(
+            gateway_lease)
     status["ownership"]["active"] = True
     status["ownership"]["lease"] = {
         "lease_id": "lease-ems-test",
