@@ -52,6 +52,7 @@ grant authority. See [interactive physical control](interactive-physical-control
 - Configuration examples: [config.example.toml](../config.example.toml), [config.gateway.example.toml](../config.gateway.example.toml), [config.ems.example.toml](../config.ems.example.toml), [gateway service example](ari-sofar-gateway.service.example).
 - [Workstation-local authorization templates](workstation-authorization-setup.md) — per-workstation/per-device template paths, validation and provisioning procedure.
 - [Application lifecycle management](application-lifecycle.md) — start/stop/restart/status/update, manual vs automatic startup, immutable version-consistent snapshots and safe rollback.
+- [ARI Omarchy deployed component revisions](deployment-revisions.md) — current gateway, local-acquisition and controller snapshot/revision record and verified deployment invariants.
 - [Pre-existing 1665 px header overlap](header-overlap-1665.md) — separate known baseline layout issue, unrelated to electrical visualization.
 
 ## Task → authority map
