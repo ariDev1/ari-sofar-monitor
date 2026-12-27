@@ -2322,7 +2322,13 @@ function formatIsoTimestampShort(value) {
 }
 export function renderBatteryInfo(target, device) {
   if (!target) return;
-  target.replaceChildren();
+  // Keep the disclosure elements themselves stable across live refreshes so
+  // each section preserves its own open/closed state, focus and scroll anchor.
+  const existingNotes = target.querySelector(":scope > details.battery-capacity-note");
+  const existingDiagnostics = target.querySelector(":scope > details.battery-diagnostics");
+  for (const child of [...target.children]) {
+    if (child !== existingNotes && child !== existingDiagnostics) child.remove();
+  }
   const values = device?.discovery?.values || {};
   const bmsStatus = device?.bms_status || null;
   const inferred = device?.battery_capacity_inferred;
@@ -2499,6 +2505,7 @@ export function renderBatteryInfo(target, device) {
     device?.battery_capacity_kwh != null ?
       "Locally configured reference, not measured and not an acquired register" :
       "No local reference configured");
+  const rowsFragment = document.createDocumentFragment();
   for (const [label, text, title] of rows) {
     const row = document.createElement("div");
     if (label.length > 28 || String(text).length > 44) row.classList.add("wide");
@@ -2508,25 +2515,44 @@ export function renderBatteryInfo(target, device) {
     value.textContent = text;
     if (title) value.title = title;
     row.append(name, value);
-    target.append(row);
+    rowsFragment.append(row);
   }
-  const notes = document.createElement("details");
-  notes.className = "battery-capacity-note";
-  const notesSummary = document.createElement("summary");
+  let notes = existingNotes;
+  if (!notes) {
+    notes = document.createElement("details");
+    notes.className = "battery-capacity-note";
+  }
+  let notesSummary = notes.querySelector(":scope > summary");
+  if (!notesSummary) {
+    notesSummary = document.createElement("summary");
+    notes.prepend(notesSummary);
+  }
   notesSummary.textContent = "Capacity & validation notes";
-  const note = document.createElement("p");
+  let note = notes.querySelector(":scope > p");
+  if (!note) {
+    note = document.createElement("p");
+    notes.append(note);
+  }
   note.className = "muted";
   note.textContent = (inferred ?
     "Calculated nominal energy = equipment-reported module type and pack layout × the manufacturer's per-module nominal energy. It is a documented candidate, not an acquired capacity register and not usable energy. " :
     "Nominal and usable energy are not established from a validated device register. ") +
     "Dynamically displayed BMS values are equipment-reported candidates, not independently validated.";
-  notes.append(notesSummary, note);
-  target.append(notes);
-  const diagnostics = document.createElement("details");
-  diagnostics.className = "battery-diagnostics";
-  const summary = document.createElement("summary");
+  for (const child of [...notes.children])
+    if (child !== notesSummary && child !== note) child.remove();
+  let diagnostics = existingDiagnostics;
+  if (!diagnostics) {
+    diagnostics = document.createElement("details");
+    diagnostics.className = "battery-diagnostics";
+  }
+  let summary = diagnostics.querySelector(":scope > summary");
+  if (!summary) {
+    summary = document.createElement("summary");
+    diagnostics.prepend(summary);
+  }
   summary.textContent = "Register diagnostics";
-  diagnostics.append(summary);
+  for (const child of [...diagnostics.children])
+    if (child !== summary) child.remove();
   const keys = Object.keys(values).filter(key => /^(bms_|battery_)/.test(key));
   if (!keys.length) {
     const line = document.createElement("div");
@@ -2541,7 +2567,10 @@ export function renderBatteryInfo(target, device) {
       `words ${JSON.stringify(observation.raw_words)} · ${observation.validation_status}`;
     diagnostics.append(line);
   }
-  target.append(diagnostics);
+  if (notes.parentNode !== target) target.append(notes);
+  if (diagnostics.parentNode !== target) target.append(diagnostics);
+  if (notes.nextElementSibling !== diagnostics) target.append(notes, diagnostics);
+  target.insertBefore(rowsFragment, notes);
 }
 let acBuilt = false;
 const acCells = [];
