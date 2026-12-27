@@ -551,7 +551,7 @@ def test_browser_battery_information_presents_extended_discovery(browser_service
               configured_limits_context: {
                 configured_charge_limit_a: {value_a: 35.0},
                 configured_discharge_limit_a: {value_a: 14.0}},
-              equivalent_power: {battery_voltage_v: 406.5,
+              equivalent_power: {battery_voltage_v: 406.50000000000006,
                 charge: {current_limit_a: 2.66, raw_product_w: 1081.29,
                   conservative_power_limit_w: 973.16},
                 discharge: {current_limit_a: 13.33,
@@ -572,8 +572,19 @@ def test_browser_battery_information_presents_extended_discovery(browser_service
         assert "Configured battery capacity200 Ah · 450 V rated · unresolved" in text
         assert "Served battery pack" in text and "Group 1 · pack 1 (0x0000)" in text
         assert "Pack full-charge capacity" in text
+        assert "406.50000000000006" not in text
         assert "BMS manufacturer" not in text
         assert "raw" not in text.lower()
+        # Battery information is a compact multi-column grid; lengthy
+        # capacity/validation explanation is collapsed on demand.
+        page.set_viewport_size({"width": 1920, "height": 1080})
+        page.locator(".battery-details").evaluate("e => { e.open = true; }")
+        page.wait_for_timeout(120)
+        columns = page.locator(".battery-info").evaluate(
+            "e => getComputedStyle(e).gridTemplateColumns.split(' ').length")
+        assert columns >= 2, columns
+        note = page.locator(".battery-capacity-note")
+        assert note.evaluate("e => e.tagName === 'DETAILS' && !e.open")
         browser.close()
 
 

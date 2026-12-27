@@ -263,9 +263,14 @@ function buildBatteryComparison(battery) {
     energyGrid.append(item);
   }
   energy.append(energyGrid);
-  const note = document.createElement("p");
+  const note = document.createElement("details");
   note.className = "battery-comparison-note";
-  note.textContent = BATTERY_COMPARISON_NOTE_OMARCHY;
+  const noteSummary = document.createElement("summary");
+  noteSummary.textContent = "Sources & limitations · device-reported energy counters in Battery information";
+  const noteBody = document.createElement("p");
+  noteBody.dataset.batteryComparisonNoteFull = "";
+  noteBody.textContent = BATTERY_COMPARISON_NOTE_OMARCHY;
+  note.append(noteSummary, noteBody);
   section.append(header, table, energy, note);
   battery.append(section);
 }
@@ -473,7 +478,7 @@ function renderBatteryComparison(block, payload) {
   const integrated = name => derived.latest.get(name) || null;
   const measurement = name => comparisonMeasurement(latest(name));
   const row = key => block.querySelector(`[data-battery-pair=${key}]`);
-  const note = block.querySelector(".battery-comparison-note");
+  const note = block.querySelector("[data-battery-comparison-note-full]");
   if (note) note.textContent = viewerLocal ?
     BATTERY_COMPARISON_NOTE_VIEWER : BATTERY_COMPARISON_NOTE_OMARCHY;
   const energySource = block.querySelector("[data-battery-energy-source]");
@@ -1029,7 +1034,8 @@ function buildPcuPanel(host) {
   const singleEnergy = buildPcuEnergyGroup();
   const note = document.createElement("p");
   note.className = "pcu-scope-note";
-  note.textContent = "Selected PCU module only (0x6044 read-only) · module 2 not acquired · no high-side current/power or conversion-efficiency estimate.";
+  note.textContent = "Selected module only (0x6044 read-only) · module 2 not acquired · no high-side current/power or efficiency estimate.";
+  note.title = "Selected PCU module telemetry only; selector 0x6044 is read-only and never written. Module 2 values are not acquired or fabricated. High-side current/power and conversion efficiency are not documented or estimated.";
   single.append(identity, hv, lv, thermal, singleEnergy.energy, note);
 
   const dual = document.createElement("div");
@@ -1076,18 +1082,16 @@ function buildPcuPanel(host) {
   history.hidden = true;
   const historySummary = document.createElement("summary");
   historySummary.textContent = "Historical sequential one-shot comparison (not live)";
-  const historyTitle = document.createElement("h4");
-  historyTitle.textContent = "Historical sequential comparison · one-shot captures (not simultaneous)";
   const historyNote = document.createElement("p");
   historyNote.className = "pcu-scope-note";
   historyNote.dataset.pcuHistoryNote = "";
-  historyNote.textContent = "Original verified one-shot PCU 1 then PCU 2 capture, preserved separately with its actual historical timestamps. These are not live measurements.";
+  historyNote.textContent = "Historical one-shot PCU 1 → PCU 2 capture · not simultaneous · not live.";
   const historyMeta = document.createElement("p");
   historyMeta.className = "pcu-history-meta";
   historyMeta.dataset.pcuHistoryMeta = "";
   const historyTable = buildPcuComparisonTable("pcu_history_module", {
     includeEnergy: false, history: true});
-  history.append(historySummary, historyTitle, historyNote, historyMeta, historyTable.table);
+  history.append(historySummary, historyNote, historyMeta, historyTable.table);
   dual.append(dualNote, comparison.table, provenanceDetails, history);
 
   host.append(meta, single, dual);
@@ -1512,19 +1516,30 @@ function renderPcuComparison(tablePack, prefix, moduleId, m, {
       `PCU ${moduleId} serial raw words 0x6011–0x601A preserved for technical provenance`,
       {stale: live ? false : stale, allowLastVerified: true});
     const bits = [];
+    const compactBits = [];
     const provenanceTiming = pcuLatestTiming({
       id: m.id, serial: m.serial, serialWords: m.serialWords,
     });
     const capturedAt = summary?.captured_at || provenanceTiming.timestamp;
-    if (capturedAt) bits.push(`captured ${capturedAt}`);
-    if (summary?.capture_order?.length) bits.push(`capture order #${summary.capture_order.join(",")}`);
+    if (capturedAt) {
+      bits.push(`captured ${capturedAt}`);
+      compactBits.push(`captured ${capturedAt}`);
+    }
+    if (summary?.capture_order?.length) {
+      bits.push(`capture order #${summary.capture_order.join(",")}`);
+      compactBits.push(`order #${summary.capture_order.join(",")}`);
+    }
     const raw = (m.serial || m.serialWords);
     if (raw?.source) bits.push(`source ${raw.source}`);
-    if (raw?.freshness) bits.push(`freshness ${raw.freshness}`);
+    if (raw?.freshness) {
+      bits.push(`freshness ${raw.freshness}`);
+      compactBits.push(raw.freshness);
+    }
     if (raw?.semantic_status) bits.push(`semantics ${raw.semantic_status}`);
     if (raw?.raw_words?.length) bits.push(`raw words ${JSON.stringify(raw.raw_words)}`);
-    provenance.provenanceLine.textContent = bits.join(" · ") ||
-      "No verified module capture available";
+    const fullProvenance = bits.join(" · ") || "No verified module capture available";
+    provenance.provenanceLine.textContent = compactBits.join(" · ") || fullProvenance;
+    provenance.provenanceLine.title = fullProvenance;
   }
 }
 function renderPcuCardSelection(card, moduleId, m, {
@@ -1687,11 +1702,16 @@ function renderPcuPanel(snapshot, map, deviceId, status, stale) {
       "Scope: automatic sequential PCU 1 / PCU 2 · historical comparison separate" :
       "Scope: PCU 1 live scheduled · PCU 2 last verified · historical comparison separate";
     pcuPanel.scope.title = "Automatic sequential dual-PCU captures and/or the last verified investigation capture are shown with their actual timestamps; no simultaneous claim or cross-module aggregation is made.";
-    pcuPanel.dualNote.textContent = auto1 || auto2 ?
+    pcuPanel.dualNote.title = auto1 || auto2 ?
       "PCU 1 and PCU 2: automatic sequential captures with selector restoration verification; not simultaneous; historical one-shot comparison remains separate." :
       (investigation?.restoration_verified ?
         "PCU 1: current scheduled telemetry · PCU 2: last verified one-shot capture · not simultaneous · selector restoration verified for historical capture." :
         "PCU 1: current scheduled telemetry · PCU 2: last verified one-shot capture · not simultaneous.");
+    pcuPanel.dualNote.textContent = auto1 || auto2 ?
+      "Automatic sequential PCU 1 / PCU 2 capture · not simultaneous · historical comparison separate." :
+      (investigation?.restoration_verified ?
+        "PCU 1 current scheduled · PCU 2 last verified one-shot · not simultaneous · restoration verified." :
+        "PCU 1 current scheduled · PCU 2 last verified one-shot · not simultaneous.");
     host.dataset.pcuSelectorConsistent = selectorConsistent === false ? "false" :
       selectorConsistent === true ? "true" : "unknown";
     host.dataset.pcuModule = "1,2";
@@ -1752,9 +1772,12 @@ function renderPcuPanel(snapshot, map, deviceId, status, stale) {
     const historyHasData = PCU_MODULE_IDS.some(id =>
       pcuModuleHasData(displayHistoryMaps[id]));
     pcuPanel.history.hidden = !historyHasData;
-    pcuPanel.historyNote.textContent = investigation?.restoration_verified ?
+    pcuPanel.historyNote.title = investigation?.restoration_verified ?
       "Original verified one-shot PCU 1 then PCU 2 capture, preserved separately with actual historical timestamps; selector restoration verified. Not live measurements." :
       "Original one-shot PCU 1 then PCU 2 capture, preserved separately with actual historical timestamps; not simultaneous and not live.";
+    pcuPanel.historyNote.textContent = investigation?.restoration_verified ?
+      "Historical one-shot PCU 1 → PCU 2 capture · not simultaneous · not live · selector restoration verified." :
+      "Historical one-shot PCU 1 → PCU 2 capture · not simultaneous · not live.";
     pcuPanel.historyMeta.textContent = PCU_MODULE_IDS.map(id => {
       const timing = pcuLatestTiming(displayHistoryMaps[id]);
       const summary = investigation?.modules?.[String(id)] || null;
@@ -2285,6 +2308,18 @@ function fmtEquivalentPower(value, unit = "W") {
   const number = Number(value);
   return `${Math.abs(number) >= 100 ? number.toFixed(1) : number.toFixed(2)} ${unit}`;
 }
+function formatMetadataNumber(value, digits = 2) {
+  const number = Number(value);
+  if (!Number.isFinite(number)) return String(value);
+  if (Number.isInteger(number)) return String(number);
+  return String(Number(number.toFixed(digits)));
+}
+function formatIsoTimestampShort(value) {
+  if (!value) return "";
+  const text = String(value);
+  const match = /^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2}:\d{2})(?:\.\d+)?(?:Z|\+00:00)$/.exec(text);
+  return match ? `${match[1]} ${match[2]} UTC` : text;
+}
 export function renderBatteryInfo(target, device) {
   if (!target) return;
   target.replaceChildren();
@@ -2294,9 +2329,10 @@ export function renderBatteryInfo(target, device) {
   const rows = [];
   const add = (label, text, title) => rows.push([label, text, title]);
   const attempt = device?.discovery?.attempt;
+  const attemptAt = attempt ? (attempt.completed_at || attempt.started_at) : null;
   add("Discovery refresh",
-    attempt ? `${device.discovery.refresh_state} · ${attempt.completed_at || attempt.started_at}` : "Not attempted",
-    "Metadata discovery snapshot state; no browser request is made by this view");
+    attempt ? `${device.discovery.refresh_state}${attemptAt ? ` · ${formatIsoTimestampShort(attemptAt)}` : ""}` : "Not attempted",
+    `Metadata discovery snapshot state; no browser request is made by this view${attemptAt ? ` · exact timestamp ${attemptAt}` : ""}`);
   add("Battery identification",
     values.bms_manufacturer ? String(values.bms_manufacturer.value).trim() : "Not acquired",
     values.bms_manufacturer ?
@@ -2358,7 +2394,7 @@ export function renderBatteryInfo(target, device) {
       const conservative = fmtEquivalentPower(candidate.conservative_power_limit_w);
       if (raw && conservative) {
         add(label,
-          `${raw} = measured ${power.battery_voltage_v} V × ${candidate.current_limit_a} A · conservative 0.9 candidate ${conservative}`,
+          `${raw} = measured ${formatMetadataNumber(power.battery_voltage_v, 1)} V × ${formatMetadataNumber(candidate.current_limit_a, 2)} A · conservative 0.9 candidate ${conservative}`,
           "Derived display candidate using measured inverter battery voltage; not a BMS permission, manufacturer-validated limit or control-usable value");
       }
     }
@@ -2367,13 +2403,14 @@ export function renderBatteryInfo(target, device) {
     const configuredDischarge = configured.configured_discharge_limit_a?.value_a;
     if (configuredCharge !== undefined || configuredDischarge !== undefined) {
       add("Configured battery limits (context)",
-        `${configuredCharge ?? "—"} A / ${configuredDischarge ?? "—"} A`,
+        `${configuredCharge == null ? "—" : formatMetadataNumber(configuredCharge, 2)} A / ${configuredDischarge == null ? "—" : formatMetadataNumber(configuredDischarge, 2)} A`,
         "Inverter-held configured limits, distinct from dynamic current-limit readback and never substituted for BMS permission");
     }
     const temperature = bmsStatus.temperature || {};
     if (temperature.battery_temperature_c !== null && temperature.battery_temperature_c !== undefined) {
+      const measuredTemperature = Number(temperature.battery_temperature_c);
       add("Battery temperature for flag context",
-        `${temperature.battery_temperature_c} °C`,
+        `${Number.isFinite(measuredTemperature) ? measuredTemperature.toFixed(1) : temperature.battery_temperature_c} °C`,
         "Measured inverter battery temperature; firmware-default hysteresis thresholds are not the actual runtime configuration");
     }
   }
@@ -2388,7 +2425,7 @@ export function renderBatteryInfo(target, device) {
     const ah = values.battery_configured_capacity_ah;
     const voltage = values.battery_rated_voltage;
     add("Configured battery capacity",
-      `${ah ? `${ah.value} Ah` : "Ah not acquired"} · ${voltage ? `${voltage.value} V rated` : "rated voltage not acquired"} · unresolved`,
+      `${ah ? `${formatMetadataNumber(ah.value, 2)} Ah` : "Ah not acquired"} · ${voltage ? `${formatMetadataNumber(voltage.value, 1)} V rated` : "rated voltage not acquired"} · unresolved`,
       `${provenance(ah)} · inverter-held configuration; energy interpretation unresolved and not used for nominal capacity`);
   }
   for (const [key, label, unit] of [
@@ -2400,7 +2437,7 @@ export function renderBatteryInfo(target, device) {
   ]) {
     const observation = values[key];
     if (!observation) continue;
-    add(label, `${observation.value} ${unit}`,
+    add(label, `${formatMetadataNumber(observation.value, 2)} ${unit}`,
       `${provenance(observation)} · inverter-held battery configuration, not a BMS dynamic limit`);
   }
   for (const [key, label] of [
@@ -2408,13 +2445,13 @@ export function renderBatteryInfo(target, device) {
     ["battery_discharge_total_lifetime", "Lifetime discharge"],
   ]) {
     const observation = values[key];
-    if (observation) add(label, `${observation.value} kWh`,
+    if (observation) add(label, `${formatMetadataNumber(observation.value, 2)} kWh`,
       `${provenance(observation)} · device energy counter, not sample-derived`);
   }
   add("Direction convention", "Charge positive",
     "SOFAR 2021 protocol 0x0605/0x0606: charge is positive, discharge negative; observationally consistent with stored SOC and lifetime counters, not independently meter-validated");
   add("Charge cycles", values.battery_cycle_count ?
-    `${values.battery_cycle_count.value}` : "Not acquired",
+    formatMetadataNumber(values.battery_cycle_count.value, 0) : "Not acquired",
     values.battery_cycle_count ? `${provenance(values.battery_cycle_count)} · interpretation provisional` :
       "No cycle count acquired");
   const pack = device?.battery_pack;
@@ -2436,30 +2473,35 @@ export function renderBatteryInfo(target, device) {
       ["bms_pack_cycles", "cycles", "cycles"],
     ]) {
       const observation = pack.values?.[key];
-      if (observation) add(`${prefix} ${label}`, `${observation.value} ${unit}`,
+      if (observation) add(`${prefix} ${label}`, `${formatMetadataNumber(observation.value, 2)} ${unit}`,
         `${observation.observed_at} · ${hexWord(observation.register)} · ${observation.snapshot_id}`);
     }
   }
   add("Total SOC", values.battery_capacity_total ?
-    `${values.battery_capacity_total.value} %` : "Not acquired", provenance(values.battery_capacity_total));
+    `${formatMetadataNumber(values.battery_capacity_total.value, 2)} %` : "Not acquired", provenance(values.battery_capacity_total));
   add("Total SOH", values.battery_soh_total ?
-    `${values.battery_soh_total.value} %` : "Not acquired", provenance(values.battery_soh_total));
+    `${formatMetadataNumber(values.battery_soh_total.value, 2)} %` : "Not acquired", provenance(values.battery_soh_total));
   if (values.battery_string_count)
-    add("Battery strings reported", `${values.battery_string_count.value}`,
+    add("Battery strings reported", formatMetadataNumber(values.battery_string_count.value, 0),
         provenance(values.battery_string_count));
   if (inferred) {
-    add("Capacity status", capacityFreshness(inferred),
-      "Derived metadata freshness from the discovery snapshot; stale or last-known values are not presented as current");
+    const observed = inferred.snapshot_completed_at || inferred.observed_at;
+    const freshnessText = capacityFreshness(inferred);
+    const freshnessDisplay = observed ?
+      freshnessText.replace(String(observed), formatIsoTimestampShort(observed)) : freshnessText;
+    add("Capacity status", freshnessDisplay,
+      `Derived metadata freshness from the discovery snapshot; stale or last-known values are not presented as current${observed ? ` · exact observed timestamp ${observed}` : ""}`);
     add("Capacity basis", "Module profile × pack layout",
       `${inferred.derivation} · ${inferred.limitations} · ${inferred.sources}`);
   }
   add("Capacity · local reference",
-    device?.battery_capacity_kwh != null ? `${device.battery_capacity_kwh} kWh` : "Not configured",
+    device?.battery_capacity_kwh != null ? `${formatMetadataNumber(device.battery_capacity_kwh, 2)} kWh` : "Not configured",
     device?.battery_capacity_kwh != null ?
       "Locally configured reference, not measured and not an acquired register" :
       "No local reference configured");
   for (const [label, text, title] of rows) {
     const row = document.createElement("div");
+    if (label.length > 28 || String(text).length > 44) row.classList.add("wide");
     const name = document.createElement("span");
     name.textContent = label;
     const value = document.createElement("strong");
@@ -2468,13 +2510,18 @@ export function renderBatteryInfo(target, device) {
     row.append(name, value);
     target.append(row);
   }
+  const notes = document.createElement("details");
+  notes.className = "battery-capacity-note";
+  const notesSummary = document.createElement("summary");
+  notesSummary.textContent = "Capacity & validation notes";
   const note = document.createElement("p");
   note.className = "muted";
   note.textContent = (inferred ?
     "Calculated nominal energy = equipment-reported module type and pack layout × the manufacturer's per-module nominal energy. It is a documented candidate, not an acquired capacity register and not usable energy. " :
     "Nominal and usable energy are not established from a validated device register. ") +
     "Dynamically displayed BMS values are equipment-reported candidates, not independently validated.";
-  target.append(note);
+  notes.append(notesSummary, note);
+  target.append(notes);
   const diagnostics = document.createElement("details");
   diagnostics.className = "battery-diagnostics";
   const summary = document.createElement("summary");
@@ -3004,9 +3051,13 @@ function buildEnergyBalance(host) {
     tables[spec.section].querySelector("tbody").append(tr);
     rows[spec.key] = {row: tr, cell: td, strong, unit, indicator, spec};
   }
-  const note = document.createElement("p");
+  const note = document.createElement("details");
   note.className = "energy-balance-note";
-  note.textContent = "Combined values are shown only when timestamps, freshness, coverage and module identity align. Residuals are apparent differences — not confirmed conversion losses, efficiency or excess energy. Uses existing snapshots and RAM-first summaries; no additional Modbus requests.";
+  const noteSummary = document.createElement("summary");
+  noteSummary.textContent = "Apparent residuals only — not confirmed conversion losses, efficiency or excess energy · no additional Modbus requests.";
+  const noteBody = document.createElement("p");
+  noteBody.textContent = "Combined values are shown only when timestamps, freshness, coverage and module identity align. Residuals are apparent differences — not confirmed conversion losses, efficiency or excess energy. Uses existing snapshots and RAM-first summaries; no additional Modbus requests.";
+  note.append(noteSummary, noteBody);
   host.append(controls, tables.power, tables.energy, note);
   Object.assign(energyBalanceState, {host, rows, meta, windowSelect: select});
   energyBalanceBuilt = true;

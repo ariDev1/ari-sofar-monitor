@@ -145,9 +145,14 @@ def test_battery_energy_balance_panel_values_unavailable_windows_themes_responsi
             assert cell.locator("strong").inner_text() == "—"
             assert cell.get_attribute("data-available") == "false"
             assert cell.get_attribute("data-reason")
-        note = balance.locator(".energy-balance-note").inner_text().lower()
+        note_locator = balance.locator(".energy-balance-note")
+        note = note_locator.inner_text().lower()
         assert "not confirmed conversion losses" in note
         assert "efficiency" in note and "no additional modbus requests" in note
+        assert note_locator.evaluate("e => e.tagName === 'DETAILS' && !e.open")
+        # Power and energy tables share the panel width side by side.
+        assert page.locator("#battery-energy-balance").evaluate(
+            "e => getComputedStyle(e).gridTemplateColumns.split(' ').length") == 2
         # Meaningful window selection triggers the read-only endpoint.
         select = balance.locator("[data-energy-window]")
         assert select.locator("option").all_inner_texts() == [
@@ -181,10 +186,14 @@ def test_battery_energy_balance_panel_values_unavailable_windows_themes_responsi
               const panel = document.querySelector('[data-workspace-panel="battery-energy-balance"]');
               const table = document.querySelector('#battery-energy-balance table');
               return {panel: panel.scrollWidth - panel.clientWidth,
-                      table: table.scrollWidth - table.clientWidth};
+                      table: table.scrollWidth - table.clientWidth,
+                      columns: getComputedStyle(
+                        document.querySelector('#battery-energy-balance'))
+                        .gridTemplateColumns.split(' ').length};
             }""")
             assert overflow["panel"] <= 2, (width, overflow)
             assert overflow["table"] <= 2, (width, overflow)
+            assert overflow["columns"] == (1 if width <= 760 else 2), (width, overflow)
         assert not errors, errors
         page.close()
         browser.close()
