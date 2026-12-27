@@ -37,6 +37,53 @@ preserved. Offline/synthetic verification and independent-review disposition
 are recorded in the
 [Phase 8.5C lightweight acceptance harness review](../research/phase8-5c-lightweight-acceptance-harness-review-20261227.md).
 
+Implementation note (Phase 8.7C acceptance-integrity fixes, AUD-13–AUD-17):
+the harness now treats the energy/counter, owner-event and EMS-controller
+evidence as independently validated evidence rather than trusting sample-level
+flags:
+
+- **Signed net energy (AUD-13):** a decrease in a signed net-energy counter
+  (`*_net_wh`, PCU `net`) is accepted only when the paired positive and
+  negative-magnitude directional counters are present, non-decreasing and
+  exactly explain `net = positive - negative` over the interval. Unexplained
+  signed net decreases, unsigned/component decreases and resets of all
+  components remain fail-closed counter-reset violations (or explicitly
+  annotated external maintenance classifications).
+- **Between-sample cycle failures (AUD-14):** the observer also reads each
+  owner's retained `/v1/events` journal incrementally and uses cumulative
+  `cycle_count`/`successful_cycles`/`failed_cycles` deltas plus independently
+  recomputed event hash-chain continuity to detect failed acquisition cycles
+  that occurred between observer samples. Detected failures are surfaced as
+  cycle episodes; unexplained failures and event/counter inconsistencies fail
+  closed, and retained event hash/sequence tampering is a failure.
+- **Independent snapshot validation (AUD-15):** required essential block
+  presence, per-block capture timestamps relative to the owning cycle/snapshot,
+  freshness/age bounds, full block provenance (device/owner/gateway/protocol/
+  session/sequence/catalogue/config/read-only markers) and capability-mask
+  exception evidence (fresh, self-bit-valid mask words, actual unsupported
+  address bits) are independently checked. Missing or fabricated skips,
+  unsupported-by-mask misclaims and stale/unknown masks fail closed.
+- **Read-only ARI EMS supervision (AUD-16):** an owner manifest may optionally
+  include an EMS controller entry (`"ems_controller": {"url": ..., "token_file":
+  ...}` or equivalent `ems`/`ems_url` form). When present, the read-only GET
+  observer validates `/v1/status`, `/v1/execution` and `/v1/events`:
+  supervision health/freshness, independently recomputed regulation
+  confirmation prerequisites, ownership/generation and local-acquisition lease
+  coherence, normal/failed restoration obligations and immutable original
+  snapshot digest continuity, and hash-chained physical-write history against
+  `write_count_boot`. Labor (or any owner without an EMS entry) reports
+  `ems.configured=false` / `applicable=false` without being penalized.
+- **Bounded streaming evaluation (AUD-17):** persisted observation samples are
+  parsed once as a bounded-memory stream in `observe` (including
+  restart/resume) and `validate`; per-endpoint latencies use bounded quantile
+  tracking, evidence lists are bounded, and full-file sample lists are no
+  longer accumulated. Observer resume preserves sample numbering and owner/EMS
+  event cursors from streamed evidence.
+
+Focused synthetic regressions for these fixes are in
+`tests/test_phase8_7c_acceptance_integrity.py` (plus the existing Phase 8.3 /
+8.5C acceptance suites).
+
 ## 1. Principles
 
 1. **Synthetic and isolated first.** All failure injection, crash, disk-full,

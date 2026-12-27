@@ -62,6 +62,24 @@ class ArchitectureClock:
         self.now += float(seconds)
 
 
+
+
+def _refresh_block_timestamps(snapshot: dict, stamp: str) -> None:
+    blocks = snapshot.get("blocks")
+    if not isinstance(blocks, dict):
+        return
+    for block in blocks.values():
+        if not isinstance(block, dict):
+            continue
+        if block.get("outcome") in ("not_acquired", "mask_not_acquired",
+                                    "not_attempted"):
+            continue
+        if block.get("request_started_at") is not None:
+            block["request_started_at"] = stamp
+        if block.get("response_received_at") is not None:
+            block["response_received_at"] = stamp
+
+
 def _thresholds(**overrides):
     base = {
         "interval_s": 1.0,
@@ -415,6 +433,7 @@ class _FakeOwnerService:
         self.health = copy.deepcopy(health)
         self.snapshot = copy.deepcopy(snapshot)
         self.status = copy.deepcopy(status)
+        self.events: list[dict] = []
         self.requests: list[str] = []
         self.server: ThreadingHTTPServer | None = None
         self.thread: threading.Thread | None = None
@@ -446,6 +465,26 @@ class _FakeOwnerService:
                     self._send(200, fixture.snapshot)
                 elif self.path == "/v1/status":
                     self._send(200, fixture.status)
+                elif self.path.startswith("/v1/events"):
+                    from urllib.parse import parse_qs, urlparse
+                    query = parse_qs(urlparse(self.path).query)
+                    after = int(query.get("after_sequence", ["0"])[0])
+                    limit = int(query.get("limit", ["1000"])[0])
+                    rows = [item for item in fixture.events
+                            if int(item.get("sequence", 0)) > after][:limit]
+                    self._send(200, {
+                        "contract": "ari_sofar_local_acquisition_snapshot_v1",
+                        "read_only": True,
+                        "count": len(rows),
+                        "events": rows,
+                        "storage_bytes": 0,
+                        "retained_cursor": {
+                            "after_sequence": after,
+                            "before_sequence": None,
+                            "newest_first": False,
+                            "bounded_limit": min(max(1, limit), 1000),
+                        },
+                    })
                 else:
                     self._send(404, {"error": "not_found"})
 
@@ -643,6 +682,7 @@ def test_owner_harness_energy_continuity_and_gap_classification(tmp_path):
                 "cycle_started_at": stamp,
                 "cycle_completed_at": stamp,
             })
+            _refresh_block_timestamps(updated_snapshot, stamp)
             updated_status["generated_at"] = stamp
             if _recorded:
                 updated_snapshot["communication_outcome"] = "partial_failure"
@@ -870,6 +910,7 @@ def test_owner_harness_classifies_annotated_owner_gap_and_energy_decrease(
             "cycle_started_at": stamp,
             "cycle_completed_at": stamp,
         })
+        _refresh_block_timestamps(updated_snapshot, stamp)
         updated_status["generated_at"] = stamp
         updated_status["recording"]["energy"]["counters"][
             "integrated_battery_charge_wh"]["value_wh"] = 2.0
@@ -1031,12 +1072,27 @@ def test_owner_harness_gates_essential_failures_and_accepts_mask_skips(tmp_path)
         tmp_path, device_id="inverter_home", clock=clock)
     # Capability skip outcome is legitimate and must not be an essential failure.
     skip_snapshot = copy.deepcopy(snapshot)
+    # A legitimate mask exception carries a fresh self-bit-valid mask whose
+    # words actually declare the target address unsupported (bit 0x0514 clear).
+    skip_mask = copy.deepcopy(
+        skip_snapshot["blocks"]["load_l2"]["capability_mask"])
+    skip_mask.update({
+        "raw_words": [0xFFFF, 0xFFFF, 0xFFEF, 0xFFFF],
+        "words_valid": True,
+        "self_bits_valid": True,
+        "fresh": True,
+        "supported_addresses": [],
+        "unsupported_addresses": [0x0514],
+        "partial": False,
+    })
     skip_snapshot["blocks"]["load_l2"].update({
         "outcome": "unsupported_by_mask",
         "fresh": False,
         "raw_words": None,
         "error": "load phase unsupported by capability mask",
         "error_category": "unsupported_by_mask",
+        "capability_status": "unsupported",
+        "capability_mask": skip_mask,
         "last_success": None,
     })
     service = _FakeOwnerService(health, skip_snapshot, status)
@@ -1404,6 +1460,7 @@ def test_owner_harness_supports_pid_file_restart_and_checkpoint_evidence(
             "cycle_started_at": stamp,
             "cycle_completed_at": stamp,
         })
+        _refresh_block_timestamps(updated_snapshot, stamp)
         updated_status["generated_at"] = stamp
         updated_status["restart_count"] = initial_restart + 1
         updated_status["recording"]["energy"]["checkpoint_recovery"] = {
@@ -1476,6 +1533,7 @@ def test_owner_harness_7d_backup_manifest_and_retention_thresholds(tmp_path):
             "cycle_started_at": stamp,
             "cycle_completed_at": stamp,
         })
+        _refresh_block_timestamps(updated_snapshot, stamp)
         updated_status.update({"sequence": 2, "generated_at": stamp})
         service.snapshot = updated_snapshot
         service.status = updated_status
