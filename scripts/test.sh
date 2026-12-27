@@ -93,21 +93,73 @@ run_fast_smoke() {
     tests/test_devices.py "$@"
 }
 
+reject_blank_test_args() {
+  local label="$1"
+  shift
+  local arg
+  for arg in "$@"; do
+    if [[ -z "${arg//[[:space:]]/}" ]]; then
+      echo "Empty or whitespace-only test argument for '${label}'; refusing to run unrestricted pytest." >&2
+      return 2
+    fi
+  done
+}
+
+run_component() {
+  local component_args=("$@")
+  local approved=0
+  local lower=""
+  for arg in "${component_args[@]}"; do
+    case "$arg" in
+      --approve-component-regression|--approve-component|--operator-approved)
+        approved=1
+        ;;
+    esac
+  done
+  lower="${ARI_COMPONENT_REGRESSION_APPROVED:-}"
+  lower="${lower,,}"
+  if [[ "$lower" == "1" || "$lower" == "yes" || "$lower" == "true" ]]; then
+    approved=1
+  fi
+  lower="${ARI_COMPONENT_APPROVED:-}"
+  lower="${lower,,}"
+  if [[ "$lower" == "1" || "$lower" == "yes" || "$lower" == "true" ]]; then
+    approved=1
+  fi
+  if [[ "$approved" != "1" ]]; then
+    echo "Component regression requires explicit operator approval." >&2
+    echo "Use: ARI_COMPONENT_REGRESSION_APPROVED=1 scripts/test.sh component" >&2
+    echo "(or pass --approve-component-regression). Use focused/targeted otherwise." >&2
+    return 77
+  fi
+  local filtered_args=()
+  for arg in "${component_args[@]}"; do
+    case "$arg" in
+      --approve-component-regression|--approve-component|--operator-approved) ;;
+      *) filtered_args+=("$arg") ;;
+    esac
+  done
+  exec "$PY" "$ROOT/scripts/changed_checks.py" "${filtered_args[@]}"
+}
+
 case "$mode" in
   focused)
     # Level 1: explicit focused tests, or the quick control/config smoke subset.
     if [[ $# -gt 0 ]]; then
+      reject_blank_test_args focused "$@" || exit 2
       exec "$PY" -m pytest -q "$@"
     fi
     run_fast_smoke
     ;;
   fast)
     # Compatibility alias for the quick focused control/config smoke subset.
+    reject_blank_test_args fast "$@" || exit 2
     run_fast_smoke "$@"
     ;;
   component|changed)
-    # Level 2: affected-component tests selected from changed/untracked files.
-    exec "$PY" "$ROOT/scripts/changed_checks.py" "$@"
+    # Level 2: affected-component tests selected from changed/untracked files;
+    # requires explicit operator approval for each run.
+    run_component "$@"
     ;;
   release|full)
     # Level 3: complete regression + browser validation; requires operator
@@ -133,9 +185,28 @@ case "$mode" in
       tests/test_authorization_integration.py "$@"
     ;;
   targeted)
+    if [[ $# -eq 0 ]]; then
+      echo "targeted requires at least one pytest path/node argument; refusing to run unrestricted pytest." >&2
+      exit 2
+    fi
+    reject_blank_test_args targeted "$@" || exit 2
+    has_selector=0
+    for arg in "$@"; do
+      if [[ "$arg" != -* ]]; then
+        has_selector=1
+        break
+      fi
+    done
+    if [[ "$has_selector" != "1" ]]; then
+      echo "targeted requires at least one pytest path/node argument; refusing to run unrestricted pytest." >&2
+      exit 2
+    fi
     exec "$PY" -m pytest -q "$@"
     ;;
   unit)
+    if [[ $# -gt 0 ]]; then
+      reject_blank_test_args unit "$@" || exit 2
+    fi
     exec "$PY" -m pytest -q --ignore-glob='tests/*browser*.py' "$@"
     ;;
   *)
