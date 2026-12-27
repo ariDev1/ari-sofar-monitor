@@ -326,6 +326,135 @@ def test_local_config_example_and_validation():
         load_controller_config(ROOT / "config.local-acquisition.example.toml")
 
 
+def test_labor_local_acquisition_config_pcu_disabled_and_snapshot(tmp_path):
+    """Labor local owner works without copying ARI PCU assumptions."""
+    transport = FakeReadTransport()
+    owner, clock = _owner(
+        tmp_path, transport, device_id="inverter_lab",
+        owner_id="toshi-local-acquisition")
+    try:
+        assert owner.config.device_id == "inverter_lab"
+        assert owner.config.pcu_enabled is False
+        snapshot = owner.run_cycle()
+        assert snapshot["device_id"] == "inverter_lab"
+        assert snapshot["read_only"] is True
+        assert snapshot["physical_write_capability"] is False
+        assert snapshot["owner_id"] == "toshi-local-acquisition"
+        # PCU intervals are neither requested nor published for Labor when
+        # pcu_enabled is false; all essential/control reads still complete.
+        assert all(address not in (0x6044, 0x6020, 0x602C)
+                   for address, _quantity in transport.calls)
+        assert not any(name.startswith("pcu_") for name in snapshot["blocks"])
+        assert snapshot["blocks"]["battery"]["outcome"] == "success"
+        assert snapshot["blocks"]["ac"]["outcome"] == "success"
+        assert snapshot["blocks"]["passive_schedule"]["outcome"] == "success"
+        clock.advance(1.0)
+        second = owner.run_cycle()
+        assert second["sequence"] == 2
+        # An explicit ARI-only PCU selector authority setting is rejected for
+        # Labor rather than silently copied.
+        bad_dir = tmp_path / "bad"
+        bad_dir.mkdir()
+        bad_config = _write_local_config(bad_dir, device_id="inverter_lab")
+        bad_config.write_text(
+            bad_config.read_text(encoding="utf-8") +
+            "\n[pcu_commissioning]\nenabled = true\n",
+            encoding="utf-8")
+        with pytest.raises(ValueError, match="ARI V120005-only"):
+            load_local_acquisition_config(bad_config)
+    finally:
+        owner.close()
+
+
+def test_labor_shared_snapshot_viewer_routes_and_history(tmp_path):
+    """Labor Viewer consumes Toshi/Labor shared snapshot summaries only."""
+    import asyncio
+    import urllib.parse
+    from aiohttp.test_utils import TestClient, TestServer
+    from ari_sofar.devices import CommunicationInterface, Device, Settings
+    from ari_sofar.storage import Store
+    from ari_sofar.web.application import create_app
+    from dataclasses import replace as dc_replace
+
+    clock = FakeClock()
+    transport = FakeReadTransport()
+    owner, _ = _owner(
+        tmp_path, transport, clock, device_id="inverter_lab",
+        owner_id="toshi-local-acquisition")
+    api = LocalAcquisitionApi(
+        dc_replace(owner.config.api, port=0), owner).start()
+    token_path = tmp_path / "api.token"
+    device = Device(
+        id="inverter_lab", name="Labor", transport="shared_snapshot",
+        address="127.0.0.1", port=api.port, token_file=str(token_path),
+        use_tls=False, enabled=True, catalogue="sofar_hyd_g3_v06",
+        model="HYD 8KTL-3PH", firmware="V112351",
+        protocol_version="01.08", poll_interval=1.0,
+        active_interface="local_snapshot",
+        interfaces=(CommunicationInterface(
+            id="local_snapshot", name="Toshi local snapshot",
+            transport="shared_snapshot", enabled=True, address="127.0.0.1",
+            port=api.port, token_file=str(token_path), use_tls=False,
+            network_timeout_s=4.0),))
+    db = tmp_path / "viewer.sqlite"
+    Store(db).close()
+    catalogue = load_catalogue(ROOT / "registers/sofar_hyd_g3_v06.toml")
+    settings = Settings(
+        database=str(db),
+        catalogue_path=str(ROOT / "registers/sofar_hyd_g3.toml"),
+        devices=(device,), retention_hours=6)
+    try:
+        owner.run_cycle()
+        for _ in range(60):
+            clock.advance(1.0)
+            owner.run_cycle()
+        owner.runtime.flush(timeout=3.0)
+        start = clock.base.isoformat()
+        end = (clock.base + timedelta(seconds=600)).isoformat()
+        query = urllib.parse.urlencode({
+            "start": start, "end": end, "channel": "battery1_power",
+            "limit": 10,
+        })
+
+        async def check():
+            app = create_app(settings, {"inverter_lab": catalogue}, str(db),
+                             start_workers=False)
+            async with TestClient(TestServer(app)) as client:
+                response = await client.get(
+                    "/api/v1/devices/inverter_lab/latest")
+                assert response.status == 200
+                latest = await response.json()
+                assert latest["device_id"] == "inverter_lab"
+                assert latest["snapshot"]["device_id"] == "inverter_lab"
+                by_name = {m["name"]: m for m in latest["measurements"]}
+                assert by_name["battery1_power"]["value"] == 100.0
+                # No Labor cycle rows are persisted on the Workstation.
+                connection = Store(db).db
+                try:
+                    assert connection.execute(
+                        "SELECT COUNT(*) FROM cycles WHERE device_id='inverter_lab'"
+                    ).fetchone()[0] == 0
+                finally:
+                    connection.close()
+                response = await client.get(
+                    f"/api/v1/devices/inverter_lab/local-history?{query}")
+                assert response.status == 200
+                payload = await response.json()
+                assert payload["online"] is True
+                assert payload["device_id"] == "inverter_lab"
+                assert payload["samples"]
+                response = await client.get(
+                    f"/api/v1/devices/inverter_lab/energy?{query}")
+                assert response.status == 200
+                energy = await response.json()
+                assert energy["device_id"] == "inverter_lab"
+                assert energy["status"] == "calculated"
+        asyncio.run(check())
+    finally:
+        api.stop()
+        owner.close()
+
+
 def test_local_owner_snapshot_contract_provenance_and_no_write(tmp_path):
     transport = FakeReadTransport()
     owner, clock = _owner(tmp_path, transport)
@@ -971,10 +1100,13 @@ enabled = false
     built_direct = build_transport(rolled)
     assert built_direct.__class__.__name__ == "RemoteRtuTransport"
     built_direct.disconnect()
-    # Shared snapshot is ARI-only; Labor remains rejected.
+    # The same shared snapshot contract is selectable for Labor; the
+    # transport retains the expected device identity for snapshot validation.
     labor = replace(device, id="inverter_lab")
-    with pytest.raises(Exception):
-        build_transport(labor)
+    built_labor = build_transport(labor)
+    assert isinstance(built_labor, SharedSnapshotTransport)
+    assert built_labor.expected_device_id == "inverter_lab"
+    built_labor.disconnect()
 
 
 def _u32_words(*values: int) -> list[int]:

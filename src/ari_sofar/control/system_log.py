@@ -4674,7 +4674,8 @@ class SystemLogService:
             use_tls=bool(getattr(interface, "use_tls", False)),
             ca_file=getattr(interface, "ca_file", None),
             network_timeout_s=float(
-                getattr(interface, "network_timeout_s", 4.0) or 4.0))
+                getattr(interface, "network_timeout_s", 4.0) or 4.0),
+            expected_device_id=device.id)
         try:
             payload = client.fetch_events(
                 limit=int(limit), after_sequence=after_sequence,

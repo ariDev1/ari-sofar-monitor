@@ -45,26 +45,27 @@ def snapshot_cache_ttl(device) -> float:
 
 
 def snapshot_client_for_device(device) -> SnapshotClient:
-    if getattr(device, "transport", None) != "shared_snapshot" or \
-            device.id != "inverter_home":
+    if getattr(device, "transport", None) != "shared_snapshot":
         raise SnapshotClientError(
-            "RAM snapshot projection is ARI-only",
+            "device is not configured for shared_snapshot",
             category="configuration_error")
-    return SnapshotClient(
+    client = SnapshotClient(
         getattr(device, "address", "127.0.0.1") or "127.0.0.1",
         port=int(getattr(device, "port", 18082) or 18082),
         token_file=getattr(device, "token_file", None),
         use_tls=bool(getattr(device, "use_tls", False)),
         ca_file=getattr(device, "ca_file", None),
         network_timeout_s=float(getattr(device, "network_timeout_s", 4.0) or 4.0))
+    client.expected_device_id = str(getattr(device, "id", "") or "")
+    return client
 
 
-def snapshot_client_for_interface(interface) -> SnapshotClient:
+def snapshot_client_for_interface(interface, *, expected_device_id: str = "inverter_home") -> SnapshotClient:
     if not getattr(interface, "token_file", None):
         raise SnapshotClientError(
             "local snapshot interface has no owner-only token configured",
             category="configuration_error")
-    return SnapshotClient(
+    client = SnapshotClient(
         getattr(interface, "address", "127.0.0.1") or "127.0.0.1",
         port=int(getattr(interface, "port", 18082) or 18082),
         token_file=getattr(interface, "token_file", None),
@@ -72,6 +73,8 @@ def snapshot_client_for_interface(interface) -> SnapshotClient:
         ca_file=getattr(interface, "ca_file", None),
         network_timeout_s=float(
             getattr(interface, "network_timeout_s", 4.0) or 4.0))
+    client.expected_device_id = expected_device_id
+    return client
 
 
 def _wall_time_s() -> float:
@@ -245,7 +248,8 @@ class _DeviceSnapshotCache:
                            ) -> dict[str, Any]:
         with self._lock:
             if self._history_client is None:
-                self._history_client = snapshot_client_for_interface(interface)
+                self._history_client = snapshot_client_for_interface(
+                    interface, expected_device_id=self.device_id)
             client = self._history_client
         return client.fetch_history(**dict(kwargs))
 

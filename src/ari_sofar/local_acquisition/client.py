@@ -60,7 +60,8 @@ class SnapshotClient:
                  use_tls: bool = False, ca_file: str | None = None,
                  network_timeout_s: float = 4.0,
                  max_response_bytes: int = MAX_RESPONSE_BYTES,
-                 max_connections: int = DEFAULT_MAX_CONNECTIONS):
+                 max_connections: int = DEFAULT_MAX_CONNECTIONS,
+                 expected_device_id: str = "inverter_home"):
         if not isinstance(address, str) or not address.strip():
             raise SnapshotClientError("snapshot address is required",
                                       category="configuration_error")
@@ -100,6 +101,10 @@ class SnapshotClient:
             raise SnapshotClientError(
                 "max_response_bytes must be positive",
                 category="configuration_error")
+        if not isinstance(expected_device_id, str) or not expected_device_id.strip():
+            raise SnapshotClientError("expected_device_id must be non-empty",
+                                      category="configuration_error")
+        self.expected_device_id = expected_device_id.strip()
         self.address = address
         self.port = port
         self.use_tls = bool(use_tls)
@@ -415,7 +420,7 @@ class SnapshotClient:
                 not isinstance(parsed.get("sequence"), int):
             raise SnapshotClientError("snapshot missing blocks/sequence",
                                       category="snapshot_invalid_response")
-        if parsed.get("device_id") != "inverter_home":
+        if parsed.get("device_id") != self.expected_device_id:
             raise SnapshotClientError(
                 "snapshot device identity mismatch",
                 category="snapshot_identity_mismatch")
@@ -437,6 +442,10 @@ class SnapshotClient:
 
     def status(self) -> dict[str, Any]:
         parsed = self._request("GET", "/v1/status")
+        if "device_id" in parsed and parsed.get("device_id") != self.expected_device_id:
+            raise SnapshotClientError(
+                "snapshot device identity mismatch",
+                category="snapshot_identity_mismatch")
         self._validate_compatibility(parsed)
         return parsed
 
@@ -501,6 +510,10 @@ class SnapshotClient:
             raise SnapshotClientError(
                 "history response contract mismatch",
                 category="snapshot_invalid_response")
+        if "device_id" in parsed and parsed.get("device_id") != self.expected_device_id:
+            raise SnapshotClientError(
+                "history device identity mismatch",
+                category="snapshot_identity_mismatch")
         if not isinstance(parsed.get("samples"), list):
             raise SnapshotClientError(
                 "history response missing samples",
@@ -529,6 +542,10 @@ class SnapshotClient:
             raise SnapshotClientError(
                 "events response contract mismatch",
                 category="snapshot_invalid_response")
+        if "device_id" in parsed and parsed.get("device_id") != self.expected_device_id:
+            raise SnapshotClientError(
+                "events device identity mismatch",
+                category="snapshot_identity_mismatch")
         self._validate_compatibility(parsed)
         if not isinstance(parsed.get("events"), list):
             raise SnapshotClientError(

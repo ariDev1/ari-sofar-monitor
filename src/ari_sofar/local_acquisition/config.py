@@ -16,6 +16,7 @@ from ..devices import expand_portable_path, resolve_config_path
 from ..transport.channel import is_loopback_host
 
 LOCAL_DEVICE_ID = "inverter_home"
+LOCAL_DEVICE_IDS = frozenset({"inverter_home", "inverter_lab"})
 DEFAULT_API_PORT = 18082
 
 
@@ -319,6 +320,7 @@ class LocalAcquisitionConfig:
     battery_limits_interval_s: float = 5.0
     passive_fault_bms_interval_s: float = 5.0
     pcu_interval_s: float = 30.0
+    pcu_enabled: bool = True
     mask_refresh_s: float = 300.0
     cycle_budget_s: float = 0.90
     on_demand_margin_s: float = 0.05
@@ -377,6 +379,7 @@ class LocalAcquisitionConfig:
             "battery_limits_interval_s": self.battery_limits_interval_s,
             "passive_fault_bms_interval_s": self.passive_fault_bms_interval_s,
             "pcu_interval_s": self.pcu_interval_s,
+            "pcu_enabled": self.pcu_enabled,
             "mask_refresh_s": self.mask_refresh_s,
             "cycle_budget_s": self.cycle_budget_s,
             "on_demand_margin_s": self.on_demand_margin_s,
@@ -748,7 +751,7 @@ def load_local_acquisition_config(path: str | Path) -> LocalAcquisitionConfig:
         "enabled", "device_id", "owner_id", "catalogue_id", "catalogue_version",
         "gateway", "api", "state_dir", "poll_interval_s", "state_interval_s",
         "dc_bus_interval_s", "mode_interval_s", "battery_limits_interval_s",
-        "passive_fault_bms_interval_s", "pcu_interval_s",
+        "passive_fault_bms_interval_s", "pcu_interval_s", "pcu_enabled",
         "mask_refresh_s", "cycle_budget_s",
         "on_demand_margin_s", "max_control_blocks_per_cycle",
         "snapshot_max_age_s", "ownership_ttl_s", "event_log", "recording",
@@ -756,10 +759,10 @@ def load_local_acquisition_config(path: str | Path) -> LocalAcquisitionConfig:
         "local acquisition configuration")
     enabled = _boolean(data.get("enabled", False), "enabled")
     device_id = _string(data.get("device_id", LOCAL_DEVICE_ID), "device_id")
-    if device_id != LOCAL_DEVICE_ID:
+    if device_id not in LOCAL_DEVICE_IDS:
         raise ValueError(
-            "Phase 3B local acquisition is fixed to ARI device_id "
-            f"{LOCAL_DEVICE_ID!r}; Labor remains unchanged")
+            "local acquisition device_id must be one of "
+            + ", ".join(sorted(LOCAL_DEVICE_IDS)))
     owner_id = _string(data.get("owner_id", "omarchy-local-acquisition"),
                        "owner_id")
     catalogue_id = _string(data.get("catalogue_id", "sofar_hyd_g3_v06"),
@@ -789,6 +792,9 @@ def load_local_acquisition_config(path: str | Path) -> LocalAcquisitionConfig:
         "passive_fault_bms_interval_s", minimum=poll, maximum=3600.0)
     pcu_interval = _finite(data.get("pcu_interval_s", 30.0),
                            "pcu_interval_s", minimum=poll, maximum=3600.0)
+    pcu_enabled = _boolean(
+        data.get("pcu_enabled", device_id == LOCAL_DEVICE_ID),
+        "pcu_enabled")
     mask_refresh = _finite(data.get("mask_refresh_s", 300.0),
                            "mask_refresh_s", minimum=10.0, maximum=86400.0)
     budget = _finite(data.get("cycle_budget_s", 0.90), "cycle_budget_s",
@@ -806,6 +812,15 @@ def load_local_acquisition_config(path: str | Path) -> LocalAcquisitionConfig:
     recording = _load_recording(data)
     pcu_commissioning = _load_pcu_commissioning(data, config_path)
     pcu_dual = _load_pcu_dual(data, config_path)
+    if device_id != LOCAL_DEVICE_ID and (
+            pcu_commissioning.enabled or pcu_dual.enabled):
+        raise ValueError(
+            "PCU selector commissioning and dual-PCU switching are ARI "
+            "V120005-only and must remain disabled for " + device_id)
+    if not pcu_enabled and (
+            pcu_commissioning.enabled or pcu_dual.enabled):
+        raise ValueError(
+            "PCU selector commissioning/dual switching requires pcu_enabled=true")
     return LocalAcquisitionConfig(
         enabled=enabled, device_id=device_id, owner_id=owner_id,
         catalogue_id=catalogue_id, catalogue_version=catalogue_version,
@@ -814,7 +829,7 @@ def load_local_acquisition_config(path: str | Path) -> LocalAcquisitionConfig:
         dc_bus_interval_s=dc_interval, mode_interval_s=mode_interval,
         battery_limits_interval_s=limits_interval,
         passive_fault_bms_interval_s=passive_interval,
-        pcu_interval_s=pcu_interval,
+        pcu_interval_s=pcu_interval, pcu_enabled=pcu_enabled,
         mask_refresh_s=mask_refresh, cycle_budget_s=budget,
         on_demand_margin_s=margin,
         max_control_blocks_per_cycle=max_control,

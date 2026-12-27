@@ -47,9 +47,10 @@ class SharedSnapshotTransport(RegisterTransport):
                  wall_clock: Callable[[], datetime] | None = None,
                  snapshot_cache_ttl_s: float = 0.5,
                  snapshot_negative_cache_s: float = 0.5):
-        if expected_device_id != "inverter_home":
+        if not isinstance(expected_device_id, str) or not expected_device_id.strip():
             raise TransportConfigurationError(
-                "shared_snapshot is ARI-only; Labor remains on its existing path")
+                "shared_snapshot expected_device_id must be a non-empty string")
+        expected_device_id = expected_device_id.strip()
         self.address = address
         self.port = int(port)
         self.use_tls = bool(use_tls)
@@ -81,7 +82,8 @@ class SharedSnapshotTransport(RegisterTransport):
                 raise TransportConfigurationError(str(exc)) from exc
             self.client = SnapshotClient(
                 address, port=self.port, token=token, use_tls=self.use_tls,
-                ca_file=self.ca_file, network_timeout_s=self.network_timeout_s)
+                ca_file=self.ca_file, network_timeout_s=self.network_timeout_s,
+                expected_device_id=expected_device_id)
         self._lock = threading.RLock()
         self._condition = threading.Condition(self._lock)
         self._snapshot: dict[str, Any] | None = None

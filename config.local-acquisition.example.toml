@@ -5,7 +5,7 @@
 # Paths support ~, $HOME/${HOME} and config-file-relative values.
 
 enabled = false
-device_id = "inverter_home"          # ARI only; Labor remains unchanged
+device_id = "inverter_home"          # inverter_home or inverter_lab
 owner_id = "omarchy-local-acquisition"
 catalogue_id = "sofar_hyd_g3_v06"
 catalogue_version = "0.6.0"
@@ -26,7 +26,10 @@ battery_limits_interval_s = 5.0
 passive_fault_bms_interval_s = 5.0
 # Selected PCU module telemetry 0x6044/1, 0x6020/3, 0x602C/4: optional slow
 # FC03 reads scheduled only in cycle slack; selector is read, never written.
+# Disabled by default for Labor/inverter_lab because V112351 PCU compatibility
+# and the reviewed Labor gateway allowlist do not include this ARI interval.
 pcu_interval_s = 30.0
+pcu_enabled = true
 mask_refresh_s = 300.0
 max_control_blocks_per_cycle = 3
 snapshot_max_age_s = 3.0

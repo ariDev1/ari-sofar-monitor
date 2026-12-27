@@ -1625,9 +1625,12 @@ class LocalAcquisitionOwner:
     def _compose_snapshot_from_state(
             self, state: _PublishedSnapshotState) -> dict[str, Any]:
         now_mono = self.clock()
+        specs = (ALL_SPECS if self.config.pcu_enabled else
+                 tuple(spec for spec in ALL_SPECS
+                       if spec.interval_group != "pcu"))
         blocks = {
             spec.name: self._public_block(spec, now_mono, state=state)
-            for spec in ALL_SPECS
+            for spec in specs
         }
         ownership = self._ownership_status_snapshot()
         paused = (ownership.get("lease") is not None and
@@ -2015,16 +2018,17 @@ class LocalAcquisitionOwner:
                         candidates.append((
                             due_at, 0 if spec.name in MASK_NAMES else 1,
                             ALL_SPECS.index(spec), spec))
-                pcu_attempts = [self._last_attempt_mono[spec.name]
-                                for spec in PCU_SPECS_ORDER
-                                if spec.name in self._last_attempt_mono]
-                pcu_last = max(pcu_attempts) if pcu_attempts else None
-                pcu_due = (pcu_last + self.config.pcu_interval_s
-                           if pcu_last is not None else 0.0)
-                if now >= pcu_due and self._pcu_investigation is None and \
-                        self._pcu_dual is None:
-                    candidates.append((pcu_due, 1,
-                                       ALL_SPECS.index(PCU_SPECS_ORDER[0]), None))
+                if self.config.pcu_enabled:
+                    pcu_attempts = [self._last_attempt_mono[spec.name]
+                                    for spec in PCU_SPECS_ORDER
+                                    if spec.name in self._last_attempt_mono]
+                    pcu_last = max(pcu_attempts) if pcu_attempts else None
+                    pcu_due = (pcu_last + self.config.pcu_interval_s
+                               if pcu_last is not None else 0.0)
+                    if now >= pcu_due and self._pcu_investigation is None and \
+                            self._pcu_dual is None:
+                        candidates.append((pcu_due, 1,
+                                           ALL_SPECS.index(PCU_SPECS_ORDER[0]), None))
                 # Due reviewed masks are evaluated first so a refreshed mask
                 # is never bypassed by a gated read in the same cycle; when no
                 # mask is due the normal due-time/protection ordering holds.

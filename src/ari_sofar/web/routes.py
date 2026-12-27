@@ -928,9 +928,6 @@ async def diagnostic_history(request):
 
 
 def _local_snapshot_interface(device):
-    if device.id != "inverter_home":
-        raise web.HTTPBadRequest(
-            text="Local acquisition history is ARI-only; Labor is unchanged")
     interfaces = configured_interfaces(device)
     active = active_communication_interface(device)
     candidates = []
@@ -1161,7 +1158,8 @@ def _recording_owner_client(device):
         token_file=interface.token_file,
         use_tls=bool(interface.use_tls),
         ca_file=interface.ca_file,
-        network_timeout_s=float(interface.network_timeout_s or 4.0))
+        network_timeout_s=float(interface.network_timeout_s or 4.0),
+        expected_device_id=device.id)
 
 
 async def recording_sessions(request):

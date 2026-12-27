@@ -88,6 +88,7 @@ def main(argv=None) -> int:
                 "gateway": config.gateway.public_dict(),
                 "api": config.api.public_dict(),
                 "recording": config.recording.public_dict(),
+                "pcu_enabled": config.pcu_enabled,
                 "pcu_commissioning": config.pcu_commissioning.public_dict(),
                 "pcu_dual": config.pcu_dual.public_dict(),
                 "scheduling": {
@@ -98,6 +99,8 @@ def main(argv=None) -> int:
                     "mode_interval_s": config.mode_interval_s,
                     "battery_limits_interval_s": config.battery_limits_interval_s,
                     "passive_fault_bms_interval_s": config.passive_fault_bms_interval_s,
+                    "pcu_interval_s": config.pcu_interval_s,
+                    "pcu_enabled": config.pcu_enabled,
                     "mask_refresh_s": config.mask_refresh_s,
                 },
             }, sort_keys=True, indent=2))

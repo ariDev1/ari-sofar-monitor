@@ -8627,7 +8627,8 @@ class InteractiveControlManager:
                 use_tls=bool(getattr(device, "use_tls", False)),
                 ca_file=getattr(device, "ca_file", None),
                 network_timeout_s=max(1.0, float(
-                    getattr(device, "network_timeout_s", 4.0))))
+                    getattr(device, "network_timeout_s", 4.0))),
+                expected_device_id=device.id)
         except Exception as exc:
             raise PhysicalCommandError(
                 f"Local acquisition ownership client unavailable: {exc}") from exc

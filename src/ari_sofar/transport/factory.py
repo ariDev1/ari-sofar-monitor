@@ -281,17 +281,17 @@ def _build_remote(device: Any, _socket_timeout: float) -> RegisterTransport:
 def _build_shared_snapshot(device: Any, _socket_timeout: float) -> RegisterTransport:
     from .shared_snapshot import SharedSnapshotTransport
     _validate_shared_snapshot(device)
-    if getattr(device, "id", None) != "inverter_home":
+    expected_device_id = getattr(device, "id", None)
+    if not isinstance(expected_device_id, str) or not expected_device_id.strip():
         raise TransportConfigurationError(
-            "shared_snapshot is ARI-only (device_id inverter_home); "
-            "Labor remains on its existing path")
+            "shared_snapshot requires a non-empty device id")
     port = device.port if device.port is not None else DEFAULT_SHARED_SNAPSHOT_PORT
     return SharedSnapshotTransport(
         device.address, port=port, token_file=device.token_file,
         use_tls=device.use_tls, ca_file=device.ca_file,
         network_timeout_s=getattr(device, "network_timeout_s",
                                   DEFAULT_REMOTE_NETWORK_TIMEOUT_S),
-        expected_device_id=device.id)
+        expected_device_id=expected_device_id)
 
 
 _TRANSPORTS: dict[str, TransportBuilder] = {

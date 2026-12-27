@@ -973,11 +973,6 @@ if __name__ == "__main__":
                             f"{token_file}, or copy the controller token over an "
                             "authenticated SSH channel without printing it.") from exc
             for device, interface in configured:
-                if interface.transport == "shared_snapshot" and \
-                        device.id != "inverter_home":
-                    raise LifecycleError(
-                        f"shared_snapshot is ARI-only; device {device.id!r} "
-                        "cannot use it (Labor uses its existing path).")
                 if interface.transport in ("remote_rtu", "shared_snapshot"):
                     try:
                         load_owner_only_token(interface.token_file)
