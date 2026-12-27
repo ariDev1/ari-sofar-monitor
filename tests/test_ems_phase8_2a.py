@@ -566,6 +566,100 @@ def test_snapshot_reader_partial_mask_supported_runs_use_on_demand(
         adapter.close()
 
 
+def test_controller_preflight_partial_fault_mask_uses_supported_run_only(
+        tmp_path):
+    config = _snapshot_config(tmp_path, "partial-fault-preflight")
+    clock = FakeClock()
+    gateway = FakeAutonomousGateway()
+    # ARI-style mask: 12 of 18 fault words 1-18 supported, all 12 words
+    # 19-30 supported. Actual profile already matches Fixed Passive desired.
+    gateway.blocks[0x0400] = [16383, 65473, 1409, 65535]
+    gateway.blocks[0x1110] = [3]
+    gateway.blocks[0x1184] = [0, 0]
+    gateway.set_schedule(0, 100, 400)
+    supported = list(range(0x0405, 0x0411))
+    unsupported = list(range(0x0411, 0x0417))
+
+    class PartialFaultSnapshot(_StaticSnapshotClient):
+        def __init__(self):
+            super().__init__(clock, _gateway_words(gateway))
+            self.request_read_calls: list[tuple[int, int]] = []
+
+        def fetch_snapshot(self):
+            snapshot = super().fetch_snapshot()
+            block = snapshot["blocks"]["fault_words_1_18"]
+            block.update({
+                "outcome": "unsupported_by_mask",
+                "fresh": False,
+                "raw_words": None,
+                "error_category": "unsupported_by_mask",
+                "error": "Not requested: partial mask",
+                "capability_status": "unsupported",
+                "capability_mask": {
+                    "partial": True,
+                    "supported_addresses": supported,
+                    "unsupported_addresses": unsupported,
+                },
+                "supported_addresses": supported,
+                "unsupported_addresses": unsupported,
+                "max_age_s": 12.5,
+            })
+            return snapshot
+
+        def request_read(self, address, quantity, *, timeout_s=4.0,
+                         request_id=None):
+            self.request_read_calls.append((address, quantity))
+            if not all(item in supported
+                       for item in range(address, address + quantity)):
+                raise AssertionError(
+                    f"unsupported fault range requested: {address:#06x}/{quantity}")
+            return {
+                "request_status": "success",
+                "raw_words": [0] * quantity,
+                "request_started_at": clock.wall().isoformat(),
+                "response_received_at": clock.wall().isoformat(),
+                "latency_ms": 1.0,
+                "snapshot_sequence": 1,
+                "provenance": {"source": "local_acquisition"},
+            }
+
+    source = PartialFaultSnapshot()
+    adapter = SnapshotReadClient(
+        config.snapshot, client=source, clock=clock.monotonic,
+        wall_clock=clock.wall)
+    ownership = FakeOwnership()
+    controller = ShadowController(
+        config, client=adapter,
+        execution_reader=gateway, execution_writer=gateway,
+        execution_ownership=ownership,
+        execution_transaction_reader=gateway,
+        clock=clock.monotonic, wall_clock=clock.wall)
+    try:
+        result = controller.start_ems()
+        assert result["request_status"] == "success", result
+        assert source.request_read_calls
+        assert source.request_read_calls == \
+            [(0x0405, 12)] * len(source.request_read_calls)
+        assert gateway.write_attempts == []
+        assert gateway.writes == []
+        status = controller.execution_status()
+        assert status["state"] == STATE_ACTIVE
+        assert status["active_regulation"] is True
+        assert status["last_preflight_blockers"] == []
+        assert status["original_snapshot"]["present"] is True
+        assert status["restoration_required"] is True
+        # Shadow supervision cycle also uses only the supported fault run.
+        report = controller.run_cycle()
+        assert report["overall_status"] == "matches"
+        assert all(item in supported
+                   for address, quantity in source.request_read_calls
+                   for item in range(address, address + quantity))
+        assert source.request_read_calls
+        assert gateway.write_attempts == []
+    finally:
+        controller.close()
+
+
 def test_stop_restore_preflight_uses_snapshot_reader(tmp_path, monkeypatch):
     from ari_sofar.ems_controller import snapshot_client as snapshot_module
 
