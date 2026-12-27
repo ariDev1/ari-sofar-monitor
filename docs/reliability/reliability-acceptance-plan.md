@@ -19,6 +19,24 @@ are in the
 No live 72-hour or seven-day observation has been run in this work; the plan
 below remains the authoritative acceptance procedure.
 
+Implementation note (Phase 8.5C): the harness now also supports the deployed
+split architecture directly (`--architecture owner_snapshots` /
+`--owner-config`). Each independent RAM-first acquisition owner is observed
+through its authenticated read-only `/v1/health`, `/v1/snapshot` and
+`/v1/status` APIs with per-owner PID, summary store, watch path and energy
+checkpoint configuration on ARI Omarchy and Labor Toshi. Per-device acquisition
+continuity, block/measurement integrity, selected/dual PCU attribution,
+integrated-energy counter/checkpoint continuity, communication gaps, resource
+usage and SQLite/checkpoint recovery are evaluated from those owner APIs and
+local read-only evidence. Continuous Viewer SQLite measurement recording and
+Viewer uptime are not required; an optional Viewer URL probe is recorded as
+informational only and Viewer shutdown/restart is tolerated. The existing
+`viewer_sqlite` mode remains selectable as a legacy rollback/acceptance path,
+and existing acceptance threshold keys/defaults and fail-closed rules are
+preserved. Offline/synthetic verification and independent-review disposition
+are recorded in the
+[Phase 8.5C lightweight acceptance harness review](../research/phase8-5c-lightweight-acceptance-harness-review-20261227.md).
+
 ## 1. Principles
 
 1. **Synthetic and isolated first.** All failure injection, crash, disk-full,
@@ -205,9 +223,12 @@ storage; operator approval.
   digests, baseline metrics, and all sources; collect existing logs/events/
   summaries snapshots read-only at start/end and periodically without mutating
   production.
-- Run a read-only external collector at a bounded cadence that reads snapshots/
-  APIs/system metadata only (document its added request rate and ensure it does
-  not distort thresholds; prefer existing monitor cadence or minimal 1/5 s).
+- Run a read-only external collector at a bounded cadence that reads owner
+  `/v1/health`, `/v1/snapshot` and `/v1/status` APIs plus local `/proc`/summary
+  store/checkpoint metadata only (document its added request rate and ensure it
+  does not distort thresholds; prefer existing monitor cadence or minimal
+  1/5 s). Do not require continuous Viewer SQLite recording or Viewer uptime;
+  the lightweight shared-snapshot Viewer is an optional, non-gating probe.
 - Include at least one naturally occurring tunnel/WiFi event or, if none, note
   absence; do not inject disruption.
 - Daily review records; no threshold changes.

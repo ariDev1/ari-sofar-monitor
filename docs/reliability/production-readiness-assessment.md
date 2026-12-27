@@ -210,16 +210,20 @@ pre-registered thresholds before start (never relaxed after a failure):
 
 1. **Preconditions:** B1–B6 complete; verified backup/rollback bundle;
    automatic dual-PCU disabled; no unresolved restoration; approved read-only
-   observer cadence and target PID/URL; database/backup recovery validation
-   configured.
-2. **72-hour run:** `python -m ari_sofar.acceptance observe --profile 72h ...`
-   (or `ari-sofar acceptance observe ...`) with explicit `--database` stores,
-   optional `--backup-manifest`, `--thresholds` pre-registration, `--pid`, and
-   private `--run-dir`; only read-only API GETs/SQLite/queries; no write,
-   config, service or maintenance action. Review evidence daily; classify any
-   external outage explicitly with annotations; no unexplained gaps/errors,
-   provenance violations, writes, resource leak, storage reserve breach or
-   version drift.
+   observer cadence and per-owner PID/URL configuration for ARI Omarchy and
+   Labor Toshi (`--owner-config`, with per-owner summary database/checkpoint/
+   watch paths and optional non-gating Viewer probe); database/checkpoint/backup
+   recovery validation configured.
+2. **72-hour run:** `python -m ari_sofar.acceptance observe --profile 72h
+   --owner-config /path/to/owners.json ...` (or `ari-sofar acceptance observe
+   ...`) with explicit per-owner evidence, optional `--backup-manifest`,
+   `--thresholds` pre-registration and private `--run-dir`; only read-only owner
+   API GETs/local SQLite queries/checkpoint validation; no write, config,
+   service or maintenance action. Continuous Viewer SQLite recording and Viewer
+   uptime are not required (an optional Viewer probe is informational only).
+   Review evidence daily; classify any external outage explicitly with
+   annotations; no unexplained gaps/errors, provenance/PCU/energy violations,
+   writes, resource leak, storage reserve breach or version drift.
 3. **Seven-day run:** `--profile 7d` under the same invariants after 72 h
    passes, plus authorized isolated/staging crash/power-loss/reboot drill,
    one authorized production read-only restart (no physical write), one
@@ -255,10 +259,12 @@ python -m ari_sofar.acceptance recovery --database /path/to/store.sqlite \
 
 # Authorized read-only observation (start only after all preconditions above)
 python -m ari_sofar.acceptance observe --profile 72h \
-  --url http://127.0.0.1:8788 --pid <service-pid> \
+  --owner-config /path/to/acceptance-owners.json \
   --run-dir /path/to/private/acceptance-run-72h \
-  --database /path/to/ari-sofar.sqlite \
   --thresholds /path/to/pre-registered-thresholds.json
+# acceptance-owners.json lists independent ARI Omarchy and Labor Toshi owner
+# URLs/tokens/PIDs/summary SQLite/checkpoint/watch paths; an optional Viewer
+# probe URL is informational and never required for uptime.
 
 # Recompute pass/fail without changing pre-registration
 python -m ari_sofar.acceptance validate --run-dir /path/to/private/acceptance-run-72h
