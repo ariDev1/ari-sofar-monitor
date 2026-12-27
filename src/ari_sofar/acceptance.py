@@ -4661,8 +4661,11 @@ class _QuantileTracker:
     """Bounded streaming quantile tracker for latency metrics.
 
     Exact values are retained for small samples; larger streams use fixed
-    1 ms buckets up to 60 s with an overflow bucket (max remains exact). This
-    keeps memory independent of observation duration.
+    1 ms buckets up to 60 s with an overflow bucket (max remains exact). Each
+    bucket also retains its count and sum so the percentile estimate uses the
+    bucket mean rather than the upper ceiling edge, avoiding a discontinuity
+    when the exact-to-histogram transition occurs. This keeps memory
+    independent of observation duration.
     """
 
     EXACT_LIMIT = 4096
@@ -4671,6 +4674,7 @@ class _QuantileTracker:
     def __init__(self) -> None:
         self._exact: list[float] = []
         self._buckets: Any | None = None
+        self._bucket_sums: Any | None = None
         self.count = 0
         self.maximum: float | None = None
 
@@ -4685,18 +4689,22 @@ class _QuantileTracker:
             if len(self._exact) > self.EXACT_LIMIT:
                 self._buckets = array.array("I", [0]) * (
                     self.MAX_BUCKET_MS + 1)
+                self._bucket_sums = array.array("d", [0.0]) * (
+                    self.MAX_BUCKET_MS + 1)
                 for previous in self._exact:
                     prev_index = min(
                         self.MAX_BUCKET_MS, max(0, int(previous)))
                     self._buckets[prev_index] += 1
+                    self._bucket_sums[prev_index] += previous
                 self._exact = []
         else:
             self._buckets[index] += 1
+            self._bucket_sums[index] += number
 
     def percentile(self, fraction: float) -> float | None:
         if not self.count:
             return None
-        if self._buckets is None:
+        if self._buckets is None or self._bucket_sums is None:
             return _percentile(self._exact, fraction)
         rank = min(self.count, max(
             1, int(math.ceil(float(fraction) * self.count))))
@@ -4708,7 +4716,8 @@ class _QuantileTracker:
             if seen >= rank:
                 if index == self.MAX_BUCKET_MS and self.maximum is not None:
                     return round(float(self.maximum), 3)
-                return round(float(index + 1), 3)
+                return round(
+                    float(self._bucket_sums[index]) / int(bucket), 3)
         return round(float(self.maximum), 3) if self.maximum is not None else None
 
 
