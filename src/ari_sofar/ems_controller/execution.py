@@ -1725,6 +1725,7 @@ class AutonomousExecutionManager:
             "device_id": self.config.device_id,
             "profile": "fixed_passive",
             "execution_mode": self.execution_config.mode,
+            "active_profile": None,
             "state": STATE_MONITORING,
             "reason": "shadow_monitoring" if not self.execution_config.enabled
             else "execution_configured_not_started",
@@ -3520,7 +3521,9 @@ class AutonomousExecutionManager:
                   else self._current_desired())
         try:
             return len(self._restoration_steps(target, original))
-        except (KeyError, TypeError, ValueError):
+        except Exception:
+            # Restoration planning must remain fail-closed without breaking
+            # status publication when synthetic/planner errors occur.
             return MAX_RESTORATION_WRITE_STEPS
 
     def _write_words(self, authorization: Mapping[str, Any], register_address: int,
@@ -4221,6 +4224,44 @@ class AutonomousExecutionManager:
         desired = dict(self._desired_provider())
         return validate_desired_payload(desired)
 
+    @staticmethod
+    def _validated_profile(value: Any) -> dict[str, int] | None:
+        if not isinstance(value, Mapping):
+            return None
+        try:
+            return validate_desired_payload(value)
+        except DesiredConfigError:
+            return None
+
+    def _stored_active_profile(self) -> dict[str, int] | None:
+        """Return the last explicitly activated profile, never pending edits.
+
+        Older states without the additive field fall back to the last verified
+        profile when it is a complete reviewed Fixed Passive target.  This
+        prevents a saved-but-not-activated desired reference from being adopted
+        silently after a restart.
+        """
+        stored = self._validated_profile(self._state.get("active_profile"))
+        if stored is not None:
+            return stored
+        state = self._state.get("state")
+        if state in (
+                STATE_ACTIVE, STATE_RECOVERING, STATE_COMMUNICATION_LOST,
+                STATE_MANUAL_OWNERSHIP, STATE_STARTING, STATE_ACTIVATING,
+                STATE_RESTORING) and isinstance(
+                    self._last_verified_actual, Mapping):
+            candidate = {
+                key: self._last_verified_actual.get(key) for key in (
+                    "mode", "gdes_w", "blo_w", "bup_w", "timeout_s",
+                    "timeout_action")
+            }
+            return self._validated_profile(candidate)
+        return None
+
+    def _active_profile(self) -> dict[str, int]:
+        stored = self._stored_active_profile()
+        return stored if stored is not None else self._current_desired()
+
     def start_ems(self, payload: Mapping[str, Any] | None = None) -> dict[str, Any]:
         with self._lock:
             payload = dict(payload or {})
@@ -4256,11 +4297,12 @@ class AutonomousExecutionManager:
             except (DesiredConfigError, KeyError, TypeError) as exc:
                 return self._blocked_result(
                     "desired_profile_invalid", str(exc))
-            if desired != FIXED_PASSIVE:
+            if supervised and desired != FIXED_PASSIVE:
                 return self._blocked_result(
                     "desired_profile_invalid",
-                    "Supervised/autonomous execution supports only the stored "
-                    "Fixed Passive 0/100/400 profile",
+                    "Supervised commissioning supports only the reviewed "
+                    "Fixed Passive 0/100/400 profile; use permanent "
+                    "autonomous mode for a reviewed changed reference",
                     ["desired_profile_not_fixed_passive"])
             old_state = self._state.get("state")
             old_owner = self._state.get("owner_id")
@@ -4499,6 +4541,7 @@ class AutonomousExecutionManager:
             self._state["reason"] = (
                 "active_fixed_passive_supervised" if supervised else
                 "active_fixed_passive")
+            self._state["active_profile"] = dict(desired)
             self._state["ownership_held"] = True
             self._state["restoration_required"] = True
             self._state["last_preflight_blockers"] = []
@@ -4798,6 +4841,7 @@ class AutonomousExecutionManager:
                     [str(apply_result.get("error_category") or "activation_failed")])
             self._state["state"] = STATE_ACTIVE
             self._state["reason"] = "active_fixed_passive"
+            self._state["active_profile"] = dict(desired)
             self._state["ownership_held"] = True
             self._state["restoration_required"] = True
             self._state["last_preflight_blockers"] = []
@@ -4841,6 +4885,197 @@ class AutonomousExecutionManager:
                 changed=not no_change,
                 physical_transmission=bool(
                     apply_result.get("physical_transmission")),
+                original_snapshot_digest=(
+                    self._original or {}).get("capture_sha256"),
+                snapshot=self._public_actual(current))
+
+    def activate_reference(self, payload: Mapping[str, Any] | None = None
+                           ) -> dict[str, Any]:
+        """Explicitly activate the stored desired reference while active.
+
+        The stored desired reference is a draft until this explicit operator
+        action.  Activation uses the same fresh preflight, ownership renewal,
+        change-only writes, per-boot/authorization budget and restoration
+        reserve as every other autonomous write.  It never changes the
+        captured original restoration obligation.
+        """
+        with self._lock:
+            authorization, blocked = self._validate_ready()
+            if blocked is not None:
+                return blocked
+            if self._is_supervised_session():
+                return self._blocked_result(
+                    "supervised_commissioning_only_supports_start",
+                    "Supervised commissioning mode supports only Start EMS "
+                    "and Stop & Restore; activate-reference is only for "
+                    "permanent autonomous regulation",
+                    ["supervised_commissioning_only_supports_start"])
+            state = self._state.get("state")
+            if state != STATE_ACTIVE:
+                return self._blocked_result(
+                    "execution_state_invalid",
+                    "Activate reference requires verified active autonomous "
+                    "regulation; use Start EMS or Manual Control / return to "
+                    f"autonomous from state {state!r}",
+                    [f"state_{state}"])
+            try:
+                desired = self._current_desired()
+            except (DesiredConfigError, KeyError, TypeError) as exc:
+                return self._blocked_result(
+                    "desired_profile_invalid", str(exc))
+            previous_active = self._active_profile()
+            lease_ok, lease_reason = self._ownership_lease_valid_for_active()
+            if not lease_ok:
+                return self._blocked_result(
+                    "ownership_conflict",
+                    "Autonomous ownership lease is not valid for reference "
+                    f"activation: {lease_reason or 'ownership_not_held'}; no "
+                    "write was sent",
+                    [lease_reason or "ownership_not_held"])
+            snapshot, read_blockers, comm_failure = self._read_fresh_snapshot(
+                read_client=self._readiness_read_client())
+            if comm_failure:
+                self._mark_communication_failure()
+            if not self._profile_matches(snapshot, previous_active):
+                return self._blocked_result(
+                    "external_operator_change_detected",
+                    "Current inverter settings differ from the active applied "
+                    "reference; use Manual Control to reconcile and never "
+                    "overwrite an external change automatically",
+                    ["external_operator_change_detected"])
+            blockers = self._preflight(
+                snapshot, read_blockers, authorization, desired)
+            if blockers:
+                self._emit("autonomous_reference_activation_blocked",
+                           "warning", {
+                    "error_category": "preflight_blocked",
+                    "blockers": list(blockers),
+                    "active_profile": dict(previous_active),
+                    "stored_desired": dict(desired),
+                    "physical_transmission": False,
+                    "no_automatic_retry": True,
+                })
+                return self._blocked_result(
+                    "preflight_blocked",
+                    "Activate reference blocked by fresh preflight/safety "
+                    "requirements; no write was sent",
+                    blockers)
+            if desired == previous_active:
+                if not self._profile_matches(snapshot, previous_active):
+                    return self._blocked_result(
+                        "external_operator_change_detected",
+                        "Current inverter settings differ from the active "
+                        "reference; no automatic overwrite was sent",
+                        ["external_operator_change_detected"])
+                self._state["active_profile"] = dict(previous_active)
+                self._last_verified_actual = self._public_actual(snapshot)
+                self._last_verified_at = _utc_iso(self.wall_clock)
+                self._last_verified_operating_state = snapshot.get(
+                    "operating_state")
+                self._mark_supervision_success()
+                if not self._persist():
+                    return self._blocked_result(
+                        "state_persistence_failed",
+                        "Reference verification state could not be durably "
+                        "persisted; fail-closed blocking applied",
+                        ["state_persistence_failed"])
+                return self._result(
+                    "success",
+                    message="Stored reference is already active; no write sent",
+                    no_change=True, changed=False,
+                    physical_transmission=False,
+                    active_profile=dict(previous_active),
+                    snapshot=self._public_actual(snapshot))
+            writes_before = self._write_count_boot
+            ok, current, apply_result = self._apply_desired_profile(
+                authorization, desired, snapshot)
+            performed_writes = max(0, self._write_count_boot - writes_before)
+            if not ok:
+                category = str(
+                    apply_result.get("error_category") or
+                    "reference_activation_failed")
+                message = str(apply_result.get("message") or category)
+                if self._unresolved_write:
+                    self._state["state"] = STATE_RECOVERY_REQUIRED
+                    self._state["reason"] = category
+                    self._state["last_preflight_blockers"] = [category]
+                    if self._state.get("ownership_held"):
+                        self._ownership_release(
+                            "reference_activation_failed", best_effort=True)
+                elif performed_writes:
+                    self._state["last_preflight_blockers"] = [category]
+                self._persist()
+                self._emit("autonomous_reference_activation_blocked",
+                           "warning", {
+                    "error_category": category,
+                    "message": message,
+                    "blockers": [category],
+                    "active_profile": dict(previous_active),
+                    "stored_desired": dict(desired),
+                    "write_count_boot": self._write_count_boot,
+                    "performed_writes": performed_writes,
+                    "physical_transmission": bool(
+                        apply_result.get("physical_transmission")),
+                    "no_automatic_retry": True,
+                })
+                return self._result(
+                    "failure", error_category=category, message=message,
+                    blockers=[category],
+                    physical_transmission=bool(
+                        apply_result.get("physical_transmission")))
+            self._state["state"] = STATE_ACTIVE
+            self._state["reason"] = (
+                "active_fixed_passive_reference_activated"
+                if performed_writes else
+                "active_fixed_passive_reference_adopted")
+            self._state["active_profile"] = dict(desired)
+            self._state["last_preflight_blockers"] = []
+            self._last_verified_actual = self._public_actual(current)
+            self._last_verified_at = _utc_iso(self.wall_clock)
+            self._last_verified_operating_state = current.get(
+                "operating_state")
+            self._mark_supervision_success()
+            if not self._persist():
+                return self._result(
+                    "failure",
+                    error_category="state_persistence_failed",
+                    message="Reference activation state could not be durably "
+                            "persisted; fail-closed blocking applied",
+                    blockers=["state_persistence_failed"],
+                    physical_transmission=bool(
+                        apply_result.get("physical_transmission")))
+            self._emit("autonomous_reference_activated", "info", {
+                "state": STATE_ACTIVE,
+                "previous_active_profile": dict(previous_active),
+                "active_profile": dict(desired),
+                "change_only": True,
+                "performed_writes": performed_writes,
+                "write_count_boot": self._write_count_boot,
+                "restoration_required": bool(
+                    self._state.get("restoration_required")),
+                "original_snapshot_digest": (
+                    self._original or {}).get("capture_sha256"),
+                "physical_transmission": bool(
+                    apply_result.get("physical_transmission")),
+                "message": (
+                    "Stored Fixed Passive reference activated with verified "
+                    "change-only write; restoration obligation preserved"),
+            })
+            return self._result(
+                "success",
+                message=(
+                    "Stored Fixed Passive reference activated and verified; "
+                    "restoration obligation preserved"
+                    if performed_writes else
+                    "Current inverter settings already match the stored "
+                    "reference; adopted without a write"),
+                no_change=performed_writes == 0,
+                changed=performed_writes > 0,
+                physical_transmission=bool(
+                    apply_result.get("physical_transmission")),
+                active_profile=dict(desired),
+                previous_active_profile=dict(previous_active),
+                write_count_boot=self._write_count_boot,
                 original_snapshot_digest=(
                     self._original or {}).get("capture_sha256"),
                 snapshot=self._public_actual(current))
@@ -5342,6 +5577,7 @@ class AutonomousExecutionManager:
                         completed_steps=completed_steps)
                 self._state["state"] = STATE_MONITORING
                 self._state["reason"] = "restored_and_stopped"
+                self._state["active_profile"] = None
                 self._state["restoration_required"] = False
                 self._state["restoration_verified"] = True
                 self._state["restoration_failed"] = False
@@ -5514,9 +5750,9 @@ class AutonomousExecutionManager:
             read_client=self._readiness_read_client())
         if comm_failure:
             self._mark_communication_failure()
-        desired = self._current_desired()
+        active_profile = self._active_profile()
         blockers = self._preflight(
-            snapshot, read_blockers, authorization, desired)
+            snapshot, read_blockers, authorization, active_profile)
         monitor = self._supervised_monitor_snapshot(snapshot)
         previous_monitor = dict(self._state.get("supervised_monitor") or {})
         monitor["checks"] = int(previous_monitor.get("checks", 0)) + 1
@@ -5528,7 +5764,7 @@ class AutonomousExecutionManager:
             battery_protection = list(dict.fromkeys(
                 self._battery_limit_blockers(snapshot, authorization) +
                 supervised_charging_eligibility(
-                    snapshot, desired).get("blockers", [])))
+                    snapshot, active_profile).get("blockers", [])))
             self._state["state"] = (
                 STATE_COMMUNICATION_LOST if comm_failure else STATE_FAULT)
             self._state["reason"] = (
@@ -5552,9 +5788,9 @@ class AutonomousExecutionManager:
                 "physical_transmission": False,
             })
             return self.status()
-        if not self._profile_matches(snapshot, desired):
+        if not self._profile_matches(snapshot, active_profile):
             if self._profile_evidence_precedes_verified_write(
-                    snapshot, desired):
+                    snapshot, active_profile):
                 previous_reason = self._state.get("reason")
                 self._state["state"] = STATE_ACTIVE
                 self._state["reason"] = (
@@ -5563,9 +5799,9 @@ class AutonomousExecutionManager:
                 if previous_reason != self._state["reason"]:
                     self._emit("supervised_prewrite_snapshot_ignored", "info", {
                         "differences": self._profile_differences(
-                            snapshot, desired),
+                            snapshot, active_profile),
                         "observed": self._public_actual(snapshot),
-                        "desired": dict(desired),
+                        "desired": dict(active_profile),
                         "profile_write_verified_at":
                             self._last_profile_write_verified_at,
                         "block_response_received_at": dict(
@@ -5587,9 +5823,10 @@ class AutonomousExecutionManager:
                                     best_effort=True)
             self._persist()
             self._emit("external_operator_change_detected", "warning", {
-                "differences": self._profile_differences(snapshot, desired),
+                "differences": self._profile_differences(
+                    snapshot, active_profile),
                 "observed": self._public_actual(snapshot),
-                "desired": dict(desired),
+                "desired": dict(active_profile),
                 "restoration_obligation_preserved": bool(
                     self._state.get("restoration_required")),
                 "writes_sent": 0,
@@ -5602,6 +5839,7 @@ class AutonomousExecutionManager:
         self._last_verified_operating_state = snapshot.get("operating_state")
         self._state["state"] = STATE_ACTIVE
         self._state["reason"] = "supervised_fixed_passive_verified_unchanged"
+        self._state["active_profile"] = dict(active_profile)
         self._state["last_preflight_blockers"] = []
         self._mark_supervision_success()
         self._persist()
@@ -5814,9 +6052,9 @@ class AutonomousExecutionManager:
             # the configured cadence.
             snapshot, read_blockers, comm_failure = self._read_fresh_snapshot(
                 read_client=self._readiness_read_client())
-            desired = self._current_desired()
+            active_profile = self._active_profile()
             blockers = self._preflight(
-                snapshot, read_blockers, authorization, desired)
+                snapshot, read_blockers, authorization, active_profile)
             if blockers and self._is_transient_evidence_degradation(
                     snapshot, blockers):
                 return self._enter_or_continue_degradation(
@@ -5890,10 +6128,12 @@ class AutonomousExecutionManager:
                     "physical_transmission": False,
                 })
                 return self.status()
-            if not self._profile_matches(snapshot, desired):
-                # Divergence without an operating-state transition while no
-                # manual lease is active is an external operator change: yield,
-                # record, and never overwrite it.
+            if not self._profile_matches(snapshot, active_profile):
+                # Divergence from the last explicitly activated profile
+                # without an operating-state transition while no manual lease
+                # is active is an external operator change: yield, record and
+                # never overwrite it.  A saved-but-pending desired reference
+                # is not an external change.
                 self._state["state"] = STATE_MANUAL_OWNERSHIP
                 self._state["reason"] = "external_operator_change_detected"
                 self._state["last_preflight_blockers"] = [
@@ -5903,9 +6143,12 @@ class AutonomousExecutionManager:
                                         best_effort=True)
                 self._persist()
                 self._emit("external_operator_change_detected", "warning", {
-                    "differences": self._profile_differences(snapshot, desired),
+                    "differences": self._profile_differences(
+                        snapshot, active_profile),
                     "observed": self._public_actual(snapshot),
-                    "desired": dict(desired),
+                    "desired": dict(active_profile),
+                    "active_profile": dict(active_profile),
+                    "stored_desired": dict(self._current_desired()),
                     "restoration_obligation_preserved": bool(
                         self._state.get("restoration_required")),
                     "physical_transmission": False,
@@ -5917,6 +6160,7 @@ class AutonomousExecutionManager:
             self._last_verified_operating_state = actual_op_state
             self._state["state"] = STATE_ACTIVE
             self._state["reason"] = "active_fixed_passive_verified_unchanged"
+            self._state["active_profile"] = dict(active_profile)
             self._state["last_preflight_blockers"] = []
             self._mark_supervision_success()
             self._persist()
@@ -5944,7 +6188,7 @@ class AutonomousExecutionManager:
                 "no_automatic_retry": True,
             })
             return self.status()
-        desired = self._current_desired()
+        desired = self._active_profile()
         if snapshot is None:
             try:
                 self._ensure_clients(authorization)
@@ -6073,6 +6317,7 @@ class AutonomousExecutionManager:
             return self.status()
         self._state["state"] = STATE_ACTIVE
         self._state["reason"] = "recovered_fixed_passive_verified"
+        self._state["active_profile"] = dict(desired)
         self._state["last_preflight_blockers"] = []
         self._last_verified_actual = self._public_actual(current)
         self._last_verified_at = _utc_iso(self.wall_clock)
@@ -6183,9 +6428,9 @@ class AutonomousExecutionManager:
             return failed
         snapshot, read_blockers, comm_failure = self._read_fresh_snapshot(
             read_client=self._readiness_read_client())
-        desired = self._current_desired()
+        active_profile = self._active_profile()
         blockers = self._preflight(
-            snapshot, read_blockers, authorization, desired)
+            snapshot, read_blockers, authorization, active_profile)
         if blockers and self._is_transient_evidence_degradation(
                 snapshot, blockers):
             return self._enter_or_continue_degradation(
@@ -6236,7 +6481,7 @@ class AutonomousExecutionManager:
                                     best_effort=True)
             self._persist()
             return self.status()
-        if not self._profile_matches(snapshot, desired):
+        if not self._profile_matches(snapshot, active_profile):
             self._state["state"] = STATE_MANUAL_OWNERSHIP
             self._state["reason"] = "external_operator_change_detected"
             self._state["last_preflight_blockers"] = [
@@ -6245,8 +6490,11 @@ class AutonomousExecutionManager:
                                     best_effort=True)
             self._persist()
             self._emit("external_operator_change_detected", "warning", {
-                "differences": self._profile_differences(snapshot, desired),
+                "differences": self._profile_differences(
+                    snapshot, active_profile),
                 "observed": self._public_actual(snapshot),
+                "active_profile": dict(active_profile),
+                "stored_desired": dict(self._current_desired()),
                 "physical_transmission": False,
             })
             return self.status()
@@ -6289,6 +6537,7 @@ class AutonomousExecutionManager:
             return self.status()
         self._state["state"] = STATE_ACTIVE
         self._state["reason"] = "communication_recovered_verified_unchanged"
+        self._state["active_profile"] = dict(active_profile)
         self._state["last_preflight_blockers"] = []
         self._last_verified_actual = self._public_actual(snapshot)
         self._last_verified_at = _utc_iso(self.wall_clock)
@@ -6721,7 +6970,7 @@ class AutonomousExecutionManager:
                     "state", "reason", "restoration_failed",
                     "restoration_failure", "restoration_required",
                     "restoration_verified", "last_restoration_verified_at",
-                    "last_preflight_blockers")
+                    "last_preflight_blockers", "active_profile")
             }
             previous_actual = self._last_verified_actual
             previous_verified_at = self._last_verified_at
@@ -6729,6 +6978,7 @@ class AutonomousExecutionManager:
             now_iso = _utc_iso(self.wall_clock)
             self._state["restoration_failed"] = False
             self._state["restoration_failure"] = None
+            self._state["active_profile"] = None
             self._state["restoration_required"] = False
             self._state["restoration_verified"] = True
             self._state["last_restoration_verified_at"] = now_iso
@@ -6792,6 +7042,8 @@ class AutonomousExecutionManager:
                     ["state_persistence_failed"])
         if action == "start":
             return self.start_ems(payload)
+        if action == "activate-reference":
+            return self.activate_reference(payload)
         if action == "transfer-activate":
             return self.transfer_and_activate(payload)
         if action == "pause":
@@ -7150,9 +7402,33 @@ class AutonomousExecutionManager:
         if restoration_failed and not self._unresolved_write:
             stop_restore_states = stop_restore_states + (
                 STATE_RECOVERY_REQUIRED,)
+        try:
+            pending_reference = self._active_profile() != \
+                self._current_desired()
+        except Exception:
+            pending_reference = False
+        if supervised:
+            activate_reference_reason = (
+                "supervised_commissioning_only_supports_start")
+        elif not configured:
+            activate_reference_reason = reason or "execution_disabled"
+        elif persistence_blocked:
+            activate_reference_reason = reason or "state_persistence_failed"
+        elif state != STATE_ACTIVE:
+            activate_reference_reason = (
+                "not_active: use Start EMS or return to autonomous regulation")
+        elif not pending_reference:
+            activate_reference_reason = "no_pending_reference_change"
+        else:
+            activate_reference_reason = None
         return {
             "start": action(
                 start_available, start_reason, start_blockers or None),
+            "activate-reference": action(
+                configured and not supervised and state == STATE_ACTIVE and
+                pending_reference and not restoration_failed and
+                not persistence_blocked,
+                activate_reference_reason),
             "transfer-activate": action(
                 (not supervised) and configured and
                 state not in start_blocked_states and
@@ -7259,7 +7535,15 @@ class AutonomousExecutionManager:
     def status(self) -> dict[str, Any]:
         authorization = self._authorization_summary()
         readiness = self._evaluate_start_readiness(authorization)
-        desired = self._desired_provider()
+        desired = dict(self._desired_provider())
+        active_profile = self._stored_active_profile()
+        pending_reference_fields = [
+            key for key in (
+                "mode", "gdes_w", "blo_w", "bup_w", "timeout_s",
+                "timeout_action")
+            if active_profile is not None and
+            active_profile.get(key) != desired.get(key)
+        ]
         original = self._original.get("original") if self._original else None
         state = self._state.get("state", STATE_MONITORING)
         supervised = self._is_supervised_session()
@@ -7281,6 +7565,14 @@ class AutonomousExecutionManager:
         regulation_confirmed = bool(
             optional_operation_readiness.get("regulation_confirmed"))
         restoration_failure = self._state.get("restoration_failure")
+        restoration_required = bool(
+            self._state.get("restoration_required"))
+        restoration_reserve = (
+            self._restoration_write_reserve()
+            if restoration_required else 0)
+        max_writes = int(self.execution_config.max_writes_per_boot)
+        normal_write_headroom = max(
+            0, max_writes - self._write_count_boot - restoration_reserve)
         return {
             "contract": "ems_controller_execution_v1",
             "enabled": bool(self.execution_config.enabled),
@@ -7313,6 +7605,10 @@ class AutonomousExecutionManager:
             "state_label": STATE_LABELS.get(state, state),
             "reason": self._state.get("reason"),
             "desired": dict(desired),
+            "active_profile": (
+                dict(active_profile) if active_profile is not None else None),
+            "pending_reference_change": bool(pending_reference_fields),
+            "pending_reference_change_fields": pending_reference_fields,
             "shadow_monitoring": current_state in (
                 STATE_MONITORING, STATE_PAUSED, STATE_MANUAL_OWNERSHIP),
             # EMS-04: truthful active flag.  Transitional/restoring states are
@@ -7379,8 +7675,7 @@ class AutonomousExecutionManager:
                 "original": dict(original) if isinstance(original, dict) else None,
                 "error": self._original_error,
             },
-            "restoration_required": bool(
-                self._state.get("restoration_required")),
+            "restoration_required": restoration_required,
             "restoration_verified": bool(
                 self._state.get("restoration_verified")),
             "last_restoration_verified_at": self._state.get(
@@ -7391,12 +7686,17 @@ class AutonomousExecutionManager:
             "last_verified_at": self._last_verified_at,
             "last_preflight_blockers": list(
                 self._state.get("last_preflight_blockers") or []),
-            "restoration_write_reserve": (
-                self._restoration_write_reserve() if self._state.get("restoration_required") else 0),
+            "restoration_write_reserve": restoration_reserve,
             "write_count_boot": self._write_count_boot,
-            "max_writes_per_boot": self.execution_config.max_writes_per_boot,
+            "max_writes_per_boot": max_writes,
+            "normal_write_headroom": normal_write_headroom,
             "write_cooldown_s": self.execution_config.write_cooldown_s,
             "restart_recovery_writes": self._restart_write_count,
+            "restart_recovery_writes_note": (
+                "Current code increments this counter only for actual physical "
+                "recovery writes; historical persisted values may include "
+                "pre-Phase-8.7 zero-write recovery increments and are not reset "
+                "automatically"),
             "bms_alarm_bit28_policy": (
                 "block_permanent_unattended_execution_until_resolved; "
                 "supervised commissioning uses shared temperature/current/"

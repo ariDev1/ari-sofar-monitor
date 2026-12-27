@@ -202,6 +202,7 @@ function actionAvailability(execution, action) {
     already_active_or_recovery_required: "Not available in the current state",
     preflight_blocked: "Preflight conditions are not met",
     not_active: "EMS is not active",
+    no_pending_reference_change: "Stored reference already matches the active applied profile",
     restoration_not_available: "No captured restoration obligation is available",
     no_unresolved_write: "No unresolved write requires reconciliation",
   };
@@ -465,7 +466,18 @@ function renderEditor(container, {staleControls = false} = {}) {
     "Mode 3, timeout 0 and action 0 are fixed by the Fixed Passive profile. " +
     (staleControls
       ? "Stored-reference editing/save is disabled until a fresh authoritative status is published."
-      : "Validated edits persist the controller's stored reference; editing does not itself write inverter registers.")));
+      : state.dirty
+        ? "Unsaved edits — not persisted yet. Save desired reference to store them; " +
+          "then use Activate reference to apply them while autonomous regulation is active."
+        : "Validated edits persist the controller's stored reference; editing does not itself write inverter registers. " +
+          "A saved change is pending until explicit Activate reference.")));
+  for (const [key, input] of Object.entries(inputs)) {
+    if (input.disabled) {
+      input.title = key === "mode"
+        ? "Unsupported here: Fixed Passive profile fixes mode 3"
+        : "Unsupported here: Fixed Passive profile fixes timeout/action 0/0";
+    }
+  }
   const actions = el("div", {className: "ems-config-actions"});
   const save = el("button", {type: "submit", className: "ems-primary",
     title: staleControls
@@ -500,10 +512,26 @@ async function saveConfiguration(inputs) {
     return;
   }
   const payload = {};
+  const bounds = state.configuration?.configuration?.editable_bounds || DEFAULT_BOUNDS;
   for (const key of ["mode", "gdes_w", "blo_w", "bup_w", "timeout_s", "timeout_action"]) {
-    const value = Number(inputs[key].value);
+    const raw = String(inputs[key].value ?? "").trim();
+    if (raw === "" || !/^[+-]?\d+$/.test(raw)) {
+      state.error = `${inputs[key].name}: integer value required`;
+      state.message = "";
+      render();
+      return;
+    }
+    const value = Number(raw);
     if (!Number.isInteger(value)) {
       state.error = `${inputs[key].name}: integer value required`;
+      state.message = "";
+      render();
+      return;
+    }
+    if (bounds[key] && (value < Number(bounds[key].min) ||
+        value > Number(bounds[key].max))) {
+      state.error = `${inputs[key].name} must be within ` +
+        `${bounds[key].min}..${bounds[key].max} ${bounds[key].unit || ""}`.trim();
       state.message = "";
       render();
       return;
@@ -528,8 +556,12 @@ async function saveConfiguration(inputs) {
     state.configuration = {configuration: result.configuration};
     state.dirty = false;
     state.editing = false;
+    const comparison = result.configuration.comparison_status || "updated";
     state.message = `Stored reference saved and verified · ${fmtTime(result.readback.read_back_at)} · ` +
-      `${result.configuration.comparison_status || "updated"}`;
+      `${comparison}` +
+      (comparison === "differs" && state.status?.online
+        ? " · pending Activate reference to apply to the inverter"
+        : "");
     await refreshStatus();
   } catch (error) {
     state.error = `Configuration save failed: ${error.message}`;
@@ -814,6 +846,20 @@ function renderPanel() {
     className: "ems-compact-line",
     id: "ems-ownership-summary",
   }, ownershipInfo.text));
+  const executionAuth = execution.authorization || {};
+  host.append(el("div", {
+    className: "ems-compact-line",
+    id: "ems-execution-budget",
+  }, `Execution permissions: writes ${fmtValue(execution.write_count_boot)}/` +
+    `${fmtValue(execution.max_writes_per_boot)} · normal headroom ` +
+    `${fmtValue(execution.normal_write_headroom)} · restore reserve ` +
+    `${fmtValue(execution.restoration_write_reserve)} · restoration obligation ` +
+    `${execution.restoration_required ? "required" : "none"} · auth ` +
+    `${executionAuth.valid ? "valid" : "invalid"}` +
+    (executionAuth.max_commands !== undefined && executionAuth.max_commands !== null
+      ? ` (${executionAuth.max_commands} commands)` : "") +
+    (executionAuth.expires_at
+      ? ` · expires ${fmtTime(executionAuth.expires_at)}` : "")));
   const previousAttempt = executionInfo.previousAttempt;
   if (previousAttempt && (previousAttempt.attempt_id || previousAttempt.state)) {
     host.append(el("p", {
@@ -1023,6 +1069,55 @@ function renderPanel() {
       controller.configuration.differences.map(
         d => `${d.field} ${d.actual} → ${d.desired}`).join(", ")));
   }
+  const activeProfile = execution.active_profile || null;
+  const referenceFields = [
+    "mode", "gdes_w", "blo_w", "bup_w", "timeout_s", "timeout_action",
+  ];
+  const pendingReferenceFields = Array.isArray(
+    execution.pending_reference_change_fields)
+    ? execution.pending_reference_change_fields
+    : activeProfile
+      ? referenceFields.filter(key => activeProfile[key] !== desired[key])
+      : [];
+  const pendingReference = Boolean(execution.pending_reference_change) ||
+    pendingReferenceFields.length > 0;
+  if (activeProfile || pendingReference) {
+    const referenceText = pendingReference
+      ? `Pending reference change: stored desired differs from active applied ` +
+        `profile (${pendingReferenceFields.join(", ") || "values"}). ` +
+        `Activate reference applies it through fresh preflight, write budget ` +
+        `and restoration reserve.`
+      : "Active applied reference matches the stored desired reference.";
+    settings.append(el("p", {
+      className: pendingReference
+        ? "ems-inline-warning" : "ems-compact-line",
+      id: "ems-reference-status",
+    }, referenceText));
+    if (pendingReference) {
+      const availability = actionAvailability(execution, "activate-reference");
+      const activate = el("button", {
+        type: "button", className: "ems-primary", id: "ems-activate-reference",
+        title: availability.available
+          ? "Explicitly activate the stored desired reference while autonomous regulation is active; fresh preflight, change-only write and restoration reserve remain enforced"
+          : availability.reason,
+        disabled: (!availability.available || staleControls || state.actionBusy)
+          ? "disabled" : undefined,
+        "aria-disabled": String(!availability.available ||
+          staleControls || state.actionBusy),
+      }, state.actionBusy ? "Activating…" : "Activate reference");
+      activate.addEventListener("click", () => {
+        const target = desired;
+        runExecutionAction("activate-reference", "Activate reference", {
+          confirmText: `Activate stored reference (Mode ${target.mode}, ` +
+            `Gdes ${target.gdes_w} W, Blo ${target.blo_w} W, Bup ` +
+            `${target.bup_w} W)? The controller runs fresh preflight and ` +
+            `change-only writes while preserving the restoration obligation ` +
+            `and reserve.`,
+        }).catch(console.error);
+      });
+      settings.append(activate);
+    }
+  }
   host.append(settings);
 
   if (state.error) host.append(el("p", {className: "ems-banner danger"}, state.error));
@@ -1070,7 +1165,16 @@ function renderPanel() {
       `Execution: ${executionInfo.label}${executionInfo.historicalOnly
         ? ` (persisted historical state ${executionInfo.historicalState}: ${executionInfo.historicalReason || "historical"})`
         : ""} · restoration obligation ${execution.restoration_required ? "preserved" : "none"} · ` +
-        `writes this boot ${execution.write_count_boot ?? 0}/${execution.max_writes_per_boot ?? "—"}`,
+        `writes this boot ${execution.write_count_boot ?? 0}/${execution.max_writes_per_boot ?? "—"}` +
+        ` · normal headroom ${execution.normal_write_headroom ?? "—"}` +
+        ` · restore reserve ${execution.restoration_write_reserve ?? "—"}`,
+      `Active applied reference: ${activeProfile
+        ? `Mode ${activeProfile.mode} / Gdes ${activeProfile.gdes_w} W / Blo ${activeProfile.blo_w} W / Bup ${activeProfile.bup_w} W`
+        : "unavailable (not active or legacy controller)"} · pending reference ` +
+        `${pendingReference ? `yes (${pendingReferenceFields.join(", ")})` : "no"}`,
+      `Restart recovery writes (persisted): ${execution.restart_recovery_writes ?? 0}` +
+        (execution.restart_recovery_writes_note
+          ? ` · ${execution.restart_recovery_writes_note}` : ""),
       `Autonomous control ownership: ${execution.ownership?.held
         ? `held · mode ${execution.ownership?.mode || "—"} · owner ${execution.ownership?.owner_id || "—"} · gateway lease ${execution.ownership?.gateway_lease?.lease_id || "—"}`
         : "released/not held"} · manual control ${ownershipInfo.mode === "manual" ? "active" : "inactive"}`,

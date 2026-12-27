@@ -32,6 +32,13 @@ The Phase 4B panel is deliberately compact (no default scrolling target at
   gates. The execution badge and hero line distinguish monitoring, active
   regulation, paused, manual ownership and recovery/fault states separately
   from the stored-reference comparison;
+* a visible execution-permissions line distinguishing writes used/limit,
+  normal headroom, restoration reserve/obligation and authorization
+  validity/limit/expiry; stored desired versus active applied profile is
+  explicit, and a saved differing reference is pending until **Activate
+  reference** (change-only fresh-preflight action, subject to the same budget,
+  authorization and restoration reserve; refused before write when headroom is
+  insufficient);
 * collapsible `Local acquisition details`, technical/communication/rollback
   details, stored-reference editor and human-readable recent events.
 
@@ -103,11 +110,20 @@ reads and the separate configuration token for writes. Editable fields are
 with `blo_w <= bup_w`; `mode=3`, `timeout_s=0`, `timeout_action=0` are fixed
 by the Fixed Passive profile. Valid writes are persisted atomically owner-only
 in `desired.json` under the controller state directory and immediately become
-the shadow comparison reference. Every write returns configuration readback
-with verification/ digest/timestamp and recomputed differences; controller
-restart reloads the persisted reference. **No inverter write, correction or
-command capability exists.** Invalid fields/bounds/order are rejected without
-changing persisted values.
+the stored desired reference. Every write returns configuration readback with
+verification/ digest/timestamp and recomputed differences; controller restart
+reloads the persisted reference. Saving the reference alone sends no inverter
+write or automatic correction. While permanent autonomous regulation is active,
+supervision compares actual readings against the last explicitly activated
+`active_profile`; a saved differing reference is pending and does not cause an
+external-change yield. Explicit `POST /v1/actions/activate-reference` applies
+the stored reference through fresh preflight, ownership validation,
+change-only writes, immediate/fresh readback and the same per-boot/
+authorization budget and guaranteed restoration reserve, and preserves the
+captured original obligation. A changed reference that would consume the
+reserve is refused before dispatch with
+`write_budget_reserved_for_restoration`. Invalid fields/bounds/order are
+rejected without changing persisted values.
 
 ## Verified manual settings transfer to EMS
 
@@ -147,7 +163,16 @@ bounds. It remains shadow-reference-only.
 
 Manual Inverter Control remains a separate workspace, now available while ARI
 uses `shared_snapshot` if the device has exactly one configured enabled
-`remote_rtu` interface. Capability resolution reports the physical gateway
+`remote_rtu` interface. When EMS owns control, the operator status reports
+`manual_handover_required` and the workspace shows an explicit **Take over
+manual control** action (confirmation, ownership release, no physical write);
+authorization/session start is disabled with that exact reason until released.
+When manual ownership is active and no manual session is running, **Return to
+autonomous regulation** provides an explicit return through the controller's
+fresh-preflight Start path. Restore & finish remains the required session
+restoration; signed Passive Gdes/Blo numeric entry preserves intermediate
+negative-entry text and strict integer/bounds validation remains unchanged.
+See [Phase 9C operator workflow](engineering/phase9c-operator-workflow.md). Capability resolution reports the physical gateway
 channel from that interface while shared acquisition stays active; missing or
 ambiguous remote interfaces still fail closed with
 `no_active_control_transport`.

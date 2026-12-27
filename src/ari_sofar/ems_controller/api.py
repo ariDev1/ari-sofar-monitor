@@ -130,7 +130,8 @@ class _StatusHandler(BaseHTTPRequestHandler):
     def do_POST(self):  # noqa: N802
         parsed = urlparse(self.path)
         allowed_actions = {
-            "start": "start", "transfer-activate": "transfer-activate",
+            "start": "start", "activate-reference": "activate-reference",
+            "transfer-activate": "transfer-activate",
             "pause": "pause", "manual-control": "manual-control",
             "stop-restore": "stop-restore", "reconcile": "reconcile",
         }

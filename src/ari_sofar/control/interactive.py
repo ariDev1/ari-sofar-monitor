@@ -4720,12 +4720,14 @@ class InteractiveControlManager:
             budget: Mapping[str, Any],
             permission: Mapping[str, Any],
             restoration: Mapping[str, Any],
-            latest_command: Mapping[str, Any]) -> dict[str, Any]:
+            latest_command: Mapping[str, Any],
+            guard: Mapping[str, Any] | None = None) -> dict[str, Any]:
         forbidden = self._forbidden(device)
         experimental = budget.get("commands_available_for_experiments", 0)
         reserved = budget.get("commands_reserved_for_restoration", 0)
         latest_outcome = latest_command.get("outcome")
         latest_action = latest_command.get("action")
+        guard = guard if isinstance(guard, Mapping) else {}
 
         def payload(state, label, detail, tone):
             return {
@@ -4741,6 +4743,21 @@ class InteractiveControlManager:
                 "forbidden", "Control unavailable",
                 forbidden.get("reason") or
                 "Physical control is unavailable for this inverter.", "danger")
+        if guard.get("blocked"):
+            guard_reason = str(
+                guard.get("reason") or
+                "EMS handover required before manual control.")
+            if session is None:
+                return payload(
+                    "manual_handover_required", "Manual takeover required",
+                    guard_reason + " Then authorize and start a manual session.",
+                    "warning")
+            if not (restoration.get("required") and
+                    (restoration.get("restore_available") or
+                     restoration.get("renewal_available"))):
+                return payload(
+                    "active_blocked", "Manual takeover required",
+                    guard_reason, "warning")
         if session is None:
             if authorization is not None:
                 if authorization.purpose == "restore_only":
@@ -6352,11 +6369,11 @@ class InteractiveControlManager:
                     command_budget["total_remaining_capacity"],
                 "restoration_only": command_budget["restoration_only"],
             })
+        guard = manual_guard(self.runtime, device)
         command_permission = self._command_permission_payload(
             device, session, authorization, auth_error,
             budget=command_budget, restoration=restoration,
             capabilities=capabilities, now=now)
-        guard = manual_guard(self.runtime, device)
         if guard.get("blocked"):
             command_permission["apply"].update(
                 blocked=True, allowed_subject_to_preflight=False,
@@ -6365,7 +6382,8 @@ class InteractiveControlManager:
         operator_status = self._operator_status_payload(
             device, session, authorization, auth_error,
             budget=command_budget, permission=command_permission,
-            restoration=restoration, latest_command=latest_command)
+            restoration=restoration, latest_command=latest_command,
+            guard=guard)
         return {
             "contract": "manual_research_control_v1",
             "ems_guard": guard,
