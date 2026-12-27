@@ -46,6 +46,7 @@ from .plan import (
     BLOCK_SPECS, MASK_SPECS, decode_block, full_block_supported,
     mask_self_bits_set, mask_words_valid, supported_runs,
 )
+from .timestamp_integrity import outcome_timestamp_check
 from ..control.bms import evaluate_charging_eligibility
 from ..control.fault_coverage import build_fault_coverage_policy
 from ..control.firmware_semantics import (
@@ -2274,7 +2275,8 @@ class AutonomousExecutionManager:
             from .snapshot_client import LocalAcquisitionReadClient
             return LocalAcquisitionReadClient(
                 self.config.snapshot, clock=self.clock,
-                wall_clock=self.wall_clock)
+                wall_clock=self.wall_clock,
+                max_age_s=self.config.freshness_max_age_s)
         from .client import GatewayReadClient
         return GatewayReadClient(self.config.gateway)
 
@@ -2330,7 +2332,8 @@ class AutonomousExecutionManager:
         return self._read_client, self._writer
 
     def _read_single(self, address: int, quantity: int, *,
-                     read_client: Any | None = None):
+                     read_client: Any | None = None,
+                     max_age_s: float | None = None):
         from .client import ReadOutcome
         if read_client is not None:
             active_client = read_client
@@ -2348,14 +2351,61 @@ class AutonomousExecutionManager:
                 f"{type(exc).__name__}: {exc}",
                 retryable_communication_error=True)
         if isinstance(outcome, Mapping):
-            return ReadOutcome(
+            outcome = ReadOutcome(
                 bool(outcome.get("ok")), outcome.get("raw_words"),
                 outcome.get("category"), outcome.get("message"),
+                exception_code=outcome.get("exception_code"),
                 retryable_communication_error=bool(
                     outcome.get("retryable_communication_error")),
                 source=outcome.get("source"),
-                age_s=outcome.get("age_s"))
+                request_started_at=outcome.get("request_started_at"),
+                response_received_at=outcome.get("response_received_at"),
+                latency_ms=outcome.get("latency_ms"),
+                snapshot_sequence=outcome.get("snapshot_sequence"),
+                age_s=outcome.get("age_s"),
+                provenance=(dict(outcome["provenance"])
+                            if isinstance(outcome.get("provenance"), Mapping)
+                            else None))
+        if outcome.ok:
+            check = outcome_timestamp_check(
+                outcome, now=self.wall_clock(),
+                max_age_s=(self.config.freshness_max_age_s
+                           if max_age_s is None else max_age_s),
+                label="read response_received_at",
+                invalid_category="snapshot_invalid_response",
+                stale_category="snapshot_stale",
+                require_timestamp=False)
+            if check is not None and not check.ok:
+                return ReadOutcome(
+                    False, None,
+                    check.category or "snapshot_invalid_response",
+                    str(check.message or "read timestamp invalid"),
+                    retryable_communication_error=False,
+                    source=outcome.source,
+                    request_started_at=outcome.request_started_at,
+                    response_received_at=outcome.response_received_at,
+                    latency_ms=outcome.latency_ms,
+                    snapshot_sequence=outcome.snapshot_sequence,
+                    age_s=check.age_s,
+                    provenance=(dict(outcome.provenance)
+                                if outcome.provenance is not None else None))
         return outcome
+
+    @staticmethod
+    def _timestamp_failure_blocker(outcome: Any, name: str) -> str | None:
+        """Map timestamp-invalid read failures to explicit evidence blockers."""
+        category = str(getattr(outcome, "category", "") or "")
+        message = str(getattr(outcome, "message", "") or "")
+        timestamp_terms = (
+            "timestamp", "response_received_at", "request_started_at",
+            "generated_at", "max_age_s", "future")
+        if category == "snapshot_stale" and any(
+                term in message for term in timestamp_terms + ("age",)):
+            return f"stale_evidence:{name}"
+        if category in ("snapshot_invalid_response", "invalid_response") and \
+                any(term in message for term in timestamp_terms):
+            return f"invalid_evidence:{name}"
+        return None
 
     @staticmethod
     def _fault_mask_evidence(mask_words: Any) -> dict[str, Any] | None:
@@ -2401,13 +2451,17 @@ class AutonomousExecutionManager:
         # Masks first: fault blocks may require mask-supported sub-ranges.
         for name, address, count in REQUIRED_MASKS:
             outcome = self._read_single(
-                address, count, read_client=read_client)
+                address, count, read_client=read_client,
+                max_age_s=self.config.mask_max_age_s)
             if not outcome.ok:
                 category = str(outcome.category or "read_failed")
                 is_comm = bool(outcome.retryable_communication_error) or \
                     self._is_communication_read_error(category)
                 comm_failure = comm_failure or is_comm
+                timestamp_blocker = self._timestamp_failure_blocker(
+                    outcome, name)
                 blockers.append(
+                    timestamp_blocker or
                     f"{'communication_unavailable' if is_comm else 'mask_unavailable'}:{name}")
                 continue
             words = outcome.raw_words
@@ -2469,16 +2523,14 @@ class AutonomousExecutionManager:
                                 outcome.retryable_communication_error) or \
                                 self._is_communication_read_error(category)
                             comm_failure = comm_failure or is_comm
+                            timestamp_blocker = self._timestamp_failure_blocker(
+                                outcome, name)
                             blockers.append(
+                                timestamp_blocker or
                                 f"{'communication_unavailable' if is_comm else 'evidence_read_failed'}:{name}")
                             block_ok = False
                             if is_comm:
                                 break
-                            continue
-                        if outcome.age_s is not None and \
-                                outcome.age_s > self.config.freshness_max_age_s:
-                            blockers.append(f"stale_evidence:{name}")
-                            block_ok = False
                             continue
                         words = outcome.raw_words
                         if not isinstance(words, list) or \
@@ -2535,12 +2587,11 @@ class AutonomousExecutionManager:
                 is_comm = bool(outcome.retryable_communication_error) or \
                     self._is_communication_read_error(category)
                 comm_failure = comm_failure or is_comm
+                timestamp_blocker = self._timestamp_failure_blocker(
+                    outcome, name)
                 blockers.append(
+                    timestamp_blocker or
                     f"{'communication_unavailable' if is_comm else 'evidence_read_failed'}:{name}")
-                continue
-            if outcome.age_s is not None and \
-                    outcome.age_s > self.config.freshness_max_age_s:
-                blockers.append(f"stale_evidence:{name}")
                 continue
             words = outcome.raw_words
             try:
@@ -5300,7 +5351,7 @@ class AutonomousExecutionManager:
             desired = self._current_desired()
             actual_op_state = snapshot.get("operating_state")
             last_op_state = self._last_verified_operating_state
-            if last_op_state is not None and \
+            if last_op_state is not None and actual_op_state is not None and \
                     actual_op_state != last_op_state:
                 self._state["state"] = STATE_RECOVERING
                 self._state["reason"] = "inverter_restart_or_state_transition_detected"

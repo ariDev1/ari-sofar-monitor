@@ -1,25 +1,20 @@
 """Read-only shadow controller adapter consuming local acquisition snapshots."""
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import time
 from typing import Any, Callable
 
 from .client import ReadOutcome
 from .config import SnapshotSourceConfig
+from .timestamp_integrity import (
+    check_evidence_timestamps, check_snapshot_generated_at, parse_timestamp,
+)
 from ..local_acquisition.client import SnapshotClient, SnapshotClientError
 
 
 def _parse_ts(value: str | None) -> datetime | None:
-    if not value:
-        return None
-    try:
-        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
-    except ValueError:
-        return None
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=timezone.utc)
-    return parsed.astimezone(timezone.utc)
+    return parse_timestamp(value)
 
 
 class SnapshotReadClient:
@@ -75,6 +70,16 @@ class SnapshotReadClient:
         if not isinstance(snapshot, dict):
             raise SnapshotClientError("snapshot must be an object",
                                       category="snapshot_invalid_response")
+        generated = check_snapshot_generated_at(
+            snapshot.get("generated_at"), now=self.wall_clock(),
+            invalid_category="snapshot_invalid_response")
+        if not generated.ok:
+            self._snapshot = None
+            self._fetched_mono = None
+            self.last_error = generated.message
+            raise SnapshotClientError(
+                str(generated.message),
+                category=generated.category or "snapshot_invalid_response")
         self._snapshot = snapshot
         self._fetched_mono = now
         self.last_error = None
@@ -176,26 +181,24 @@ class SnapshotReadClient:
                             if isinstance(result.get("provenance"), dict)
                             else None))
         response_at = result.get("response_received_at")
-        age_s = None
-        parsed = _parse_ts(response_at)
-        if parsed is not None:
-            now_wall = self.wall_clock()
-            if now_wall.tzinfo is None:
-                now_wall = now_wall.replace(tzinfo=timezone.utc)
-            age_s = max(0.0, (now_wall - parsed).total_seconds())
-        max_age = block.get("max_age_s")
-        if age_s is not None and isinstance(max_age, (int, float)) and \
-                age_s > max_age:
+        check = check_evidence_timestamps(
+            response_at, result.get("request_started_at"),
+            now=self.wall_clock(), max_age_s=block.get("max_age_s"),
+            label="on-demand read response_received_at",
+            invalid_category="invalid_response", stale_category="snapshot_stale",
+            reported_age_s=result.get("age_s"))
+        if not check.ok:
             return ReadOutcome(
-                False, None, "snapshot_stale",
-                f"on-demand read age {age_s:.3f}s exceeds {max_age}s",
-                retryable_communication_error=True,
+                False, None,
+                check.category or "invalid_response",
+                str(check.message or "on-demand read timestamp invalid"),
+                retryable_communication_error=bool(check.stale),
                 source="local_acquisition_on_demand",
                 request_started_at=result.get("request_started_at"),
                 response_received_at=response_at,
                 latency_ms=result.get("latency_ms"),
                 snapshot_sequence=result.get("snapshot_sequence"),
-                age_s=age_s,
+                age_s=check.age_s,
                 provenance=(dict(result["provenance"])
                             if isinstance(result.get("provenance"), dict)
                             else None))
@@ -205,7 +208,7 @@ class SnapshotReadClient:
             response_received_at=response_at,
             latency_ms=result.get("latency_ms"),
             snapshot_sequence=result.get("snapshot_sequence"),
-            age_s=age_s,
+            age_s=check.age_s,
             provenance=(dict(result["provenance"])
                         if isinstance(result.get("provenance"), dict)
                         else None))
@@ -236,7 +239,8 @@ class SnapshotReadClient:
             except SnapshotClientError as exc:
                 return ReadOutcome(
                     False, None, exc.category, str(exc)[:500],
-                    retryable_communication_error=True,
+                    retryable_communication_error=(
+                        exc.category in self.RETRYABLE_ON_DEMAND),
                     source="local_acquisition_snapshot")
             block, offset = self._find_block(snapshot, address, count)
             if block is None:
@@ -273,33 +277,46 @@ class SnapshotReadClient:
                     retryable_communication_error=False,
                     source="local_acquisition_snapshot",
                     snapshot_sequence=block.get("observed_sequence"))
-            response_at = _parse_ts(block.get("response_received_at"))
-            age_s = None
-            if response_at is not None:
-                now_wall = self.wall_clock()
-                if now_wall.tzinfo is None:
-                    now_wall = now_wall.replace(tzinfo=timezone.utc)
-                age_s = max(0.0, (now_wall - response_at).total_seconds())
-            max_age = block.get("max_age_s")
-            if age_s is not None and isinstance(max_age, (int, float)) and \
-                    age_s > max_age:
+            response_at = block.get("response_received_at")
+            check = check_evidence_timestamps(
+                response_at, block.get("request_started_at"),
+                now=self.wall_clock(), max_age_s=block.get("max_age_s"),
+                label="snapshot block response_received_at",
+                invalid_category="snapshot_invalid_response",
+                stale_category="snapshot_stale")
+            if not check.ok:
                 return ReadOutcome(
-                    False, None, "snapshot_stale",
-                    f"snapshot block age {age_s:.3f}s exceeds {max_age}s",
-                    retryable_communication_error=True,
+                    False, None,
+                    check.category or "snapshot_invalid_response",
+                    str(check.message or "snapshot block timestamp invalid"),
+                    retryable_communication_error=bool(check.stale),
                     source="local_acquisition_snapshot",
                     snapshot_sequence=block.get("observed_sequence"),
                     request_started_at=block.get("request_started_at"),
-                    response_received_at=block.get("response_received_at"),
+                    response_received_at=response_at,
                     latency_ms=block.get("latency_ms"),
-                    age_s=age_s, provenance=block.get("provenance"))
+                    age_s=check.age_s, provenance=block.get("provenance"))
+            generated = parse_timestamp(snapshot.get("generated_at"))
+            if generated is None or check.parsed is None or \
+                    check.parsed > generated + timedelta(seconds=1.0):
+                return ReadOutcome(
+                    False, None, "snapshot_invalid_response",
+                    "snapshot block response_received_at is inconsistent "
+                    "with snapshot generated_at",
+                    retryable_communication_error=False,
+                    source="local_acquisition_snapshot",
+                    snapshot_sequence=block.get("observed_sequence"),
+                    request_started_at=block.get("request_started_at"),
+                    response_received_at=response_at,
+                    latency_ms=block.get("latency_ms"),
+                    age_s=check.age_s, provenance=block.get("provenance"))
             return ReadOutcome(
                 True, list(raw[offset:offset + count]), source="local_acquisition_snapshot",
                 request_started_at=block.get("request_started_at"),
-                response_received_at=block.get("response_received_at"),
+                response_received_at=response_at,
                 latency_ms=block.get("latency_ms"),
                 snapshot_sequence=block.get("observed_sequence"),
-                age_s=age_s, provenance=block.get("provenance"))
+                age_s=check.age_s, provenance=block.get("provenance"))
 
     def close(self) -> None:
         self._closed = True
@@ -328,13 +345,18 @@ class LocalAcquisitionReadClient:
         "on_demand_failed", "snapshot_unavailable", "snapshot_stale",
     })
 
+    DEFAULT_MAX_AGE_S = 15.0
+
     def __init__(self, config: SnapshotSourceConfig, *,
                  client: Any | None = None,
                  clock: Callable[[], float] = time.monotonic,
-                 wall_clock: Callable[[], datetime] | None = None):
+                 wall_clock: Callable[[], datetime] | None = None,
+                 max_age_s: float | None = None):
         self.config = config
         self.clock = clock
         self.wall_clock = wall_clock or (lambda: datetime.now(timezone.utc))
+        self.max_age_s = (self.DEFAULT_MAX_AGE_S if max_age_s is None
+                          else max_age_s)
         self.client = client if client is not None else SnapshotClient(
             config.address, port=config.port, token_file=config.token_file,
             use_tls=config.use_tls, ca_file=config.ca_file,
@@ -342,13 +364,11 @@ class LocalAcquisitionReadClient:
         self._closed = False
 
     def _age_s(self, value: str | None) -> float | None:
-        parsed = _parse_ts(value)
-        if parsed is None:
-            return None
-        now = self.wall_clock()
-        if now.tzinfo is None:
-            now = now.replace(tzinfo=timezone.utc)
-        return max(0.0, (now.astimezone(timezone.utc) - parsed).total_seconds())
+        check = check_evidence_timestamps(
+            value, now=self.wall_clock(), max_age_s=self.max_age_s,
+            label="on-demand read response_received_at",
+            invalid_category="invalid_response")
+        return check.age_s if check.ok else None
 
     @staticmethod
     def _metadata(result: dict[str, Any], *, age_s: float | None = None
@@ -410,10 +430,24 @@ class LocalAcquisitionReadClient:
                 "on-demand read returned invalid raw words",
                 retryable_communication_error=True,
                 **self._metadata(result))
-        age_s = self._age_s(result.get("response_received_at"))
+        check = check_evidence_timestamps(
+            result.get("response_received_at"),
+            result.get("request_started_at"),
+            now=self.wall_clock(), max_age_s=self.max_age_s,
+            label="on-demand read response_received_at",
+            invalid_category="invalid_response",
+            stale_category="snapshot_stale",
+            reported_age_s=result.get("age_s"))
+        if not check.ok:
+            return ReadOutcome(
+                False, None,
+                check.category or "invalid_response",
+                str(check.message or "on-demand read timestamp invalid"),
+                retryable_communication_error=bool(check.stale),
+                **self._metadata(result, age_s=check.age_s))
         return ReadOutcome(
             True, list(raw),
-            **self._metadata(result, age_s=age_s))
+            **self._metadata(result, age_s=check.age_s))
 
     def close(self) -> None:
         if self._closed:

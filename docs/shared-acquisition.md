@@ -126,7 +126,12 @@ preflight, readback and continuous monitoring, the execution manager routes
 its read-only FC03 evidence through the local owner's authenticated on-demand
 proxy instead of issuing direct gateway reads that would collide with the
 continuously running local acquisition service; gateway access is used only
-for exact command ownership/writes. The monitor transport
+for exact command ownership/writes. Both snapshot and on-demand EMS reads fail
+closed on missing, malformed/timezone-naive, stale or future
+`response_received_at` timestamps (and partial-mask fallback applies the same
+check); downstream execution preflight/supervision independently revalidates
+the timestamp and age against its own clock before accepting evidence or
+issuing writes. The monitor transport
 `shared_snapshot` serves shared blocks from snapshots and routes missing
 diagnostic blocks through `POST /v1/read`, preserving existing decoding,
 SQLite raw-before-decode history, diagnostic capabilities and timestamps via

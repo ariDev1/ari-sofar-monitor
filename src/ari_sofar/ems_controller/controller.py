@@ -32,6 +32,7 @@ from .plan import (
     mask_words_valid, supported_runs,
 )
 from .state import STATE_SCHEMA, StateStore
+from .timestamp_integrity import outcome_timestamp_check
 from ..control.bms import (
     derive_battery_power_limit, evaluate_charging_eligibility,
 )
@@ -179,6 +180,37 @@ class ShadowController:
         except OSError:
             pass
 
+    def _validated_snapshot_outcome(
+            self, outcome: ReadOutcome, *, max_age_s: float) -> ReadOutcome:
+        if not outcome.ok:
+            return outcome
+        check = outcome_timestamp_check(
+            outcome, now=self.wall_clock(), max_age_s=max_age_s,
+            label="read response_received_at",
+            invalid_category="snapshot_invalid_response",
+            stale_category="snapshot_stale",
+            require_timestamp=self.config.source == "snapshot")
+        if check is None:
+            return outcome
+        if not check.ok and not check.stale:
+            return ReadOutcome(
+                False, None,
+                check.category or "snapshot_invalid_response",
+                str(check.message or "timestamp invalid"),
+                retryable_communication_error=False,
+                source=outcome.source,
+                request_started_at=outcome.request_started_at,
+                response_received_at=outcome.response_received_at,
+                latency_ms=outcome.latency_ms,
+                snapshot_sequence=outcome.snapshot_sequence,
+                age_s=check.age_s,
+                provenance=(dict(outcome.provenance)
+                            if outcome.provenance is not None else None))
+        # A stale-but-parseable timestamp is retained as success evidence with
+        # its computed age so the existing block freshness layer records
+        # last_known/stale and emits the historical "<block>_stale" blocker.
+        return replace(outcome, age_s=check.age_s)
+
     @staticmethod
     def _outcome_observation(outcome: ReadOutcome, default_at: str,
                              default_mono: float) -> tuple[str, float]:
@@ -324,7 +356,9 @@ class ShadowController:
                 raw_by_address: dict[str, int] = {}
                 last_ok_outcome: ReadOutcome | None = None
                 for address, quantity in runs:
-                    outcome = self.client.read(address, quantity)
+                    outcome = self._validated_snapshot_outcome(
+                        self.client.read(address, quantity),
+                        max_age_s=self.config.freshness_max_age_s)
                     if not outcome.ok:
                         category = outcome.category or "read_failed"
                         self._record_block_failure(
@@ -360,7 +394,9 @@ class ShadowController:
                     supported_words=len(raw_by_address),
                     outcome=last_ok_outcome)
                 return False, False, errors
-        outcome = self.client.read(spec.address, spec.count)
+        outcome = self._validated_snapshot_outcome(
+            self.client.read(spec.address, spec.count),
+            max_age_s=self.config.freshness_max_age_s)
         if not outcome.ok:
             category = outcome.category or "read_failed"
             self._record_block_failure(
@@ -408,7 +444,9 @@ class ShadowController:
                      self.config.mask_refresh_s))
                 if not due:
                     continue
-                outcome = self.client.read(spec.address, spec.count)
+                outcome = self._validated_snapshot_outcome(
+                    self.client.read(spec.address, spec.count),
+                    max_age_s=self.config.mask_max_age_s)
                 self._record_mask_attempt(name, outcome, now_dt, now_mono)
                 if not outcome.ok:
                     comm_error = comm_error or outcome.retryable_communication_error

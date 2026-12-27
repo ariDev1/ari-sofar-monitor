@@ -141,7 +141,18 @@ Key fields of `ems_controller_execution_v1`:
    path.
 7. **Viewer independence:** none of the readiness contract depends on a
    Workstation/Viewer being online.
-8. **Timeout/action 0/0:** unchanged; Passive timeout/action is never written.
+8. **Timestamp integrity (Phase 8.5A):** snapshot blocks, partial-mask
+   on-demand fallback responses and direct on-demand responses require a
+   timezone-qualified `response_received_at` that is non-future and within
+   `max_age_s`; snapshot `generated_at` must be valid/non-future and optional
+   `request_started_at` must not be malformed, future or after the response.
+   Missing, malformed, timezone-naive, stale, future or inconsistent-age
+   evidence fails closed at the read client and again at downstream
+   preflight/supervision with explicit `invalid_evidence`/`stale_evidence`
+   blockers; no write is transmitted and any existing restoration obligation
+   is preserved. Direct legacy gateway FC03 reads remain separate from this
+   snapshot/on-demand timestamp contract.
+9. **Timeout/action 0/0:** unchanged; Passive timeout/action is never written.
    Loss of software supervision may leave the inverter at previously applied
    physical settings because no firmware fallback is assumed. Independent
    electrical shutdown remains the out-of-band safety backstop.

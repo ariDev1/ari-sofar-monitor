@@ -1370,7 +1370,8 @@ class LocalAcquisitionOwner:
                             post = _read_block(
                                 self._device, self.transport,
                                 "pcu_selector_verify",
-                                selector_spec.address, selector_spec.count)
+                                selector_spec.address, selector_spec.count,
+                                wall_clock=self.wall_clock)
                         except Exception as exc:
                             at = _utc(self.wall_clock)
                             post = BlockResult(
@@ -1595,7 +1596,8 @@ class LocalAcquisitionOwner:
         started_clock = self.clock()
         try:
             result = _read_block(self._device, self.transport, spec.name,
-                                 spec.address, spec.count)
+                                 spec.address, spec.count,
+                                 wall_clock=self.wall_clock)
         except Exception as exc:  # coordination/transport failure
             at = _utc(self.wall_clock)
             result = BlockResult(
@@ -2650,7 +2652,8 @@ class LocalAcquisitionOwner:
                     block = _read_block(
                         self._device, self.transport,
                         f"pcu_dual_{action['name']}",
-                        int(action["address"]), int(action["quantity"]))
+                        int(action["address"]), int(action["quantity"]),
+                        wall_clock=self.wall_clock)
                     read_response_at = _utc(self.wall_clock)
                     result = {
                         "outcome": block.outcome,
@@ -3334,7 +3337,8 @@ class LocalAcquisitionOwner:
             self._gateway_busy = True
         try:
             result = _read_block(
-                self._device, self.transport, name, int(address), int(quantity))
+                self._device, self.transport, name, int(address), int(quantity),
+                wall_clock=self.wall_clock)
         except Exception as exc:
             at = _utc(self.wall_clock)
             result = BlockResult(
@@ -3376,7 +3380,8 @@ class LocalAcquisitionOwner:
             if action["operation"] == "fc03_read":
                 result = _read_block(
                     self._device, self.transport, action["name"],
-                    action["address"], action["quantity"])
+                    action["address"], action["quantity"],
+                    wall_clock=self.wall_clock)
             else:
                 selector_writer = getattr(tx, "write_selector", None)
                 if callable(selector_writer):
@@ -3834,7 +3839,8 @@ class LocalAcquisitionOwner:
         start_mono = self.clock()
         try:
             result = _read_block(self._device, self.transport, name,
-                                 pending.address, pending.quantity)
+                                 pending.address, pending.quantity,
+                                 wall_clock=self.wall_clock)
         except Exception as exc:
             at = _utc(self.wall_clock)
             result = BlockResult(

@@ -238,11 +238,19 @@ def _transport_snapshot_provenance(transport, address, count,
     )
 
 
-def _read_block(device, transport, name, address, count):
+def _read_block(device, transport, name, address, count, *,
+                wall_clock=None):
     """Read one reviewed FC03 block, returning BlockResult or None when paused."""
+    def _now() -> datetime:
+        value = (wall_clock() if wall_clock is not None
+                 else datetime.now(timezone.utc))
+        if value.tzinfo is None:
+            value = value.replace(tzinfo=timezone.utc)
+        return value.astimezone(timezone.utc)
+
     try:
         with _serialized_channel(device):
-            request_at = datetime.now(timezone.utc)
+            request_at = _now()
             monotonic_start = time.monotonic()
             try:
                 raw = tuple(transport.read_holding_registers(address, count))
@@ -250,7 +258,7 @@ def _read_block(device, transport, name, address, count):
                 return None
             except Exception as exc:
                 category = classify_transport_exception(exc)
-                observation_at = datetime.now(timezone.utc)
+                observation_at = _now()
                 latency = (time.monotonic() - monotonic_start) * 1000
                 return BlockResult(
                     name, address, count, request_at, observation_at, latency,
@@ -258,7 +266,7 @@ def _read_block(device, transport, name, address, count):
                     transport_error_detail(exc),
                     error_category=category)
             else:
-                response_at = datetime.now(timezone.utc)
+                response_at = _now()
                 latency = (time.monotonic() - monotonic_start) * 1000
                 request_at, response_at, latency = _transport_snapshot_provenance(
                     transport, address, count, request_at, response_at, latency)

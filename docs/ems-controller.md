@@ -100,8 +100,20 @@ fresh capability mask, the snapshot reader may request only a range wholly
 contained in the block's declared `supported_addresses` through the existing
 authenticated local-acquisition on-demand endpoint (read-only, serialized by
 the sole local owner). Unsupported addresses remain unrequested, failures stay
-explicit, and no direct gateway/serial access is introduced. Consumers must gate controls on `status_publication.fresh` and
-on live action validation; `Stop & Restore` remains the explicit emergency
+explicit, and no direct gateway/serial access is introduced.
+Snapshot and on-demand evidence is accepted only when its timestamp is
+intact (Phase 8.5A): `response_received_at` must be present, timezone-qualified
+ISO-8601, not in the future, and within the applicable `max_age_s`; snapshot
+`generated_at` must also be valid, not in the future and consistent with the
+complete block response, and
+`request_started_at` when present must be valid and not after the response.
+Missing, malformed, timezone-naive, stale, future, missing/invalid `max_age_s`
+and inconsistent reported-age evidence fails closed for ordinary snapshot
+blocks, partial-mask on-demand fallback and direct on-demand reads. Downstream
+execution preflight/supervision independently revalidates the timestamp
+against its own clock and emits `invalid_evidence:<block>` or
+`stale_evidence:<block>` blockers without transmitting writes. Consumers must
+gate controls on `status_publication.fresh` and on live action validation; `Stop & Restore` remains the explicit emergency
 restoration path even when the displayed status is stale because the
 controller revalidates authorization, ownership and the captured restoration
 snapshot live. The status API uses loopback-only threaded HTTP handling so a
