@@ -102,10 +102,12 @@ Implementation note (Phase 8.7F acceptance-integrity fixes, AUD-22–AUD-24):
   the previous lease TTL; malformed, missing, expired or discontinuous leases
   fail closed under `ems_ownership`.
 - **Percentile estimator continuity (AUD-24):** bounded 1 ms histogram buckets
-  retain both count and sum and report the bucket mean instead of the bucket
-  upper edge. This removes the upward ceiling jump/discontinuity when the
-  tracker switches from exact retention to histogram evaluation while keeping
-  memory independent of observation duration.
+  retain both count and maximum sample value and report the selected bucket's
+  maximum. This is a conservative upper bound on the exact order statistic, so
+  it cannot produce false acceptance decisions at the 250 ms threshold, while
+  constant values round-trip exactly without a ceiling jump/discontinuity when
+  the tracker switches from exact retention to histogram evaluation. Memory
+  stays independent of observation duration.
 
 Focused synthetic regressions for these fixes are in
 `tests/test_phase8_7f_signed_net_energy.py`,
