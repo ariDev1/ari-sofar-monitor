@@ -156,10 +156,14 @@ Key fields of `ems_controller_execution_v1`:
 9. **Transient evidence degradation (Phase 8.6):** temporary capability-mask
    reacquisition and missing/stale communication evidence remain bounded
    recoverable degradation rather than an inverter transition or immediate
-   terminal fault. Preflight pins one coherent local-acquisition generation
-   across masks, blocks and partial-mask on-demand reads and rejects mixed
-   generations (`evidence_generation_incoherent`). Missing operating state is
-   never interpreted as an inverter transition. Degradation suspends writes,
+   terminal fault. Preflight pins one coherent local-acquisition snapshot
+   generation across snapshot-derived masks and blocks; explicit partial-mask
+   on-demand reads may complete in the same or a later acquisition cycle while
+   that snapshot session stays pinned, subject to the same timestamp/freshness
+   checks. Mixed snapshot generations, missing/unknown generations, or
+   on-demand evidence older than the pinned snapshot reject
+   (`evidence_generation_incoherent`). Missing operating state is never
+   interpreted as an inverter transition. Degradation suspends writes,
    reports `active_regulation=false`/`regulation_confirmed=false`, retains
    ownership, restoration obligations and write counters, and resumes
    automatically only after complete coherent fresh matching evidence.

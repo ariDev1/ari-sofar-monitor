@@ -2616,8 +2616,10 @@ class AutonomousExecutionManager:
         read_failure_categories: dict[str, list[str]] = {}
         masks: dict[str, list[int]] = {}
         fault_supported_read_words = 0
-        evidence_generations: set[int] = set()
-        evidence_generation_unknown = False
+        snapshot_generations: set[int] = set()
+        on_demand_generations: set[int] = set()
+        snapshot_generation_unknown = False
+        on_demand_generation_unknown = False
 
         def note_failure(name: str, category: str) -> None:
             categories = read_failure_categories.setdefault(name, [])
@@ -2625,14 +2627,22 @@ class AutonomousExecutionManager:
                 categories.append(category)
 
         def note_generation(outcome: Any) -> None:
-            nonlocal evidence_generation_unknown
+            nonlocal snapshot_generation_unknown
+            nonlocal on_demand_generation_unknown
             generation = getattr(outcome, "snapshot_generation", None)
-            if isinstance(generation, int) and not isinstance(generation, bool):
-                evidence_generations.add(generation)
-            elif getattr(outcome, "source", None) in (
-                    "local_acquisition_snapshot",
-                    "local_acquisition_on_demand"):
-                evidence_generation_unknown = True
+            source = getattr(outcome, "source", None)
+            known = isinstance(generation, int) and \
+                not isinstance(generation, bool)
+            if source == "local_acquisition_on_demand":
+                if known:
+                    on_demand_generations.add(generation)
+                else:
+                    on_demand_generation_unknown = True
+                return
+            if known:
+                snapshot_generations.add(generation)
+            elif source == "local_acquisition_snapshot":
+                snapshot_generation_unknown = True
 
         # Masks first: fault blocks may require mask-supported sub-ranges.
         for name, address, count in REQUIRED_MASKS:
@@ -2887,18 +2897,37 @@ class AutonomousExecutionManager:
                 "battery_discharge_current_limit_a": limits_dec.get(
                     "discharge_current_limit_a"),
             }
+        # Snapshot-backed masks/blocks must all belong to the single pinned
+        # snapshot generation.  Partial-mask on-demand reads are explicit
+        # fresh reads serialized by the local owner; they may legitimately
+        # complete in the same or a later owner cycle while the snapshot
+        # session remains pinned.  They still require a known generation that
+        # is not older than the pinned snapshot, and all timestamps/freshness
+        # checks above remain mandatory.
+        snapshot_generation = (
+            next(iter(snapshot_generations))
+            if len(snapshot_generations) == 1 else None)
+        snapshot_evidence_coherent = (
+            len(snapshot_generations) <= 1 and
+            not snapshot_generation_unknown)
+        on_demand_evidence_coherent = (
+            not on_demand_generation_unknown and
+            (not on_demand_generations or (
+                snapshot_generation is not None and
+                all(generation >= snapshot_generation
+                    for generation in on_demand_generations))))
         evidence_coherent = (
-            len(evidence_generations) <= 1 and
-            not evidence_generation_unknown)
+            snapshot_evidence_coherent and on_demand_evidence_coherent)
         if not evidence_coherent:
             blockers.append("evidence_generation_incoherent")
         snapshot = {
             "observed_at": _utc_iso(self.wall_clock),
             "evidence_coherent": evidence_coherent,
             "evidence_generation": (
-                next(iter(evidence_generations))
-                if len(evidence_generations) == 1 else None),
-            "evidence_generations": sorted(evidence_generations),
+                snapshot_generation if evidence_coherent else None),
+            "evidence_generations": sorted(snapshot_generations),
+            "snapshot_generation": snapshot_generation,
+            "on_demand_generations": sorted(on_demand_generations),
             "read_failure_categories": dict(read_failure_categories),
             "mode": mode_dec.get("mode"),
             "mode_raw": raw_blocks.get("energy_storage_mode"),

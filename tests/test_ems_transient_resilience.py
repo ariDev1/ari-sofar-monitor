@@ -682,7 +682,7 @@ def test_snapshot_reader_stable_session_pins_one_generation(tmp_path):
         adapter.close()
 
 
-def test_partial_on_demand_generation_mismatch_is_not_accepted(
+def test_partial_on_demand_later_generation_accepted_but_older_or_missing_rejected(
         tmp_path):
     name = "on-demand-generation"
     config = _snapshot_config(tmp_path, name)
@@ -713,19 +713,31 @@ def test_partial_on_demand_generation_mismatch_is_not_accepted(
         writes_before = len(gateway.write_attempts)
         owner_before = ownership.holder
 
-        # The on-demand response comes from the next acquisition generation
-        # than the pinned snapshot/masks: reject as incoherent degradation.
+        # A partial-mask on-demand read legitimately completes in the local
+        # owner's next acquisition cycle while the snapshot session stays
+        # pinned: this is fresh explicit evidence, not incoherence.
         source.on_demand_generation_offset = 1
         clock.advance(1.0)
-        mixed = controller.execution.supervise()
-        assert mixed["state"] == STATE_COMMUNICATION_LOST
-        assert mixed["reason"] == "evidence_degraded"
-        assert mixed["active_regulation"] is False
-        assert mixed["regulation_confirmed"] is False
-        assert mixed["ownership"]["held"] is True
+        later = controller.execution.supervise()
+        assert later["state"] == STATE_ACTIVE, later
+        assert later["active_regulation"] is True
+        assert later["regulation_confirmed"] is True
+        assert later["last_preflight_blockers"] == []
+        assert len(gateway.write_attempts) == writes_before
+
+        # An older/reordered on-demand generation than the pinned snapshot is
+        # genuinely inconsistent and must fail closed as degradation.
+        source.on_demand_generation_offset = -1
+        clock.advance(1.0)
+        older = controller.execution.supervise()
+        assert older["state"] == STATE_COMMUNICATION_LOST
+        assert older["reason"] == "evidence_degraded"
+        assert older["active_regulation"] is False
+        assert older["regulation_confirmed"] is False
+        assert older["ownership"]["held"] is True
         assert ownership.holder == owner_before
         assert "evidence_generation_incoherent" in \
-            mixed["last_preflight_blockers"]
+            older["last_preflight_blockers"]
         assert len(gateway.write_attempts) == writes_before
         events = [event["event"] for event in controller.events(
             limit=200)["events"]]
@@ -761,6 +773,135 @@ def test_partial_on_demand_generation_mismatch_is_not_accepted(
         assert len(gateway.write_attempts) == writes_before
     finally:
         controller.close()
+
+
+
+def test_ari_partial_fault_mask_readiness_with_realistic_owner_timing(
+        tmp_path):
+    """Reproduce ARI 0x0405/18 partial-mask on-demand timing with both
+    components: the on-demand read legitimately completes in the local
+    owner's next acquisition cycle while the controller's snapshot session is
+    pinned."""
+    import threading
+    import time
+    from test_shared_acquisition import FakeReadTransport, _owner
+
+    owner_dir = tmp_path / "owner"
+    owner_dir.mkdir()
+    transport = FakeReadTransport()
+    # Actual ARI firmware mask: fault_words_1_18 supports 0x0405..0x0410 (12
+    # words) and leaves 0x0411..0x0416 unsupported.
+    transport.words[0x0400] = 16383
+    transport.words[0x0401] = 65473
+    transport.words[0x0402] = 1409
+    transport.words[0x0403] = 65535
+    owner, clock = _owner(
+        owner_dir, transport,
+        poll_interval_s=1.0, cycle_budget_s=0.90,
+        max_control_blocks_per_cycle=3,
+        state_interval_s=3.0, dc_bus_interval_s=3.0,
+        mode_interval_s=5.0, battery_limits_interval_s=5.0,
+        passive_fault_bms_interval_s=5.0,
+        mask_refresh_s=300.0, snapshot_max_age_s=3.0,
+        pcu_enabled=False)
+    for _ in range(15):
+        clock.advance(1.0)
+        owner.run_cycle()
+    snapshot = owner.snapshot()
+    mask = snapshot["blocks"]["realtime_sysinfo_mask"]["raw_words"]
+    assert mask == [16383, 65473, 1409, 65535]
+    partial = snapshot["blocks"]["fault_words_1_18"]
+    assert partial["outcome"] == "unsupported_by_mask"
+    assert partial["supported_addresses"] == list(range(0x0405, 0x0411))
+    assert partial["unsupported_addresses"] == list(range(0x0411, 0x0417))
+
+    class TimedOwnerSnapshotClient:
+        def __init__(self):
+            self.calls = []
+
+        def fetch_snapshot(self):
+            return owner.snapshot()
+
+        def request_read(self, address, quantity, *, timeout_s=4.0,
+                         request_id=None):
+            holder = {}
+
+            def worker():
+                holder["result"] = owner.request_read(
+                    address, quantity, timeout_s=timeout_s,
+                    request_id=request_id)
+
+            worker_thread = threading.Thread(target=worker, daemon=True)
+            worker_thread.start()
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline and not owner._pending:
+                time.sleep(0.001)
+            assert owner._pending, "on-demand read did not queue"
+            before_sequence = owner.sequence
+            # A real scheduled 1 s owner cycle runs while the controller waits
+            # for on-demand slack; the read then completes in the next cycle.
+            clock.advance(1.0)
+            owner.run_cycle()
+            after_sequence = owner.sequence
+            assert after_sequence == before_sequence + 1
+            assert owner.process_pending_read(
+                deadline_mono=clock.monotonic() + 10.0) is True
+            worker_thread.join(2.0)
+            assert not worker_thread.is_alive()
+            result = holder["result"]
+            self.calls.append({
+                "address": address, "quantity": quantity,
+                "snapshot_sequence_before": before_sequence,
+                "owner_sequence_after": after_sequence,
+                "result_snapshot_sequence": result.get("snapshot_sequence"),
+            })
+            return result
+
+        def close(self):
+            pass
+
+    name = "ari-12-18-timing"
+    config = _snapshot_config(tmp_path, name)
+    source = TimedOwnerSnapshotClient()
+    adapter = SnapshotReadClient(
+        config.snapshot, client=source, clock=clock.monotonic,
+        wall_clock=clock.wall)
+    gateway = FakeAutonomousGateway()
+    gateway.blocks.update({
+        0x1110: [3], 0x1184: [0, 0], 0x1187: [0, 0, 0, 100, 0, 400],
+        0x0404: [2], 0x0604: [4000, 26, 10, 7, 70, 99],
+        0x900E: [70, 4000, 0, 25, 70, 99, 0, 0],
+        0x9016: [0, 0], 0x900B: [10033], 0x0644: [266, 1333],
+    })
+    ownership = FakeOwnership()
+    controller = ShadowController(
+        config, client=adapter,
+        execution_reader=gateway, execution_writer=gateway,
+        execution_ownership=ownership,
+        execution_transaction_reader=gateway,
+        clock=clock.monotonic, wall_clock=clock.wall)
+    try:
+        readiness = controller.execution.status()["start_readiness"]
+        assert source.calls, "partial fault block did not use on-demand fallback"
+        first = source.calls[0]
+        assert (first["address"], first["quantity"]) == (0x0405, 12)
+        assert first["result_snapshot_sequence"] == \
+            first["owner_sequence_after"] > first["snapshot_sequence_before"]
+        assert readiness["ready"] is True, readiness
+        assert readiness["blockers"] == []
+
+        # Normal change-only start of the matching profile must also pass the
+        # real partial-mask preflight and perform zero physical writes.
+        started = controller.start_ems()
+        assert started["request_status"] == "success", started
+        assert started["physical_transmission"] is False
+        assert controller.execution_status()["state"] == STATE_ACTIVE
+        assert controller.execution_status()["active_regulation"] is True
+        assert len(gateway.write_attempts) == 0
+        assert len(source.calls) >= 2
+    finally:
+        controller.close()
+        owner.close()
 
 
 def test_genuine_safety_and_configuration_failures_remain_terminal_faults(

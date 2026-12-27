@@ -119,8 +119,14 @@ example a local-owner snapshot with `capability_unknown` blocks during
 conservative mask revalidation or a short serial timeout/quarantine) are
 treated as **bounded recoverable degradation**, not an inverter transition or
 an immediate terminal fault. A preflight evaluation pins one coherent
-acquisition generation for all mask/block/on-demand reads and rejects mixed
-generations with `evidence_generation_incoherent`. Missing operating state is
+snapshot generation for all snapshot-derived mask/block reads. Explicit
+partial-mask on-demand reads are serialized fresh reads by the local owner;
+they may legitimately complete in the same or a later owner cycle
+(`snapshot_sequence` at or after the pinned snapshot generation) while the
+snapshot session remains pinned, with the same timestamp/freshness checks
+still enforced. Mixed snapshot generations, unknown/missing generations, or
+an on-demand generation older than the pinned snapshot are rejected with
+`evidence_generation_incoherent`. Missing operating state is
 never compared as an inverter state transition. During degradation the
 controller enters `communication_lost` with writes suspended and
 `active_regulation=false`/`regulation_confirmed=false`, retains ownership,
