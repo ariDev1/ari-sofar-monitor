@@ -89,6 +89,7 @@ SUMMARY_BMS_NULL_PROVENANCE_AMBIGUOUS = BMS_SCALING_PROVENANCE_AMBIGUOUS_GLOBAL
 ENERGY_SUMMARY_INTEGRATION_BASIS = (
     "exact_piecewise_linear_directional_summary_with_sample_interval_bounds")
 NORMAL_ENERGY_MAX_GAP_S = 5.0
+_MAX_FINALIZED_FRAME_TOMBSTONES = 1024
 
 _CHANNEL_BLOCK = {
     field[0]: (block_name, field[4])
@@ -595,22 +596,77 @@ def load_energy_checkpoint(path: str | Path, device_id: str) -> tuple[dict[str, 
         counters = data.get("counters")
         bucket = data.get("bucket")
         pcu_stats = data.get("pcu_bucket_stats")
+        pcu_observed = data.get("pcu_bucket_observed")
+        pcu_finalized = data.get("pcu_bucket_finalized")
         markers = data.get("restart_markers")
         last_sequence = data.get("last_sequence")
         last_blocks = data.get("last_block_observations")
+        open_buckets = data.get("open_buckets")
+        channel_last_seen = data.get("channel_last_seen_at")
+        channel_absent_after = data.get("channel_absent_after")
         structure_ok = bool(
             _checkpoint_counter_payload_valid(counters) and
             _checkpoint_bucket_payload_valid(bucket) and
+            (open_buckets is None or isinstance(open_buckets, Mapping)) and
+            (channel_last_seen is None or
+             isinstance(channel_last_seen, Mapping)) and
+            (channel_absent_after is None or
+             isinstance(channel_absent_after, Mapping)) and
             (pcu_stats is None or isinstance(pcu_stats, Mapping)) and
+            (pcu_observed is None or isinstance(pcu_observed, Mapping)) and
+            (pcu_finalized is None or isinstance(pcu_finalized, Mapping)) and
             (markers is None or isinstance(markers, Mapping)) and
             (last_blocks is None or isinstance(last_blocks, Mapping)) and
             (last_sequence is None or (
                 isinstance(last_sequence, int) and
                 not isinstance(last_sequence, bool))))
+        def _minute_aligned_ts(value: Any) -> bool:
+            parsed = _maybe_ts(value)
+            return (parsed is not None and parsed.second == 0 and
+                    parsed.microsecond == 0)
+        if structure_ok and isinstance(open_buckets, Mapping):
+            for minute_key, entry in open_buckets.items():
+                if not isinstance(minute_key, str) or \
+                        not _minute_aligned_ts(minute_key) or \
+                        not isinstance(entry, Mapping):
+                    structure_ok = False
+                    break
+                if not _checkpoint_bucket_payload_valid({
+                        "bucket_start": minute_key,
+                        "bucket_stats": entry.get("bucket_stats")}):
+                    structure_ok = False
+                    break
+                finalized = entry.get("finalized")
+                if finalized is not None and (
+                        not isinstance(finalized, list) or
+                        any(not isinstance(name, str) or not name
+                            for name in finalized)):
+                    structure_ok = False
+                    break
+                for key in ("bucket_observed", "bucket_failed"):
+                    if key in entry and not isinstance(entry.get(key), bool):
+                        structure_ok = False
+                        break
+                if not structure_ok:
+                    break
+        if structure_ok and isinstance(channel_last_seen, Mapping):
+            for name, value in channel_last_seen.items():
+                if not isinstance(name, str) or not name or \
+                        not isinstance(value, str) or \
+                        _maybe_ts(value) is None:
+                    structure_ok = False
+                    break
+        if structure_ok and isinstance(channel_absent_after, Mapping):
+            for name, value in channel_absent_after.items():
+                if not isinstance(name, str) or not name or \
+                        not isinstance(value, str) or \
+                        _maybe_ts(value) is None:
+                    structure_ok = False
+                    break
         if structure_ok and isinstance(pcu_stats, Mapping):
             for minute_key, stats in pcu_stats.items():
                 if not isinstance(minute_key, str) or \
-                        _maybe_ts(minute_key) is None or \
+                        not _minute_aligned_ts(minute_key) or \
                         not isinstance(stats, Mapping):
                     structure_ok = False
                     break
@@ -619,6 +675,22 @@ def load_energy_checkpoint(path: str | Path, device_id: str) -> tuple[dict[str, 
                         structure_ok = False
                         break
                 if not structure_ok:
+                    break
+        if structure_ok and isinstance(pcu_observed, Mapping):
+            for minute_key, observed in pcu_observed.items():
+                if not isinstance(minute_key, str) or \
+                        not _minute_aligned_ts(minute_key) or \
+                        not isinstance(observed, bool):
+                    structure_ok = False
+                    break
+        if structure_ok and isinstance(pcu_finalized, Mapping):
+            for minute_key, channel_list in pcu_finalized.items():
+                if not isinstance(minute_key, str) or \
+                        not _minute_aligned_ts(minute_key) or \
+                        not isinstance(channel_list, list) or \
+                        any(not isinstance(name, str) or not name
+                            for name in channel_list):
+                    structure_ok = False
                     break
         if structure_ok and isinstance(markers, Mapping):
             for name, value in markers.items():
@@ -695,6 +767,19 @@ class EnergyIntegrator:
         self.bucket_stats: dict[str, dict[str, Any]] = {}
         self.bucket_failed = False
         self.bucket_observed = False
+        # Active/open minute frames keyed by exact minute start. Each frame
+        # holds per-channel stats and is finalized per channel only after a
+        # physical capture timestamp brackets the minute boundary; delayed
+        # publication timestamps therefore never prematurely seal a minute.
+        self._open_buckets: dict[datetime, dict[str, Any]] = {}
+        self._channel_last_seen_at: dict[str, datetime] = {}
+        # Snapshot time at which an in-context snapshot omitted a channel's
+        # source block (explicit missing evidence). Bounds open frames for a
+        # block that disappears permanently without treating cached
+        # republication as absence.
+        self._channel_absent_after: dict[str, datetime] = {}
+        self._finalized_channels: dict[datetime, set[str]] = {}
+        self._pending_channel_adjustments: dict[str, dict[str, Any]] = {}
         self._pcu_bucket_stats: dict[datetime, dict[str, dict[str, Any]]] = {}
         self._pcu_bucket_observed: dict[datetime, bool] = {}
         self._pcu_bucket_finalized: dict[datetime, set[str]] = {}
@@ -757,20 +842,66 @@ class EnergyIntegrator:
         if previous is not None and (
                 recovery_status == "loaded_v2" or
                 previous_schema == ENERGY_CHECKPOINT_SCHEMA_V2):
-            bucket = previous.get("bucket")
-            if isinstance(bucket, Mapping):
-                bucket_start = _maybe_ts(bucket.get("bucket_start"))
-                if bucket_start is not None:
-                    self.bucket_start = bucket_start
-                    raw_stats = bucket.get("bucket_stats")
-                    if isinstance(raw_stats, Mapping):
-                        self.bucket_stats = {
+            raw_open = previous.get("open_buckets")
+            if isinstance(raw_open, Mapping):
+                for minute_key, entry in raw_open.items():
+                    minute = _maybe_ts(minute_key)
+                    if minute is None or not isinstance(entry, Mapping):
+                        continue
+                    raw_stats = entry.get("bucket_stats")
+                    stats = {
+                        str(name): self._normalize_stat(stat)
+                        for name, stat in (raw_stats.items()
+                                           if isinstance(raw_stats, Mapping)
+                                           else ())
+                        if isinstance(stat, Mapping)
+                    }
+                    finalized = entry.get("finalized")
+                    finalized_channels = {
+                        str(name) for name in finalized
+                        if isinstance(name, str) and name
+                    } if isinstance(finalized, (list, tuple, set)) else set()
+                    self._open_buckets[minute] = {
+                        "stats": stats,
+                        "observed": bool(entry.get("bucket_observed")),
+                        "failed": bool(entry.get("bucket_failed")),
+                        "finalized": finalized_channels,
+                    }
+                    if finalized_channels:
+                        self._finalized_channels.setdefault(
+                            minute, set()).update(finalized_channels)
+            if not self._open_buckets:
+                bucket = previous.get("bucket")
+                if isinstance(bucket, Mapping):
+                    bucket_start = _maybe_ts(bucket.get("bucket_start"))
+                    if bucket_start is not None:
+                        raw_stats = bucket.get("bucket_stats")
+                        stats = {
                             str(name): self._normalize_stat(stat)
-                            for name, stat in raw_stats.items()
+                            for name, stat in (raw_stats.items()
+                                               if isinstance(raw_stats, Mapping)
+                                               else ())
                             if isinstance(stat, Mapping)
                         }
-                    self.bucket_failed = bool(bucket.get("bucket_failed"))
-                    self.bucket_observed = bool(bucket.get("bucket_observed"))
+                        self._open_buckets[bucket_start] = {
+                            "stats": stats,
+                            "observed": bool(bucket.get("bucket_observed")),
+                            "failed": bool(bucket.get("bucket_failed")),
+                            "finalized": set(),
+                        }
+            raw_seen = previous.get("channel_last_seen_at")
+            if isinstance(raw_seen, Mapping):
+                for name, value in raw_seen.items():
+                    seen = _maybe_ts(value)
+                    if isinstance(name, str) and name and seen is not None:
+                        self._channel_last_seen_at[name] = seen
+            raw_absent = previous.get("channel_absent_after")
+            if isinstance(raw_absent, Mapping):
+                for name, value in raw_absent.items():
+                    absent_at = _maybe_ts(value)
+                    if isinstance(name, str) and name and absent_at is not None:
+                        self._channel_absent_after[name] = absent_at
+            self._sync_active_bucket()
             raw_pcu = previous.get("pcu_bucket_stats")
             if isinstance(raw_pcu, Mapping):
                 for minute_key, stats in raw_pcu.items():
@@ -806,9 +937,13 @@ class EnergyIntegrator:
                     minute = _maybe_ts(minute_key)
                     if minute is None or not isinstance(channels, (list, tuple)):
                         continue
-                    self._pcu_bucket_finalized[minute] = {
+                    finalized_pcu = {
                         str(channel) for channel in channels
                         if isinstance(channel, str) and channel}
+                    self._pcu_bucket_finalized[minute] = finalized_pcu
+                    if finalized_pcu:
+                        self._finalized_channels.setdefault(
+                            minute, set()).update(finalized_pcu)
             for minute in self._pcu_bucket_stats:
                 self._pcu_bucket_observed.setdefault(minute, True)
             raw_markers = previous.get("restart_markers")
@@ -831,14 +966,19 @@ class EnergyIntegrator:
                     if isinstance(name, str) and name and \
                             isinstance(value, str) and value:
                         self._last_block_observations[name] = value
-        for stat in list(self.bucket_stats.values()):
-            previous_at = stat.get("previous_sample_at")
-            if isinstance(previous_at, str) and previous_at:
-                channel = next((name for name, item in self.bucket_stats.items()
-                                if item is stat), None)
-                if channel is not None:
+        for minute in sorted(self._open_buckets):
+            frame = self._open_buckets[minute]
+            for channel, stat in list(frame["stats"].items()):
+                previous_at = stat.get("previous_sample_at")
+                if isinstance(previous_at, str) and previous_at:
                     self._restart_markers.setdefault(channel, previous_at)
-                stat["previous_sample_at"] = None
+                    stat["previous_sample_at"] = None
+                seen_raw = (stat.get("last_at") or stat.get("delta_end_at"))
+                seen = _maybe_ts(seen_raw)
+                if seen is not None:
+                    current_seen = self._channel_last_seen_at.get(channel)
+                    if current_seen is None or seen > current_seen:
+                        self._channel_last_seen_at[channel] = seen
         for stats in self._pcu_bucket_stats.values():
             for channel, stat in stats.items():
                 previous_at = stat.get("previous_sample_at")
@@ -972,12 +1112,120 @@ class EnergyIntegrator:
             name = pcu_energy_channel(module, kind)
             self.counters[name] = self._default_counter()
 
-    def _stat(self, name: str) -> dict[str, Any]:
-        return self.bucket_stats.setdefault(name, self._default_stat())
+    def _sync_active_bucket(self) -> None:
+        if not self._open_buckets:
+            self.bucket_start = None
+            self.bucket_stats = {}
+            self.bucket_failed = False
+            self.bucket_observed = False
+            return
+        minute = max(self._open_buckets)
+        frame = self._open_buckets[minute]
+        self.bucket_start = minute
+        self.bucket_stats = frame["stats"]
+        self.bucket_failed = frame["failed"]
+        self.bucket_observed = frame["observed"]
+
+    def _frame_for(self, minute: datetime) -> dict[str, Any]:
+        frame = self._open_buckets.get(minute)
+        if frame is None:
+            frame = {
+                "stats": {}, "observed": False, "failed": False,
+                "finalized": set(),
+            }
+            self._open_buckets[minute] = frame
+            self._sync_active_bucket()
+        return frame
+
+    def _stat_for(self, minute: datetime, name: str) -> dict[str, Any]:
+        frame = self._frame_for(minute)
+        stat = frame["stats"].setdefault(name, self._default_stat())
+        self._apply_pending_adjustments(name, stat)
+        return stat
+
+    def _is_channel_finalized(self, minute: datetime, name: str) -> bool:
+        return name in self._finalized_channels.get(minute, ())
+
+    def _mark_channel_finalized(self, minute: datetime, name: str) -> None:
+        channels = self._finalized_channels.setdefault(minute, set())
+        channels.add(name)
+        if len(self._finalized_channels) > _MAX_FINALIZED_FRAME_TOMBSTONES:
+            for old in sorted(self._finalized_channels)[
+                    :-_MAX_FINALIZED_FRAME_TOMBSTONES]:
+                self._finalized_channels.pop(old, None)
+
+    def _apply_pending_adjustments(
+            self, name: str, stat: dict[str, Any]) -> None:
+        pending = self._pending_channel_adjustments.pop(name, None)
+        if not pending:
+            return
+        for key in ("gaps", "reset", "duplicates", "conflicts", "invalid"):
+            stat[key] = int(stat.get(key) or 0) + int(pending.get(key) or 0)
+        pending_gap = pending.get("max_gap_s")
+        if pending_gap is not None:
+            current = stat.get("max_gap_s")
+            if current is None or float(pending_gap) > float(current):
+                stat["max_gap_s"] = float(pending_gap)
+
+    def _channel_adjust(self, minute: datetime, name: str,
+                        update: Callable[[dict[str, Any]], None]) -> None:
+        if not self._is_channel_finalized(minute, name):
+            update(self._stat_for(minute, name))
+            return
+        candidates = [
+            candidate for candidate in self._open_buckets
+            if not self._is_channel_finalized(candidate, name)]
+        if candidates:
+            update(self._stat_for(max(candidates), name))
+            return
+        pending = self._pending_channel_adjustments.get(name)
+        if pending is None:
+            pending = {
+                "gaps": 0, "reset": 0, "duplicates": 0, "conflicts": 0,
+                "invalid": 0, "max_gap_s": None,
+            }
+            self._pending_channel_adjustments[name] = pending
+        update(pending)
+
+    def _mark_observed(self, minute: datetime, *,
+                       failed: bool = False) -> None:
+        frame = self._frame_for(minute)
+        frame["observed"] = True
+        if failed:
+            frame["failed"] = True
+        self._sync_active_bucket()
+
+    def _touch_channel(self, name: str, at: datetime) -> None:
+        previous = self._channel_last_seen_at.get(name)
+        if previous is None or at > previous:
+            self._channel_last_seen_at[name] = at
+        self._channel_absent_after.pop(name, None)
 
     def _pcu_stat(self, minute: datetime, name: str) -> dict[str, Any]:
         container = self._pcu_bucket_stats.setdefault(minute, {})
-        return container.setdefault(name, self._default_stat())
+        stat = container.setdefault(name, self._default_stat())
+        self._apply_pending_adjustments(name, stat)
+        return stat
+
+    def _pcu_channel_adjust(self, minute: datetime, name: str,
+                            update: Callable[[dict[str, Any]], None]) -> None:
+        if not self._is_channel_finalized(minute, name):
+            update(self._pcu_stat(minute, name))
+            return
+        candidates = [
+            candidate for candidate in self._pcu_bucket_stats
+            if not self._is_channel_finalized(candidate, name)]
+        if candidates:
+            update(self._pcu_stat(max(candidates), name))
+            return
+        pending = self._pending_channel_adjustments.get(name)
+        if pending is None:
+            pending = {
+                "gaps": 0, "reset": 0, "duplicates": 0, "conflicts": 0,
+                "invalid": 0, "max_gap_s": None,
+            }
+            self._pending_channel_adjustments[name] = pending
+        update(pending)
 
     @staticmethod
     def _increment_gap(stat: dict[str, Any], *,
@@ -1039,14 +1287,21 @@ class EnergyIntegrator:
             if not valid or power_w is None or not _finite(power_w):
                 if last_at is not None:
                     gap_minute = self._minute_of(last_at)
+                    missing_dt = max(
+                        0.0, (sample_at - last_at).total_seconds())
                     for name in channels:
-                        stat = self._pcu_stat(gap_minute, name)
-                        stat["invalid"] = int(stat.get("invalid") or 0) + 1
-                        self._increment_gap(stat)
-                        missing_dt = max(0.0, (sample_at - last_at).total_seconds())
-                        current_gap = stat.get("max_gap_s")
-                        if current_gap is None or missing_dt > float(current_gap):
-                            stat["max_gap_s"] = missing_dt
+                        def update_invalid(
+                                stat: dict[str, Any],
+                                missing_dt: float = missing_dt) -> None:
+                            stat["invalid"] = int(
+                                stat.get("invalid") or 0) + 1
+                            self._increment_gap(stat)
+                            current_gap = stat.get("max_gap_s")
+                            if current_gap is None or \
+                                    missing_dt > float(current_gap):
+                                stat["max_gap_s"] = missing_dt
+                        self._pcu_channel_adjust(
+                            gap_minute, name, update_invalid)
                 for name in channels:
                     self.counters[name]["last_sample_at"] = None
                     self.counters[name]["last_source_value"] = None
@@ -1055,38 +1310,60 @@ class EnergyIntegrator:
             for name in channels:
                 marker_at = self._restart_markers.pop(name, None)
                 if marker_at is not None:
-                    stat = self._pcu_stat(minute, name)
-                    marker_dt = (sample_at - _parse_ts(marker_at)).total_seconds()
-                    self._increment_gap(stat, max_gap_s=max(0.0, marker_dt))
+                    marker_dt = (
+                        sample_at - _parse_ts(marker_at)).total_seconds()
+                    def update_marker(
+                            stat: dict[str, Any],
+                            marker_dt: float = marker_dt) -> None:
+                        self._increment_gap(
+                            stat, max_gap_s=max(0.0, marker_dt))
+                    self._pcu_channel_adjust(
+                        minute, name, update_marker)
             if last_at is not None and last_source is not None:
                 dt = (sample_at - last_at).total_seconds()
                 if dt == 0:
                     gap_minute = self._minute_of(last_at)
-                    if _finite(last_source) and \
-                            math.isclose(float(last_source), current,
-                                         rel_tol=1e-12, abs_tol=1e-12):
-                        for name in channels:
-                            stat = self._pcu_stat(gap_minute, name)
-                            stat["duplicates"] = int(stat.get("duplicates") or 0) + 1
-                    else:
-                        for name in channels:
-                            stat = self._pcu_stat(gap_minute, name)
-                            stat["conflicts"] = int(stat.get("conflicts") or 0) + 1
+                    identical = _finite(last_source) and \
+                        math.isclose(float(last_source), current,
+                                     rel_tol=1e-12, abs_tol=1e-12)
+                    for name in channels:
+                        key = "duplicates" if identical else "conflicts"
+                        def update_duplicate(
+                                stat: dict[str, Any],
+                                key: str = key) -> None:
+                            stat[key] = int(stat.get(key) or 0) + 1
+                        self._pcu_channel_adjust(
+                            gap_minute, name, update_duplicate)
                     return
                 if dt < 0:
                     for name in channels:
-                        stat = self._pcu_stat(minute, name)
-                        stat["reset"] = int(stat.get("reset") or 0) + 1
-                        self._increment_gap(stat, max_gap_s=abs(dt))
-                        self.counters[name]["last_sample_at"] = _iso(sample_at)
-                        self.counters[name]["last_source_value"] = current
+                        def update_reset(
+                                stat: dict[str, Any],
+                                delta_s: float = abs(dt)) -> None:
+                            stat["reset"] = int(
+                                stat.get("reset") or 0) + 1
+                            self._increment_gap(stat, max_gap_s=delta_s)
+                        self._pcu_channel_adjust(
+                            minute, name, update_reset)
+                        if not self._is_channel_finalized(minute, name):
+                            self.counters[name]["last_sample_at"] = \
+                                _iso(sample_at)
+                            self.counters[name]["last_source_value"] = current
                     return
                 if dt > gap_limit:
+                    gap_minute = self._minute_of(last_at)
                     for name in channels:
-                        stat = self._pcu_stat(self._minute_of(last_at), name)
-                        self._increment_gap(stat, max_gap_s=dt)
+                        def update_gap(
+                                stat: dict[str, Any],
+                                gap_dt: float = dt) -> None:
+                            self._increment_gap(stat, max_gap_s=gap_dt)
+                        self._pcu_channel_adjust(
+                            gap_minute, name, update_gap)
+                        if self._is_channel_finalized(minute, name):
+                            continue
+                        stat = self._pcu_stat(minute, name)
                         self._observe_counter_stat(
-                            self._pcu_stat(minute, name), name, sample_at)
+                            stat, name, sample_at)
                         self.counters[name]["last_sample_at"] = _iso(sample_at)
                         self.counters[name]["last_source_value"] = current
                     return
@@ -1094,12 +1371,26 @@ class EnergyIntegrator:
                     source_key, last_at, float(last_source), sample_at, current)
                 if clipped is None:
                     for name in channels:
+                        if self._is_channel_finalized(minute, name):
+                            continue
                         self.counters[name]["last_sample_at"] = _iso(sample_at)
                         self.counters[name]["last_source_value"] = current
                     return
                 ct0, cp0, ct1, cp1 = clipped
                 segments = self._split_segment_minutes(ct0, cp0, ct1, cp1)
                 for seg_minute, a, pa, b, pb in segments:
+                    if any(self._is_channel_finalized(seg_minute, name)
+                           for name in channels):
+                        seg_dt = (b - a).total_seconds()
+                        for name in channels:
+                            def update_skipped(
+                                    stat: dict[str, Any],
+                                    gap_dt: float = seg_dt) -> None:
+                                self._increment_gap(
+                                    stat, max_gap_s=gap_dt)
+                            self._pcu_channel_adjust(
+                                seg_minute, name, update_skipped)
+                        continue
                     seg_dt = (b - a).total_seconds()
                     energy = segment_directional_energy_wh(
                         pa, pb, seg_dt, signed=True)
@@ -1126,6 +1417,8 @@ class EnergyIntegrator:
                             stat["max_gap_s"] = dt
                 self._advance_integrated_until([source_key], ct1)
                 for name in channels:
+                    if self._is_channel_finalized(minute, name):
+                        continue
                     self._observe_counter_stat(
                         self._pcu_stat(minute, name), name, sample_at)
                     self.counters[name]["last_sample_at"] = _iso(sample_at)
@@ -1133,6 +1426,8 @@ class EnergyIntegrator:
                 return
             # First valid capture establishes a new continuity baseline.
             for name in channels:
+                if self._is_channel_finalized(minute, name):
+                    continue
                 stat = self._pcu_stat(minute, name)
                 self._observe_counter_stat(stat, name, sample_at)
                 self.counters[name]["last_sample_at"] = _iso(sample_at)
@@ -1147,26 +1442,15 @@ class EnergyIntegrator:
             name for name in dynamic if name not in SUMMARY_CHANNELS)
 
     def _reset_bucket(self, start: datetime) -> None:
-        self.bucket_start = start
-        self.bucket_stats = {}
-        self.bucket_failed = False
-        self.bucket_observed = False
+        self._open_buckets = {start: {
+            "stats": {}, "observed": False, "failed": False,
+            "finalized": set(),
+        }}
+        self._channel_last_seen_at = {}
+        self._channel_absent_after = {}
+        self._sync_active_bucket()
         for state in self.counters.values():
             state["last_bucket_value"] = state["value_wh"]
-
-    def _bucket(self, start: datetime) -> None:
-        if self.bucket_start is None:
-            self._reset_bucket(start)
-        elif self.bucket_start != start:
-            self._reset_bucket(start)
-
-    def _handle_clock_rollback(self, generated: datetime) -> None:
-        for stat in self.bucket_stats.values():
-            stat["reset"] = int(stat.get("reset") or 0) + 1
-            self._increment_gap(stat)
-        for state in self.counters.values():
-            state["last_sample_at"] = None
-            state["last_source_value"] = None
 
     def ingest(self, snapshot: Mapping[str, Any],
                samples: list[dict[str, Any]],
@@ -1180,31 +1464,29 @@ class EnergyIntegrator:
             generated = _utc(generated)
             minute = self._minute_of(generated)
             completed: list[dict[str, Any]] = []
-            # Clock moved back across a minute boundary: finalize the future
-            # partial bucket, rebase to the earlier minute, and reset live
-            # continuity without losing counters/watermarks.
-            if self.bucket_start is not None and minute < self.bucket_start:
-                completed.extend(self._finalize_bucket())
+            latest_open = max(self._open_buckets) if self._open_buckets else None
+            # Clock moved back across a minute boundary: finalize open frames,
+            # rebase to the earlier minute, and reset live continuity without
+            # losing counters/watermarks.
+            if latest_open is not None and minute < latest_open:
+                completed.extend(self._finalize_open_frames(final=True))
+                completed.extend(self._finalize_pcu_rows(final=True))
+                self._open_buckets.clear()
+                self._channel_last_seen_at.clear()
+                self._channel_absent_after.clear()
                 self._reset_bucket(minute)
                 for state in self.counters.values():
                     state["last_sample_at"] = None
                     state["last_source_value"] = None
-            if self.bucket_start is None:
-                self._reset_bucket(minute)
-            pending_stats: dict[datetime, dict[str, dict[str, Any]]] = {}
-
-            def container_for(bucket_minute: datetime) -> dict[str, dict[str, Any]]:
-                if bucket_minute <= self.bucket_start:
-                    return self.bucket_stats
-                return pending_stats.setdefault(bucket_minute, {})
-
-            def stat_for(bucket_minute: datetime, name: str) -> dict[str, Any]:
-                return container_for(bucket_minute).setdefault(
-                    name, self._default_stat())
-
             blocks = snapshot.get("blocks") or {}
             by_name = {name: block for name, block in blocks.items()
                        if isinstance(block, Mapping)}
+
+            def stat_for(bucket_minute: datetime, name: str) -> dict[str, Any]:
+                return self._stat_for(bucket_minute, name)
+
+            def mark_observed(bucket_minute: datetime) -> None:
+                self._mark_observed(bucket_minute)
             pending_block_keys: dict[str, str] = {}
             new_block_cache: dict[str, bool] = {}
             capture_time_cache: dict[str, datetime | None] = {}
@@ -1295,6 +1577,21 @@ class EnergyIntegrator:
                 if source_name.startswith("pcu_module_"):
                     continue
                 block_name = _energy_source_block(source_name)
+                block = by_name.get(block_name) if block_name is not None else None
+                block_unusable = bool(
+                    block_name is not None and non_pcu_context and (
+                        block is None or
+                        block.get("outcome") != "success" or
+                        not bool(block.get("fresh"))))
+                if block_name is not None and non_pcu_context:
+                    if block_unusable:
+                        for name, _component, _signed in specs:
+                            absent = self._channel_absent_after.get(name)
+                            if absent is None or generated > absent:
+                                self._channel_absent_after[name] = generated
+                    else:
+                        for name, _component, _signed in specs:
+                            self._channel_absent_after.pop(name, None)
                 if block_name is not None and not is_new_block(block_name):
                     continue
                 current = source_values.get(source_name)
@@ -1309,86 +1606,118 @@ class EnergyIntegrator:
                 if current is not None and capture_at is None:
                     invalid_capture = True
                     current = None
-                sample_at = (capture_at if current is not None and
-                             capture_at is not None else generated)
+                sample_at = (generated if block_unusable or capture_at is None
+                             else capture_at)
                 source_minute = self._minute_of(sample_at)
+                mark_observed(source_minute)
                 primary_name = specs[0][0]
                 primary = self.counters[primary_name]
                 last_at = _maybe_ts(primary.get("last_sample_at"))
                 last_source = primary.get("last_source_value")
-                max_gap = (PCU_ENERGY_MAX_GAP_S
-                           if source_name.startswith("pcu_module_")
-                           else NORMAL_ENERGY_MAX_GAP_S)
+                max_gap = NORMAL_ENERGY_MAX_GAP_S
                 if current is None:
                     gap_minute = (self._minute_of(last_at)
                                   if last_at is not None else source_minute)
-                    if gap_minute < self.bucket_start:
-                        gap_minute = self.bucket_start
                     for name, _component, _signed in specs:
-                        stat = stat_for(gap_minute, name)
-                        if invalid_unsigned or invalid_capture:
-                            stat["invalid"] = int(stat.get("invalid") or 0) + 1
-                        if last_at is not None:
-                            self._increment_gap(stat)
-                            missing_dt = max(
-                                0.0, (sample_at - last_at).total_seconds())
-                            current_gap = stat.get("max_gap_s")
-                            if current_gap is None or missing_dt > float(current_gap):
-                                stat["max_gap_s"] = missing_dt
+                        def update_failure(stat: dict[str, Any],
+                                           name: str = name) -> None:
+                            if invalid_unsigned or invalid_capture:
+                                stat["invalid"] = int(
+                                    stat.get("invalid") or 0) + 1
+                            if last_at is not None:
+                                self._increment_gap(stat)
+                                missing_dt = max(
+                                    0.0,
+                                    (sample_at - last_at).total_seconds())
+                                current_gap = stat.get("max_gap_s")
+                                if current_gap is None or \
+                                        missing_dt > float(current_gap):
+                                    stat["max_gap_s"] = missing_dt
+                        self._channel_adjust(gap_minute, name, update_failure)
                         self.counters[name]["last_sample_at"] = None
                         self.counters[name]["last_source_value"] = None
+                        self._touch_channel(name, sample_at)
                     continue
                 current = float(current)
                 for name, _component, _signed in specs:
                     marker_at = self._restart_markers.pop(name, None)
                     if marker_at is not None:
-                        marker_dt = (sample_at - _parse_ts(marker_at)).total_seconds()
-                        self._increment_gap(
-                            stat_for(source_minute, name),
-                            max_gap_s=max(0.0, marker_dt))
+                        marker_dt = (
+                            sample_at - _parse_ts(marker_at)).total_seconds()
+                        def update_marker(
+                                stat: dict[str, Any],
+                                marker_dt: float = marker_dt) -> None:
+                            self._increment_gap(
+                                stat, max_gap_s=max(0.0, marker_dt))
+                        self._channel_adjust(
+                            source_minute, name, update_marker)
                 if last_at is not None and last_source is not None:
                     dt = (sample_at - last_at).total_seconds()
                     if dt == 0:
                         bucket_minute = self._minute_of(last_at)
-                        if bucket_minute < self.bucket_start:
-                            bucket_minute = source_minute
                         identical = _finite(last_source) and \
                             math.isclose(float(last_source), current,
                                          rel_tol=1e-12, abs_tol=1e-12)
                         for name, _component, _signed in specs:
-                            stat = stat_for(bucket_minute, name)
                             key = "duplicates" if identical else "conflicts"
-                            stat[key] = int(stat.get(key) or 0) + 1
+                            def update_duplicate(
+                                    stat: dict[str, Any],
+                                    key: str = key) -> None:
+                                stat[key] = int(stat.get(key) or 0) + 1
+                            self._channel_adjust(
+                                bucket_minute, name, update_duplicate)
+                            self._touch_channel(name, sample_at)
                         continue
                     if dt < 0:
-                        bucket_minute = max(source_minute,
-                                            self.bucket_start)
+                        bucket_minute = source_minute
                         for name, _component, _signed in specs:
-                            stat = stat_for(bucket_minute, name)
-                            stat["reset"] = int(stat.get("reset") or 0) + 1
-                            self._increment_gap(stat, max_gap_s=abs(dt))
-                            self.counters[name]["last_sample_at"] = _iso(sample_at)
-                            self.counters[name]["last_source_value"] = current
+                            def update_reset(
+                                    stat: dict[str, Any],
+                                    delta_s: float = abs(dt)) -> None:
+                                stat["reset"] = int(
+                                    stat.get("reset") or 0) + 1
+                                self._increment_gap(
+                                    stat, max_gap_s=delta_s)
+                            self._channel_adjust(
+                                bucket_minute, name, update_reset)
+                            if not self._is_channel_finalized(
+                                    bucket_minute, name):
+                                self.counters[name]["last_sample_at"] = \
+                                    _iso(sample_at)
+                                self.counters[name]["last_source_value"] = \
+                                    current
+                            self._touch_channel(name, sample_at)
                         continue
                     if dt > max_gap:
                         gap_minute = self._minute_of(last_at)
-                        if gap_minute < self.bucket_start:
-                            gap_minute = self.bucket_start
                         for name, _component, _signed in specs:
-                            gap_stat = stat_for(gap_minute, name)
-                            self._increment_gap(gap_stat, max_gap_s=dt)
-                            stat = stat_for(source_minute, name)
-                            self._observe_counter_stat(stat, name, sample_at)
-                            self.counters[name]["last_sample_at"] = _iso(sample_at)
-                            self.counters[name]["last_source_value"] = current
+                            def update_gap(
+                                    stat: dict[str, Any],
+                                    gap_dt: float = dt) -> None:
+                                self._increment_gap(
+                                    stat, max_gap_s=gap_dt)
+                            self._channel_adjust(
+                                gap_minute, name, update_gap)
+                            if not self._is_channel_finalized(
+                                    source_minute, name):
+                                stat = stat_for(source_minute, name)
+                                self._observe_counter_stat(
+                                    stat, name, sample_at)
+                                self.counters[name]["last_sample_at"] = \
+                                    _iso(sample_at)
+                                self.counters[name]["last_source_value"] = \
+                                    current
+                            self._touch_channel(name, sample_at)
                         continue
                     clipped = self._clip_to_integrated_until(
                         source_name, last_at, float(last_source),
                         sample_at, current)
                     if clipped is None:
                         for name, _component, _signed in specs:
-                            self.counters[name]["last_sample_at"] = _iso(sample_at)
+                            self.counters[name]["last_sample_at"] = \
+                                _iso(sample_at)
                             self.counters[name]["last_source_value"] = current
+                            self._touch_channel(name, sample_at)
                         continue
                     ct0, cp0, ct1, cp1 = clipped
                     segments = self._split_segment_minutes(ct0, cp0, ct1, cp1)
@@ -1397,8 +1726,22 @@ class EnergyIntegrator:
                             seg_dt = (b - a).total_seconds()
                             energy = segment_directional_energy_wh(
                                 pa, pb, seg_dt, signed=signed)
+                            if any(self._is_channel_finalized(
+                                    seg_minute, name)
+                                   for name, _component, _signed in specs):
+                                for name, _component, _signed in specs:
+                                    def update_skipped(
+                                            stat: dict[str, Any],
+                                            gap_dt: float = seg_dt) -> None:
+                                        self._increment_gap(
+                                            stat, max_gap_s=gap_dt)
+                                    self._channel_adjust(
+                                        seg_minute, name, update_skipped)
+                                continue
+                            mark_observed(seg_minute)
                             for name, component, _signed in specs:
-                                delta = (energy["positive_wh"] if component == "positive"
+                                delta = (energy["positive_wh"]
+                                         if component == "positive"
                                          else energy["negative_wh"]
                                          if component == "negative"
                                          else energy["net_wh"])
@@ -1414,30 +1757,50 @@ class EnergyIntegrator:
                                 stat["delta_end_at"] = _iso(b)
                                 stat["last_covered_at"] = _iso(b)
                                 current_gap = stat.get("max_gap_s")
-                                if current_gap is None or dt > float(current_gap):
+                                if current_gap is None or \
+                                        dt > float(current_gap):
                                     stat["max_gap_s"] = dt
                     except ValueError:
                         for name, _component, _signed in specs:
-                            stat = stat_for(source_minute, name)
-                            stat["invalid"] = int(stat.get("invalid") or 0) + 1
-                            self._increment_gap(stat)
+                            def update_invalid(
+                                    stat: dict[str, Any]) -> None:
+                                stat["invalid"] = int(
+                                    stat.get("invalid") or 0) + 1
+                                self._increment_gap(stat)
+                            self._channel_adjust(
+                                source_minute, name, update_invalid)
                             self.counters[name]["last_sample_at"] = None
                             self.counters[name]["last_source_value"] = None
+                            self._touch_channel(name, sample_at)
                         continue
                     self._advance_integrated_until([source_name], ct1)
                     for name, _component, _signed in specs:
-                        stat = stat_for(source_minute, name)
-                        self._observe_counter_stat(stat, name, sample_at)
-                        self.counters[name]["last_sample_at"] = _iso(sample_at)
-                        self.counters[name]["last_source_value"] = current
+                        if not self._is_channel_finalized(
+                                source_minute, name):
+                            stat = stat_for(source_minute, name)
+                            self._observe_counter_stat(
+                                stat, name, sample_at)
+                            self.counters[name]["last_sample_at"] = \
+                                _iso(sample_at)
+                            self.counters[name]["last_source_value"] = current
+                        self._touch_channel(name, sample_at)
                     continue
                 # First sample establishes baseline and counts as one valid
                 # source observation without fabricating an interval.
                 for name, _component, _signed in specs:
+                    if self._is_channel_finalized(source_minute, name):
+                        # Sample falls inside an already-emitted minute (for
+                        # example after a cross-minute rollback): break
+                        # continuity without recreating a duplicate row.
+                        self.counters[name]["last_sample_at"] = None
+                        self.counters[name]["last_source_value"] = None
+                        self._touch_channel(name, sample_at)
+                        continue
                     stat = stat_for(source_minute, name)
                     self._observe_counter_stat(stat, name, sample_at)
                     self.counters[name]["last_sample_at"] = _iso(sample_at)
                     self.counters[name]["last_source_value"] = current
+                    self._touch_channel(name, sample_at)
 
             for name in self._summary_channels():
                 if name in self.counters or pcu_energy_module_id(name) is not None:
@@ -1445,6 +1808,24 @@ class EnergyIntegrator:
                 channel_block = _CHANNEL_BLOCK.get(name)
                 block_name = (channel_block[0] if channel_block is not None
                               else None)
+                block = by_name.get(block_name) if block_name is not None else None
+                block_unusable = bool(
+                    block_name is not None and non_pcu_context and (
+                        block is None or
+                        block.get("outcome") != "success" or
+                        not bool(block.get("fresh"))))
+                if block_name is not None and non_pcu_context:
+                    if block_unusable:
+                        absent = self._channel_absent_after.get(name)
+                        if absent is None or generated > absent:
+                            self._channel_absent_after[name] = generated
+                    else:
+                        self._channel_absent_after.pop(name, None)
+                if block_name is not None and block_name not in by_name:
+                    # Absent blocks (for example synthetic snapshots without
+                    # BMS data) do not create physical capture observations;
+                    # missing rows are emitted when the frame seals/flushes.
+                    continue
                 if block_name is not None and not is_new_block(block_name):
                     continue
                 sample = valid.get(name)
@@ -1455,43 +1836,76 @@ class EnergyIntegrator:
                 invalid_capture = sample is not None and capture_at is None
                 if invalid_capture:
                     sample = None
-                sample_at = (capture_at if sample is not None and
-                             capture_at is not None else generated)
+                if sample is None and block_unusable:
+                    sample_at = generated
+                else:
+                    sample_at = (capture_at if capture_at is not None
+                                 else generated)
                 sample_minute = self._minute_of(sample_at)
+                channel_finalized = self._is_channel_finalized(
+                    sample_minute, name)
+                if not channel_finalized:
+                    mark_observed(sample_minute)
+
+                def previous_for(channel: str):
+                    candidate_stat = None
+                    candidate_ts = None
+                    for frame in self._open_buckets.values():
+                        candidate = frame["stats"].get(channel)
+                        if candidate is None:
+                            continue
+                        stamp = _maybe_ts(candidate.get("previous_sample_at"))
+                        if stamp is not None and (
+                                candidate_ts is None or stamp > candidate_ts):
+                            candidate_ts = stamp
+                            candidate_stat = candidate
+                    return candidate_stat, candidate_ts
+
                 if sample is None:
-                    stat = stat_for(sample_minute, name)
-                    if invalid_capture:
-                        stat["invalid"] = int(stat.get("invalid") or 0) + 1
-                    prev = _maybe_ts(stat.get("previous_sample_at"))
-                    if prev is not None:
-                        self._increment_gap(stat)
-                        dt = (sample_at - prev).total_seconds()
+                    prev_stat, prev_ts = previous_for(name)
+                    if invalid_capture and prev_stat is None:
+                        def update_invalid(stat: dict[str, Any]) -> None:
+                            stat["invalid"] = int(
+                                stat.get("invalid") or 0) + 1
+                        self._channel_adjust(
+                            sample_minute, name, update_invalid)
+                    if prev_stat is not None and prev_ts is not None:
+                        if invalid_capture:
+                            prev_stat["invalid"] = int(
+                                prev_stat.get("invalid") or 0) + 1
+                        self._increment_gap(prev_stat)
+                        dt = (sample_at - prev_ts).total_seconds()
                         if dt > 0:
-                            current_gap = stat.get("max_gap_s")
+                            current_gap = prev_stat.get("max_gap_s")
                             if current_gap is None or dt > float(current_gap):
-                                stat["max_gap_s"] = dt
-                        stat["previous_sample_at"] = None
+                                prev_stat["max_gap_s"] = dt
+                        prev_stat["previous_sample_at"] = None
+                    self._touch_channel(name, sample_at)
                     continue
                 current = float(sample["value"])
+                if channel_finalized:
+                    prev_stat, prev_ts = previous_for(name)
+                    late_dt = (sample_at - prev_ts).total_seconds() \
+                        if prev_ts is not None else None
+                    def update_late(
+                            stat: dict[str, Any],
+                            late_dt: float | None = late_dt) -> None:
+                        stat["reset"] = int(stat.get("reset") or 0) + 1
+                        self._increment_gap(
+                            stat,
+                            max_gap_s=(abs(late_dt)
+                                       if late_dt is not None else None))
+                    self._channel_adjust(
+                        sample_minute, name, update_late)
+                    self._touch_channel(name, sample_at)
+                    continue
                 stat_cur = stat_for(sample_minute, name)
                 marker_at = self._restart_markers.pop(name, None)
                 if marker_at is not None:
                     marker_dt = (sample_at - _parse_ts(marker_at)).total_seconds()
                     self._increment_gap(
                         stat_cur, max_gap_s=max(0.0, marker_dt))
-                prev_stat = None
-                prev_ts = None
-                containers = [(self.bucket_start, self.bucket_stats)]
-                containers.extend(sorted(pending_stats.items()))
-                for _bucket_minute, container in containers:
-                    candidate = container.get(name)
-                    if candidate is None:
-                        continue
-                    candidate_ts = _maybe_ts(candidate.get("previous_sample_at"))
-                    if candidate_ts is not None and (
-                            prev_ts is None or candidate_ts > prev_ts):
-                        prev_ts = candidate_ts
-                        prev_stat = candidate
+                prev_stat, prev_ts = previous_for(name)
                 if prev_stat is not None and prev_ts is not None:
                     dt = (sample_at - prev_ts).total_seconds()
                     if dt < 0:
@@ -1507,6 +1921,7 @@ class EnergyIntegrator:
                         else:
                             stat_cur["conflicts"] = int(
                                 stat_cur.get("conflicts") or 0) + 1
+                        self._touch_channel(name, sample_at)
                         continue
                     elif dt > NORMAL_ENERGY_MAX_GAP_S:
                         self._increment_gap(stat_cur, max_gap_s=dt)
@@ -1514,14 +1929,24 @@ class EnergyIntegrator:
                     else:
                         for seg_minute, a, _pa, b, _pb in self._split_segment_minutes(
                                 prev_ts, 0.0, sample_at, 1.0):
-                            seg_stat = stat_for(seg_minute, name)
                             seg_dt = (b - a).total_seconds()
+                            if self._is_channel_finalized(seg_minute, name):
+                                def update_skipped(
+                                        stat: dict[str, Any],
+                                        gap_dt: float = seg_dt) -> None:
+                                    self._increment_gap(
+                                        stat, max_gap_s=gap_dt)
+                                self._channel_adjust(
+                                    seg_minute, name, update_skipped)
+                                continue
+                            seg_stat = stat_for(seg_minute, name)
                             seg_stat["covered"] = float(
                                 seg_stat.get("covered") or 0.0) + seg_dt
                             seg_stat["last_covered_at"] = _iso(b)
                             current_gap = seg_stat.get("max_gap_s")
                             if current_gap is None or seg_dt > float(current_gap):
                                 seg_stat["max_gap_s"] = seg_dt
+                            mark_observed(seg_minute)
                         prev_stat["previous_sample_at"] = None
                 if stat_cur["count"] == 0:
                     stat_cur["first"] = current
@@ -1536,20 +1961,9 @@ class EnergyIntegrator:
                 stat_cur["last"] = current
                 stat_cur["last_at"] = _iso(sample_at)
                 stat_cur["previous_sample_at"] = _iso(sample_at)
-            failed = any(
-                block.get("outcome") != "success" or not block.get("fresh")
-                for block in blocks.values() if isinstance(block, Mapping))
-            if minute != self.bucket_start and minute > self.bucket_start:
-                completed.extend(self._finalize_bucket())
-                new_stats = pending_stats.pop(minute, {})
-                self.bucket_start = minute
-                self.bucket_stats = new_stats
-                self.bucket_observed = True
-                self.bucket_failed = bool(failed)
-            else:
-                self.bucket_observed = True
-                if failed:
-                    self.bucket_failed = True
+                self._touch_channel(name, sample_at)
+
+            completed.extend(self._finalize_open_frames())
             completed.extend(self._finalize_pcu_rows(now=generated))
             self._last_block_observations.update(pending_block_keys)
             if self._last_checkpoint_at is None:
@@ -1898,14 +2312,19 @@ class EnergyIntegrator:
             set(self._pcu_bucket_finalized))
         for bucket_start in buckets:
             stats = self._pcu_bucket_stats.get(bucket_start) or {}
-            observed = (
-                self.bucket_observed if bucket_start == self.bucket_start
-                else self._pcu_bucket_observed.get(bucket_start, False))
+            frame = self._open_buckets.get(bucket_start)
+            observed = (bool(frame["observed"]) if frame is not None else
+                        bool(self._pcu_bucket_observed.get(
+                            bucket_start, False)))
             bucket_end = bucket_start + timedelta(seconds=60)
             finalized = set(self._pcu_bucket_finalized.get(bucket_start, ()))
             pending_any = False
             for name in pcu_channels:
                 if name in finalized:
+                    continue
+                if self._is_channel_finalized(bucket_start, name):
+                    stats.pop(name, None)
+                    finalized.add(name)
                     continue
                 module = pcu_energy_module_id(name)
                 if not final:
@@ -1926,78 +2345,127 @@ class EnergyIntegrator:
                     pcu_present=bool(stats))
                 if row is not None:
                     rows.append(row)
+                self._mark_channel_finalized(bucket_start, name)
                 stats.pop(name, None)
                 finalized.add(name)
             if finalized:
                 self._pcu_bucket_finalized[bucket_start] = finalized
-            if bucket_start == self.bucket_start and not final:
-                # Never consume the active bucket's pending state.
-                if not stats:
-                    self._pcu_bucket_stats.pop(bucket_start, None)
-                if not finalized:
-                    self._pcu_bucket_finalized.pop(bucket_start, None)
-                continue
             if pending_any and not final:
-                if bucket_start != self.bucket_start:
-                    self._pcu_bucket_observed[bucket_start] = observed
-                else:
-                    self._pcu_bucket_stats[bucket_start] = stats
+                self._pcu_bucket_observed[bucket_start] = observed
                 continue
             self._pcu_bucket_stats.pop(bucket_start, None)
             self._pcu_bucket_observed.pop(bucket_start, None)
             self._pcu_bucket_finalized.pop(bucket_start, None)
         return rows
 
-    def _finalize_bucket(self) -> list[dict[str, Any]]:
+    def _finalize_open_frames(
+            self, *, final: bool = False) -> list[dict[str, Any]]:
+        """Seal per-channel minute frames once physical captures bracket them.
+
+        A channel's minute window is half-open ``[start, end)``.  Its row is
+        only emitted after that same channel has a physical capture at or
+        after ``end`` (which brackets all interval tails inside the window),
+        or on explicit finalization/flush.  Snapshot publication timestamps
+        and faster unrelated channels can therefore never seal a slower
+        channel early or misattribute a cross-boundary interval.
+        """
         with self._lock:
-            if self.bucket_start is None:
-                return []
-            bucket_start = self.bucket_start
-            # Move any single-selected-PCU bucket stats into the deferred
-            # capture bucket store so sparse PCU intervals crossing minute
-            # boundaries are finalized only after their tail is sealed.
-            for name in list(self.bucket_stats):
-                if pcu_energy_module_id(name) is not None:
-                    stat = self.bucket_stats.pop(name)
-                    self._pcu_bucket_stats.setdefault(
-                        bucket_start, {})[name] = stat
-            if self.pcu_modules or bucket_start in self._pcu_bucket_stats:
-                self._pcu_bucket_observed[bucket_start] = bool(
-                    self._pcu_bucket_observed.get(bucket_start, False) or
-                    self.bucket_observed)
-            rows = []
-            for name in self._summary_channels():
-                if pcu_energy_module_id(name) is not None:
+            rows: list[dict[str, Any]] = []
+            pcu_channels = {
+                name for name in self._summary_channels()
+                if pcu_energy_module_id(name) is not None}
+            channels = [
+                name for name in self._summary_channels()
+                if name not in pcu_channels]
+            for bucket_start in sorted(list(self._open_buckets)):
+                frame = self._open_buckets.get(bucket_start)
+                if frame is None:
                     continue
-                stat = self.bucket_stats.get(name)
-                row = self._build_summary_row(
-                    bucket_start, name, stat,
-                    bucket_observed=self.bucket_observed)
-                if row is not None:
-                    rows.append(row)
+                stats = frame["stats"]
+                for name in list(stats):
+                    if name in pcu_channels:
+                        stat = stats.pop(name)
+                        self._pcu_bucket_stats.setdefault(
+                            bucket_start, {})[name] = stat
+                pcu_all_finalized = bool(pcu_channels) and all(
+                    self._is_channel_finalized(bucket_start, name)
+                    for name in pcu_channels)
+                if pcu_channels and not pcu_all_finalized and (
+                        self.pcu_modules or
+                        bucket_start in self._pcu_bucket_stats or
+                        bucket_start in self._pcu_bucket_observed):
+                    self._pcu_bucket_observed[bucket_start] = bool(
+                        self._pcu_bucket_observed.get(bucket_start, False) or
+                        bool(frame["observed"]))
+                bucket_end = bucket_start + timedelta(seconds=60)
+                finalized = frame["finalized"]
+                for name in channels:
+                    if name in finalized:
+                        continue
+                    if self._is_channel_finalized(bucket_start, name):
+                        finalized.add(name)
+                        stats.pop(name, None)
+                        continue
+                    stat = stats.get(name)
+                    last_seen = self._channel_last_seen_at.get(name)
+                    if final:
+                        sealed = True
+                    elif last_seen is not None:
+                        absent_after = self._channel_absent_after.get(name)
+                        sealed = (last_seen >= bucket_end or (
+                            absent_after is not None and
+                            absent_after >= bucket_end and
+                            absent_after > last_seen))
+                        if sealed and last_seen < bucket_end and stat:
+                            previous_at = stat.get("previous_sample_at")
+                            if isinstance(previous_at, str) and previous_at:
+                                self._restart_markers.setdefault(
+                                    name, previous_at)
+                    else:
+                        # No physical capture for this channel has ever been
+                        # observed.  Emit its missing row only once no observed
+                        # channel in this frame is still awaiting its own
+                        # bracketing capture.
+                        pending_observed = any(
+                            other not in finalized and
+                            self._channel_last_seen_at.get(other) is not None
+                            and self._channel_last_seen_at[other] < bucket_end
+                            for other in channels)
+                        sealed = bool(frame["observed"]) and not pending_observed
+                    if not sealed:
+                        continue
+                    row = self._build_summary_row(
+                        bucket_start, name, stat,
+                        bucket_observed=bool(frame["observed"]))
+                    if row is not None:
+                        rows.append(row)
+                    self._mark_channel_finalized(bucket_start, name)
+                    finalized.add(name)
+                    stats.pop(name, None)
+                frame["finalized"] = finalized
+                if final or all(name in finalized for name in channels):
+                    self._open_buckets.pop(bucket_start, None)
+            self._sync_active_bucket()
             return rows
+
+    def _finalize_bucket(self) -> list[dict[str, Any]]:
+        return self._finalize_open_frames(final=True)
 
     def flush(self, snapshot: Mapping[str, Any] | None = None,
               generated: datetime | None = None) -> list[dict[str, Any]]:
         with self._lock:
+            rows: list[dict[str, Any]] = []
             if snapshot is not None and generated is not None:
                 completed, _ = self.ingest(snapshot, [], generated)
-                rows = list(completed)
-                if self.bucket_start is not None:
-                    rows.extend(self._finalize_bucket())
-                    rows.extend(self._finalize_pcu_rows(final=True))
-                    self.bucket_start = None
-                    self.bucket_stats = {}
-                    self.bucket_failed = False
-                    self.bucket_observed = False
-                return rows
-            rows = self._finalize_bucket()
+                rows.extend(completed)
+            rows.extend(self._finalize_open_frames(final=True))
             rows.extend(self._finalize_pcu_rows(final=True))
-            if self.bucket_start is not None:
-                self.bucket_start = None
-                self.bucket_stats = {}
-                self.bucket_failed = False
-                self.bucket_observed = False
+            self._open_buckets.clear()
+            self._channel_last_seen_at.clear()
+            self._channel_absent_after.clear()
+            self._finalized_channels.clear()
+            self._pending_channel_adjustments.clear()
+            self._sync_active_bucket()
             return rows
 
     def checkpoint(self) -> dict[str, Any]:
@@ -2025,6 +2493,25 @@ class EnergyIntegrator:
                     "bucket_stats": copy.deepcopy(self.bucket_stats),
                     "bucket_failed": bool(self.bucket_failed),
                     "bucket_observed": bool(self.bucket_observed),
+                },
+                "open_buckets": {
+                    _iso(minute): {
+                        "bucket_stats": copy.deepcopy(frame["stats"]),
+                        "bucket_observed": bool(frame["observed"]),
+                        "bucket_failed": bool(frame["failed"]),
+                        "finalized": sorted(frame["finalized"]),
+                    }
+                    for minute, frame in sorted(self._open_buckets.items())
+                },
+                "channel_last_seen_at": {
+                    name: _iso(seen)
+                    for name, seen in sorted(
+                        self._channel_last_seen_at.items())
+                },
+                "channel_absent_after": {
+                    name: _iso(absent)
+                    for name, absent in sorted(
+                        self._channel_absent_after.items())
                 },
                 "pcu_bucket_stats": {
                     _iso(minute): copy.deepcopy(stats)

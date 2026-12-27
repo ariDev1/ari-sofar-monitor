@@ -112,6 +112,23 @@ Coverage and quality rules:
   summaries/statistics and directional energy integration; genuine repeated
   measurements with identical values remain distinct when a new observation
   identity/timestamp is present.
+- Minute-frame sealing is per channel and bounded by that channel's own
+  physical capture watermark: a window is finalized only after a physical
+  capture at or after its half-open end brackets all cross-boundary tails (or
+  on explicit finalization/flush). Snapshot publication delay or faster
+  unrelated channels never seal a slower channel early. Linear energy segments
+  and non-counter sample coverage brackets are split at UTC minute boundaries
+  and assigned to the minute containing each half-open segment, so delayed
+  publication cannot misattribute tail energy/coverage to the publication
+  bucket (AUD-20/AUD-21; verified by property tests over offsets, latency,
+  cadence, power direction/zero crossings and minute/hour/day/year boundaries
+  against an independent exact reference). Already-emitted minute/channel
+  rows are tombstoned so cross-minute clock rollback or out-of-order captures
+  cannot recreate duplicate/conflicting rows; their reset/gap detail is
+  attributed to the current open frame (or deferred to the next valid frame)
+  without bridging or fabricating energy. Present-but-stale/gated or absent
+  source blocks provide explicit missing evidence at snapshot time so open
+  frames remain bounded.
 - A missing/stale/failed/decode-failed/attribution-withheld source breaks
   continuity, increments gaps and does not add covered time or fabricated
   energy.
@@ -166,7 +183,10 @@ Checkpoint file `energy_state.json` schema v2
   `max_uncheckpointed_loss_s`;
 - deep-copied counter state, directional counters, PCU modules, last sequence;
 - partial bucket state (`bucket_start`, `bucket_stats`, bucket observed/failed
-  flags) and PCU bucket stats;
+  flags, plus per-minute `open_buckets` frames, `channel_last_seen_at` and
+  `channel_absent_after` physical sealing/missing-evidence watermarks) and PCU
+  bucket stats; legacy v2 payloads with only single-bucket state remain
+  accepted;
 - restart continuity markers (last sample timestamps per channel);
 - a SHA-256 checksum over canonical JSON.
 
