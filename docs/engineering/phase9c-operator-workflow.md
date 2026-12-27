@@ -159,6 +159,12 @@ Observed running state on the deployed `65374f8` revision:
      stay disabled with explicit explanations.
    - Saving reports that a differing reference is pending explicit activation;
      no automatic inverter write occurs.
+   - The Inverter Control operating-mode panel retains the last verified mode
+     during transient missing evidence and shows `Mode unverified · last
+     Passive (3)` with the Passive content stable, rather than coercing
+     `null` to Self-use (0) and jumping between modes. A browser regression
+     covers Passive → temporary missing mode evidence → Passive with no
+     Self-use selection recorded.
 
 ## Complete operation matrix
 
