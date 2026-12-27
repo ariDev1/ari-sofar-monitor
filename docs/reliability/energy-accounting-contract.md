@@ -129,6 +129,13 @@ Coverage and quality rules:
   without bridging or fabricating energy. Present-but-stale/gated or absent
   source blocks provide explicit missing evidence at snapshot time so open
   frames remain bounded.
+- Non-counter summary coverage is cadence-aware from the configured source
+  block cadence (for example the BMS protection cadence) with a bounded timing
+  tolerance of `min(poll_interval_s, 0.25 * nominal_cadence)`. Intervals within
+  `nominal_cadence + tolerance` are accepted as jitter; a genuine missed cycle
+  (at least one full cadence late) remains a gap. Directional energy counters
+  keep the strict fixed `NORMAL_ENERGY_MAX_GAP_S` (5 s) gap limit unchanged, so
+  non-counter cadence tolerance never relaxes energy integration limits.
 - A missing/stale/failed/decode-failed/attribution-withheld source breaks
   continuity, increments gaps and does not add covered time or fabricated
   energy.

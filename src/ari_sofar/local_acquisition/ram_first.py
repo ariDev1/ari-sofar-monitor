@@ -89,6 +89,8 @@ SUMMARY_BMS_NULL_PROVENANCE_AMBIGUOUS = BMS_SCALING_PROVENANCE_AMBIGUOUS_GLOBAL
 ENERGY_SUMMARY_INTEGRATION_BASIS = (
     "exact_piecewise_linear_directional_summary_with_sample_interval_bounds")
 NORMAL_ENERGY_MAX_GAP_S = 5.0
+DEFAULT_BMS_SUMMARY_CADENCE_S = 5.0
+SUMMARY_COVERAGE_JITTER_FRACTION = 0.25
 _MAX_FINALIZED_FRAME_TOMBSTONES = 1024
 
 _CHANNEL_BLOCK = {
@@ -756,9 +758,18 @@ class EnergyIntegrator:
     """Exact in-RAM directional Wh integration and minute bucket aggregation."""
 
     def __init__(self, *, device_id: str, checkpoint: Mapping[str, Any] | None = None,
-                 checkpoint_interval_s: float = DEFAULT_ENERGY_CHECKPOINT_S):
+                 checkpoint_interval_s: float = DEFAULT_ENERGY_CHECKPOINT_S,
+                 summary_cadence_s: Mapping[str, float] | None = None,
+                 poll_interval_s: float = 1.0):
         self.device_id = device_id
         self.checkpoint_interval_s = float(checkpoint_interval_s)
+        self.poll_interval_s = max(0.0, float(poll_interval_s))
+        self._summary_cadence_s: dict[str, float] = {}
+        if isinstance(summary_cadence_s, Mapping):
+            for key, value in summary_cadence_s.items():
+                if isinstance(key, str) and key and _finite(value) and \
+                        float(value) > 0:
+                    self._summary_cadence_s[key] = float(value)
         self._lock = threading.RLock()
         self.counters: dict[str, dict[str, Any]] = {}
         self.channel_state: dict[str, dict[str, Any]] = {}
@@ -1433,6 +1444,32 @@ class EnergyIntegrator:
                 self.counters[name]["last_sample_at"] = _iso(sample_at)
                 self.counters[name]["last_source_value"] = current
 
+    def _summary_cadence_for(self, name: str) -> float | None:
+        cadence = self._summary_cadence_s.get(name)
+        if cadence is not None:
+            return cadence
+        channel_block = _CHANNEL_BLOCK.get(name)
+        block_name = channel_block[0] if channel_block is not None else None
+        if block_name is not None:
+            cadence = self._summary_cadence_s.get(block_name)
+            if cadence is not None:
+                return cadence
+            if block_name == "bms_realtime":
+                return DEFAULT_BMS_SUMMARY_CADENCE_S
+        return None
+
+    def _coverage_max_gap_s(self, name: str) -> float:
+        cadence = self._summary_cadence_for(name)
+        if cadence is None or cadence <= 0:
+            return NORMAL_ENERGY_MAX_GAP_S
+        # Permit bounded scheduler/measurement jitter around a configured
+        # non-counter cadence: at most one poll tick or 25 % of the nominal
+        # cadence, whichever is smaller. A genuine missed cycle is >= 2x the
+        # nominal cadence and therefore remains a gap.
+        tolerance = min(self.poll_interval_s,
+                        cadence * SUMMARY_COVERAGE_JITTER_FRACTION)
+        return cadence + max(0.0, tolerance)
+
     def _summary_channels(self) -> tuple[str, ...]:
         dynamic = tuple(
             pcu_energy_channel(module, kind)
@@ -1923,7 +1960,7 @@ class EnergyIntegrator:
                                 stat_cur.get("conflicts") or 0) + 1
                         self._touch_channel(name, sample_at)
                         continue
-                    elif dt > NORMAL_ENERGY_MAX_GAP_S:
+                    elif dt > self._coverage_max_gap_s(name):
                         self._increment_gap(stat_cur, max_gap_s=dt)
                         prev_stat["previous_sample_at"] = None
                     else:
@@ -3863,9 +3900,27 @@ class RamFirstRuntime:
                 self._summary_error = f"{type(exc).__name__}: {exc}"
         checkpoint, checkpoint_recovery = self._load_checkpoint_with_status()
         self._checkpoint_recovery = checkpoint_recovery
+        from .plan import SPEC_BY_NAME
+        group_cadence_s = {
+            "essential": config.poll_interval_s,
+            "state": config.state_interval_s,
+            "dc_bus": config.dc_bus_interval_s,
+            "mask": config.mask_refresh_s,
+            "mode": config.mode_interval_s,
+            "battery_limits": config.battery_limits_interval_s,
+            "bms_protection": config.passive_fault_bms_interval_s,
+            "pcu": config.pcu_interval_s,
+        }
+        summary_cadence_s = {
+            block_name: float(group_cadence_s[spec.interval_group])
+            for block_name, spec in SPEC_BY_NAME.items()
+            if spec.interval_group in group_cadence_s
+        }
         self.energy = EnergyIntegrator(
             device_id=config.device_id, checkpoint=checkpoint,
-            checkpoint_interval_s=config.recording.energy_checkpoint_interval_s)
+            checkpoint_interval_s=config.recording.energy_checkpoint_interval_s,
+            summary_cadence_s=summary_cadence_s,
+            poll_interval_s=config.poll_interval_s)
         self.event_log = event_log
         self._queue: queue.Queue = queue.Queue(maxsize=512)
         self._stop = threading.Event()
