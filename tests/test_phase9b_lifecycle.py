@@ -20,8 +20,9 @@ from ari_sofar.devices import CommunicationInterface
 from ari_sofar.ems_controller.api import StatusApi
 from ari_sofar.ems_controller.controller import ShadowController
 from ari_sofar.ems_controller.execution import (
-    STATE_ACTIVE, STATE_COMMUNICATION_LOST, STATE_MANUAL_OWNERSHIP,
-    decode_schedule,
+    STATE_ACTIVE, STATE_COMMUNICATION_LOST, STATE_FAULT,
+    STATE_MANUAL_OWNERSHIP, STATE_MONITORING, STATE_RECOVERING,
+    decode_schedule, encode_schedule,
 )
 from ari_sofar.local_acquisition.client import SnapshotClientError
 from ari_sofar.web import snapshot_views
@@ -263,9 +264,11 @@ class SimulatedOwnership:
         pass
 
 
-def _integrated(tmp_path, monkeypatch, *, manual_max_commands=3):
+def _integrated(tmp_path, monkeypatch, *, manual_max_commands=3,
+                ems_max_writes_per_boot=None, initial_mode=0,
+                initial_schedule=(0, 0, 0), partial_fault_mask=False):
     owner_dir = tmp_path / "owner"
-    owner_dir.mkdir()
+    owner_dir.mkdir(parents=True, exist_ok=True)
     clock = FakeClock(datetime.now(timezone.utc) - timedelta(seconds=1))
     owner, _ = _owner(owner_dir, transport=FakeReadTransport(), clock=clock)
     try:
@@ -282,10 +285,17 @@ def _integrated(tmp_path, monkeypatch, *, manual_max_commands=3):
         lambda _device: snapshot_client)
 
     gateway = IntegratedGateway()
+    gateway.blocks[0x1110] = [int(initial_mode)]
+    gateway.set_schedule(*initial_schedule)
+    if partial_fault_mask:
+        from test_phase9_manual import _partial
+        _partial(snapshot, snapshot_client)
+        gateway.blocks[0x0400] = list(
+            snapshot["blocks"]["realtime_sysinfo_mask"]["raw_words"])
     ownership = SimulatedOwnership()
 
     viewer_dir = tmp_path / "viewer"
-    viewer_dir.mkdir()
+    viewer_dir.mkdir(parents=True, exist_ok=True)
     app, home, production, manager, _fake, auth_path = _control_service(
         viewer_dir)
     auth_data = json.loads(auth_path.read_text())
@@ -314,6 +324,15 @@ def _integrated(tmp_path, monkeypatch, *, manual_max_commands=3):
     ems_dir = tmp_path / "ems"
     controller, _, _, controller_clock = _controller(
         ems_dir, gateway=gateway, ownership=ownership, api_enabled=True)
+    if ems_max_writes_per_boot is not None:
+        from dataclasses import replace as dc_replace
+        controller.config = dc_replace(
+            controller.config,
+            execution=dc_replace(
+                controller.config.execution,
+                max_writes_per_boot=int(ems_max_writes_per_boot)))
+        controller.execution.config = controller.config
+        controller.execution.execution_config = controller.config.execution
     api = StatusApi(controller.config.api, controller).start()
     proxy = EmsControllerProxy(EmsControllerViewConfig(
         enabled=True, address="127.0.0.1", port=api.port,
@@ -1271,3 +1290,324 @@ def test_gateway_reconnection_after_manual_return_supervises_without_writes(
         asyncio.run(run())
     finally:
         h.close()
+
+
+def _exact_ari_harness(tmp_path, monkeypatch):
+    """Build the exact known ARI production EMS/Viewer state synthetically."""
+    from ari_sofar.ems_controller.plan import BLOCK_SPECS, supported_runs
+    from test_ems_controller import ReadOnlyFakeTransport
+    from test_ems_phase8_2a import _rewrite_persisted_state
+
+    h = _integrated(
+        tmp_path, monkeypatch, manual_max_commands=3,
+        ems_max_writes_per_boot=8, initial_mode=3,
+        initial_schedule=(0, 0, 0), partial_fault_mask=True)
+    assert h.device.firmware == "V120005"
+    assert h.device.protocol_version == "01.36"
+    assert h.device.transport == "shared_snapshot"
+    mask = h.snapshot["blocks"]["realtime_sysinfo_mask"]["raw_words"]
+    assert mask == h.gateway.blocks[0x0400]
+    assert supported_runs(
+        BLOCK_SPECS["fault_words_1_18"], mask, 0x0400) == ((0x0405, 12),)
+    assert supported_runs(
+        BLOCK_SPECS["fault_words_19_30"], mask, 0x0400) == ((0x0432, 12),)
+    fault_1_18 = h.snapshot["blocks"]["fault_words_1_18"]
+    assert fault_1_18["outcome"] == "unsupported_by_mask"
+    assert fault_1_18["capability_mask"]["partial"] is True
+    assert fault_1_18["capability_mask"]["supported_addresses"] == list(
+        range(0x0405, 0x0411))
+    assert h.snapshot["blocks"]["fault_words_19_30"]["outcome"] == (
+        "success")
+    assert h.gateway.mode() == 3
+    assert h.gateway.blocks[0x1184] == [0, 0]
+    assert h.gateway.schedule() == {
+        "gdes_w": 0, "blo_w": 0, "bup_w": 0}
+
+    snapshot_path = h.ems_dir / "state" / "original-snapshot.json"
+    started = h.proxy.execution_action("start", {})
+    assert started["request_status"] == "success", started
+    assert h.gateway.mode() == 3
+    assert h.gateway.schedule() == {
+        "gdes_w": 0, "blo_w": 100, "bup_w": 400}
+    assert h.gateway.write_attempts[-1] == (
+        0x1187, encode_schedule({"gdes_w": 0, "blo_w": 100, "bup_w": 400}))
+    assert h.controller.execution_status()["write_count_boot"] == 1
+    original_document = json.loads(snapshot_path.read_text())
+    assert original_document["original"]["mode"] == 3
+    assert original_document["original"]["gdes_w"] == 0
+    assert original_document["original"]["blo_w"] == 0
+    assert original_document["original"]["bup_w"] == 0
+    assert original_document["original"]["timeout_s"] == 0
+    assert original_document["original"]["timeout_action"] == 0
+    assert original_document["original"]["raw_words"]["schedule"] == (
+        encode_schedule({"gdes_w": 0, "blo_w": 0, "bup_w": 0}))
+    original_bytes = snapshot_path.read_bytes()
+
+    # Persisted exact production state: 7/8 writes consumed, 6 restart
+    # recovery writes, one reserved restoration write, no normal headroom.
+    config = h.controller.config
+    h.controller.close()
+    h.api.stop()
+    _rewrite_persisted_state(
+        config, STATE_ACTIVE,
+        write_count_boot=7, restart_recovery_writes=6,
+        ownership_held=False, gateway_ownership=None,
+        restoration_required=True, restoration_verified=False,
+        unresolved_write=None, restoration_failed=False)
+
+    restarted = ShadowController(
+        config, transport=ReadOnlyFakeTransport(),
+        execution_reader=h.gateway, execution_writer=h.gateway,
+        execution_ownership=h.ownership,
+        clock=h.controller_clock.monotonic,
+        wall_clock=h.controller_clock.wall)
+    writes_before_recovery = len(h.gateway.write_attempts)
+    recovered = restarted.execution.recover_on_start()
+    assert recovered["state"] == STATE_ACTIVE, recovered
+    assert len(h.gateway.write_attempts) == writes_before_recovery
+    restarted._evaluate_and_publish(
+        restarted.clock(), restarted.wall_clock().isoformat(),
+        source="synthetic_exact_ari_recovery")
+    restarted_api = StatusApi(restarted.config.api, restarted).start()
+    restarted_proxy = EmsControllerProxy(EmsControllerViewConfig(
+        enabled=True, address="127.0.0.1", port=restarted_api.port,
+        status_token_file=str(h.ems_dir / "api.token"),
+        config_token_file=str(h.ems_dir / "configuration.token")))
+    h.runtime.ems_controller_proxy = restarted_proxy
+    h.controller = restarted
+    h.api = restarted_api
+    h.proxy = restarted_proxy
+    h.close = lambda: (restarted_api.stop(), restarted.close())
+    h.sync()
+
+    status = restarted.execution_status()
+    assert status["state"] == STATE_ACTIVE
+    assert status["active_regulation"] is True
+    assert status["regulation_confirmed"] is True
+    assert status["write_count_boot"] == 7
+    assert status["max_writes_per_boot"] == 8
+    assert status["restart_recovery_writes"] == 6
+    assert status["restoration_write_reserve"] == 1
+    assert status["max_writes_per_boot"] - status["write_count_boot"] - \
+        status["restoration_write_reserve"] == 0
+    assert status["restoration_required"] is True
+    assert status["restoration_verified"] is False
+    assert status["unresolved_write"] is None
+    assert status["restoration_failed"] is False
+    assert status["desired"] == {
+        "mode": 3, "gdes_w": 0, "blo_w": 100, "bup_w": 400,
+        "timeout_s": 0, "timeout_action": 0}
+    assert status["last_verified_actual"]["mode"] == 3
+    assert status["last_verified_actual"]["gdes_w"] == 0
+    assert status["last_verified_actual"]["blo_w"] == 100
+    assert status["last_verified_actual"]["bup_w"] == 400
+    assert snapshot_path.read_bytes() == original_bytes
+    return h, snapshot_path, original_bytes
+
+
+def _replace_with_restarted_controller(h):
+    from test_ems_controller import ReadOnlyFakeTransport
+
+    config = h.controller.config
+    h.controller.close()
+    h.api.stop()
+    restarted = ShadowController(
+        config, transport=ReadOnlyFakeTransport(),
+        execution_reader=h.gateway, execution_writer=h.gateway,
+        execution_ownership=h.ownership,
+        clock=h.controller_clock.monotonic,
+        wall_clock=h.controller_clock.wall)
+    writes_before = len(h.gateway.write_attempts)
+    recovered = restarted.execution.recover_on_start()
+    assert recovered["state"] == STATE_ACTIVE, recovered
+    assert len(h.gateway.write_attempts) == writes_before
+    restarted._evaluate_and_publish(
+        restarted.clock(), restarted.wall_clock().isoformat(),
+        source="synthetic_post_manual_return_recovery")
+    restarted_api = StatusApi(restarted.config.api, restarted).start()
+    restarted_proxy = EmsControllerProxy(EmsControllerViewConfig(
+        enabled=True, address="127.0.0.1", port=restarted_api.port,
+        status_token_file=str(h.ems_dir / "api.token"),
+        config_token_file=str(h.ems_dir / "configuration.token")))
+    h.runtime.ems_controller_proxy = restarted_proxy
+    h.controller = restarted
+    h.api = restarted_api
+    h.proxy = restarted_proxy
+    h.close = lambda: (restarted_api.stop(), restarted.close())
+    h.sync()
+    return recovered
+
+
+def test_exact_ari_production_state_manual_lifecycle_and_reserved_restoration(
+        tmp_path, monkeypatch):
+    h, snapshot_path, original_bytes = _exact_ari_harness(
+        tmp_path / "lifecycle", monkeypatch)
+    try:
+        assert h.proxy.execution_action("manual-control", {})[
+            "request_status"] == "success"
+        published = h.controller.published_execution_status()
+        assert published["state"] == STATE_MANUAL_OWNERSHIP
+        assert published["ownership"]["held"] is False
+        assert h.ownership.holder is None
+        writes_at_handover = len(h.gateway.write_attempts)
+
+        async def run():
+            async with TestClient(TestServer(h.app)) as client:
+                started = await _post(
+                    client, h.device.id, "session",
+                    {"operator": "test-op", "experiment_id": "exact-ari",
+                     "max_commands": 3})
+                assert started["request_status"] == "success", started
+                original = started["session"]["original_values"]
+                assert original["energy_storage_mode"] == 3
+                assert original["gdes_w"] == 0
+                assert original["blo_w"] == 100
+                assert original["bup_w"] == 400
+                assert original["timeout_s"] == 0
+                assert original["timeout_action"] == 0
+                budget = started["state"]["manual_research"]["command_budget"]
+                assert budget["total_authorized"] == 3
+                assert budget["commands_consumed"] == 0
+                manual_guard_state = started["state"]["manual_research"][
+                    "ems_guard"]
+                assert manual_guard_state["blocked"] is False
+                assert manual_guard_state["state"] == STATE_MANUAL_OWNERSHIP
+
+                for value in (197, 400):
+                    proposed = await _post(
+                        client, h.device.id, "propose",
+                        {"values": {"blo_w": value}})
+                    assert proposed["request_status"] == "success", proposed
+                    reviewed = await _post(client, h.device.id, "review", {})
+                    assert reviewed["review"]["executable"] is True, reviewed
+                    applied = await (await _phase2c_bound_apply_post(
+                        client, h.device.id,
+                        {"recovery_wait_s": 0})).json()
+                    assert applied["request_status"] == "success", applied
+                    assert h.gateway.mode() == 3
+                    assert h.gateway.schedule() == {
+                        "gdes_w": 0, "blo_w": value, "bup_w": 400}
+                    status = h.controller.execution_status()
+                    assert status["state"] == STATE_MANUAL_OWNERSHIP
+                    assert status["write_count_boot"] == 7
+                    assert snapshot_path.read_bytes() == original_bytes
+                    h.sync()
+
+                restored = await _post(
+                    client, h.device.id, "restore",
+                    {"recovery_wait_s": 0})
+                assert restored["request_status"] == "success", restored
+                assert restored["restoration_verified"] is True
+                assert h.gateway.mode() == 3
+                assert h.gateway.schedule() == {
+                    "gdes_w": 0, "blo_w": 100, "bup_w": 400}
+                status = h.controller.execution_status()
+                assert status["write_count_boot"] == 7
+                assert snapshot_path.read_bytes() == original_bytes
+                h.sync()
+                state = await (await client.get(
+                    f"/api/v1/ems/devices/{h.device.id}/control")).json()
+                budget = state["manual_research"]["command_budget"]
+                assert budget["total_authorized"] == 3
+                assert budget["commands_consumed"] == 3
+                assert budget["commands_remaining"] == 0
+                ended = await _post(client, h.device.id, "session/end", {})
+                assert ended["request_status"] == "success", ended
+
+                writes_before_return = len(h.gateway.write_attempts)
+                returned = h.proxy.execution_action("start", {})
+                assert returned["request_status"] == "success", returned
+                assert len(h.gateway.write_attempts) == writes_before_return
+                active = h.controller.execution_status()
+                assert active["state"] == STATE_ACTIVE
+                assert active["active_regulation"] is True
+                assert active["regulation_confirmed"] is True
+                assert active["ownership"]["held"] is True
+                assert active["write_count_boot"] == 7
+                assert active["restart_recovery_writes"] == 6
+                assert active["restoration_write_reserve"] == 1
+                assert active["restoration_required"] is True
+                assert active["restoration_verified"] is False
+                assert active["unresolved_write"] is None
+                assert snapshot_path.read_bytes() == original_bytes
+                h.sync()
+
+                writes_before_supervision = len(h.gateway.write_attempts)
+                supervised = h.controller.execution.supervise()
+                assert supervised["state"] == STATE_ACTIVE
+                assert len(h.gateway.write_attempts) == (
+                    writes_before_supervision)
+                assert snapshot_path.read_bytes() == original_bytes
+
+        asyncio.run(run())
+        assert len(h.gateway.write_attempts) == writes_at_handover + 3
+
+        # Autonomous recovery after a controller restart with matching
+        # profile requires zero writes and preserves 7/8 + reserve 1.
+        recovered = _replace_with_restarted_controller(h)
+        assert recovered["state"] == STATE_ACTIVE
+        status = h.controller.execution_status()
+        assert status["write_count_boot"] == 7
+        assert status["restart_recovery_writes"] == 6
+        assert status["restoration_write_reserve"] == 1
+        assert status["active_regulation"] is True
+        assert snapshot_path.read_bytes() == original_bytes
+    finally:
+        h.close()
+
+    # Separate simulated continuation: explicit Stop & Restore returns to
+    # Passive mode 3 + 0/0/0 using exactly the one remaining EMS write.
+    h2, snapshot2, original2 = _exact_ari_harness(
+        tmp_path / "stop-restore-continuation", monkeypatch)
+    try:
+        attempts_before = len(h2.gateway.write_attempts)
+        stopped = h2.proxy.execution_action("stop-restore", {})
+        assert stopped["request_status"] == "success", stopped
+        assert stopped.get("restored_verified") is True
+        assert len(h2.gateway.write_attempts) == attempts_before + 1
+        assert h2.gateway.write_attempts[attempts_before] == (
+            0x1187, encode_schedule({"gdes_w": 0, "blo_w": 0, "bup_w": 0}))
+        assert h2.gateway.mode() == 3
+        assert h2.gateway.schedule() == {
+            "gdes_w": 0, "blo_w": 0, "bup_w": 0}
+        assert h2.gateway.blocks[0x1184] == [0, 0]
+        status = h2.controller.execution_status()
+        assert status["state"] == STATE_MONITORING
+        assert status["write_count_boot"] == 8
+        assert status["restoration_verified"] is True
+        assert status["restoration_required"] is False
+        assert snapshot2.read_bytes() == original2
+    finally:
+        h2.close()
+
+    # Separate profile-drift continuation: normal recovery drift cannot
+    # consume the one reserved restoration write.
+    h3, snapshot3, original3 = _exact_ari_harness(
+        tmp_path / "profile-drift", monkeypatch)
+    try:
+        h3.gateway.set_schedule(0, 50, 300)
+        h3.gateway.blocks[0x0404] = [1]
+        transition = h3.controller.execution.supervise()
+        assert transition["state"] == STATE_RECOVERING
+        h3.gateway.blocks[0x0404] = [2]
+        attempts_before = len(h3.gateway.write_attempts)
+        blocked = h3.controller.execution.supervise()
+        assert blocked["state"] == STATE_FAULT, blocked
+        assert blocked["reason"] == "write_budget_reserved_for_restoration"
+        assert len(h3.gateway.write_attempts) == attempts_before
+        status = h3.controller.execution_status()
+        assert status["write_count_boot"] == 7
+        assert status["restoration_write_reserve"] == 1
+        assert status["restoration_required"] is True
+        assert status["restoration_verified"] is False
+        assert snapshot3.read_bytes() == original3
+        # The reserved slot still restores the captured original exactly.
+        stopped = h3.proxy.execution_action("stop-restore", {})
+        assert stopped["request_status"] == "success", stopped
+        assert len(h3.gateway.write_attempts) == attempts_before + 1
+        assert h3.gateway.mode() == 3
+        assert h3.gateway.schedule() == {
+            "gdes_w": 0, "blo_w": 0, "bup_w": 0}
+        assert h3.controller.execution_status()["write_count_boot"] == 8
+    finally:
+        h3.close()
