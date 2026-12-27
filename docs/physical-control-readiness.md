@@ -92,7 +92,7 @@ permission.
 | Pack charge/discharge current limits `0x0644/0x0645` | Persisted `diagnostics_battery_limits` plan, interval 3600 s; latest stored evidence was stale for control | Documented pack current limit; dynamic BMS authority unverified |
 | Dynamic BMS charge/discharge **power** limits | No verified register/evidence found | Missing/unavailable for control |
 | BMS charge/discharge permission/enable | No validated register identified | Missing; unknown for control |
-| BMS real-time voltage/current/SOC/SOH/temperature/protection | Stored raw/diagnostic evidence exists, but BMS current sign/scale/boundary, temperature scale anomalies and protection bit meanings are unresolved | Research/display only, not qualified BMS permission |
+| BMS real-time voltage/current/SOC/SOH/temperature/protection | Firmware-specific scaling is verified from V120005/V112351 response builders (temperature/current/capacity); raw words preserved. BMS current sign/measurement point, capacity physical unit, low-side voltage boundary and protection bit meanings remain unresolved | Research/display only, not qualified BMS permission |
 | BMS alarm words `0x9016/0x9017` | Raw words preserved; vendor bit meanings unpublished (ARI earlier bit 28 set, Labor zero) | Unresolved; zero not alarm-free |
 | Battery voltage/current/power/SOC/temperature `0x0604–0x0609` | Live production telemetry (fast) | Actual measured battery quantities; not dynamic BMS limits |
 | Static/nominal BTS 5K ratings | `2 × 5.12 kWh` calculated candidate from module string/layout | Nominal information only; never substituted for BMS permission |

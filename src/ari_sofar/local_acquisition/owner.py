@@ -236,6 +236,8 @@ class LocalAcquisitionOwner:
                     config.history_path, device_id=config.device_id,
                     catalogue_id=config.catalogue_id,
                     catalogue_version=config.catalogue_version,
+                    firmware=config.firmware,
+                    protocol_version=config.protocol_version,
                     retention_hours=config.recording.retention_hours,
                     max_rows=config.recording.max_rows,
                     prune_interval_s=config.recording.prune_interval_s,

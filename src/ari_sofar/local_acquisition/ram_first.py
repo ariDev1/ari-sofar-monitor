@@ -27,6 +27,7 @@ from ..storage_support import (
 )
 from ..private_fs import (ensure_private_dir, ensure_private_parent,
                           secure_sqlite_files)
+from ..bms_telemetry import resolve_profile as resolve_bms_profile
 from ..energy_accounting import (
     CHANNEL_ENERGY_COUNTERS, DIRECTIONAL_DEFINITION, INTERVAL_SEMANTICS,
     SOURCE_CONVENTIONS, directional_metadata, segment_directional_energy_wh,
@@ -1768,9 +1769,11 @@ class SummaryStore:
     def __init__(self, path: str | Path, *, device_id: str,
                  minute_retention_days: int = DEFAULT_MINUTE_RETENTION_DAYS,
                  hour_retention_days: int = DEFAULT_HOUR_RETENTION_DAYS,
-                 day_retention_days: int = DEFAULT_DAY_RETENTION_DAYS):
+                 day_retention_days: int = DEFAULT_DAY_RETENTION_DAYS,
+                 bms_scaling_profile: str | None = None):
         self.path = Path(path).expanduser()
         self.device_id = device_id
+        self.bms_scaling_profile = bms_scaling_profile
         self.minute_retention_days = int(minute_retention_days)
         self.hour_retention_days = int(hour_retention_days)
         self.day_retention_days = int(day_retention_days)
@@ -1839,6 +1842,11 @@ class SummaryStore:
             self.db.execute(
                 "INSERT OR REPLACE INTO summary_meta(key,value) VALUES('schema_version',?)",
                 (SUMMARY_SCHEMA_VERSION,))
+            if self.bms_scaling_profile is not None:
+                self.db.execute(
+                    "INSERT OR REPLACE INTO summary_meta(key,value) "
+                    "VALUES('bms_scaling_profile',?)",
+                    (self.bms_scaling_profile,))
             self.db.commit()
 
     @staticmethod
@@ -2378,12 +2386,21 @@ class SummaryStore:
         params.append(limit + 1)
         query_error = None
         unavailable_reason = None
+        summary_profile = None
         try:
             db = open_sqlite_readonly(
                 self.path, timeout=5, row_factory=sqlite3.Row,
                 busy_timeout_ms=5000, allow_clean_closed_immutable=False)
             try:
                 rows = db.execute(sql, params).fetchall()
+                try:
+                    profile_row = db.execute(
+                        "SELECT value FROM summary_meta WHERE key=?",
+                        ("bms_scaling_profile",)).fetchone()
+                    summary_profile = (profile_row[0]
+                                       if profile_row is not None else None)
+                except sqlite3.Error:
+                    summary_profile = None
             finally:
                 db.close()
         except ReadOnlySqliteUnavailable as exc:
@@ -2441,6 +2458,7 @@ class SummaryStore:
                 "catalogue_version": "v2",
                 "decoder_version": "summary/2",
                 "source": "omarchy_summary",
+                "bms_scaling_profile": summary_profile,
                 "block_name": "summary",
                 "resolution": row["resolution"],
                 "aggregation": "mean" if not row["channel"].startswith("integrated_") else "end_accumulator",
@@ -2894,6 +2912,9 @@ class RamFirstRuntime:
         self.device_id = config.device_id
         self.catalogue_id = config.catalogue_id
         self.catalogue_version = config.catalogue_version
+        self.bms_scaling_profile = resolve_bms_profile(
+            getattr(config, "firmware", None),
+            getattr(config, "protocol_version", None)).get("profile")
         self._wall_clock = wall_clock
         self._lock = threading.RLock()
         self.history_session_id = uuid.uuid4().hex
@@ -2915,7 +2936,8 @@ class RamFirstRuntime:
                     device_id=config.device_id,
                     minute_retention_days=config.recording.minute_retention_days,
                     hour_retention_days=config.recording.hour_retention_days,
-                    day_retention_days=config.recording.day_retention_days)
+                    day_retention_days=config.recording.day_retention_days,
+                    bms_scaling_profile=self.bms_scaling_profile)
             except Exception as exc:
                 self._summary_error = f"{type(exc).__name__}: {exc}"
         checkpoint, checkpoint_recovery = self._load_checkpoint_with_status()
@@ -3000,7 +3022,10 @@ class RamFirstRuntime:
                 try:
                     decoded = decode_block_fields(
                         name, raw, catalogue_id=self.catalogue_id,
-                        catalogue_version=self.catalogue_version)
+                        catalogue_version=self.catalogue_version,
+                        firmware=getattr(self.config, "firmware", None),
+                        protocol_version=getattr(
+                            self.config, "protocol_version", None))
                 except Exception as exc:
                     quality = "decode_error"
                     error = f"{type(exc).__name__}: {exc}"
@@ -3023,6 +3048,16 @@ class RamFirstRuntime:
                     "catalogue_id": metric["catalogue_id"],
                     "catalogue_version": metric["catalogue_version"],
                     "decoder_version": metric["decoder_version"],
+                    **{
+                        key: metric[key] for key in (
+                            "firmware_scaling_profile",
+                            "firmware_scaling_status",
+                            "firmware_scaling_basis",
+                            "firmware_scale", "documented_scale",
+                            "raw_integer", "capacity_unit_status",
+                            "current_sign_status")
+                        if key in metric
+                    },
                     "source": "local_acquisition",
                     "block_name": name,
                     "request_started_at": block.get("request_started_at"),

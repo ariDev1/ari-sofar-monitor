@@ -9,6 +9,11 @@ device_id = "inverter_home"          # inverter_home or inverter_lab
 owner_id = "omarchy-local-acquisition"
 catalogue_id = "sofar_hyd_g3_v06"
 catalogue_version = "0.6.0"
+# Optional explicit inverter firmware identity for firmware-specific BMS
+# register scaling (V120005/01.36 and V112351/01.08 verified statically).
+# When omitted, the documented deployment mapping for device_id is used.
+# firmware = "V120005"
+# protocol_version = "01.36"
 
 # Actual Phase 3A measurements: avg monitor cycle 0.668 s at 1 s cadence with
 # ~0.092 s slack; target one-second essential cadence and use remaining slack

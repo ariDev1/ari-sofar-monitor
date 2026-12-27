@@ -102,12 +102,10 @@ export const DIAGNOSTIC_FIELDS = Object.freeze({
       note: "BMS voltage is a different measurement scope from the inverter battery interface."},
     I: {kind: "diagnostics_bms", field: "bms_total_current",
       label: "BMS total current", unit: "A",
-      note: "BMS current sign, scale and measurement point remain unresolved."},
+      note: "Firmware-specific scaling is verified from the inverter response builder (V120005 x0.1 A, V112351 x0.01 A); current sign convention and measurement point remain unresolved."},
     CAP: {kind: "diagnostics_bms", field: "bms_realtime_capacity",
       label: "BMS reported capacity", unit: "unresolved",
-      note: "Documented unit is not established; the raw value is shown. " +
-        "Candidate interpretations are 0.1 Ah remaining capacity or a " +
-        "firmware-dependent 0.1 % scale."},
+      note: "Firmware-specific scaling is verified from the inverter response builder (V120005 x1, V112351 x0.1) but the physical unit is not established (0.1 % vs 0.1 Ah); the raw word is preserved and percent is never implied."},
     TEMP: {kind: "diagnostics_bms", field: "bms_cell_average_temperature",
       label: "BMS cell average temperature", unit: "°C"},
     CLIMIT: {kind: "diagnostics_battery_limits", field: "battery_charge_current_limit",
@@ -191,7 +189,7 @@ export const PERSISTENT_FIELD_LABELS = Object.freeze({
   P: "Power · inverter vs BMS candidate",
   TEMP: "Temperature · inverter vs BMS",
   SOH: "SOH · inverter vs BMS",
-  CAP: "BMS capacity · raw unresolved",
+  CAP: "BMS capacity · firmware-scaled, unit unresolved",
   ECHG: "Locally integrated charge",
   EDIS: "Locally integrated discharge",
   ENET: "Locally integrated net",
@@ -210,7 +208,7 @@ export const PERSISTENT_FIELDS = Object.freeze({
       kind: "inverter"},
     {phase: "l2", channel: "bms_soc", label: "BMS SOC", unit: "%",
       dashed: true, marker: "square", kind: "bms",
-      boundary: "BMS pack telemetry 0x900E/8 · decoding unverified"},
+      boundary: "Shared local-acquisition BMS pack telemetry 0x900E/8 · firmware-specific scaling verified from raw words; raw evidence preserved"},
   ],
   DSOC: [
     {phase: "l3", channel: "derived_soc_difference",
@@ -224,7 +222,7 @@ export const PERSISTENT_FIELDS = Object.freeze({
       kind: "inverter"},
     {phase: "l2", channel: "bms_total_voltage", label: "BMS voltage",
       unit: "V", dashed: true, marker: "square", kind: "bms",
-      boundary: "BMS pack total voltage 0x900F · decoding unverified"},
+      boundary: "BMS pack total voltage 0x900F · firmware scale ×0.1 V (both builds); raw word preserved"},
   ],
   I: [
     {phase: "total", channel: "battery1_current", label: "Inverter current",
@@ -232,7 +230,7 @@ export const PERSISTENT_FIELDS = Object.freeze({
       kind: "inverter"},
     {phase: "l2", channel: "bms_total_current", label: "BMS current",
       unit: "A", dashed: true, marker: "square", kind: "bms",
-      boundary: "BMS pack current 0x9010/1 · sign, scale and measurement point unresolved"},
+      boundary: "BMS pack current 0x9010/1 · firmware-specific scale verified (V120005 ×0.1 A, V112351 ×0.01 A); sign and measurement point unresolved; raw word preserved"},
   ],
   P: [
     {phase: "total", channel: "battery1_power", label: "Inverter power",
@@ -242,7 +240,7 @@ export const PERSISTENT_FIELDS = Object.freeze({
       label: "BMS V×I candidate", unit: "W", dashed: true,
       marker: "square", derived: true,
       dependencies: ["bms_total_voltage", "bms_total_current"],
-      boundary: "Display candidate from unverified BMS voltage and current; not a BMS power measurement"},
+      boundary: "Display candidate from firmware-scaled BMS voltage and current; BMS current sign/measurement point unresolved; not a BMS power measurement"},
   ],
   TEMP: [
     {phase: "total", channel: "battery1_temperature", label: "Inverter temperature",
@@ -251,7 +249,7 @@ export const PERSISTENT_FIELDS = Object.freeze({
     {phase: "l2", channel: "bms_cell_average_temperature",
       label: "BMS cell avg. temperature", unit: "°C", dashed: true,
       marker: "square", kind: "bms",
-      boundary: "BMS cell average temperature 0x9011/1 · decoding unverified"},
+      boundary: "BMS cell average temperature 0x9011/1 · firmware-specific scale verified (V120005 ×0.1 °C, V112351 ×1 °C); raw word preserved"},
   ],
   SOH: [
     {phase: "total", channel: "battery1_soh", label: "Inverter SOH",
@@ -259,13 +257,13 @@ export const PERSISTENT_FIELDS = Object.freeze({
       kind: "inverter"},
     {phase: "l2", channel: "bms_soh", label: "BMS SOH", unit: "%",
       dashed: true, marker: "square", kind: "bms",
-      boundary: "BMS pack realtime SOH 0x9013/1 · decoding unverified"},
+      boundary: "BMS pack realtime SOH 0x9013/1 · raw %; same scale on both builds"},
   ],
   CAP: [
     {phase: "l2", channel: "bms_realtime_capacity",
-      label: "BMS capacity (raw unit unresolved)", unit: "raw",
+      label: "BMS capacity (firmware-scaled, unit unresolved)", unit: "raw",
       marker: "square", kind: "bms",
-      boundary: "BMS realtime capacity 0x900E/1 · documented unit not established; raw value preserved"},
+      boundary: "BMS realtime capacity 0x900E/1 · V112351 ×0.1 from preserved raw word; capacity unit (0.1% vs 0.1Ah) unresolved; never implied %"},
   ],
   ECHG: [
     {phase: "total", channel: "integrated_battery_charge_wh",

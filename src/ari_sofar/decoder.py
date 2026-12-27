@@ -36,26 +36,34 @@ def decode_words(raw: tuple[int, ...] | list[int], data_type: str,
 
 
 def decode_definition(definition: RegisterDefinition,
-                      raw: tuple[int, ...] | list[int]) -> DecodedMeasurement:
+                      raw: tuple[int, ...] | list[int], *,
+                      scale: float | None = None) -> DecodedMeasurement:
     if len(raw) != definition.count:
         raise ValueError(f"{definition.id} requires {definition.count} words, got {len(raw)}")
+    effective_scale = definition.scale if scale is None else scale
     return DecodedMeasurement(
         definition.id, definition.address, tuple(raw),
-        decode_words(raw, definition.data_type, definition.scale, definition.word_order),
+        decode_words(raw, definition.data_type, effective_scale, definition.word_order),
         definition.unit, DECODER_VERSION, definition.semantic_status)
 
 
 def decode_block(catalogue: Catalogue, start: int,
-                 raw: tuple[int, ...] | list[int]) -> tuple[DecodedMeasurement, ...]:
+                 raw: tuple[int, ...] | list[int], *,
+                 scale_overrides: dict[str, float] | None = None
+                 ) -> tuple[DecodedMeasurement, ...]:
+    overrides = scale_overrides or {}
     by_address = {d.address: d for d in catalogue.definitions}
     found = []
     for offset, word in enumerate(raw):
         definition = by_address.get(start + offset)
         if definition and definition.count == 1:
-            found.append(decode_definition(definition, (word,)))
+            found.append(decode_definition(
+                definition, (word,), scale=overrides.get(definition.id)))
     # Multiword entries are decoded only when all their source words are present.
     for definition in catalogue.definitions:
         if definition.count > 1 and start <= definition.address and definition.address + definition.count <= start + len(raw):
             offset = definition.address - start
-            found.append(decode_definition(definition, raw[offset:offset + definition.count]))
+            found.append(decode_definition(
+                definition, raw[offset:offset + definition.count],
+                scale=overrides.get(definition.id)))
     return tuple(found)

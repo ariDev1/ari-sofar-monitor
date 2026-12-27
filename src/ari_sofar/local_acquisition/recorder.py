@@ -18,6 +18,11 @@ import sqlite3
 import threading
 from typing import Any, Callable, Iterable, Mapping
 
+from ..bms_telemetry import (
+    BMS_REALTIME_SCALING_FIELDS, BMS_SCALING_DECODER_VERSION,
+    field_metadata as bms_field_metadata,
+    raw_integer as bms_raw_integer,
+)
 from ..decoder import DECODER_VERSION, decode_words
 from ..diagnostics import DIAGNOSTIC_DECODER_VERSION
 from ..energy_accounting import (
@@ -351,7 +356,9 @@ class RecorderError(RuntimeError):
 
 def decode_block_fields(name: str, raw: list[int], *,
                         catalogue_id: str,
-                        catalogue_version: str) -> list[dict[str, Any]]:
+                        catalogue_version: str,
+                        firmware: str | None = None,
+                        protocol_version: str | None = None) -> list[dict[str, Any]]:
     """Decode one reviewed block using the recorder's static channel map."""
     definition = BLOCK_FIELDS[name]
     expected = int(definition["count"])
@@ -362,14 +369,26 @@ def decode_block_fields(name: str, raw: list[int], *,
         count = 2 if data_type in ("U32", "I32") else 1
         if offset + count > len(raw):
             raise ValueError(f"{name}: field {field_name} outside raw block")
-        value = decode_words(raw[offset:offset + count], data_type, scale, "high_first")
-        decoded.append({
+        scaling = bms_field_metadata(field_name, firmware, protocol_version) \
+            if field_name in BMS_REALTIME_SCALING_FIELDS else None
+        effective_scale = (scaling["firmware_scale"] if scaling else scale)
+        value = decode_words(raw[offset:offset + count], data_type,
+                             effective_scale, "high_first")
+        item = {
             "name": field_name, "value": value, "unit": unit,
             "semantic_status": semantic, "sign_status": sign,
             "catalogue_id": catalogue_id if definition.get("catalogue_local") else "diagnostics",
             "catalogue_version": catalogue_version if definition.get("catalogue_local") else "0.1.0",
             "decoder_version": definition["decoder_version"],
-        })
+        }
+        if scaling:
+            item.update(scaling)
+            unscaled = bms_raw_integer(field_name, raw)
+            if unscaled is not None:
+                item["raw_integer"] = unscaled
+            if scaling.get("firmware_scaling_profile") is not None:
+                item["decoder_version"] = BMS_SCALING_DECODER_VERSION
+        decoded.append(item)
     return decoded
 
 
@@ -390,6 +409,8 @@ class LocalAcquisitionRecorder:
 
     def __init__(self, path: str | Path, *, device_id: str,
                  catalogue_id: str, catalogue_version: str,
+                 firmware: str | None = None,
+                 protocol_version: str | None = None,
                  retention_hours: float = 48.0, max_rows: int = 4_000_000,
                  prune_interval_s: float = 60.0,
                  clock: Callable[[], float] = None,
@@ -402,6 +423,8 @@ class LocalAcquisitionRecorder:
         self.device_id = device_id
         self.catalogue_id = catalogue_id
         self.catalogue_version = catalogue_version
+        self.firmware = firmware
+        self.protocol_version = protocol_version
         self.retention_hours = float(retention_hours)
         self.max_rows = int(max_rows)
         self.prune_interval_s = float(prune_interval_s)
@@ -560,7 +583,9 @@ class LocalAcquisitionRecorder:
     def _decode_block(self, name: str, raw: list[int]) -> list[dict[str, Any]]:
         decoded = decode_block_fields(
             name, raw, catalogue_id=self.catalogue_id,
-            catalogue_version=self.catalogue_version)
+            catalogue_version=self.catalogue_version,
+            firmware=self.firmware,
+            protocol_version=self.protocol_version)
         return self._selected_fields(name, decoded)
 
     def _null_measurements(self, name: str) -> list[dict[str, Any]]:
@@ -674,7 +699,9 @@ class LocalAcquisitionRecorder:
             return {m["name"]: float(m["value"])
                     for m in decode_block_fields(
                         block_name, raw, catalogue_id=self.catalogue_id,
-                        catalogue_version=self.catalogue_version)}
+                        catalogue_version=self.catalogue_version,
+                        firmware=self.firmware,
+                        protocol_version=self.protocol_version)}
         except Exception:
             return None
 

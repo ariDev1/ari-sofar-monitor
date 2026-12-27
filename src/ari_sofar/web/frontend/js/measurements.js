@@ -1,7 +1,6 @@
 // SOFAR labels map to stable catalogue IDs, never to inferred flow directions.
 import {formatValue} from "./formatting.js";
-import {latest as queryLatest, localHistory as queryLocalHistory,
-  series as querySeries, auxiliarySnapshots, auxiliarySnapshot,
+import {localHistory as queryLocalHistory,
   batteryEnergyBalance}
   from "./api.js";
 import {quantityOf, electricalPresentation, applyElectricalValue,
@@ -154,26 +153,18 @@ const BATTERY_COMPARISON_ROWS = [
   ["SOC", "soc", "Inverter battery SOC (0x0608) vs BMS pack SOC (0x9012)"],
   ["Δ SOC (BMS − inverter)", "dsoc", "Calculated only from paired same-snapshot SOC values; not a calibrated agreement"],
   ["Voltage", "voltage", "Inverter battery interface voltage (0x0604) vs BMS pack total voltage (0x900F)"],
-  ["Current", "current", "Inverter battery current (0x0605) vs BMS pack current (0x9010); BMS sign/scale unresolved"],
-  ["Power", "power", "Inverter battery power (0x0606) vs BMS V×I display candidate; no BMS power register is recorded"],
-  ["Temperature", "temperature", "Inverter battery interface temperature (0x0607) vs BMS cell average temperature (0x9011)"],
+  ["Current", "current", "Inverter battery current (0x0605) vs BMS pack current (0x9010); BMS firmware-specific scale verified from raw words; sign and measurement point unresolved"],
+  ["Power", "power", "Inverter battery power (0x0606) vs BMS V×I display candidate from firmware-scaled voltage×current; no BMS power register is recorded"],
+  ["Temperature", "temperature", "Inverter battery interface temperature (0x0607) vs BMS cell average temperature (0x9011); firmware-specific scale verified from raw words"],
   ["SOH", "soh", "Inverter battery SOH (0x0609) vs BMS pack realtime SOH (0x9013)"],
-  ["BMS capacity", "capacity", "BMS realtime capacity (0x900E) raw value; documented unit is not established"],
+  ["BMS capacity", "capacity", "BMS realtime capacity (0x900E) firmware-scaled value; physical unit (0.1% vs 0.1Ah) unresolved; raw word preserved"],
 ];
 const BATTERY_COMPARISON_INVERTER_CHANNELS = Object.freeze([
   "battery1_soc", "battery1_voltage", "battery1_current", "battery1_power",
   "battery1_temperature", "battery1_soh",
 ]);
-const BATTERY_COMPARISON_BMS_FIELDS = Object.freeze([
-  "bms_soc", "bms_soh", "bms_total_voltage", "bms_total_current",
-  "bms_cell_average_temperature", "bms_realtime_capacity",
-]);
-const LABOR_BATTERY_PAIR_WINDOW_MS = 5000;
-const laborBatteryComparisonCache = {key: null, payload: null};
 const BATTERY_COMPARISON_NOTE_OMARCHY =
-  "Inverter values are the inverter battery interface; BMS values are unverified pack telemetry (†). BMS power is a V×I display candidate only. Integrated energy is locally integrated by the Omarchy recorder; device-reported energy counters remain in Battery information and History › Device energy counters.";
-const BATTERY_COMPARISON_NOTE_VIEWER =
-  "Inverter values are the inverter battery interface; BMS values are unverified pack telemetry (†) from the latest completed diagnostics_bms snapshot. BMS decoding, capacity/temperature scales and current sign remain unresolved and firmware-dependent. BMS power is a V×I display candidate only. Locally integrated energy is an Omarchy-recorder feature and is not available for Labor; device-reported energy counters remain in Battery information and History › Device energy counters.";
+  "Inverter values are the inverter battery interface; BMS values are shared local-acquisition pack telemetry (†). BMS scaling is firmware-specific and verified from the inverter firmware response builder: ARI V120005 documented scales; Labor V112351 capacity ×0.1, current ×0.01 A and temperature ×1 °C from preserved raw words. The 0x900E capacity unit (0.1% vs 0.1Ah) and 0x9010 current sign/measurement point remain unresolved; raw evidence is preserved. BMS power is a V×I display candidate only. Locally integrated energy is integrated by the shared local-acquisition recorder for both ARI and Labor and remains separate from device-reported energy counters in Battery information and History › Device energy counters.";
 function comparisonCell() {
   const cell = document.createElement("td");
   const strong = document.createElement("strong");
@@ -207,7 +198,7 @@ function buildBatteryComparison(battery) {
   for (const [text, detail] of [
     ["Quantity", ""],
     ["Inverter battery interface", "0x0604 block · charge-positive"],
-    ["BMS pack telemetry †", "0x900E/8 · decoding unverified"],
+    ["BMS pack telemetry †", "0x900E/8 · firmware-scaled · raw preserved"],
   ]) {
     const th = document.createElement("th");
     th.scope = "col";
@@ -273,122 +264,6 @@ function buildBatteryComparison(battery) {
   note.append(noteSummary, noteBody);
   section.append(header, table, energy, note);
   battery.append(section);
-}
-function inverterComparisonSample(sample, pairedSequence = null) {
-  if (!sample || sample.value == null ||
-      !Number.isFinite(Number(sample.value))) return null;
-  const at = sample.response_received_at || sample.recorded_at;
-  return {
-    ...sample,
-    name: sample.name,
-    value: Number(sample.value),
-    recorded_at: sample.recorded_at || at,
-    response_received_at: at,
-    fresh: true,
-    outcome: "success",
-    quality: sample.quality || "fresh_success",
-    sequence: pairedSequence ?? sample.cycle_id ?? sample.sequence ?? null,
-  };
-}
-async function laborInverterSamples(deviceId, centerIso) {
-  if (!centerIso) return [];
-  const center = Date.parse(centerIso);
-  if (!Number.isFinite(center)) return [];
-  const start = new Date(center - LABOR_BATTERY_PAIR_WINDOW_MS).toISOString();
-  const end = new Date(center + LABOR_BATTERY_PAIR_WINDOW_MS).toISOString();
-  const pages = await Promise.all(BATTERY_COMPARISON_INVERTER_CHANNELS.map(
-    channel => querySeries(deviceId, channel, start, end, 200).catch(() => null)));
-  const pairedSequence = center;
-  const paired = [];
-  for (const page of pages) {
-    let best = null;
-    let bestDelta = Infinity;
-    for (const sample of page?.samples || []) {
-      const at = Date.parse(sample.response_received_at || sample.recorded_at || "");
-      if (!Number.isFinite(at)) continue;
-      const delta = Math.abs(at - center);
-      if (delta <= LABOR_BATTERY_PAIR_WINDOW_MS && delta < bestDelta) {
-        best = sample;
-        bestDelta = delta;
-      }
-    }
-    const normalized = inverterComparisonSample(best, pairedSequence);
-    if (normalized) paired.push(normalized);
-  }
-  if (paired.length) return paired;
-  const latest = await queryLatest(deviceId);
-  return (latest?.measurements || [])
-    .filter(m => BATTERY_COMPARISON_INVERTER_CHANNELS.includes(m.name))
-    .map(m => inverterComparisonSample(m))
-    .filter(Boolean);
-}
-async function loadLaborBatteryComparison(deviceId) {
-  const listing = await auxiliarySnapshots(deviceId, 100);
-  const snapshot = (listing?.snapshots || []).find(
-    item => item.kind === "diagnostics_bms" &&
-      item.discovery_status === "completed");
-  if (!snapshot) {
-    const latest = await queryLatest(deviceId);
-    return {
-      source: "viewer_sqlite_diagnostics",
-      samples: (latest?.measurements || [])
-        .filter(m => BATTERY_COMPARISON_INVERTER_CHANNELS.includes(m.name))
-        .map(m => inverterComparisonSample(m)).filter(Boolean),
-      bms_snapshot_present: false,
-    };
-  }
-  const cacheKey = `${deviceId}:${snapshot.snapshot_id}`;
-  if (laborBatteryComparisonCache.key === cacheKey &&
-      laborBatteryComparisonCache.payload)
-    return laborBatteryComparisonCache.payload;
-  const detail = await auxiliarySnapshot(deviceId, snapshot.snapshot_id);
-  const block = (detail?.blocks || []).find(item =>
-    item.parameter_id === "bms_realtime" &&
-    item.outcome === "success" && item.decode_outcome === "success");
-  const fields = block?.value?.fields || {};
-  const bmsAt = block?.response_received_at || snapshot.completed_at;
-  const samples = await laborInverterSamples(deviceId, bmsAt);
-  const parsed = bmsAt ? Date.parse(bmsAt) : NaN;
-  const bmsSequence = Number.isFinite(parsed) ? parsed : snapshot.snapshot_id;
-  for (const name of BATTERY_COMPARISON_BMS_FIELDS) {
-    const entry = fields[name];
-    if (!entry || entry.value == null ||
-        !Number.isFinite(Number(entry.value))) continue;
-    samples.push({
-      name,
-      value: Number(entry.value),
-      unit: entry.unit,
-      raw_words: entry.raw_words,
-      address: entry.address,
-      recorded_at: bmsAt,
-      response_received_at: bmsAt,
-      fresh: true,
-      outcome: "success",
-      quality: "diagnostics_bms_snapshot",
-      sequence: bmsSequence,
-      block_name: block.parameter_id,
-      snapshot_id: snapshot.snapshot_id,
-      semantic_status: entry.semantic_status || block.semantic_status ||
-        snapshot.compatibility_status || "documented_unverified",
-      sign_status: entry.sign_status || "unresolved",
-      catalogue_id: snapshot.catalogue_id,
-      catalogue_version: snapshot.catalogue_version,
-      decoder_version: entry.decoder_version || block.decoder_version,
-      boundary: "BMS pack telemetry 0x900E/8 · unverified firmware-dependent scaling/current sign",
-      assumption: "Same diagnostics_bms snapshot block; decoding and scales are unverified",
-    });
-  }
-  const payload = {
-    source: "viewer_sqlite_diagnostics",
-    samples,
-    bms_snapshot_present: Boolean(block),
-    bms_snapshot_id: snapshot.snapshot_id,
-    bms_snapshot_completed_at: snapshot.completed_at,
-    paired_window_s: LABOR_BATTERY_PAIR_WINDOW_MS / 1000,
-  };
-  laborBatteryComparisonCache.key = cacheKey;
-  laborBatteryComparisonCache.payload = payload;
-  return payload;
 }
 function comparisonMeasurement(sample, extra = {}) {
   if (!sample || sample.value == null || !Number.isFinite(Number(sample.value)))
@@ -470,7 +345,6 @@ function latestUsableComparisons(samples, {derived = false} = {}) {
 }
 function renderBatteryComparison(block, payload) {
   if (!block) return;
-  const viewerLocal = payload?.source === "viewer_sqlite_diagnostics";
   const samples = Array.isArray(payload?.samples) ? payload.samples : [];
   const raw = latestUsableComparisons(samples);
   const derived = latestUsableComparisons(samples, {derived: true});
@@ -479,12 +353,10 @@ function renderBatteryComparison(block, payload) {
   const measurement = name => comparisonMeasurement(latest(name));
   const row = key => block.querySelector(`[data-battery-pair=${key}]`);
   const note = block.querySelector("[data-battery-comparison-note-full]");
-  if (note) note.textContent = viewerLocal ?
-    BATTERY_COMPARISON_NOTE_VIEWER : BATTERY_COMPARISON_NOTE_OMARCHY;
+  if (note) note.textContent = BATTERY_COMPARISON_NOTE_OMARCHY;
   const energySource = block.querySelector("[data-battery-energy-source]");
-  if (energySource) energySource.textContent = viewerLocal ?
-    "Not available on Labor Viewer path · see device counters" :
-    "Omarchy recorder · not device counters";
+  if (energySource) energySource.textContent =
+    "Shared local acquisition · firmware-scaled telemetry · not device counters";
   setComparisonCell(row("soc")?.querySelector('[data-battery-side="inverter"]'),
     measurement("battery1_soc"));
   setComparisonCell(row("soc")?.querySelector('[data-battery-side="bms"]'),
@@ -499,15 +371,9 @@ function renderBatteryComparison(block, payload) {
       value: Number(bms.value) - Number(inverter.value), unit: "pp",
       calculated: true, semantic_status: "calculated",
       formula: "bms_soc − battery1_soc",
-      assumption: viewerLocal ?
-        `Paired nearest Viewer SQLite inverter cycle within ±${payload?.paired_window_s ?? 5} s of the diagnostics_bms snapshot; not a same-block acquisition; inverter and BMS SOC definitions/scales are not independently validated` :
-        "Same Omarchy recording snapshot; inverter and BMS SOC definitions/scales are not independently validated",
-      source_location: viewerLocal ?
-        "Time-paired Viewer SQLite inverter battery SOC 0x0608 and diagnostics_bms BMS pack SOC 0x9012" :
-        "Same snapshot inverter battery SOC 0x0608 and BMS pack SOC 0x9012",
-      boundary: viewerLocal ?
-        "Cross-source time-paired calculated difference; not a calibrated SOC agreement" :
-        "Boundary-crossing calculated difference; not a calibrated SOC agreement",
+      assumption: "Same local-acquisition recording snapshot; inverter and BMS SOC definitions/scales are not independently validated",
+      source_location: "Same snapshot inverter battery SOC 0x0608 and BMS pack SOC 0x9012",
+      boundary: "Boundary-crossing calculated difference; not a calibrated SOC agreement",
       sources: [
         {name: "battery1_soc", value: inverter.value, unit: inverter.unit,
          measurement_id: inverter.measurement_id, recorded_at: inverter.recorded_at},
@@ -518,16 +384,19 @@ function renderBatteryComparison(block, payload) {
   }
   const dsocRow = row("dsoc");
   const dsocHeading = dsocRow?.querySelector("th");
-  if (dsocHeading) dsocHeading.title = viewerLocal ?
-    "Calculated only from time-paired inverter and BMS SOC within ±5 s; not a calibrated agreement" :
+  if (dsocHeading) dsocHeading.title =
     "Calculated only from paired same-snapshot SOC values; not a calibrated agreement";
   setComparisonCell(dsocRow?.querySelector('[data-battery-side="inverter"]'),
     null, "Calculated from paired inverter and BMS SOC; see BMS column");
   setComparisonCell(dsocRow?.querySelector('[data-battery-side="bms"]'),
     comparisonMeasurement(difference),
-    viewerLocal ?
-      "BMS − inverter SOC; time-paired calculated difference" :
-      "BMS − inverter SOC; same-snapshot calculated difference");
+    "BMS − inverter SOC; same-snapshot calculated difference");
+  const bmsTitles = {
+    voltage: "BMS pack total voltage 0x900F (firmware scale ×0.1 V on both builds)",
+    current: "BMS pack current 0x9010 (firmware-specific scale from raw word; sign and measurement point unresolved; raw preserved)",
+    temperature: "BMS cell average temperature 0x9011 (firmware-specific scale verified from raw word; ARI ×0.1 °C, Labor ×1 °C)",
+    soh: "BMS pack realtime SOH 0x9013",
+  };
   for (const [key, inverterName, bmsName] of [
     ["voltage", "battery1_voltage", "bms_total_voltage"],
     ["current", "battery1_current", "bms_total_current"],
@@ -536,10 +405,17 @@ function renderBatteryComparison(block, payload) {
   ]) {
     setComparisonCell(row(key)?.querySelector('[data-battery-side="inverter"]'),
       measurement(inverterName));
-    const bms = comparisonMeasurement(latest(bmsName));
-    if (bms && (bmsName === "bms_realtime_capacity" ||
-        bms.unit === "unresolved")) bms.unit = "raw";
-    setComparisonCell(row(key)?.querySelector('[data-battery-side="bms"]'), bms);
+    const sample = latest(bmsName);
+    const bms = comparisonMeasurement(sample);
+    if (bms) {
+      if (bms.unit === "unresolved") bms.unit = "raw";
+      const rawWord = sample?.raw_integer != null ? ` · raw ${sample.raw_integer}` :
+        (Array.isArray(sample?.raw_words) && sample.raw_words.length ?
+          ` · raw ${sample.raw_words.join(",")}` : "");
+      bms.boundary = `${bmsTitles[key] || "BMS pack telemetry 0x900E/8"}${rawWord}`;
+    }
+    setComparisonCell(row(key)?.querySelector('[data-battery-side="bms"]'), bms,
+      bmsTitles[key]);
   }
   setComparisonCell(row("power")?.querySelector('[data-battery-side="inverter"]'),
     measurement("battery1_power"));
@@ -555,7 +431,7 @@ function renderBatteryComparison(block, payload) {
       source_qualified: true, semantic_status: "calculated",
       validation_status: "documented_unverified",
       formula: "bms_total_voltage × bms_total_current",
-      assumption: "Display candidate from unverified BMS voltage/current scales and unresolved BMS current sign/measurement point; not a BMS power measurement",
+      assumption: "Display candidate from firmware-scaled BMS voltage/current raw words; BMS current sign and measurement point remain unresolved; not a BMS power measurement",
       source_location: "BMS pack telemetry 0x900E/8 (0x900F voltage, 0x9010 current)",
       boundary: "Derived candidate; no BMS power register is recorded",
       sources: [
@@ -569,11 +445,22 @@ function renderBatteryComparison(block, payload) {
   setComparisonCell(row("power")?.querySelector('[data-battery-side="bms"]'),
     comparisonMeasurement(bmsPower),
     "BMS V×I display candidate; not a BMS power measurement");
-  const capacity = comparisonMeasurement(latest("bms_realtime_capacity"), {unit: "raw"});
+  const capacitySample = latest("bms_realtime_capacity");
+  const capacity = comparisonMeasurement(capacitySample, {
+    unit: "raw",
+    unit_status: "unresolved",
+  });
+  if (capacity) {
+    const rawWord = capacitySample?.raw_integer != null ?
+      `raw ${capacitySample.raw_integer}` :
+      (Array.isArray(capacitySample?.raw_words) && capacitySample.raw_words.length ?
+        `raw words ${capacitySample.raw_words.join(",")}` : "raw word preserved");
+    capacity.boundary = `BMS realtime capacity 0x900E · firmware-scaled (${capacitySample?.firmware_scale ?? "verified profile"}) · ${rawWord} · physical unit unresolved (0.1% vs 0.1Ah)`;
+  }
   setComparisonCell(row("capacity")?.querySelector('[data-battery-side="inverter"]'),
     null, "No inverter-side equivalent; BMS-only field");
   setComparisonCell(row("capacity")?.querySelector('[data-battery-side="bms"]'),
-    capacity, "BMS capacity raw value; documented unit unresolved");
+    capacity, "BMS capacity firmware-scaled value; physical unit unresolved; raw word preserved");
   for (const [key, channel] of [
     ["echg", "integrated_battery_charge_wh"],
     ["edis", "integrated_battery_discharge_wh"],
@@ -582,9 +469,7 @@ function renderBatteryComparison(block, payload) {
     const item = block.querySelector(`[data-battery-energy=${key}]`);
     if (!item) continue;
     setComparisonCell(item, comparisonMeasurement(integrated(channel)),
-      viewerLocal ?
-        "Locally integrated battery energy is not available for Labor on the Viewer SQLite path; see device energy counters in Battery information" :
-        "Locally integrated by the Omarchy recorder from inverter battery power; not a device energy counter");
+      "Locally integrated by the shared local-acquisition recorder from inverter battery power; not a device energy counter");
   }
   const usableSamples = samples.filter(s => s.fresh === true &&
     s.outcome === "success" && s.value != null &&
@@ -596,19 +481,10 @@ function renderBatteryComparison(block, payload) {
     const retention = payload?.retention || {};
     const retentionText = retention.retention_hours != null ?
       `retention ${retention.retention_hours} h / ${Number(retention.max_rows || 0).toLocaleString("en-GB")} rows` : "";
-    if (viewerLocal) {
-      const inverterAt = latest("battery1_soc")?.recorded_at;
-      const bmsAt = latest("bms_soc")?.recorded_at;
-      meta.textContent = times.length ?
-        `Inverter paired cycle ${inverterAt || "—"} · BMS diagnostics snapshot ${bmsAt || "—"} · Viewer SQLite + diagnostics_bms (0x900E/8) · BMS decoding unverified` :
-        "No paired Viewer battery / diagnostics_bms samples available";
-      meta.title = "Inverter values are paired from the nearest stored Viewer SQLite cycle within ±5 s of the latest completed diagnostics_bms auxiliary snapshot; observation sources and times remain independent. BMS decoding, scales and current sign are unverified and firmware-dependent.";
-    } else {
-      meta.textContent = times.length ?
-        `Recorded ${times[0]} – ${times.at(-1)} · ${new Set(sourceSamples.map(s => s.sequence)).size} fresh snapshots · Omarchy SQLite + RAM-first summaries${retentionText ? ` · ${retentionText}` : ""}` :
-        "No fresh persistent Omarchy records in the last 75 s";
-      meta.title = "Persistent Omarchy local acquisition recorder; recording continues while Workstation/Viewer is offline. Battery/BMS values share snapshot sequence for calculated differences.";
-    }
+    meta.textContent = times.length ?
+      `Recorded ${times[0]} – ${times.at(-1)} · ${new Set(sourceSamples.map(s => s.sequence)).size} fresh snapshots · Omarchy SQLite + RAM-first summaries${retentionText ? ` · ${retentionText}` : ""}` :
+      "No fresh persistent Omarchy records in the last 75 s";
+    meta.title = "Shared local-acquisition recorder history (both ARI and Labor); recording continues while Workstation/Viewer is offline. Battery/BMS values share snapshot sequence for calculated differences; BMS firmware-specific scaling is applied from preserved raw words.";
   }
   block.dataset.recordingCoverage = timesText(times);
 }
@@ -639,32 +515,30 @@ function scheduleBatteryComparison(deviceId) {
   batteryComparisonDeviceId = deviceId;
   batteryComparisonFetchedAt = now;
   const requestSeq = ++batteryComparisonSeq;
-  let request;
-  if (deviceId === "inverter_home") {
-    const end = new Date();
-    const start = new Date(end.getTime() - BATTERY_COMPARISON_WINDOW_MS);
-    const energyStart = new Date(end.getTime() - 6 * 60 * 60 * 1000);
-    // Integrated counters live in compact minute summaries, while live
-    // inverter/BMS samples live in the RAM ring. Request each from its own
-    // existing history path and merge; the previous mixed-channel query
-    // resolved to the raw ring and silently dropped the integrated fields.
-    request = Promise.all([
-      queryLocalHistory(deviceId, {
-        start: start.toISOString(), end: end.toISOString(),
-        channels: BATTERY_COMPARISON_RAW_CHANNELS, limit: 2500,
-      }),
-      queryLocalHistory(deviceId, {
-        start: energyStart.toISOString(), end: end.toISOString(),
-        channels: BATTERY_COMPARISON_ENERGY_CHANNELS, limit: 2000,
-      }).catch(() => ({samples: []})),
-    ]).then(([raw, energy]) => ({
-      ...raw,
-      samples: [...(raw?.samples || []), ...(energy?.samples || [])],
-      retention: raw?.retention || energy?.retention || null,
-    }));
-  } else {
-    request = loadLaborBatteryComparison(deviceId);
-  }
+  const end = new Date();
+  const start = new Date(end.getTime() - BATTERY_COMPARISON_WINDOW_MS);
+  const energyStart = new Date(end.getTime() - 6 * 60 * 60 * 1000);
+  // Both ARI and Labor use the shared local-acquisition history and integrated
+  // energy infrastructure. Integrated counters live in compact minute
+  // summaries while live inverter/BMS samples live in the RAM ring; request
+  // each from its own bounded path and merge. Raw words are requested so the
+  // Viewer can apply and verify firmware-specific BMS scaling without losing
+  // raw evidence.
+  const request = Promise.all([
+    queryLocalHistory(deviceId, {
+      start: start.toISOString(), end: end.toISOString(),
+      channels: BATTERY_COMPARISON_RAW_CHANNELS, limit: 2500,
+      includeRaw: true,
+    }),
+    queryLocalHistory(deviceId, {
+      start: energyStart.toISOString(), end: end.toISOString(),
+      channels: BATTERY_COMPARISON_ENERGY_CHANNELS, limit: 2000,
+    }).catch(() => ({samples: []})),
+  ]).then(([raw, energy]) => ({
+    ...raw,
+    samples: [...(raw?.samples || []), ...(energy?.samples || [])],
+    retention: raw?.retention || energy?.retention || null,
+  }));
   request.then(payload => {
     if (requestSeq !== batteryComparisonSeq ||
         batteryComparisonDeviceId !== deviceId) return;

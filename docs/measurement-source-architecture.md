@@ -26,7 +26,7 @@ register name alone establishes the physical measurement point.
 | Battery voltage/current/power/SOC/SOH/temperature | `0x0604–0x0609` | Inverter battery block (BMS/inverter) | Read-verified; charge positive documented |
 | Battery cycle count | `0x060A` | Inverter battery block | Read-verified |
 | Battery energy counters | `0x0694/0698`, `0x0696/069A` | Inverter energy statistics | Read-verified |
-| BMS identity/status/pack | `0x9000–0x9017`, `0x9022`, served-pack block | BMS via inverter | Read-verified; encodings partly unresolved |
+| BMS identity/status/pack | `0x9000–0x9017`, `0x9022`, served-pack block | BMS via inverter | Read-verified; firmware-specific `0x900E–0x9013` scaling verified (V120005 documented vs V112351 ×0.1 capacity, ×0.01 A current, ×1 °C temperature); capacity unit, current sign and other encodings partly unresolved |
 
 ## PCC source configuration
 

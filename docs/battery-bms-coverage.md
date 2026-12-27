@@ -67,6 +67,30 @@ of the register, not an independent confirmation that two physical modules are
 installed. It is supported by the ARI installation reference: two BTS 5K
 modules × 5.12 kWh = 10.24 kWh, the known installed capacity.
 
+## Firmware-specific BMS real-time scaling (2026-12-27)
+
+Static disassembly of the official inverter ARM response builders (`ESHV_ARM.bin`
+file offsets `0x4f69c` V120005 and `0x4b7c0` V112351) shows that the BMS
+real-time block `0x900E–0x9013` is scaled differently by the two inverter
+firmware builds even though both read the same BMS internal fields:
+
+| Register | V120005 / ARI scale | V112351 / Labor scale | Qualification |
+|---|---|---|---|
+| `0x900E` Realtime capacity | ×1 | ×0.1 | Physical unit unresolved (0.1 % vs 0.1 Ah); raw word preserved, never `%` |
+| `0x900F` Total voltage | ×0.1 V | ×0.1 V | Low-side BMS/PCU boundary, not ~400 V inverter battery interface |
+| `0x9010` Total current | ×0.1 A | ×0.01 A | Signed; charge/discharge sign and measurement point unresolved; no inversion |
+| `0x9011` Cell average temperature | ×0.1 °C | ×1 °C | Verified by raw evidence (Labor raw 23 → 23 °C matching inverter 23 °C; ARI raw 70 → 7.0 °C) |
+| `0x9012` SOC | ×1 % | ×1 % | Offset vs inverter SOC remains |
+| `0x9013` SOH | ×1 % | ×1 % | Same scale |
+
+The V120005 builder divides the internal capacity and signed current by 10 and
+multiplies internal temperature by 10; V112351 copies those fields unchanged.
+Existing documented V1.22 scales match V120005. Raw words are preserved; the
+Viewer and local acquisition apply the verified firmware profile and explicitly
+label the unresolved capacity unit, current sign/measurement point and
+low-side scope. See
+[BMS pack telemetry firmware scaling](research/bms-pack-telemetry-firmware-scaling-20261227.md).
+
 ## Nominal battery capacity
 
 Both devices report the module type `BTS 5K` and a two-module layout. The

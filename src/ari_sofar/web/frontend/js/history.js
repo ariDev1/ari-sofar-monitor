@@ -728,7 +728,7 @@ function deriveLocalSeries(channel, rawByChannel) {
           estimated: true, calculation_origin: "estimated",
           source_qualified: true, validation_status: "documented_unverified",
           formula: "bms_total_voltage × bms_total_current",
-          assumption: "Display candidate from unverified BMS voltage/current scales and unresolved BMS current sign/measurement point; not a BMS power measurement",
+          assumption: "Display candidate from firmware-scaled BMS voltage/current raw words; BMS current sign and measurement point remain unresolved; not a BMS power measurement",
           source_location: "BMS pack telemetry 0x900E/8 (0x900F voltage, 0x9010 current)",
           boundary: "Derived candidate; no BMS power register is recorded",
           sources: [

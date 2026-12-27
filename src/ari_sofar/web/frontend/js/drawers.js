@@ -289,10 +289,11 @@ const diagnosticFieldLabels = {
 // original catalogue definition retained in the technical evidence below.
 const unresolvedUnitFields = {
   bms_realtime_capacity: {
-    reason: "Documented unit is not established",
-    detail: "The stored catalogue assumes a percentage, but the observed raw values " +
-      "conflict with that assumption. Two hypotheses remain open: remaining capacity " +
-      "in 0.1 Ah, or a firmware-dependent 0.1 % scaling. Neither is applied.",
+    reason: "Physical unit is not established",
+    detail: "Inverter firmware scaling is verified from the preserved raw word: V120005 " +
+      "returns the documented 1-unit value while V112351 returns 0.1-unit raw values. " +
+      "The physical unit remains numerically degenerate between 0.1 % and 0.1 Ah for the " +
+      "installed modules; it is never presented as a percentage and the raw word is preserved.",
   },
 };
 const maskParameterNames = new Set([
@@ -843,7 +844,7 @@ function renderDiagnosticSections(panels, result) {
       state)],
     battery: [
       diagnosticPlanCard("BMS-origin real-time and protection measurements", plans.bms,
-        "BMS current sign, other alarm/protection bit meanings and version formatting remain unresolved; 0x9016 word-0 bit 12 / combined bit 28 = Battery low-temperature charging indication with firmware-default hysteresis only; this source never replaces inverter battery measurements.",
+        "BMS realtime scaling is firmware-specific and verified from the V120005/V112351 response builders (capacity, current and temperature differ; raw words preserved); capacity physical unit, current sign/measurement point, other alarm/protection bit meanings and version formatting remain unresolved; 0x9016 word-0 bit 12 / combined bit 28 = Battery low-temperature charging indication with firmware-default hysteresis only; this source never replaces inverter battery measurements.",
         state),
       diagnosticPlanCard("Battery/pack current limits", plans.battery_limits,
         "Documented dynamic current limits; dynamic BMS authority is not established. Equivalent power uses measured battery voltage and remains a display candidate only.", state),

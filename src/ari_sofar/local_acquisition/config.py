@@ -17,6 +17,13 @@ from ..transport.channel import is_loopback_host
 
 LOCAL_DEVICE_ID = "inverter_home"
 LOCAL_DEVICE_IDS = frozenset({"inverter_home", "inverter_lab"})
+# Documented deployment identities for legacy configs that predate the
+# optional explicit firmware/protocol_version keys.  Explicit config values
+# always take precedence; unknown identities fall back to documented scales.
+DEFAULT_DEVICE_FIRMWARE = {
+    "inverter_home": ("V120005", "01.36"),
+    "inverter_lab": ("V112351", "01.08"),
+}
 DEFAULT_API_PORT = 18082
 
 
@@ -313,6 +320,8 @@ class LocalAcquisitionConfig:
     gateway: LocalGatewayConfig
     api: LocalApiConfig
     state_dir: str
+    firmware: str | None = None
+    protocol_version: str | None = None
     poll_interval_s: float = 1.0
     state_interval_s: float = 3.0
     dc_bus_interval_s: float = 3.0
@@ -379,6 +388,8 @@ class LocalAcquisitionConfig:
             "owner_id": self.owner_id,
             "catalogue_id": self.catalogue_id,
             "catalogue_version": self.catalogue_version,
+            "firmware": self.firmware,
+            "protocol_version": self.protocol_version,
             "poll_interval_s": self.poll_interval_s,
             "state_interval_s": self.state_interval_s,
             "dc_bus_interval_s": self.dc_bus_interval_s,
@@ -759,6 +770,7 @@ def load_local_acquisition_config(path: str | Path) -> LocalAcquisitionConfig:
         raise ValueError("Local acquisition configuration must be a TOML table")
     _reject_unknown(data, {
         "enabled", "device_id", "owner_id", "catalogue_id", "catalogue_version",
+        "firmware", "protocol_version",
         "gateway", "api", "state_dir", "poll_interval_s", "state_interval_s",
         "dc_bus_interval_s", "mode_interval_s", "battery_limits_interval_s",
         "passive_fault_bms_interval_s", "pcu_interval_s",
@@ -781,6 +793,17 @@ def load_local_acquisition_config(path: str | Path) -> LocalAcquisitionConfig:
                            "catalogue_id")
     catalogue_version = _string(data.get("catalogue_version", "0.6.0"),
                                 "catalogue_version")
+    default_firmware, default_protocol = DEFAULT_DEVICE_FIRMWARE.get(
+        device_id, (None, None))
+    firmware = (data.get("firmware") if data.get("firmware") is not None
+                else default_firmware)
+    if firmware is not None:
+        firmware = _string(firmware, "firmware")
+    protocol_version = (
+        data.get("protocol_version")
+        if data.get("protocol_version") is not None else default_protocol)
+    if protocol_version is not None:
+        protocol_version = _string(protocol_version, "protocol_version")
     gateway = _load_gateway(data, config_path)
     api = _load_api(data, config_path)
     state_dir = str(resolve_config_path(
@@ -845,6 +868,7 @@ def load_local_acquisition_config(path: str | Path) -> LocalAcquisitionConfig:
     return LocalAcquisitionConfig(
         enabled=enabled, device_id=device_id, owner_id=owner_id,
         catalogue_id=catalogue_id, catalogue_version=catalogue_version,
+        firmware=firmware, protocol_version=protocol_version,
         gateway=gateway, api=api, state_dir=state_dir,
         poll_interval_s=poll, state_interval_s=state_interval,
         dc_bus_interval_s=dc_interval, mode_interval_s=mode_interval,

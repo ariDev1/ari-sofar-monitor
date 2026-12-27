@@ -108,10 +108,17 @@ with bounded `start`/`end`, optional `channel`/`channels` allowlist, `limit`
 (1–5000), `after` measurement-ID cursor and optional `include_raw`; failed/
 stale rows carry null values and explicit quality, and missing intervals are
 not interpolated. The Viewer exposes the same read-only authenticated history
-through `GET /api/v1/devices/inverter_home/local-history` (alias
-`/api/v1/devices/inverter_home/omarchy-history`), using the configured
-`shared_snapshot` endpoint/token after Workstation reconnection. Labor remains
-rejected by the local recorder/shared-snapshot boundary and unchanged.
+through `GET /api/v1/devices/{device_id}/local-history` (alias
+`/api/v1/devices/{device_id}/omarchy-history`) for both configured devices,
+using the configured `shared_snapshot` endpoint/token after Workstation
+reconnection. The Viewer battery comparison uses this shared local-acquisition
+history and integrated energy path for both ARI and Labor; legacy Toshi rows
+decoded with the documented baseline BMS scales are corrected at the Viewer
+history boundary from preserved raw words (or legacy summary ratio), while new
+local-owner samples carry a firmware scaling profile marker and are never
+double-scaled. Firmware-specific BMS scaling (V120005 vs V112351) is verified
+from the inverter response builders; capacity unit and BMS current sign remain
+explicitly unresolved.
 
 The shadow controller with `source = "snapshot"` reads monitoring snapshots
 only (never the gateway and never on-demand reads). For active execution

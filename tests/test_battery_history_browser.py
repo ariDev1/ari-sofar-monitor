@@ -121,10 +121,12 @@ def build_persistent_samples():
     return samples
 
 
-def build_ari_database(path):
+def build_ari_database(path, *, device_id="inverter_home",
+                       name="ARI SYNTHETIC", firmware="", protocol_version=""):
     catalogue = load_catalogue(ROOT / "registers/sofar_hyd_g3.toml")
     base = get_device(load_settings(ROOT / "config.example.toml"), "inverter_lab")
-    device = replace(base, id="inverter_home", name="ARI SYNTHETIC",
+    device = replace(base, id=device_id, name=name,
+                     firmware=firmware, protocol_version=protocol_version,
                      catalogue="sofar_hyd_g3", address="SET_LOCALLY", enabled=True)
     store = Store(path)
     now = datetime.now(timezone.utc)
@@ -182,7 +184,8 @@ def persistent_service(tmp_path):
     loop.close()
 
 
-def _install_local_history_route(page, samples):
+def _install_local_history_route(page, samples, *,
+                                 device_id="inverter_home"):
     def handler(route):
         parsed = urlparse(route.request.url)
         query = parse_qs(parsed.query)
@@ -211,7 +214,7 @@ def _install_local_history_route(page, samples):
             "physical_write_capability": False,
             "viewer_source": "local_acquisition_history",
             "online": True,
-            "device_id": "inverter_home",
+            "device_id": device_id,
             "enabled": True,
             "start": start,
             "end": end,
@@ -229,7 +232,7 @@ def _install_local_history_route(page, samples):
         }
         route.fulfill(status=200, content_type="application/json",
                       body=json.dumps(payload))
-    page.route("**/api/v1/devices/inverter_home/local-history*", handler)
+    page.route(f"**/api/v1/devices/{device_id}/local-history*", handler)
 
 
 def _open(page, service):
@@ -304,6 +307,174 @@ def test_battery_panel_inverter_bms_comparison_and_integrated_energy(
         comparison_note = comparison.locator(".battery-comparison-note")
         assert "device-reported energy counters" in comparison_note.inner_text().lower()
         assert comparison_note.evaluate("e => e.tagName === 'DETAILS' && !e.open")
+        assert not errors, errors
+        page.close()
+        browser.close()
+
+
+def build_labor_samples():
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    samples = []
+    counter = 3000
+    raw_block = [983, 526, 60, 23, 99, 100, 0, 0]
+    for index in range(10):
+        at = now - timedelta(seconds=9 - index)
+        sequence = 100 + index
+        values = [
+            ("battery1_soc", 99.0, "%", "battery", [99]),
+            ("battery1_voltage", 405.7, "V", "battery", [4057]),
+            ("battery1_current", 0.03, "A", "battery", [3]),
+            ("battery1_power", 10.0, "W", "battery", [1]),
+            ("battery1_temperature", 23.0, "°C", "battery", [23]),
+            ("battery1_soh", 100.0, "%", "battery", [100]),
+            ("bms_soc", 99.0, "%", "bms_realtime", [99]),
+            ("bms_soh", 100.0, "%", "bms_realtime", [100]),
+            ("bms_total_voltage", 52.6, "V", "bms_realtime", [526]),
+            ("bms_total_current", 0.6, "A", "bms_realtime", [60]),
+            ("bms_cell_average_temperature", 23.0, "°C", "bms_realtime", [23]),
+            ("bms_realtime_capacity", 98.3, "raw", "bms_realtime", [983]),
+        ]
+        for channel, value, unit, block, raw in values:
+            counter += 1
+            sample = _local_sample(
+                counter, sequence, channel, value, unit, at,
+                block=block, semantic=("documented_unverified"
+                                       if block == "bms_realtime" else
+                                       "provisional"),
+                sign="unresolved" if channel == "bms_total_current" else
+                "not_applicable", raw=raw)
+            if block == "bms_realtime":
+                sample["raw_words"] = list(raw_block)
+                sample["raw_integer"] = raw[0]
+                sample["firmware_scaling_profile"] = "V112351"
+                sample["firmware_scaling_status"] = "firmware_verified_static"
+                sample["firmware_scale"] = {
+                    "bms_realtime_capacity": 0.1,
+                    "bms_total_voltage": 0.1,
+                    "bms_total_current": 0.01,
+                    "bms_cell_average_temperature": 1.0,
+                    "bms_soc": 1.0, "bms_soh": 1.0,
+                }[channel]
+                if channel == "bms_realtime_capacity":
+                    sample["unit_status"] = "unresolved"
+            samples.append(sample)
+    for label, value in [
+        ("integrated_battery_charge_wh", 7.5),
+        ("integrated_battery_discharge_wh", 0.0),
+        ("integrated_battery_net_wh", 7.5),
+    ]:
+        counter += 1
+        samples.append(_local_sample(
+            counter, 200, label, value, "Wh", now - timedelta(seconds=2),
+            block="integrated_energy_counters", semantic="calculated",
+            sign="not_applicable", outcome="derived",
+            quality="derived_integration", raw=None,
+            source="local_acquisition_integration"))
+    return samples
+
+
+@pytest.fixture
+def labor_persistent_service(tmp_path):
+    database = tmp_path / "labor-persistent.sqlite"
+    device, catalogue = build_ari_database(
+        database, device_id="inverter_lab", name="LABOR SYNTHETIC",
+        firmware="V112351", protocol_version="01.08")
+    samples = build_labor_samples()
+    app = create_app(Settings(str(database), str(ROOT / "registers/sofar_hyd_g3.toml"),
+                              (device,)), {device.id: catalogue}, database,
+                     start_workers=False)
+    loop = asyncio.new_event_loop()
+    ready = threading.Event()
+    result = {}
+
+    def run():
+        asyncio.set_event_loop(loop)
+
+        async def start():
+            runner = web.AppRunner(app)
+            await runner.setup()
+            site = web.TCPSite(runner, "127.0.0.1", 0)
+            await site.start()
+            result.update(runner=runner,
+                          port=site._server.sockets[0].getsockname()[1])
+
+        loop.run_until_complete(start())
+        ready.set()
+        loop.run_forever()
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    assert ready.wait(10)
+    yield {"url": f"http://127.0.0.1:{result['port']}/", "device": device,
+           "samples": samples}
+    loop.call_soon_threadsafe(loop.stop)
+    thread.join(5)
+    loop.run_until_complete(result["runner"].cleanup())
+    loop.close()
+
+
+def test_labor_battery_comparison_uses_shared_local_history_and_integrated_energy(
+        labor_persistent_service):
+    playwright = pytest.importorskip("playwright.sync_api")
+    with playwright.sync_playwright() as tool:
+        browser = tool.chromium.launch()
+        page = browser.new_page(viewport={"width": 1665, "height": 1000})
+        errors = []
+        requests = []
+        page.on("pageerror", lambda error: errors.append(str(error)))
+        page.on("console", lambda message: errors.append(message.text)
+                if message.type == "error" else None)
+        page.on("request", lambda request: requests.append(request.url))
+        _install_local_history_route(
+            page, labor_persistent_service["samples"],
+            device_id="inverter_lab")
+        page.goto(labor_persistent_service["url"])
+        page.locator("#device-select option").first.wait_for(
+            state="attached", timeout=20000)
+        page.locator("#footer-cycle").get_by_text(
+            "LABOR SYNTHETIC", exact=False).wait_for(timeout=20000)
+        page.locator("#history-plot circle").first.wait_for(timeout=15000)
+        page.locator("[data-battery-comparison]").wait_for(
+            state="visible", timeout=15000)
+        comparison = page.locator(
+            "#battery-measurements [data-battery-comparison]")
+        comparison.locator(
+            '[data-battery-pair="temperature"] [data-battery-side="bms"] strong'
+        ).get_by_text("23", exact=False).wait_for(timeout=15000)
+        temperature = comparison.locator(
+            '[data-battery-pair="temperature"] [data-battery-side="bms"]')
+        assert "23" in temperature.locator("strong").inner_text()
+        assert "2.3" not in temperature.locator("strong").inner_text()
+        current = comparison.locator(
+            '[data-battery-pair="current"] [data-battery-side="bms"]')
+        assert "0.6" in current.locator("strong").inner_text()
+        capacity = comparison.locator(
+            '[data-battery-pair="capacity"] [data-battery-side="bms"]')
+        assert "98.3" in capacity.locator("strong").inner_text()
+        assert capacity.locator(".unit").inner_text() == "raw"
+        capacity_title = capacity.locator("strong").get_attribute("title")
+        assert "raw 983" in capacity_title.lower()
+        assert "unresolved" in capacity_title.lower()
+        power = comparison.locator(
+            '[data-battery-pair="power"] [data-battery-side="bms"]')
+        assert power.locator("strong").inner_text() == "+32"
+        assert "candidate" in power.locator("strong").get_attribute(
+            "title").lower()
+        energy = comparison.locator(".battery-energy")
+        assert "7.5" in energy.locator(
+            '[data-battery-energy="echg"] strong').inner_text()
+        meta = comparison.locator(
+            "[data-battery-comparison-meta]").inner_text()
+        assert "Recorded" in meta and "fresh snapshots" in meta
+        assert "Viewer SQLite" not in meta and "diagnostics_bms" not in meta
+        note = comparison.locator(
+            ".battery-comparison-note p").text_content().lower()
+        assert "firmware-specific" in note
+        assert "shared local-acquisition" in note
+        assert not any("/auxiliary/snapshots" in url for url in requests)
+        assert any(
+            "/devices/inverter_lab/local-history" in url and
+            "include_raw=1" in url for url in requests)
         assert not errors, errors
         page.close()
         browser.close()

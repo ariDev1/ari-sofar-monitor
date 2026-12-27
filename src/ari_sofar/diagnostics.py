@@ -29,6 +29,10 @@ from .control.firmware_semantics import (
     interpret_bms_low_temperature_indication,
 )
 from .auxiliary_probe import auxiliary_read, read_failure_outcome
+from .bms_telemetry import (
+    BMS_REALTIME_ADDRESS, BMS_REALTIME_COUNT, field_metadata as bms_field_metadata,
+    raw_integer as bms_raw_integer,
+)
 from .decoder import decode_words
 from .faults import (FAULT_MAP_FIRMWARE_APPLICABILITY, FAULT_MAP_SOURCE,
                      FAULT_MAP_VERSION, decode_fault_words)
@@ -566,12 +570,16 @@ def supported_block_runs(block, mask_words):
     return tuple(runs)
 
 
-def _field_payload(definition, block_address, words):
+def _field_payload(definition, block_address, words, *,
+                   firmware=None, protocol_version=None):
     offset = definition.address - block_address
     raw = tuple(words[offset:offset + definition.count])
-    value = decode_words(raw, definition.data_type, definition.scale,
+    scaling = bms_field_metadata(definition.id, firmware, protocol_version)
+    effective_scale = (scaling["firmware_scale"] if scaling
+                       else definition.scale)
+    value = decode_words(raw, definition.data_type, effective_scale,
                          definition.word_order)
-    return {
+    payload = {
         "parameter_id": definition.id,
         "address": definition.address,
         "word_offset": offset,
@@ -579,7 +587,7 @@ def _field_payload(definition, block_address, words):
         "raw_words": list(raw),
         "value": value,
         "unit": definition.unit,
-        "scale": definition.scale,
+        "scale": effective_scale,
         "data_type": definition.data_type,
         "definition_source": definition.source,
         "firmware_applicability": definition.applicability,
@@ -588,6 +596,16 @@ def _field_payload(definition, block_address, words):
                         "not_applicable"),
         "decoder_version": DIAGNOSTIC_DECODER_VERSION,
     }
+    if scaling:
+        payload.update(scaling)
+        if block_address == BMS_REALTIME_ADDRESS and \
+                len(words) == BMS_REALTIME_COUNT:
+            unscaled = bms_raw_integer(definition.id, list(words))
+            if unscaled is not None:
+                payload["raw_integer"] = unscaled
+        if definition.id == "bms_realtime_capacity":
+            payload["unit_status"] = "unresolved"
+    return payload
 
 
 def _packed_time_candidate(word):
@@ -865,7 +883,8 @@ def decode_tou_timed_peak_candidate(block_name, words):
     }
 
 
-def decode_diagnostic_block(block, definitions, words):
+def decode_diagnostic_block(block, definitions, words, *,
+                            firmware=None, protocol_version=None):
     """Decode one reviewed block without changing raw words or other sources."""
     if len(words) != block.count:
         raise ValueError("Decoded word count does not match requested block")
@@ -877,7 +896,9 @@ def decode_diagnostic_block(block, definitions, words):
         offset = definition.address - block.address
         if offset < 0 or offset + definition.count > len(words):
             continue
-        fields[definition_id] = _field_payload(definition, block.address, words)
+        fields[definition_id] = _field_payload(
+            definition, block.address, words, firmware=firmware,
+            protocol_version=protocol_version)
     field_interpretations = {}
     if block.name == "bms_alarms":
         interpretation = interpret_bms_low_temperature_indication(words)
@@ -982,7 +1003,10 @@ def diagnostic_block_read(device, transport, store, snapshot_id, block,
     if result.outcome != "success":
         return result
     try:
-        payload = decode_diagnostic_block(block, definitions, result.raw)
+        payload = decode_diagnostic_block(
+            block, definitions, result.raw,
+            firmware=getattr(device, "firmware", None),
+            protocol_version=getattr(device, "protocol_version", None))
     except Exception as exc:
         message = f"{type(exc).__name__}: {exc}"
         store.set_auxiliary_decode_outcome(block_id, "error", message)

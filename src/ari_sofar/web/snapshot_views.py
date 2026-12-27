@@ -12,6 +12,10 @@ import time
 from typing import Any, Mapping
 
 from ari_sofar.auxiliary import mask_self_bits_set, mask_supports
+from ari_sofar.bms_telemetry import (
+    BMS_REALTIME_SCALING_FIELDS, field_metadata as bms_field_metadata,
+    raw_integer as bms_raw_integer, scale_overrides as bms_scale_overrides,
+)
 from ari_sofar.decoder import DECODER_VERSION, decode_block
 from ari_sofar.derived import derived
 from ari_sofar.local_acquisition.client import SnapshotClient, SnapshotClientError
@@ -1559,6 +1563,9 @@ def snapshot_to_latest(snapshot: Mapping[str, Any], device, catalogue) -> dict[s
     definitions = ({definition.id: definition
                     for definition in catalogue.definitions}
                    if catalogue is not None else {})
+    bms_scales = bms_scale_overrides(
+        getattr(device, "firmware", None),
+        getattr(device, "protocol_version", None))
     for index, (name, block) in enumerate(snapshot_blocks.items(), start=1):
         if not isinstance(block, Mapping):
             continue
@@ -1792,8 +1799,9 @@ def snapshot_to_latest(snapshot: Mapping[str, Any], device, catalogue) -> dict[s
             item["stale"] = True
             continue
         try:
-            decoded = decode_block(catalogue, int(block.get("address") or 0),
-                                   raw_original)
+            decoded = decode_block(
+                catalogue, int(block.get("address") or 0), raw_original,
+                scale_overrides=bms_scales)
         except Exception as exc:
             item["decode_outcome"] = "decode_error"
             item["decode_error"] = f"{type(exc).__name__}: {exc}"
@@ -1858,6 +1866,19 @@ def snapshot_to_latest(snapshot: Mapping[str, Any], device, catalogue) -> dict[s
             if unit_status is not None:
                 measurement_entry["unit_status"] = unit_status
                 measurement_entry["original_unit"] = measurement.unit
+            if measurement.measurement_id in BMS_REALTIME_SCALING_FIELDS:
+                scaling = bms_field_metadata(
+                    measurement.measurement_id,
+                    getattr(device, "firmware", None),
+                    getattr(device, "protocol_version", None))
+                if scaling:
+                    measurement_entry.update(scaling)
+                    raw_unscaled = bms_raw_integer(
+                        measurement.measurement_id, raw_original)
+                    if raw_unscaled is not None:
+                        measurement_entry["raw_integer"] = raw_unscaled
+                if measurement.measurement_id == "bms_realtime_capacity":
+                    measurement_entry["unit_status"] = "unresolved"
                 measurement_entry["display_unit"] = "raw"
             measurements.append(measurement_entry)
     projection_errors: list[str] = []

@@ -339,8 +339,22 @@ _MEASUREMENT_NOTES = {
     "bus_voltage_llc": "unpopulated zero field in both builds",
     "buck_boost_current": "unpopulated zero field in both builds",
     "bms_cell_average_temperature": (
-        "Catalogue x0.1 scaling is unresolved (raw 22-23 gives 2.2-2.3 C "
-        "while physical context suggests ~22-23 C at x1); raw words preserved"),
+        "Firmware-specific scaling verified statically from the ARM response "
+        "builders: V120005 multiplies the BMS internal temperature by 10 "
+        "(register scale x0.1 C), while V112351 copies it unscaled (x1 C). "
+        "Raw 22-23 on V112351 therefore means 22-23 C, matching the inverter "
+        "temperature; raw words are preserved."),
+    "bms_total_current": (
+        "Firmware-specific scaling verified statically: V120005 divides the "
+        "signed BMS internal current by 10 (register scale x0.1 A), while "
+        "V112351 copies it unscaled (x0.01 A). Current sign convention and "
+        "measurement point remain unresolved; values are never inverted."),
+    "bms_realtime_capacity": (
+        "Firmware-specific capacity scaling verified statically: V120005 "
+        "divides the BMS internal capacity by 10 (x1 register scale), while "
+        "V112351 copies it unscaled (x0.1). The physical unit remains "
+        "unresolved (0.1% vs 0.1Ah degenerate for the ~100Ah modules); the "
+        "raw word is preserved and percent is never implied."),
 }
 
 _FIRMWARE_SPECIFIC_MEASUREMENT_NOTES = {
@@ -351,6 +365,15 @@ _FIRMWARE_SPECIFIC_MEASUREMENT_NOTES = {
         "inverter_active_power_total_w": (
             "V120005 P2 phase products are signed; CAN-A repair terms enter "
             "the corrected grid-side power/control equations"),
+        "bms_cell_average_temperature": (
+            "V120005 ARM response builder multiplies BMS internal temperature "
+            "by 10: register scale x0.1 C; raw words preserved."),
+        "bms_total_current": (
+            "V120005 ARM response builder divides signed BMS internal current "
+            "by 10: register scale x0.1 A; sign/scope unresolved."),
+        "bms_realtime_capacity": (
+            "V120005 ARM response builder divides BMS internal capacity by 10: "
+            "register scale x1; physical unit unresolved."),
     },
     "V112351": {
         "inverter_active_power_total_w": (
@@ -364,6 +387,15 @@ _FIRMWARE_SPECIFIC_MEASUREMENT_NOTES = {
         "bus_balance_current": (
             "V112351 copies the relocated DS telemetry word; raw zero physical "
             "validity unresolved"),
+        "bms_cell_average_temperature": (
+            "V112351 ARM response builder copies the BMS internal temperature "
+            "without V120005's x10 scaling step: register scale x1 C. Raw words preserved."),
+        "bms_total_current": (
+            "V112351 ARM response builder copies signed BMS internal current "
+            "without V120005's /10 scaling step: register scale x0.01 A; sign/scope unresolved."),
+        "bms_realtime_capacity": (
+            "V112351 ARM response builder copies BMS internal capacity without "
+            "V120005's /10 step: register scale x0.1, physical unit unresolved."),
     },
 }
 

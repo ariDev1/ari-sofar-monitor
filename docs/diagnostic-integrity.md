@@ -71,7 +71,16 @@ total) advanced by the same +76 minutes over the same interval, i.e. they
 advance with elapsed time. Whether they accumulate generation time or operating
 time cannot be decided from this period and remains unresolved; no renaming.
 
-## 3. BMS-origin registers (partly resolved, unit open)
+## 3. BMS-origin registers (firmware-specific scaling resolved; capacity unit open)
+
+**Update 2026-12-27:** static inverter-firmware disassembly and raw evidence
+establish firmware-specific scaling for the `0x900E–0x9013` block: V120005
+uses documented scales (`0x900E` ×1, `0x9010` ×0.1 A, `0x9011` ×0.1 °C),
+while V112351 returns unscaled internal BMS fields (capacity ×0.1, current
+×0.01 A, temperature ×1 °C). The original findings below remain preserved as
+historical evidence; the capacity physical unit (0.1 % vs 0.1 Ah) and BMS
+current sign/measurement point remain unresolved. See
+[BMS pack telemetry firmware scaling](research/bms-pack-telemetry-firmware-scaling-20261227.md).
 
 ### 0x900E — "Realtime_Capacity"
 

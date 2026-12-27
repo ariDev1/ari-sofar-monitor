@@ -11,6 +11,13 @@ from ari_sofar.battery import (configured_capacity_estimate,
                                decode_served_pack,
                                inferred_nominal_capacity)
 from ari_sofar.acquisition_control import AcquisitionControlError
+from ari_sofar.bms_telemetry import (
+    BMS_LOCAL_HISTORY_CHANNELS, BMS_SCALING_DECODER_VERSION,
+    field_metadata as bms_field_metadata,
+    raw_integer as bms_raw_integer, resolve_profile as resolve_bms_profile,
+    scale_for_field as bms_scale_for_field,
+    scale_legacy_sample_value as bms_scale_legacy_sample_value,
+)
 from ari_sofar.devices import (RETENTION_HOURS,
                                 active_communication_interface,
                                 configured_interfaces)
@@ -1026,6 +1033,69 @@ async def _fetch_local_history(device, *, start=None, end=None,
         limit=limit, after=after, include_raw=include_raw)
 
 
+def _apply_bms_firmware_scaling(device, samples):
+    """Correct firmware-specific BMS telemetry at the Viewer history boundary.
+
+    New local-acquisition samples carry their own scaling profile and raw
+    values.  Legacy Toshi/Viewer history rows were decoded with one documented
+    scale for both firmware builds; for the verified V112351 build they are
+    rescaled (or re-decoded from preserved raw words) here without rewriting
+    stored evidence.  Capacity unit and current sign remain explicitly
+    unresolved.
+    """
+    firmware = getattr(device, "firmware", None)
+    protocol_version = getattr(device, "protocol_version", None)
+    resolved = resolve_bms_profile(firmware, protocol_version)
+    profile = resolved.get("profile")
+    if profile is None:
+        return samples
+    for sample in samples:
+        if not isinstance(sample, dict):
+            continue
+        name = sample.get("name")
+        if name not in BMS_LOCAL_HISTORY_CHANNELS:
+            continue
+        already_scaled = (
+            sample.get("firmware_scaling_profile") == profile or
+            sample.get("bms_scaling_profile") == profile or
+            sample.get("decoder_version") == BMS_SCALING_DECODER_VERSION or
+            (profile == "V120005" and
+             sample.get("decoder_version") not in (
+                 "ari-sofar-diagnostics/0.1.0", "summary/2", None)))
+        metadata = bms_field_metadata(name, firmware, protocol_version) or {}
+        raw_words = sample.get("raw_words")
+        used_raw = False
+        if isinstance(raw_words, (list, tuple)) and len(raw_words) == 8 and \
+                sample.get("block_name") in (None, "bms_realtime"):
+            raw_value = bms_raw_integer(name, raw_words)
+            if raw_value is not None:
+                sample["value"] = raw_value * bms_scale_for_field(
+                    name, firmware, protocol_version)
+                sample["raw_integer"] = raw_value
+                used_raw = True
+        if not used_raw and not already_scaled and profile != "V120005":
+            if "value" in sample:
+                sample["value_before_firmware_scaling"] = sample.get("value")
+                sample["value"] = bms_scale_legacy_sample_value(
+                    name, sample.get("value"), firmware, protocol_version)
+            for key in ("min", "max", "first", "last"):
+                if key in sample:
+                    sample[key] = bms_scale_legacy_sample_value(
+                        name, sample.get(key), firmware, protocol_version)
+            if sample.get("decoder_version") == "summary/2":
+                sample["firmware_scaling_transformation"] = (
+                    "rescaled_from_legacy_summary_documented_scale")
+        elif used_raw:
+            sample["firmware_scaling_transformation"] = (
+                "redecoded_from_preserved_raw_words")
+        sample.update({k: v for k, v in metadata.items() if v is not None})
+        if name == "bms_realtime_capacity":
+            sample["unit"] = "raw"
+            sample["unit_status"] = "unresolved"
+            sample["capacity_unit_status"] = "unresolved"
+    return samples
+
+
 def _local_history_cursor(value):
     """Accept a measurement ID or a composite summary bucket|ID cursor."""
     if value is None:
@@ -1107,11 +1177,15 @@ async def local_history(request):
                 isinstance(sample.get("measurement_id"), int) and
                 not isinstance(sample.get("measurement_id"), bool) and
                 sample["measurement_id"] > after]
+        _apply_bms_firmware_scaling(device, samples)
         if not include_raw:
             for sample in samples:
                 if isinstance(sample, dict):
                     sample.pop("raw_words", None)
         result["samples"] = samples
+        result["bms_firmware_scaling"] = resolve_bms_profile(
+            getattr(device, "firmware", None),
+            getattr(device, "protocol_version", None))
         has_more = bool(result.get("has_more"))
         next_after = result.get("next_after")
         next_cursor = result.get("next_cursor")

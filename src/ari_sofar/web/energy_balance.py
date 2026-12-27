@@ -566,6 +566,24 @@ def extract_pcu_modules(raw_snapshot: Mapping[str, Any] | None,
             summary_id = int(summary_id) if summary_id is not None else None
         except (TypeError, ValueError):
             summary_id = None
+        # The persistent selected-identity verification path (used by Labor
+        # and supported on ARI) records its verified module/serial directly in
+        # selector_check rather than in the older one-shot investigation
+        # summary.  Prefer that verified evidence; fall back to the historical
+        # summary for legacy ARI captures only.
+        if isinstance(selector_check, Mapping):
+            sel_serial_verified = selector_check.get(
+                "identity_serial_ascii", sel_identity.get("serial_ascii"))
+            sel_module_verified = selector_check.get(
+                "identity_module_id", sel_identity.get("module_id"))
+            if isinstance(sel_serial_verified, str) and \
+                    sel_serial_verified.strip():
+                serial = sel_serial_verified
+            if sel_module_verified is not None:
+                try:
+                    summary_id = int(sel_module_verified)
+                except (TypeError, ValueError):
+                    summary_id = None
         identity_verified = bool(
             isinstance(serial, str) and serial.strip() and summary_id == selected)
         live = bool(identity_verified and live_power["usable"] and
@@ -610,7 +628,12 @@ def extract_pcu_modules(raw_snapshot: Mapping[str, Any] | None,
                 timestamp=live_voltage.get("timestamp"),
                 freshness="live" if vi is not None else "unavailable",
                 formula="PCU low-side voltage × current"),
-            "raw_evidence": {"investigation_summary": dict(summary)},
+            "raw_evidence": {
+                "investigation_summary": dict(summary),
+                "selector_check": (dict(selector_check)
+                                   if isinstance(selector_check, Mapping)
+                                   else None),
+            },
         }
     for module_id in (1, 2):
         if module_id in modules:

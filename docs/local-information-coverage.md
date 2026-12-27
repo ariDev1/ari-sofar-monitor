@@ -47,8 +47,8 @@ documents the 0x9000 U64 mask, 0x9007–0x900A four U16 manufacturer
 words, 0x900B U16 BMS version, 0x900C U16 cell type, 0x900D U16 pack
 counts (high byte parallel, low byte packs per group) and 0x9016–0x9017 U16
 alarm words. A reviewed mask-gated FC03 run read all of them on both devices.
-0x900E is documented as *realtime capacity* but its engineering unit is **not established** (Labor values 910-911 contradict a plain percentage); it is displayed as an unresolved raw value, never as a percentage;
-0x900F–0x9013 describe instantaneous voltage/current/temperature/SOC/SOH,
+0x900E is documented as *realtime capacity*; firmware-specific scaling is verified from the V120005 vs V112351 ARM response builders (V120005 ×1, V112351 ×0.1), but its physical unit remains **unresolved** (0.1 % vs 0.1 Ah degenerate for the ~100 Ah modules); raw words are preserved and it is displayed with a neutral unresolved/raw unit, never as a percentage;
+0x900F–0x9013 describe instantaneous voltage/current/temperature/SOC/SOH. V120005 and V112351 expose the same BMS internal fields with different register scaling: `0x9010` current ×0.1 A (V120005) vs ×0.01 A (V112351), and `0x9011` temperature ×0.1 °C (V120005) vs ×1 °C (V112351); `0x900F` voltage ×0.1 V, `0x9012` SOC ×1 % and `0x9013` SOH ×1 % are unchanged. Current sign/measurement point and the low-side voltage boundary remain unresolved;
 not rated capacity. 0x9040 is a separate per-pack mask, but selecting a
 pack requires a write to 0x9020; this architecture will not do so.
 
