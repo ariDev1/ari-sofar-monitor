@@ -150,3 +150,51 @@ class ProfileScopeTest(unittest.TestCase):
         result = manager.activate_reference({"expected_desired": dict(self.original)})
         self.assertEqual(result, "ownership_conflict")
         self.assertEqual(self.attempts, [])
+
+    def test_return_cannot_override_active_with_request_body(self):
+        import threading
+        self.active_with_draft()
+        manager = self.manager
+        manager._state["state"] = "manual_ownership"
+        self.auth["authorization_sha256"] = "synthetic"
+        manager._lock = threading.RLock()
+        manager._validate_ready = lambda: (self.auth, None)
+        manager._blocked_result = lambda category, *args: category
+        manager._persist = lambda: self.fail("attempted to change durable state")
+        before = dict(manager._state)
+        self.assertEqual(manager.start_ems({"desired": dict(self.original)}),
+                         "start_target_mismatch")
+        self.assertEqual(manager._state, before)
+
+    def test_resume_without_target_cannot_adopt_pending_reference(self):
+        from ari_sofar.ems_controller.desired import DesiredConfigError
+        self.active_with_draft()
+        manager = self.manager
+        manager._state.pop("active_profile")
+        manager._last_verified_actual = None
+        for state in ("manual_ownership", "paused", "fault"):
+            with self.subTest(state=state):
+                manager._state["state"] = state
+                with self.assertRaises(DesiredConfigError):
+                    manager._start_target_profile()
+
+    def test_normal_resume_preserves_active_target(self):
+        self.active_with_draft()
+        for state in ("manual_ownership", "paused", "fault"):
+            self.manager._state["state"] = state
+            self.assertEqual(self.manager._start_target_profile(), FIXED_PASSIVE)
+
+    def test_recovery_without_target_never_uses_draft(self):
+        self.active_with_draft()
+        manager = self.manager
+        manager._state.pop("active_profile")
+        manager._state["state"] = "recovering"
+        manager._last_verified_actual = None
+        manager._restoration_obligation_valid = lambda: True
+        manager._ensure_clients = lambda auth: self.fail("attempted recovery")
+        manager._persist = lambda: True
+        manager._emit = lambda *args: None
+        manager.status = lambda: dict(manager._state)
+        result = manager._supervise_recovery(self.auth)
+        self.assertEqual(result["reason"], "active_profile_unavailable")
+        self.assertTrue(result["restoration_required"])

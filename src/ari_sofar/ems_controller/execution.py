@@ -4300,6 +4300,21 @@ class AutonomousExecutionManager:
         stored = self._stored_active_profile()
         return stored if stored is not None else self._current_desired()
 
+    def _required_active_profile(self) -> dict[str, int]:
+        """Return verified active-process evidence or fail closed.
+
+        Used by active supervision/recovery/activation paths where falling back
+        to the stored desired reference could silently adopt a pending edit.
+        """
+        stored = self._stored_active_profile()
+        if stored is not None:
+            return stored
+        if self._state.get("restoration_required"):
+            raise DesiredConfigError(
+                "active_profile_unavailable: active profile evidence is "
+                "missing; pending reference cannot be adopted automatically")
+        return self._current_desired()
+
     def _start_target_profile(self) -> dict[str, int]:
         """Return the profile Start EMS should target in the current state.
 
@@ -4311,10 +4326,14 @@ class AutonomousExecutionManager:
         """
         state = self._state.get("state")
         stored = self._stored_active_profile()
-        if stored is not None and state in (
-                STATE_ACTIVE, STATE_MANUAL_OWNERSHIP, STATE_PAUSED,
-                STATE_FAULT):
-            return stored
+        if state in (STATE_ACTIVE, STATE_MANUAL_OWNERSHIP, STATE_PAUSED,
+                     STATE_FAULT):
+            if stored is not None:
+                return stored
+            if self._state.get("restoration_required"):
+                raise DesiredConfigError(
+                    "active_profile_unavailable: cannot resume a pending reference "
+                    "without verified evidence of the previously active profile")
         return self._current_desired()
 
     def start_ems(self, payload: Mapping[str, Any] | None = None) -> dict[str, Any]:
@@ -4347,10 +4366,22 @@ class AutonomousExecutionManager:
                     f"{current_state!r}; no write was sent",
                     [f"state_{current_state}"])
             try:
-                desired = (validate_desired_payload(payload["desired"])
-                           if "desired" in payload else
-                           self._start_target_profile())
-            except (DesiredConfigError, KeyError, TypeError) as exc:
+                desired = self._start_target_profile()
+                if "desired" in payload and validate_desired_payload(
+                        payload["desired"]) != desired:
+                    return self._blocked_result(
+                        "start_target_mismatch",
+                        "Start cannot override the selected profile. Review the "
+                        "stored reference and use explicit activation for changes.",
+                        ["start_target_mismatch"])
+            except DesiredConfigError as exc:
+                if str(exc).startswith("active_profile_unavailable"):
+                    return self._blocked_result(
+                        "active_profile_unavailable", str(exc),
+                        ["active_profile_unavailable"])
+                return self._blocked_result(
+                    "desired_profile_invalid", str(exc))
+            except (KeyError, TypeError) as exc:
                 return self._blocked_result(
                     "desired_profile_invalid", str(exc))
             if supervised and desired != FIXED_PASSIVE:
@@ -4987,7 +5018,12 @@ class AutonomousExecutionManager:
                     "reference_confirmation_mismatch",
                     "Refresh and confirm the current stored reference before activation.",
                     ["reference_confirmation_mismatch"])
-            previous_active = self._active_profile()
+            try:
+                previous_active = self._required_active_profile()
+            except DesiredConfigError as exc:
+                return self._blocked_result(
+                    "active_profile_unavailable", str(exc),
+                    ["active_profile_unavailable"])
             lease_ok, lease_reason = self._ownership_lease_valid_for_active()
             if not lease_ok:
                 return self._blocked_result(
@@ -5749,6 +5785,25 @@ class AutonomousExecutionManager:
         if state != STATE_ACTIVE:
             return self.status()
         try:
+            active_profile = self._required_active_profile()
+        except DesiredConfigError as exc:
+            self._state["state"] = STATE_FAULT
+            self._state["reason"] = "active_profile_unavailable"
+            self._state["last_preflight_blockers"] = [
+                "active_profile_unavailable"]
+            self._ownership_release("active_profile_unavailable",
+                                    best_effort=True)
+            self._persist()
+            self._emit("supervised_monitoring_blocked", "error", {
+                "error_category": "active_profile_unavailable",
+                "message": str(exc),
+                "blockers": ["active_profile_unavailable"],
+                "writes_sent": 0,
+                "physical_transmission": False,
+                "no_automatic_retry": True,
+            })
+            return self.status()
+        try:
             authorization = self._ensure_authorization()
         except AutonomousAuthorizationError as exc:
             self._state["state"] = STATE_FAULT
@@ -5814,7 +5869,6 @@ class AutonomousExecutionManager:
             read_client=self._readiness_read_client())
         if comm_failure:
             self._mark_communication_failure()
-        active_profile = self._active_profile()
         blockers = self._preflight(
             snapshot, read_blockers, authorization, active_profile)
         monitor = self._supervised_monitor_snapshot(snapshot)
@@ -6072,6 +6126,23 @@ class AutonomousExecutionManager:
                 return self._supervise_communication_recovery(authorization)
             if state != STATE_ACTIVE:
                 return self.status()
+            try:
+                active_profile = self._required_active_profile()
+            except DesiredConfigError as exc:
+                self._state["state"] = STATE_FAULT
+                self._state["reason"] = "active_profile_unavailable"
+                self._state["last_preflight_blockers"] = [
+                    "active_profile_unavailable"]
+                self._ownership_release("active_profile_unavailable",
+                                        best_effort=True)
+                self._persist()
+                self._emit("autonomous_supervision_blocked", "error", {
+                    "blockers": ["active_profile_unavailable"],
+                    "message": str(exc),
+                    "physical_transmission": False,
+                    "no_automatic_retry": True,
+                })
+                return self.status()
             # Renew local + independent gateway command ownership; conflict
             # means another owner (e.g. operator manual control) has priority
             # -> yield without writing.
@@ -6116,7 +6187,6 @@ class AutonomousExecutionManager:
             # the configured cadence.
             snapshot, read_blockers, comm_failure = self._read_fresh_snapshot(
                 read_client=self._readiness_read_client())
-            active_profile = self._active_profile()
             blockers = self._preflight(
                 snapshot, read_blockers, authorization, active_profile)
             if blockers and self._is_transient_evidence_degradation(
@@ -6236,23 +6306,26 @@ class AutonomousExecutionManager:
                             ) -> dict[str, Any]:
         if self._persist_failed:
             return self.status()
+        desired = self._stored_active_profile()
+        issue = None
         if not self._restoration_obligation_valid():
+            issue = "restoration_obligation_missing"
+        elif desired is None:
+            issue = "active_profile_unavailable"
+        if issue:
             self._state["state"] = STATE_FAULT
-            self._state["reason"] = "restoration_obligation_missing"
-            self._state["last_preflight_blockers"] = [
-                "restoration_obligation_missing"]
+            self._state["reason"] = issue
+            self._state["last_preflight_blockers"] = [issue]
             if self._state.get("ownership_held"):
-                self._ownership_release("restoration_obligation_missing",
-                                        best_effort=True)
+                self._ownership_release(issue, best_effort=True)
             self._persist()
             self._emit("autonomous_recovery_blocked", "error", {
-                "error_category": "restoration_obligation_missing",
+                "error_category": issue,
                 "state": STATE_FAULT,
                 "physical_transmission": False,
                 "no_automatic_retry": True,
             })
             return self.status()
-        desired = self._active_profile()
         if snapshot is None:
             try:
                 self._ensure_clients(authorization)
@@ -6483,6 +6556,25 @@ class AutonomousExecutionManager:
                 "no_automatic_retry": True,
             })
             return self.status()
+        try:
+            active_profile = self._required_active_profile()
+        except DesiredConfigError as exc:
+            self._state["state"] = STATE_FAULT
+            self._state["reason"] = "active_profile_unavailable"
+            self._state["last_preflight_blockers"] = [
+                "active_profile_unavailable"]
+            if self._state.get("ownership_held"):
+                self._ownership_release("active_profile_unavailable",
+                                        best_effort=True)
+            self._persist()
+            self._emit("autonomous_communication_recovery_blocked", "error", {
+                "error_category": "active_profile_unavailable",
+                "message": str(exc),
+                "state": STATE_FAULT,
+                "physical_transmission": False,
+                "no_automatic_retry": True,
+            })
+            return self.status()
         # EMS-12: every communication-loss recovery attempt renews/verifies
         # local + gateway ownership before reading, and never reports ACTIVE
         # without valid leases.
@@ -6492,7 +6584,6 @@ class AutonomousExecutionManager:
             return failed
         snapshot, read_blockers, comm_failure = self._read_fresh_snapshot(
             read_client=self._readiness_read_client())
-        active_profile = self._active_profile()
         blockers = self._preflight(
             snapshot, read_blockers, authorization, active_profile)
         if blockers and self._is_transient_evidence_degradation(
@@ -7325,10 +7416,10 @@ class AutonomousExecutionManager:
             if self.config.source == "snapshot"
             else "gateway_fc03_read")
         try:
+            desired = self._start_target_profile()
             snapshot, read_blockers, _comm_failure = \
                 self._read_fresh_snapshot(
                     read_client=self._readiness_read_client())
-            desired = self._start_target_profile()
             if authorization is not None:
                 preflight_blockers = self._preflight(
                     snapshot, read_blockers, authorization, desired)
@@ -7341,6 +7432,11 @@ class AutonomousExecutionManager:
             protection = snapshot.get("protection")
             if isinstance(protection, Mapping):
                 charging_eligibility = protection.get("charging_eligibility")
+        except DesiredConfigError as exc:
+            preflight_blockers.append(
+                str(exc).split(":", 1)[0].strip() or
+                "desired_profile_invalid")
+            evidence_observed_at = _utc_iso(self.wall_clock)
         except Exception as exc:
             preflight_blockers.append("readiness_evaluation_failed")
             evidence_observed_at = _utc_iso(self.wall_clock)

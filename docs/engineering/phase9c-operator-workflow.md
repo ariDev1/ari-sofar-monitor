@@ -97,6 +97,22 @@ Observed running state on the deployed `65374f8` revision:
      saved pending reference pending for explicit Activate reference. A
      zero-write return remains possible even with zero normal headroom when
      current settings already match that active profile.
+   - `Start EMS` cannot accept a request-body `desired` profile that differs
+     from the selected resume/stored target; it is refused with
+     `start_target_mismatch` without state mutation or writes.
+   - If an active process (manual ownership, paused, fault or recovery) has a
+     restoration obligation but no verified active-profile evidence (neither
+     persisted `active_profile` nor valid `last_verified_actual`), Start and
+     recovery fail closed with `active_profile_unavailable`; the pending stored
+     reference is never adopted silently. Supervision, communication recovery
+     and activation use the same required active-profile guard.
+   - Legacy production states without the additive `active_profile` field are
+     compatible when `last_verified_actual` contains a complete reviewed Fixed
+     Passive profile: restart recovery migrates that verified profile while
+     keeping any pending stored reference pending and preserving 7/8 counters,
+     reserve 1, zero headroom and the original snapshot digest. Fresh Start
+     from monitoring continues to use the stored desired reference when no
+     active profile exists.
 
 3. **Coordinated manual workflow**
    - Viewer operator status/API now reports `manual_handover_required` with the
@@ -219,18 +235,26 @@ retains its reserved write slot.
 Focused isolated synthetic tests (no production service/device access):
 
 ```text
-tests/test_ems_plan_scope.py (11 review regression tests passed)
-tests/test_phase9c_operator_workflow.py + browser workflows (8 backend + 4 browser passed)
-tests/test_phase9b_lifecycle.py + tests/test_phase9_manual.py (40 passed)
-tests/test_ems_controller.py + tests/test_ems_autonomous_execution.py +
-  8.7D restoration sequencing (72 passed)
-tests/test_ems_controller_panel_browser.py (1 passed)
-tests/test_ems_controller_viewer.py (13 passed)
+tests/test_ems_plan_scope.py (11 review + 4 resume regression tests passed)
+tests/test_phase9c_operator_workflow.py + browser workflows
+  (10 backend + 4 browser passed; includes sanitized legacy-production fixtures)
+tests/test_phase9b_lifecycle.py + 8.7D restoration + recovery integrity +
+  EMS autonomous execution (85 passed)
 tests/test_supervised_ems_commissioning.py (20 passed)
-tests/test_phase8_2a.py + recovery integrity (previous focused run)
-tests/test_interactive_control_browser.py (18 passed)
-peak/passive/operator-header browser suites (18 passed)
+tests/test_ems_controller.py + tests/test_ems_autonomous_execution.py +
+  8.7D restoration sequencing (previous focused run)
+tests/test_ems_controller_panel_browser.py / viewer / earlier browser runs
+  (previous focused runs)
 ```
+
+The sanitized production structure fixture removes the additive
+`active_profile` field from a checksummed v2 state with `write_count_boot=7`,
+`max_writes_per_boot=8`, `restart_recovery_writes=6`, reserve `1`, preserved
+original snapshot and cleared ownership, then restarts with a pending stored
+reference. Valid `last_verified_actual` migrates without writes; missing both
+active-profile and last-verified evidence enters `fault` with
+`active_profile_unavailable` and Stop & Restore still succeeds using the
+reserved write.
 
 ## Mixed-version compatibility and confirmation contract rollback
 
@@ -255,6 +279,9 @@ peak/passive/operator-header browser suites (18 passed)
   restoration.
 
 ## Smallest deployment and rollback plan (not executed)
+
+See [Phase 9C final controlled deployment procedure](phase9c-controlled-deployment.md)
+for the complete Viewer-and-ARI-controller-only runbook. Summary:
 
 1. Deploy to an isolated Viewer deployment snapshot and Omarchy controller
    project/venv/unit only after separate operator approval; preserve current

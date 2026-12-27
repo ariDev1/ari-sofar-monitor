@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import json
 from pathlib import Path
+from types import SimpleNamespace as NS
 
 from aiohttp.test_utils import TestClient, TestServer
 
@@ -331,6 +332,120 @@ def test_saved_zero_reference_while_active_keeps_reserve_and_stop_restore_slot(
         assert snapshot_path.read_bytes() == original_bytes
     finally:
         h.close()
+
+
+def _sanitized_legacy_production_fixture(
+        tmp_path, monkeypatch, *, pending=None, include_last_verified=True):
+    """Restart from a sanitized old-production state structure.
+
+    The fixture keeps the production-shaped checksummed v2 execution state
+    with 7/8 writes, restart_recovery_writes=6, reserve 1, original snapshot
+    and ownership cleared on restart, but omits the additive active_profile
+    field that the deployed 65374f8 controller did not persist.
+    """
+    from ari_sofar.ems_controller import execution as execution_module
+    from ari_sofar.ems_controller.controller import ShadowController
+    from test_ems_controller import ReadOnlyFakeTransport
+
+    h, snapshot_path, original_bytes = _exact_ari_harness(
+        tmp_path / "legacy-production", monkeypatch)
+    if pending is not None:
+        h.controller.update_desired(pending)
+    original_digest = h.controller.execution_status()[
+        "original_snapshot"]["digest"]
+    writes_before = len(h.gateway.write_attempts)
+    h.close()
+    state_path = Path(h.controller.config.state_dir) / "execution.json"
+    data = json.loads(state_path.read_text())
+    assert data["schema"] == execution_module.EXECUTION_SCHEMA_V2
+    data.pop("active_profile", None)
+    data["state"] = "active_regulation"
+    data["reason"] = "active_fixed_passive_verified_unchanged"
+    data["ownership_held"] = False
+    data["gateway_ownership"] = None
+    if not include_last_verified:
+        data["last_verified_actual"] = None
+        data["last_verified_at"] = None
+        data["last_verified_operating_state"] = None
+    data["state_checksum"] = execution_module._state_checksum(data)
+    state_path.write_text(json.dumps(data))
+    restarted = ShadowController(
+        h.controller.config, transport=ReadOnlyFakeTransport(),
+        execution_reader=h.gateway, execution_writer=h.gateway,
+        execution_ownership=h.ownership,
+        clock=h.controller_clock.monotonic,
+        wall_clock=h.controller_clock.wall)
+    return NS(
+        controller=restarted, gateway=h.gateway, ownership=h.ownership,
+        snapshot_path=snapshot_path, original_bytes=original_bytes,
+        original_digest=original_digest, writes_before=writes_before)
+
+
+def test_sanitized_legacy_production_state_migrates_without_pending_activation(
+        tmp_path, monkeypatch):
+    fixture = _sanitized_legacy_production_fixture(
+        tmp_path, monkeypatch, pending=_changed_profile())
+    controller = fixture.controller
+    try:
+        recovered = controller.execution.recover_on_start()
+        assert recovered["state"] == "active_regulation", recovered
+        assert len(fixture.gateway.write_attempts) == fixture.writes_before
+        assert fixture.gateway.schedule() == {
+            "gdes_w": 0, "blo_w": 100, "bup_w": 400}
+        status = controller.execution_status()
+        assert status["active_profile"] == _default_profile()
+        assert status["desired"] == _changed_profile()
+        assert status["pending_reference_change"] is True
+        assert status["write_count_boot"] == 7
+        assert status["max_writes_per_boot"] == 8
+        assert status["restart_recovery_writes"] == 6
+        assert status["restoration_write_reserve"] == 1
+        assert status["normal_write_headroom"] == 0
+        assert status["restoration_required"] is True
+        assert status["restoration_verified"] is False
+        assert status["unresolved_write"] is None
+        assert status["original_snapshot"]["digest"] == fixture.original_digest
+        assert fixture.snapshot_path.read_bytes() == fixture.original_bytes
+    finally:
+        controller.close()
+
+
+def test_recovery_without_active_or_last_verified_evidence_refuses_pending_reference(
+        tmp_path, monkeypatch):
+    fixture = _sanitized_legacy_production_fixture(
+        tmp_path, monkeypatch, pending=_changed_profile(),
+        include_last_verified=False)
+    controller = fixture.controller
+    try:
+        recovered = controller.execution.recover_on_start()
+        assert recovered["state"] == "fault", recovered
+        assert recovered["reason"] == "active_profile_unavailable"
+        assert recovered["restoration_required"] is True
+        assert recovered["unresolved_write"] is None
+        assert len(fixture.gateway.write_attempts) == fixture.writes_before
+        assert fixture.gateway.schedule() == {
+            "gdes_w": 0, "blo_w": 100, "bup_w": 400}
+        assert fixture.snapshot_path.read_bytes() == fixture.original_bytes
+
+        started = controller.start_ems()
+        assert started["request_status"] == "failure", started
+        assert started["error_category"] == "active_profile_unavailable"
+        assert len(fixture.gateway.write_attempts) == fixture.writes_before
+
+        stopped = controller.stop_and_restore_ems()
+        assert stopped["request_status"] == "success", stopped
+        assert stopped.get("restored_verified") is True
+        assert len(fixture.gateway.write_attempts) == fixture.writes_before + 1
+        assert fixture.gateway.schedule() == {
+            "gdes_w": 0, "blo_w": 0, "bup_w": 0}
+        final = controller.execution_status()
+        assert final["state"] == "monitoring"
+        assert final["write_count_boot"] == 8
+        assert final["restoration_required"] is False
+        assert final["restoration_verified"] is True
+        assert fixture.snapshot_path.read_bytes() == fixture.original_bytes
+    finally:
+        controller.close()
 
 
 def test_manual_return_with_pending_reference_resumes_active_without_writes(
