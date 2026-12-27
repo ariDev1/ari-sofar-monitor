@@ -16,6 +16,7 @@ export function formatValue(value, name = "", unit = "", signed = signedQuantity
   else if (/apparent_power/.test(name) || unit === "VA") digits = 1;
   else if (unit === "W" || unit === "var" || unit === "%") digits = 0;
   else if (unit === "V") digits = 1;
+  else if (/pcu_.*lv_current/.test(name)) digits = 1;
   else if (unit === "A" || unit === "Hz") digits = 2;
   else if (unit === "°C") digits = 1;
   const formatted = value.toFixed(digits);

@@ -627,6 +627,10 @@ def test_pcu_dual_module_viewer_separates_live_last_verified_and_history_browser
                              ).inner_text() == "401.5"
         assert table.locator('[data-channel="pcu_module_1_lv_power_w"] strong'
                              ).inner_text() == "+30"
+        # Low-side current is documented at 0.1 A resolution and is not shown
+        # with false hundredth-amp precision.
+        assert table.locator('[data-channel="pcu_module_1_lv_current_a"] strong'
+                             ).inner_text() == "0.3"
         assert table.locator('[data-channel="pcu_module_1_lv_vi_w"] strong'
                              ).inner_text() == "16.02"
         # PCU 2 uses its last verified investigation capture with real age.
@@ -665,6 +669,26 @@ def test_pcu_dual_module_viewer_separates_live_last_verified_and_history_browser
                                   ).inner_text() == "ARI-PCU-0002"
         assert "captured 2026-12-26T10:00:00+00:00" in provenance.locator(
             '[data-pcu-provenance-line="1"]').inner_text()
+        # Serial numbers and raw words stay inside their own provenance card.
+        provenance_layout = provenance.evaluate("""element => ({
+          cards: [...element.querySelectorAll('.pcu-provenance-card')].map(card => {
+            const box = card.getBoundingClientRect();
+            const values = [...card.querySelectorAll('strong')].map(value => {
+              const rect = value.getBoundingClientRect();
+              return {left: rect.left, right: rect.right,
+                      overflow: value.scrollWidth > value.clientWidth + 1};
+            });
+            return {left: box.left, right: box.right,
+                    overflow: card.scrollWidth > card.clientWidth + 1, values};
+          })
+        })""")
+        assert len(provenance_layout["cards"]) == 2
+        for card in provenance_layout["cards"]:
+            assert not card["overflow"], card
+            assert all(not value["overflow"] and
+                       value["left"] >= card["left"] - 1 and
+                       value["right"] <= card["right"] + 1
+                       for value in card["values"]), card
         # Historical sequential comparison is preserved in collapsible details.
         history = page.locator("[data-pcu-history]")
         assert history.is_visible()
@@ -680,6 +704,17 @@ def test_pcu_dual_module_viewer_separates_live_last_verified_and_history_browser
                                              ).inner_text().lower()
         assert "2026-12-26T10:00:00+00:00" in history.locator(
             "[data-pcu-history-meta]").inner_text()
+        # The expanded history table uses the full panel width, not only the
+        # right half of a two-column grid.
+        history_geometry = history.evaluate("""element => {
+          const box = element.getBoundingClientRect();
+          const table = element.querySelector('.pcu-comparison-table')
+            .getBoundingClientRect();
+          return {left: table.left - box.left,
+                  right: box.right - table.right};
+        }""")
+        assert abs(history_geometry["left"]) <= 8, history_geometry
+        assert abs(history_geometry["right"]) <= 8, history_geometry
         assert "PCU 1 LIVE" in page.locator('[data-panel-summary="battery-pcu"]').inner_text()
         assert "PCU 2 LAST VERIFIED" in page.locator(
             '[data-panel-summary="battery-pcu"]').inner_text()

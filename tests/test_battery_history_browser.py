@@ -301,8 +301,9 @@ def test_battery_panel_inverter_bms_comparison_and_integrated_energy(
         meta = comparison.locator("[data-battery-comparison-meta]").inner_text()
         assert "Recorded" in meta and "fresh snapshots" in meta and "Omarchy SQLite" in meta
         assert "retention 48 h" in meta
-        assert "device-reported energy counters" in comparison.locator(
-            ".battery-comparison-note").inner_text().lower()
+        comparison_note = comparison.locator(".battery-comparison-note")
+        assert "device-reported energy counters" in comparison_note.inner_text().lower()
+        assert comparison_note.evaluate("e => e.tagName === 'DETAILS' && !e.open")
         assert not errors, errors
         page.close()
         browser.close()
