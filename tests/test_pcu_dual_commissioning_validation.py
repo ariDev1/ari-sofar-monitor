@@ -62,9 +62,9 @@ def _shared_device(tmp_path: Path) -> Device:
 def _seed_historical_capture(config) -> dict:
     """Persist a valid historical one-shot capture with values distinct from live."""
     historical_transport = PcuFakeTransport(modules={
-        1: _pcu_module(1, "ARI-HIST-0001", [2, 20, 20],
+        1: _pcu_module(1, "ARI-PCU-0001", [2, 20, 20],
                        [3980, 533, 5, 5]),       # 398.0 V, 53.3 V, 0.5 A, 50 W
-        2: _pcu_module(2, "ARI-HIST-0002", [3, 22, 23],
+        2: _pcu_module(2, "ARI-PCU-0002", [3, 22, 23],
                        [3970, 530, 0xFFFE, 2]),  # 397.0 V, 53.0 V, -0.2 A, 20 W
     })
     transaction = PcuInvestigationTransaction(
@@ -665,7 +665,9 @@ def test_accelerated_900s_production_paths_authenticated_http_viewer_browser(
 
             if (not paused_checked and clock.now >= 540.0 and
                     dual.get("modules", {}).get("1", {}).get("fresh") is True and
-                    module2.get("fresh") is True):
+                    module2.get("fresh") is True and
+                    isinstance(module2.get("age_s"), (int, float)) and
+                    module2.get("age_s") <= 5.0):
                 latest_pause = snapshot_to_latest(
                     snap, _viewer_device(tmp_path, api.port), CATALOGUE)
                 now_pause = clock.wall()

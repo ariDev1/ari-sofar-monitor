@@ -94,7 +94,8 @@ def _measurement_timestamp(item: Mapping[str, Any] | None) -> str | None:
 
 def _usable_measurement(item: Mapping[str, Any] | None, now: datetime, *,
                         require_fresh_flag: bool = False,
-                        allow_last_verified: bool = False) -> dict[str, Any]:
+                        allow_last_verified: bool = False,
+                        max_age_s: float = FRESHNESS_MAX_AGE_S) -> dict[str, Any]:
     if not isinstance(item, Mapping):
         return {"usable": False, "reason": "measurement_missing", "value": None}
     value = _finite(item.get("value"))
@@ -119,10 +120,10 @@ def _usable_measurement(item: Mapping[str, Any] | None, now: datetime, *,
         return {"usable": False, "reason": "not_live_fresh", "value": None}
     limit = _finite(item.get("measurement_age_s"))
     effective_age = age if limit is None else max(age, float(limit))
-    if not last_verified and effective_age > FRESHNESS_MAX_AGE_S:
+    if not last_verified and effective_age > max_age_s:
         return {"usable": False, "reason": "stale_age", "value": None}
     live = bool(item.get("fresh") is True and not last_verified and
-                effective_age <= FRESHNESS_MAX_AGE_S)
+                effective_age <= max_age_s)
     return {
         "usable": True, "reason": None, "value": value,
         "timestamp": timestamp, "age_s": round(age, 3),
@@ -190,9 +191,23 @@ def _module_from_measurements(payload: Mapping[str, Any], module_id: int,
     current_item = get("lv_current_a")
     serial_item = get("serial")
     id_item = get("id")
-    power = _usable_measurement(power_item, now, allow_last_verified=True)
-    voltage = _usable_measurement(voltage_item, now, allow_last_verified=True)
-    current = _usable_measurement(current_item, now, allow_last_verified=True)
+    def item_max_age(item):
+        if isinstance(item, Mapping):
+            value = _positive_finite(
+                item.get("freshness_max_age_s", item.get("max_age_s")))
+            if value is not None:
+                return value
+        return FRESHNESS_MAX_AGE_S
+
+    power = _usable_measurement(
+        power_item, now, allow_last_verified=True,
+        max_age_s=item_max_age(power_item))
+    voltage = _usable_measurement(
+        voltage_item, now, allow_last_verified=True,
+        max_age_s=item_max_age(voltage_item))
+    current = _usable_measurement(
+        current_item, now, allow_last_verified=True,
+        max_age_s=item_max_age(current_item))
     serial = serial_item.get("value") if isinstance(serial_item, Mapping) else None
     module_identity = id_item.get("value") if isinstance(id_item, Mapping) else None
     try:
@@ -272,6 +287,152 @@ def _module_from_measurements(payload: Mapping[str, Any], module_id: int,
     }
 
 
+def _positive_finite(value: Any) -> float | None:
+    number = _finite(value)
+    return number if number is not None and number > 0 else None
+
+
+def _pcu_module_max_age_s(snapshot: Mapping[str, Any], module_id: int,
+                          entry: Mapping[str, Any]) -> float:
+    """PCU freshness follows acquisition cadence, not generic 15 s freshness."""
+    explicit = _positive_finite(entry.get("freshness_max_age_s"))
+    if explicit is not None:
+        return explicit
+    dual = snapshot.get("pcu_dual") if isinstance(
+        snapshot.get("pcu_dual"), Mapping) else {}
+    cadence = dual.get("cadence") if isinstance(
+        dual.get("cadence"), Mapping) else {}
+    interval = _positive_finite(cadence.get(f"pcu{module_id}_interval_s"))
+    poll = _positive_finite(cadence.get("poll_interval_s")) or 1.0
+    if interval is not None:
+        return interval * 2.0 + poll
+    # Default automatic PCU cadences (30 s/60 s) with one poll margin.
+    return 61.0 if module_id == 1 else 121.0
+
+
+def _selected_pcu_max_age_s(snapshot: Mapping[str, Any]) -> float:
+    blocks = snapshot.get("blocks") if isinstance(
+        snapshot.get("blocks"), Mapping) else {}
+    values = []
+    for name in ("pcu_electrical", "pcu_state_temperature", "pcu_selector"):
+        block = blocks.get(name)
+        if isinstance(block, Mapping):
+            value = _positive_finite(block.get("max_age_s"))
+            if value is not None:
+                values.append(value)
+    return max(values) if values else 61.0
+
+
+def _historical_pcu_identities(
+        snapshot: Mapping[str, Any]) -> dict[int, list[dict[str, Any]]]:
+    """All persisted/verified historical PCU identities available in snapshot."""
+    result: dict[int, list[dict[str, Any]]] = {1: [], 2: []}
+
+    def add(module_id: Any, serial: Any, raw_words: Any, source: str) -> None:
+        if isinstance(module_id, bool):
+            return
+        try:
+            module = int(module_id)
+        except (TypeError, ValueError):
+            return
+        if not 1 <= module <= 32:
+            return
+        raw = None
+        if isinstance(raw_words, (list, tuple)) and len(raw_words) >= 1:
+            raw = list(raw_words)
+        serial_text = (serial.strip() if isinstance(serial, str) and
+                       serial.strip() else None)
+        conflict = False
+        if raw is not None:
+            try:
+                decoded = decode_pcu_identity(raw)
+            except Exception:
+                decoded = {}
+            decoded_module = decoded.get("module_id")
+            decoded_serial = decoded.get("serial_ascii")
+            if decoded_module is not None and decoded_module != module:
+                conflict = True
+            if serial_text is None and isinstance(decoded_serial, str) and \
+                    decoded_serial.strip():
+                serial_text = decoded_serial.strip()
+            elif isinstance(decoded_serial, str) and decoded_serial.strip() and \
+                    serial_text != decoded_serial.strip():
+                conflict = True
+        entry = {
+            "module_id": module, "serial_ascii": serial_text,
+            "raw_words": raw, "source": source, "conflict": conflict,
+        }
+        if entry not in result.setdefault(module, []):
+            result[module].append(entry)
+
+    investigation = (snapshot.get("pcu_investigation_last_verified") or
+                     snapshot.get("pcu_investigation"))
+    if isinstance(investigation, Mapping):
+        modules = investigation.get("modules")
+        if isinstance(modules, Mapping):
+            for key, module in modules.items():
+                if not isinstance(module, Mapping):
+                    continue
+                identity = (module.get("identity")
+                            if isinstance(module.get("identity"), Mapping)
+                            else {})
+                raw = identity.get("raw_words",
+                                   identity.get("serial_raw_words"))
+                # Also consider summary-level raw/serial fields.
+                add(identity.get("module_id", module.get("module_id", key)),
+                    identity.get("serial_ascii",
+                                 module.get("serial_ascii")),
+                    raw if raw is not None else module.get("raw_words"),
+                    "pcu_investigation")
+                module_serial = module.get("serial_ascii")
+                identity_serial = identity.get("serial_ascii")
+                if isinstance(module_serial, str) and module_serial.strip() and \
+                        isinstance(identity_serial, str) and \
+                        identity_serial.strip() and \
+                        module_serial.strip() != identity_serial.strip():
+                    add(module.get("module_id", key), module_serial, None,
+                        "pcu_investigation_conflict")
+    persisted = snapshot.get("pcu_dual_last_verified")
+    if isinstance(persisted, Mapping):
+        capture = (persisted.get("capture") if isinstance(
+            persisted.get("capture"), Mapping) else persisted)
+        identity = (capture.get("identity")
+                    if isinstance(capture.get("identity"), Mapping) else {})
+        add(identity.get("module_id", capture.get("module")),
+            identity.get("serial_ascii"), identity.get("raw_words"),
+            "pcu_dual_last_verified")
+        restoration = (capture.get("restoration") if isinstance(
+            capture.get("restoration"), Mapping) else {})
+        journal = (restoration.get("journal") if isinstance(
+            restoration.get("journal"), Mapping) else {})
+        raw1 = journal.get("original_pcu1_identity_raw_words")
+        if isinstance(raw1, (list, tuple)) and raw1:
+            add(1, None, raw1, "pcu_dual_last_verified_restoration")
+    return result
+
+
+def _historical_identity_conflicts(
+        module_id: int, live_raw: Any, live_serial: Any,
+        historical: Mapping[int, Sequence[Mapping[str, Any]]]) -> bool:
+    for entry in historical.get(module_id, ()):
+        if not isinstance(entry, Mapping):
+            continue
+        if entry.get("conflict") is True:
+            return True
+        historical_serial = entry.get("serial_ascii")
+        if isinstance(historical_serial, str) and historical_serial.strip() and \
+                isinstance(live_serial, str) and live_serial.strip() and \
+                historical_serial.strip() != live_serial.strip():
+            return True
+        historical_raw = entry.get("raw_words")
+        if isinstance(historical_raw, (list, tuple)) and \
+                isinstance(live_raw, (list, tuple)) and \
+                len(historical_raw) >= 2 and len(live_raw) >= 2 and \
+                list(historical_raw[1:]) != list(live_raw[1:]):
+            return True
+    return False
+
+
 def extract_pcu_modules(raw_snapshot: Mapping[str, Any] | None,
                         latest_payload: Mapping[str, Any] | None,
                         now: datetime) -> dict[int, dict[str, Any]]:
@@ -286,6 +447,7 @@ def extract_pcu_modules(raw_snapshot: Mapping[str, Any] | None,
     restoration_verified = restoration.get("verified") is True
     dual_modules = (dual_map.get("modules") if dual_map.get("enabled") is True
                     else None)
+    historical_identities = _historical_pcu_identities(snapshot)
     if isinstance(dual_modules, Mapping) and dual_modules:
         for module_id in (1, 2):
             entry = dual_modules.get(str(module_id))
@@ -316,13 +478,21 @@ def extract_pcu_modules(raw_snapshot: Mapping[str, Any] | None,
                     decoded_identity = decode_pcu_identity(list(raw_identity_words))
                 except Exception:
                     decoded_identity = {}
+            identity_conflict = _historical_identity_conflicts(
+                module_id, raw_identity_words, serial, historical_identities)
             identity_verified = bool(
+                not identity_conflict and
                 isinstance(serial, str) and serial.strip() and
                 module_identity == module_id and
                 identity_block.get("outcome") == "success" and
                 isinstance(decoded_identity, Mapping) and
                 decoded_identity.get("module_id") == module_id and
                 decoded_identity.get("serial_ascii") == serial)
+            identity_reason = (
+                "identity_conflict_historical" if identity_conflict else
+                None if identity_verified else "module_identity_not_verified")
+            module_max_age_s = _pcu_module_max_age_s(
+                snapshot, module_id, entry)
             electrical_ok = electrical_block.get("outcome") == "success"
             state_ok = state_block.get("outcome") == "success"
             selector_check = entry.get("selector_check")
@@ -354,7 +524,8 @@ def extract_pcu_modules(raw_snapshot: Mapping[str, Any] | None,
             captured_parsed = _dt(timestamp)
             age_ok = (not fresh) or (
                 captured_parsed is not None and
-                max(0.0, (now - captured_parsed).total_seconds()) <= FRESHNESS_MAX_AGE_S)
+                max(0.0, (now - captured_parsed).total_seconds()) <=
+                module_max_age_s)
             live = fresh and age_ok
             displayable = bool(identity_verified and electrical_ok and state_ok
                                and selector_ok)
@@ -362,7 +533,7 @@ def extract_pcu_modules(raw_snapshot: Mapping[str, Any] | None,
             vi_value = vi if displayable else None
             attribution_reason = (
                 "pcu_selector_inconsistent" if not selector_ok else
-                "module_identity_not_verified" if not identity_verified else
+                identity_reason if not identity_verified else
                 "module_not_fresh" if power is not None else "measurement_missing")
             modules[module_id] = {
                 "module": module_id,
@@ -370,7 +541,7 @@ def extract_pcu_modules(raw_snapshot: Mapping[str, Any] | None,
                 "serial_ascii": serial,
                 "module_identity": module_identity,
                 "identity_verified": identity_verified,
-                "identity_reason": None if identity_verified else "module_identity_not_verified",
+                "identity_reason": identity_reason,
                 "attribution_withheld": not displayable,
                 "attribution_reason": None if displayable else attribution_reason,
                 "fresh": live,
@@ -552,12 +723,16 @@ def extract_pcu_modules(raw_snapshot: Mapping[str, Any] | None,
     inv_modules = investigation.get("modules") if isinstance(investigation.get("modules"), Mapping) else {}
     if selected is not None:
         prefix = "pcu_selected"
+        selected_max_age_s = _selected_pcu_max_age_s(snapshot)
         live_power = _usable_measurement(
-            _latest_measurement(latest, "pcu_selected_lv_power_w"), now)
+            _latest_measurement(latest, "pcu_selected_lv_power_w"), now,
+            max_age_s=selected_max_age_s)
         live_voltage = _usable_measurement(
-            _latest_measurement(latest, "pcu_selected_lv_voltage_v"), now)
+            _latest_measurement(latest, "pcu_selected_lv_voltage_v"), now,
+            max_age_s=selected_max_age_s)
         live_current = _usable_measurement(
-            _latest_measurement(latest, "pcu_selected_lv_current_a"), now)
+            _latest_measurement(latest, "pcu_selected_lv_current_a"), now,
+            max_age_s=selected_max_age_s)
         summary = inv_modules.get(str(selected)) if isinstance(
             inv_modules.get(str(selected)), Mapping) else {}
         serial = summary.get("serial_ascii")
@@ -566,11 +741,17 @@ def extract_pcu_modules(raw_snapshot: Mapping[str, Any] | None,
             summary_id = int(summary_id) if summary_id is not None else None
         except (TypeError, ValueError):
             summary_id = None
+        historical_serial = (serial.strip()
+                             if isinstance(serial, str) and serial.strip()
+                             else None)
+        live_serial = None
+        live_raw = None
         # The persistent selected-identity verification path (used by Labor
         # and supported on ARI) records its verified module/serial directly in
         # selector_check rather than in the older one-shot investigation
         # summary.  Prefer that verified evidence; fall back to the historical
-        # summary for legacy ARI captures only.
+        # summary for legacy ARI captures only, rejecting cross-source serial
+        # conflicts.
         if isinstance(selector_check, Mapping):
             sel_serial_verified = selector_check.get(
                 "identity_serial_ascii", sel_identity.get("serial_ascii"))
@@ -578,19 +759,39 @@ def extract_pcu_modules(raw_snapshot: Mapping[str, Any] | None,
                 "identity_module_id", sel_identity.get("module_id"))
             if isinstance(sel_serial_verified, str) and \
                     sel_serial_verified.strip():
+                live_serial = sel_serial_verified.strip()
                 serial = sel_serial_verified
+            selected_summary = selector_check.get("selected_identity")
+            if isinstance(selected_summary, Mapping):
+                raw_candidate = selected_summary.get("identity_raw_words")
+                if isinstance(raw_candidate, (list, tuple)):
+                    live_raw = list(raw_candidate)
+            if live_raw is None:
+                raw_candidate = selector_check.get("identity_raw_words")
+                if isinstance(raw_candidate, (list, tuple)):
+                    live_raw = list(raw_candidate)
             if sel_module_verified is not None:
                 try:
                     summary_id = int(sel_module_verified)
                 except (TypeError, ValueError):
                     summary_id = None
+        identity_conflict = bool(
+            (historical_serial and live_serial and
+             historical_serial != live_serial) or
+            _historical_identity_conflicts(
+                selected, live_raw, live_serial, historical_identities))
         identity_verified = bool(
-            isinstance(serial, str) and serial.strip() and summary_id == selected)
+            not identity_conflict and
+            isinstance(serial, str) and serial.strip() and
+            summary_id == selected)
+        identity_reason = (
+            "identity_conflict_historical" if identity_conflict else
+            None if identity_verified else "module_identity_not_verified")
         live = bool(identity_verified and live_power["usable"] and
                     live_voltage["usable"] and live_current["usable"])
         timestamp = live_power.get("timestamp") or live_voltage.get("timestamp")
         reason = (
-            "module_identity_not_verified" if not identity_verified else
+            identity_reason if not identity_verified else
             live_power["reason"] if not live_power["usable"] else
             "not_live_fresh")
         vi = live_voltage["value"] * live_current["value"] \
@@ -601,7 +802,7 @@ def extract_pcu_modules(raw_snapshot: Mapping[str, Any] | None,
             "serial_ascii": serial,
             "module_identity": summary_id,
             "identity_verified": identity_verified,
-            "identity_reason": None if identity_verified else "module_identity_not_verified",
+            "identity_reason": identity_reason,
             "attribution_withheld": not live,
             "attribution_reason": None if live else reason,
             "fresh": live,

@@ -40,7 +40,14 @@ apparent energy residual and SOC change over the selected common window.
   modules are live/fresh, their module identity is verified, and the relevant
   capture/inverter timestamps align within the configured alignment window
   (currently 10 s; maximum observed skew is reported). Historical PCU 2
-  one-shot values are never combined as live data.
+  one-shot values are never combined as live data. PCU live freshness follows
+  its acquisition cadence (selected-module block `max_age_s` or automatic
+  dual-module `2 × interval + poll`), not the generic 15-second inverter
+  freshness bound; live serial identity conflicting with persisted historical
+  identity is withheld explicitly. Cached 30-second selected PCU readings are
+  not new observations: integration uses actual capture timestamps and
+  deduplicates repeated snapshots. Invalid selector attribution breaks
+  continuity rather than bridging the previous cached value.
 * Integrated energy uses exact sample-bounded half-open `[start, end)`
   summary chunks fully inside the requested window. Boundary partial chunks and
   legacy rows without interval bounds are explicitly excluded/unavailable, not

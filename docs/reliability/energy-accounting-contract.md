@@ -112,8 +112,17 @@ Coverage and quality rules:
   or intervals are excluded/marked `integrity_conflict`; duplicate signatures
   include evidence-bearing fields (delta/value/max gap/quality details/outcome).
 - PCU per-module coverage comes from actual capture timestamps
-  (`record_pcu_module_sample`), not snapshot cadence; actual capture skew is
-  bounded and reported.
+  (`record_pcu_module_sample`, including selected-only snapshots via their
+  preserved `pcu_electrical.response_received_at`), not snapshot cadence;
+  repeated cached snapshots at the same capture timestamp deduplicate and add
+  no energy or observation; actual capture skew is bounded and reported.
+- Invalid selector attribution, selector/module transitions, failed/stale
+  captures and process restarts break PCU continuity without fabricating an
+  interval; live serial identity conflicts with persisted historical identity
+  are rejected and withheld. PCU Viewer freshness uses the per-module
+  acquisition window rather than the generic 15-second inverter freshness
+  limit; linear 50→0 W and 0→50 W transitions over 30 s each integrate to
+  0.208333 Wh (charge) independent of snapshot refresh frequency.
 - Each accumulated result exposes `requested_duration_s`,
   `available_duration_s`, `valid_integrated_duration_s`, `missing_duration_s`,
   `excluded_duration_s`, `capture_count`/`capture_counts_by_channel`,

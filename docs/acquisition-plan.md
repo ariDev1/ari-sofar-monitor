@@ -202,6 +202,21 @@ values, high-side current/power or conversion-efficiency estimates. See
 [research/ari-pcu-population-identity-acquisition-plan-20261225](research/ari-pcu-population-identity-acquisition-plan-20261225.md)
 and [research/ari-pcu-candidate-registers-readonly-20261225](research/ari-pcu-candidate-registers-readonly-20261225.md).
 
+
+**Phase 8.5B timestamp/identity integrity:** selected-module and automatic
+dual-module energy integration uses actual PCU capture response timestamps and
+deduplicates repeated cached snapshot observations; snapshot refresh cadence
+never creates synthetic observations. Invalid selector attribution or a
+periodic/module transition breaks continuity without bridging. Live serial
+identity is checked against persisted/verified historical identity (selected
+identity record, legacy verified identities, dual restoration journal and
+persisted dual capture); serial conflicts are rejected/withheld. PCU freshness
+uses the acquisition window (`2 × interval + poll`, plus block `max_age_s`)
+rather than the generic 15-second Viewer freshness bound, so 30/60-second PCU
+captures remain live between acquisitions. No physical/selector writes are
+added. See
+[Phase 8.5B PCU measurement and energy integrity review](research/phase8-5b-pcu-measurement-energy-integrity-review-20261227.md).
+
 ### PCU population/identity and offline one-shot investigation
 
 `src/ari_sofar/local_acquisition/pcu_investigation.py` adds an **offline-only**

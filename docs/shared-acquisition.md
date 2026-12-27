@@ -154,8 +154,11 @@ transport provenance hooks.
   `0x6010/11` captured inside the existing optional 30 s PCU group, persisted
   owner-only as `pcu-selected-identity.json`, reverified after startup,
   reconnect and gateway-session change (and on `pcu_identity_interval_s`), with
-  selected measurements withheld whenever selector, population, serial identity
-  or freshness validation fails. No selector write or dual-PCU switching is
+  selected measurements withheld whenever selector, population, live serial
+  identity versus persisted/verified historical identity, or freshness
+  validation fails. Selected PCU integrated energy uses actual acquisition
+  timestamps and deduplicates repeated cached snapshots; invalid selector
+  attribution breaks continuity. No selector write or dual-PCU switching is
   performed. Existing Labor direct-gateway/SOLARMAN paths remain selectable
   rollback options.
 * Existing viewer/API/storage schema v9 contracts are unchanged; provenance

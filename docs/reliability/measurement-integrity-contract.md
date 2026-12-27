@@ -166,6 +166,16 @@ before and after the measurement group:
   instead of a number or module attribution.
 - Live/history/summary/API/Viewer paths never expose conflicted module
   attribution as current; last-verified evidence remains distinctly labelled.
+- Phase 8.5B identity/freshness hardenings: live serial identity is compared
+  against persisted/verified historical identity (selected identity record,
+  legacy known identities, dual restoration journal and persisted automatic
+  capture); conflicts are rejected and withhold selected/automatic values.
+  Invalid selector attribution and module transitions break energy integration
+  continuity. Selected PCU readings retain their actual capture timestamp
+  across cached snapshot refreshes and are deduplicated; PCU freshness follows
+  the acquisition cadence (block max age / `2 × interval + poll`) rather than
+  the generic 15-second Viewer freshness bound. See
+  [Phase 8.5B PCU measurement and energy integrity review](../research/phase8-5b-pcu-measurement-energy-integrity-review-20261227.md).
 
 ## 6. Units and unresolved capacity (MI-04)
 

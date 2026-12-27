@@ -714,6 +714,10 @@ def _pcu_measurement_add(
         "freshness": freshness,
         "measurement_age_s": _age_seconds(
             reference_time, block.get("response_received_at")),
+        **({"freshness_max_age_s": module["freshness_max_age_s"]}
+           if isinstance(module.get("freshness_max_age_s"), (int, float))
+           and not isinstance(module.get("freshness_max_age_s"), bool)
+           else {}),
         "source": source,
         "capture_mode": capture_mode,
         "capture_order": list(module.get("capture_order") or []),
@@ -973,6 +977,11 @@ def _automatic_pcu_candidates(
                 continue
         else:
             continue
+        historical_identities = _snapshot_historical_pcu_identities(snapshot)
+        if _snapshot_live_identity_conflicts(
+                int(key), raw_identity_words, serial,
+                historical_identities):
+            continue
         # Automatic dual telemetry requires verified module identity and a
         # settled restoration qualification. PCU 2 always requires verified
         # restoration; module 1 may be live before any selector write while no
@@ -984,6 +993,19 @@ def _automatic_pcu_candidates(
         live = bool(
             dual_map.get("enabled") is True and entry.get("fresh") is True and
             restoration_settled)
+        freshness_max_age_s = entry.get("freshness_max_age_s")
+        if not isinstance(freshness_max_age_s, (int, float)) or \
+                isinstance(freshness_max_age_s, bool) or \
+                freshness_max_age_s <= 0:
+            cadence = dual_map.get("cadence") if isinstance(
+                dual_map.get("cadence"), Mapping) else {}
+            interval = cadence.get(f"pcu{key}_interval_s")
+            poll = cadence.get("poll_interval_s", 1.0)
+            freshness_max_age_s = (
+                float(interval) * 2.0 + float(poll)
+                if isinstance(interval, (int, float)) and
+                not isinstance(interval, bool) and interval > 0 else
+                (61.0 if key == "1" else 121.0))
         candidates[key] = {
             "module_key": key,
             "module_id": module_id,
@@ -992,6 +1014,7 @@ def _automatic_pcu_candidates(
             "serial_raw_words": list(raw_identity.get("raw_words") or []),
             "captured_at": entry.get("captured_at"),
             "capture_order": [1, 2, 3],
+            "freshness_max_age_s": freshness_max_age_s,
             "fresh": live,
             "freshness": "live" if live else "last_verified",
             "source": "omarchy_pcu_dual",
@@ -1148,6 +1171,102 @@ def _projected_unit(channel: str, unit: Any) -> tuple[Any, str | None]:
     return unit, None
 
 
+def _snapshot_historical_pcu_identities(
+        snapshot: Mapping[str, Any]) -> dict[int, list[dict[str, Any]]]:
+    result: dict[int, list[dict[str, Any]]] = {1: [], 2: []}
+
+    def add(module_id: Any, serial: Any, raw_words: Any, source: str) -> None:
+        if isinstance(module_id, bool):
+            return
+        try:
+            module = int(module_id)
+        except (TypeError, ValueError):
+            return
+        if not 1 <= module <= 32:
+            return
+        raw = list(raw_words) if isinstance(raw_words, (list, tuple)) else None
+        serial_text = (serial.strip() if isinstance(serial, str) and
+                       serial.strip() else None)
+        conflict = False
+        if raw is not None and len(raw) >= 1:
+            decoded = _decode_pcu_identity_safe(raw)
+            decoded_module = decoded.get("module_id")
+            decoded_serial = decoded.get("serial_ascii")
+            if decoded_module is not None and decoded_module != module:
+                conflict = True
+            if serial_text is None and isinstance(decoded_serial, str) and \
+                    decoded_serial.strip():
+                serial_text = decoded_serial.strip()
+            elif isinstance(decoded_serial, str) and decoded_serial.strip() and \
+                    serial_text != decoded_serial.strip():
+                conflict = True
+        entry = {
+            "module_id": module, "serial_ascii": serial_text,
+            "raw_words": raw, "source": source, "conflict": conflict,
+        }
+        if entry not in result.setdefault(module, []):
+            result[module].append(entry)
+
+    investigation = (snapshot.get("pcu_investigation_last_verified") or
+                     snapshot.get("pcu_investigation"))
+    if isinstance(investigation, Mapping):
+        modules = investigation.get("modules")
+        if isinstance(modules, Mapping):
+            for key, module in modules.items():
+                if not isinstance(module, Mapping):
+                    continue
+                identity = (module.get("identity")
+                            if isinstance(module.get("identity"), Mapping)
+                            else {})
+                raw = identity.get("raw_words",
+                                   identity.get("serial_raw_words"))
+                add(identity.get("module_id", module.get("module_id", key)),
+                    identity.get("serial_ascii",
+                                 module.get("serial_ascii")),
+                    raw if raw is not None else module.get("raw_words"),
+                    "snapshot_pcu_investigation")
+    persisted = snapshot.get("pcu_dual_last_verified")
+    if isinstance(persisted, Mapping):
+        capture = (persisted.get("capture")
+                   if isinstance(persisted.get("capture"), Mapping)
+                   else persisted)
+        identity = (capture.get("identity")
+                    if isinstance(capture.get("identity"), Mapping) else {})
+        add(identity.get("module_id", capture.get("module")),
+            identity.get("serial_ascii"), identity.get("raw_words"),
+            "snapshot_pcu_dual_last_verified")
+        restoration = (capture.get("restoration")
+                       if isinstance(capture.get("restoration"), Mapping)
+                       else {})
+        journal = (restoration.get("journal")
+                   if isinstance(restoration.get("journal"), Mapping) else {})
+        raw1 = journal.get("original_pcu1_identity_raw_words")
+        if isinstance(raw1, (list, tuple)) and raw1:
+            add(1, None, raw1,
+                "snapshot_pcu_dual_last_verified_restoration")
+    return result
+
+
+def _snapshot_live_identity_conflicts(
+        module_id: int, live_raw: Any, live_serial: Any,
+        historical: Mapping[int, Sequence[Mapping[str, Any]]]) -> bool:
+    for entry in historical.get(module_id, ()):
+        if entry.get("conflict") is True:
+            return True
+        historical_serial = entry.get("serial_ascii")
+        if isinstance(historical_serial, str) and historical_serial.strip() and \
+                isinstance(live_serial, str) and live_serial.strip() and \
+                historical_serial.strip() != live_serial.strip():
+            return True
+        historical_raw = entry.get("raw_words")
+        if isinstance(historical_raw, (list, tuple)) and \
+                isinstance(live_raw, (list, tuple)) and \
+                len(historical_raw) >= 2 and len(live_raw) >= 2 and \
+                list(historical_raw[1:]) != list(live_raw[1:]):
+            return True
+    return False
+
+
 def _snapshot_known_pcu_identities(
         snapshot: Mapping[str, Any]) -> dict[int, dict[str, Any]]:
     identities: dict[int, dict[str, Any]] = {}
@@ -1165,6 +1284,33 @@ def _snapshot_known_pcu_identities(
                        serial.strip() else None)
         raw = (list(raw_words)
                if isinstance(raw_words, (list, tuple)) else None)
+        existing = identities.get(mid)
+        if isinstance(existing, Mapping):
+            existing_serial = existing.get("serial_ascii")
+            conflict = bool(
+                existing.get("invalid_identity") is True or
+                existing.get("conflict") is True or
+                (isinstance(existing_serial, str) and
+                 existing_serial.strip() and serial_text and
+                 existing_serial.strip() != serial_text))
+            existing_raw = existing.get("raw_words")
+            if not conflict and isinstance(existing_raw, (list, tuple)) and \
+                    isinstance(raw, (list, tuple)) and \
+                    len(existing_raw) >= 2 and len(raw) >= 2 and \
+                    list(existing_raw[1:]) != list(raw[1:]):
+                conflict = True
+            if conflict:
+                identities[mid] = {
+                    "module_id": mid,
+                    "serial_ascii": None,
+                    "raw_words": raw if raw is not None
+                    else (list(existing_raw)
+                          if isinstance(existing_raw, (list, tuple)) else None),
+                    "source": "snapshot_pcu_identity_conflict",
+                    "invalid_identity": True,
+                    "conflict": True,
+                }
+                return
         identities[mid] = {
             "module_id": mid,
             "serial_ascii": serial_text,
@@ -1296,42 +1442,54 @@ def _snapshot_known_pcu_identities(
         raw = identity.get("raw_words")
         module_id = identity.get("module_id", capture.get("module"))
         serial = identity.get("serial_ascii")
+        persisted_invalid = False
         if isinstance(raw, (list, tuple)) and len(raw) >= 1:
             decoded = _decode_pcu_identity_safe(raw)
             if not decoded:
-                try:
-                    mid = int(module_id)
-                except (TypeError, ValueError):
-                    return identities
+                persisted_invalid = True
+            else:
+                decoded_id = decoded.get("module_id")
+                decoded_serial = decoded.get("serial_ascii")
+                persisted_invalid = (
+                    decoded_id is not None and decoded_id != module_id)
+                if serial is not None and isinstance(
+                        decoded_serial, str) and decoded_serial.strip() and \
+                        str(serial).strip() != decoded_serial.strip():
+                    persisted_invalid = True
+                if not persisted_invalid and serial is None:
+                    serial = decoded_serial
+        if persisted_invalid:
+            try:
+                mid = int(module_id)
+            except (TypeError, ValueError):
+                mid = None
+            if mid is not None:
                 identities[mid] = {
                     "module_id": mid, "serial_ascii": None,
                     "raw_words": list(raw),
                     "source": "snapshot_pcu_dual_last_verified",
                     "invalid_identity": True,
                 }
-                return identities
-            decoded_id = decoded.get("module_id")
-            decoded_serial = decoded.get("serial_ascii")
-            invalid = decoded_id is not None and decoded_id != module_id
-            if serial is not None and isinstance(decoded_serial, str) and \
-                    decoded_serial.strip() and \
-                    str(serial).strip() != decoded_serial.strip():
-                invalid = True
-            if invalid:
-                try:
-                    mid = int(module_id)
-                except (TypeError, ValueError):
-                    return identities
-                identities[mid] = {
-                    "module_id": mid, "serial_ascii": None,
-                    "raw_words": list(raw),
-                    "source": "snapshot_pcu_dual_last_verified",
+        else:
+            add(module_id, serial, raw, "snapshot_pcu_dual_last_verified")
+        restoration = (capture.get("restoration")
+                       if isinstance(capture.get("restoration"), Mapping)
+                       else {})
+        journal = (restoration.get("journal")
+                   if isinstance(restoration.get("journal"), Mapping) else {})
+        raw1 = journal.get("original_pcu1_identity_raw_words")
+        if isinstance(raw1, (list, tuple)) and raw1:
+            decoded1 = _decode_pcu_identity_safe(raw1)
+            if not decoded1 or decoded1.get("module_id") != 1:
+                identities[1] = {
+                    "module_id": 1, "serial_ascii": None,
+                    "raw_words": list(raw1),
+                    "source": "snapshot_pcu_dual_last_verified_restoration",
                     "invalid_identity": True,
                 }
-                return identities
-            if serial is None:
-                serial = decoded_serial
-        add(module_id, serial, raw, "snapshot_pcu_dual_last_verified")
+            else:
+                add(1, decoded1.get("serial_ascii"), raw1,
+                    "snapshot_pcu_dual_last_verified_restoration")
     return identities
 
 
@@ -1430,6 +1588,9 @@ def _selected_pcu_attribution(
         return withhold("serial_identity_invalid")
     expected = known.get(selector_value)
     if expected is not None:
+        if expected.get("conflict") is True or \
+                expected.get("invalid_identity") is True:
+            return withhold("serial_identity_conflict")
         if expected.get("module_id") != selector_value:
             return withhold("module_identity_mismatch")
         expected_serial = expected.get("serial_ascii")
@@ -1438,6 +1599,17 @@ def _selected_pcu_attribution(
         if isinstance(serial, str) and serial.strip() and \
                 serial.strip() != expected_serial:
             return withhold("serial_identity_mismatch")
+        selected_summary = selector_check.get("selected_identity")
+        live_raw = (selected_summary.get("identity_raw_words")
+                    if isinstance(selected_summary, Mapping) else None)
+        if live_raw is None:
+            live_raw = selector_check.get("identity_raw_words")
+        expected_raw = expected.get("raw_words")
+        if isinstance(live_raw, (list, tuple)) and \
+                isinstance(expected_raw, (list, tuple)) and \
+                len(live_raw) >= 2 and len(expected_raw) >= 2 and \
+                list(live_raw[1:]) != list(expected_raw[1:]):
+            return withhold("serial_identity_conflict")
         serial = expected_serial
         if reported is False:
             return withhold(str(identity.get("reason") or

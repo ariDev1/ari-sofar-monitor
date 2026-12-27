@@ -606,6 +606,7 @@ class EnergyIntegrator:
         self._pcu_bucket_finalized: dict[datetime, set[str]] = {}
         self._pcu_last_event_at: dict[int, datetime] = {}
         self._pcu_max_gap_s: dict[int, float] = {}
+        self._selected_pcu_module: int | None = None
         self._restart_markers: dict[str, str] = {}
         self._integrated_until: dict[str, str] = {}
         self._last_sequence: int | None = None
@@ -1105,26 +1106,46 @@ class EnergyIntegrator:
                        if isinstance(block, Mapping)}
             dual = snapshot.get("pcu_dual")
             dual_enabled = isinstance(dual, Mapping) and dual.get("enabled") is True
-            source_values, pcu_module = self._energy_sources(by_name)
+            source_values = self._energy_sources(by_name)
             if dual_enabled:
-                pcu_module = None
-                source_values = {
-                    key: value for key, value in source_values.items()
-                    if pcu_energy_module_id(key) is None and
-                    not key.startswith("pcu_module_")}
                 modules = dual.get("modules") if isinstance(dual, Mapping) else None
                 if isinstance(modules, Mapping):
                     for key in ("1", "2"):
                         if isinstance(modules.get(key), Mapping):
                             self._ensure_pcu_module(int(key))
-            elif pcu_module is not None:
-                self._ensure_pcu_module(pcu_module)
-                previous_event = self._pcu_last_event_at.get(pcu_module)
-                if previous_event is None or generated > previous_event:
-                    self._pcu_last_event_at[pcu_module] = generated
-                self._pcu_max_gap_s[pcu_module] = max(
-                    float(self._pcu_max_gap_s.get(pcu_module) or 0.0),
-                    PCU_ENERGY_MAX_GAP_S)
+            else:
+                pcu_observation = self._selected_pcu_observation(
+                    by_name, generated)
+                if pcu_observation is not None:
+                    captured_at = pcu_observation["captured_at"]
+                    if pcu_observation["valid"]:
+                        module = int(pcu_observation["module"])
+                        prior = self._selected_pcu_module
+                        if prior is not None and prior != module and \
+                                prior in self.pcu_modules:
+                            self.record_pcu_module_sample(
+                                prior, None, captured_at=captured_at,
+                                valid=False, max_gap_s=PCU_ENERGY_MAX_GAP_S)
+                        self.record_pcu_module_sample(
+                            module, pcu_observation["power"],
+                            captured_at=captured_at, valid=True,
+                            max_gap_s=PCU_ENERGY_MAX_GAP_S)
+                        self._selected_pcu_module = module
+                    else:
+                        targets = set(pcu_observation.get("modules") or ())
+                        if self._selected_pcu_module is not None:
+                            targets.add(self._selected_pcu_module)
+                        if not targets or str(pcu_observation.get("reason")) in (
+                                "pcu_selector_inconsistent",
+                                "selector_check_missing"):
+                            targets.update(self.pcu_modules)
+                        for module in sorted(targets):
+                            if module not in self.pcu_modules:
+                                continue
+                            self.record_pcu_module_sample(
+                                module, None, captured_at=captured_at,
+                                valid=False, max_gap_s=PCU_ENERGY_MAX_GAP_S)
+                        self._selected_pcu_module = None
             valid = {item["name"]: item for item in samples
                      if item.get("outcome") == "success"
                      and item.get("fresh")
@@ -1133,9 +1154,7 @@ class EnergyIntegrator:
                      and item.get("quality") != "attribution_withheld"}
             grouped = self._directional_specs_by_source()
             for source_name, specs in grouped.items():
-                if dual_enabled and source_name.startswith("pcu_module_"):
-                    continue
-                if source_name.startswith("pcu_module_") and pcu_module is None:
+                if source_name.startswith("pcu_module_"):
                     continue
                 current = source_values.get(source_name)
                 signed = _CHANNEL_SOURCE_SIGNED.get(source_name, True)
@@ -1151,18 +1170,6 @@ class EnergyIntegrator:
                            if source_name.startswith("pcu_module_")
                            else NORMAL_ENERGY_MAX_GAP_S)
                 if current is None:
-                    if last_at is not None and \
-                            source_name.startswith("pcu_module_"):
-                        try:
-                            module_id = int(source_name.split("_")[2])
-                        except (IndexError, ValueError):
-                            module_id = None
-                        if module_id is not None:
-                            previous_event = self._pcu_last_event_at.get(
-                                module_id)
-                            if previous_event is None or \
-                                    generated > previous_event:
-                                self._pcu_last_event_at[module_id] = generated
                     gap_minute = (self._minute_of(last_at)
                                   if last_at is not None else minute)
                     if gap_minute < self.bucket_start:
@@ -1384,9 +1391,145 @@ class EnergyIntegrator:
                 self._last_checkpoint_at = generated
             return completed, checkpoint_due
 
+    @staticmethod
+    def _decoded_pcu_block_values(block_name: str,
+                                  block: Any) -> dict[str, float] | None:
+        if not isinstance(block, Mapping):
+            return None
+        if block.get("outcome") != "success" or not block.get("fresh"):
+            return None
+        if block.get("attribution_withheld") is True or \
+                block.get("module_identity_verified") is False:
+            return None
+        raw = block.get("raw_words")
+        if not isinstance(raw, list):
+            return None
+        try:
+            return {item["name"]: float(item["value"])
+                    for item in decode_block_fields(
+                        block_name, raw, catalogue_id="sofar_hyd_g3_v06",
+                        catalogue_version="0.6.0")}
+        except Exception:
+            return None
+
+    def _selected_pcu_observation(
+            self, blocks: Mapping[str, Mapping[str, Any]],
+            generated: datetime
+    ) -> dict[str, Any] | None:
+        """Extract one actual selected-PCU observation from snapshot evidence.
+
+        Repeated snapshots carrying the same cached block retain the original
+        ``response_received_at`` timestamp so integration can deduplicate them.
+        Invalid selector attribution returns an explicit invalid observation at
+        the block's actual response timestamp so continuity is broken rather
+        than integrating the previous cached value.
+        """
+        names = ("pcu_selector", "pcu_state_temperature", "pcu_electrical")
+        if not any(name in blocks for name in names):
+            return None
+        selector_check = None
+        for name in names:
+            block = blocks.get(name)
+            if isinstance(block, Mapping) and isinstance(
+                    block.get("selector_check"), Mapping):
+                selector_check = block.get("selector_check")
+                break
+        electrical_block = blocks.get("pcu_electrical")
+        electrical_captured_raw = (
+            electrical_block.get("response_received_at")
+            if isinstance(electrical_block, Mapping) else None)
+        electrical_captured_at = _maybe_ts(electrical_captured_raw)
+        # Valid integration requires the electrical block's own capture
+        # timestamp; never borrow another block's newer timestamp or fall back
+        # to snapshot cadence for cached raw words. A missing timestamp is an
+        # invalid observation that breaks continuity instead.
+        captured_raw = electrical_captured_raw if electrical_captured_at else None
+        if captured_raw is None:
+            for name in ("pcu_state_temperature", "pcu_selector"):
+                block = blocks.get(name)
+                if isinstance(block, Mapping):
+                    candidate = block.get("response_received_at")
+                    if _maybe_ts(candidate) is not None:
+                        captured_raw = candidate
+                        break
+        if captured_raw is None and isinstance(selector_check, Mapping):
+            for key in ("after_response_received_at",
+                        "before_response_received_at"):
+                candidate = selector_check.get(key)
+                if _maybe_ts(candidate) is not None:
+                    captured_raw = candidate
+                    break
+        captured_at = _maybe_ts(captured_raw) or _utc(generated)
+        candidate_modules: set[int] = set()
+
+        def add_candidate(value: Any) -> None:
+            if isinstance(value, bool):
+                return
+            try:
+                module = int(value)
+            except (TypeError, ValueError):
+                return
+            if 1 <= module <= 32:
+                candidate_modules.add(module)
+
+        if isinstance(selector_check, Mapping):
+            for key in ("selector_before", "selector_after",
+                        "identity_module_id"):
+                add_candidate(selector_check.get(key))
+            for key in ("before_raw", "after_raw"):
+                raw = selector_check.get(key)
+                if isinstance(raw, (list, tuple)) and len(raw) == 1:
+                    add_candidate(raw[0])
+        selector_vals = self._decoded_pcu_block_values(
+            "pcu_selector", blocks.get("pcu_selector"))
+        if selector_vals:
+            add_candidate(selector_vals.get("pcu_selector"))
+        if not candidate_modules:
+            for name in names:
+                block = blocks.get(name)
+                if not isinstance(block, Mapping):
+                    continue
+                for raw_key in ("raw_words", "withheld_raw_words"):
+                    raw = block.get(raw_key)
+                    if name == "pcu_selector" and isinstance(
+                            raw, (list, tuple)) and len(raw) == 1:
+                        add_candidate(raw[0])
+        attribution_reason = pcu_attribution_withheld_reason(
+            {"blocks": blocks}, "pcu_electrical")
+        pcu_vals = self._decoded_pcu_block_values(
+            "pcu_electrical", blocks.get("pcu_electrical"))
+        module = None
+        if selector_vals is not None:
+            candidate = selector_vals.get("pcu_selector")
+            if _finite(candidate) and float(candidate).is_integer() and \
+                    1 <= int(candidate) <= 32:
+                module = int(candidate)
+                add_candidate(module)
+        power = (pcu_vals.get("pcu_selected_lv_power_w")
+                 if pcu_vals is not None else None)
+        valid = bool(
+            electrical_captured_at is not None and
+            attribution_reason is None and pcu_vals is not None and
+            selector_vals is not None and module is not None and
+            _finite(power))
+        if valid:
+            return {
+                "valid": True, "module": module, "power": float(power),
+                "captured_at": captured_at, "modules": [module],
+                "reason": None,
+            }
+        reason = attribution_reason or (
+            "pcu_selector_unavailable" if selector_vals is None
+            else "pcu_measurement_unavailable")
+        return {
+            "valid": False, "module": None, "power": None,
+            "captured_at": captured_at,
+            "modules": sorted(candidate_modules), "reason": reason,
+        }
+
     def _energy_sources(
             self, blocks: Mapping[str, Any]
-    ) -> tuple[dict[str, float | None], int | None]:
+    ) -> dict[str, float | None]:
         def values(block_name: str) -> dict[str, float] | None:
             block = blocks.get(block_name)
             if not isinstance(block, Mapping):
@@ -1414,32 +1557,12 @@ class EnergyIntegrator:
         load_l1 = values("load_l1")
         load_l2 = values("load_l2")
         load_l3 = values("load_l3")
-        selector_block = blocks.get("pcu_selector")
-        selector_check = (selector_block.get("selector_check")
-                          if isinstance(selector_block, Mapping) else None)
-        selector_consistent = (not isinstance(selector_check, Mapping) or
-                               selector_check.get("consistent") is True)
-        pcu_selector = values("pcu_selector") if selector_consistent else None
-        pcu = values("pcu_electrical")
-        if pcu is not None and pcu_attribution_withheld_reason(
-                {"blocks": blocks}, "pcu_electrical") is not None:
-            pcu = None
-        pcu_module = None
-        pcu_power = None
-        if pcu_selector and pcu and selector_consistent:
-            raw_module = pcu_selector.get("pcu_selector")
-            if _finite(raw_module) and float(raw_module).is_integer():
-                candidate = int(raw_module)
-                if 1 <= candidate <= 32:
-                    power = pcu.get("pcu_selected_lv_power_w")
-                    if power is not None:
-                        pcu_module = candidate
-                        pcu_power = power
+
         def bvals(block_values, name):
             return block_values.get(name) if block_values else None
         pv1 = bvals(pv, "pv1_power")
         pv2 = bvals(pv, "pv2_power")
-        sources: dict[str, float | None] = {
+        return {
             "battery1_power": bvals(battery, "battery1_power"),
             "pv1_power": pv1,
             "pv2_power": pv2,
@@ -1458,9 +1581,6 @@ class EnergyIntegrator:
             "load_active_power_l2": bvals(load_l2, "load_active_power_l2"),
             "load_active_power_l3": bvals(load_l3, "load_active_power_l3"),
         }
-        if pcu_module is not None:
-            sources[f"pcu_module_{pcu_module}_lv_power_w"] = pcu_power
-        return sources, pcu_module
 
     def _build_summary_row(
             self, bucket_start: datetime, name: str,

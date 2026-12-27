@@ -438,11 +438,18 @@ class PcuDualScheduler:
                  clock=time.monotonic,
                  wall_clock=lambda: datetime.now(timezone.utc),
                  poll_interval_s: float = 1.0,
-                 capture_store: Any | None = None):
+                 capture_store: Any | None = None,
+                 historical_identities: Mapping[int, Any] | None = None):
         if not config.enabled:
             raise ValueError("PcuDualScheduler requires pcu_dual.enabled=true")
         self.config = config
         self.capture_store = capture_store
+        self._historical_pcu_identities: dict[int, list[dict[str, Any]]] = {
+            1: [], 2: [],
+        }
+        self._configured_historical_identities = (
+            dict(historical_identities)
+            if isinstance(historical_identities, Mapping) else {})
         self._last_verified_capture: dict[str, Any] | None = None
         self._capture_persistence_error: str | None = None
         self.clock = clock
@@ -557,6 +564,7 @@ class PcuDualScheduler:
         self.trial: dict[str, Any] | None = None
         self.trial_ledger: PcuDualTrialLedger | None = None
         self._trial_persist_error: str | None = None
+        self._load_persisted_historical_identity()
         self._load_initial_journal()
         self._init_trial()
 
@@ -981,6 +989,10 @@ class PcuDualScheduler:
                     or not serial.strip():
                 self._startup_probe_failed("startup_pcu1_identity_invalid")
                 return
+            if self._historical_identity_conflict(1, raw, serial):
+                self._startup_probe_failed(
+                    "startup_pcu1_identity_conflict_historical")
+                return
             self._startup_pcu1_identity_raw = raw
             self._startup_pcu1_serial = serial
             self._startup_probe_phase = "selector_after"
@@ -1028,6 +1040,118 @@ class PcuDualScheduler:
                     if isinstance(self.trial, Mapping) else None),
             }
 
+    def _add_historical_pcu_identity(
+            self, module_id: Any, serial: Any, raw_words: Any,
+            source: str, *, conflict: bool = False) -> None:
+        if isinstance(module_id, bool):
+            return
+        try:
+            module = int(module_id)
+        except (TypeError, ValueError):
+            return
+        if not 1 <= module <= 32:
+            return
+        raw = None
+        if isinstance(raw_words, (list, tuple)) and len(raw_words) >= 2 and all(
+                isinstance(word, int) and not isinstance(word, bool) and
+                0 <= word <= 0xFFFF for word in raw_words):
+            raw = [int(word) for word in raw_words]
+        serial_text = (serial.strip() if isinstance(serial, str) and
+                       serial.strip() else None)
+        if raw is not None:
+            decoded = decode_pcu_identity(raw)
+            decoded_module = decoded.get("module_id")
+            decoded_serial = decoded.get("serial_ascii")
+            if decoded_module is not None and decoded_module != module:
+                conflict = True
+            if serial_text is None and isinstance(decoded_serial, str) and \
+                    decoded_serial.strip():
+                serial_text = decoded_serial.strip()
+            elif isinstance(decoded_serial, str) and decoded_serial.strip() and \
+                    serial_text != decoded_serial.strip():
+                conflict = True
+        entry = {
+            "module_id": module,
+            "serial_ascii": serial_text,
+            "raw_words": raw,
+            "source": source,
+            "conflict": bool(conflict),
+        }
+        existing = self._historical_pcu_identities.setdefault(module, [])
+        if any(item.get("serial_ascii") == entry["serial_ascii"] and
+               item.get("raw_words") == entry["raw_words"] and
+               item.get("conflict") == entry["conflict"]
+               for item in existing):
+            return
+        existing.append(entry)
+        if module == 1 and self._pcu1_identity_raw is None and raw is not None:
+            self._pcu1_identity_raw = list(raw)
+            if serial_text is not None:
+                self._pcu1_serial = serial_text
+        if module == 2 and self._pcu2_identity_raw is None and raw is not None:
+            self._pcu2_identity_raw = list(raw)
+            if serial_text is not None:
+                self._pcu2_serial = serial_text
+
+    def _historical_identity_conflict(
+            self, module: int, raw: list[int], serial: str | None) -> bool:
+        for entry in self._historical_pcu_identities.get(module, ()):
+            if entry.get("conflict") is True:
+                return True
+            historical_serial = entry.get("serial_ascii")
+            if isinstance(historical_serial, str) and \
+                    historical_serial.strip() and isinstance(serial, str) and \
+                    serial.strip() and \
+                    historical_serial.strip() != serial.strip():
+                return True
+            historical_raw = entry.get("raw_words")
+            if isinstance(historical_raw, (list, tuple)) and \
+                    len(historical_raw) >= 2 and len(raw) >= 2 and \
+                    list(historical_raw[1:]) != list(raw[1:]):
+                return True
+        return False
+
+    def _load_persisted_historical_identity(self) -> None:
+        """Prime historical serial baselines from persisted/cross-path evidence."""
+        configured = getattr(self, "_configured_historical_identities", None)
+        if isinstance(configured, Mapping):
+            for key, entry in configured.items():
+                if not isinstance(entry, Mapping):
+                    continue
+                self._add_historical_pcu_identity(
+                    entry.get("module_id", key),
+                    entry.get("serial_ascii"),
+                    entry.get("raw_words"),
+                    str(entry.get("source") or "configured_historical"),
+                    conflict=bool(entry.get("conflict") is True))
+        store = self.capture_store
+        load = getattr(store, "load", None)
+        if not callable(load):
+            return
+        try:
+            stored = load()
+        except Exception:
+            return
+        if not isinstance(stored, Mapping):
+            return
+        capture = (stored.get("capture")
+                   if isinstance(stored.get("capture"), Mapping) else stored)
+        identity = (capture.get("identity")
+                    if isinstance(capture.get("identity"), Mapping) else {})
+        self._add_historical_pcu_identity(
+            identity.get("module_id", capture.get("module_id")),
+            identity.get("serial_ascii"), identity.get("raw_words"),
+            "persisted_automatic_capture")
+        restoration = (capture.get("restoration")
+                       if isinstance(capture.get("restoration"), Mapping)
+                       else {})
+        journal = (restoration.get("journal")
+                   if isinstance(restoration.get("journal"), Mapping) else {})
+        original_words = journal.get("original_pcu1_identity_raw_words")
+        self._add_historical_pcu_identity(
+            1, None, original_words,
+            "persisted_automatic_restoration")
+
     def _load_initial_journal(self) -> None:
         try:
             record = self.journal.load()
@@ -1051,6 +1175,9 @@ class PcuDualScheduler:
                 self._pcu1_identity_raw = [int(word) for word in original]
                 decoded = decode_pcu_identity(self._pcu1_identity_raw)
                 self._pcu1_serial = decoded.get("serial_ascii")
+                self._add_historical_pcu_identity(
+                    1, decoded.get("serial_ascii"), original,
+                    "restoration_journal_original")
         elif record.get("status") not in (None, "completed"):
             self._blocked_reason = "restoration_journal_unexpected_state"
 
@@ -1667,8 +1794,10 @@ class PcuDualScheduler:
             if identity.get("module_id") != 1 or not serial:
                 self._finish_pcu1_failure("identity_mismatch", payload)
                 return False
-            if self._pcu1_identity_raw is not None and \
-                    raw != self._pcu1_identity_raw and raw[1:] != self._pcu1_identity_raw[1:]:
+            if self._historical_identity_conflict(1, raw, serial) or (
+                    self._pcu1_identity_raw is not None and
+                    raw != self._pcu1_identity_raw and
+                    raw[1:] != self._pcu1_identity_raw[1:]):
                 self._finish_pcu1_failure("pcu1_serial_changed", payload)
                 return False
             self._capture["values"]["identity"] = identity
@@ -1767,7 +1896,8 @@ class PcuDualScheduler:
                 return False
             expected = self._capture.get("original_identity_raw") or \
                 self._pcu1_identity_raw
-            if expected is not None and raw[1:] != expected[1:]:
+            if self._historical_identity_conflict(1, raw, serial) or (
+                    expected is not None and raw[1:] != expected[1:]):
                 if name == "identity_after_restore":
                     self._restore_verification_failed("pcu1_serial_changed")
                 else:
@@ -1796,8 +1926,9 @@ class PcuDualScheduler:
             if serial == self._pcu1_serial:
                 self._enter_capture_restore_failure("pcu2_serial_matches_pcu1")
                 return False
-            if self._pcu2_identity_raw is not None and \
-                    raw[1:] != self._pcu2_identity_raw[1:]:
+            if self._historical_identity_conflict(2, raw, serial) or (
+                    self._pcu2_identity_raw is not None and
+                    raw[1:] != self._pcu2_identity_raw[1:]):
                 self._enter_capture_restore_failure("pcu2_serial_changed")
                 return False
             self._capture["values"]["identity_pcu2"] = identity
@@ -2246,10 +2377,15 @@ class PcuDualScheduler:
                 if captured is not None:
                     age_s = round(max(0.0, (
                         _utc(self.wall_clock()) - captured).total_seconds()), 3)
+                interval_s = (
+                    self.config.pcu1_interval_s if key == "1"
+                    else self.config.pcu2_interval_s)
                 modules[key] = {
                     "module": int(key),
                     "status": state["status"],
                     "fresh": state["fresh"],
+                    "freshness_max_age_s": round(
+                        self._fresh_window_s(interval_s), 3),
                     "serial_ascii": state["serial_ascii"],
                     "identity_raw_words": state["identity_raw_words"],
                     "captured_at": state["captured_at"],
@@ -2265,6 +2401,7 @@ class PcuDualScheduler:
                 "contract": PCU_DUAL_CONTRACT,
                 "enabled": True,
                 "cadence": {
+                    "poll_interval_s": self.poll_interval_s,
                     "pcu1_interval_s": self.config.pcu1_interval_s,
                     "pcu2_interval_s": self.config.pcu2_interval_s,
                     "energy_max_gap_s": self.config.energy_max_gap_s,

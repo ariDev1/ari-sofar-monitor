@@ -338,6 +338,7 @@ class LocalAcquisitionOwner:
                 wall_clock=self.wall_clock,
                 poll_interval_s=config.poll_interval_s,
                 capture_store=self.pcu_dual_capture_store,
+                historical_identities=self._pcu_known_identities(),
                 audit_event_sink=self._emit_selector_audit_entry)
             # Drain the startup continuity-reset events before any persisted
             # energy counter can be extended after a process restart.
@@ -912,6 +913,7 @@ class LocalAcquisitionOwner:
                            serial.strip() else None)
             raw = (list(raw_words)
                    if isinstance(raw_words, (list, tuple)) else None)
+            conflict = False
             if raw:
                 try:
                     decoded = decode_pcu_identity(raw)
@@ -921,12 +923,41 @@ class LocalAcquisitionOwner:
                 decoded_serial = decoded.get("serial_ascii")
                 if decoded_id is not None and decoded_id != mid:
                     serial_text = None
+                    conflict = True
                 elif serial_text is None:
                     if isinstance(decoded_serial, str) and decoded_serial.strip():
                         serial_text = decoded_serial.strip()
                 elif isinstance(decoded_serial, str) and decoded_serial.strip() \
                         and decoded_serial.strip() != serial_text:
                     serial_text = None
+                    conflict = True
+            existing = identities.get(mid)
+            existing_raw = None
+            if isinstance(existing, Mapping):
+                existing_serial = existing.get("serial_ascii")
+                existing_raw = existing.get("raw_words")
+                conflict = conflict or bool(
+                    existing.get("module_id") != mid or
+                    existing.get("conflict") is True or
+                    (isinstance(existing_serial, str) and
+                     existing_serial.strip() and serial_text and
+                     existing_serial.strip() != serial_text))
+                if not conflict and isinstance(existing_raw, (list, tuple)) \
+                        and isinstance(raw, (list, tuple)) and \
+                        len(existing_raw) >= 2 and len(raw) >= 2 and \
+                        list(existing_raw[1:]) != list(raw[1:]):
+                    conflict = True
+            if conflict:
+                identities[mid] = {
+                    "module_id": mid,
+                    "serial_ascii": None,
+                    "raw_words": raw if raw is not None else (
+                        list(existing_raw)
+                        if isinstance(existing_raw, (list, tuple)) else None),
+                    "source": "identity_conflict_historical",
+                    "conflict": True,
+                }
+                return
             identities[mid] = {
                 "module_id": mid,
                 "serial_ascii": serial_text,
@@ -984,12 +1015,39 @@ class LocalAcquisitionOwner:
                     and 1 <= module_id <= 32 and \
                     isinstance(serial, str) and serial.strip() and \
                     isinstance(raw, (list, tuple)):
-                identities.setdefault(module_id, {
+                selected_entry = {
                     "module_id": module_id,
                     "serial_ascii": serial.strip(),
                     "raw_words": list(raw),
                     "source": "pcu_selected_identity_last_verified",
-                })
+                }
+                existing = identities.get(module_id)
+                if isinstance(existing, Mapping):
+                    existing_serial = existing.get("serial_ascii")
+                    conflict = bool(
+                        existing.get("module_id") != module_id or
+                        existing.get("conflict") is True or
+                        (isinstance(existing_serial, str) and
+                         existing_serial.strip() and
+                         existing_serial.strip() != serial.strip()))
+                    existing_raw = existing.get("raw_words")
+                    if not conflict and isinstance(existing_raw, (list, tuple)) \
+                            and len(existing_raw) >= 2 and len(raw) >= 2 and \
+                            list(existing_raw[1:]) != list(raw[1:]):
+                        conflict = True
+                    if conflict:
+                        identities[module_id] = {
+                            "module_id": module_id,
+                            "serial_ascii": None,
+                            "raw_words": None,
+                            "source": "identity_conflict_historical",
+                            "conflict": True,
+                        }
+                    elif not isinstance(existing_serial, str) or \
+                            not existing_serial.strip():
+                        identities[module_id] = selected_entry
+                else:
+                    identities[module_id] = selected_entry
         return identities
 
     def _pcu_selected_identity_required(self) -> bool:
@@ -1126,6 +1184,24 @@ class LocalAcquisitionOwner:
                 existing.get("selector") == selector and \
                 existing.get("serial_ascii") != record.get("serial_ascii"):
             return False, "identity_mismatch_existing_record"
+        historical = self._legacy_pcu_known_identities().get(selector)
+        if isinstance(historical, Mapping):
+            if historical.get("conflict") is True:
+                return False, "identity_conflict_historical"
+            historical_serial = historical.get("serial_ascii")
+            live_serial = record.get("serial_ascii")
+            if historical.get("module_id") != selector or (
+                    isinstance(historical_serial, str) and
+                    historical_serial.strip() and
+                    historical_serial.strip() != live_serial):
+                return False, "identity_conflict_historical"
+            historical_raw = historical.get("raw_words")
+            live_raw = record.get("identity_raw_words")
+            if isinstance(historical_raw, (list, tuple)) and \
+                    isinstance(live_raw, (list, tuple)) and \
+                    len(historical_raw) >= 2 and len(live_raw) >= 2 and \
+                    list(historical_raw[1:]) != list(live_raw[1:]):
+                return False, "identity_conflict_historical"
         self._pcu_selected_identity_record = record
         self._pcu_selected_identity_verified_mono = now_mono
         self._pcu_selected_identity_needs_verification = False
@@ -1225,6 +1301,15 @@ class LocalAcquisitionOwner:
                     "identity_module_id": selector,
                     "identity_serial_ascii": None,
                     "identity_reason": "selector_unexpected_for_known_identity",
+                }
+            if expected.get("conflict") is True:
+                return {
+                    "identity_checked": True,
+                    "identity_verified": False,
+                    "identity_source": expected.get("source"),
+                    "identity_module_id": selector,
+                    "identity_serial_ascii": None,
+                    "identity_reason": "identity_conflict_historical",
                 }
             if expected.get("module_id") != selector:
                 return {
