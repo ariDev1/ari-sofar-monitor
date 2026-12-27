@@ -14,7 +14,7 @@ from collections.abc import Mapping
 
 from aiohttp import web
 
-from ari_sofar.ems.adapter import ProductionMeasurementAdapter
+from ari_sofar.control.shared_frame import adapter_for, overlay
 from ari_sofar.ems.config import default_disabled_config
 from ari_sofar.ems.models import iso_now, parse_timestamp
 from ari_sofar.web.keys import RUNTIME
@@ -107,10 +107,11 @@ def _readiness_payload(runtime, device) -> dict:
     config = getattr(runtime, "ems_config", None) or default_disabled_config()
     options = config.validation.validation_options()
     options["freshness_policy"] = DEFAULT_FRESHNESS_POLICY
-    adapter = ProductionMeasurementAdapter(runtime.queries)
+    adapter = adapter_for(runtime, device)
     frame = adapter.frame_for_device(device, now=iso_now(),
                                      validation_options=options)
     evidence = read_persisted_control_evidence(runtime.queries.path, device.id)
+    evidence = overlay(evidence, frame)
     ownership_status = ("monitoring_acquisition_active"
                         if getattr(runtime, "ownership", None) is not None
                         else "not_established")

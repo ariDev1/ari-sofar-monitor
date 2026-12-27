@@ -32,7 +32,8 @@ from ari_sofar.control.research_policy import (
     _archive_breach_tracking, _default_research_envelope,
     _ensure_research_envelope, _experimental_policy_info,
     _finite_number_or_none, _integrate_research_samples,
-    _new_research_energy_sample, _public_experimental_policies,
+    _new_research_energy_sample, _normalized_record_usable,
+    _public_experimental_policies,
     _research_energy_values, _research_observation_active,
     _research_values_from_live, _session_experimental_policy,
 )
@@ -135,7 +136,7 @@ from ari_sofar.control.storage_support import (
 )
 from ari_sofar.control.registers import (mask_self_bits_set,
                         mask_supports_address, parse_mask_evidence)
-from ari_sofar.ems.adapter import ProductionMeasurementAdapter
+from ari_sofar.control.shared_frame import adapter_for, shared, overlay, manual_guard
 from ari_sofar.ems.config import default_disabled_config
 from ari_sofar.ems.models import iso_now, parse_timestamp
 from ari_sofar.ems.reporting import frame_metrics
@@ -546,6 +547,19 @@ RETRYABLE_FRESHNESS_BLOCKER_CODES = frozenset({
     "battery_current_limit_missing_or_stale",
 })
 
+def _retryable_evidence(blockers):
+    missing = {item.get("measurement") for item in blockers
+               if item.get("code") == "required_measurement_not_control_fresh"
+               and item.get("classification") in (None, "unknown", "stale", "missing",
+                                                   "display_usable", "research_usable")}
+    derived = {"operating_state_not_grid_connected": "inverter_operating_state",
+               "fault_evidence_missing": "fault_indicators",
+               "bms_protection_evidence_missing": "bms_alarm_raw"}
+    return bool(blockers) and all(
+        item.get("code") in RETRYABLE_FRESHNESS_BLOCKER_CODES or
+        derived.get(item.get("code"), "") in missing for item in blockers)
+
+
 GATEWAY_REJECTION_CATEGORIES = frozenset({
     "gateway_capability_unavailable", "command_not_configured",
     "device_not_allowed", "firmware_not_allowed", "protocol_not_allowed",
@@ -690,16 +704,20 @@ def _device_by_id(runtime, device_id: str):
     return device
 
 
-def _build_readiness(runtime, device, *, evidence=None, frame=None) -> dict[str, Any]:
+def _viewer_frame(runtime, device, *, partial=False):
     config = getattr(runtime, "ems_config", None) or default_disabled_config()
     options = config.validation.validation_options()
     options["freshness_policy"] = DEFAULT_FRESHNESS_POLICY
+    return adapter_for(runtime, device, partial=partial).frame_for_device(
+        device, now=iso_now(), validation_options=options)
+
+
+def _build_readiness(runtime, device, *, evidence=None, frame=None) -> dict[str, Any]:
     if frame is None:
-        adapter = ProductionMeasurementAdapter(runtime.queries)
-        frame = adapter.frame_for_device(device, now=iso_now(),
-                                         validation_options=options)
+        frame = _viewer_frame(runtime, device)
     if evidence is None:
         evidence = read_persisted_control_evidence(runtime.queries.path, device.id)
+    evidence = overlay(evidence, frame)
     ownership_status = ("monitoring_acquisition_active"
                         if getattr(runtime, "ownership", None) is not None
                         else "not_established")
@@ -733,12 +751,42 @@ def _build_readiness(runtime, device, *, evidence=None, frame=None) -> dict[str,
 
 
 @progress.measured("live_snapshot")
+def _fresh_normalized_value(live: Mapping[str, Any], name: str):
+    record = (live.get("normalized") or {}).get(name)
+    if isinstance(record, Mapping):
+        if not _normalized_record_usable(record):
+            return None
+        return record.get("value")
+    return None
+
+
+def _fresh_live_metrics(live: Mapping[str, Any]) -> dict[str, Any]:
+    values = _research_values_from_live(live)
+    computed = live.get("computed") or {}
+    result = {key: (values[key] if key in values else computed.get(key))
+              for key in LIVE_METRIC_NAMES}
+    phase_inputs = (
+        "pcc_active_power_total_w", "pcc_l1_active_power_w",
+        "pcc_l2_active_power_w", "pcc_l3_active_power_w",
+        "l1_active_power_w", "l2_active_power_w", "l3_active_power_w",
+    )
+    if any(_fresh_normalized_value(live, name) is None
+           for name in phase_inputs):
+        for key in (
+                "pcc_positive_phase_power_w", "pcc_negative_phase_power_w",
+                "pcc_opposing_power_w", "pcc_phase_spread_w",
+                "phase_cancellation", "phase_cancellation_status",
+                "simultaneous_import_export"):
+            result[key] = None
+    return result
+
+
 def _live_payload(runtime, device, *, frame=None) -> dict[str, Any]:
     config = getattr(runtime, "ems_config", None) or default_disabled_config()
     options = config.validation.validation_options()
     options["freshness_policy"] = DEFAULT_FRESHNESS_POLICY
     if frame is None:
-        adapter = ProductionMeasurementAdapter(runtime.queries)
+        adapter = adapter_for(runtime, device)
         frame = adapter.frame_for_device(device, now=iso_now(),
                                          validation_options=options)
     noise = 10.0
@@ -760,6 +808,8 @@ def _live_payload(runtime, device, *, frame=None) -> dict[str, Any]:
             "value": measurement.value,
             "unit": measurement.unit,
             "quality": measurement.quality,
+            "control_fresh": DEFAULT_FRESHNESS_POLICY.classify(
+                measurement, name, reference_time=iso_now()).usable_for_control,
             "observed_at": measurement.observed_at,
             "cycle_id": measurement.cycle_id,
             "measurement_id": measurement.measurement_id,
@@ -787,12 +837,18 @@ def _live_payload(runtime, device, *, frame=None) -> dict[str, Any]:
             "quality": measurement.quality,
             "source": measurement.source,
         }
-    computed = {name: metrics.get(name) for name in LIVE_METRIC_NAMES}
+    computed = _fresh_live_metrics({
+        "normalized": normalized,
+        "computed": {name: metrics.get(name) for name in LIVE_METRIC_NAMES},
+    })
     computed["phase_analysis"] = metrics.get("phase_analysis")
     derived_entries = {}
     try:
-        latest = runtime.queries.latest(device.id)
-        source_derived = latest.get("derived") if isinstance(latest, Mapping) else {}
+        if shared(device):
+            source_derived = frame.metadata.get("owner_derived") or {}
+        else:
+            latest = runtime.queries.latest(device.id)
+            source_derived = latest.get("derived") if isinstance(latest, Mapping) else {}
     except Exception:
         source_derived = {}
     if isinstance(source_derived, Mapping):
@@ -811,8 +867,17 @@ def _live_payload(runtime, device, *, frame=None) -> dict[str, Any]:
                      "withheld_reason", "estimate_status",
                      "calculation_eligibility")
                     if key in entry}
+    phase_analysis_value = metrics.get("phase_analysis")
+    if any(
+            not (isinstance(normalized.get(name), Mapping) and
+                 _normalized_record_usable(normalized.get(name)))
+            for name in (
+                "pcc_active_power_total_w", "pcc_l1_active_power_w",
+                "pcc_l2_active_power_w", "pcc_l3_active_power_w")):
+        phase_analysis_value = None
+    computed["phase_analysis"] = phase_analysis_value
     return {
-        "timestamp": frame.reference_time,
+        "timestamp": frame.cycle_completed_at or frame.reference_time,
         "cycle_id": frame.cycle_id,
         "cycle_started_at": frame.cycle_started_at,
         "cycle_completed_at": frame.cycle_completed_at,
@@ -821,7 +886,7 @@ def _live_payload(runtime, device, *, frame=None) -> dict[str, Any]:
         "raw": raw,
         "computed": computed,
         "derived": derived_entries,
-        "phase_analysis": metrics.get("phase_analysis"),
+        "phase_analysis": phase_analysis_value,
         "metadata": {
             "source": frame.source,
             "sign_conventions": {
@@ -3640,9 +3705,16 @@ class InteractiveControlManager:
         config = getattr(self.runtime, "ems_config", None) or default_disabled_config()
         options = config.validation.validation_options()
         options["freshness_policy"] = DEFAULT_FRESHNESS_POLICY
-        adapter = ProductionMeasurementAdapter(self.runtime.queries)
+        adapter = adapter_for(self.runtime, device)
         frame = adapter.frame_for_device(device, now=iso_now(),
                                          validation_options=options)
+        evidence = overlay(evidence, frame)
+        if shared(device):
+            if device.id == ARI_DEVICE_ID:
+                ari_evidence = evidence
+            elif device.id == LABOR_DEVICE_ID:
+                labor_evidence = evidence
+        records = _actual_records(evidence)
         readiness = _build_readiness(self.runtime, device,
                                      evidence=evidence, frame=frame)
         live = _live_payload(self.runtime, device, frame=frame)
@@ -3778,12 +3850,12 @@ class InteractiveControlManager:
         inventory = control_function_inventory(
             device=device, capabilities=capabilities,
             firmware_semantics=firmware_semantics)
-        summary_metrics = {key: live["computed"].get(key) for key in LIVE_METRIC_NAMES}
+        summary_metrics = _fresh_live_metrics(live)
         for key in ("battery_voltage_v", "battery_current_a",
                     "pv1_power_w", "pv2_power_w", "load_power_w",
                     "load_active_power_total_w", "load_l1_active_power_w",
                     "load_l2_active_power_w", "load_l3_active_power_w"):
-            summary_metrics[key] = (live["normalized"].get(key) or {}).get("value")
+            summary_metrics[key] = _fresh_normalized_value(live, key)
         live_summary = {
             "timestamp": live["timestamp"],
             "cycle_id": live["cycle_id"],
@@ -6284,6 +6356,11 @@ class InteractiveControlManager:
             device, session, authorization, auth_error,
             budget=command_budget, restoration=restoration,
             capabilities=capabilities, now=now)
+        guard = manual_guard(self.runtime, device)
+        if guard.get("blocked"):
+            command_permission["apply"].update(
+                blocked=True, allowed_subject_to_preflight=False,
+                blocker_code="manual_handover_required", reason=guard["reason"])
         latest_command = self._latest_command_payload(session, recent_events)
         operator_status = self._operator_status_payload(
             device, session, authorization, auth_error,
@@ -6291,6 +6368,7 @@ class InteractiveControlManager:
             restoration=restoration, latest_command=latest_command)
         return {
             "contract": "manual_research_control_v1",
+            "ems_guard": guard,
             "device_id": device.id,
             "session_active": session is not None,
             "session_id": session.get("session_id") if session else None,
@@ -6557,10 +6635,16 @@ class InteractiveControlManager:
                         "error_message": "An interactive control session is already active for this device",
                         "state": self.state(device_id)}
             evidence = read_persisted_control_evidence(self.runtime.queries.path, device.id)
+            options = (getattr(self.runtime, "ems_config", None) or
+                       default_disabled_config()).validation.validation_options()
+            options["freshness_policy"] = DEFAULT_FRESHNESS_POLICY
+            frame = adapter_for(self.runtime, device).frame_for_device(
+                device, now=iso_now(), validation_options=options)
+            evidence = overlay(evidence, frame)
             records = _actual_records(evidence)
             ac_records = _ac_records(evidence)
-            readiness = _build_readiness(self.runtime, device, evidence=evidence)
-            live = _live_payload(self.runtime, device)
+            readiness = _build_readiness(self.runtime, device, evidence=evidence, frame=frame)
+            live = _live_payload(self.runtime, device, frame=frame)
             original = {key: _actual_int(records.get(key)) for key in PARAMETER_BY_KEY}
             for key in AC_PROPOSAL_KEYS:
                 original[key] = _actual_number(ac_records.get(key))
@@ -6886,12 +6970,12 @@ class InteractiveControlManager:
                     snapshot_complete = False
                     snapshot_error = str(exc)
             restrictions = _restriction_entries(readiness)
-            baseline_metrics = {key: live["computed"].get(key) for key in LIVE_METRIC_NAMES}
+            baseline_metrics = _fresh_live_metrics(live)
             for key in ("battery_voltage_v", "battery_current_a",
                         "pv1_power_w", "pv2_power_w", "load_power_w",
                         "load_active_power_total_w", "load_l1_active_power_w",
                         "load_l2_active_power_w", "load_l3_active_power_w"):
-                baseline_metrics[key] = (live["normalized"].get(key) or {}).get("value")
+                baseline_metrics[key] = _fresh_normalized_value(live, key)
             started_at = iso_now()
             audit_session_id = None
             try:
@@ -8355,7 +8439,9 @@ class InteractiveControlManager:
                         "error_message": str(error), "state": self.state(device_id)}
             evidence = read_persisted_control_evidence(
                 self.runtime.queries.path, device.id)
-            readiness = _build_readiness(self.runtime, device, evidence=evidence)
+            frame = _viewer_frame(self.runtime, device)
+            evidence = overlay(evidence, frame)
+            readiness = _build_readiness(self.runtime, device, evidence=evidence, frame=frame)
             physical_authorization, _ = self._physical_authorization_for(device)
             restrictions = _filter_restrictions_for_authorization(
                 _restriction_entries(readiness), physical_authorization)
@@ -8542,12 +8628,7 @@ class InteractiveControlManager:
 
     @progress.measured("frame")
     def _fresh_frame_for_physical(self, device):
-        config = getattr(self.runtime, "ems_config", None) or default_disabled_config()
-        options = config.validation.validation_options()
-        options["freshness_policy"] = DEFAULT_FRESHNESS_POLICY
-        adapter = ProductionMeasurementAdapter(self.runtime.queries)
-        return adapter.frame_for_device(device, now=iso_now(),
-                                        validation_options=options)
+        return _viewer_frame(self.runtime, device, partial=True)
 
     def _apply_session_mode_evidence(self, frame, session) -> None:
         if not isinstance(session, Mapping):
@@ -9034,6 +9115,7 @@ class InteractiveControlManager:
         with progress.timed("evidence"):
             evidence = read_persisted_control_evidence(
                 self.runtime.queries.path, device.id)
+        evidence = overlay(evidence, frame)
         if register_address is not None:
             register = register_address
         elif authorization is not None:
@@ -10010,6 +10092,15 @@ class InteractiveControlManager:
             })
             return result
 
+        if action != "restore":
+            guard = manual_guard(self.runtime, device)
+            if guard.get("blocked"):
+                return refused(
+                    "REFUSED_LOCAL_ACQUISITION_HANDOVER",
+                    "manual_handover_required", guard["reason"],
+                    blockers=[{"code": "manual_handover_required",
+                               "detail": guard["reason"]}])
+
         def authorization_mismatch(
                 candidate, *, current_verified_snapshot, original_snapshot):
             if candidate.purpose != "restore_only":
@@ -10341,6 +10432,8 @@ class InteractiveControlManager:
             # acquisition through the existing single-owner worker.
             remaining_budget = recovery_wait_requested - (
                 time.monotonic() - wait_started)
+            if shared(device) and attempts >= 2:
+                break
             if attempts > 0 and recovery_wait_requested > 0 and \
                     remaining_budget <= 0:
                 break
@@ -10360,7 +10453,17 @@ class InteractiveControlManager:
                     "requested_optional": list(CONTROL_ACQUISITION_OPTIONAL),
                     "waited_s": 0.0,
                 }
-                evidence_source = "existing_fresh_persisted_evidence"
+                evidence_source = ("owner_snapshot" if shared(device) else "existing_fresh_persisted_evidence")
+            elif shared(device):
+                # Fetch one newer publication through the sole owner. Never
+                # wake a direct serial worker or retry a physical command.
+                progress.stage("Waiting for fresh owner measurements")
+                refresh_started = time.perf_counter()
+                time.sleep(min(refresh_wait, float(getattr(device, "poll_interval", 1.0))))
+                refresh_elapsed = time.perf_counter() - refresh_started
+                last_control_acquisition = dict(requested=True, completed=True,
+                    waited_s=refresh_elapsed, reason="bounded_owner_refetch")
+                evidence_source = "owner_snapshot_refetch"
             else:
                 progress.stage("Refreshing required measurements")
                 refresh_started = time.perf_counter()
@@ -10481,9 +10584,7 @@ class InteractiveControlManager:
                 break
             if initial_blocker_codes is None:
                 initial_blocker_codes = blocker_codes
-            if not blocker_codes or any(
-                    code not in RETRYABLE_FRESHNESS_BLOCKER_CODES
-                    for code in blocker_codes):
+            if not _retryable_evidence(preflight["blockers"]):
                 break
             # An explicit capability-mask unsupported result cannot become
             # control-usable by refreshing acquisition; fail fast with the
@@ -10562,6 +10663,15 @@ class InteractiveControlManager:
                 blockers=preflight["blockers"], preflight=preflight,
                 extra={"recovery_wait": recovery_wait_info})
 
+        if action != "restore":
+            guard = manual_guard(self.runtime, device)
+            if guard.get("blocked"):
+                return refused(
+                    "REFUSED_LOCAL_ACQUISITION_HANDOVER",
+                    "manual_handover_required", guard["reason"],
+                    blockers=[{"code": "manual_handover_required",
+                               "detail": guard["reason"]}],
+                    preflight=preflight)
         client_setup_started = time.perf_counter()
         try:
             client = self._physical_client_for(device, authorization)
@@ -10691,6 +10801,30 @@ class InteractiveControlManager:
             pre_readback_started = time.perf_counter()
             try:
                 pre_readback = self._readback_with_scope(client, register, width)
+                if shared(device):
+                    owner_session = frame.metadata.get("owner_session")
+                    if not owner_session or pre_readback.get("gateway_session_id") != owner_session:
+                        raise PhysicalCommandError("Gateway session changed since preflight")
+                    if is_schedule:
+                        mode_scope = (
+                            authorization.scope_for(
+                                OPERATING_MODE_REGISTER_ADDRESS,
+                                OPERATING_MODE_REGISTER_WIDTH)
+                            if authorization is not None else None)
+                        if mode_scope is not None:
+                            mode_check = self._readback_with_scope(
+                                client, OPERATING_MODE_REGISTER_ADDRESS, 1)
+                            if (mode_check.get("gateway_session_id") != owner_session or
+                                    mode_check.get("raw_words") != [3]):
+                                raise PhysicalCommandError("Current Passive mode not verified")
+                        else:
+                            mode_measurement = frame.measurements.get(
+                                "energy_management_mode")
+                            if (mode_measurement is None or
+                                    not mode_measurement.usable or
+                                    mode_measurement.value != 3):
+                                raise PhysicalCommandError(
+                                    "Current Passive mode not verified")
             except (PhysicalCommandTransportError, PhysicalCommandError) as exc:
                 if timing is not None:
                     timing["pre_write_readback_s"] = round(
@@ -10915,7 +11049,7 @@ class InteractiveControlManager:
         nonce = str(uuid.uuid4())
         request_id = str(uuid.uuid4())
         progress.stage("Capturing pre-write telemetry")
-        live_attempt = _live_payload(self.runtime, device)
+        live_attempt = _live_payload(self.runtime, device, frame=frame)
         attempt_before = self._electrical_snapshot(live_attempt)
 
         # Dispatch boundary: revalidate the on-disk authorization, session
@@ -11086,6 +11220,26 @@ class InteractiveControlManager:
                                                 "remaining for restoration; request a fresh "
                                                 "authorization or Restore and finish")}])
                             if dispatch_refusal is None:
+                                from ..command.unbalanced_support import _required_control_measurements
+                                required = set(_required_control_measurements(frame, lambda *a, **kw: None))
+                                if is_schedule and action != "restore":
+                                    if max(proposed_value["blo_w"], proposed_value["bup_w"]) > 0:
+                                        required.update(("battery_charge_limit_a",
+                                                         "battery_configured_charge_limit_a"))
+                                    if proposed_value["blo_w"] < 0:
+                                        required.update(("battery_discharge_limit_a",
+                                                         "battery_configured_discharge_limit_a"))
+                                fresh = DEFAULT_FRESHNESS_POLICY.evaluate_frame(
+                                    frame, reference_time=iso_now())
+                                expired = sorted(k for k in required
+                                                 if k not in fresh or not fresh[k].usable_for_control)
+                                if expired:
+                                    dispatch_refusal = (
+                                        "REFUSED_PRECONDITIONS_NOT_SATISFIED",
+                                        "control_evidence_expired", "Evidence expired during handover",
+                                        [{"code": "control_evidence_expired", "measurement": k}
+                                         for k in expired])
+                            if dispatch_refusal is None:
                                 dispatch_state["command_count"] = fresh_count + 1
                                 authorization = dispatch_authorization
                                 if dispatch_tracker is not None:
@@ -11236,7 +11390,23 @@ class InteractiveControlManager:
 
         progress.stage("Requesting post-write telemetry")
         post_refresh_started = time.perf_counter()
-        telemetry_refresh = self._request_post_write_telemetry_refresh(control)
+        if shared(device):
+            telemetry_refresh = {
+                "requested": False,
+                "reason": "shared_snapshot_owner_publication",
+                "completed": True,
+                "timed_out": False,
+                "requested_optional": [],
+                "requested_diagnostics": [],
+                "waited_s": 0.0,
+                "pending_optional": [],
+                "pending_diagnostics": [],
+                "note": ("Shared-snapshot owner publication refreshes "
+                         "independently; no Viewer worker priority or "
+                         "on-demand reads were requested."),
+            }
+        else:
+            telemetry_refresh = self._request_post_write_telemetry_refresh(control)
         if timing is not None:
             timing["post_write_refresh_s"] = round(
                 time.perf_counter() - post_refresh_started, 3)
@@ -11716,7 +11886,9 @@ class InteractiveControlManager:
                         "physical_transmission": False,
                         "state": self.state(device_id)}
             evidence = read_persisted_control_evidence(self.runtime.queries.path, device.id)
-            readiness = _build_readiness(self.runtime, device, evidence=evidence)
+            frame = _viewer_frame(self.runtime, device)
+            evidence = overlay(evidence, frame)
+            readiness = _build_readiness(self.runtime, device, evidence=evidence, frame=frame)
             restrictions = _filter_restrictions_for_authorization(
                 _restriction_entries(readiness), _auth_probe)
             records = _actual_records(evidence)
@@ -12438,7 +12610,9 @@ class InteractiveControlManager:
             progress.stage("Validating restoration authorization")
             _auth_probe, _ = self._physical_authorization_for(device)
             evidence = read_persisted_control_evidence(self.runtime.queries.path, device.id)
-            readiness = _build_readiness(self.runtime, device, evidence=evidence)
+            frame = _viewer_frame(self.runtime, device)
+            evidence = overlay(evidence, frame)
+            readiness = _build_readiness(self.runtime, device, evidence=evidence, frame=frame)
             restrictions = _filter_restrictions_for_authorization(
                 _restriction_entries(readiness), _auth_probe)
             records = _actual_records(evidence)
@@ -13710,16 +13884,33 @@ class InteractiveControlManager:
         def evaluate_once(kind: str, *, action: str, original: int,
                           proposed: int, current_value: int) -> dict[str, Any]:
             started = time.monotonic()
-            acquisition = self._request_control_acquisition(
-                control, reason=f"verify:{kind}", wait_s=wait_s,
-                diagnostics_plans=tuple(mode_spec["diagnostics_plans"]),
-                diagnostic_blocks=dict(mode_spec["diagnostic_blocks"]))
+            if shared(device):
+                acquisition = {
+                    "requested": False,
+                    "reason": f"shared_snapshot_owner_publication:{kind}",
+                    "completed": True,
+                    "timed_out": False,
+                    "requested_optional": [],
+                    "requested_diagnostics": [],
+                    "waited_s": 0.0,
+                    "pending_optional": [],
+                    "pending_diagnostics": [],
+                    "note": ("Shared-snapshot owner publication supplies "
+                             "fresh telemetry without Viewer worker "
+                             "on-demand reads."),
+                }
+            else:
+                acquisition = self._request_control_acquisition(
+                    control, reason=f"verify:{kind}", wait_s=wait_s,
+                    diagnostics_plans=tuple(mode_spec["diagnostics_plans"]),
+                    diagnostic_blocks=dict(mode_spec["diagnostic_blocks"]))
             with self._lock:
                 active_session = self._sessions.get(device.id)
             frame = self._fresh_frame_for_physical(device)
             self._apply_session_mode_evidence(frame, active_session)
             evidence = read_persisted_control_evidence(
                 self.runtime.queries.path, device.id)
+            evidence = overlay(evidence, frame)
             changes = {"energy_storage_mode": {
                 "original": current_value, "proposed": proposed}}
             preflight = evaluate_operating_mode_preflight(
@@ -13804,19 +13995,30 @@ class InteractiveControlManager:
         wait_s_normal = max(0.5, min(3.0, float(device.poll_interval) * 2.0))
         deadline = time.monotonic() + wait_s_normal
         after_cycle = before_cycle
-        while time.monotonic() < deadline:
-            after_cycle = _live_payload(self.runtime, device).get("cycle_id")
-            if after_cycle and after_cycle != before_cycle:
-                break
-            time.sleep(0.1)
-        pending_after = False
-        if hasattr(control, "priority_refresh_pending"):
-            pending_after = bool(control.priority_refresh_pending())
-        snapshot_after = control.snapshot() if hasattr(control, "snapshot") else {}
-        normal_resumed = bool(
-            after_cycle and after_cycle != before_cycle and
-            not pending_after and
-            snapshot_after.get("actual") in (None, "online", "resuming"))
+        if shared(device):
+            pending_after = False
+            if hasattr(control, "priority_refresh_pending"):
+                pending_after = bool(control.priority_refresh_pending())
+            snapshot_after = (control.snapshot()
+                              if hasattr(control, "snapshot") else {})
+            normal_resumed = bool(
+                not pending_after and
+                snapshot_after.get("actual") in (None, "online", "resuming"))
+        else:
+            while time.monotonic() < deadline:
+                after_cycle = _live_payload(self.runtime, device).get("cycle_id")
+                if after_cycle and after_cycle != before_cycle:
+                    break
+                time.sleep(0.1)
+            pending_after = False
+            if hasattr(control, "priority_refresh_pending"):
+                pending_after = bool(control.priority_refresh_pending())
+            snapshot_after = (control.snapshot()
+                              if hasattr(control, "snapshot") else {})
+            normal_resumed = bool(
+                after_cycle and after_cycle != before_cycle and
+                not pending_after and
+                snapshot_after.get("actual") in (None, "online", "resuming"))
         all_results = results + restoration_results
         return {
             "request_status": "success",
@@ -13879,16 +14081,34 @@ class InteractiveControlManager:
                     refresh_blocks["tou_timed_peak"].append(
                         "peak_shaving_thresholds")
             progress.stage("Refreshing required measurements")
-            refreshed = self._request_control_acquisition(
-                control, reason="reconcile:restored_original",
-                diagnostics_plans=tuple(refresh_plans),
-                diagnostic_blocks=refresh_blocks)
+            if shared(device):
+                refreshed = {
+                    "requested": False,
+                    "reason": "shared_snapshot_owner_publication",
+                    "completed": True,
+                    "timed_out": False,
+                    "requested_optional": [],
+                    "requested_diagnostics": [],
+                    "waited_s": 0.0,
+                    "pending_optional": [],
+                    "pending_diagnostics": [],
+                    "note": ("Shared-snapshot owner publication supplies "
+                             "fresh telemetry without Viewer worker "
+                             "on-demand reads."),
+                }
+            else:
+                refreshed = self._request_control_acquisition(
+                    control, reason="reconcile:restored_original",
+                    diagnostics_plans=tuple(refresh_plans),
+                    diagnostic_blocks=refresh_blocks)
             if not refreshed.get("completed"):
                 return {"request_status": "failure",
                         "error_category": "physical_readback_refresh_incomplete",
                         "acquisition": refreshed}
             evidence = read_persisted_control_evidence(
                 self.runtime.queries.path, device.id)
+            if shared(device):
+                evidence = overlay(evidence, _viewer_frame(self.runtime, device))
             config = evidence.get("configuration_readback") or {}
             records = _actual_records(evidence)
             ac_records = _ac_records(evidence)

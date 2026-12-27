@@ -13,6 +13,7 @@ import json
 import os
 from pathlib import Path
 import time
+from types import SimpleNamespace
 from urllib.request import Request, urlopen
 import uuid
 
@@ -1039,6 +1040,73 @@ def _gate(base, device_id: str, *, pause):
         _api(base, "PUT", path, {"action": "resume"})
 
 
+class _SharedSnapshotOwnershipHandover:
+    """Per-command local-acquisition manual lease for shared_snapshot devices."""
+
+    def __init__(self, device):
+        self.device = device
+        self._client = None
+        self._owner_id = None
+
+    def acquire(self, owner_id: str, *, ttl_s: float, reason: str):
+        if self._client is not None:
+            raise RecoveryRefused("Local acquisition ownership lease is already held")
+        from ari_sofar.local_acquisition.client import SnapshotClient
+        client = SnapshotClient(
+            getattr(self.device, "address", "127.0.0.1") or "127.0.0.1",
+            port=int(getattr(self.device, "port", 18082) or 18082),
+            token_file=getattr(self.device, "token_file", None),
+            use_tls=bool(getattr(self.device, "use_tls", False)),
+            ca_file=getattr(self.device, "ca_file", None),
+            network_timeout_s=max(1.0, float(
+                getattr(self.device, "network_timeout_s", 4.0) or 4.0)),
+            expected_device_id=str(getattr(self.device, "id", "") or ""))
+        try:
+            result = client.acquire_ownership(
+                "manual_control", owner_id, ttl_s=ttl_s, reason=reason,
+                wait_timeout_s=3.0)
+        except Exception:
+            close = getattr(client, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception:
+                    pass
+            raise
+        self._client = client
+        self._owner_id = owner_id
+        return result
+
+    def release(self, owner_id: str | None = None):
+        client, owner = self._client, self._owner_id
+        if client is None:
+            return None
+        if owner_id is not None and owner_id != owner:
+            raise RecoveryRefused(
+                "Local acquisition ownership release owner mismatch")
+        try:
+            return client.release_ownership(owner, "manual_control")
+        finally:
+            self._client = None
+            self._owner_id = None
+            close = getattr(client, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception:
+                    pass
+
+
+def production_local_ownership(config_path, *,
+                               device_id: str = ARI_DEVICE_ID):
+    """Return the shared-snapshot local-owner handover for recovery, if any."""
+    settings = load_settings(config_path)
+    device = get_device(settings, device_id)
+    if getattr(device, "transport", None) != "shared_snapshot":
+        return None
+    return _SharedSnapshotOwnershipHandover(device)
+
+
 def production_preflight(base, *, config_path, ems_config_path,
                          device_id: str = ARI_DEVICE_ID):
     """Re-use the command's exact safety evaluation with worker-refresh evidence."""
@@ -1073,14 +1141,27 @@ def production_preflight(base, *, config_path, ems_config_path,
             raise RecoveryRefused("Single-owner read-only preflight acquisition not fresh")
         options = ems.validation.validation_options()
         options["freshness_policy"] = DEFAULT_FRESHNESS_POLICY
-        frame = ProductionMeasurementAdapter(queries).frame_for_device(
-            device, now=iso_now(), validation_options=options)
+        if getattr(device, "transport", None) == "shared_snapshot":
+            from ari_sofar.control.shared_frame import OwnerFrame, overlay
+            from ari_sofar.runtime import load_device_catalogue
+            catalogue = load_device_catalogue(settings, device, config_path)
+            runtime = SimpleNamespace(
+                queries=queries, catalogues={device.id: catalogue})
+            frame = OwnerFrame(runtime, device, partial=True).frame_for_device(
+                device, now=iso_now(), validation_options=options)
+            evidence = overlay(
+                read_persisted_control_evidence(queries.path, device.id),
+                frame)
+        else:
+            frame = ProductionMeasurementAdapter(queries).frame_for_device(
+                device, now=iso_now(), validation_options=options)
+            evidence = read_persisted_control_evidence(
+                queries.path, device.id)
         recovery_mode = capture.get("recovery_verified_mode_readback")
         if isinstance(recovery_mode, Mapping):
             apply_mode_evidence(
                 frame, verified=recovery_mode,
                 last_change_at=recovery_mode.get("observed_at"))
-        evidence = read_persisted_control_evidence(queries.path, device.id)
         original = capture["original_values"]
         verified = capture["current_verified_values"]
         if address == REMOTE_POWER_BLOCK_ADDRESS:
@@ -1214,11 +1295,15 @@ def production_preflight(base, *, config_path, ems_config_path,
 
 
 def recover(capture, *, base, authorization_path, audit_path, journal_path,
-            preflight_check):
+            preflight_check, local_ownership=None):
     """Execute at most two exact-original FC16 commands under fresh checks.
 
     ``preflight_check`` must return a fresh, command-specific safety evaluation
     or raise. It is intentionally injected for offline/synthetic verification.
+    ``local_ownership``, when supplied for shared_snapshot installations, is
+    acquired for each protected command window after fresh preflight and before
+    the direct gateway readback/write, then released before Viewer acquisition
+    is resumed.
     """
     state = _live_session(base, capture)
     if state.get("physical_write_authorized"):
@@ -1393,17 +1478,18 @@ def recover(capture, *, base, authorization_path, audit_path, journal_path,
     _new_journal(journal_events, {"event": "recovery_started",
                                   "at": datetime.now(timezone.utc).isoformat()})
     acquired_ownership = False
+    owner_id = (
+        f"recovery-restoration:{capture['session_id']}:"
+        f"{uuid.uuid4().hex[:8]}")
+    ownership_ttl_s = min(
+        3600.0,
+        max(120.0, float(auth.max_session_duration_s) + 60.0))
     acquire_ownership = getattr(client, "acquire_ownership", None)
     if callable(acquire_ownership):
-        owner_id = (
-            f"recovery-restoration:{capture['session_id']}:"
-            f"{uuid.uuid4().hex[:8]}")
-        ttl_s = min(
-            3600.0,
-            max(120.0, float(auth.max_session_duration_s) + 60.0))
         try:
             acquire_ownership(
-                owner_id=owner_id, mode="manual_control", ttl_s=ttl_s,
+                owner_id=owner_id, mode="manual_control",
+                ttl_s=ownership_ttl_s,
                 reason="explicit restoration recovery")
             acquired_ownership = True
         except Exception as exc:
@@ -1422,7 +1508,10 @@ def recover(capture, *, base, authorization_path, audit_path, journal_path,
                 client=client, steps=steps, expected_schedule=expected_schedule,
                 verified=verified, preflight_check=preflight_check,
                 journal_events=journal_events,
-                post_verify_steps=post_verify_steps)
+                post_verify_steps=post_verify_steps,
+                local_ownership=local_ownership,
+                local_ownership_owner_id=owner_id,
+                local_ownership_ttl_s=ownership_ttl_s)
         except RecoveryRefused as exc:
             _journal(journal_events, {
                 "event": "recovery_stopped_or_failed", "error": str(exc),
@@ -1498,7 +1587,9 @@ def recover(capture, *, base, authorization_path, audit_path, journal_path,
 def _recover_steps(capture, *, base, audit_path, authorization_path, auth,
                    client, steps, expected_schedule, verified,
                    preflight_check, journal_events,
-                   post_verify_steps=None):
+                   post_verify_steps=None, local_ownership=None,
+                   local_ownership_owner_id=None,
+                   local_ownership_ttl_s=None):
     post_verify_steps = post_verify_steps or {}
     for step_index, (address, width, expected_before, target) in enumerate(steps):
         current_auth = load_physical_command_authorization(authorization_path)
@@ -1511,9 +1602,34 @@ def _recover_steps(capture, *, base, audit_path, authorization_path, auth,
         _live_session(base, capture)
         preflight_check(address, capture, auth)
         paused = False
+        local_acquired = False
         try:
             _gate(base, capture["device_id"], pause=True)
             paused = True
+            if local_ownership is not None:
+                try:
+                    local_ownership.acquire(
+                        local_ownership_owner_id,
+                        ttl_s=local_ownership_ttl_s,
+                        reason=("explicit restoration recovery "
+                                f"0x{address:04X}"))
+                except Exception as exc:
+                    _journal(journal_events, {
+                        "event": "recovery_local_ownership_handover_failed",
+                        "address": address,
+                        "error": str(exc),
+                        "error_category": getattr(
+                            exc, "category", type(exc).__name__),
+                        "at": datetime.now(timezone.utc).isoformat()})
+                    raise RecoveryRefused(
+                        "Local acquisition ownership handover failed: "
+                        f"{exc}") from exc
+                local_acquired = True
+                _journal(journal_events, {
+                    "event": "recovery_local_ownership_acquired",
+                    "address": address,
+                    "mode": "manual_control",
+                    "at": datetime.now(timezone.utc).isoformat()})
             before = client.readback(register_address=address, register_width=width)
             raw = before["raw_words"]
             if raw != expected_before and raw != target:
@@ -1640,5 +1756,21 @@ def _recover_steps(capture, *, base, audit_path, authorization_path, auth,
                     "target": verify_target,
                     "at": datetime.now(timezone.utc).isoformat()})
         finally:
+            if local_acquired:
+                try:
+                    local_ownership.release(local_ownership_owner_id)
+                except Exception as exc:
+                    _journal(journal_events, {
+                        "event": "recovery_local_ownership_release_failed",
+                        "address": address,
+                        "error": str(exc),
+                        "error_category": getattr(
+                            exc, "category", type(exc).__name__),
+                        "at": datetime.now(timezone.utc).isoformat()})
+                else:
+                    _journal(journal_events, {
+                        "event": "recovery_local_ownership_released",
+                        "address": address,
+                        "at": datetime.now(timezone.utc).isoformat()})
             if paused:
                 _gate(base, capture["device_id"], pause=False)

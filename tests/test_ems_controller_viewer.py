@@ -794,8 +794,8 @@ network_timeout_s = 4.0
     observed = datetime.now(timezone.utc)
     manual_values = _write_transfer_evidence(db_path, observed=observed)
     device = Device(id="inverter_home", name="ARI synthetic",
-                    transport="shared_snapshot", address="127.0.0.1",
-                    port=18082, token_file=str(tmp_path / "snapshot.token"),
+                    transport="remote_rtu", address="127.0.0.1",
+                    port=18080, gateway_channel="inverter_1",
                     use_tls=False, enabled=True, model="HYD 10KTL-3PH",
                     firmware="V120005", protocol_version="01.36",
                     control_enabled=True)
@@ -1014,7 +1014,7 @@ def test_transfer_digest_stable_across_volatile_refresh_and_sensitive_to_changes
     # Continuous acquisition refresh changes timestamps, snapshot IDs,
     # measurement IDs, sequence numbers and kind/provenance but not settings.
     refreshed = copy.deepcopy(evidence)
-    newer = (observed + timedelta(seconds=20)).isoformat()
+    newer = (observed + timedelta(seconds=2)).isoformat()
     for record in refreshed["configuration_readback"].values():
         record["observed_at"] = newer
         record["snapshot_id"] = "new-snapshot-id"
@@ -1093,8 +1093,8 @@ network_timeout_s = 4.0
     desired_bytes = desired_file.read_bytes()
     desired_stat = desired_file.stat()
     device = Device(id="inverter_home", name="ARI synthetic",
-                    transport="shared_snapshot", address="127.0.0.1",
-                    port=18082, token_file=str(tmp_path / "snapshot.token"),
+                    transport="remote_rtu", address="127.0.0.1",
+                    port=18080, gateway_channel="inverter_1",
                     use_tls=False, enabled=True, model="HYD 10KTL-3PH",
                     firmware="V120005", protocol_version="01.36",
                     control_enabled=True)

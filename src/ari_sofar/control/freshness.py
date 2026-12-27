@@ -145,8 +145,12 @@ class FreshnessPolicy:
         quality = measurement.quality if measurement is not None else "missing"
         observed_at = measurement.observed_at if measurement is not None else None
         age = measurement.age_s if measurement is not None else None
-        if age is None and observed_at is not None:
-            age = age_seconds(observed_at, reference_time)
+        if reference_time is not None and observed_at is not None:
+            measured_age = age_seconds(observed_at, reference_time)
+            if measured_age is None or measured_age < 0 or age is None:
+                age = measured_age
+            elif finite_number(age) and age >= 0:
+                age = max(age, measured_age)
         base = {
             "name": name, "category": rule.category, "quality": quality,
             "age_s": age, "observed_at": observed_at,

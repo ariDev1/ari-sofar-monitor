@@ -2407,6 +2407,12 @@ function updateAuthorizationButtons() {
   updateAuthorizationScopeCount();
 }
 
+function emsGuardText(manual) {
+  const guard = manual.ems_guard;
+  if (!guard?.state) return "";
+  return `EMS ${guard.state} · writes ${guard.used ?? "—"}/${guard.limit ?? "—"} · restore reserve ${guard.reserve ?? "—"}`;
+}
+
 function renderAuthorization(payload, manual, session) {
   const e = state.elements;
   const auth = manual.authorization || {};
@@ -2712,7 +2718,7 @@ function renderAuthorization(payload, manual, session) {
           ? `WARNING: experimental session time remaining ${formatRemaining(sessionSeconds)}. ` +
             "Reserve time to restore; experimental Apply stops at the limit. "
           : ""));
-  sameText(e.authStatusDetail, expiryWarning + (session
+  sameText(e.authStatusDetail, (emsGuardText(manual) ? emsGuardText(manual) + " · " : "") + expiryWarning + (session
     ? `${sessionAuth.granted ? "Authorization is bound to this active session" : "Session active without physical write authorization"} · ` +
       `operator ${payload.session.operator} · experiment ${payload.session.experiment_id} · ` +
       `fixed study behavior ${policyLabel}`
@@ -3195,7 +3201,7 @@ function renderStatus(payload, manual, session) {
   e.experimentItem.hidden = false;
   e.reserveItem.hidden = false;
   if (showBudget) {
-    sameText(e.budgetState, `${experimental} available`);
+    sameText(e.budgetState, emsGuardText(manual) ? `Manual ${experimental} · ${emsGuardText(manual)}` : `${experimental} available`);
     sameText(e.restorationReserve, String(reserved));
     e.budgetState.dataset.tone = (experimental <= 0 || reserved > 0) ? "warning" : "accent";
     e.budgetState.dataset.restorationOnly = String(Boolean(budget.restoration_only));
@@ -4195,7 +4201,7 @@ function renderPendingChanges(payload, manual, session, pending) {
   }
   sameText(e.applyReason, reason);
   e.applyReason.dataset.blocked = String(Boolean(reason && pending.hasChanges));
-  e.applyChanges.disabled = Boolean(!pending.hasChanges || Boolean(pending.error) ||
+  e.applyChanges.disabled = Boolean(manual.ems_guard?.blocked || !pending.hasChanges || Boolean(pending.error) ||
     !canControl);
   e.applyChanges.title = reason || (pending.steps.length
     ? stepText : "Apply pending changes with verified preflight and readback");

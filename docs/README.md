@@ -34,6 +34,7 @@ grant authority. See [interactive physical control](interactive-physical-control
 
 - [AGENTS.md](../AGENTS.md) — concise agent entry point, rules and commands.
 - [System and engineering invariants](engineering/system-invariants.md) — permanent safety, ownership, restoration, recovery, measurement, firmware, energy, lightweight-operation and deployment rules.
+- [Phase 9B manual control, ownership and recovery integrity](engineering/phase9b-manual-control-recovery.md) — shared-snapshot standalone recovery handover, integrated lifecycle verification, independent budget rules and remaining legacy SQLite dependency trace.
 - [Development and testing workflow](testing-workflow.md) — targeted-test default, change-to-check matrix, approval-gated component/full validation and research checks.
 - [Version-controlled research directory](../research/README.md) — methodology, reusable models/scripts, conclusions and ARI/Labor workstation sync procedure.
 - [Architecture](architecture.md) — runtime boundaries, source ownership, data flow and invariants, including the read-only/physical-control boundary.
