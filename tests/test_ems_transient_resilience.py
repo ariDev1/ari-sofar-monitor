@@ -1,0 +1,1165 @@
+"""Focused synthetic regressions for transient acquisition-failure resilience.
+
+Reproduces the 2026-12-27 11:35 UTC incident where a transient serial timeout
+invalidated local-acquisition capability masks, producing a short
+``capability_unknown`` snapshot with a missing operating state.  The controller
+must degrade recoverably without writes, never interpret missing operating
+state as an inverter transition, require coherent fresh evidence from one
+acquisition generation, auto-resume only on complete matching evidence, and
+preserve terminal faults and ownership/restoration/write-budget safeguards.
+
+All fixtures are in-memory or isolated temporary state; no serial port,
+gateway, inverter, production configuration/database or service is touched.
+"""
+from __future__ import annotations
+
+from ari_sofar.ems_controller.client import ReadOutcome
+from ari_sofar.ems_controller.controller import ShadowController
+from ari_sofar.ems_controller.execution import (
+    REQUIRED_LOCAL_BLOCKS, REQUIRED_MASKS, STATE_ACTIVE,
+    STATE_COMMUNICATION_LOST, STATE_FAULT, STATE_RECOVERING,
+    STATE_RECOVERY_REQUIRED, encode_schedule,
+)
+from ari_sofar.ems_controller.snapshot_client import SnapshotReadClient
+from test_ems_autonomous_execution import (
+    FakeAutonomousGateway, FakeOwnership,
+)
+from test_ems_controller import FakeClock, ReadOnlyFakeTransport
+from test_ems_phase8_2a import (
+    _gateway_words, _new_controller, _snapshot_config,
+)
+
+INCIDENT_DEGRADED_BLOCKS = frozenset({
+    "energy_storage_mode",
+    "passive_schedule",
+    "passive_timeout_action",
+    "operating_state",
+    "fault_words_1_18",
+    "fault_words_19_30",
+    "bms_realtime",
+    "bms_alarms",
+    "bms_version",
+    "battery_current_limits",
+})
+
+
+class _IncidentSnapshotSource:
+    """Synthetic local-owner snapshot source matching the 11:35 incident."""
+
+    def __init__(self, clock, gateway):
+        self.clock = clock
+        self.gateway = gateway
+        self.sequence = 0
+        self.fetch_count = 0
+        self.degraded_blocks: set[str] = set()
+        self.block_failures: dict[str, str] = {}
+        self.request_read_calls: list[tuple[int, int]] = []
+        self.partial_fault_mask = False
+        self.on_demand_generation_offset = 0
+        self.omit_on_demand_sequence = False
+
+    def fetch_snapshot(self) -> dict:
+        self.sequence += 1
+        self.fetch_count += 1
+        now = self.clock.wall().isoformat()
+        words = _gateway_words(self.gateway)
+        blocks = {}
+        for name, address, count in (
+                REQUIRED_LOCAL_BLOCKS + REQUIRED_MASKS):
+            raw_words = [words.get(address + offset, 0)
+                         for offset in range(count)]
+            degraded = name in self.degraded_blocks
+            blocks[name] = {
+                "name": name,
+                "address": address,
+                "count": count,
+                "outcome": "capability_unknown" if degraded else "success",
+                "fresh": not degraded,
+                "raw_words": None if degraded else raw_words,
+                "error": (
+                    "Not requested: mask_reacquire_required" if degraded
+                    else None),
+                "error_category": (
+                    "capability_unknown" if degraded else None),
+                "request_started_at": None if degraded else now,
+                "response_received_at": None if degraded else now,
+                "latency_ms": None if degraded else 1.0,
+                "observed_sequence": self.sequence,
+                "max_age_s": 60.0,
+                "provenance": {"source": "local_acquisition"},
+            }
+            if not degraded and name in self.block_failures:
+                category = self.block_failures[name]
+                blocks[name].update({
+                    "outcome": category,
+                    "fresh": False,
+                    "raw_words": None,
+                    "error": f"synthetic {category}",
+                    "error_category": category,
+                    "request_started_at": None,
+                    "response_received_at": None,
+                    "latency_ms": None,
+                })
+            if self.partial_fault_mask and name == "fault_words_1_18":
+                supported = list(range(0x0405, 0x0411))
+                unsupported = list(range(0x0411, 0x0417))
+                blocks[name].update({
+                    "outcome": "unsupported_by_mask",
+                    "fresh": False,
+                    "raw_words": None,
+                    "error": "Not requested: partial mask",
+                    "error_category": "unsupported_by_mask",
+                    "capability_status": "unsupported",
+                    "capability_mask": {
+                        "partial": True,
+                        "supported_addresses": supported,
+                        "unsupported_addresses": unsupported,
+                    },
+                    "supported_addresses": supported,
+                    "unsupported_addresses": unsupported,
+                })
+        return {
+            "device_id": "inverter_home",
+            "sequence": self.sequence,
+            "generated_at": now,
+            "read_only": True,
+            "physical_write_capability": False,
+            "blocks": blocks,
+        }
+
+    def request_read(self, address, quantity, *, timeout_s=4.0,
+                     request_id=None):
+        self.request_read_calls.append((address, quantity))
+        now = self.clock.wall().isoformat()
+        words = _gateway_words(self.gateway)
+        result = {
+            "request_status": "success",
+            "raw_words": [words.get(address + offset, 0)
+                          for offset in range(quantity)],
+            "request_started_at": now,
+            "response_received_at": now,
+            "latency_ms": 1.0,
+            "provenance": {"source": "local_acquisition"},
+        }
+        if not self.omit_on_demand_sequence:
+            result["snapshot_sequence"] = (
+                self.sequence + self.on_demand_generation_offset)
+        return result
+
+    def close(self):
+        pass
+
+
+class _GenerationReadClient:
+    """Return otherwise-valid blocks tagged with controllable generations."""
+
+    def __init__(self, clock, gateway):
+        self.clock = clock
+        self.gateway = gateway
+        self.default_generation = 1
+        self.overrides: dict[int, int] = {}
+        self.omit_generation = False
+        self.calls: list[tuple[int, int]] = []
+
+    def read(self, address: int, count: int) -> ReadOutcome:
+        self.calls.append((address, count))
+        words = _gateway_words(self.gateway)
+        now = self.clock.wall().isoformat()
+        generation = self.overrides.get(address, self.default_generation)
+        return ReadOutcome(
+            True,
+            [words.get(address + offset, 0) for offset in range(count)],
+            source="local_acquisition_snapshot",
+            request_started_at=now,
+            response_received_at=now,
+            latency_ms=1.0,
+            snapshot_sequence=None if self.omit_generation else generation,
+            snapshot_generation=None if self.omit_generation else generation,
+            provenance={"source": "local_acquisition"})
+
+    def close(self):
+        pass
+
+
+def _incident_controller(tmp_path, name: str):
+    config = _snapshot_config(tmp_path, name)
+    clock = FakeClock()
+    gateway = FakeAutonomousGateway()
+    source = _IncidentSnapshotSource(clock, gateway)
+    adapter = SnapshotReadClient(
+        config.snapshot, client=source, clock=clock.monotonic,
+        wall_clock=clock.wall)
+    ownership = FakeOwnership()
+    controller = ShadowController(
+        config, client=adapter,
+        execution_reader=gateway, execution_writer=gateway,
+        execution_ownership=ownership,
+        execution_transaction_reader=gateway,
+        clock=clock.monotonic, wall_clock=clock.wall)
+    started = controller.start_ems()
+    assert started["request_status"] == "success", started
+    clock.advance(1.0)
+    baseline = controller.execution.supervise()
+    assert baseline["state"] == STATE_ACTIVE, baseline
+    return controller, gateway, source, ownership, clock
+
+
+def _original_snapshot_bytes(tmp_path, name: str) -> bytes:
+    return (tmp_path / name / "state" / "original-snapshot.json").read_bytes()
+
+
+def test_transient_mask_reacquisition_degrades_and_auto_recovers_without_writes(
+        tmp_path):
+    name = "incident-degrade"
+    controller, gateway, source, ownership, clock = _incident_controller(
+        tmp_path, name)
+    original_path = tmp_path / name / "state" / "original-snapshot.json"
+    original_bytes = original_path.read_bytes()
+    try:
+        writes_before = len(gateway.write_attempts)
+        owner_before = ownership.holder
+        write_count_before = controller.execution_status()["write_count_boot"]
+        assert writes_before == 2
+
+        source.degraded_blocks = set(INCIDENT_DEGRADED_BLOCKS)
+        clock.advance(1.0)
+        degraded = controller.execution.supervise()
+
+        assert degraded["state"] == STATE_COMMUNICATION_LOST
+        assert degraded["reason"] == "evidence_degraded"
+        assert degraded["active_regulation"] is False
+        assert degraded["regulation_confirmed"] is False
+        assert degraded["ownership"]["held"] is True
+        assert ownership.holder == owner_before
+        assert degraded["restoration_required"] is True
+        assert degraded["restoration_verified"] is False
+        assert degraded["unresolved_write"] is None
+        assert degraded["write_count_boot"] == write_count_before
+        assert len(gateway.write_attempts) == writes_before
+        assert original_path.read_bytes() == original_bytes
+        blockers = degraded["last_preflight_blockers"]
+        assert "evidence_read_failed:energy_storage_mode" in blockers
+        assert "evidence_read_failed:passive_schedule" in blockers
+        assert "evidence_read_failed:passive_timeout_action" in blockers
+        assert "evidence_read_failed:battery_current_limits" in blockers
+        assert "operating_state_missing" in blockers
+        events = [event["event"] for event in controller.events(
+            limit=200)["events"]]
+        assert "autonomous_evidence_degraded" in events
+        assert "inverter_restart_or_state_transition_detected" not in events
+        assert controller.execution_status()[
+            "optional_operation_readiness"]["ready"] is False
+
+        # A second degraded cycle remains recoverable and bounded (no write).
+        clock.advance(1.0)
+        still = controller.execution.supervise()
+        assert still["state"] == STATE_COMMUNICATION_LOST
+        assert still["reason"] == "evidence_degraded"
+        assert len(gateway.write_attempts) == writes_before
+        assert original_path.read_bytes() == original_bytes
+
+        # Complete coherent matching evidence resumes automatically, no write.
+        source.degraded_blocks.clear()
+        clock.advance(1.0)
+        recovered = controller.execution.supervise()
+        assert recovered["state"] == STATE_ACTIVE
+        assert recovered["active_regulation"] is True
+        assert recovered["regulation_confirmed"] is True
+        assert recovered["last_preflight_blockers"] == []
+        assert recovered["ownership"]["held"] is True
+        assert ownership.holder == owner_before
+        assert recovered["write_count_boot"] == write_count_before
+        assert len(gateway.write_attempts) == writes_before
+        assert original_path.read_bytes() == original_bytes
+        assert recovered["restoration_required"] is True
+        events = [event["event"] for event in controller.events(
+            limit=200)["events"]]
+        assert "autonomous_communication_recovered" in events
+    finally:
+        controller.close()
+
+
+def test_missing_operating_state_is_not_an_inverter_transition(tmp_path):
+    name = "missing-operating-state"
+    controller, gateway, source, ownership, clock = _incident_controller(
+        tmp_path, name)
+    original_path = tmp_path / name / "state" / "original-snapshot.json"
+    original_bytes = original_path.read_bytes()
+    try:
+        writes_before = len(gateway.write_attempts)
+        owner_before = ownership.holder
+        source.degraded_blocks = {"operating_state"}
+        clock.advance(1.0)
+        first = controller.execution.supervise()
+        assert first["state"] == STATE_COMMUNICATION_LOST
+        assert first["reason"] == "evidence_degraded"
+        assert first["active_regulation"] is False
+        assert first["regulation_confirmed"] is False
+        assert first["ownership"]["held"] is True
+        assert ownership.holder == owner_before
+        blockers = first["last_preflight_blockers"]
+        assert "evidence_read_failed:operating_state" in blockers
+        assert "operating_state_missing" in blockers
+        events = [event["event"] for event in controller.events(
+            limit=200)["events"]]
+        assert "inverter_restart_or_state_transition_detected" not in events
+        assert len(gateway.write_attempts) == writes_before
+
+        # The communication-recovery path must also never compare missing
+        # operating state (None) as a transition.
+        clock.advance(1.0)
+        second = controller.execution.supervise()
+        assert second["state"] == STATE_COMMUNICATION_LOST
+        assert second["reason"] == "evidence_degraded"
+        assert second["active_regulation"] is False
+        assert second["ownership"]["held"] is True
+        events = [event["event"] for event in controller.events(
+            limit=200)["events"]]
+        assert "inverter_restart_or_state_transition_detected" not in events
+        assert len(gateway.write_attempts) == writes_before
+
+        source.degraded_blocks.clear()
+        clock.advance(1.0)
+        recovered = controller.execution.supervise()
+        assert recovered["state"] == STATE_ACTIVE
+        assert recovered["active_regulation"] is True
+        assert recovered["regulation_confirmed"] is True
+        assert recovered["last_preflight_blockers"] == []
+        assert ownership.holder == owner_before
+        assert len(gateway.write_attempts) == writes_before
+        assert original_path.read_bytes() == original_bytes
+    finally:
+        controller.close()
+
+
+def test_bounded_degradation_limit_latches_fault_and_releases_ownership(
+        tmp_path):
+    name = "degradation-limit"
+    controller, gateway, source, ownership, clock = _incident_controller(
+        tmp_path, name)
+    original_path = tmp_path / name / "state" / "original-snapshot.json"
+    original_bytes = original_path.read_bytes()
+    try:
+        writes_before = len(gateway.write_attempts)
+        write_count_before = controller.execution_status()["write_count_boot"]
+        source.degraded_blocks = set(INCIDENT_DEGRADED_BLOCKS)
+        limit = controller.config.execution.communication_loss_limit
+        assert limit == 3
+        for index in range(limit):
+            clock.advance(1.0)
+            status = controller.execution.supervise()
+            if index < limit - 1:
+                assert status["state"] == STATE_COMMUNICATION_LOST
+                assert ownership.holder is not None
+            else:
+                assert status["state"] == STATE_FAULT
+                assert status["reason"] == \
+                    "evidence_degradation_limit_exceeded"
+                assert status["ownership"]["held"] is False
+                assert ownership.holder is None
+        assert status["active_regulation"] is False
+        assert status["regulation_confirmed"] is False
+        assert status["restoration_required"] is True
+        assert status["restoration_verified"] is False
+        assert status["unresolved_write"] is None
+        assert status["write_count_boot"] == write_count_before
+        assert len(gateway.write_attempts) == writes_before
+        assert original_path.read_bytes() == original_bytes
+        events = [event["event"] for event in controller.events(
+            limit=200)["events"]]
+        assert "autonomous_degradation_limit_exceeded" in events
+        assert "inverter_restart_or_state_transition_detected" not in events
+
+        # Terminal degradation-limit fault never auto-recovers or writes.
+        source.degraded_blocks.clear()
+        clock.advance(1.0)
+        again = controller.execution.supervise()
+        assert again["state"] == STATE_FAULT
+        assert again["active_regulation"] is False
+        assert again["ownership"]["held"] is False
+        assert len(gateway.write_attempts) == writes_before
+        assert original_path.read_bytes() == original_bytes
+    finally:
+        controller.close()
+
+
+def test_preflight_rejects_evidence_mixed_across_acquisition_generations(
+        tmp_path):
+    name = "incoherent-generations"
+    config = _snapshot_config(tmp_path, name)
+    clock = FakeClock()
+    gateway = FakeAutonomousGateway()
+    reader = _GenerationReadClient(clock, gateway)
+    controller, gateway, ownership, _ = _new_controller(
+        config, gateway=gateway, clock=clock, readiness_reader=reader)
+    try:
+        started = controller.start_ems()
+        assert started["request_status"] == "success", started
+        writes_before = len(gateway.write_attempts)
+        owner_before = ownership.holder
+
+        # All individual blocks are fresh/valid, but one block belongs to an
+        # older/acquisition generation than the others: fail closed as
+        # recoverable degradation, never ACTIVE and never a transition.
+        reader.default_generation = 7
+        reader.overrides = {0x1110: 6}
+        mixed = controller.execution.supervise()
+        assert mixed["state"] == STATE_COMMUNICATION_LOST
+        assert mixed["reason"] == "evidence_degraded"
+        assert mixed["active_regulation"] is False
+        assert mixed["regulation_confirmed"] is False
+        assert mixed["ownership"]["held"] is True
+        assert ownership.holder == owner_before
+        assert "evidence_generation_incoherent" in \
+            mixed["last_preflight_blockers"]
+        assert len(gateway.write_attempts) == writes_before
+        events = [event["event"] for event in controller.events(
+            limit=200)["events"]]
+        assert "inverter_restart_or_state_transition_detected" not in events
+
+        # One coherent generation completes the auto-recovery without write.
+        reader.overrides = {}
+        reader.default_generation = 8
+        recovered = controller.execution.supervise()
+        assert recovered["state"] == STATE_ACTIVE
+        assert recovered["active_regulation"] is True
+        assert recovered["regulation_confirmed"] is True
+        assert recovered["last_preflight_blockers"] == []
+        assert ownership.holder == owner_before
+        assert len(gateway.write_attempts) == writes_before
+    finally:
+        controller.close()
+
+
+def test_unknown_generation_local_acquisition_evidence_fails_closed(
+        tmp_path):
+    name = "unknown-generations"
+    config = _snapshot_config(tmp_path, name)
+    clock = FakeClock()
+    gateway = FakeAutonomousGateway()
+    reader = _GenerationReadClient(clock, gateway)
+    controller, gateway, ownership, _ = _new_controller(
+        config, gateway=gateway, clock=clock, readiness_reader=reader)
+    try:
+        started = controller.start_ems()
+        assert started["request_status"] == "success", started
+        writes_before = len(gateway.write_attempts)
+        owner_before = ownership.holder
+        reader.omit_generation = True
+        degraded = controller.execution.supervise()
+        assert degraded["state"] == STATE_COMMUNICATION_LOST
+        assert degraded["reason"] == "evidence_degraded"
+        assert degraded["active_regulation"] is False
+        assert degraded["regulation_confirmed"] is False
+        assert degraded["ownership"]["held"] is True
+        assert ownership.holder == owner_before
+        assert "evidence_generation_incoherent" in \
+            degraded["last_preflight_blockers"]
+        assert len(gateway.write_attempts) == writes_before
+
+        reader.omit_generation = False
+        reader.default_generation = 2
+        recovered = controller.execution.supervise()
+        assert recovered["state"] == STATE_ACTIVE
+        assert recovered["active_regulation"] is True
+        assert recovered["last_preflight_blockers"] == []
+        assert len(gateway.write_attempts) == writes_before
+    finally:
+        controller.close()
+
+
+def test_snapshot_reader_rejects_missing_or_boolean_sequence(tmp_path):
+    name = "bad-snapshot-sequence"
+    config = _snapshot_config(tmp_path, name)
+    clock = FakeClock()
+    gateway = FakeAutonomousGateway()
+    source = _IncidentSnapshotSource(clock, gateway)
+    adapter = SnapshotReadClient(
+        config.snapshot, client=source, clock=clock.monotonic,
+        wall_clock=clock.wall)
+    original_fetch = source.fetch_snapshot
+
+    def bad_fetch(value):
+        def fetch():
+            snapshot = original_fetch()
+            snapshot["sequence"] = value
+            return snapshot
+        return fetch
+
+    try:
+        for value in (None, True, "1"):
+            source.fetch_snapshot = bad_fetch(value)
+            adapter._fetched_mono = None
+            outcome = adapter.read(0x1110, 1)
+            assert outcome.ok is False
+            assert outcome.category == "snapshot_invalid_response"
+    finally:
+        adapter.close()
+
+
+def test_off_grid_transition_with_communication_failure_stays_recoverable(
+        tmp_path):
+    name = "offgrid-comm"
+    controller, gateway, source, ownership, clock = _incident_controller(
+        tmp_path, name)
+    try:
+        writes_before = len(gateway.write_attempts)
+        owner_before = ownership.holder
+        gateway.blocks[0x0404] = [1]
+        source.block_failures = {"energy_storage_mode": "timeout"}
+        clock.advance(1.0)
+        transition = controller.execution.supervise()
+        assert transition["state"] == STATE_RECOVERING
+        assert transition["active_regulation"] is False
+        assert transition["ownership"]["held"] is True
+        assert ownership.holder == owner_before
+        assert len(gateway.write_attempts) == writes_before
+        events = [event["event"] for event in controller.events(
+            limit=200)["events"]]
+        assert "inverter_restart_or_state_transition_detected" in events
+
+        # Communication failure persisting during the off-grid transition is
+        # bounded recovering degradation, not terminal FAULT.
+        clock.advance(1.0)
+        still = controller.execution.supervise()
+        assert still["state"] == STATE_RECOVERING
+        assert still["reason"] in (
+            "recovery_communication_lost", "recovery_preflight_blocked")
+        assert still["ownership"]["held"] is True
+        assert len(gateway.write_attempts) == writes_before
+
+        # Complete evidence on-grid and matching resumes without writes.
+        source.block_failures = {}
+        gateway.blocks[0x0404] = [2]
+        clock.advance(1.0)
+        recovered = controller.execution.supervise()
+        assert recovered["state"] == STATE_ACTIVE
+        assert recovered["active_regulation"] is True
+        assert recovered["last_preflight_blockers"] == []
+        assert len(gateway.write_attempts) == writes_before
+    finally:
+        controller.close()
+
+
+def test_off_grid_with_confirmed_safety_failure_is_terminal(tmp_path):
+    name = "offgrid-safety"
+    controller, gateway, source, ownership, clock = _incident_controller(
+        tmp_path, name)
+    try:
+        writes_before = len(gateway.write_attempts)
+        gateway.blocks[0x0404] = [1]
+        gateway.blocks[0x900E] = [70, 4000, 0, 70, 70, 99, 1, 0]
+        clock.advance(1.0)
+        faulted = controller.execution.supervise()
+        assert faulted["state"] == STATE_FAULT
+        assert faulted["reason"] == "supervision_preflight_blocked"
+        assert faulted["ownership"]["held"] is False
+        assert ownership.holder is None
+        blockers = faulted["last_preflight_blockers"]
+        assert "inverter_not_on_grid_operating_state_2" in blockers
+        assert "bms_protection_active" in blockers
+        assert len(gateway.write_attempts) == writes_before
+    finally:
+        controller.close()
+
+
+def test_comm_failure_with_terminal_blocker_faults_in_recovery_paths(
+        tmp_path):
+    # Communication-recovery path.
+    name = "comm-recovery-terminal"
+    controller, gateway, source, ownership, clock = _incident_controller(
+        tmp_path, name)
+    try:
+        writes_before = len(gateway.write_attempts)
+        source.degraded_blocks = {"operating_state"}
+        clock.advance(1.0)
+        assert controller.execution.supervise()["state"] == \
+            STATE_COMMUNICATION_LOST
+        source.degraded_blocks.clear()
+        source.block_failures = {"energy_storage_mode": "timeout"}
+        gateway.blocks[0x900E] = [70, 4000, 0, 70, 70, 99, 1, 0]
+        clock.advance(1.0)
+        faulted = controller.execution.supervise()
+        assert faulted["state"] == STATE_FAULT
+        assert faulted["reason"] == "communication_recovery_preflight_blocked"
+        assert faulted["ownership"]["held"] is False
+        assert ownership.holder is None
+        assert "bms_protection_active" in \
+            faulted["last_preflight_blockers"]
+        assert len(gateway.write_attempts) == writes_before
+    finally:
+        controller.close()
+
+    # Controller-restart recovery path.
+    name2 = "restart-recovery-terminal"
+    controller2, gateway2, source2, ownership2, clock2 = _incident_controller(
+        tmp_path, name2)
+    config = controller2.config
+    writes_before2 = len(gateway2.write_attempts)
+    try:
+        controller2.close()
+        source2.block_failures = {"energy_storage_mode": "timeout"}
+        gateway2.blocks[0x900E] = [70, 4000, 0, 70, 70, 99, 1, 0]
+        restarted = ShadowController(
+            config, client=SnapshotReadClient(
+                config.snapshot, client=source2, clock=clock2.monotonic,
+                wall_clock=clock2.wall),
+            execution_reader=gateway2, execution_writer=gateway2,
+            execution_ownership=FakeOwnership(),
+            execution_transaction_reader=gateway2,
+            clock=clock2.monotonic, wall_clock=clock2.wall)
+        try:
+            clock2.advance(1.0)
+            faulted2 = restarted.execution.supervise()
+            assert faulted2["state"] == STATE_FAULT
+            assert faulted2["reason"] == "recovery_preflight_blocked"
+            assert faulted2["ownership"]["held"] is False
+            assert "bms_protection_active" in \
+                faulted2["last_preflight_blockers"]
+            assert len(gateway2.write_attempts) == writes_before2
+        finally:
+            restarted.close()
+    finally:
+        try:
+            controller2.close()
+        except Exception:
+            pass
+
+
+def test_configured_current_limit_classification_checks_value_validity(
+        tmp_path):
+    controller, _gateway, _source, _ownership, _clock = _incident_controller(
+        tmp_path, "configured-current-limit")
+    try:
+        execution = controller.execution
+        blockers = ["battery_current_limit_missing_or_stale"]
+        assert execution._is_transient_evidence_degradation({
+            "protection": {
+                "battery_configured_charge_current_limit_a": 5.0,
+                "battery_charge_current_limit_a": None,
+            }}, blockers) is True
+        assert execution._is_transient_evidence_degradation({
+            "protection": {
+                "battery_configured_charge_current_limit_a": 5.0,
+                "battery_charge_current_limit_a": 0.0,
+            }}, blockers) is False
+        assert execution._is_transient_evidence_degradation({
+            "protection": {
+                "battery_configured_charge_current_limit_a": 0.0,
+                "battery_charge_current_limit_a": 2.66,
+            }}, blockers) is False
+    finally:
+        controller.close()
+
+
+def test_snapshot_reader_stable_session_pins_one_generation(tmp_path):
+    name = "stable-session"
+    config = _snapshot_config(tmp_path, name)
+    clock = FakeClock()
+    gateway = FakeAutonomousGateway()
+    source = _IncidentSnapshotSource(clock, gateway)
+    adapter = SnapshotReadClient(
+        config.snapshot, client=source, clock=clock.monotonic,
+        wall_clock=clock.wall)
+    try:
+        first = adapter.read(0x1110, 1)
+        assert first.ok is True
+        generation = first.snapshot_generation
+        assert generation == source.sequence
+        with adapter.stable_snapshot():
+            clock.advance(10.0)
+            source.sequence += 100
+            pinned_a = adapter.read(0x1110, 1)
+            pinned_b = adapter.read(0x1187, 6)
+            assert pinned_a.ok is True and pinned_b.ok is True
+            assert pinned_a.snapshot_generation == generation
+            assert pinned_b.snapshot_generation == generation
+        clock.advance(10.0)
+        next_generation = adapter.read(0x1110, 1)
+        assert next_generation.ok is True
+        assert next_generation.snapshot_generation != generation
+    finally:
+        adapter.close()
+
+
+def test_partial_on_demand_generation_mismatch_is_not_accepted(
+        tmp_path):
+    name = "on-demand-generation"
+    config = _snapshot_config(tmp_path, name)
+    clock = FakeClock()
+    gateway = FakeAutonomousGateway()
+    # ARI-like partial fault-word mask: 0x0405/12 supported, 0x0411..0x0416
+    # absent.  Preflight must use the supported on-demand run only.
+    gateway.blocks[0x0400] = [16383, 65473, 1409, 65535]
+    source = _IncidentSnapshotSource(clock, gateway)
+    source.partial_fault_mask = True
+    adapter = SnapshotReadClient(
+        config.snapshot, client=source, clock=clock.monotonic,
+        wall_clock=clock.wall)
+    ownership = FakeOwnership()
+    controller = ShadowController(
+        config, client=adapter,
+        execution_reader=gateway, execution_writer=gateway,
+        execution_ownership=ownership,
+        execution_transaction_reader=gateway,
+        clock=clock.monotonic, wall_clock=clock.wall)
+    try:
+        started = controller.start_ems()
+        assert started["request_status"] == "success", started
+        clock.advance(1.0)
+        baseline = controller.execution.supervise()
+        assert baseline["state"] == STATE_ACTIVE, baseline
+        assert (0x0405, 12) in source.request_read_calls
+        writes_before = len(gateway.write_attempts)
+        owner_before = ownership.holder
+
+        # The on-demand response comes from the next acquisition generation
+        # than the pinned snapshot/masks: reject as incoherent degradation.
+        source.on_demand_generation_offset = 1
+        clock.advance(1.0)
+        mixed = controller.execution.supervise()
+        assert mixed["state"] == STATE_COMMUNICATION_LOST
+        assert mixed["reason"] == "evidence_degraded"
+        assert mixed["active_regulation"] is False
+        assert mixed["regulation_confirmed"] is False
+        assert mixed["ownership"]["held"] is True
+        assert ownership.holder == owner_before
+        assert "evidence_generation_incoherent" in \
+            mixed["last_preflight_blockers"]
+        assert len(gateway.write_attempts) == writes_before
+        events = [event["event"] for event in controller.events(
+            limit=200)["events"]]
+        assert "inverter_restart_or_state_transition_detected" not in events
+
+        source.on_demand_generation_offset = 0
+        clock.advance(1.0)
+        recovered = controller.execution.supervise()
+        assert recovered["state"] == STATE_ACTIVE
+        assert recovered["active_regulation"] is True
+        assert recovered["regulation_confirmed"] is True
+        assert recovered["last_preflight_blockers"] == []
+        assert len(gateway.write_attempts) == writes_before
+
+        # A successful on-demand response without any generation identifier
+        # must not be aliased to the pinned snapshot generation.
+        source.omit_on_demand_sequence = True
+        clock.advance(1.0)
+        missing_generation = controller.execution.supervise()
+        assert missing_generation["state"] == STATE_COMMUNICATION_LOST
+        assert missing_generation["reason"] == "evidence_degraded"
+        assert "evidence_generation_incoherent" in \
+            missing_generation["last_preflight_blockers"]
+        assert missing_generation["ownership"]["held"] is True
+        assert missing_generation["active_regulation"] is False
+        assert len(gateway.write_attempts) == writes_before
+
+        source.omit_on_demand_sequence = False
+        clock.advance(1.0)
+        recovered = controller.execution.supervise()
+        assert recovered["state"] == STATE_ACTIVE
+        assert recovered["active_regulation"] is True
+        assert len(gateway.write_attempts) == writes_before
+    finally:
+        controller.close()
+
+
+def test_genuine_safety_and_configuration_failures_remain_terminal_faults(
+        tmp_path):
+    # Confirmed BMS protection failure must latch terminal FAULT, not
+    # recoverable degradation, and release ownership without writes.
+    name = "bms-safety"
+    controller, gateway, source, ownership, clock = _incident_controller(
+        tmp_path, name)
+    original_path = tmp_path / name / "state" / "original-snapshot.json"
+    original_bytes = original_path.read_bytes()
+    try:
+        writes_before = len(gateway.write_attempts)
+        gateway.blocks[0x900E] = [70, 4000, 0, 70, 70, 99, 1, 0]
+        clock.advance(1.0)
+        faulted = controller.execution.supervise()
+        assert faulted["state"] == STATE_FAULT
+        assert faulted["reason"] == "supervision_preflight_blocked"
+        assert faulted["active_regulation"] is False
+        assert faulted["regulation_confirmed"] is False
+        assert faulted["ownership"]["held"] is False
+        assert ownership.holder is None
+        assert "bms_protection_active" in \
+            faulted["last_preflight_blockers"]
+        assert len(gateway.write_attempts) == writes_before
+        assert original_path.read_bytes() == original_bytes
+        assert faulted["restoration_required"] is True
+        events = [event["event"] for event in controller.events(
+            limit=200)["events"]]
+        assert "autonomous_supervision_blocked" in events
+        assert "autonomous_evidence_degraded" not in events
+    finally:
+        controller.close()
+
+    # Confirmed timeout/action configuration mismatch also stays terminal.
+    name2 = "timeout-config"
+    controller2, gateway2, source2, ownership2, clock2 = _incident_controller(
+        tmp_path, name2)
+    try:
+        writes_before = len(gateway2.write_attempts)
+        gateway2.blocks[0x1184] = [1, 0]
+        clock2.advance(1.0)
+        faulted = controller2.execution.supervise()
+        assert faulted["state"] == STATE_FAULT
+        assert faulted["reason"] == "supervision_preflight_blocked"
+        assert faulted["active_regulation"] is False
+        assert faulted["ownership"]["held"] is False
+        assert ownership2.holder is None
+        assert "timeout_action_precondition" in \
+            faulted["last_preflight_blockers"]
+        assert len(gateway2.write_attempts) == writes_before
+    finally:
+        controller2.close()
+
+    # A confirmed zero dynamic charge-current limit is a genuine safety
+    # protection condition, not "missing" evidence; it must fail closed
+    # immediately instead of entering recoverable degradation.
+    name3 = "zero-current-limit"
+    controller3, gateway3, source3, ownership3, clock3 = _incident_controller(
+        tmp_path, name3)
+    try:
+        writes_before = len(gateway3.write_attempts)
+        gateway3.blocks[0x0644] = [0, 1333]
+        clock3.advance(1.0)
+        faulted = controller3.execution.supervise()
+        assert faulted["state"] == STATE_FAULT
+        assert faulted["reason"] == "supervision_preflight_blocked"
+        assert faulted["active_regulation"] is False
+        assert faulted["ownership"]["held"] is False
+        assert ownership3.holder is None
+        assert "battery_current_limit_missing_or_stale" in \
+            faulted["last_preflight_blockers"]
+        assert len(gateway3.write_attempts) == writes_before
+    finally:
+        controller3.close()
+
+    # Snapshot permission/configuration refusal is not transient evidence.
+    name4 = "permission-refusal"
+    controller4, gateway4, source4, ownership4, clock4 = _incident_controller(
+        tmp_path, name4)
+    try:
+        writes_before = len(gateway4.write_attempts)
+        source4.block_failures = {"energy_storage_mode": "permission_error"}
+        clock4.advance(1.0)
+        faulted = controller4.execution.supervise()
+        assert faulted["state"] == STATE_FAULT
+        assert faulted["reason"] == "supervision_preflight_blocked"
+        assert faulted["active_regulation"] is False
+        assert faulted["ownership"]["held"] is False
+        assert ownership4.holder is None
+        assert "evidence_read_failed:energy_storage_mode" in \
+            faulted["last_preflight_blockers"]
+        assert len(gateway4.write_attempts) == writes_before
+    finally:
+        controller4.close()
+
+
+def test_mixed_generation_blocks_restoration_failure_and_reconciliation(
+        tmp_path):
+    # Stop & Restore must not classify incoherent evidence as a durable
+    # timeout/action restoration failure.
+    config = _snapshot_config(tmp_path, "mixed-stop-restore")
+    clock = FakeClock()
+    gateway = FakeAutonomousGateway()
+    reader = _GenerationReadClient(clock, gateway)
+    controller, gateway, ownership, _ = _new_controller(
+        config, gateway=gateway, clock=clock, readiness_reader=reader)
+    try:
+        started = controller.start_ems()
+        assert started["request_status"] == "success", started
+        writes_before = len(gateway.write_attempts)
+        original_path = tmp_path / "mixed-stop-restore" / "state" / \
+            "original-snapshot.json"
+        original_bytes = original_path.read_bytes()
+        gateway.blocks[0x1184] = [1, 0]
+        reader.default_generation = 7
+        reader.overrides = {0x1110: 6}
+        failed = controller.stop_and_restore_ems()
+        assert failed["request_status"] == "failure"
+        assert failed["error_category"] == "restoration_preflight_blocked"
+        status = controller.execution_status()
+        assert status["restoration_failed"] is False
+        assert status["restoration_failure"] is None
+        assert status["restoration_required"] is True
+        assert status["restoration_verified"] is False
+        assert len(gateway.write_attempts) == writes_before
+        assert original_path.read_bytes() == original_bytes
+    finally:
+        controller.close()
+
+    # Read-only reconciliation must not clear a restoration failure obligation
+    # from mixed-generation evidence even when all field values match.
+    config2 = _snapshot_config(tmp_path, "mixed-reconcile")
+    clock2 = FakeClock()
+    gateway2 = FakeAutonomousGateway()
+    gateway2.blocks[0x1110] = [3]
+    gateway2.blocks[0x1187] = encode_schedule(
+        {"gdes_w": 0, "blo_w": 100, "bup_w": 400})
+    reader2 = _GenerationReadClient(clock2, gateway2)
+    controller2, gateway2, ownership2, _ = _new_controller(
+        config2, gateway=gateway2, clock=clock2, readiness_reader=reader2)
+    try:
+        started = controller2.start_ems()
+        assert started["request_status"] == "success", started
+        writes_before = len(gateway2.write_attempts)
+        execution = controller2.execution
+        execution._state["state"] = STATE_RECOVERY_REQUIRED
+        execution._state["restoration_failed"] = True
+        execution._state["restoration_failure"] = {
+            "category": "synthetic_restoration_failure",
+            "message": "synthetic",
+            "recorded_at": "2026-12-27T00:00:00+00:00",
+            "no_automatic_retry": True,
+        }
+        execution._state["last_preflight_blockers"] = [
+            "restoration_failed"]
+        assert execution._persist() is True
+        reader2.default_generation = 7
+        reader2.overrides = {0x1110: 6}
+        failed = controller2.reconcile_ems({"confirm": True})
+        assert failed["request_status"] == "failure"
+        assert failed["error_category"] == "reconciliation_read_failed"
+        status = controller2.execution_status()
+        assert status["state"] == STATE_RECOVERY_REQUIRED
+        assert status["restoration_failed"] is True
+        assert status["restoration_required"] is True
+        assert status["restoration_verified"] is False
+        assert len(gateway2.write_attempts) == writes_before
+    finally:
+        controller2.close()
+
+
+def test_communication_error_does_not_mask_confirmed_safety_or_config_fault(
+        tmp_path):
+    name = "comm-plus-safety"
+    controller, gateway, source, ownership, clock = _incident_controller(
+        tmp_path, name)
+    try:
+        writes_before = len(gateway.write_attempts)
+        gateway.blocks[0x900E] = [70, 4000, 0, 70, 70, 99, 1, 0]
+        source.block_failures = {"energy_storage_mode": "timeout"}
+        clock.advance(1.0)
+        faulted = controller.execution.supervise()
+        assert faulted["state"] == STATE_FAULT
+        assert faulted["reason"] == "supervision_preflight_blocked"
+        assert faulted["active_regulation"] is False
+        assert faulted["ownership"]["held"] is False
+        assert ownership.holder is None
+        blockers = faulted["last_preflight_blockers"]
+        assert "communication_unavailable:energy_storage_mode" in blockers
+        assert "bms_protection_active" in blockers
+        assert len(gateway.write_attempts) == writes_before
+        events = [event["event"] for event in controller.events(
+            limit=200)["events"]]
+        assert "autonomous_supervision_blocked" in events
+        assert "autonomous_evidence_degraded" not in events
+    finally:
+        controller.close()
+
+
+def test_explicit_capability_and_contract_errors_remain_terminal(tmp_path):
+    for case, category in (
+            ("unsupported-mask", "unsupported_by_mask"),
+            ("missing-block", "snapshot_block_missing")):
+        name = f"terminal-{case}"
+        controller, gateway, source, ownership, clock = _incident_controller(
+            tmp_path, name)
+        try:
+            writes_before = len(gateway.write_attempts)
+            source.block_failures = {
+                "energy_storage_mode": category,
+            }
+            clock.advance(1.0)
+            faulted = controller.execution.supervise()
+            assert faulted["state"] == STATE_FAULT, (case, faulted)
+            assert faulted["reason"] == "supervision_preflight_blocked"
+            assert faulted["active_regulation"] is False
+            assert faulted["ownership"]["held"] is False
+            assert ownership.holder is None
+            assert "evidence_read_failed:energy_storage_mode" in \
+                faulted["last_preflight_blockers"]
+            assert len(gateway.write_attempts) == writes_before
+        finally:
+            controller.close()
+
+
+def test_mask_block_reacquisition_degrades_and_recovers(tmp_path):
+    name = "mask-block-degraded"
+    controller, gateway, source, ownership, clock = _incident_controller(
+        tmp_path, name)
+    try:
+        writes_before = len(gateway.write_attempts)
+        owner_before = ownership.holder
+        source.degraded_blocks = set(
+            name for name, _address, _count in REQUIRED_MASKS)
+        clock.advance(1.0)
+        degraded = controller.execution.supervise()
+        assert degraded["state"] == STATE_COMMUNICATION_LOST
+        assert degraded["reason"] == "evidence_degraded"
+        assert degraded["active_regulation"] is False
+        assert degraded["regulation_confirmed"] is False
+        assert degraded["ownership"]["held"] is True
+        assert ownership.holder == owner_before
+        assert any(item.startswith("mask_unavailable:")
+                   for item in degraded["last_preflight_blockers"])
+        assert len(gateway.write_attempts) == writes_before
+
+        source.degraded_blocks.clear()
+        clock.advance(1.0)
+        recovered = controller.execution.supervise()
+        assert recovered["state"] == STATE_ACTIVE
+        assert recovered["active_regulation"] is True
+        assert recovered["regulation_confirmed"] is True
+        assert recovered["last_preflight_blockers"] == []
+        assert ownership.holder == owner_before
+        assert len(gateway.write_attempts) == writes_before
+    finally:
+        controller.close()
+
+
+def test_multi_run_failure_categories_keep_terminal_precedence(tmp_path):
+    controller, _gateway, _source, _ownership, _clock = _incident_controller(
+        tmp_path, "multi-run-categories")
+    try:
+        execution = controller.execution
+        snapshot = {
+            "read_failure_categories": {
+                "fault_words_1_18": [
+                    "capability_unknown", "snapshot_invalid_response"]},
+            "fault_coverage": {
+                "mask_evidence": {"supported_fault_words": 24},
+                "supported_fault_word_count": 24,
+                "read_supported_fault_word_count": 0,
+            },
+            "protection": {},
+        }
+        assert execution._is_transient_evidence_degradation(
+            snapshot, ["evidence_read_failed:fault_words_1_18"]) is False
+        snapshot["read_failure_categories"]["fault_words_1_18"] = [
+            "capability_unknown"]
+        assert execution._is_transient_evidence_degradation(
+            snapshot, ["evidence_read_failed:fault_words_1_18"]) is True
+    finally:
+        controller.close()
+
+
+def test_recovery_state_degradation_exhaustion_latches_terminal_fault(
+        tmp_path):
+    name = "recovery-limit"
+    controller, gateway, source, ownership, clock = _incident_controller(
+        tmp_path, name)
+    original_path = tmp_path / name / "state" / "original-snapshot.json"
+    original_bytes = original_path.read_bytes()
+    config = controller.config
+    writes_before = len(gateway.write_attempts)
+    write_count_before = controller.execution_status()["write_count_boot"]
+    try:
+        controller.close()
+        source.degraded_blocks = set(INCIDENT_DEGRADED_BLOCKS)
+        ownership2 = FakeOwnership()
+        restarted = ShadowController(
+            config, client=SnapshotReadClient(
+                config.snapshot, client=source, clock=clock.monotonic,
+                wall_clock=clock.wall),
+            execution_reader=gateway, execution_writer=gateway,
+            execution_ownership=ownership2,
+            execution_transaction_reader=gateway,
+            clock=clock.monotonic, wall_clock=clock.wall)
+        try:
+            limit = restarted.config.execution.communication_loss_limit
+            for index in range(limit):
+                clock.advance(1.0)
+                status = restarted.execution.supervise()
+                if index < limit - 1:
+                    assert status["state"] == STATE_RECOVERING
+                    assert status["reason"] == "recovery_evidence_degraded"
+                    assert status["ownership"]["held"] is True
+                    assert ownership2.holder is not None
+                else:
+                    assert status["state"] == STATE_FAULT
+                    assert status["reason"] == \
+                        "recovery_evidence_limit_exceeded"
+                    assert status["ownership"]["held"] is False
+                    assert ownership2.holder is None
+            assert status["active_regulation"] is False
+            assert status["regulation_confirmed"] is False
+            assert status["write_count_boot"] == write_count_before
+            assert len(gateway.write_attempts) == writes_before
+            assert original_path.read_bytes() == original_bytes
+            assert status["restoration_required"] is True
+
+            source.degraded_blocks.clear()
+            clock.advance(1.0)
+            again = restarted.execution.supervise()
+            assert again["state"] == STATE_FAULT
+            assert len(gateway.write_attempts) == writes_before
+        finally:
+            restarted.close()
+    finally:
+        try:
+            controller.close()
+        except Exception:
+            pass
+
+
+def test_restart_recovery_transient_evidence_degrades_then_auto_recovers_no_write(
+        tmp_path):
+    name = "restart-degraded"
+    controller, gateway, source, ownership, clock = _incident_controller(
+        tmp_path, name)
+    original_path = tmp_path / name / "state" / "original-snapshot.json"
+    original_bytes = original_path.read_bytes()
+    config = controller.config
+    writes_before = len(gateway.write_attempts)
+    write_count_before = controller.execution_status()["write_count_boot"]
+    try:
+        controller.close()
+        source.degraded_blocks = set(INCIDENT_DEGRADED_BLOCKS)
+        ownership2 = FakeOwnership()
+        restarted = ShadowController(
+            config, client=SnapshotReadClient(
+                config.snapshot, client=source, clock=clock.monotonic,
+                wall_clock=clock.wall),
+            execution_reader=gateway, execution_writer=gateway,
+            execution_ownership=ownership2,
+            execution_transaction_reader=gateway,
+            clock=clock.monotonic, wall_clock=clock.wall)
+        try:
+            assert restarted.execution_status()["state"] == STATE_RECOVERING
+            clock.advance(1.0)
+            degraded = restarted.execution.supervise()
+            assert degraded["state"] == STATE_RECOVERING
+            assert degraded["reason"] == "recovery_evidence_degraded"
+            assert degraded["active_regulation"] is False
+            assert degraded["regulation_confirmed"] is False
+            assert degraded["ownership"]["held"] is True
+            assert ownership2.holder is not None
+            assert degraded["write_count_boot"] == write_count_before
+            assert len(gateway.write_attempts) == writes_before
+            assert original_path.read_bytes() == original_bytes
+            assert degraded["restoration_required"] is True
+
+            source.degraded_blocks.clear()
+            clock.advance(1.0)
+            recovered = restarted.execution.supervise()
+            assert recovered["state"] == STATE_ACTIVE
+            assert recovered["active_regulation"] is True
+            assert recovered["regulation_confirmed"] is True
+            assert recovered["last_preflight_blockers"] == []
+            assert recovered["ownership"]["held"] is True
+            assert ownership2.holder is not None
+            assert recovered["write_count_boot"] == write_count_before
+            assert len(gateway.write_attempts) == writes_before
+            assert original_path.read_bytes() == original_bytes
+            assert recovered["restoration_required"] is True
+        finally:
+            restarted.close()
+    finally:
+        try:
+            controller.close()
+        except Exception:
+            pass

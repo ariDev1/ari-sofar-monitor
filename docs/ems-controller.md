@@ -112,7 +112,27 @@ and inconsistent reported-age evidence fails closed for ordinary snapshot
 blocks, partial-mask on-demand fallback and direct on-demand reads. Downstream
 execution preflight/supervision independently revalidates the timestamp
 against its own clock and emits `invalid_evidence:<block>` or
-`stale_evidence:<block>` blockers without transmitting writes. Consumers must
+`stale_evidence:<block>` blockers without transmitting writes.
+
+Temporary mask reacquisition and missing/stale communication evidence (for
+example a local-owner snapshot with `capability_unknown` blocks during
+conservative mask revalidation or a short serial timeout/quarantine) are
+treated as **bounded recoverable degradation**, not an inverter transition or
+an immediate terminal fault. A preflight evaluation pins one coherent
+acquisition generation for all mask/block/on-demand reads and rejects mixed
+generations with `evidence_generation_incoherent`. Missing operating state is
+never compared as an inverter state transition. During degradation the
+controller enters `communication_lost` with writes suspended and
+`active_regulation=false`/`regulation_confirmed=false`, retains ownership,
+restoration obligations and write counters, and retries with the existing
+bounded `communication_loss_limit`. It returns automatically to
+`active_regulation` only after complete, coherent, fresh, validated evidence
+matches the desired profile; confirmed safety failures, explicit
+configuration mismatches (for example nonzero timeout/action) and exhausted
+recovery limits remain terminal `fault` states and release ownership. During
+recovery, transient evidence degradation stays in bounded `recovering` and
+resumes the existing change-only recovery only after coherent preflight
+succeeds. Consumers must
 gate controls on `status_publication.fresh` and on live action validation; `Stop & Restore` remains the explicit emergency
 restoration path even when the displayed status is stale because the
 controller revalidates authorization, ownership and the captured restoration

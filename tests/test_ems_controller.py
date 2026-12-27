@@ -697,7 +697,8 @@ class FakeSnapshotEvidenceClient:
                 False, None, "snapshot_unavailable",
                 "synthetic local snapshot unavailable",
                 retryable_communication_error=True,
-                source="local_acquisition_snapshot")
+                source="local_acquisition_snapshot",
+                snapshot_generation=1)
         response_at = (self.clock.wall() - timedelta(seconds=self.age_s)).isoformat()
         return ReadOutcome(
             True, [DEFAULT_WORDS.get(address + offset, 0)
@@ -706,6 +707,7 @@ class FakeSnapshotEvidenceClient:
             request_started_at=response_at,
             response_received_at=response_at,
             latency_ms=40.0, snapshot_sequence=1, age_s=self.age_s,
+            snapshot_generation=1,
             provenance={"source": "local_acquisition",
                         "device_id": "inverter_home"})
 

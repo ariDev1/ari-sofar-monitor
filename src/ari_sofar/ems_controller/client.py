@@ -40,6 +40,11 @@ class ReadOutcome:
     snapshot_sequence: int | None = None
     age_s: float | None = None
     provenance: dict[str, Any] | None = None
+    # Coherent snapshot generation from which this evidence was read.  The
+    # historical snapshot_sequence field names the block acquisition sequence;
+    # execution preflight uses snapshot_generation to reject evidence mixed
+    # across local-acquisition cycles.
+    snapshot_generation: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         result: dict[str, Any] = {
@@ -61,6 +66,8 @@ class ReadOutcome:
             result["latency_ms"] = self.latency_ms
         if self.snapshot_sequence is not None:
             result["snapshot_sequence"] = self.snapshot_sequence
+        if self.snapshot_generation is not None:
+            result["snapshot_generation"] = self.snapshot_generation
         if self.age_s is not None:
             result["age_s"] = self.age_s
         if self.provenance is not None:

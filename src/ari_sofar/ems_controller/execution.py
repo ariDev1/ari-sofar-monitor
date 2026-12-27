@@ -184,6 +184,49 @@ REQUIRED_MASKS = (
     ("remote_control_mask", 0x1100, 4),
     ("remote3_mask", 0x1180, 4),
 )
+# Blockers that describe temporarily unavailable evidence rather than a
+# confirmed unsafe inverter state or configuration mismatch.  They enter a
+# bounded recoverable degradation path (no writes, ownership retained) and
+# only become terminal after communication_loss_limit consecutive failures.
+_TRANSIENT_EVIDENCE_BLOCKER_PREFIXES = (
+    "communication_unavailable:",
+    "evidence_read_failed:",
+    "mask_unavailable:",
+    "fault_coverage_mask_unavailable:",
+    "stale_evidence:",
+)
+_TRANSIENT_EVIDENCE_CATEGORIES = frozenset({
+    "capability_unknown",
+    "communication_error",
+    "connection_error",
+    "connection_lost",
+    "gateway_busy",
+    "gateway_timeout",
+    "gateway_unavailable",
+    "mask_not_acquired",
+    "mask_unacquired",
+    "network_timeout",
+    "not_acquired",
+    "on_demand_failed",
+    "on_demand_timeout",
+    "snapshot_block_failed",
+    "snapshot_stale",
+    "snapshot_unavailable",
+    "timeout",
+})
+_TRANSIENT_EVIDENCE_BLOCKERS = frozenset({
+    "battery_limit_voltage_unavailable",
+    "battery_soc_missing",
+    "battery_telemetry_missing",
+    "battery_temperature_missing",
+    "bms_alarm_status_unknown",
+    "bms_cell_temperature_missing",
+    "bms_protection_status_unknown",
+    "capability_masks_not_usable",
+    "evidence_generation_incoherent",
+    "operating_state_missing",
+    "required_configuration_evidence_missing",
+})
 WRITE_ENDPOINT = "/v1/command/" + "write"
 WRITE_PROTOCOL = "ari-rtu-gateway/1"
 MAX_RESPONSE_BYTES = 262144
@@ -1920,6 +1963,7 @@ class AutonomousExecutionManager:
 
     def _mark_supervision_success(self, *, execution_verified: bool = True
                                   ) -> None:
+        self._comm_failures = 0
         now_iso = _utc_iso(self.wall_clock)
         now_mono = self.clock()
         self._last_successful_supervision_at = now_iso
@@ -2365,7 +2409,8 @@ class AutonomousExecutionManager:
                 age_s=outcome.get("age_s"),
                 provenance=(dict(outcome["provenance"])
                             if isinstance(outcome.get("provenance"), Mapping)
-                            else None))
+                            else None),
+                snapshot_generation=outcome.get("snapshot_generation"))
         if outcome.ok:
             check = outcome_timestamp_check(
                 outcome, now=self.wall_clock(),
@@ -2386,6 +2431,8 @@ class AutonomousExecutionManager:
                     response_received_at=outcome.response_received_at,
                     latency_ms=outcome.latency_ms,
                     snapshot_sequence=outcome.snapshot_sequence,
+                    snapshot_generation=getattr(
+                        outcome, "snapshot_generation", None),
                     age_s=check.age_s,
                     provenance=(dict(outcome.provenance)
                                 if outcome.provenance is not None else None))
@@ -2438,7 +2485,127 @@ class AutonomousExecutionManager:
             "connection_error", "gateway_unavailable", "gateway_timeout",
             "network_timeout", "gateway_busy")
 
+    @staticmethod
+    def _is_transient_evidence_blocker(
+            snapshot: Mapping[str, Any], blocker: str
+    ) -> bool:
+        failure_categories = snapshot.get("read_failure_categories")
+        failure_categories = (
+            failure_categories if isinstance(failure_categories, Mapping) else {})
+        if any(blocker.startswith(prefix)
+               for prefix in _TRANSIENT_EVIDENCE_BLOCKER_PREFIXES):
+            if blocker.startswith(("evidence_read_failed:",
+                                   "mask_unavailable:")):
+                name = blocker.split(":", 1)[1]
+                categories = failure_categories.get(name)
+                if isinstance(categories, str):
+                    categories = [categories]
+                if categories and any(
+                        str(category) not in _TRANSIENT_EVIDENCE_CATEGORIES
+                        for category in categories):
+                    # Authorization/configuration/refusal errors are not
+                    # temporary missing evidence; fail closed terminally.
+                    return False
+            return True
+        if blocker == "battery_current_limit_missing_or_stale":
+            protection = snapshot.get("protection")
+            if isinstance(protection, Mapping):
+                configured = protection.get(
+                    "battery_configured_charge_current_limit_a")
+                if configured is not None:
+                    if isinstance(configured, bool) or \
+                            not isinstance(configured, (int, float)) or \
+                            not float(configured) > 0.0:
+                        # A populated but invalid/non-positive configured
+                        # limit is a confirmed configuration safety blocker.
+                        return False
+                charge_limit = protection.get(
+                    "battery_charge_current_limit_a")
+                if isinstance(charge_limit, (int, float)) and \
+                        not isinstance(charge_limit, bool) and \
+                        float(charge_limit) <= 0.0:
+                    # A fresh observed zero/negative dynamic charge limit is
+                    # a confirmed safety/protection condition, not missing
+                    # evidence.
+                    return False
+            return True
+        if blocker == "fault_word_coverage_incomplete":
+            coverage = snapshot.get("fault_coverage")
+            if not isinstance(coverage, Mapping):
+                return False
+            supported = coverage.get("supported_fault_word_count")
+            read_words = coverage.get("read_supported_fault_word_count")
+            if coverage.get("mask_evidence") is None:
+                return True
+            if isinstance(supported, int) and supported < 24:
+                return False
+            if isinstance(supported, int) and \
+                    isinstance(read_words, int) and read_words < supported:
+                return True
+            return False
+        if blocker in _TRANSIENT_EVIDENCE_BLOCKERS:
+            return True
+        if blocker == "timeout_action_precondition":
+            return bool(
+                snapshot.get("timeout_s") is None or
+                snapshot.get("timeout_action") is None)
+        if blocker == "inverter_not_on_grid_operating_state_2":
+            return snapshot.get("operating_state") is None
+        if blocker == "bms_firmware_identification_missing":
+            protection = snapshot.get("protection")
+            return bool(
+                isinstance(protection, Mapping) and
+                protection.get("bms_version_raw") is None)
+        return False
+
+    @classmethod
+    def _is_transient_evidence_degradation(
+            cls, snapshot: Mapping[str, Any], blockers: list[str]
+    ) -> bool:
+        """True only when every blocker is temporary missing/stale evidence.
+
+        Confirmed safety failures, unsupported capability/config mismatches,
+        authorization/restoration failures and malformed evidence remain
+        terminal and never become recoverable degradation.
+        """
+        if not blockers:
+            return False
+        return all(cls._is_transient_evidence_blocker(snapshot, blocker)
+                   for blocker in blockers)
+
+    @classmethod
+    def _is_recoverable_off_grid_transition(
+            cls, snapshot: Mapping[str, Any], blockers: list[str]
+    ) -> bool:
+        """True only when the sole non-transient blocker is confirmed off-grid.
+
+        A transient communication/read error can coexist with a confirmed
+        operating-state transition; that remains recoverable instead of
+        becoming a terminal fault.  Any confirmed safety/configuration blocker
+        alongside it still makes the result terminal.
+        """
+        operating_state = snapshot.get("operating_state")
+        if operating_state is None or isinstance(operating_state, bool) or \
+                operating_state == 2:
+            return False
+        non_transient = [
+            blocker for blocker in blockers
+            if not cls._is_transient_evidence_blocker(snapshot, blocker)]
+        return bool(non_transient) and set(non_transient) <= {
+            "inverter_not_on_grid_operating_state_2"}
+
     def _read_fresh_snapshot(
+            self, *, read_client: Any | None = None
+    ) -> tuple[dict[str, Any], list[str], bool]:
+        if read_client is not None:
+            session = getattr(read_client, "stable_snapshot", None)
+            if callable(session):
+                with session():
+                    return self._read_fresh_snapshot_inner(
+                        read_client=read_client)
+        return self._read_fresh_snapshot_inner(read_client=read_client)
+
+    def _read_fresh_snapshot_inner(
             self, *, read_client: Any | None = None
     ) -> tuple[dict[str, Any], list[str], bool]:
         blockers: list[str] = []
@@ -2446,15 +2613,36 @@ class AutonomousExecutionManager:
         raw_blocks: dict[str, Any] = {}
         decoded_blocks: dict[str, Any] = {}
         block_response_received_at: dict[str, str] = {}
+        read_failure_categories: dict[str, list[str]] = {}
         masks: dict[str, list[int]] = {}
         fault_supported_read_words = 0
+        evidence_generations: set[int] = set()
+        evidence_generation_unknown = False
+
+        def note_failure(name: str, category: str) -> None:
+            categories = read_failure_categories.setdefault(name, [])
+            if category not in categories:
+                categories.append(category)
+
+        def note_generation(outcome: Any) -> None:
+            nonlocal evidence_generation_unknown
+            generation = getattr(outcome, "snapshot_generation", None)
+            if isinstance(generation, int) and not isinstance(generation, bool):
+                evidence_generations.add(generation)
+            elif getattr(outcome, "source", None) in (
+                    "local_acquisition_snapshot",
+                    "local_acquisition_on_demand"):
+                evidence_generation_unknown = True
+
         # Masks first: fault blocks may require mask-supported sub-ranges.
         for name, address, count in REQUIRED_MASKS:
             outcome = self._read_single(
                 address, count, read_client=read_client,
                 max_age_s=self.config.mask_max_age_s)
+            note_generation(outcome)
             if not outcome.ok:
                 category = str(outcome.category or "read_failed")
+                note_failure(name, category)
                 is_comm = bool(outcome.retryable_communication_error) or \
                     self._is_communication_read_error(category)
                 comm_failure = comm_failure or is_comm
@@ -2517,8 +2705,10 @@ class AutonomousExecutionManager:
                     for run_address, run_count in runs:
                         outcome = self._read_single(
                             run_address, run_count, read_client=read_client)
+                        note_generation(outcome)
                         if not outcome.ok:
                             category = str(outcome.category or "read_failed")
+                            note_failure(name, category)
                             is_comm = bool(
                                 outcome.retryable_communication_error) or \
                                 self._is_communication_read_error(category)
@@ -2582,8 +2772,10 @@ class AutonomousExecutionManager:
                     continue
             outcome = self._read_single(
                 address, count, read_client=read_client)
+            note_generation(outcome)
             if not outcome.ok:
                 category = str(outcome.category or "read_failed")
+                note_failure(name, category)
                 is_comm = bool(outcome.retryable_communication_error) or \
                     self._is_communication_read_error(category)
                 comm_failure = comm_failure or is_comm
@@ -2695,8 +2887,19 @@ class AutonomousExecutionManager:
                 "battery_discharge_current_limit_a": limits_dec.get(
                     "discharge_current_limit_a"),
             }
+        evidence_coherent = (
+            len(evidence_generations) <= 1 and
+            not evidence_generation_unknown)
+        if not evidence_coherent:
+            blockers.append("evidence_generation_incoherent")
         snapshot = {
             "observed_at": _utc_iso(self.wall_clock),
+            "evidence_coherent": evidence_coherent,
+            "evidence_generation": (
+                next(iter(evidence_generations))
+                if len(evidence_generations) == 1 else None),
+            "evidence_generations": sorted(evidence_generations),
+            "read_failure_categories": dict(read_failure_categories),
             "mode": mode_dec.get("mode"),
             "mode_raw": raw_blocks.get("energy_storage_mode"),
             "gdes_w": schedule_dec.get("gdes_w"),
@@ -4724,10 +4927,12 @@ class AutonomousExecutionManager:
                     restoration_target=original)
                 read_failure = bool(
                     comm_failure or
+                    snapshot.get("evidence_coherent") is False or
                     any(str(item).startswith((
                         "communication_unavailable", "evidence_read_failed",
                         "stale_evidence", "invalid_evidence",
-                        "required_configuration_evidence_missing"))
+                        "required_configuration_evidence_missing",
+                        "evidence_generation_incoherent"))
                         for item in read_blockers))
                 timeout_values_present = (
                     isinstance(snapshot.get("timeout_s"), int) and
@@ -5201,6 +5406,94 @@ class AutonomousExecutionManager:
         self._persist()
         return self.status()
 
+    def _degradation_limit(self) -> int:
+        try:
+            limit = int(self.execution_config.communication_loss_limit)
+        except (TypeError, ValueError):
+            limit = 1
+        return max(1, limit)
+
+    def _enter_or_continue_degradation(
+            self, *, reason: str, blockers: list[str],
+            degraded_state: str, exhausted_reason: str,
+            emit_event: bool = True,
+    ) -> dict[str, Any]:
+        """Bounded fail-closed degradation without releasing ownership/writes.
+
+        Writes are not dispatched while in this state, restoration obligations
+        and write counters remain untouched, and ownership is retained until
+        either complete coherent matching evidence recovers supervision or the
+        configured consecutive-failure limit is exhausted.
+        """
+        previous_state = self._state.get("state")
+        previous_reason = self._state.get("reason")
+        normalized = list(dict.fromkeys(blockers))
+        self._mark_communication_failure()
+        self._comm_failures += 1
+        limit = self._degradation_limit()
+        self._state["last_preflight_blockers"] = normalized
+        if self._comm_failures >= limit:
+            self._state["state"] = STATE_FAULT
+            self._state["reason"] = exhausted_reason
+            self._ownership_release(exhausted_reason, best_effort=True)
+            self._persist()
+            self._emit("autonomous_degradation_limit_exceeded", "error", {
+                "reason": exhausted_reason,
+                "degradation_reason": reason,
+                "consecutive_failures": self._comm_failures,
+                "limit": limit,
+                "blockers": list(normalized),
+                "state": STATE_FAULT,
+                "ownership_released": not bool(
+                    self._state.get("ownership_held")),
+                "writes_sent": 0,
+                "physical_transmission": False,
+                "no_automatic_retry": True,
+                "restoration_obligation_preserved": bool(
+                    self._state.get("restoration_required")),
+            })
+            return self.status()
+        self._state["state"] = degraded_state
+        self._state["reason"] = reason
+        self._persist()
+        entering = previous_state == STATE_ACTIVE or (
+            previous_state == STATE_RECOVERING and
+            previous_reason not in (
+                "recovery_evidence_degraded",
+                "recovery_communication_lost"))
+        if emit_event and entering:
+            communication_reason = reason in (
+                "communication_lost", "recovery_communication_lost")
+            event = ("autonomous_communication_lost"
+                     if communication_reason else
+                     "autonomous_evidence_degraded")
+            details = {
+                "consecutive_failures": self._comm_failures,
+                "limit": limit,
+                "blockers": list(normalized),
+                "writes_sent": 0,
+                "writes_suspended": True,
+                "regulation_confirmed": False,
+                "passive_watchdog_timeout_s": 0,
+                "firmware_fallback_expected": False,
+                "restoration_obligation_preserved": bool(
+                    self._state.get("restoration_required")),
+                "physical_transmission": False,
+            }
+            if communication_reason:
+                details["message"] = (
+                    "Communication lost; autonomous writes stopped. Stored "
+                    "Passive timeout 0/0 disables firmware fallback; inverter "
+                    "may hold last RAM schedule.")
+            else:
+                details["message"] = (
+                    "Temporary acquisition evidence degradation/mask "
+                    "reacquisition; autonomous writes suspended and "
+                    "regulation unconfirmed until complete coherent matching "
+                    "evidence is validated.")
+            self._emit(event, "warning", details)
+        return self.status()
+
     def record_supervision_failure(
             self, error_class: str, *,
             error_category: str | None = None,
@@ -5320,39 +5613,30 @@ class AutonomousExecutionManager:
             # the configured cadence.
             snapshot, read_blockers, comm_failure = self._read_fresh_snapshot(
                 read_client=self._readiness_read_client())
-            if comm_failure:
-                self._mark_communication_failure()
-                self._comm_failures += 1
-                self._state["last_preflight_blockers"] = read_blockers
-                if self._comm_failures >= \
-                        self.execution_config.communication_loss_limit:
-                    self._state["state"] = STATE_FAULT
-                    self._state["reason"] = "communication_lost_limit_exceeded"
-                    self._ownership_release("communication_lost_limit",
-                                            best_effort=True)
-                else:
-                    self._state["state"] = STATE_COMMUNICATION_LOST
-                    self._state["reason"] = "communication_lost"
-                    # Passive timeout/action 0/0 disables firmware fallback:
-                    # do not assume any automatic restore; hold no writes.
-                self._persist()
-                self._emit("autonomous_communication_lost", "warning", {
-                    "consecutive_failures": self._comm_failures,
-                    "blockers": read_blockers,
-                    "passive_watchdog_timeout_s": 0,
-                    "firmware_fallback_expected": False,
-                    "writes_sent": 0,
-                    "message": ("Communication lost; autonomous writes stopped. "
-                                "Stored Passive timeout 0/0 disables firmware "
-                                "fallback; inverter may hold last RAM schedule."),
-                })
-                return self.status()
-            self._comm_failures = 0
             desired = self._current_desired()
+            blockers = self._preflight(
+                snapshot, read_blockers, authorization, desired)
+            if blockers and self._is_transient_evidence_degradation(
+                    snapshot, blockers):
+                return self._enter_or_continue_degradation(
+                    reason=("communication_lost" if comm_failure
+                            else "evidence_degraded"),
+                    blockers=blockers,
+                    degraded_state=STATE_COMMUNICATION_LOST,
+                    exhausted_reason=(
+                        "communication_lost_limit_exceeded"
+                        if comm_failure else
+                        "evidence_degradation_limit_exceeded"))
             actual_op_state = snapshot.get("operating_state")
             last_op_state = self._last_verified_operating_state
-            if last_op_state is not None and actual_op_state is not None and \
-                    actual_op_state != last_op_state:
+            confirmed_transition = bool(
+                last_op_state is not None and actual_op_state is not None and
+                actual_op_state != last_op_state)
+            recoverable_transition = bool(
+                confirmed_transition and
+                (not blockers or self._is_recoverable_off_grid_transition(
+                    snapshot, blockers)))
+            if recoverable_transition:
                 self._state["state"] = STATE_RECOVERING
                 self._state["reason"] = "inverter_restart_or_state_transition_detected"
                 self._state["last_preflight_blockers"] = []
@@ -5370,8 +5654,29 @@ class AutonomousExecutionManager:
                 return self._supervise_recovery(
                     authorization, snapshot=snapshot,
                     read_blockers=read_blockers)
-            blockers = self._preflight(
-                snapshot, read_blockers, authorization, desired)
+            if comm_failure and blockers:
+                # A transient communication/read error must not mask a
+                # confirmed safety or configuration failure read from another
+                # complete block in the same snapshot.
+                self._state["state"] = STATE_FAULT
+                self._state["reason"] = "supervision_preflight_blocked"
+                self._state["last_preflight_blockers"] = blockers
+                self._ownership_release("supervision_preflight_blocked",
+                                        best_effort=True)
+                self._persist()
+                self._emit("autonomous_supervision_blocked", "error", {
+                    "blockers": blockers,
+                    "physical_transmission": False,
+                })
+                return self.status()
+            if comm_failure:
+                return self._enter_or_continue_degradation(
+                    reason="communication_lost",
+                    blockers=(list(blockers) or list(read_blockers) or
+                              ["communication_unavailable"]),
+                    degraded_state=STATE_COMMUNICATION_LOST,
+                    exhausted_reason="communication_lost_limit_exceeded")
+            self._comm_failures = 0
             if blockers:
                 self._state["state"] = STATE_FAULT
                 self._state["reason"] = "supervision_preflight_blocked"
@@ -5462,24 +5767,69 @@ class AutonomousExecutionManager:
                 return self.status()
             snapshot, read_blockers, comm_failure = self._read_fresh_snapshot(
                 read_client=self._readiness_read_client())
-            if comm_failure:
-                self._mark_communication_failure()
-                self._state["state"] = STATE_COMMUNICATION_LOST
-                self._state["reason"] = "recovery_communication_lost"
-                self._state["last_preflight_blockers"] = read_blockers
-                self._persist()
-                return self.status()
+        else:
+            comm_failure = False
         blockers = self._preflight(
             snapshot, read_blockers or [], authorization, desired)
-        if blockers:
-            self._state["state"] = (
-                STATE_RECOVERING
-                if "inverter_not_on_grid_operating_state_2" in blockers
-                else STATE_FAULT)
+        if blockers and self._is_transient_evidence_degradation(
+                snapshot, blockers):
+            return self._enter_or_continue_degradation(
+                reason=("recovery_communication_lost" if comm_failure
+                        else "recovery_evidence_degraded"),
+                blockers=blockers,
+                degraded_state=STATE_RECOVERING,
+                exhausted_reason=(
+                    "recovery_communication_limit_exceeded"
+                    if comm_failure else
+                    "recovery_evidence_limit_exceeded"))
+        if blockers and self._is_recoverable_off_grid_transition(
+                snapshot, blockers):
+            has_transient = any(
+                self._is_transient_evidence_blocker(snapshot, blocker)
+                for blocker in blockers)
+            if comm_failure or has_transient:
+                return self._enter_or_continue_degradation(
+                    reason=("recovery_communication_lost" if comm_failure
+                            else "recovery_evidence_degraded"),
+                    blockers=blockers,
+                    degraded_state=STATE_RECOVERING,
+                    exhausted_reason=(
+                        "recovery_communication_limit_exceeded"
+                        if comm_failure else
+                        "recovery_evidence_limit_exceeded"))
+            self._comm_failures = 0
+            self._state["state"] = STATE_RECOVERING
             self._state["reason"] = "recovery_preflight_blocked"
             self._state["last_preflight_blockers"] = blockers
             self._persist()
             return self.status()
+        if comm_failure and blockers:
+            # Confirmed safety/configuration failure read alongside a
+            # transient read failure remains terminal, not degradation.
+            self._state["state"] = STATE_FAULT
+            self._state["reason"] = "recovery_preflight_blocked"
+            self._state["last_preflight_blockers"] = blockers
+            self._ownership_release("recovery_preflight_blocked",
+                                    best_effort=True)
+            self._persist()
+            return self.status()
+        if comm_failure:
+            return self._enter_or_continue_degradation(
+                reason="recovery_communication_lost",
+                blockers=(list(blockers) or list(read_blockers or []) or
+                          ["communication_unavailable"]),
+                degraded_state=STATE_RECOVERING,
+                exhausted_reason="recovery_communication_limit_exceeded")
+        if blockers:
+            self._comm_failures = 0
+            self._state["state"] = STATE_FAULT
+            self._state["reason"] = "recovery_preflight_blocked"
+            self._state["last_preflight_blockers"] = blockers
+            self._ownership_release("recovery_preflight_blocked",
+                                    best_effort=True)
+            self._persist()
+            return self.status()
+        self._comm_failures = 0
         if self._restart_write_count >= \
                 self.execution_config.max_writes_per_boot:
             self._state["state"] = STATE_FAULT
@@ -5625,34 +5975,51 @@ class AutonomousExecutionManager:
             return failed
         snapshot, read_blockers, comm_failure = self._read_fresh_snapshot(
             read_client=self._readiness_read_client())
-        if comm_failure:
-            self._mark_communication_failure()
-            self._comm_failures += 1
-            self._state["last_preflight_blockers"] = read_blockers
-            if self._comm_failures >= \
-                    self.execution_config.communication_loss_limit:
-                self._state["state"] = STATE_FAULT
-                self._state["reason"] = "communication_lost_limit_exceeded"
-                self._ownership_release("communication_lost_limit",
-                                        best_effort=True)
-            else:
-                self._state["state"] = STATE_COMMUNICATION_LOST
-                self._state["reason"] = "communication_lost"
-            self._persist()
-            return self.status()
-        self._comm_failures = 0
         desired = self._current_desired()
+        blockers = self._preflight(
+            snapshot, read_blockers, authorization, desired)
+        if blockers and self._is_transient_evidence_degradation(
+                snapshot, blockers):
+            return self._enter_or_continue_degradation(
+                reason=("communication_lost" if comm_failure
+                        else "evidence_degraded"),
+                blockers=blockers,
+                degraded_state=STATE_COMMUNICATION_LOST,
+                exhausted_reason=(
+                    "communication_lost_limit_exceeded" if comm_failure
+                    else "evidence_degradation_limit_exceeded"))
         actual_op_state = snapshot.get("operating_state")
-        if self._last_verified_operating_state is not None and \
-                actual_op_state != self._last_verified_operating_state:
+        last_op_state = self._last_verified_operating_state
+        confirmed_transition = bool(
+            last_op_state is not None and actual_op_state is not None and
+            actual_op_state != last_op_state)
+        recoverable_transition = bool(
+            confirmed_transition and
+            (not blockers or self._is_recoverable_off_grid_transition(
+                snapshot, blockers)))
+        if recoverable_transition:
             self._state["state"] = STATE_RECOVERING
             self._state["reason"] = "communication_recovery_state_transition"
             self._persist()
             return self._supervise_recovery(
                 authorization, snapshot=snapshot,
                 read_blockers=read_blockers)
-        blockers = self._preflight(
-            snapshot, read_blockers, authorization, desired)
+        if comm_failure and blockers:
+            self._state["state"] = STATE_FAULT
+            self._state["reason"] = "communication_recovery_preflight_blocked"
+            self._state["last_preflight_blockers"] = blockers
+            self._ownership_release("communication_recovery_blocked",
+                                    best_effort=True)
+            self._persist()
+            return self.status()
+        if comm_failure:
+            return self._enter_or_continue_degradation(
+                reason="communication_lost",
+                blockers=(list(blockers) or list(read_blockers) or
+                          ["communication_unavailable"]),
+                degraded_state=STATE_COMMUNICATION_LOST,
+                exhausted_reason="communication_lost_limit_exceeded")
+        self._comm_failures = 0
         if blockers:
             self._state["state"] = STATE_FAULT
             self._state["reason"] = "communication_recovery_preflight_blocked"
@@ -6093,9 +6460,11 @@ class AutonomousExecutionManager:
                 "stale_evidence", "invalid_evidence",
                 "required_configuration_evidence_missing",
                 "fault_coverage_mask_unavailable",
-                "fault_evidence_unavailable")
+                "fault_evidence_unavailable",
+                "evidence_generation_incoherent")
             read_failed = bool(
                 comm_failure or
+                snapshot.get("evidence_coherent") is False or
                 any(observed[key] is None for key in fields) or
                 any(str(blocker).startswith(read_error_prefixes)
                     for blocker in read_blockers))

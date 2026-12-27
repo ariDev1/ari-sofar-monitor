@@ -453,6 +453,7 @@ class _BadTimestampReadClient:
             request_started_at=ts,
             response_received_at=ts,
             latency_ms=1.0, snapshot_sequence=1,
+            snapshot_generation=1,
             provenance={"source": "local_acquisition"})
 
     def close(self):
@@ -541,6 +542,7 @@ def test_execution_accepts_aged_valid_mask_within_mask_max_age(tmp_path):
                     source="local_acquisition_snapshot",
                     request_started_at=stamp, response_received_at=stamp,
                     age_s=60.0, snapshot_sequence=1,
+                    snapshot_generation=1,
                     provenance={"source": "local_acquisition"})
             return base.read(address, count)
 

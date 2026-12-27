@@ -38,9 +38,10 @@ stateDiagram-v2
     active_regulation --> recovering: inverter state transition
     active_regulation --> manual_ownership: external change / manual takeover
     active_regulation --> fault: preflight/protection/authorization/persistence failure
-    communication_lost --> active_regulation: fresh recovery + valid leases + obligation
-    communication_lost --> fault: limit exceeded / ownership conflict / obligation missing
-    communication_lost --> recovering: state transition observed
+    active_regulation --> communication_lost: transient evidence/mask degradation (bounded, no write)
+    communication_lost --> active_regulation: complete coherent fresh matching evidence + valid leases + obligation
+    communication_lost --> fault: limit exceeded / ownership conflict / obligation missing / confirmed safety mismatch
+    communication_lost --> recovering: confirmed state transition observed (missing operating state never counts)
     recovering --> active_regulation: fresh preflight + change-only verification
     recovering --> fault: preflight/budget/persistence block
     active_regulation --> restoring: Stop & Restore
@@ -152,7 +153,20 @@ Key fields of `ems_controller_execution_v1`:
    blockers; no write is transmitted and any existing restoration obligation
    is preserved. Direct legacy gateway FC03 reads remain separate from this
    snapshot/on-demand timestamp contract.
-9. **Timeout/action 0/0:** unchanged; Passive timeout/action is never written.
+9. **Transient evidence degradation (Phase 8.6):** temporary capability-mask
+   reacquisition and missing/stale communication evidence remain bounded
+   recoverable degradation rather than an inverter transition or immediate
+   terminal fault. Preflight pins one coherent local-acquisition generation
+   across masks, blocks and partial-mask on-demand reads and rejects mixed
+   generations (`evidence_generation_incoherent`). Missing operating state is
+   never interpreted as an inverter transition. Degradation suspends writes,
+   reports `active_regulation=false`/`regulation_confirmed=false`, retains
+   ownership, restoration obligations and write counters, and resumes
+   automatically only after complete coherent fresh matching evidence.
+   `communication_loss_limit` bounds consecutive degradation; exhaustion and
+   confirmed safety/configuration failures remain terminal `fault` and
+   release ownership.
+10. **Timeout/action 0/0:** unchanged; Passive timeout/action is never written.
    Loss of software supervision may leave the inverter at previously applied
    physical settings because no firmware fallback is assumed. Independent
    electrical shutdown remains the out-of-band safety backstop.
@@ -248,7 +262,7 @@ Key fields of `ems_controller_execution_v1`:
 | `starting`/`activating`/`restoring` | `active_regulation=false`, state label keeps transitional name | Wait/observe; no optional PCU action |
 | Stale supervision/publication | `regulation_confirmed=false`, `supervision_stale` or execution-status stale | Restore supervision freshness; optional PCU remains blocked |
 | Ownership lost/manual takeover | `manual_ownership`, ownership not held | Explicit Return/Start or manual control priority |
-| Communication lost | `communication_lost`, writes stopped, timeout/action 0/0 noted | Automatic bounded recovery with lease renewal; manual override prioritized |
+| Communication lost / transient evidence degradation | `communication_lost` (or bounded `recovering` for restart recovery), writes suspended, regulation unconfirmed, timeout/action 0/0 noted | Automatic bounded recovery with lease renewal only after complete coherent matching evidence; manual override prioritized; limit exhaustion fails closed |
 | Uncertain write | `recovery_required`, `unresolved_write` details | Read-only `reconcile` with confirm; never automatic retry |
 | Restoration failure | `recovery_required`, `restoration_failed` + failure record | Read-only reconcile if matches original, or explicit fresh-preflight Stop & Restore |
 | Corrupt state | `recovery_required`, `execution_state_corrupt`, evidence preserved | Explicit corruption recovery acknowledgement, then restoration reconciliation/Stop & Restore |

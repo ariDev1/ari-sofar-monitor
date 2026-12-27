@@ -416,8 +416,9 @@ class SnapshotClient:
                     category="snapshot_invalid_response")
             return copy.deepcopy(cached)
         self._raise_for_status(status, parsed)
+        sequence = parsed.get("sequence")
         if not isinstance(parsed.get("blocks"), dict) or \
-                not isinstance(parsed.get("sequence"), int):
+                isinstance(sequence, bool) or not isinstance(sequence, int):
             raise SnapshotClientError("snapshot missing blocks/sequence",
                                       category="snapshot_invalid_response")
         if parsed.get("device_id") != self.expected_device_id:

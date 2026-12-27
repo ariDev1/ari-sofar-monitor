@@ -1,9 +1,10 @@
 """Read-only shadow controller adapter consuming local acquisition snapshots."""
 from __future__ import annotations
 
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 import time
-from typing import Any, Callable
+from typing import Any, Callable, Mapping
 
 from .client import ReadOutcome
 from .config import SnapshotSourceConfig
@@ -50,14 +51,67 @@ class SnapshotReadClient:
             network_timeout_s=config.network_timeout_s)
         self._snapshot: dict[str, Any] | None = None
         self._fetched_mono: float | None = None
+        self._pinned_snapshot: dict[str, Any] | None = None
+        self._pin_depth = 0
         self._lock = __import__("threading").RLock()
         self.last_snapshot_metadata: dict[str, Any] | None = None
         self.last_error: str | None = None
         self._closed = False
 
+    @contextmanager
+    def stable_snapshot(self):
+        """Pin one coherent snapshot generation for a complete read session.
+
+        A preflight evaluation must never mix mask/block/on-demand responses
+        from different local-acquisition generations merely because the short
+        read cache expired while a slow on-demand fallback was waiting.
+        """
+        self._lock.acquire()
+        self._pin_depth += 1
+        if self._pin_depth == 1:
+            now = self.clock()
+            if self._snapshot is not None and \
+                    self._fetched_mono is not None and \
+                    now - self._fetched_mono <= self.CACHE_TTL_S:
+                self._pinned_snapshot = self._snapshot
+            else:
+                self._pinned_snapshot = None
+                # The cached generation is already stale; the first read in
+                # this session fetches one fresh completed snapshot and pins it
+                # for every subsequent read in the same evaluation.
+                self._fetched_mono = None
+        try:
+            yield self
+        finally:
+            self._pin_depth -= 1
+            if self._pin_depth == 0:
+                self._pinned_snapshot = None
+            self._lock.release()
+
+    @staticmethod
+    def _snapshot_generation(snapshot: Mapping[str, Any] | None) -> int | None:
+        if not isinstance(snapshot, Mapping):
+            return None
+        value = snapshot.get("sequence")
+        if isinstance(value, bool) or not isinstance(value, int):
+            return None
+        return value
+
+    @staticmethod
+    def _result_generation(result: Mapping[str, Any] | None) -> int | None:
+        if not isinstance(result, Mapping):
+            return None
+        value = result.get("snapshot_sequence")
+        if isinstance(value, bool) or not isinstance(value, int):
+            return None
+        return value
+
     def _load(self) -> dict[str, Any]:
+        if self._pin_depth > 0 and self._pinned_snapshot is not None:
+            return self._pinned_snapshot
         now = self.clock()
-        if self._snapshot is not None and self._fetched_mono is not None and \
+        if self._pin_depth == 0 and self._snapshot is not None and \
+                self._fetched_mono is not None and \
                 now - self._fetched_mono <= self.CACHE_TTL_S:
             return self._snapshot
         try:
@@ -65,23 +119,38 @@ class SnapshotReadClient:
         except SnapshotClientError as exc:
             self._snapshot = None
             self._fetched_mono = None
+            if self._pin_depth > 0:
+                self._pinned_snapshot = None
             self.last_error = f"{type(exc).__name__}: {exc}"
             raise
         if not isinstance(snapshot, dict):
             raise SnapshotClientError("snapshot must be an object",
                                       category="snapshot_invalid_response")
+        if self._snapshot_generation(snapshot) is None:
+            self._snapshot = None
+            self._fetched_mono = None
+            if self._pin_depth > 0:
+                self._pinned_snapshot = None
+            self.last_error = "snapshot sequence is missing or invalid"
+            raise SnapshotClientError(
+                "snapshot sequence is missing or invalid",
+                category="snapshot_invalid_response")
         generated = check_snapshot_generated_at(
             snapshot.get("generated_at"), now=self.wall_clock(),
             invalid_category="snapshot_invalid_response")
         if not generated.ok:
             self._snapshot = None
             self._fetched_mono = None
+            if self._pin_depth > 0:
+                self._pinned_snapshot = None
             self.last_error = generated.message
             raise SnapshotClientError(
                 str(generated.message),
                 category=generated.category or "snapshot_invalid_response")
         self._snapshot = snapshot
         self._fetched_mono = now
+        if self._pin_depth > 0:
+            self._pinned_snapshot = snapshot
         self.last_error = None
         self.last_snapshot_metadata = {
             "sequence": snapshot.get("sequence"),
@@ -117,6 +186,8 @@ class SnapshotReadClient:
     def _read_supported_partial(
             self, block: dict[str, Any], address: int, count: int
     ) -> ReadOutcome:
+        base_generation = self._snapshot_generation(
+            self._pinned_snapshot if self._pin_depth > 0 else self._snapshot)
         proxy = getattr(self.client, "request_read", None)
         if not callable(proxy):
             return ReadOutcome(
@@ -125,6 +196,7 @@ class SnapshotReadClient:
                 retryable_communication_error=False,
                 source="local_acquisition_snapshot",
                 snapshot_sequence=block.get("observed_sequence"),
+                snapshot_generation=base_generation,
                 provenance=block.get("provenance"))
         try:
             result = proxy(
@@ -135,19 +207,23 @@ class SnapshotReadClient:
                 False, None, category, str(exc)[:500],
                 retryable_communication_error=(
                     category in self.RETRYABLE_ON_DEMAND),
-                source="local_acquisition_on_demand")
+                source="local_acquisition_on_demand",
+                snapshot_generation=None)
         except Exception as exc:  # noqa: BLE001 - classify proxy failure
             return ReadOutcome(
                 False, None, "on_demand_failed",
                 f"{type(exc).__name__}: {exc}"[:500],
                 retryable_communication_error=True,
-                source="local_acquisition_on_demand")
+                source="local_acquisition_on_demand",
+                snapshot_generation=None)
         if not isinstance(result, dict):
             return ReadOutcome(
                 False, None, "invalid_response",
                 "on-demand read response is not an object",
                 retryable_communication_error=True,
-                source="local_acquisition_on_demand")
+                source="local_acquisition_on_demand",
+                snapshot_generation=None)
+        generation = self._result_generation(result)
         if result.get("request_status") != "success":
             category = str(
                 result.get("error_category") or "on_demand_failed")
@@ -161,6 +237,7 @@ class SnapshotReadClient:
                 response_received_at=result.get("response_received_at"),
                 latency_ms=result.get("latency_ms"),
                 snapshot_sequence=result.get("snapshot_sequence"),
+                snapshot_generation=generation,
                 provenance=(dict(result["provenance"])
                             if isinstance(result.get("provenance"), dict)
                             else None))
@@ -177,6 +254,7 @@ class SnapshotReadClient:
                 response_received_at=result.get("response_received_at"),
                 latency_ms=result.get("latency_ms"),
                 snapshot_sequence=result.get("snapshot_sequence"),
+                snapshot_generation=generation,
                 provenance=(dict(result["provenance"])
                             if isinstance(result.get("provenance"), dict)
                             else None))
@@ -198,6 +276,7 @@ class SnapshotReadClient:
                 response_received_at=response_at,
                 latency_ms=result.get("latency_ms"),
                 snapshot_sequence=result.get("snapshot_sequence"),
+                snapshot_generation=generation,
                 age_s=check.age_s,
                 provenance=(dict(result["provenance"])
                             if isinstance(result.get("provenance"), dict)
@@ -208,6 +287,7 @@ class SnapshotReadClient:
             response_received_at=response_at,
             latency_ms=result.get("latency_ms"),
             snapshot_sequence=result.get("snapshot_sequence"),
+            snapshot_generation=generation,
             age_s=check.age_s,
             provenance=(dict(result["provenance"])
                         if isinstance(result.get("provenance"), dict)
@@ -242,6 +322,7 @@ class SnapshotReadClient:
                     retryable_communication_error=(
                         exc.category in self.RETRYABLE_ON_DEMAND),
                     source="local_acquisition_snapshot")
+            snapshot_generation = self._snapshot_generation(snapshot)
             block, offset = self._find_block(snapshot, address, count)
             if block is None:
                 return ReadOutcome(
@@ -249,7 +330,8 @@ class SnapshotReadClient:
                     f"block {address:#06x}/{count} not present in local snapshot",
                     retryable_communication_error=False,
                     source="local_acquisition_snapshot",
-                    snapshot_sequence=snapshot.get("sequence"))
+                    snapshot_sequence=snapshot.get("sequence"),
+                    snapshot_generation=snapshot_generation)
             if block.get("outcome") != "success" or not block.get("fresh"):
                 if self._partial_supported(block, address, count):
                     return self._read_supported_partial(
@@ -266,6 +348,7 @@ class SnapshotReadClient:
                         or outcome == "communication_error"),
                     source="local_acquisition_snapshot",
                     snapshot_sequence=block.get("observed_sequence"),
+                    snapshot_generation=snapshot_generation,
                     provenance=block.get("provenance"))
             raw = block.get("raw_words")
             if not isinstance(raw, list) or len(raw) < offset + count or any(
@@ -276,7 +359,8 @@ class SnapshotReadClient:
                     "snapshot block raw words are invalid",
                     retryable_communication_error=False,
                     source="local_acquisition_snapshot",
-                    snapshot_sequence=block.get("observed_sequence"))
+                    snapshot_sequence=block.get("observed_sequence"),
+                    snapshot_generation=snapshot_generation)
             response_at = block.get("response_received_at")
             check = check_evidence_timestamps(
                 response_at, block.get("request_started_at"),
@@ -292,6 +376,7 @@ class SnapshotReadClient:
                     retryable_communication_error=bool(check.stale),
                     source="local_acquisition_snapshot",
                     snapshot_sequence=block.get("observed_sequence"),
+                    snapshot_generation=snapshot_generation,
                     request_started_at=block.get("request_started_at"),
                     response_received_at=response_at,
                     latency_ms=block.get("latency_ms"),
@@ -306,6 +391,7 @@ class SnapshotReadClient:
                     retryable_communication_error=False,
                     source="local_acquisition_snapshot",
                     snapshot_sequence=block.get("observed_sequence"),
+                    snapshot_generation=snapshot_generation,
                     request_started_at=block.get("request_started_at"),
                     response_received_at=response_at,
                     latency_ms=block.get("latency_ms"),
@@ -316,6 +402,7 @@ class SnapshotReadClient:
                 response_received_at=response_at,
                 latency_ms=block.get("latency_ms"),
                 snapshot_sequence=block.get("observed_sequence"),
+                snapshot_generation=snapshot_generation,
                 age_s=check.age_s, provenance=block.get("provenance"))
 
     def close(self) -> None:
@@ -379,6 +466,7 @@ class LocalAcquisitionReadClient:
             "response_received_at": result.get("response_received_at"),
             "latency_ms": result.get("latency_ms"),
             "snapshot_sequence": result.get("snapshot_sequence"),
+            "snapshot_generation": result.get("snapshot_sequence"),
             "age_s": age_s,
             "provenance": (dict(result["provenance"])
                            if isinstance(result.get("provenance"), dict)
