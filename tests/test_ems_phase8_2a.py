@@ -480,6 +480,92 @@ def test_snapshot_preflight_uses_coherent_snapshot_not_slow_on_demand(
         controller.close()
 
 
+def test_snapshot_reader_partial_mask_supported_runs_use_on_demand(
+        tmp_path):
+    config = _snapshot_config(tmp_path, "partial-mask")
+    clock = FakeClock()
+    now = clock.wall().isoformat()
+    supported = list(range(0x0405, 0x0411))
+    unsupported = list(range(0x0411, 0x0417))
+
+    class PartialSnapshotSource:
+        def __init__(self):
+            self.calls = []
+            self.request_read_calls = []
+
+        def fetch_snapshot(self):
+            return {
+                "device_id": "inverter_home", "sequence": 10,
+                "generated_at": now, "read_only": True,
+                "physical_write_capability": False,
+                "blocks": {
+                    "fault_words_1_18": {
+                        "name": "fault_words_1_18", "address": 0x0405,
+                        "count": 18, "outcome": "unsupported_by_mask",
+                        "fresh": False, "raw_words": None,
+                        "error_category": "unsupported_by_mask",
+                        "error": "Not requested: partial mask",
+                        "capability_status": "unsupported",
+                        "capability_mask": {
+                            "partial": True,
+                            "supported_addresses": supported,
+                            "unsupported_addresses": unsupported,
+                        },
+                        "supported_addresses": supported,
+                        "unsupported_addresses": unsupported,
+                        "max_age_s": 12.5,
+                        "observed_sequence": 10,
+                        "provenance": {
+                            "source": "local_acquisition",
+                            "acquisition_sequence": 10,
+                        },
+                    },
+                },
+            }
+
+        def request_read(self, address, quantity, *, timeout_s=4.0,
+                         request_id=None):
+            self.request_read_calls.append((address, quantity))
+            assert address == 0x0405 and quantity == 12
+            return {
+                "request_status": "success",
+                "raw_words": [0] * quantity,
+                "request_started_at": now,
+                "response_received_at": now,
+                "latency_ms": 42.0,
+                "snapshot_sequence": 10,
+                "provenance": {
+                    "source": "local_acquisition",
+                    "acquisition_sequence": 10,
+                },
+            }
+
+        def close(self):
+            pass
+
+    source = PartialSnapshotSource()
+    adapter = SnapshotReadClient(
+        config.snapshot, client=source, clock=clock.monotonic,
+        wall_clock=clock.wall)
+    try:
+        outcome = adapter.read(0x0405, 12)
+        assert outcome.ok is True
+        assert outcome.raw_words == [0] * 12
+        assert outcome.source == "local_acquisition_on_demand"
+        assert source.request_read_calls == [(0x0405, 12)]
+
+        # Requests that include unsupported addresses are never forwarded.
+        before = list(source.request_read_calls)
+        for address, quantity in ((0x0405, 18), (0x0411, 6),
+                                  (0x040D, 6)):
+            failed = adapter.read(address, quantity)
+            assert failed.ok is False
+            assert failed.raw_words is None
+            assert source.request_read_calls == before
+    finally:
+        adapter.close()
+
+
 def test_stop_restore_preflight_uses_snapshot_reader(tmp_path, monkeypatch):
     from ari_sofar.ems_controller import snapshot_client as snapshot_module
 

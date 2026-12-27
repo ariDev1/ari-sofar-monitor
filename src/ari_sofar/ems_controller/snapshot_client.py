@@ -23,9 +23,24 @@ def _parse_ts(value: str | None) -> datetime | None:
 
 
 class SnapshotReadClient:
-    """Snapshot-only client (no gateway access, no on-demand read requests)."""
+    """Snapshot client with bounded partial-mask fallback for supported ranges.
+
+    Complete fresh snapshot blocks are always used without on-demand traffic.
+    When local acquisition explicitly skipped a multiword block because only a
+    subset of addresses is mask-supported (``unsupported_by_mask``), a request
+    contained entirely inside that block's declared ``supported_addresses`` may
+    be read through the authenticated local-acquisition on-demand endpoint.
+    Unsupported addresses are never requested and no direct gateway/serial
+    access exists here.
+    """
 
     CACHE_TTL_S = 0.5
+    RETRYABLE_ON_DEMAND = frozenset({
+        "communication_error", "timeout", "connection_lost",
+        "connection_error", "gateway_unavailable", "gateway_timeout",
+        "network_timeout", "gateway_busy", "on_demand_timeout",
+        "on_demand_failed", "snapshot_unavailable", "snapshot_stale",
+    })
 
     def __init__(self, config: SnapshotSourceConfig, *,
                  client: Any | None = None,
@@ -77,6 +92,125 @@ class SnapshotReadClient:
         return snapshot
 
     @staticmethod
+    def _partial_supported(
+            block: dict[str, Any], address: int, count: int) -> bool:
+        """True only for a requested range inside declared partial support."""
+        if block.get("outcome") != "unsupported_by_mask":
+            return False
+        capability = block.get("capability_mask")
+        if not isinstance(capability, dict) or capability.get("partial") is not True:
+            return False
+        supported = block.get("supported_addresses")
+        if not isinstance(supported, list):
+            return False
+        supported_set = {
+            item for item in supported
+            if isinstance(item, int) and not isinstance(item, bool)}
+        return all(offset in supported_set
+                   for offset in range(address, address + count))
+
+    def _read_supported_partial(
+            self, block: dict[str, Any], address: int, count: int
+    ) -> ReadOutcome:
+        proxy = getattr(self.client, "request_read", None)
+        if not callable(proxy):
+            return ReadOutcome(
+                False, None, "unsupported_by_mask",
+                block.get("error") or "snapshot block outcome unsupported_by_mask",
+                retryable_communication_error=False,
+                source="local_acquisition_snapshot",
+                snapshot_sequence=block.get("observed_sequence"),
+                provenance=block.get("provenance"))
+        try:
+            result = proxy(
+                address, count, timeout_s=self.config.network_timeout_s)
+        except SnapshotClientError as exc:
+            category = str(exc.category or "on_demand_failed")
+            return ReadOutcome(
+                False, None, category, str(exc)[:500],
+                retryable_communication_error=(
+                    category in self.RETRYABLE_ON_DEMAND),
+                source="local_acquisition_on_demand")
+        except Exception as exc:  # noqa: BLE001 - classify proxy failure
+            return ReadOutcome(
+                False, None, "on_demand_failed",
+                f"{type(exc).__name__}: {exc}"[:500],
+                retryable_communication_error=True,
+                source="local_acquisition_on_demand")
+        if not isinstance(result, dict):
+            return ReadOutcome(
+                False, None, "invalid_response",
+                "on-demand read response is not an object",
+                retryable_communication_error=True,
+                source="local_acquisition_on_demand")
+        if result.get("request_status") != "success":
+            category = str(
+                result.get("error_category") or "on_demand_failed")
+            return ReadOutcome(
+                False, None, category,
+                str(result.get("error") or "on-demand read failed")[:500],
+                retryable_communication_error=(
+                    category in self.RETRYABLE_ON_DEMAND),
+                source="local_acquisition_on_demand",
+                request_started_at=result.get("request_started_at"),
+                response_received_at=result.get("response_received_at"),
+                latency_ms=result.get("latency_ms"),
+                snapshot_sequence=result.get("snapshot_sequence"),
+                provenance=(dict(result["provenance"])
+                            if isinstance(result.get("provenance"), dict)
+                            else None))
+        raw = result.get("raw_words")
+        if not isinstance(raw, list) or len(raw) != count or any(
+                isinstance(word, bool) or not isinstance(word, int) or
+                not 0 <= word <= 0xFFFF for word in raw):
+            return ReadOutcome(
+                False, None, "invalid_response",
+                "on-demand read returned invalid raw words",
+                retryable_communication_error=True,
+                source="local_acquisition_on_demand",
+                request_started_at=result.get("request_started_at"),
+                response_received_at=result.get("response_received_at"),
+                latency_ms=result.get("latency_ms"),
+                snapshot_sequence=result.get("snapshot_sequence"),
+                provenance=(dict(result["provenance"])
+                            if isinstance(result.get("provenance"), dict)
+                            else None))
+        response_at = result.get("response_received_at")
+        age_s = None
+        parsed = _parse_ts(response_at)
+        if parsed is not None:
+            now_wall = self.wall_clock()
+            if now_wall.tzinfo is None:
+                now_wall = now_wall.replace(tzinfo=timezone.utc)
+            age_s = max(0.0, (now_wall - parsed).total_seconds())
+        max_age = block.get("max_age_s")
+        if age_s is not None and isinstance(max_age, (int, float)) and \
+                age_s > max_age:
+            return ReadOutcome(
+                False, None, "snapshot_stale",
+                f"on-demand read age {age_s:.3f}s exceeds {max_age}s",
+                retryable_communication_error=True,
+                source="local_acquisition_on_demand",
+                request_started_at=result.get("request_started_at"),
+                response_received_at=response_at,
+                latency_ms=result.get("latency_ms"),
+                snapshot_sequence=result.get("snapshot_sequence"),
+                age_s=age_s,
+                provenance=(dict(result["provenance"])
+                            if isinstance(result.get("provenance"), dict)
+                            else None))
+        return ReadOutcome(
+            True, list(raw), source="local_acquisition_on_demand",
+            request_started_at=result.get("request_started_at"),
+            response_received_at=response_at,
+            latency_ms=result.get("latency_ms"),
+            snapshot_sequence=result.get("snapshot_sequence"),
+            age_s=age_s,
+            provenance=(dict(result["provenance"])
+                        if isinstance(result.get("provenance"), dict)
+                        else None))
+
+    @staticmethod
     def _find_block(snapshot: dict[str, Any], address: int,
                     count: int) -> tuple[dict[str, Any] | None, int]:
         blocks = snapshot.get("blocks") or {}
@@ -113,6 +247,9 @@ class SnapshotReadClient:
                     source="local_acquisition_snapshot",
                     snapshot_sequence=snapshot.get("sequence"))
             if block.get("outcome") != "success" or not block.get("fresh"):
+                if self._partial_supported(block, address, count):
+                    return self._read_supported_partial(
+                        block, address, count)
                 outcome = block.get("outcome") or "not_acquired"
                 category = ("snapshot_stale" if outcome == "stale"
                             else block.get("error_category")

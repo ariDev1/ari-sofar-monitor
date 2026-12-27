@@ -93,7 +93,14 @@ This refreshes local-acquisition snapshot evidence without serial/gateway reads
 or state/event writes, so locally fresh evidence does not transiently age past
 `freshness_max_age_s` solely because a full cycle is 10 s away; genuine
 stale/unavailable snapshot evidence is still reported normally and thresholds
-are unchanged. Consumers must gate controls on `status_publication.fresh` and
+are unchanged. Complete fresh snapshot blocks never trigger on-demand reads.
+When local acquisition explicitly marks a multiword block
+`unsupported_by_mask` because only part of its address range is declared by a
+fresh capability mask, the snapshot reader may request only a range wholly
+contained in the block's declared `supported_addresses` through the existing
+authenticated local-acquisition on-demand endpoint (read-only, serialized by
+the sole local owner). Unsupported addresses remain unrequested, failures stay
+explicit, and no direct gateway/serial access is introduced. Consumers must gate controls on `status_publication.fresh` and
 on live action validation; `Stop & Restore` remains the explicit emergency
 restoration path even when the displayed status is stale because the
 controller revalidates authorization, ownership and the captured restoration
