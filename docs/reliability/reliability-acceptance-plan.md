@@ -84,6 +84,40 @@ Focused synthetic regressions for these fixes are in
 `tests/test_phase8_7c_acceptance_integrity.py` (plus the existing Phase 8.3 /
 8.5C acceptance suites).
 
+Implementation note (Phase 8.7F acceptance-integrity fixes, AUD-22–AUD-24):
+
+- **Signed net-energy consistency in both directions (AUD-22):** every signed
+  net-energy change (increase or decrease) is validated, not only decreases.
+  Paired positive/negative-magnitude components must be present and
+  non-decreasing, both samples must satisfy `net = positive - negative`, and
+  the net delta must exactly equal `delta(positive) - delta(negative)`.
+  Fabricated increases, component resets and unexplained decreases fail closed;
+  legitimate increases are tracked separately from decreases.
+- **EMS gateway lease presence, expiration and renewal continuity (AUD-23):**
+  while EMS ownership is held, the controller's gateway lease must be present
+  with matching lease/owner/mode, valid bounded TTL/timestamps/remaining
+  metadata and must not be expired relative to the evidence publication or
+  observation time. Across samples the lease identity and acquisition time
+  stay coherent, `renewed_at` never regresses and renewals may not skip past
+  the previous lease TTL; malformed, missing, expired or discontinuous leases
+  fail closed under `ems_ownership`.
+- **Exact threshold decisions and bounded descriptive percentiles (AUD-24):**
+  P95 acceptance decisions use exact streaming threshold counters: the check
+  passes only when `count_at_or_below_threshold * 100 >= total_count * 95`
+  against the configured `max_api_p95_ms` threshold. Bounded 1 ms histogram
+  buckets retain count and maximum sample value and remain descriptive only,
+  explicitly labelled approximate in summaries; constant values still
+  round-trip without a ceiling jump when evaluation switches from exact
+  retention to the histogram. Memory stays independent of observation
+  duration, and exact threshold decisions match the independent nearest-rank
+  reference without false acceptance or false rejection.
+
+Focused synthetic regressions for these fixes are in
+`tests/test_phase8_7f_signed_net_energy.py`,
+`tests/test_phase8_7f_ems_gateway_lease.py` and
+`tests/test_phase8_7f_quantile_continuity.py`; test-runner approval/default
+policy regressions are in `tests/test_phase8_7f_test_runner_policy.py`.
+
 ## 1. Principles
 
 1. **Synthetic and isolated first.** All failure injection, crash, disk-full,

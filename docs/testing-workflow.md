@@ -10,8 +10,8 @@ boundaries.
 
 | Level | Command | Scope | Use |
 |---|---|---|---|
-| 1 — targeted tests | `scripts/test.sh focused [pytest path/node ...]` or `scripts/test.sh targeted ...` (focused without args: quick control/config smoke) | Smallest directly affected synthetic tests; no browser or server lifecycle by default | Mandatory default during development; rerun only directly affected tests after edits |
-| 2 — affected-component selector | `scripts/test.sh component [--base REF]` (`changed` alias; also no-argument `scripts/test.sh`) | Changed-file selector: affected subsystem tests, changed frontend component browser files, documentation/research checks and changed-Python compile; architectural changes retain the mandatory control-safety regression set | **Requires explicit operator approval for each run.** Never start automatically from repository guidance or diff scope |
+| 1 — targeted tests | `scripts/test.sh focused [pytest path/node ...]` or `scripts/test.sh targeted <path/node ...>` (focused without args: quick control/config smoke) | Smallest directly affected synthetic tests; no browser or server lifecycle by default; `targeted` rejects empty/selector-less arguments instead of running unrestricted pytest | Mandatory default during development; rerun only directly affected tests after edits |
+| 2 — affected-component selector | `ARI_COMPONENT_REGRESSION_APPROVED=1 scripts/test.sh component [--base REF]` (`changed` alias; no-argument `scripts/test.sh` defaults to this selector and refuses without approval) | Changed-file selector: affected subsystem tests, changed frontend component browser files, documentation/research checks and changed-Python compile; architectural changes retain the mandatory control-safety regression set | **Requires explicit operator approval for each run via `ARI_COMPONENT_REGRESSION_APPROVED=1` or `--approve-component-regression`.** Never start automatically from repository guidance or diff scope |
 | 3 — full release validation | `ARI_FULL_REGRESSION_APPROVED=1 scripts/test.sh release` (`full` alias) | Complete pytest regression including all browser suites, using pytest-xdist `--dist loadfile` with conservative workers (default 2, max 4) and a single-run lock | **Requires explicit operator approval for each run** plus the approval variable/flag, and only for the triggers below |
 
 Targeted tests are mandatory by default. The levels are cumulative in
@@ -38,15 +38,20 @@ Compatibility entry points `fast`, `control`, `targeted`, `unit`, `docs`,
    changes run `scripts/test.sh docs` (`git diff --check` + relative-link check)
    only; do not run pytest or Python compile.
 4. Before `scripts/test.sh component`, `changed` or no-argument
-   `scripts/test.sh`, obtain explicit operator approval for that run. These
-   selectors inspect changed/staged/unstaged/untracked files and run affected
-   subsystem tests, changed-Python compile and documentation/research checks;
-   architectural changes retain the mandatory control-safety regression set.
-   Without `--base`, files are validated against `HEAD`. With `--base REF`, the
-   selector compares against `merge-base(REF, HEAD)`, covering committed branch
-   changes plus staged, unstaged and untracked changes while excluding the base
-   branch's own later commits. The selector remains a valid tool when the
-   operator explicitly approves it; it is never the automatic default.
+   `scripts/test.sh`, obtain explicit operator approval for that run; pass that
+   approval with `ARI_COMPONENT_REGRESSION_APPROVED=1` or
+   `--approve-component-regression` (the runner exits 77 and runs no tests
+   otherwise). These selectors inspect changed/staged/unstaged/untracked files
+   and run affected subsystem tests, changed-Python compile and
+   documentation/research checks; architectural changes retain the mandatory
+   control-safety regression set. Without `--base`, files are validated
+   against `HEAD`. With `--base REF`, the selector compares against
+   `merge-base(REF, HEAD)`, covering committed branch changes plus staged,
+   unstaged and untracked changes while excluding the base branch's own later
+   commits. The selector remains a valid tool when the operator explicitly
+   approves it; it is never the automatic default. `scripts/test.sh targeted`
+   requires at least one non-empty test path/node selector and refuses empty
+   or selector-less invocations rather than running the unrestricted suite.
 5. Before `scripts/test.sh release` or `full`, obtain explicit operator
    approval for that run and use `ARI_FULL_REGRESSION_APPROVED=1` or
    `--approve-full-regression`. Full release validation is reserved for its
@@ -89,9 +94,11 @@ scripts/test.sh research --all              # all public + available private-evi
 scripts/test.sh fast                        # compatibility alias: quick control/config smoke
 scripts/test.sh control                     # explicit control/auth/physical synthetic subset
 scripts/test.sh unit                        # all non-browser pytest files
-scripts/test.sh component                   # approval-gated selector (explicit operator approval required)
-scripts/test.sh component --base origin/main   # approval-gated branch selector
+scripts/test.sh component                   # approval-gated selector (refuses unless approved)
+ARI_COMPONENT_REGRESSION_APPROVED=1 scripts/test.sh component  # approved selector
+scripts/test.sh component --approve-component-regression --base origin/main  # approved branch selector
 scripts/test.sh changed                     # compatibility alias for component (approval required)
+scripts/test.sh targeted tests/test_interactive_control.py  # explicit non-empty selector required
 ARI_FULL_REGRESSION_APPROVED=1 scripts/test.sh release  # approval-gated full regression + browser
 scripts/test.sh full                        # compatibility alias for release (approval required)
 ```

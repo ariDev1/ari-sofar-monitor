@@ -2931,15 +2931,53 @@ def _owner_ems_execution_summary(payload: Any,
                     ownership_errors.append("generation_invalid")
                 else:
                     ownership_generation = int(suffix)
+            if gateway_lease is None:
+                ownership_errors.append("gateway_lease_missing")
+        elif held is False and gateway_lease is not None:
+            ownership_errors.append("gateway_lease_present_while_not_held")
         if gateway_lease is not None:
             if not isinstance(gateway_lease, Mapping):
                 ownership_errors.append("gateway_lease_invalid")
             else:
-                if gateway_lease.get("owner_id") not in (None, owner_id):
-                    ownership_errors.append("gateway_owner_mismatch")
-                if gateway_lease.get("mode") not in (
-                        None, "autonomous_control"):
-                    ownership_errors.append("gateway_mode_mismatch")
+                lease_errors: list[str] = []
+                lease_id = gateway_lease.get("lease_id")
+                if not _nonempty_text(lease_id):
+                    lease_errors.append("lease_id_missing")
+                if gateway_lease.get("owner_id") != owner_id or \
+                        not _nonempty_text(gateway_lease.get("owner_id")):
+                    lease_errors.append("owner_mismatch")
+                if gateway_lease.get("mode") != "autonomous_control":
+                    lease_errors.append("mode_mismatch")
+                ttl_s = _numeric(gateway_lease.get("ttl_s"))
+                if ttl_s is None or ttl_s <= 0 or ttl_s > 3600.0 + 1e-9:
+                    lease_errors.append("ttl_invalid")
+                acquired = _parse_iso(gateway_lease.get("acquired_at"))
+                renewed = _parse_iso(gateway_lease.get("renewed_at"))
+                if acquired is None:
+                    lease_errors.append("acquired_at_invalid")
+                if renewed is None:
+                    lease_errors.append("renewed_at_invalid")
+                if acquired is not None and renewed is not None and \
+                        renewed + 0.001 < acquired:
+                    lease_errors.append("renewed_before_acquired")
+                remaining_raw = gateway_lease.get("remaining_s")
+                if remaining_raw is not None:
+                    remaining = _numeric(remaining_raw)
+                    if remaining is None or remaining < 0:
+                        lease_errors.append("remaining_invalid")
+                    elif remaining <= 0:
+                        lease_errors.append("expired")
+                    elif ttl_s is not None and ttl_s > 0 and \
+                            remaining > ttl_s + 1.0:
+                        lease_errors.append("remaining_exceeds_ttl")
+                for marker in ("expired", "released", "revoked"):
+                    if gateway_lease.get(marker) is True:
+                        lease_errors.append(f"{marker}_marker_true")
+                if gateway_lease.get("active") is False:
+                    lease_errors.append("active_marker_false")
+                if lease_errors:
+                    ownership_errors.extend(
+                        f"gateway_lease:{error}" for error in lease_errors)
         if ownership_errors:
             inc("ems_ownership", "ems_ownership_invalid:" +
                 ",".join(ownership_errors))
@@ -4620,25 +4658,53 @@ def _unhealthy_device(item: Mapping[str, Any]) -> bool:
 
 
 class _QuantileTracker:
-    """Bounded streaming quantile tracker for latency metrics.
+    """Bounded streaming latency tracker with exact threshold counters.
 
-    Exact values are retained for small samples; larger streams use fixed
-    1 ms buckets up to 60 s with an overflow bucket (max remains exact). This
-    keeps memory independent of observation duration.
+    Acceptance decisions use exact streaming counts of samples at or below the
+    configured P95 threshold, independent of the descriptive quantile
+    approximation.
+
+    For descriptive reporting, exact values are retained for small samples;
+    larger streams use fixed 1 ms buckets up to 60 s with an overflow bucket
+    (max remains exact). Each bucket retains its count and maximum sample value,
+    giving a conservative, explicitly approximate upper-bound estimate.
+    Constant values still round-trip exactly without a ceiling jump at the
+    exact-to-histogram transition. Memory stays independent of observation
+    duration.
     """
 
     EXACT_LIMIT = 4096
     MAX_BUCKET_MS = 60000
 
-    def __init__(self) -> None:
+    def __init__(self, threshold: float | None = None) -> None:
         self._exact: list[float] = []
         self._buckets: Any | None = None
+        self._bucket_max: Any | None = None
+        self.threshold = (
+            float(threshold) if threshold is not None else None)
+        self.count_at_or_below_threshold = 0
         self.count = 0
         self.maximum: float | None = None
+
+    @property
+    def approximate(self) -> bool:
+        return self._buckets is not None
+
+    @property
+    def percentile_method(self) -> str:
+        return ("histogram_bucket_approximate" if self.approximate
+                else "exact")
+
+    def p95_within_threshold(self) -> bool | None:
+        if self.threshold is None or not self.count:
+            return None
+        return self.count_at_or_below_threshold * 100 >= self.count * 95
 
     def add(self, value: float) -> None:
         number = float(value)
         self.count += 1
+        if self.threshold is not None and number <= self.threshold:
+            self.count_at_or_below_threshold += 1
         if self.maximum is None or number > self.maximum:
             self.maximum = number
         index = min(self.MAX_BUCKET_MS, max(0, int(number)))
@@ -4647,18 +4713,24 @@ class _QuantileTracker:
             if len(self._exact) > self.EXACT_LIMIT:
                 self._buckets = array.array("I", [0]) * (
                     self.MAX_BUCKET_MS + 1)
+                self._bucket_max = array.array(
+                    "d", [float("-inf")]) * (self.MAX_BUCKET_MS + 1)
                 for previous in self._exact:
                     prev_index = min(
                         self.MAX_BUCKET_MS, max(0, int(previous)))
                     self._buckets[prev_index] += 1
+                    if previous > self._bucket_max[prev_index]:
+                        self._bucket_max[prev_index] = previous
                 self._exact = []
         else:
             self._buckets[index] += 1
+            if number > self._bucket_max[index]:
+                self._bucket_max[index] = number
 
     def percentile(self, fraction: float) -> float | None:
         if not self.count:
             return None
-        if self._buckets is None:
+        if self._buckets is None or self._bucket_max is None:
             return _percentile(self._exact, fraction)
         rank = min(self.count, max(
             1, int(math.ceil(float(fraction) * self.count))))
@@ -4670,7 +4742,10 @@ class _QuantileTracker:
             if seen >= rank:
                 if index == self.MAX_BUCKET_MS and self.maximum is not None:
                     return round(float(self.maximum), 3)
-                return round(float(index + 1), 3)
+                upper = float(self._bucket_max[index])
+                if math.isfinite(upper):
+                    return round(upper, 3)
+                return round(float(self.maximum), 3) if self.maximum is not None else None
         return round(float(self.maximum), 3) if self.maximum is not None else None
 
 
@@ -4837,24 +4912,31 @@ def _signed_net_counter_map() -> dict[str, tuple[str, str]]:
     return result
 
 
+def _signed_net_companions(name: str) -> tuple[str, str] | None:
+    """Return the positive/negative magnitude companions for a signed net."""
+    companions = _signed_net_counter_map().get(name)
+    if companions is not None:
+        return companions
+    if name.startswith("integrated_pcu_") and name.endswith("_net_wh"):
+        prefix = name[: -len("_net_wh")]
+        return (f"{prefix}_charge_wh", f"{prefix}_discharge_wh")
+    return None
+
+
 def _signed_net_delta_consistent(
         name: str, previous: float, current: float,
         previous_counters: Mapping[str, float],
         current_counters: Mapping[str, float]) -> tuple[bool, str]:
-    """Return whether a signed net decrease is explained by components.
+    """Return whether a signed net change is explained by components.
 
-    A genuine signed net-energy decrease has nondecreasing positive and
-    negative-magnitude counters and an exact net delta equal to
+    This is evaluated symmetrically for increases and decreases. A genuine
+    signed net-energy change has nondecreasing positive and negative-magnitude
+    components, a coherent ``net = positive - negative`` identity on both
+    samples, and an exact net delta equal to
     ``delta(positive) - delta(negative)``. Anything else (including a reset of
-    one or all counters) is not explained and must fail closed.
+    one or all counters, or a fabricated increase) fails closed.
     """
-    mapping = _signed_net_counter_map()
-    companions = mapping.get(name)
-    if companions is None and name.startswith("integrated_pcu_"):
-        parts = name.rsplit("_", 2)
-        if len(parts) == 3:
-            prefix = name[: len(name) - len("_net_wh")]
-            companions = (f"{prefix}_charge_wh", f"{prefix}_discharge_wh")
+    companions = _signed_net_companions(name)
     if companions is None:
         return False, "signed_net_components_unmapped"
     pos_name, neg_name = companions
@@ -4871,19 +4953,21 @@ def _signed_net_delta_consistent(
                          abs(neg_prev), abs(neg_cur)))
     if pos_cur < pos_prev - tolerance or neg_cur < neg_prev - tolerance:
         return False, "signed_net_component_decreased"
+    if abs(previous - (pos_prev - neg_prev)) > tolerance:
+        return False, "signed_net_previous_identity_mismatch"
+    if abs(current - (pos_cur - neg_cur)) > tolerance:
+        return False, "signed_net_identity_mismatch"
     expected_delta = (pos_cur - pos_prev) - (neg_cur - neg_prev)
     actual_delta = current - previous
-    if actual_delta >= 0:
-        return False, "not_a_decrease"
-    if expected_delta >= 0:
-        return False, f"signed_net_component_delta_inconsistent:{expected_delta}"
     if abs(actual_delta - expected_delta) > tolerance:
         return False, (
             f"signed_net_delta_mismatch:actual={actual_delta}:"
             f"expected={expected_delta}")
-    if abs(current - (pos_cur - neg_cur)) > tolerance:
-        return False, "signed_net_identity_mismatch"
-    return True, "explained_by_directional_components"
+    if actual_delta < 0:
+        return True, "explained_by_directional_components"
+    if actual_delta > 0:
+        return True, "consistent_signed_net_increase"
+    return True, "consistent_signed_net_unchanged"
 
 
 def _ems_execution_publication_newer(
@@ -4945,6 +5029,15 @@ class _EmsStreamState:
             "ownership_held_samples": 0,
             "ownership_owner_ids": set(),
             "ownership_changes": 0,
+            "gateway_lease_samples": 0,
+            "gateway_lease_present_samples": 0,
+            "gateway_lease_missing_samples": 0,
+            "gateway_lease_invalid_samples": 0,
+            "gateway_lease_expired_samples": 0,
+            "gateway_lease_renewals": 0,
+            "gateway_lease_renewal_regressions": 0,
+            "gateway_lease_renewal_gaps": 0,
+            "gateway_lease_identity_changes": 0,
             "restoration_required_samples": 0,
             "restoration_verified_samples": 0,
             "restoration_failed_samples": 0,
@@ -4981,6 +5074,7 @@ class _EmsStreamState:
             "last_restoration": None,
             "last_original_snapshot": None,
             "last_status_publication": None,
+            "_gateway_lease_prev": None,
             "_prev_write_count": None,
             "_pending_dispatch_events": [],
             "_prev_owner_id": None,
@@ -5147,6 +5241,158 @@ class _EmsStreamState:
             self.stats["_pending_overflow"] = False
         self.stats["event_last_sequence"] = self.stats["_seen_event_sequence"]
         self.stats["event_last_hash"] = self.stats["_seen_event_hash"]
+
+    def _validate_gateway_lease(self, execution: Mapping[str, Any],
+                                sample: Mapping[str, Any],
+                                sample_epoch: float | None) -> None:
+        """Independently validate the EMS controller's gateway lease.
+
+        The observer does not trust the controller's own ownership flag: while
+        ownership is held a matching autonomous gateway lease must be present,
+        structurally valid, unexpired at the evidence and observation times,
+        and continuously renewed under the same lease identity.
+        """
+        ownership = execution.get("ownership")
+        if not isinstance(ownership, Mapping):
+            return
+        held = ownership.get("held") is True
+        lease = ownership.get("gateway_lease")
+        if not held:
+            if isinstance(lease, Mapping):
+                self.stats["gateway_lease_invalid_samples"] += 1
+                self._add("ems_ownership",
+                          "ems_gateway_lease_present_without_ownership",
+                          sample)
+            self.stats["_gateway_lease_prev"] = None
+            return
+        self.stats["gateway_lease_samples"] += 1
+        if not isinstance(lease, Mapping):
+            self.stats["gateway_lease_missing_samples"] += 1
+            self._add("ems_ownership", "ems_gateway_lease_missing", sample)
+            return
+        self.stats["gateway_lease_present_samples"] += 1
+        owner_id = ownership.get("owner_id")
+        lease_id = lease.get("lease_id")
+        errors: list[str] = []
+        if not _nonempty_text(lease_id):
+            errors.append("lease_id_missing")
+        if lease.get("owner_id") != owner_id or \
+                not _nonempty_text(lease.get("owner_id")):
+            errors.append("owner_mismatch")
+        if lease.get("mode") != "autonomous_control":
+            errors.append("mode_mismatch")
+        ttl_s = _numeric(lease.get("ttl_s"))
+        if ttl_s is None or ttl_s <= 0 or ttl_s > 3600.0 + 1e-9:
+            errors.append("ttl_invalid")
+        acquired_epoch = _parse_iso(lease.get("acquired_at"))
+        renewed_epoch = _parse_iso(lease.get("renewed_at"))
+        if acquired_epoch is None:
+            errors.append("acquired_at_invalid")
+        if renewed_epoch is None:
+            errors.append("renewed_at_invalid")
+        if acquired_epoch is not None and renewed_epoch is not None and \
+                renewed_epoch + 0.001 < acquired_epoch:
+            errors.append("renewed_before_acquired")
+        remaining_raw = lease.get("remaining_s")
+        if remaining_raw is not None:
+            remaining = _numeric(remaining_raw)
+            if remaining is None or remaining < 0:
+                errors.append("remaining_invalid")
+            elif remaining <= 0:
+                errors.append("expired")
+            elif ttl_s is not None and ttl_s > 0 and \
+                    remaining > ttl_s + 1.0:
+                errors.append("remaining_exceeds_ttl")
+        for marker in ("expired", "released", "revoked"):
+            if lease.get(marker) is True:
+                errors.append(f"{marker}_marker_true")
+        if lease.get("active") is False:
+            errors.append("active_marker_false")
+        publication = execution.get("status_publication")
+        evaluation_epoch = None
+        if isinstance(publication, Mapping):
+            for field_name in (
+                    "execution_status_evaluated_at", "evaluated_at",
+                    "published_at"):
+                parsed = _parse_iso(publication.get(field_name))
+                if parsed is not None:
+                    evaluation_epoch = parsed
+                    break
+        if evaluation_epoch is None:
+            evaluation_epoch = _parse_iso(execution.get("evaluated_at"))
+        reference_epochs = [
+            float(value) for value in (sample_epoch, evaluation_epoch)
+            if isinstance(value, (int, float)) and not isinstance(value, bool)
+        ]
+        reference_epoch = max(reference_epochs) if reference_epochs else None
+        tolerance = 0.05
+        if renewed_epoch is not None and reference_epoch is not None and \
+                renewed_epoch > reference_epoch + 5.0:
+            errors.append("renewed_at_in_future")
+        if renewed_epoch is not None and ttl_s is not None and ttl_s > 0 and \
+                reference_epoch is not None:
+            expiry_epoch = renewed_epoch + ttl_s
+            if reference_epoch > expiry_epoch + tolerance:
+                errors.append(
+                    f"expired:expires_at={_utc_iso(expiry_epoch)}")
+        if errors:
+            self.stats["gateway_lease_invalid_samples"] += 1
+            if any(error.startswith("expired") or error == "remaining_expired"
+                   for error in errors):
+                self.stats["gateway_lease_expired_samples"] += 1
+            self._add("ems_ownership",
+                      "ems_gateway_lease_invalid:" + ",".join(errors),
+                      sample)
+        if not (_nonempty_text(lease_id) and acquired_epoch is not None and
+                renewed_epoch is not None and ttl_s is not None and
+                ttl_s > 0 and _nonempty_text(owner_id) and
+                lease.get("owner_id") == owner_id and
+                lease.get("mode") == "autonomous_control"):
+            return
+        previous = self.stats.get("_gateway_lease_prev")
+        if isinstance(previous, Mapping) and \
+                previous.get("owner_id") == owner_id:
+            if lease_id != previous.get("lease_id"):
+                self.stats["gateway_lease_identity_changes"] += 1
+                self._add(
+                    "ems_ownership",
+                    f"ems_gateway_lease_identity_changed:"
+                    f"{previous.get('lease_id')}->{lease_id}", sample)
+            else:
+                if abs(acquired_epoch -
+                       float(previous.get("acquired_epoch") or 0.0)) > 0.001:
+                    self._add(
+                        "ems_ownership",
+                        "ems_gateway_lease_acquired_at_changed", sample)
+                previous_renewed = float(
+                    previous.get("renewed_epoch") or 0.0)
+                if renewed_epoch + 0.001 < previous_renewed:
+                    self.stats["gateway_lease_renewal_regressions"] += 1
+                    self._add(
+                        "ems_ownership",
+                        f"ems_gateway_lease_renewed_at_regressed:"
+                        f"{previous_renewed}->{renewed_epoch}", sample)
+                elif renewed_epoch > previous_renewed + 0.001:
+                    self.stats["gateway_lease_renewals"] += 1
+                    previous_ttl = _numeric(previous.get("ttl_s"))
+                    if previous_ttl is not None and previous_ttl > 0 and \
+                            renewed_epoch > previous_renewed + \
+                            previous_ttl + tolerance:
+                        self.stats["gateway_lease_renewal_gaps"] += 1
+                        self._add(
+                            "ems_ownership",
+                            f"ems_gateway_lease_renewal_gap:"
+                            f"previous_renewed_at={previous_renewed}:"
+                            f"renewed_at={renewed_epoch}:"
+                            f"ttl_s={previous_ttl}", sample)
+        self.stats["_gateway_lease_prev"] = {
+            "owner_id": owner_id,
+            "lease_id": lease_id,
+            "acquired_epoch": acquired_epoch,
+            "renewed_epoch": renewed_epoch,
+            "ttl_s": ttl_s,
+            "sample_epoch": sample_epoch,
+        }
 
     def _reconcile_write_counts(self, execution: Mapping[str, Any],
                                 sample: Mapping[str, Any]) -> None:
@@ -5389,6 +5635,8 @@ class _EmsStreamState:
                 if self.stats["_prev_owner_id"] is not None:
                     self.stats["ownership_changes"] += 1
                     self.stats["_prev_owner_id"] = None
+            self._validate_gateway_lease(
+                execution_summary, sample, sample_epoch)
             restoration = execution_summary.get("restoration")
             if isinstance(restoration, Mapping):
                 if restoration.get("required") is True:
@@ -5528,7 +5776,8 @@ class _EmsStreamState:
         stats["service_versions"] = sorted(stats["service_versions"])
         stats["ownership_owner_ids"] = sorted(stats["ownership_owner_ids"])
         for key in ("_prev_write_count", "_pending_dispatch_events",
-                    "_prev_owner_id", "_original_digest",
+                    "_prev_owner_id", "_gateway_lease_prev",
+                    "_original_digest",
                     "_seen_event_sequence", "_seen_event_hash",
                     "request_ids", "_baseline_write_dispatch_count",
                     "_baseline_max_verified_write_count",
@@ -5582,9 +5831,12 @@ class _OwnerStreamState:
                 "counters": {},
                 "snapshot_pcu_dual_counters": {},
                 "decreases": [],
+                "increases": [],
                 "classified_decreases": [],
                 "signed_decreases": [],
                 "signed_decreases_accepted": 0,
+                "signed_increases": [],
+                "signed_increases_accepted": 0,
                 "checkpoint_errors": 0,
             },
             "acquisition_cycles": {
@@ -5761,6 +6013,57 @@ class _OwnerStreamState:
                 f"{counter_label}:"
                 f"{record.get('previous_wh')}->{record.get('current_wh')}",
                 sample)
+
+    def _add_signed_net_inconsistency(
+            self, record: dict[str, Any], sample: Mapping[str, Any], *,
+            counter_label: str) -> None:
+        energy = self.stats["energy"]
+        sample_epoch = sample.get("epoch")
+        prev_epoch = record.pop("_previous_epoch", None)
+        cause = _annotation_for_range(
+            prev_epoch if isinstance(prev_epoch, (int, float)) else None,
+            sample_epoch if isinstance(sample_epoch, (int, float)) else None,
+            self.ev.annotation_items)
+        if cause:
+            record["classification"] = f"external:{cause}"
+            if len(energy["classified_decreases"]) < 100:
+                energy["classified_decreases"].append(record)
+            self.ev.append_classified_event({
+                **record, "owner": self.device_id,
+                "kind": "energy_inconsistency"})
+        else:
+            record["classification"] = "unexplained"
+            if len(energy["increases"]) < 100:
+                energy["increases"].append(record)
+            self.add_violation("energy_continuity", counter_label, sample)
+
+    def _validate_signed_net_non_decrease(
+            self, name: str, previous: float, current: float,
+            previous_counters: Mapping[str, float],
+            current_counters: Mapping[str, float],
+            record: dict[str, Any], sample: Mapping[str, Any], *,
+            counter_label: str) -> None:
+        if _signed_net_companions(name) is None:
+            return
+        consistent, reason = _signed_net_delta_consistent(
+            name, previous, current, previous_counters, current_counters)
+        if consistent:
+            energy = self.stats["energy"]
+            energy["signed_increases_accepted"] += 1
+            if len(energy["signed_increases"]) < 100:
+                energy["signed_increases"].append({
+                    **{key: value for key, value in record.items()
+                       if not key.startswith("_")},
+                    "classification": (
+                        "legitimate_signed_net_increase"
+                        if current > previous else
+                        "consistent_signed_net_unchanged"),
+                    "reason": reason,
+                })
+            return
+        self._add_signed_net_inconsistency(
+            {**record, "signed_net_inconsistency_reason": reason},
+            sample, counter_label=counter_label)
 
     def _consume_events(self, summary: Any, sample: Mapping[str, Any]) -> None:
         self.stats["_new_failure_events"] = []
@@ -6060,6 +6363,20 @@ class _OwnerStreamState:
                         current_counters=current_flat,
                         companion_name=companion,
                         previous_value=previous[0], current_value=value)
+                elif previous is not None and kind == "net" and \
+                        value > previous[0] + 1e-9:
+                    record = {
+                        "timestamp": sample.get("timestamp"),
+                        "counter": f"pcu_dual:{key}",
+                        "previous_wh": previous[0],
+                        "current_wh": value,
+                        "_previous_epoch": previous[1],
+                    }
+                    self._validate_signed_net_non_decrease(
+                        f"integrated_pcu_{module_key}_lv_net_wh",
+                        previous[0], value, previous_flat, current_flat,
+                        record, sample,
+                        counter_label=f"pcu_dual_counter_inconsistent:{key}")
                 prev_map[key] = (
                     value, sample_epoch if sample_epoch is not None else 0.0)
         for missing_key in sorted(set(prev_map) - set(current_values)):
@@ -6119,6 +6436,20 @@ class _OwnerStreamState:
                     current_counters=current_values,
                     companion_name=name,
                     previous_value=previous[0], current_value=value)
+            elif previous is not None and \
+                    _signed_net_companions(name) is not None and \
+                    value > previous[0] + 1e-9:
+                record = {
+                    "timestamp": sample.get("timestamp"),
+                    "counter": name,
+                    "previous_wh": previous[0],
+                    "current_wh": value,
+                    "_previous_epoch": previous[1],
+                }
+                self._validate_signed_net_non_decrease(
+                    name, previous[0], value, previous_values,
+                    current_values, record, sample,
+                    counter_label=f"counter_inconsistent:{name}")
             prev[name] = (
                 value,
                 sample_epoch if sample_epoch is not None else 0.0,
@@ -6945,8 +7276,13 @@ class _ObservationStreamEvaluator:
         self.retention_observed_samples = 0
         self.retention_missing_samples = 0
         # Owner-mode accumulators.
+        p95_threshold_ms = _numeric(thresholds.get("max_api_p95_ms"))
+        if p95_threshold_ms is None:
+            p95_threshold_ms = float(DEFAULT_THRESHOLDS["max_api_p95_ms"])
+        self.api_p95_threshold_ms = float(p95_threshold_ms)
         self.endpoint_stats: dict[str, dict[str, Any]] = {}
-        self.overall_latency = _QuantileTracker()
+        self.overall_latency = _QuantileTracker(
+            threshold=self.api_p95_threshold_ms)
         self.total_requests = 0
         self.total_errors = 0
         self.total_5xx = 0
@@ -6987,7 +7323,8 @@ class _ObservationStreamEvaluator:
         self.v_initialized = self.architecture == ARCHITECTURE_VIEWER_SQLITE
         if self.v_initialized:
             self.v_endpoint_stats: dict[str, dict[str, Any]] = {}
-            self.v_overall_latency = _QuantileTracker()
+            self.v_overall_latency = _QuantileTracker(
+                threshold=self.api_p95_threshold_ms)
             self.v_total_requests = 0
             self.v_total_errors = 0
             self.v_total_5xx = 0
@@ -7678,6 +8015,11 @@ class _ObservationStreamEvaluator:
                 "p50_ms": latency.percentile(0.50),
                 "p95_ms": latency.percentile(0.95),
                 "p99_ms": latency.percentile(0.99),
+                "p50_ms_approximate": latency.approximate,
+                "p95_ms_approximate": latency.approximate,
+                "p99_ms_approximate": latency.approximate,
+                "percentiles_approximate": latency.approximate,
+                "percentile_method": latency.percentile_method,
                 "max_ms": (round(float(latency.maximum), 3)
                            if latency.maximum is not None else None),
                 "max_response_bytes": stats["max_response_bytes"],
@@ -7685,13 +8027,18 @@ class _ObservationStreamEvaluator:
         overall_p95 = self.overall_latency.percentile(0.95)
         overall_max = (round(float(self.overall_latency.maximum), 3)
                        if self.overall_latency.maximum is not None else None)
+        overall_p95_within = self.overall_latency.p95_within_threshold()
+        overall_approx = self.overall_latency.approximate
         if self.total_requests == 0:
             self.failures.append("no_http_requests_observed")
-        if overall_p95 is not None and \
-                overall_p95 > float(self.thresholds["max_api_p95_ms"]):
+        if overall_p95_within is False:
             self.failures.append(
-                f"api_p95_latency_exceeds_threshold:{overall_p95}>"
-                f"{self.thresholds['max_api_p95_ms']}")
+                "api_p95_latency_exceeds_threshold:"
+                f"count_at_or_below_threshold="
+                f"{self.overall_latency.count_at_or_below_threshold}:"
+                f"total={self.overall_latency.count}:"
+                f"threshold_ms={self.overall_latency.threshold}:"
+                f"approx_p95_ms={overall_p95}")
         if overall_max is not None and \
                 overall_max > float(self.thresholds["max_api_max_ms"]):
             self.failures.append(
@@ -7719,6 +8066,18 @@ class _ObservationStreamEvaluator:
             "overall_p50_ms": self.overall_latency.percentile(0.50),
             "overall_p95_ms": overall_p95,
             "overall_p99_ms": self.overall_latency.percentile(0.99),
+            "overall_p50_ms_approximate": overall_approx,
+            "overall_p95_ms_approximate": overall_approx,
+            "overall_p99_ms_approximate": overall_approx,
+            "overall_percentiles_approximate": overall_approx,
+            "overall_percentile_method": (
+                self.overall_latency.percentile_method),
+            "overall_p95_decision_method": "exact_threshold_count",
+            "overall_p95_threshold_ms": self.overall_latency.threshold,
+            "overall_p95_count_total": self.overall_latency.count,
+            "overall_p95_count_at_or_below_threshold": (
+                self.overall_latency.count_at_or_below_threshold),
+            "overall_p95_within_threshold": overall_p95_within,
             "overall_max_ms": overall_max,
             "endpoints": endpoint_summary,
             "version_values": [],
@@ -8012,6 +8371,11 @@ class _ObservationStreamEvaluator:
                 "p50_ms": latency.percentile(0.50),
                 "p95_ms": latency.percentile(0.95),
                 "p99_ms": latency.percentile(0.99),
+                "p50_ms_approximate": latency.approximate,
+                "p95_ms_approximate": latency.approximate,
+                "p99_ms_approximate": latency.approximate,
+                "percentiles_approximate": latency.approximate,
+                "percentile_method": latency.percentile_method,
                 "max_ms": (round(float(latency.maximum), 3)
                            if latency.maximum is not None else None),
                 "max_response_bytes": stats["max_response_bytes"],
@@ -8019,13 +8383,18 @@ class _ObservationStreamEvaluator:
         overall_p95 = self.v_overall_latency.percentile(0.95)
         overall_max = (round(float(self.v_overall_latency.maximum), 3)
                        if self.v_overall_latency.maximum is not None else None)
+        overall_p95_within = self.v_overall_latency.p95_within_threshold()
+        overall_approx = self.v_overall_latency.approximate
         if self.v_total_requests == 0:
             self.failures.append("no_http_requests_observed")
-        if overall_p95 is not None and \
-                overall_p95 > float(self.thresholds["max_api_p95_ms"]):
+        if overall_p95_within is False:
             self.failures.append(
-                f"api_p95_latency_exceeds_threshold:{overall_p95}>"
-                f"{self.thresholds['max_api_p95_ms']}")
+                "api_p95_latency_exceeds_threshold:"
+                f"count_at_or_below_threshold="
+                f"{self.v_overall_latency.count_at_or_below_threshold}:"
+                f"total={self.v_overall_latency.count}:"
+                f"threshold_ms={self.v_overall_latency.threshold}:"
+                f"approx_p95_ms={overall_p95}")
         if overall_max is not None and \
                 overall_max > float(self.thresholds["max_api_max_ms"]):
             self.failures.append(
@@ -8069,6 +8438,18 @@ class _ObservationStreamEvaluator:
             "overall_p50_ms": self.v_overall_latency.percentile(0.50),
             "overall_p95_ms": overall_p95,
             "overall_p99_ms": self.v_overall_latency.percentile(0.99),
+            "overall_p50_ms_approximate": overall_approx,
+            "overall_p95_ms_approximate": overall_approx,
+            "overall_p99_ms_approximate": overall_approx,
+            "overall_percentiles_approximate": overall_approx,
+            "overall_percentile_method": (
+                self.v_overall_latency.percentile_method),
+            "overall_p95_decision_method": "exact_threshold_count",
+            "overall_p95_threshold_ms": self.v_overall_latency.threshold,
+            "overall_p95_count_total": self.v_overall_latency.count,
+            "overall_p95_count_at_or_below_threshold": (
+                self.v_overall_latency.count_at_or_below_threshold),
+            "overall_p95_within_threshold": overall_p95_within,
             "overall_max_ms": overall_max,
             "endpoints": endpoint_summary,
             "version_values": sorted(self.v_versions),
