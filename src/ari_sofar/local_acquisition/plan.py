@@ -42,6 +42,8 @@ PHASE3A_MEASURED_LATENCY_S = {
     "remote3_mask": 0.042,
     "internal_measurement_mask": 0.042,
     "pcu_selector": 0.040,
+    "pcu_population": 0.050,
+    "pcu_identity": 0.060,
     "pcu_state_temperature": 0.050,
     "pcu_electrical": 0.055,
 }
@@ -154,6 +156,12 @@ PARTIAL_MASK_BLOCK_NAMES = frozenset(
 # selector 0x6044 is read for provenance and never written). Optional/slow:
 # these blocks are scheduled only in cycle slack and never enter the essential
 # 1 s acquisition sequence.
+PCU_POPULATION_SPEC = LocalBlockSpec(
+    "pcu_population", 0x6004, 1, "pcu", "pcu",
+    "Read-only PCU online population 0x6004/1 for selected identity validation")
+PCU_IDENTITY_SPEC = LocalBlockSpec(
+    "pcu_identity", 0x6010, 11, "pcu", "pcu",
+    "Read-only selected PCU module identity/serial 0x6010/11")
 PCU_SPECS_ORDER = (
     LocalBlockSpec("pcu_selector", 0x6044, 1, "pcu", "pcu",
                    "PCU selector readback 0x6044/1; selected module only"),

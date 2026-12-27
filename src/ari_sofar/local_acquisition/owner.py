@@ -41,14 +41,16 @@ from .plan import (
     ALL_SPECS, DC_BUS_SPEC, ESSENTIAL_NAMES, ESSENTIAL_SPECS,
     GATED_BLOCK_MASKS, LOAD_REGISTER_NAMES, MASK_NAMES, MASK_SPECS_ORDER,
     OPTIONAL_MASK_SPECS, PARTIAL_MASK_BLOCK_NAMES, CONTROL_SPECS_ORDER,
-    PCU_SPECS_ORDER, SPEC_BY_NAME, STATE_SPEC, LocalBlockSpec,
-    TimingEstimator, spec_for_range,
+    PCU_POPULATION_SPEC, PCU_IDENTITY_SPEC, PCU_SPECS_ORDER, SPEC_BY_NAME,
+    STATE_SPEC, LocalBlockSpec, TimingEstimator, spec_for_range,
 )
 from .pcu_investigation import (
     PcuInvestigationError, PcuInvestigationTransaction, decode_pcu_identity,
 )
 from .pcu_persistence import (
-    PcuDualLastVerifiedStore, PcuLastVerifiedStore, PcuPersistenceError,
+    PcuDualLastVerifiedStore, PcuLastVerifiedStore,
+    PcuSelectedIdentityStore, PcuPersistenceError,
+    build_pcu_selected_identity_result,
     normalize_verified_pcu_investigation,
 )
 from .pcu_dual import (
@@ -219,6 +221,10 @@ class LocalAcquisitionOwner:
             config.pcu_dual_last_verified_path, device_id=config.device_id,
             gateway_channel=config.gateway.channel,
             slave_id=config.gateway.slave_id, wall_clock=self.wall_clock)
+        self.pcu_selected_identity_store = PcuSelectedIdentityStore(
+            config.pcu_selected_identity_path, device_id=config.device_id,
+            gateway_channel=config.gateway.channel,
+            slave_id=config.gateway.slave_id, wall_clock=self.wall_clock)
         self.ownership = AcquisitionOwnership(config.ownership_path,
                                               wall_clock=self.wall_clock)
         self.recorder: LocalAcquisitionRecorder | None = None
@@ -275,6 +281,17 @@ class LocalAcquisitionOwner:
         self._gateway_busy = False
         self._resume_requested = False
         self._last_persist_mono: float | None = None
+        self._pcu_selected_identity_record: dict[str, Any] | None = None
+        self._pcu_selected_identity_load_error: str | None = None
+        self._pcu_selected_identity_needs_verification = True
+        self._pcu_selected_identity_verified_mono: float | None = None
+        try:
+            loaded_selected = self.pcu_selected_identity_store.load()
+        except PcuPersistenceError as exc:
+            loaded_selected = None
+            self._pcu_selected_identity_load_error = str(exc)
+        if loaded_selected is not None:
+            self._pcu_selected_identity_record = loaded_selected
         self._pcu_investigation: PcuInvestigationTransaction | None = None
         self._pcu_investigation_result: dict[str, Any] | None = None
         self._pcu_investigation_last_verified_result: dict[str, Any] | None = None
@@ -386,6 +403,23 @@ class LocalAcquisitionOwner:
                 "restoration_verified": True,
                 "freshness": "last_verified",
                 "file_name": self.pcu_dual_capture_store.path.name,
+            })
+        if self._pcu_selected_identity_load_error is not None:
+            self._emit("pcu_selected_identity_rejected", "warning", {
+                "reason": self._pcu_selected_identity_load_error,
+                "file_name": self.pcu_selected_identity_store.path.name,
+                "action": "selected PCU identity will be reacquired read-only",
+            })
+        elif self._pcu_selected_identity_record is not None:
+            record = self._pcu_selected_identity_record
+            self._emit("pcu_selected_identity_loaded", "info", {
+                "selector": record.get("selector"),
+                "module_id": record.get("module_id"),
+                "serial_ascii": record.get("serial_ascii"),
+                "population": record.get("population"),
+                "verified_at": record.get("verified_at"),
+                "freshness": "last_verified_requires_reverification",
+                "file_name": self.pcu_selected_identity_store.path.name,
             })
         self._persist()
         # Publish the initial completed buffer (no device reads) so snapshot
@@ -859,8 +893,8 @@ class LocalAcquisitionOwner:
             return None
         return word
 
-    def _pcu_known_identities(self) -> dict[int, dict[str, Any]]:
-        """Collect module serial/code identity evidence already verified."""
+    def _legacy_pcu_known_identities(self) -> dict[int, dict[str, Any]]:
+        """Collect module identity evidence from ARI investigation/dual paths."""
         identities: dict[int, dict[str, Any]] = {}
 
         def add(module_id: Any, serial: Any, raw_words: Any, source: str) -> None:
@@ -936,6 +970,237 @@ class LocalAcquisitionOwner:
                     "pcu_dual_last_verified_restoration")
         return identities
 
+    def _pcu_known_identities(self) -> dict[int, dict[str, Any]]:
+        """Collect verified module identities, including selected read-only evidence."""
+        identities = self._legacy_pcu_known_identities()
+        record = self._pcu_selected_identity_record
+        if isinstance(record, Mapping):
+            module_id = record.get("module_id")
+            serial = record.get("serial_ascii")
+            raw = record.get("identity_raw_words")
+            if isinstance(module_id, int) and not isinstance(module_id, bool) \
+                    and 1 <= module_id <= 32 and \
+                    isinstance(serial, str) and serial.strip() and \
+                    isinstance(raw, (list, tuple)):
+                identities.setdefault(module_id, {
+                    "module_id": module_id,
+                    "serial_ascii": serial.strip(),
+                    "raw_words": list(raw),
+                    "source": "pcu_selected_identity_last_verified",
+                })
+        return identities
+
+    def _pcu_selected_identity_required(self) -> bool:
+        """Explicit read-only selected-identity path (Labor Stage 1 contract)."""
+        return bool(self.config.pcu_selected_identity_enabled)
+
+    def _pcu_selected_identity_verification_due(
+            self, selector: int | None, now_mono: float) -> bool:
+        if not self._pcu_selected_identity_required():
+            return False
+        record = self._pcu_selected_identity_record
+        if not isinstance(record, Mapping):
+            return True
+        if self._pcu_selected_identity_needs_verification:
+            return True
+        if selector is not None and (
+                record.get("selector") != selector or
+                record.get("module_id") != selector):
+            return True
+        if self._pcu_selected_identity_verified_mono is None:
+            return True
+        record_session = record.get("gateway_session_id")
+        current_session = self._cycle_gateway_session or self._gateway_session()
+        if record_session is not None and current_session is not None and \
+                record_session != current_session:
+            return True
+        age = now_mono - self._pcu_selected_identity_verified_mono
+        if age < 0 or age >= self.config.pcu_identity_interval_s:
+            return True
+        return False
+
+    def _pcu_selected_identity_summary(
+            self, *, verification_performed: bool, reason: str | None,
+            population_result: BlockResult | None = None,
+            identity_result: BlockResult | None = None) -> dict[str, Any]:
+        record = self._pcu_selected_identity_record
+        summary: dict[str, Any] = {
+            "mode": "read_only_selected_identity",
+            "verification_performed": bool(verification_performed),
+            "verified": reason is None and isinstance(record, Mapping),
+            "reason": reason,
+            "no_selector_write": True,
+            "selector_bracketed": True,
+            "population_required": True,
+            "serial_required": True,
+        }
+        if isinstance(record, Mapping):
+            summary.update({
+                "selector": record.get("selector"),
+                "population": record.get("population"),
+                "population_raw_words": list(
+                    record.get("population_raw_words") or []),
+                "module_id": record.get("module_id"),
+                "serial_ascii": record.get("serial_ascii"),
+                "identity_raw_words": list(
+                    record.get("identity_raw_words") or []),
+                "verified_at": record.get("verified_at"),
+                "gateway_session_id": record.get("gateway_session_id"),
+            })
+        if population_result is not None:
+            summary["attempted_population_raw_words"] = (
+                list(population_result.raw)
+                if population_result.raw is not None else None)
+            summary["attempted_population_outcome"] = population_result.outcome
+            if population_result.error_category:
+                summary["attempted_population_error_category"] = \
+                    population_result.error_category
+        if identity_result is not None:
+            summary["attempted_identity_raw_words"] = (
+                list(identity_result.raw)
+                if identity_result.raw is not None else None)
+            summary["attempted_identity_outcome"] = identity_result.outcome
+            if identity_result.error_category:
+                summary["attempted_identity_error_category"] = \
+                    identity_result.error_category
+        if reason is not None:
+            summary["verified"] = False
+        return summary
+
+    def _verify_and_persist_selected_identity(
+            self, *, selector: int, pre: BlockResult,
+            population_result: BlockResult, identity_result: BlockResult,
+            post: BlockResult, sequence: int, now_mono: float
+            ) -> tuple[bool, str | None]:
+        if population_result.outcome != "success" or \
+                population_result.raw is None:
+            return False, (population_result.error_category or
+                           population_result.outcome or "population_unavailable")
+        if identity_result.outcome != "success" or \
+                identity_result.raw is None:
+            return False, (identity_result.error_category or
+                           identity_result.outcome or "identity_unavailable")
+        if post.outcome != "success" or post.raw is None:
+            return False, (post.error_category or post.outcome or
+                           "selector_after_unavailable")
+        if pre.raw != post.raw:
+            return False, "selector_inconsistent"
+        verified_at = _iso(post.response_received_at) \
+            if post.response_received_at else _iso(_utc(self.wall_clock))
+        try:
+            record = build_pcu_selected_identity_result(
+                selector_before_raw=list(pre.raw),
+                selector_after_raw=list(post.raw),
+                selector_before_request_started_at=_iso(pre.request_started_at),
+                selector_before_response_received_at=(
+                    _iso(pre.response_received_at)
+                    if pre.response_received_at else None),
+                selector_after_request_started_at=_iso(post.request_started_at),
+                selector_after_response_received_at=(
+                    _iso(post.response_received_at)
+                    if post.response_received_at else None),
+                population_raw_words=list(population_result.raw),
+                population_request_started_at=_iso(
+                    population_result.request_started_at),
+                population_response_received_at=(
+                    _iso(population_result.response_received_at)
+                    if population_result.response_received_at else None),
+                identity_raw_words=list(identity_result.raw),
+                identity_request_started_at=_iso(
+                    identity_result.request_started_at),
+                identity_response_received_at=(
+                    _iso(identity_result.response_received_at)
+                    if identity_result.response_received_at else None),
+                population_latency_ms=population_result.latency_ms,
+                identity_latency_ms=identity_result.latency_ms,
+                gateway_session_id=self._cycle_gateway_session,
+                sequence=sequence,
+                verified_at=verified_at,
+            )
+        except PcuPersistenceError as exc:
+            return False, exc.category or "invalid_identity_evidence"
+        existing = self._pcu_selected_identity_record
+        if isinstance(existing, Mapping) and \
+                existing.get("selector") == selector and \
+                existing.get("serial_ascii") != record.get("serial_ascii"):
+            return False, "identity_mismatch_existing_record"
+        self._pcu_selected_identity_record = record
+        self._pcu_selected_identity_verified_mono = now_mono
+        self._pcu_selected_identity_needs_verification = False
+        try:
+            self.pcu_selected_identity_store.save_result(record)
+        except (PcuPersistenceError, OSError) as exc:
+            self._emit("pcu_selected_identity_persistence_failed", "warning", {
+                "error": f"{type(exc).__name__}: {exc}",
+                "file_name": self.pcu_selected_identity_store.path.name,
+                "action": "kept fresh in-memory verification; will reverify after reconnect",
+            })
+        self._emit("pcu_selected_identity_verified", "info", {
+            "selector": record.get("selector"),
+            "population": record.get("population"),
+            "module_id": record.get("module_id"),
+            "serial_ascii": record.get("serial_ascii"),
+            "verified_at": record.get("verified_at"),
+            "gateway_session_id": record.get("gateway_session_id"),
+            "no_selector_write": True,
+        })
+        return True, None
+
+    def _invalidate_pcu_selected_identity(
+            self, reason: str, sequence: int, now_mono: float) -> None:
+        if not self._pcu_selected_identity_required():
+            return
+        was_due = self._pcu_selected_identity_needs_verification
+        self._pcu_selected_identity_needs_verification = True
+        self._pcu_selected_identity_verified_mono = None
+        for spec in PCU_SPECS_ORDER:
+            self._last_attempt_mono.pop(spec.name, None)
+            internal = self._blocks.get(spec.name)
+            if not isinstance(internal, dict):
+                continue
+            selector_check = internal.get("selector_check")
+            if isinstance(selector_check, Mapping):
+                check = copy.deepcopy(dict(selector_check))
+                check["attribution"] = "withheld"
+                check["withheld_reason"] = reason
+                check["error_category"] = "selector_identity_issue"
+                check["identity_verified"] = False
+                identity = check.get("identity")
+                if isinstance(identity, Mapping):
+                    identity = dict(identity)
+                    identity["verified"] = False
+                    identity["reason"] = reason
+                    check["identity"] = identity
+                selected = check.get("selected_identity")
+                if isinstance(selected, Mapping):
+                    selected = dict(selected)
+                    selected["verified"] = False
+                    selected["reason"] = reason
+                    check["selected_identity"] = selected
+                internal["selector_check"] = check
+            latest = internal.get("latest")
+            if isinstance(latest, Mapping) and \
+                    latest.get("outcome") == "success":
+                withheld = dict(latest)
+                raw = latest.get("raw_words")
+                withheld["outcome"] = "attribution_withheld"
+                withheld["raw_words"] = None
+                withheld["withheld_raw_words"] = (
+                    list(raw) if isinstance(raw, (list, tuple)) else None)
+                withheld["error"] = (
+                    f"Selected-module attribution withheld: {reason}")
+                withheld["error_category"] = "selector_identity_issue"
+                withheld["_observed_mono"] = now_mono
+                internal["latest"] = withheld
+        if not was_due:
+            self._emit("pcu_selected_identity_reverification_required",
+                       "warning", {
+                "reason": reason,
+                "sequence": sequence,
+                "action": "selected PCU measurements withheld until fresh "
+                          "selector/population/identity verification; no write",
+            })
+
     def _pcu_selector_identity(
             self, selector: int | None) -> dict[str, Any]:
         known = self._pcu_known_identities()
@@ -1000,17 +1265,18 @@ class LocalAcquisitionOwner:
         }
 
     def _run_pcu_group(self, sequence: int, now_mono: float):
-        """Read selector -> state/temp -> electrical -> selector verification.
+        """Read selector -> [population/identity] -> state/temp -> electrical
+        -> selector verification.
 
-        The group is only scheduled when all four serial reads fit in the
-        cycle budget. Both selector reads bracket the group and are preserved
-        in the selector block's ``selector_check`` evidence; no selector write
-        is ever performed. Selected-module measurements are published only
-        when the bracket is consistent and module identity evidence is
-        verified; otherwise raw words are preserved explicitly as withheld
-        evidence and no fresh/success result is recorded.
+        In selected read-only identity mode (Labor), population and identity
+        are acquired inside the selector bracket on startup, after reconnect,
+        on gateway-session change and at pcu_identity_interval_s. The verified
+        identity is persisted owner-only; selected measurements are withheld
+        unless selector, population, serial identity and freshness all pass.
+        No selector write is ever performed.
         """
         selector_spec, state_spec, electrical_spec = PCU_SPECS_ORDER
+        selected_identity_mode = self._pcu_selected_identity_required()
         reads = 0
         errors = 0
         connection_lost = False
@@ -1036,67 +1302,195 @@ class LocalAcquisitionOwner:
             "selector_before": selector_before,
             "selector_after": None,
         }
+        population_result = None
+        identity_result = None
+        identity_verification_performed = False
+        identity_verification_error: str | None = None
         if pre.outcome != "success" or pre.raw is None:
             state_result = electrical_result = post = None
+            if selected_identity_mode:
+                identity_verification_error = "selector_before_unavailable"
         elif not self._cycle_allows_local_acquisition():
             yielded = True
             state_result = electrical_result = post = None
+            if selected_identity_mode:
+                identity_verification_error = "ownership_yielded"
         else:
-            state_result = self._read_raw_spec(state_spec, sequence, now_mono)
-            reads += 1
-            if state_result.outcome != "success":
-                errors += 1
-            if state_result.error_category == "connection_lost":
-                connection_lost = True
-            if not self._cycle_allows_local_acquisition():
-                yielded = True
-                electrical_result = post = None
-            else:
-                electrical_result = self._read_raw_spec(
-                    electrical_spec, sequence, now_mono)
+            if selected_identity_mode and \
+                    self._pcu_selected_identity_verification_due(
+                        selector_before, now_mono):
+                identity_verification_performed = True
+                population_result = self._read_raw_spec(
+                    PCU_POPULATION_SPEC, sequence, now_mono)
                 reads += 1
-                if electrical_result.outcome != "success":
+                if population_result.outcome != "success":
                     errors += 1
-                if electrical_result.error_category == "connection_lost":
+                if population_result.error_category == "connection_lost":
                     connection_lost = True
                 if not self._cycle_allows_local_acquisition():
                     yielded = True
-                    post = None
-                else:
-                    try:
-                        post = _read_block(
-                            self._device, self.transport,
-                            "pcu_selector_verify",
-                            selector_spec.address, selector_spec.count)
-                    except Exception as exc:
-                        at = _utc(self.wall_clock)
-                        post = BlockResult(
-                            "pcu_selector_verify", selector_spec.address,
-                            selector_spec.count, at, at, None, None,
-                            "communication_error", f"{type(exc).__name__}: {exc}",
-                            error_category=("coordination_error"
-                                            if isinstance(exc, ChannelLockError)
-                                            else "communication_error"))
+                elif not connection_lost:
+                    identity_result = self._read_raw_spec(
+                        PCU_IDENTITY_SPEC, sequence, now_mono)
                     reads += 1
-                    if post.outcome != "success":
+                    if identity_result.outcome != "success":
                         errors += 1
-                    if post.error_category == "connection_lost":
+                    if identity_result.error_category == "connection_lost":
                         connection_lost = True
-                    selector_after = self._selector_word(post.raw)
-                    selector_check["after_outcome"] = post.outcome
-                    selector_check["after_raw"] = (
-                        list(post.raw) if post.raw is not None else None)
-                    selector_check["after_response_received_at"] = (
-                        _iso(post.response_received_at)
-                        if post.response_received_at else None)
-                    selector_check["selector_after"] = selector_after
-                    selector_check["consistent"] = bool(
-                        pre.raw == post.raw and
-                        post.outcome == "success" and
-                        selector_before in (1, 2) and
-                        selector_after == selector_before)
+            if yielded:
+                state_result = electrical_result = post = None
+            elif connection_lost:
+                state_result = electrical_result = post = None
+            else:
+                state_result = self._read_raw_spec(
+                    state_spec, sequence, now_mono)
+                reads += 1
+                if state_result.outcome != "success":
+                    errors += 1
+                if state_result.error_category == "connection_lost":
+                    connection_lost = True
+                if not self._cycle_allows_local_acquisition():
+                    yielded = True
+                    electrical_result = post = None
+                else:
+                    electrical_result = self._read_raw_spec(
+                        electrical_spec, sequence, now_mono)
+                    reads += 1
+                    if electrical_result.outcome != "success":
+                        errors += 1
+                    if electrical_result.error_category == "connection_lost":
+                        connection_lost = True
+                    if not self._cycle_allows_local_acquisition():
+                        yielded = True
+                        post = None
+                    else:
+                        try:
+                            post = _read_block(
+                                self._device, self.transport,
+                                "pcu_selector_verify",
+                                selector_spec.address, selector_spec.count)
+                        except Exception as exc:
+                            at = _utc(self.wall_clock)
+                            post = BlockResult(
+                                "pcu_selector_verify", selector_spec.address,
+                                selector_spec.count, at, at, None, None,
+                                "communication_error",
+                                f"{type(exc).__name__}: {exc}",
+                                error_category=(
+                                    "coordination_error"
+                                    if isinstance(exc, ChannelLockError)
+                                    else "communication_error"))
+                        reads += 1
+                        if post.outcome != "success":
+                            errors += 1
+                        if post.error_category == "connection_lost":
+                            connection_lost = True
+                        selector_after = self._selector_word(post.raw)
+                        selector_check["after_outcome"] = post.outcome
+                        selector_check["after_raw"] = (
+                            list(post.raw) if post.raw is not None else None)
+                        selector_check["after_response_received_at"] = (
+                            _iso(post.response_received_at)
+                            if post.response_received_at else None)
+                        selector_check["selector_after"] = selector_after
+                        selector_check["consistent"] = bool(
+                            pre.raw == post.raw and
+                            post.outcome == "success" and
+                            selector_before in (1, 2) and
+                            selector_after == selector_before)
+
+        if selected_identity_mode:
+            if identity_verification_error is None and \
+                    not identity_verification_performed:
+                record = self._pcu_selected_identity_record
+                if not isinstance(record, Mapping):
+                    identity_verification_error = "selected_identity_missing"
+                elif record.get("selector") != selector_before or \
+                        record.get("module_id") != selector_before:
+                    identity_verification_error = \
+                        "selected_identity_selector_mismatch"
+                elif self._pcu_selected_identity_verified_mono is None:
+                    identity_verification_error = \
+                        "selected_identity_not_verified_this_process"
+                else:
+                    age = now_mono - self._pcu_selected_identity_verified_mono
+                    if age < 0 or age >= self.config.pcu_identity_interval_s:
+                        identity_verification_error = "selected_identity_stale"
+                    else:
+                        current_session = (
+                            self._cycle_gateway_session or
+                            self._gateway_session())
+                        record_session = record.get("gateway_session_id")
+                        if record_session is not None and \
+                                current_session is not None and \
+                                record_session != current_session:
+                            identity_verification_error = \
+                                "selected_identity_gateway_session_changed"
+            elif identity_verification_error is None:
+                if population_result is None or \
+                        population_result.outcome != "success" or \
+                        population_result.raw is None:
+                    identity_verification_error = (
+                        (population_result.error_category or
+                         population_result.outcome)
+                        if population_result is not None else
+                        "population_unavailable")
+                elif identity_result is None or \
+                        identity_result.outcome != "success" or \
+                        identity_result.raw is None:
+                    identity_verification_error = (
+                        (identity_result.error_category or
+                         identity_result.outcome)
+                        if identity_result is not None else
+                        "identity_unavailable")
+                elif not selector_check["consistent"]:
+                    identity_verification_error = "selector_inconsistent"
+                else:
+                    ok, error = self._verify_and_persist_selected_identity(
+                        selector=selector_before,
+                        pre=pre,
+                        population_result=population_result,
+                        identity_result=identity_result,
+                        post=post,
+                        sequence=sequence,
+                        now_mono=now_mono)
+                    if not ok:
+                        identity_verification_error = error
+            if identity_verification_error is not None:
+                self._pcu_selected_identity_needs_verification = True
+                self._pcu_selected_identity_verified_mono = None
+                if identity_verification_performed:
+                    self._emit(
+                        "pcu_selected_identity_verification_failed",
+                        "warning", {
+                            "selector": selector_before,
+                            "reason": identity_verification_error,
+                            "sequence": sequence,
+                            "no_selector_write": True,
+                            "action": "selected PCU measurements withheld; "
+                                      "fresh read-only identity verification "
+                                      "required",
+                        })
+
         identity_check = self._pcu_selector_identity(selector_before)
+        if selected_identity_mode and identity_verification_error is not None:
+            identity_check = {
+                "identity_checked": True,
+                "identity_verified": False,
+                "identity_source": "pcu_selected_identity_verification",
+                "identity_module_id": (
+                    selector_before if selector_before in (1, 2) else None),
+                "identity_serial_ascii": None,
+                "identity_reason": identity_verification_error,
+            }
         selector_check.update(identity_check)
+        if selected_identity_mode:
+            selector_check["selected_identity"] = \
+                self._pcu_selected_identity_summary(
+                    verification_performed=identity_verification_performed,
+                    reason=identity_verification_error,
+                    population_result=population_result,
+                    identity_result=identity_result)
         selector_check["identity"] = {
             "checked": identity_check.get("identity_checked"),
             "verified": identity_check.get("identity_verified"),
@@ -1186,6 +1580,12 @@ class LocalAcquisitionOwner:
             # Failed PCU-group communication also invalidates cached mask
             # support; do not keep trusting pre-failure mask evidence.
             self._invalidate_masks()
+            if selected_identity_mode:
+                self._pcu_selected_identity_needs_verification = True
+                self._pcu_selected_identity_verified_mono = None
+        if selected_identity_mode and connection_lost:
+            self._invalidate_pcu_selected_identity(
+                "connection_lost_reverify_required", sequence, now_mono)
         return reads, errors, connection_lost, yielded
 
     def _read_raw_spec(self, spec: LocalBlockSpec, sequence: int,
@@ -1850,6 +2250,16 @@ class LocalAcquisitionOwner:
         self._resume_requested = False
         self._cycle_gateway_session = self._gateway_session()
         self._cycle_gateway_session_sequence = sequence
+        if self._pcu_selected_identity_required() and \
+                isinstance(self._pcu_selected_identity_record, Mapping):
+            record_session = self._pcu_selected_identity_record.get(
+                "gateway_session_id")
+            if record_session is not None and \
+                    self._cycle_gateway_session is not None and \
+                    record_session != self._cycle_gateway_session:
+                self._invalidate_pcu_selected_identity(
+                    "gateway_session_changed_reverify_required",
+                    sequence, now_mono)
         lease, allowed = self.ownership.ensure_local(
             self.config.owner_id, ttl_s=self.config.ownership_ttl_s)
         # Validate ownership once per cycle (including conflict checks); the
@@ -2052,6 +2462,17 @@ class LocalAcquisitionOwner:
                                         "pcu", "pcu",
                                         "PCU selector after check"),
                                     self.clock()))
+                    if self._pcu_selected_identity_required():
+                        record = self._pcu_selected_identity_record
+                        rec_selector = (record.get("selector")
+                                        if isinstance(record, Mapping) else None)
+                        if self._pcu_selected_identity_verification_due(
+                                rec_selector, self.clock()):
+                            estimate += (
+                                self._timing.estimate(
+                                    PCU_POPULATION_SPEC, self.clock()) +
+                                self._timing.estimate(
+                                    PCU_IDENTITY_SPEC, self.clock()))
                     elapsed = self.clock() - now_mono
                     # The optional 4-read selected-PCU group is a single
                     # periodic unit.  Essential acquisition alone takes
@@ -2129,6 +2550,10 @@ class LocalAcquisitionOwner:
                         self._execute_pcu_investigation_action(
                             action, sequence)
                         reads += 1
+            if connection_lost and self._pcu_selected_identity_required():
+                self._invalidate_pcu_selected_identity(
+                    "connection_lost_reverify_required",
+                    sequence, self.clock())
         finally:
             with self._condition:
                 self._gateway_busy = False

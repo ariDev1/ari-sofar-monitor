@@ -134,11 +134,18 @@ transport provenance hooks.
 * Labor is supported by the same read-only local-owner and `shared_snapshot`
   contract (for example a lightweight Toshi Labor owner with its own gateway,
   token, state directory and SSH tunnel). Labor-specific capability handling is
-  preserved: the ARI PCU selected-module schedule is disabled by default for
-  `inverter_lab` (`pcu_enabled=false`; the reviewed Labor gateway has no ARI PCU
-  intervals and V112351 PCU compatibility is unconfirmed), and ARI-only PCU
-  selector commissioning/dual switching remains rejected for Labor. Existing
-  Labor direct-gateway/SOLARMAN paths remain selectable rollback options.
+  preserved: `pcu_enabled` defaults false for `inverter_lab`, and ARI-only PCU
+  selector commissioning/dual switching remains rejected for Labor. When the
+  reviewed Labor gateway PCU allowlist and `pcu_enabled=true` are separately
+  enabled, `pcu_selected_identity_enabled=true` uses the read-only selected
+  identity path: selector-bracketed population `0x6004/1` and identity
+  `0x6010/11` captured inside the existing optional 30 s PCU group, persisted
+  owner-only as `pcu-selected-identity.json`, reverified after startup,
+  reconnect and gateway-session change (and on `pcu_identity_interval_s`), with
+  selected measurements withheld whenever selector, population, serial identity
+  or freshness validation fails. No selector write or dual-PCU switching is
+  performed. Existing Labor direct-gateway/SOLARMAN paths remain selectable
+  rollback options.
 * Existing viewer/API/storage schema v9 contracts are unchanged; provenance
   timestamps are stored in existing block/measurement timestamp fields.
 * Physical write authority is absent from the local owner, shadow controller

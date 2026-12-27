@@ -25,6 +25,8 @@ from .pcu_investigation import (
     PCU_IDENTITY_ADDRESS,
     PCU_IDENTITY_COUNT,
     PCU_INVESTIGATION_CONTRACT,
+    PCU_POPULATION_ADDRESS,
+    PCU_POPULATION_COUNT,
     PCU_SELECTOR_ADDRESS,
     PCU_STATE_TEMPERATURE_ADDRESS,
     PCU_STATE_TEMPERATURE_COUNT,
@@ -40,6 +42,10 @@ PCU_LAST_VERIFIED_MAX_BYTES = 512 * 1024
 PCU_DUAL_LAST_VERIFIED_SCHEMA = "ari_sofar_pcu_dual_last_verified_v1"
 PCU_DUAL_LAST_VERIFIED_FILENAME = "pcu-dual-last-verified.json"
 PCU_DUAL_LAST_VERIFIED_MAX_BYTES = 256 * 1024
+PCU_SELECTED_IDENTITY_CONTRACT = "ari_sofar_pcu_selected_identity_v1"
+PCU_SELECTED_IDENTITY_SCHEMA = "ari_sofar_pcu_selected_identity_v1"
+PCU_SELECTED_IDENTITY_FILENAME = "pcu-selected-identity.json"
+PCU_SELECTED_IDENTITY_MAX_BYTES = 64 * 1024
 
 VERIFIED_CONTRACTS = frozenset({
     PCU_INVESTIGATION_CONTRACT,
@@ -662,6 +668,384 @@ class PcuLastVerifiedStore:
             if normalized != dict(result):
                 raise PcuPersistenceError(
                     "persisted PCU capture contains non-canonical or extra fields",
+                    category="incompatible_schema")
+            return normalized
+
+
+def _optional_latency(value: Any, name: str) -> float | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or \
+            not math.isfinite(float(value)) or float(value) < 0:
+        raise PcuPersistenceError(
+            f"{name} must be non-negative and finite",
+            category="invalid_evidence")
+    return round(float(value), 3)
+
+
+def build_pcu_selected_identity_result(
+        *,
+        selector_before_raw: Any, selector_after_raw: Any,
+        selector_before_request_started_at: Any,
+        selector_before_response_received_at: Any,
+        selector_after_request_started_at: Any,
+        selector_after_response_received_at: Any,
+        population_raw_words: Any,
+        population_request_started_at: Any,
+        population_response_received_at: Any,
+        identity_raw_words: Any,
+        identity_request_started_at: Any,
+        identity_response_received_at: Any,
+        population_latency_ms: Any = None,
+        identity_latency_ms: Any = None,
+        gateway_session_id: Any = None,
+        sequence: Any = None,
+        verified_at: Any = None) -> dict[str, Any]:
+    """Build canonical read-only selected-module identity evidence."""
+    decoded = decode_pcu_identity(list(identity_raw_words or []))
+    result = {
+        "contract": PCU_SELECTED_IDENTITY_CONTRACT,
+        "outcome": "success",
+        "ok": True,
+        "verified": True,
+        "read_only": True,
+        "no_selector_write": True,
+        "selector_bracketed": True,
+        "population_verified": True,
+        "serial_identity_verified": True,
+        "verified_at": verified_at,
+        "selector": (selector_before_raw[0]
+                     if isinstance(selector_before_raw, (list, tuple))
+                     and len(selector_before_raw) == 1 else None),
+        "selector_before_raw": selector_before_raw,
+        "selector_after_raw": selector_after_raw,
+        "selector_before_request_started_at":
+            selector_before_request_started_at,
+        "selector_before_response_received_at":
+            selector_before_response_received_at,
+        "selector_after_request_started_at":
+            selector_after_request_started_at,
+        "selector_after_response_received_at":
+            selector_after_response_received_at,
+        "population": (population_raw_words[0]
+                       if isinstance(population_raw_words, (list, tuple))
+                       and len(population_raw_words) == 1 else None),
+        "population_address": PCU_POPULATION_ADDRESS,
+        "population_quantity": PCU_POPULATION_COUNT,
+        "population_raw_words": population_raw_words,
+        "population_request_started_at": population_request_started_at,
+        "population_response_received_at": population_response_received_at,
+        "population_latency_ms": population_latency_ms,
+        "module_id": decoded.get("module_id"),
+        "identity_address": PCU_IDENTITY_ADDRESS,
+        "identity_quantity": PCU_IDENTITY_COUNT,
+        "identity_raw_words": identity_raw_words,
+        "identity_request_started_at": identity_request_started_at,
+        "identity_response_received_at": identity_response_received_at,
+        "identity_latency_ms": identity_latency_ms,
+        "serial_words": decoded.get("serial_words"),
+        "serial_bytes_hex": decoded.get("serial_bytes_hex"),
+        "serial_ascii": decoded.get("serial_ascii"),
+        "serial_decode_status": decoded.get("serial_decode_status"),
+        "serial_type_note": decoded.get("serial_type_note"),
+        "gateway_session_id": gateway_session_id,
+        "sequence": sequence,
+    }
+    return normalize_pcu_selected_identity_result(result)
+
+
+def normalize_pcu_selected_identity_result(result: Any) -> dict[str, Any]:
+    """Validate one read-only selected-module identity verification record."""
+    if not isinstance(result, Mapping):
+        raise PcuPersistenceError(
+            "selected PCU identity result must be an object",
+            category="invalid_evidence")
+    if result.get("contract") != PCU_SELECTED_IDENTITY_CONTRACT or \
+            result.get("outcome") != "success":
+        raise PcuPersistenceError(
+            "selected PCU identity contract/outcome is invalid",
+            category="incompatible_contract")
+    for flag in ("ok", "verified", "read_only", "no_selector_write",
+                 "selector_bracketed", "population_verified",
+                 "serial_identity_verified"):
+        _require_bool(result.get(flag), f"result.{flag}", True)
+    selector_before = _require_words(
+        result.get("selector_before_raw"), "selector_before_raw", 1)
+    selector_after = _require_words(
+        result.get("selector_after_raw"), "selector_after_raw", 1)
+    selector = _require_int(result.get("selector"), "selector",
+                            minimum=1, maximum=32)
+    if selector_before != [selector] or selector_after != [selector]:
+        raise PcuPersistenceError(
+            "selected PCU selector bracket does not match selector",
+            category="identity_mismatch")
+    population_words = _require_words(
+        result.get("population_raw_words"), "population_raw_words", 1)
+    population = _require_int(result.get("population"), "population",
+                              minimum=1, maximum=32)
+    if population_words != [population] or population < selector:
+        raise PcuPersistenceError(
+            "selected PCU population is invalid for selector",
+            category="invalid_evidence")
+    if result.get("population_address") != PCU_POPULATION_ADDRESS or \
+            result.get("population_quantity") != PCU_POPULATION_COUNT:
+        raise PcuPersistenceError(
+            "selected PCU population address/quantity mismatch",
+            category="incompatible_evidence")
+    identity_words = _require_words(
+        result.get("identity_raw_words"), "identity_raw_words",
+        PCU_IDENTITY_COUNT)
+    decoded = decode_pcu_identity(identity_words)
+    module_id = _require_int(result.get("module_id"), "module_id",
+                             minimum=1, maximum=32)
+    if module_id != selector or decoded.get("module_id") != module_id:
+        raise PcuPersistenceError(
+            "selected PCU identity module_id does not match selector",
+            category="identity_mismatch")
+    if result.get("identity_address") != PCU_IDENTITY_ADDRESS or \
+            result.get("identity_quantity") != PCU_IDENTITY_COUNT:
+        raise PcuPersistenceError(
+            "selected PCU identity address/quantity mismatch",
+            category="incompatible_evidence")
+    serial = decoded.get("serial_ascii")
+    if not isinstance(serial, str) or not serial.strip():
+        raise PcuPersistenceError(
+            "selected PCU identity serial is missing or non-printable",
+            category="identity_mismatch")
+    for key in ("serial_words", "serial_bytes_hex", "serial_ascii",
+                "serial_decode_status", "serial_type_note"):
+        if result.get(key) != decoded.get(key):
+            raise PcuPersistenceError(
+                f"selected PCU identity {key} contradicts raw words",
+                category="identity_mismatch")
+
+    before_req = _parse_timestamp(
+        result.get("selector_before_request_started_at"),
+        "selector_before_request_started_at")
+    before_resp = _parse_timestamp(
+        result.get("selector_before_response_received_at"),
+        "selector_before_response_received_at")
+    pop_req = _parse_timestamp(
+        result.get("population_request_started_at"),
+        "population_request_started_at")
+    pop_resp = _parse_timestamp(
+        result.get("population_response_received_at"),
+        "population_response_received_at")
+    identity_req = _parse_timestamp(
+        result.get("identity_request_started_at"),
+        "identity_request_started_at")
+    identity_resp = _parse_timestamp(
+        result.get("identity_response_received_at"),
+        "identity_response_received_at")
+    after_req = _parse_timestamp(
+        result.get("selector_after_request_started_at"),
+        "selector_after_request_started_at")
+    after_resp = _parse_timestamp(
+        result.get("selector_after_response_received_at"),
+        "selector_after_response_received_at")
+    verified_at = _parse_timestamp(result.get("verified_at"),
+                                   "verified_at")
+    if not (before_req <= before_resp <= pop_req <= pop_resp <=
+            identity_req <= identity_resp <= after_req <= after_resp <=
+            verified_at):
+        raise PcuPersistenceError(
+            "selected PCU identity timestamps are not monotonic/sequential",
+            category="invalid_evidence")
+    population_latency = _optional_latency(
+        result.get("population_latency_ms"), "population_latency_ms")
+    identity_latency = _optional_latency(
+        result.get("identity_latency_ms"), "identity_latency_ms")
+    session = result.get("gateway_session_id")
+    if session is not None and (not isinstance(session, str) or
+                                not session.strip()):
+        raise PcuPersistenceError(
+            "gateway_session_id must be a non-empty string or null",
+            category="invalid_evidence")
+    sequence = result.get("sequence")
+    if sequence is not None:
+        _require_int(sequence, "sequence", minimum=0)
+    canonical = {
+        "contract": PCU_SELECTED_IDENTITY_CONTRACT,
+        "outcome": "success",
+        "ok": True,
+        "verified": True,
+        "read_only": True,
+        "no_selector_write": True,
+        "selector_bracketed": True,
+        "population_verified": True,
+        "serial_identity_verified": True,
+        "verified_at": result.get("verified_at"),
+        "selector": selector,
+        "selector_before_raw": selector_before,
+        "selector_after_raw": selector_after,
+        "selector_before_request_started_at":
+            result.get("selector_before_request_started_at"),
+        "selector_before_response_received_at":
+            result.get("selector_before_response_received_at"),
+        "selector_after_request_started_at":
+            result.get("selector_after_request_started_at"),
+        "selector_after_response_received_at":
+            result.get("selector_after_response_received_at"),
+        "population": population,
+        "population_address": PCU_POPULATION_ADDRESS,
+        "population_quantity": PCU_POPULATION_COUNT,
+        "population_raw_words": population_words,
+        "population_request_started_at":
+            result.get("population_request_started_at"),
+        "population_response_received_at":
+            result.get("population_response_received_at"),
+        "population_latency_ms": population_latency,
+        "module_id": module_id,
+        "identity_address": PCU_IDENTITY_ADDRESS,
+        "identity_quantity": PCU_IDENTITY_COUNT,
+        "identity_raw_words": identity_words,
+        "identity_request_started_at":
+            result.get("identity_request_started_at"),
+        "identity_response_received_at":
+            result.get("identity_response_received_at"),
+        "identity_latency_ms": identity_latency,
+        "serial_words": decoded.get("serial_words"),
+        "serial_bytes_hex": decoded.get("serial_bytes_hex"),
+        "serial_ascii": serial,
+        "serial_decode_status": decoded.get("serial_decode_status"),
+        "serial_type_note": decoded.get("serial_type_note"),
+        "gateway_session_id": session,
+        "sequence": sequence,
+    }
+    return canonical
+
+
+class PcuSelectedIdentityStore:
+    """Atomic owner-only store for the latest read-only selected PCU identity."""
+
+    def __init__(self, path: str | Path, *, device_id: str,
+                 gateway_channel: str, slave_id: int,
+                 wall_clock: Callable[[], datetime] | None = None):
+        self.path = Path(path).expanduser()
+        self.device_id = str(device_id)
+        self.gateway_channel = str(gateway_channel)
+        self.slave_id = int(slave_id)
+        self._wall_clock = wall_clock or (lambda: datetime.now(timezone.utc))
+        self._lock = threading.RLock()
+        self._write_count = 0
+
+    @property
+    def write_count(self) -> int:
+        with self._lock:
+            return self._write_count
+
+    def _device_identity(self) -> dict[str, Any]:
+        return {
+            "device_id": self.device_id,
+            "gateway_channel": self.gateway_channel,
+            "slave_id": self.slave_id,
+        }
+
+    def save_result(self, result: Mapping[str, Any]) -> dict[str, Any]:
+        compact = normalize_pcu_selected_identity_result(result)
+        payload: dict[str, Any] = {
+            "schema": PCU_SELECTED_IDENTITY_SCHEMA,
+            "device_id": self.device_id,
+            "device_identity": self._device_identity(),
+            "persisted_at": _utc_iso(self._wall_clock()),
+            "result": compact,
+        }
+        payload["result_sha256"] = _canonical_digest(compact)
+        payload["record_sha256"] = _canonical_digest(payload)
+        with self._lock:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                self.path.parent.chmod(0o700)
+            except OSError:
+                pass
+            encoded = (json.dumps(payload, sort_keys=True, indent=2,
+                                  ensure_ascii=True) + "\n").encode("utf-8")
+            if len(encoded) > PCU_SELECTED_IDENTITY_MAX_BYTES:
+                raise PcuPersistenceError(
+                    "selected PCU identity exceeds bounded file size",
+                    category="incompatible_evidence")
+            temp = self.path.with_name(
+                f".{self.path.name}.tmp.{os.getpid()}.{threading.get_ident()}")
+            fd = os.open(temp, os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o600)
+            try:
+                os.write(fd, encoded)
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            try:
+                temp.chmod(0o600)
+            except OSError:
+                pass
+            os.replace(temp, self.path)
+            _fsync_directory(self.path.parent)
+            self._write_count += 1
+        return compact
+
+    def load(self) -> dict[str, Any] | None:
+        with self._lock:
+            if not self.path.exists() and not self.path.is_symlink():
+                return None
+            try:
+                info = self.path.lstat()
+            except OSError as exc:
+                raise PcuPersistenceError(
+                    f"cannot stat selected PCU identity: {exc}",
+                    category="corrupt_file") from exc
+            if not stat.S_ISREG(info.st_mode):
+                raise PcuPersistenceError(
+                    "selected PCU identity must be a regular file",
+                    category="corrupt_file")
+            if stat.S_IMODE(info.st_mode) & 0o077:
+                raise PcuPersistenceError(
+                    "selected PCU identity must be owner-only (0600)",
+                    category="permissions")
+            if info.st_size > PCU_SELECTED_IDENTITY_MAX_BYTES:
+                raise PcuPersistenceError(
+                    "selected PCU identity exceeds bounded size",
+                    category="corrupt_file")
+            try:
+                data = json.loads(self.path.read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError, ValueError) as exc:
+                raise PcuPersistenceError(
+                    f"selected PCU identity is unreadable or corrupt: {exc}",
+                    category="corrupt_file") from exc
+            if not isinstance(data, dict) or \
+                    data.get("schema") != PCU_SELECTED_IDENTITY_SCHEMA:
+                raise PcuPersistenceError(
+                    "selected PCU identity schema is incompatible",
+                    category="incompatible_schema")
+            digest = data.get("record_sha256")
+            unsigned = {key: value for key, value in data.items()
+                        if key != "record_sha256"}
+            if not isinstance(digest, str) or \
+                    digest != _canonical_digest(unsigned):
+                raise PcuPersistenceError(
+                    "selected PCU identity record checksum failed",
+                    category="integrity_mismatch")
+            if data.get("device_id") != self.device_id:
+                raise PcuPersistenceError(
+                    "selected PCU identity device_id does not match",
+                    category="identity_mismatch")
+            identity = data.get("device_identity")
+            if not isinstance(identity, Mapping) or \
+                    identity.get("device_id") != self.device_id or \
+                    identity.get("gateway_channel") != self.gateway_channel or \
+                    identity.get("slave_id") != self.slave_id:
+                raise PcuPersistenceError(
+                    "selected PCU identity device identity does not match",
+                    category="identity_mismatch")
+            result = data.get("result")
+            result_digest = data.get("result_sha256")
+            if not isinstance(result, Mapping) or \
+                    not isinstance(result_digest, str) or \
+                    result_digest != _canonical_digest(result):
+                raise PcuPersistenceError(
+                    "selected PCU identity result checksum failed",
+                    category="integrity_mismatch")
+            normalized = normalize_pcu_selected_identity_result(result)
+            if normalized != dict(result):
+                raise PcuPersistenceError(
+                    "selected PCU identity contains non-canonical or extra fields",
                     category="incompatible_schema")
             return normalized
 

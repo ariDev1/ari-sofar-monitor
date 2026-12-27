@@ -26,10 +26,19 @@ battery_limits_interval_s = 5.0
 passive_fault_bms_interval_s = 5.0
 # Selected PCU module telemetry 0x6044/1, 0x6020/3, 0x602C/4: optional slow
 # FC03 reads scheduled only in cycle slack; selector is read, never written.
-# Disabled by default for Labor/inverter_lab because V112351 PCU compatibility
-# and the reviewed Labor gateway allowlist do not include this ARI interval.
+# Disabled by default for Labor/inverter_lab because pcu_enabled defaults false
+# for non-ARI device IDs. Labor V112351 read-only selected-module support is
+# verified live (Stage 1) when the reviewed PCU allowlist is present.
 pcu_interval_s = 30.0
 pcu_enabled = true
+# Opt-in read-only selected-module identity path for gateway/device deployments
+# without ARI investigation/dual selection evidence (for example Labor): reads
+# selector-bracketed population 0x6004/1 and identity 0x6010/11, persists the
+# verified serial identity owner-only, reverifies after reconnect/restart and on
+# this interval, and withholds selected measurements if anything is ambiguous.
+# No selector write, dual-PCU switching or commissioning is involved.
+pcu_identity_interval_s = 300.0
+pcu_selected_identity_enabled = false
 mask_refresh_s = 300.0
 max_control_blocks_per_cycle = 3
 snapshot_max_age_s = 3.0
