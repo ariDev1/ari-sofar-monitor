@@ -326,6 +326,57 @@ def test_local_config_example_and_validation():
         load_controller_config(ROOT / "config.local-acquisition.example.toml")
 
 
+def test_multidevice_shared_snapshot_interfaces_do_not_collide(tmp_path):
+    """ARI and Labor may each have an independent shared_snapshot endpoint."""
+    token = tmp_path / "token"
+    token.write_text("api-token")
+    token.chmod(0o600)
+    config = tmp_path / "monitor.toml"
+    config.write_text(f'''database = "{tmp_path / 'db.sqlite'}"
+catalogue = "{ROOT / 'registers/sofar_hyd_g3.toml'}"
+
+[[devices]]
+id = "inverter_home"
+name = "ARI"
+enabled = true
+catalogue = "sofar_hyd_g3_v06"
+active_interface = "local_snapshot"
+
+[[devices.interfaces]]
+id = "local_snapshot"
+transport = "shared_snapshot"
+address = "127.0.0.1"
+port = 18082
+enabled = true
+token_file = "{token}"
+use_tls = false
+
+[[devices]]
+id = "inverter_lab"
+name = "Labor"
+enabled = true
+catalogue = "sofar_hyd_g3_v06"
+active_interface = "local_snapshot"
+
+[[devices.interfaces]]
+id = "local_snapshot"
+transport = "shared_snapshot"
+address = "127.0.0.1"
+port = 18083
+enabled = true
+token_file = "{token}"
+use_tls = false
+''', encoding="utf-8")
+    settings = load_settings(config)
+    assert not settings.invalid_devices
+    assert {tuple(d.id for d in settings.devices)} == {("inverter_home", "inverter_lab")}
+    by_id = {d.id: d for d in settings.devices}
+    assert by_id["inverter_home"].port == 18082
+    assert by_id["inverter_lab"].port == 18083
+    assert by_id["inverter_home"].transport == "shared_snapshot"
+    assert by_id["inverter_lab"].transport == "shared_snapshot"
+
+
 def test_labor_local_acquisition_config_pcu_disabled_and_snapshot(tmp_path):
     """Labor local owner works without copying ARI PCU assumptions."""
     transport = FakeReadTransport()

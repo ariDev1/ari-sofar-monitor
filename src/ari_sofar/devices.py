@@ -810,14 +810,19 @@ def load_settings(path: str | Path) -> Settings:
                 else:
                     remote_channels[key] = device.id
                 continue
-            channel = (interface.address, interface.port)
-            for index, seen in ((channels, channel),
-                                (serials, interface.logger_serial)):
-                if seen in index:
+            channel = (str(interface.address).strip().lower(), interface.port)
+            if channel in channels:
+                invalid.extend(((device.id, "Duplicate physical communication channel"),
+                                (channels[channel], "Duplicate physical communication channel")))
+            else:
+                channels[channel] = device.id
+            if interface.transport == "solarman_v5":
+                seen = interface.logger_serial
+                if seen in serials:
                     invalid.extend(((device.id, "Duplicate physical communication channel"),
-                                    (index[seen], "Duplicate physical communication channel")))
+                                    (serials[seen], "Duplicate physical communication channel")))
                 else:
-                    index[seen] = device.id
+                    serials[seen] = device.id
     unsafe = {name for name, _ in invalid}
     retention_hours = parse_retention_hours(data.get("retention_hours"))
     system_log_max_size_mb = parse_system_log_max_size_mb(
