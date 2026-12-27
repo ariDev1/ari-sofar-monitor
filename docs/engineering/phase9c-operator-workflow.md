@@ -84,6 +84,15 @@ Observed running state on the deployed `65374f8` revision:
      the budget cannot preserve the restoration reserve; the action is
      unavailable with that reason in status, and active regulation, ownership
      and the original obligation remain unchanged.
+   - The same pre-write budget check runs for `Start EMS` and
+     `Transfer & Activate` against a prospective original snapshot before it is
+     persisted. After a verified `Stop & Restore` that consumed the last
+     reserved write (`8/8`), a refused Start/Transfer preserves the restored
+     `monitoring` state (`restored_and_stopped`), `restoration_required=false`,
+     `restoration_verified=true`, `active_profile=null`, released ownership and
+     the original snapshot digest/bytes; readiness and actions report
+     `write_budget_reserved_for_restoration` instead of overwriting the
+     obligation and entering a misleading `active_profile_unavailable` fault.
    - Never changes the captured original restoration snapshot. A repeated
      activation is a zero-write no-op.
    - Controller status now publishes `active_profile`,
@@ -241,6 +250,9 @@ tests/test_phase9c_operator_workflow.py + browser workflows
 tests/test_phase9b_lifecycle.py + 8.7D restoration + recovery integrity +
   EMS autonomous execution (85 passed)
 tests/test_supervised_ems_commissioning.py (20 passed)
+follow-up operator-workflow regression: failed budget-limited Start/Transfer
+  after Stop & Restore preserves restored state and original evidence
+  (tests/test_phase9c_operator_workflow.py; included in 120 focused passed)
 tests/test_ems_controller.py + tests/test_ems_autonomous_execution.py +
   8.7D restoration sequencing (previous focused run)
 tests/test_ems_controller_panel_browser.py / viewer / earlier browser runs

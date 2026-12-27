@@ -3503,15 +3503,13 @@ class AutonomousExecutionManager:
             steps += 1
         return steps
 
-    def _restoration_write_reserve(
-            self, desired: Mapping[str, Any] | None = None) -> int:
-        """Guaranteed write slots retained for the captured restore plan.
-
-        Normal commands may use only the budget above this reserve; explicit
-        Stop & Restore writes may consume the reserved slots.
-        """
-        original_doc = (self._original
-                        if isinstance(self._original, Mapping) else None)
+    def _restoration_write_reserve_from(
+            self, original_record: Mapping[str, Any] | None,
+            desired: Mapping[str, Any] | None, *,
+            restoration_required: bool,
+            active_profile: Mapping[str, Any] | None) -> int:
+        original_doc = (original_record
+                        if isinstance(original_record, Mapping) else None)
         original = (original_doc.get("original")
                     if isinstance(original_doc, Mapping) else None)
         if not isinstance(original, Mapping) or \
@@ -3521,10 +3519,9 @@ class AutonomousExecutionManager:
             # A draft cannot free a live restoration slot. Protect both
             # the existing obligation and the proposed post-write state.
             targets = [desired] if desired is not None else []
-            if self._state.get("restoration_required") or not targets:
-                active = self._stored_active_profile()
-                if active is not None:
-                    targets.append(active)
+            if restoration_required or not targets:
+                if active_profile is not None:
+                    targets.append(active_profile)
                 elif not targets:
                     return MAX_RESTORATION_WRITE_STEPS
             return max(len(self._restoration_steps(target, original))
@@ -3533,6 +3530,113 @@ class AutonomousExecutionManager:
             # Restoration planning must remain fail-closed without breaking
             # status publication when synthetic/planner errors occur.
             return MAX_RESTORATION_WRITE_STEPS
+
+    def _restoration_write_reserve(
+            self, desired: Mapping[str, Any] | None = None) -> int:
+        """Guaranteed write slots retained for the captured restore plan.
+
+        Normal commands may use only the budget above this reserve; explicit
+        Stop & Restore writes may consume the reserved slots.
+        """
+        original_doc = (self._original
+                        if isinstance(self._original, Mapping) else None)
+        return self._restoration_write_reserve_from(
+            original_doc, desired,
+            restoration_required=bool(
+                self._state.get("restoration_required")),
+            active_profile=self._stored_active_profile())
+
+    def _prewrite_plan_blocker(
+            self, authorization: Mapping[str, Any],
+            desired: Mapping[str, Any], snapshot: Mapping[str, Any],
+            original_record: Mapping[str, Any] | None
+            ) -> dict[str, Any] | None:
+        """Validate a change-only activation plan before any durable change.
+
+        The caller may pass a prospective original-snapshot record so a
+        deterministic budget/authorization/scope refusal can be reported
+        without capturing a new obligation or entering FAULT.
+        """
+        current = dict(snapshot)
+        timeout_ok = current.get("timeout_s") == 0 and \
+            current.get("timeout_action") == 0
+        if not timeout_ok:
+            return {
+                "error_category": "timeout_action_precondition",
+                "physical_transmission": False,
+                "message": "Stored Passive timeout/action is not 0/0; no write sent",
+            }
+        needed = self._profile_write_steps(current, desired)
+        if not needed:
+            return None
+        reserve = self._restoration_write_reserve_from(
+            original_record, desired, restoration_required=True,
+            active_profile=self._stored_active_profile())
+        max_writes = int(self.execution_config.max_writes_per_boot)
+        if self._write_count_boot + needed + reserve > max_writes:
+            return {
+                "error_category": "write_budget_reserved_for_restoration",
+                "physical_transmission": False,
+                "message": (
+                    "Per-boot autonomous write budget cannot perform "
+                    f"{needed} normal write(s) while preserving the "
+                    f"guaranteed {reserve}-write restoration reserve "
+                    f"({self._write_count_boot}/{max_writes} used); "
+                    "no write sent"),
+            }
+        authorization_limit = self._authorization_max_commands(authorization)
+        if authorization_limit is not None:
+            authorization_used = self._authorization_used_commands(authorization)
+            if authorization_used >= authorization_limit:
+                return {
+                    "error_category": "authorization_command_limit_exhausted",
+                    "physical_transmission": False,
+                    "message": (
+                        "Authorization command limit is exhausted; no write sent"),
+                }
+            if authorization_used + needed + reserve > authorization_limit:
+                return {
+                    "error_category": (
+                        "authorization_command_limit_reserved_for_restoration"),
+                    "physical_transmission": False,
+                    "message": (
+                        "Authorization command limit cannot perform "
+                        f"{needed} normal write(s) while preserving the "
+                        "guaranteed "
+                        f"{reserve}-command restoration reserve "
+                        f"({authorization_used}/{authorization_limit} used); "
+                        "no write sent"),
+                }
+        original = (original_record.get("original")
+                    if isinstance(original_record, Mapping) else None)
+        if not self._validate_original_snapshot_dict(original):
+            return {
+                "error_category": "restoration_snapshot_invalid",
+                "physical_transmission": False,
+                "message": "Cannot validate the restoration plan before activation",
+            }
+        if original["mode"] not in authorization.get(
+                "restoration_allowed_modes", []):
+            return {
+                "error_category": "restoration_mode_not_authorized",
+                "physical_transmission": False,
+                "message": "Original mode is outside restoration authorization",
+            }
+        for direction, steps in (
+                ("activation", self._restoration_steps(current, desired)),
+                ("restoration", self._restoration_steps(desired, original))):
+            for step in steps:
+                scope = self._authorization_scope(
+                    authorization, step["address"])
+                if scope is None or not _scope_words_valid(
+                        scope, step["words"]):
+                    return {
+                        "error_category": "command_scope_or_value_rejected",
+                        "physical_transmission": False,
+                        "message": (f"{direction} step {step['kind']} outside "
+                                    "authorized scope. No write sent."),
+                    }
+        return None
 
     def _write_words(self, authorization: Mapping[str, Any], register_address: int,
                      words: list[int], *, pre_write_words: list[int] | None,
@@ -4016,88 +4120,10 @@ class AutonomousExecutionManager:
                 payload["physical_transmission"] = True
             return payload
 
-        timeout_ok = current.get("timeout_s") == 0 and \
-            current.get("timeout_action") == 0
-        if not timeout_ok:
-            return False, current, {
-                "error_category": "timeout_action_precondition",
-                "physical_transmission": False,
-                "message": "Stored Passive timeout/action is not 0/0; no write sent",
-            }
-        needed = self._profile_write_steps(current, desired)
-        if needed:
-            reserve = self._restoration_write_reserve(desired)
-            max_writes = int(self.execution_config.max_writes_per_boot)
-            if self._write_count_boot + needed + reserve > max_writes:
-                return False, current, {
-                    "error_category":
-                        "write_budget_reserved_for_restoration",
-                    "physical_transmission": False,
-                    "message": (
-                        "Per-boot autonomous write budget cannot perform "
-                        f"{needed} normal write(s) while preserving the "
-                        f"guaranteed {reserve}-write restoration reserve "
-                        f"({self._write_count_boot}/{max_writes} used); "
-                        "no write sent"),
-                }
-            authorization_limit = self._authorization_max_commands(
-                authorization)
-            if authorization_limit is not None:
-                authorization_used = self._authorization_used_commands(
-                    authorization)
-                if authorization_used >= authorization_limit:
-                    return False, current, {
-                        "error_category":
-                            "authorization_command_limit_exhausted",
-                        "physical_transmission": False,
-                        "message": (
-                            "Authorization command limit is exhausted; "
-                            "no write sent"),
-                    }
-                if authorization_used + needed + reserve > \
-                        authorization_limit:
-                    return False, current, {
-                        "error_category": (
-                            "authorization_command_limit_reserved_for_"
-                            "restoration"),
-                        "physical_transmission": False,
-                        "message": (
-                            "Authorization command limit cannot perform "
-                            f"{needed} normal write(s) while preserving the "
-                            f"guaranteed {reserve}-command restoration "
-                            f"reserve ({authorization_used}/"
-                            f"{authorization_limit} used); no write sent"),
-                    }
-            # Check both directions before the first change. A narrower
-            # authorization can allow mode 3 but exclude either schedule.
-            # Keep all live per-command revalidation in _write_words.
-            original = (self._original.get("original")
-                        if isinstance(self._original, Mapping) else None)
-            if not self._validate_original_snapshot_dict(original):
-                return False, current, {
-                    "error_category": "restoration_snapshot_invalid",
-                    "physical_transmission": False,
-                    "message": "Cannot validate the restoration plan before activation",
-                }
-            if original["mode"] not in authorization.get("restoration_allowed_modes", []):
-                return False, current, {
-                    "error_category": "restoration_mode_not_authorized",
-                    "physical_transmission": False,
-                    "message": "Original mode is outside restoration authorization",
-                }
-            # The existing planner orders entry into Passive before 0x1187.
-            for direction, steps in (
-                    ("activation", self._restoration_steps(current, desired)),
-                    ("restoration", self._restoration_steps(desired, original))):
-                for step in steps:
-                    scope = self._authorization_scope(authorization, step["address"])
-                    if scope is None or not _scope_words_valid(scope, step["words"]):
-                        return False, current, {
-                            "error_category": "command_scope_or_value_rejected",
-                            "physical_transmission": False,
-                            "message": (f"{direction} step {step['kind']} outside "
-                                        "authorized scope. No write sent."),
-                        }
+        blocker = self._prewrite_plan_blocker(
+            authorization, desired, current, self._original)
+        if blocker is not None:
+            return False, current, blocker
         if current.get("mode") != desired["mode"]:
             result = combine(self._write_words(
                 authorization, 0x1110, [desired["mode"]],
@@ -4394,6 +4420,7 @@ class AutonomousExecutionManager:
             old_state = self._state.get("state")
             old_owner = self._state.get("owner_id")
             old_ownership_held = bool(self._state.get("ownership_held"))
+            old_reason = self._state.get("reason")
             generation = int(self._state.get("generation", 0)) + 1
             self._state["state"] = STATE_STARTING
             self._state["reason"] = (
@@ -4542,9 +4569,14 @@ class AutonomousExecutionManager:
                     "preflight_blocked",
                     "Start EMS blocked by fresh preflight/safety requirements",
                     blockers)
-            if self._original is None or not self._state.get("restoration_required"):
+            needs_new_original = (
+                self._original is None or
+                not self._state.get("restoration_required"))
+            pending_original: Mapping[str, Any] | None = None
+            candidate_original_record = self._original
+            if needs_new_original:
                 try:
-                    original = self._snapshot_original_from_read(snapshot)
+                    pending_original = self._snapshot_original_from_read(snapshot)
                 except ValueError as exc:
                     self._state["state"] = STATE_FAULT
                     self._state["reason"] = "original_snapshot_invalid"
@@ -4558,9 +4590,45 @@ class AutonomousExecutionManager:
                     self._persist()
                     return self._blocked_result(
                         "original_snapshot_invalid", str(exc))
+                candidate_original_record = {"original": pending_original}
+            if not supervised:
+                blocker = self._prewrite_plan_blocker(
+                    authorization, desired, snapshot,
+                    candidate_original_record)
+                if blocker is not None and \
+                        blocker.get("error_category") == \
+                        "write_budget_reserved_for_restoration":
+                    category = str(
+                        blocker.get("error_category") or "activation_blocked")
+                    self._ownership_release(category, best_effort=True)
+                    self._state["state"] = old_state or STATE_MONITORING
+                    self._state["reason"] = old_reason or category
+                    self._state["last_preflight_blockers"] = [category]
+                    self._state["owner_id"] = old_owner
+                    self._state["ownership_held"] = old_ownership_held
+                    if not self._persist():
+                        self._state["state"] = STATE_FAULT
+                        self._state["reason"] = "state_persistence_failed"
+                        self._state["last_preflight_blockers"] = [
+                            "state_persistence_failed"]
+                        return self._blocked_result(
+                            "state_persistence_failed",
+                            "Start precheck refusal state could not be "
+                            "durably persisted; no write was sent",
+                            ["state_persistence_failed"])
+                    self._emit("autonomous_start_blocked", "warning", {
+                        "blockers": [category],
+                        "message": str(blocker.get("message") or ""),
+                        "physical_transmission": False,
+                    })
+                    return self._blocked_result(
+                        category,
+                        str(blocker.get("message") or "Start blocked"),
+                        [category])
+            if needs_new_original:
                 try:
                     self._persist_original(
-                        original, source="start_ems_before_write")
+                        pending_original, source="start_ems_before_write")
                 except OSError as exc:
                     self._record_persist_failure(exc)
                     self._state["state"] = STATE_FAULT
@@ -4767,6 +4835,7 @@ class AutonomousExecutionManager:
             old_state = self._state.get("state")
             old_owner = self._state.get("owner_id")
             old_ownership_held = bool(self._state.get("ownership_held"))
+            old_reason = self._state.get("reason")
             generation = int(self._state.get("generation", 0)) + 1
             self._state["state"] = STATE_STARTING
             self._state["reason"] = "transfer_and_activate_requested"
@@ -4831,8 +4900,16 @@ class AutonomousExecutionManager:
                     blockers)
             # Persist original restoration obligation before any write.  If
             # manual transfer provides one and there is no pending immutable
-            # obligation, adopt it without intermediate restoration.
-            if self._original is None or not self._state.get("restoration_required"):
+            # obligation, adopt it without intermediate restoration.  Validate
+            # the complete pre-write plan first so a deterministic refusal
+            # cannot overwrite the original snapshot or enter FAULT.
+            needs_new_original = (
+                self._original is None or
+                not self._state.get("restoration_required"))
+            candidate_original: Mapping[str, Any] | None = None
+            candidate_original_record = self._original
+            original_source = "transfer_and_activate_pre_write_readback"
+            if needs_new_original:
                 if transferred_original is not None:
                     original = {
                         **{key: transferred_original[key] for key in (
@@ -4842,7 +4919,7 @@ class AutonomousExecutionManager:
                         "source": "transferred_manual_restoration_snapshot",
                     }
                     try:
-                        original = self._normalize_external_original(
+                        candidate_original = self._normalize_external_original(
                             {"original_snapshot": original})
                     except ValueError as exc:
                         self._state["state"] = STATE_FAULT
@@ -4851,25 +4928,11 @@ class AutonomousExecutionManager:
                         self._persist()
                         return self._blocked_result(
                             "original_snapshot_invalid", str(exc))
-                    try:
-                        self._persist_original(
-                            original,
-                            source="transferred_manual_restoration_snapshot")
-                    except OSError as exc:
-                        self._record_persist_failure(exc)
-                        self._state["state"] = STATE_FAULT
-                        self._state["reason"] = "state_persistence_failed"
-                        self._ownership_release(
-                            "transfer_original_persist_failed",
-                            best_effort=True)
-                        return self._blocked_result(
-                            "state_persistence_failed",
-                            "Could not durably persist the transferred original "
-                            "restoration snapshot; no write was sent",
-                            ["state_persistence_failed"])
+                    original_source = "transferred_manual_restoration_snapshot"
                 else:
                     try:
-                        original = self._snapshot_original_from_read(snapshot)
+                        candidate_original = self._snapshot_original_from_read(
+                            snapshot)
                     except ValueError as exc:
                         self._state["state"] = STATE_FAULT
                         self._ownership_release("original_snapshot_invalid",
@@ -4877,22 +4940,55 @@ class AutonomousExecutionManager:
                         self._persist()
                         return self._blocked_result(
                             "original_snapshot_invalid", str(exc))
-                    try:
-                        self._persist_original(
-                            original,
-                            source="transfer_and_activate_pre_write_readback")
-                    except OSError as exc:
-                        self._record_persist_failure(exc)
-                        self._state["state"] = STATE_FAULT
-                        self._state["reason"] = "state_persistence_failed"
-                        self._ownership_release(
-                            "transfer_original_persist_failed",
-                            best_effort=True)
-                        return self._blocked_result(
-                            "state_persistence_failed",
-                            "Could not durably persist the original restoration "
-                            "snapshot; no write was sent",
-                            ["state_persistence_failed"])
+                candidate_original_record = {"original": candidate_original}
+            blocker = self._prewrite_plan_blocker(
+                authorization, desired, snapshot, candidate_original_record)
+            if blocker is not None and \
+                    blocker.get("error_category") == \
+                    "write_budget_reserved_for_restoration":
+                category = str(
+                    blocker.get("error_category") or "activation_blocked")
+                self._ownership_release(category, best_effort=True)
+                self._state["state"] = old_state or STATE_MONITORING
+                self._state["reason"] = old_reason or category
+                self._state["last_preflight_blockers"] = [category]
+                self._state["owner_id"] = old_owner
+                self._state["ownership_held"] = old_ownership_held
+                if not self._persist():
+                    self._state["state"] = STATE_FAULT
+                    self._state["reason"] = "state_persistence_failed"
+                    self._state["last_preflight_blockers"] = [
+                        "state_persistence_failed"]
+                    return self._blocked_result(
+                        "state_persistence_failed",
+                        "Transfer precheck refusal state could not be durably "
+                        "persisted; no write was sent",
+                        ["state_persistence_failed"])
+                self._emit("autonomous_start_blocked", "warning", {
+                    "blockers": [category],
+                    "message": str(blocker.get("message") or ""),
+                    "operation": "transfer_and_activate",
+                    "physical_transmission": False,
+                })
+                return self._blocked_result(
+                    category,
+                    str(blocker.get("message") or "Transfer blocked"),
+                    [category])
+            if needs_new_original:
+                try:
+                    self._persist_original(
+                        candidate_original, source=original_source)
+                except OSError as exc:
+                    self._record_persist_failure(exc)
+                    self._state["state"] = STATE_FAULT
+                    self._state["reason"] = "state_persistence_failed"
+                    self._ownership_release(
+                        "transfer_original_persist_failed", best_effort=True)
+                    return self._blocked_result(
+                        "state_persistence_failed",
+                        "Could not durably persist the original restoration "
+                        "snapshot; no write was sent",
+                        ["state_persistence_failed"])
             self._state["state"] = STATE_ACTIVATING
             self._state["reason"] = "transfer_and_activate_fixed_passive"
             if not self._persist():
@@ -7427,6 +7523,27 @@ class AutonomousExecutionManager:
                 preflight_blockers = list(read_blockers) + \
                     self._non_authorization_preflight_blockers(
                         snapshot, desired)
+            if authorization is not None and not preflight_blockers:
+                original_record = None
+                if self._original is not None and \
+                        self._state.get("restoration_required"):
+                    original_record = self._original
+                else:
+                    try:
+                        original_record = {
+                            "original":
+                                self._snapshot_original_from_read(snapshot)}
+                    except ValueError:
+                        original_record = None
+                if original_record is not None:
+                    blocker = self._prewrite_plan_blocker(
+                        authorization, desired, snapshot, original_record)
+                    if blocker is not None and \
+                            blocker.get("error_category") == \
+                            "write_budget_reserved_for_restoration":
+                        preflight_blockers = [
+                            str(blocker.get("error_category") or
+                                "preflight_blocked")]
             fault_coverage = snapshot.get("fault_coverage")
             evidence_observed_at = snapshot.get("observed_at")
             protection = snapshot.get("protection")

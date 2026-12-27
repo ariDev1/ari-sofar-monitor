@@ -334,6 +334,101 @@ def test_saved_zero_reference_while_active_keeps_reserve_and_stop_restore_slot(
         h.close()
 
 
+def test_failed_start_after_stop_restore_at_budget_preserves_restored_state(
+        tmp_path, monkeypatch):
+    h, snapshot_path, original_bytes = _exact_ari_harness(
+        tmp_path / "failed-start-after-restore", monkeypatch)
+    try:
+        stopped = h.proxy.execution_action("stop-restore", {})
+        assert stopped["request_status"] == "success", stopped
+        assert stopped.get("restored_verified") is True
+        restored = h.controller.execution_status()
+        assert restored["state"] == "monitoring", restored
+        assert restored["reason"] == "restored_and_stopped"
+        assert restored["write_count_boot"] == 8
+        assert restored["restoration_required"] is False
+        assert restored["restoration_verified"] is True
+        assert restored["active_profile"] is None
+        assert restored["original_snapshot"]["digest"] == (
+            json.loads(original_bytes)["capture_sha256"])
+        assert snapshot_path.read_bytes() == original_bytes
+        writes_before = len(h.gateway.write_attempts)
+
+        started = h.controller.start_ems()
+        assert started["request_status"] == "failure", started
+        assert started["error_category"] == (
+            "write_budget_reserved_for_restoration")
+        assert started["physical_transmission"] is False
+        assert len(h.gateway.write_attempts) == writes_before
+        status = h.controller.execution_status()
+        assert status["state"] == "monitoring", status
+        assert status["reason"] == "restored_and_stopped"
+        assert status["write_count_boot"] == 8
+        assert status["restoration_required"] is False
+        assert status["restoration_verified"] is True
+        assert status["active_profile"] is None
+        assert status["original_snapshot"]["digest"] == (
+            json.loads(original_bytes)["capture_sha256"])
+        assert snapshot_path.read_bytes() == original_bytes
+        assert status["unresolved_write"] is None
+        assert h.ownership.holder is None
+        assert status["actions"]["start"]["available"] is False
+        assert status["actions"]["start"]["reason"] == "preflight_blocked"
+        assert "write_budget_reserved_for_restoration" in (
+            status["actions"]["start"]["blockers"])
+        assert "write_budget_reserved_for_restoration" in (
+            status["start_readiness"]["blockers"])
+
+        # Retrying cannot silently corrupt the restored state or overwrite the
+        # original snapshot.
+        again = h.controller.start_ems()
+        assert again["request_status"] == "failure", again
+        assert again["error_category"] == (
+            "write_budget_reserved_for_restoration")
+        assert len(h.gateway.write_attempts) == writes_before
+        assert h.controller.execution_status()["state"] == "monitoring"
+        assert snapshot_path.read_bytes() == original_bytes
+    finally:
+        h.close()
+
+
+def test_failed_transfer_after_stop_restore_at_budget_preserves_restored_state(
+        tmp_path, monkeypatch):
+    h, snapshot_path, original_bytes = _exact_ari_harness(
+        tmp_path / "failed-transfer-after-restore", monkeypatch)
+    try:
+        stopped = h.proxy.execution_action("stop-restore", {})
+        assert stopped["request_status"] == "success", stopped
+        restored = h.controller.execution_status()
+        assert restored["state"] == "monitoring"
+        assert restored["write_count_boot"] == 8
+        assert restored["restoration_required"] is False
+        assert restored["restoration_verified"] is True
+        assert snapshot_path.read_bytes() == original_bytes
+        writes_before = len(h.gateway.write_attempts)
+
+        transferred = h.controller.transfer_and_activate_ems()
+        assert transferred["request_status"] == "failure", transferred
+        assert transferred["error_category"] == (
+            "write_budget_reserved_for_restoration")
+        assert transferred["physical_transmission"] is False
+        assert len(h.gateway.write_attempts) == writes_before
+        status = h.controller.execution_status()
+        assert status["state"] == "monitoring", status
+        assert status["reason"] == "restored_and_stopped"
+        assert status["write_count_boot"] == 8
+        assert status["restoration_required"] is False
+        assert status["restoration_verified"] is True
+        assert status["active_profile"] is None
+        assert status["original_snapshot"]["digest"] == (
+            json.loads(original_bytes)["capture_sha256"])
+        assert snapshot_path.read_bytes() == original_bytes
+        assert status["unresolved_write"] is None
+        assert h.ownership.holder is None
+    finally:
+        h.close()
+
+
 def _sanitized_legacy_production_fixture(
         tmp_path, monkeypatch, *, pending=None, include_last_verified=True):
     """Restart from a sanitized old-production state structure.
