@@ -12,7 +12,7 @@ from pathlib import Path
 
 from ari_sofar.command.recovery import (
     RecoveryRefused, load_capture, prepare_authorization,
-    production_preflight, recover,
+    production_local_ownership, production_preflight, recover,
 )
 from ari_sofar.ems.config import load_ems_config
 
@@ -61,6 +61,8 @@ def main():
         preflight_check=production_preflight(
             args.base, config_path=args.config, ems_config_path=args.ems_config,
             device_id=capture["device_id"]),
+        local_ownership=production_local_ownership(
+            args.config, device_id=capture["device_id"]),
     ):
         print("Physical original verified; preserve audit and reconcile/end session.")
 
