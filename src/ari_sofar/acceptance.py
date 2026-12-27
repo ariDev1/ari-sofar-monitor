@@ -4837,24 +4837,31 @@ def _signed_net_counter_map() -> dict[str, tuple[str, str]]:
     return result
 
 
+def _signed_net_companions(name: str) -> tuple[str, str] | None:
+    """Return the positive/negative magnitude companions for a signed net."""
+    companions = _signed_net_counter_map().get(name)
+    if companions is not None:
+        return companions
+    if name.startswith("integrated_pcu_") and name.endswith("_net_wh"):
+        prefix = name[: -len("_net_wh")]
+        return (f"{prefix}_charge_wh", f"{prefix}_discharge_wh")
+    return None
+
+
 def _signed_net_delta_consistent(
         name: str, previous: float, current: float,
         previous_counters: Mapping[str, float],
         current_counters: Mapping[str, float]) -> tuple[bool, str]:
-    """Return whether a signed net decrease is explained by components.
+    """Return whether a signed net change is explained by components.
 
-    A genuine signed net-energy decrease has nondecreasing positive and
-    negative-magnitude counters and an exact net delta equal to
+    This is evaluated symmetrically for increases and decreases. A genuine
+    signed net-energy change has nondecreasing positive and negative-magnitude
+    components, a coherent ``net = positive - negative`` identity on both
+    samples, and an exact net delta equal to
     ``delta(positive) - delta(negative)``. Anything else (including a reset of
-    one or all counters) is not explained and must fail closed.
+    one or all counters, or a fabricated increase) fails closed.
     """
-    mapping = _signed_net_counter_map()
-    companions = mapping.get(name)
-    if companions is None and name.startswith("integrated_pcu_"):
-        parts = name.rsplit("_", 2)
-        if len(parts) == 3:
-            prefix = name[: len(name) - len("_net_wh")]
-            companions = (f"{prefix}_charge_wh", f"{prefix}_discharge_wh")
+    companions = _signed_net_companions(name)
     if companions is None:
         return False, "signed_net_components_unmapped"
     pos_name, neg_name = companions
@@ -4871,19 +4878,21 @@ def _signed_net_delta_consistent(
                          abs(neg_prev), abs(neg_cur)))
     if pos_cur < pos_prev - tolerance or neg_cur < neg_prev - tolerance:
         return False, "signed_net_component_decreased"
+    if abs(previous - (pos_prev - neg_prev)) > tolerance:
+        return False, "signed_net_previous_identity_mismatch"
+    if abs(current - (pos_cur - neg_cur)) > tolerance:
+        return False, "signed_net_identity_mismatch"
     expected_delta = (pos_cur - pos_prev) - (neg_cur - neg_prev)
     actual_delta = current - previous
-    if actual_delta >= 0:
-        return False, "not_a_decrease"
-    if expected_delta >= 0:
-        return False, f"signed_net_component_delta_inconsistent:{expected_delta}"
     if abs(actual_delta - expected_delta) > tolerance:
         return False, (
             f"signed_net_delta_mismatch:actual={actual_delta}:"
             f"expected={expected_delta}")
-    if abs(current - (pos_cur - neg_cur)) > tolerance:
-        return False, "signed_net_identity_mismatch"
-    return True, "explained_by_directional_components"
+    if actual_delta < 0:
+        return True, "explained_by_directional_components"
+    if actual_delta > 0:
+        return True, "consistent_signed_net_increase"
+    return True, "consistent_signed_net_unchanged"
 
 
 def _ems_execution_publication_newer(
@@ -5582,9 +5591,12 @@ class _OwnerStreamState:
                 "counters": {},
                 "snapshot_pcu_dual_counters": {},
                 "decreases": [],
+                "increases": [],
                 "classified_decreases": [],
                 "signed_decreases": [],
                 "signed_decreases_accepted": 0,
+                "signed_increases": [],
+                "signed_increases_accepted": 0,
                 "checkpoint_errors": 0,
             },
             "acquisition_cycles": {
@@ -5761,6 +5773,57 @@ class _OwnerStreamState:
                 f"{counter_label}:"
                 f"{record.get('previous_wh')}->{record.get('current_wh')}",
                 sample)
+
+    def _add_signed_net_inconsistency(
+            self, record: dict[str, Any], sample: Mapping[str, Any], *,
+            counter_label: str) -> None:
+        energy = self.stats["energy"]
+        sample_epoch = sample.get("epoch")
+        prev_epoch = record.pop("_previous_epoch", None)
+        cause = _annotation_for_range(
+            prev_epoch if isinstance(prev_epoch, (int, float)) else None,
+            sample_epoch if isinstance(sample_epoch, (int, float)) else None,
+            self.ev.annotation_items)
+        if cause:
+            record["classification"] = f"external:{cause}"
+            if len(energy["classified_decreases"]) < 100:
+                energy["classified_decreases"].append(record)
+            self.ev.append_classified_event({
+                **record, "owner": self.device_id,
+                "kind": "energy_inconsistency"})
+        else:
+            record["classification"] = "unexplained"
+            if len(energy["increases"]) < 100:
+                energy["increases"].append(record)
+            self.add_violation("energy_continuity", counter_label, sample)
+
+    def _validate_signed_net_non_decrease(
+            self, name: str, previous: float, current: float,
+            previous_counters: Mapping[str, float],
+            current_counters: Mapping[str, float],
+            record: dict[str, Any], sample: Mapping[str, Any], *,
+            counter_label: str) -> None:
+        if _signed_net_companions(name) is None:
+            return
+        consistent, reason = _signed_net_delta_consistent(
+            name, previous, current, previous_counters, current_counters)
+        if consistent:
+            energy = self.stats["energy"]
+            energy["signed_increases_accepted"] += 1
+            if len(energy["signed_increases"]) < 100:
+                energy["signed_increases"].append({
+                    **{key: value for key, value in record.items()
+                       if not key.startswith("_")},
+                    "classification": (
+                        "legitimate_signed_net_increase"
+                        if current > previous else
+                        "consistent_signed_net_unchanged"),
+                    "reason": reason,
+                })
+            return
+        self._add_signed_net_inconsistency(
+            {**record, "signed_net_inconsistency_reason": reason},
+            sample, counter_label=counter_label)
 
     def _consume_events(self, summary: Any, sample: Mapping[str, Any]) -> None:
         self.stats["_new_failure_events"] = []
@@ -6060,6 +6123,20 @@ class _OwnerStreamState:
                         current_counters=current_flat,
                         companion_name=companion,
                         previous_value=previous[0], current_value=value)
+                elif previous is not None and kind == "net" and \
+                        value > previous[0] + 1e-9:
+                    record = {
+                        "timestamp": sample.get("timestamp"),
+                        "counter": f"pcu_dual:{key}",
+                        "previous_wh": previous[0],
+                        "current_wh": value,
+                        "_previous_epoch": previous[1],
+                    }
+                    self._validate_signed_net_non_decrease(
+                        f"integrated_pcu_{module_key}_lv_net_wh",
+                        previous[0], value, previous_flat, current_flat,
+                        record, sample,
+                        counter_label=f"pcu_dual_counter_inconsistent:{key}")
                 prev_map[key] = (
                     value, sample_epoch if sample_epoch is not None else 0.0)
         for missing_key in sorted(set(prev_map) - set(current_values)):
@@ -6119,6 +6196,20 @@ class _OwnerStreamState:
                     current_counters=current_values,
                     companion_name=name,
                     previous_value=previous[0], current_value=value)
+            elif previous is not None and \
+                    _signed_net_companions(name) is not None and \
+                    value > previous[0] + 1e-9:
+                record = {
+                    "timestamp": sample.get("timestamp"),
+                    "counter": name,
+                    "previous_wh": previous[0],
+                    "current_wh": value,
+                    "_previous_epoch": previous[1],
+                }
+                self._validate_signed_net_non_decrease(
+                    name, previous[0], value, previous_values,
+                    current_values, record, sample,
+                    counter_label=f"counter_inconsistent:{name}")
             prev[name] = (
                 value,
                 sample_epoch if sample_epoch is not None else 0.0,
