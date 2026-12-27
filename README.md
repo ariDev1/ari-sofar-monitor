@@ -271,12 +271,15 @@ ports to the public Internet. A sanitized configuration example is
 
 Both tools use local ownership locks, function code 03 only, raw-first evidence storage and two independent device threads; they are **not** unrestricted register scanners. The first uses a reviewed capability-gated allowlist with at most one auxiliary read after each electrical cycle. Neither tool is invoked by a browser. Do not start them while another workstation owns either logger or while the local service is running. See [protocol definitions](docs/inverter-configuration-registers.md), [firmware compatibility](docs/firmware-compatibility.md), [auxiliary scheduling](docs/auxiliary-acquisition.md), [transition research](docs/on-grid-transition-research.md) and [unresolved definitions](docs/unresolved-register-definitions.md).
 
-Run the affected offline checks with `scripts/test.sh changed` (risk-based
-default; see [development and testing workflow](docs/testing-workflow.md)).
-Optional Chromium browser tests require `pip install -e '.[browser]'` and
-`python -m playwright install chromium` (testing only, not runtime); the full
-regression suite (`ARI_FULL_REGRESSION_APPROVED=1 scripts/test.sh release`,
-alias `full`) requires explicit operator approval, installed `pytest-xdist`,
+Run the directly affected offline checks with `scripts/test.sh focused` or
+`scripts/test.sh targeted` (targeted testing is the default; see
+[development and testing workflow](docs/testing-workflow.md)).
+`scripts/test.sh component`/`changed` and full regression require explicit
+operator approval for each run. Optional Chromium browser tests require
+`pip install -e '.[browser]'` and `python -m playwright install chromium`
+(testing only, not runtime); the full regression suite
+(`ARI_FULL_REGRESSION_APPROVED=1 scripts/test.sh release`, alias `full`)
+additionally requires the approval variable/flag, installed `pytest-xdist`,
 capped parallel workers and a single-run lock, and is reserved for releases,
 `main` integration, major architectural changes, broad uncertain changes and
 explicit operator requests. Do not bypass the approved test runner with

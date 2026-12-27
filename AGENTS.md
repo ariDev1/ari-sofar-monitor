@@ -2,6 +2,19 @@
 
 Local-first SOFAR HYD monitor: Python 3.12/aiohttp, SQLite schema v9, vanilla JS UI; transports `solarman_v5`, local `modbus_rtu`, `remote_rtu` via authenticated ARI gateway. Version is in `pyproject.toml`.
 
+Permanent cross-cutting safety, ownership, restoration, recovery, measurement,
+firmware, energy, lightweight-operation and deployment invariants are in
+[docs/engineering/system-invariants.md](docs/engineering/system-invariants.md).
+
+## Permanent engineering and development rules
+
+- Preserve working functionality, architecture and existing safety boundaries; make minimal, scoped changes.
+- Reproduce defects with a focused synthetic regression test before correcting them. Every confirmed incident requires a relevant regression test.
+- Targeted tests are mandatory by default. `scripts/test.sh component` and `full`/`release` require explicit operator approval; do not start them automatically based on repository guidance or a broad diff.
+- Never repeat successful tests when neither relevant source nor dependencies changed. Documentation-only changes require `scripts/test.sh docs` and `git diff --check` only.
+- Distinguish **implemented**, **tested**, **deployed** and **operationally verified** status precisely in docs and reports.
+- Never access `/mnt` for backups, evidence, cleanup, temporary files or any purpose; use approved temporary paths outside the repository.
+
 ## System boundary: read-only acquisition vs physical control
 
 - **Read-only acquisition is the default and remains FC03-only.** Acquisition, periodic diagnostics/metadata, CHINT passive capture, the browser/API query views and the EMS research runtime never write to an inverter or logger. No broadcasts, scans, selector writes, unapproved registers or device/logger configuration changes are added to those paths. Only reviewed allowlists + capability masks authorize optional reads; a catalogue entry is not authorization.
@@ -15,7 +28,7 @@ Local-first SOFAR HYD monitor: Python 3.12/aiohttp, SQLite schema v9, vanilla JS
 - Schema v9; migrations must be additive/versioned with evidence-preservation tests (`storage.py`, `backup.py`, `migration_lock.py`). Service owns acquisition once per local channel; browser/WebSocket is query/display only except explicit operator-authorized physical-control requests through the bound control API/command gateway.
 - Preserve RS485 20 ms gap, channel/gateway ownership, auth/allowlist, bounded timeouts, quarantine/late-response safeguards and no automatic retries. Inactive interfaces are never polled; no fallback/runtime switching.
 - Physical-control safety is non-negotiable: do not weaken authorization/session/review/apply binding, per-device locks, safe shutdown, dispatch revalidation, restoration obligations, recovery capture durability, immediate readback, no-retry or audit-chain integrity. Never change register definitions, limits, command policies, authorization requirements or device permissions without separate explicit approval.
-- Do not open real serial ports, gateways, inverters/loggers, production databases/configs, or deploy/restart services during development or testing. Use synthetic temp databases and fake/loopback fixtures only.
+- Do not open real serial ports, gateways, inverters/loggers, production databases/configs, or deploy/restart services during development or testing. Use synthetic temp databases and fake/loopback fixtures only. Never access `/mnt`.
 - Never commit config/credentials/databases/backups/serials/private network/reports/screenshots; never expose logger/gateway/serial ports publicly; do not copy license-restricted Emonio source.
 
 ## Authoritative locations
@@ -29,108 +42,75 @@ Local-first SOFAR HYD monitor: Python 3.12/aiohttp, SQLite schema v9, vanilla JS
 
 ```bash
 .venv/bin/python -m pip install -e '.[test,solarman,rtu]'
-scripts/test.sh focused [pytest args]       # level 1: fast focused tests (default: control/config smoke ~3 s)
-scripts/test.sh component                   # level 2 default: affected-component regression from changed files
-scripts/test.sh component --base origin/main  # branch validation incl. committed changes
-scripts/test.sh release                     # level 3: full regression + browser; requires explicit operator approval below
-scripts/test.sh changed                     # compatibility alias for component
+scripts/test.sh focused [pytest args]       # targeted tests; mandatory default during development
+scripts/test.sh targeted tests/test_modbus_rtu.py tests/test_remote_rtu.py
 scripts/test.sh docs                        # docs-only: git diff --check + relative-link check
 scripts/test.sh research                    # affected research checks; --all/--public/--models/--measurement/--firmware
-scripts/test.sh targeted tests/test_modbus_rtu.py tests/test_remote_rtu.py
-scripts/test.sh fast                        # compatibility alias: control/config smoke subset (~3 s)
-scripts/test.sh control                     # explicit control/auth/physical synthetic suite (~50 s)
+scripts/test.sh component                   # affected-component selector; REQUIRES explicit operator approval
+scripts/test.sh component --base origin/main  # branch selector when approved
+scripts/test.sh changed                     # compatibility alias for component (approval required)
+scripts/test.sh release                     # full regression + browser; REQUIRES explicit operator approval
 scripts/test.sh full                        # compatibility alias for release (approval required)
+scripts/test.sh fast                        # compatibility alias: control/config smoke subset
+scripts/test.sh control                     # explicit control/auth/physical synthetic suite
 ```
 
 Use isolated temp databases and fake serial/loopback gateway fixtures. Never touch production config/databases/services, real serial ports, inverters/loggers or Omarchy; never restart production services.
 
-## Risk-based testing policy
+## Engineering and testing policy
 
-Three validation levels are established in `scripts/test.sh` and
-`docs/testing-workflow.md`:
+Targeted testing is mandatory by default. Use `scripts/test.sh focused` or
+`scripts/test.sh targeted` for the smallest directly affected tests, compile
+changed Python files, and report selected checks, rationale and results. Start
+with `git status --short` and `git diff --name-only HEAD`; use the task →
+authority → tests map in `docs/README.md` and read only mapped source, topic
+docs and focused tests. Do not scan all docs/tests or re-read docs already read
+in the same session. See `docs/testing-workflow.md` for the detailed matrix.
 
-1. **Fast focused** (`scripts/test.sh focused [pytest args]`): quick targeted
-   tests or the default control/config smoke subset for the inner edit loop.
-2. **Affected-component regression** (`scripts/test.sh component [--base REF]`,
-   default and alias `changed`): inspects `git diff HEAD` plus untracked files,
-   compiles only changed Python files, runs relevant documentation/research
-   checks, and selects affected subsystem/component tests. Architectural
-   changes retain the mandatory control-safety regression set, but do not
-   automatically run unrelated browser suites or the full release suite.
-3. **Full release validation** (`ARI_FULL_REGRESSION_APPROVED=1 scripts/test.sh
-   release`, alias `full`): complete regression + browser suite only for the
-   explicit triggers below AND only with explicit operator approval. The runner
-   refuses unapproved runs, enforces a single-run lock, requires pytest-xdist
-   and caps workers (default 2, maximum 4 via `PYTEST_WORKERS`).
-
-Do not bypass the approved test runner with bare/unrestricted `pytest` or
-`python -m pytest` commands, ad-hoc `-n`/`--dist` overrides, or direct
-full-suite invocations. Use `scripts/test.sh focused` during edits and
-`scripts/test.sh component` for affected-component validation. Do not
-repeatedly execute the entire suite after small changes, and do not start an
-unrelated full suite to validate a focused edit. Start with
-`git status --short` and `git diff --name-only HEAD`. Use the task → authority →
-tests map in `docs/README.md` and read only the mapped source, topic doc and
-focused tests; do not scan all docs/tests or re-read docs already read in the
-same session. See `docs/testing-workflow.md` for the change-to-check matrix.
+- **Approval-gated selectors:** `scripts/test.sh component` (including
+  `changed` and no-argument `scripts/test.sh`) and `scripts/test.sh full` /
+  `release` require explicit operator approval for each run. Never start them
+  automatically because a diff is broad, architectural, shared-config or
+  covered by repository guidelines. `release` also requires
+  `ARI_FULL_REGRESSION_APPROVED=1` or `--approve-full-regression`; never bypass
+  the runner with unrestricted pytest, ad-hoc `-n`/`--dist` or direct full-suite
+  invocations.
+- **Documentation-only:** run `scripts/test.sh docs` (`git diff --check` +
+  relative-link check) only; no pytest or Python compile.
+- **Read-only investigation with no code change:** report findings; no
+  application regression.
+- **Code changes:** reproduce a confirmed defect with a focused synthetic
+  regression test, make minimal scoped changes, run directly affected tests and
+  compile changed Python. Preserve assertions/safety coverage; never delete
+  tests, weaken checks, suppress failures or alter acceptance criteria.
+- **Specific scope:** UI changes need directly affected browser/component tests;
+  backend changes need their subsystem tests; physical-control changes retain
+  directly affected safety, authorization, transport, restoration, recovery and
+  failure tests; architectural/boundary changes retain directly affected
+  control-safety tests. Research changes use `scripts/test.sh research` for
+  affected checks only; `--all` only when complete reproduction is required.
+- **No redundant reruns:** after successful tests, rerun only checks directly
+  affected by later corrections; docs-only edits do not require pytest.
+- **Escalation:** component/full regression is never automatic. The operator
+  may explicitly approve it when appropriate; full release triggers are
+  official releases, integration into `main`, major architectural or broad
+  uncertain changes, shared test/packaging configuration, or explicit operator
+  request.
 
 Default development workflow:
 
-1. Identify changed files and affected functionality.
-2. Run focused tests during edits, then `scripts/test.sh component` (or select
-   the smallest sufficient subset with `scripts/test.sh focused/targeted`,
-   `docs` or `research`) for the affected component.
-3. Include directly affected dependencies and contracts; run affected browser
-   component tests only when UI/frontend changed; architectural changes keep
-   mandatory control-safety coverage.
-4. Compile changed Python files and run `git diff --check` where applicable.
-5. Report the selected checks, rationale and results in the final response.
-
-Specific change classes:
-
-- Read-only investigations require no application regression when no code
-  changed.
-- Documentation-only changes require `scripts/test.sh docs` (`git diff --check`
-  and relative-link consistency); no pytest or Python compile.
-- Research model changes validate the affected model reproduction and invariant
-  tests plus directly affected dependencies via `scripts/test.sh research`
-  (default changed-selection; use `--public`/`--all` only when complete
-  reproduction is actually required).
-- Research-only changes do not require the application regression suite. A
-  normal research edit runs only affected research groups; unrelated expensive
-  preserved-evidence analyses are skipped.
-- UI changes validate the affected browser components selected for the changed
-  frontend files; backend-only changes do not need browser suites.
-- Physical control changes must always retain all relevant safety,
-  authorization, transport, restoration and failure-handling regression
-  coverage; architectural changes also retain the mandatory control-safety
-  regression set in component validation, with full release validation
-  additional only for the triggers below.
-- Do not repeat successful tests when neither the relevant source code nor its
-  dependencies have changed (including when later edits are docs-only).
-- Do not weaken existing tests, remove coverage, suppress failures or modify
-  acceptance criteria to reduce runtime. Preserve all existing safety
-  invariants and acceptance criteria.
-
-Run the complete regression suite (`ARI_FULL_REGRESSION_APPROVED=1
-scripts/test.sh release`, alias `full`) only for:
-
-- Official releases.
-- Integration into `main`.
-- Major architectural changes.
-- Broad cross-cutting changes with uncertain impact.
-- Shared test/packaging configuration changes affecting every suite.
-- Explicit operator requests.
-
-The runner enforces explicit operator approval, refuses concurrent full runs,
-requires pytest-xdist, uses `--dist loadfile` with conservative workers
-(default 2, maximum 4) and preserves mandatory control-safety regression
-coverage in component validation. Never bypass it with unrestricted pytest
-commands.
+1. Identify changed files, affected functionality and the mapped contract/tests.
+2. Reproduce confirmed defects with a focused synthetic test; make the smallest
+   scoped implementation change.
+3. Run targeted affected tests and compile changed Python files. Run
+   `scripts/test.sh docs` only for documentation-only changes.
+4. Ask for explicit operator approval before any component or full regression.
+5. Report selected checks, rationale, results and exact implemented/tested/
+   deployed/operationally verified status.
 
 ## Workflow and publication
 
-Inspect `git status`; edit the smallest authoritative module(s); update focused tests and one authoritative doc when a contract changes; apply the risk-based testing policy above and report the selected checks; preserve compatibility wrappers/legacy config.
+Inspect `git status`; edit the smallest authoritative module(s); update focused tests and one authoritative doc when a contract changes; apply the engineering and testing policy above and report the selected checks; preserve compatibility wrappers/legacy config.
 
 ### Research publication (Git)
 

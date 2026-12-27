@@ -32,8 +32,9 @@ grant authority. See [interactive physical control](interactive-physical-control
 
 ## Start here
 
-- [AGENTS.md](../AGENTS.md) — concise agent entry point, invariants and commands.
-- [Development and testing workflow](testing-workflow.md) — risk-based change-to-check matrix, selective research validation and full-regression triggers.
+- [AGENTS.md](../AGENTS.md) — concise agent entry point, rules and commands.
+- [System and engineering invariants](engineering/system-invariants.md) — permanent safety, ownership, restoration, recovery, measurement, firmware, energy, lightweight-operation and deployment rules.
+- [Development and testing workflow](testing-workflow.md) — targeted-test default, change-to-check matrix, approval-gated component/full validation and research checks.
 - [Version-controlled research directory](../research/README.md) — methodology, reusable models/scripts, conclusions and ARI/Labor workstation sync procedure.
 - [Architecture](architecture.md) — runtime boundaries, source ownership, data flow and invariants, including the read-only/physical-control boundary.
 - [RAM-first storage](ram-first-storage.md) — Omarchy-authoritative live/energy/summary architecture, change-based events, bounded operator sessions and rollback checkpoints.
@@ -111,31 +112,33 @@ grant authority. See [interactive physical control](interactive-physical-control
 
 ## Test entry points
 
-Three validation levels are defined in [testing-workflow.md](testing-workflow.md):
-fast focused tests, affected-component regression and full release validation.
+Validation levels and approval boundaries are defined in
+[testing-workflow.md](testing-workflow.md): targeted tests are mandatory by
+default, while `scripts/test.sh component` and full release validation require
+explicit operator approval for each run.
 
 ```bash
-scripts/test.sh focused [pytest args]                 # level 1: fast focused tests (default: control/config smoke ~3 s)
-scripts/test.sh component [--base REF]                # level 2 default: affected-component regression
-ARI_FULL_REGRESSION_APPROVED=1 scripts/test.sh release  # level 3: approved full regression + browser (xdist required)
-scripts/test.sh changed                               # compatibility alias for component
-scripts/test.sh docs                                  # docs: git diff --check + relative-link check
+scripts/test.sh focused [pytest args]                 # targeted default (no args: control/config smoke ~3 s)
+scripts/test.sh targeted tests/test_interactive_control.py
+scripts/test.sh docs                                  # docs-only: git diff --check + relative-link check
 scripts/test.sh research                              # affected research checks (add --all for complete reproduction)
 scripts/test.sh fast                                  # compatibility alias: control/config smoke subset
 scripts/test.sh control                               # explicit control/auth/physical synthetic suite (~50 s)
-scripts/test.sh targeted tests/test_interactive_control.py
-scripts/test.sh unit                                  # non-browser regression
-scripts/test.sh full                                  # compatibility alias for release
+scripts/test.sh unit                                  # non-browser targeted suite
+scripts/test.sh component [--base REF]                # approval-gated affected-component selector
+scripts/test.sh changed                               # compatibility alias for component (approval required)
+ARI_FULL_REGRESSION_APPROVED=1 scripts/test.sh release  # approval-gated full regression + browser (xdist required)
+scripts/test.sh full                                  # compatibility alias for release (approval required)
 ```
 
 Use the subsystem test names in the task map above with `scripts/test.sh focused`
-or `targeted`; do not run the full release suite by default.
-`scripts/test.sh component` selects affected component tests automatically from
-changed/untracked files and retains mandatory control-safety regression coverage
-for architectural changes. Full release validation requires explicit operator
-approval, requires installed `pytest-xdist`, uses a single-run lock and
-conservative worker limits (default 2, max 4), and should not be bypassed with
-unrestricted pytest commands.
+or `targeted`. Do not start `component`/`changed` or `release`/`full` without
+explicit operator approval for that run. When approved, `scripts/test.sh
+component` selects affected component tests from changed/untracked files and
+retains mandatory control-safety regression coverage for architectural changes.
+Full release validation additionally requires the approval variable/flag and
+installed `pytest-xdist`, uses a single-run lock and conservative worker limits
+(default 2, max 4), and must not be bypassed with unrestricted pytest commands.
 
 ## Historical material
 

@@ -1,24 +1,25 @@
 # Development and testing workflow
 
 Authoritative operational guide for selecting validation after a change.
-`AGENTS.md` is the concise entry point; this document defines the detailed
-change-to-check mapping, the three validation levels and the full-regression
-boundary.
+`AGENTS.md` is the concise entry point; permanent cross-cutting rules are in
+[engineering/system-invariants.md](engineering/system-invariants.md). This
+document defines the change-to-check mapping, validation levels and approval
+boundaries.
 
-## Three validation levels
+## Validation levels and approval
 
 | Level | Command | Scope | Use |
 |---|---|---|---|
-| 1 — fast focused | `scripts/test.sh focused [pytest path/node ...]` (no args: quick control/config smoke) | Small synthetic/focused test selection; no browser or server lifecycle by default | Inner development loop while iterating on one behavior; rerun only the affected focused test after each edit |
-| 2 — affected-component regression | `scripts/test.sh component [--base REF]` (`changed` is a compatibility alias; also the default) | Changed-file selector: affected subsystem tests, changed frontend component browser files, documentation/research checks and changed-Python compile; architectural changes always retain the mandatory control-safety regression set | Normal validation of every working-tree or branch change before commit/handoff |
-| 3 — full release validation | `ARI_FULL_REGRESSION_APPROVED=1 scripts/test.sh release` (`full` is a compatibility alias) | Complete pytest regression including all browser suites, using pytest-xdist `--dist loadfile` with conservative workers (default 2, max 4) and a single-run lock | Official releases, integration into `main`, major architectural changes, broad cross-cutting changes with uncertain impact, or explicit operator request — always with explicit operator approval |
+| 1 — targeted tests | `scripts/test.sh focused [pytest path/node ...]` or `scripts/test.sh targeted ...` (focused without args: quick control/config smoke) | Smallest directly affected synthetic tests; no browser or server lifecycle by default | Mandatory default during development; rerun only directly affected tests after edits |
+| 2 — affected-component selector | `scripts/test.sh component [--base REF]` (`changed` alias; also no-argument `scripts/test.sh`) | Changed-file selector: affected subsystem tests, changed frontend component browser files, documentation/research checks and changed-Python compile; architectural changes retain the mandatory control-safety regression set | **Requires explicit operator approval for each run.** Never start automatically from repository guidance or diff scope |
+| 3 — full release validation | `ARI_FULL_REGRESSION_APPROVED=1 scripts/test.sh release` (`full` alias) | Complete pytest regression including all browser suites, using pytest-xdist `--dist loadfile` with conservative workers (default 2, max 4) and a single-run lock | **Requires explicit operator approval for each run** plus the approval variable/flag, and only for the triggers below |
 
-The levels are cumulative in confidence, not in automatic execution: do not
-run level 3 after every small modification. Fast focused checks catch the
-immediate edit; affected-component checks cover the subsystem contract and
-mandatory control safety; full release validation is reserved for its triggers
-below. Compatibility entry points `fast`, `control`, `targeted`, `unit`,
-`docs`, `research`, `changed` and `full` remain available.
+Targeted tests are mandatory by default. The levels are cumulative in
+confidence, not in automatic execution: do not run level 2 or 3 without
+explicit operator approval; do not run level 3 after every small modification.
+Compatibility entry points `fast`, `control`, `targeted`, `unit`, `docs`,
+`research`, `changed` and `full` remain available. (`fast`, `control` and
+`unit` are explicit targeted suites; `changed`/`full` are approval-gated.)
 
 ## Core rules
 
@@ -27,67 +28,75 @@ below. Compatibility entry points `fast`, `control`, `targeted`, `unit`,
 2. Use the task → authority → tests table in `docs/README.md` to read only the
    mapped source, topic doc and focused tests. Do not re-read documentation
    already read in the same session.
-3. Run the smallest sufficient validation for the changed functionality:
+3. Run the smallest sufficient targeted validation for the changed
+   functionality:
    ```bash
-   scripts/test.sh focused tests/test_ram_first_storage.py  # level 1 during edits
-   scripts/test.sh component                  # level 2 default affected-component workflow
-   scripts/test.sh component --base origin/main   # branch validation vs base
+   scripts/test.sh focused tests/test_ram_first_storage.py
+   scripts/test.sh targeted tests/test_interactive_control.py
    ```
-   `scripts/test.sh` with no arguments is the same as
-   `scripts/test.sh component` (`changed` is a compatibility alias).
-   Without `--base`, changed/staged/unstaged files and untracked files are
-   validated against `HEAD`. With `--base REF`, the selector compares against
-   `merge-base(REF, HEAD)`, so committed branch changes plus staged, unstaged and
-   untracked changes are all covered; the base branch's own later commits are
-   excluded.
-4. Report the selected checks, rationale and results. Do not repeat passing
+   Compile changed Python files when code changed. For documentation-only
+   changes run `scripts/test.sh docs` (`git diff --check` + relative-link check)
+   only; do not run pytest or Python compile.
+4. Before `scripts/test.sh component`, `changed` or no-argument
+   `scripts/test.sh`, obtain explicit operator approval for that run. These
+   selectors inspect changed/staged/unstaged/untracked files and run affected
+   subsystem tests, changed-Python compile and documentation/research checks;
+   architectural changes retain the mandatory control-safety regression set.
+   Without `--base`, files are validated against `HEAD`. With `--base REF`, the
+   selector compares against `merge-base(REF, HEAD)`, covering committed branch
+   changes plus staged, unstaged and untracked changes while excluding the base
+   branch's own later commits. The selector remains a valid tool when the
+   operator explicitly approves it; it is never the automatic default.
+5. Before `scripts/test.sh release` or `full`, obtain explicit operator
+   approval for that run and use `ARI_FULL_REGRESSION_APPROVED=1` or
+   `--approve-full-regression`. Full release validation is reserved for its
+   triggers below, refuses concurrent runs, requires `pytest-xdist`, caps
+   workers at 4 (default 2 via `PYTEST_WORKERS`) and is never bypassed with
+   unrestricted/bare `pytest`, `python -m pytest`, ad-hoc `-n`/`--dist`
+   overrides or direct full-suite invocation.
+6. Report the selected checks, rationale and results. Do not repeat passing
    tests when neither the relevant source nor its dependencies changed (for
-   example do not rerun pytest after a docs-only edit).
-5. Never delete tests, weaken assertions, suppress failures, reduce safety
+   example do not rerun pytest after a docs-only edit). Rerun only checks
+   directly affected by later corrections.
+7. Never delete tests, weaken assertions, suppress failures, reduce safety
    coverage or change application behavior to save time.
-6. Never bypass `scripts/test.sh` with unrestricted/bare `pytest` or
-   `python -m pytest` commands, ad-hoc `-n`/`--dist` overrides or direct full
-   suite invocation. Full release validation requires explicit operator
-   approval (`ARI_FULL_REGRESSION_APPROVED=1` or
-   `--approve-full-regression`), refuses concurrent runs, requires
-   `pytest-xdist` and caps workers at 4 (default 2 via `PYTEST_WORKERS`).
 
 ## Change-to-validation matrix
 
-| Change | Required validation | Not required |
+| Change | Default required validation | Not required / approval-gated escalation |
 |---|---|---|
 | Read-only investigation / evidence review | None beyond reporting findings; no source changed | Application pytest, browser tests, compile |
 | Documentation-only (`AGENTS.md`, `README.md`, `docs/`, `research/**/*.md`) | `scripts/test.sh docs` (`git diff --check` + relative-link check) | pytest, browser tests, Python compile |
 | Research model (`research/models/*`) | `scripts/test.sh research` default changed mode: affected deterministic outputs and invariant tests | Application regression suite; unrelated research analyzers |
 | Research measurement/firmware analyzer | `scripts/test.sh research` changed mode: affected synthetic test, and affected private-evidence reproduction when the input bundle exists | Other analyzers' private-evidence runs; application regression |
 | Research handover/publication or new private evidence | Targeted affected checks during edits; `scripts/test.sh research --all` only when complete research reproduction is actually required (for example private-evidence transfer or full research handover) | Application regression suite |
-| UI/frontend component (`src/ari_sofar/web/frontend/`) | Affected component browser test files selected by `scripts/test.sh component` (plus `test_frontend_modules.py`) | Unrelated browser suites; full regression unless broad/uncertain |
-| Backend module/API (non-frontend) | Affected subsystem unit/integration tests selected by `scripts/test.sh component`; compile of changed Python files | Browser tests unless the UI contract or frontend also changed |
-| Physical inverter control (control/command/gateway/RTU write path) | Relevant safety, authorization, transport, restoration, recovery and failure-handling tests; the selector includes the physical-control safety set and changed transport/gateway tests | Unrelated UI/research checks; full regression only for the triggers below |
-| Architecture/boundary change (acquisition, storage/migrations, local acquisition, transports, gateway, EMS runtime, core web/API routing) | Affected-component tests plus the mandatory control-safety regression set; full release validation only for major architectural/broad triggers below | Unrelated browser suites by default |
-| Shared test/packaging configuration (`tests/conftest.py`, `tests/nav_helpers.py`, `pyproject.toml`) or broad cross-cutting change | Full release validation (`scripts/test.sh release`) | — |
+| UI/frontend component (`src/ari_sofar/web/frontend/`) | Directly affected browser tests via `focused`/`targeted` (plus affected `test_frontend_modules.py`); compile changed Python | Unrelated browser suites; component selector only with explicit operator approval |
+| Backend module/API (non-frontend) | Directly affected subsystem unit/integration tests via `focused`/`targeted`; compile changed Python files | Browser tests unless the UI contract or frontend also changed; component selector only with explicit approval |
+| Physical inverter control (control/command/gateway/RTU write path) | Directly affected safety, authorization, transport, restoration, recovery and failure-handling tests; compile changed Python | Unrelated UI/research checks; component selector includes the physical-control safety set only when approved; full regression only with approval and trigger |
+| Architecture/boundary change (acquisition, storage/migrations, local acquisition, transports, gateway, EMS runtime, core web/API routing) | Directly affected subsystem tests plus relevant control-safety regression tests; compile changed Python | Unrelated browser suites by default; component selector only when approved; full release only with approval and major/broad trigger |
+| Shared test/packaging configuration (`tests/conftest.py`, `tests/nav_helpers.py`, `pyproject.toml`) or broad cross-cutting change | Targeted directly affected checks while requesting explicit operator approval | Never automatic; `scripts/test.sh release` only with explicit operator approval |
 
 ## Entry points
 
 ```bash
-scripts/test.sh focused                     # level 1: quick control/config smoke (~3 s)
-scripts/test.sh focused tests/test_interactive_control.py  # level 1: explicit focused tests
-scripts/test.sh component                   # level 2: affected-component regression (default)
-scripts/test.sh component --base origin/main
-ARI_FULL_REGRESSION_APPROVED=1 scripts/test.sh release  # level 3: approved full regression + browser
-scripts/test.sh docs
+scripts/test.sh focused                     # targeted default (no args: quick control/config smoke)
+scripts/test.sh focused tests/test_interactive_control.py  # targeted affected test
+scripts/test.sh targeted tests/test_interactive_control.py
+scripts/test.sh docs                        # docs-only: git diff --check + relative-link check
 scripts/test.sh research                    # same as research --changed
 scripts/test.sh research --public           # all synthetic research checks
 scripts/test.sh research --all              # all public + available private-evidence checks
-scripts/test.sh targeted tests/test_interactive_control.py
 scripts/test.sh fast                        # compatibility alias: quick control/config smoke
 scripts/test.sh control                     # explicit control/auth/physical synthetic subset
 scripts/test.sh unit                        # all non-browser pytest files
-scripts/test.sh changed                     # compatibility alias for component
-scripts/test.sh full                        # compatibility alias for release
+scripts/test.sh component                   # approval-gated selector (explicit operator approval required)
+scripts/test.sh component --base origin/main   # approval-gated branch selector
+scripts/test.sh changed                     # compatibility alias for component (approval required)
+ARI_FULL_REGRESSION_APPROVED=1 scripts/test.sh release  # approval-gated full regression + browser
+scripts/test.sh full                        # compatibility alias for release (approval required)
 ```
 
-`scripts/test.sh component` (and `changed`) classifies changed and untracked files:
+When explicitly approved, `scripts/test.sh component` (and `changed`) classifies changed and untracked files:
 
 - documentation changes run `git diff --check` and `scripts/verify_docs.py`
   (active docs link check; historical `CHANGELOG.md` links to removed release
@@ -107,11 +116,11 @@ scripts/test.sh full                        # compatibility alias for release
   acquisition, local acquisition, transports, gateway and EMS runtime) select
   their affected component tests and retain the mandatory control-safety
   regression set without automatically running unrelated browser suites;
-- shared test/packaging configuration escalates to release validation because
-  it can affect every suite; without explicit operator approval the runner
-  refuses and reports the required approved command; an unmapped application
-  module uses direct test references or the architecture check instead of
-  unconditionally running the complete release suite.
+- shared test/packaging configuration requests explicit operator approval for
+  release validation because it can affect every suite; the release runner
+  refuses unapproved full runs and reports the required approved command; an
+  unmapped application module uses direct test references or the architecture
+  check instead of unconditionally running the complete release suite.
 
 ## Research verification modes
 
@@ -140,7 +149,7 @@ whose bundles are absent are reported as skipped, not passed.
 ## Full regression triggers
 
 Run `ARI_FULL_REGRESSION_APPROVED=1 scripts/test.sh release` (alias `full`)
-only for:
+only with explicit operator approval and one of these triggers:
 
 - official releases;
 - integration into `main`;
@@ -149,13 +158,13 @@ only for:
 - shared test/packaging configuration changes that affect every suite;
 - explicit operator requests.
 
-Physical-control and architectural changes keep all targeted/mandatory safety
-coverage above at level 2; the full release suite is additional only when they
-meet one of these triggers as well. The runner refuses unapproved full runs,
-refuses concurrent full runs via a single-run lock, rejects ad-hoc `-n`/`--dist`
-parallel overrides, requires pytest-xdist and enforces conservative worker
-limits (default 2, maximum 4 via `PYTEST_WORKERS`). Never bypass the runner
-with unrestricted pytest commands.
+Physical-control and architectural changes keep all directly affected targeted
+and mandatory safety coverage; the full release suite is additional only when
+they meet one of these triggers and the operator explicitly approves it. The
+runner refuses unapproved full runs, refuses concurrent full runs via a
+single-run lock, rejects ad-hoc `-n`/`--dist` parallel overrides, requires
+pytest-xdist and enforces conservative worker limits (default 2, maximum 4 via
+`PYTEST_WORKERS`). Never bypass the runner with unrestricted pytest commands.
 
 ## Performance notes
 
@@ -164,13 +173,14 @@ with unrestricted pytest commands.
   geometry, freshness and debounce assertions. Do not shorten them without
   evidence tied to the tested behavior; avoid running browser suites for
   backend-only, research-only or documentation changes.
-- `scripts/test.sh release` (`full`) requires `pytest-xdist` (`pip install -e
-  '.[test]'`) and uses `--dist loadfile --max-worker-restart=0` with workers
-  controlled by `PYTEST_WORKERS` (default 2, maximum 4). A lock file prevents
-  accidental concurrent full regression runs.
+- `scripts/test.sh release` (`full`) requires explicit operator approval and
+  `pytest-xdist` (`pip install -e '.[test]'`) and uses `--dist loadfile
+  --max-worker-restart=0` with workers controlled by `PYTEST_WORKERS` (default
+  2, maximum 4). A lock file prevents accidental concurrent full regression
+  runs.
 - A complete serial run takes about 13–14 minutes because browser suites create
   fresh service/database fixtures and wait for animation/freshness timing; the
-  longest individual browser cases can take ~10–22 s. Keep browser suites at
-  affected-component scope and use focused tests during iteration.
+  longest individual browser cases can take ~10–22 s. Use directly affected
+  targeted browser tests during iteration and avoid unrelated suites.
 - Do not repeat successful focused tests simply because unrelated docs or
   research files changed. Re-run only the checks affected by the later edit.
