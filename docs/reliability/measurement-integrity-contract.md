@@ -166,6 +166,12 @@ before and after the measurement group:
   instead of a number or module attribution.
 - Live/history/summary/API/Viewer paths never expose conflicted module
   attribution as current; last-verified evidence remains distinctly labelled.
+- Block measurements retain their original `response_received_at` capture time
+  and observation identity when consumed by RAM history, summaries and the
+  local recorder; cached snapshot republication of an unchanged block
+  observation is deduplicated rather than counted as a new sample, while a
+  genuine new capture with identical values remains a separate observation.
+  Existing stored historical rows are preserved unchanged.
 - Phase 8.5B identity/freshness hardenings: live serial identity is compared
   against persisted/verified historical identity (selected identity record,
   legacy known identities, dual restoration journal and persisted automatic

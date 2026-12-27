@@ -156,6 +156,53 @@ def _finite_number(value: Any) -> float | None:
     return float(value) if _finite(value) else None
 
 
+def _block_raw_signature(block: Mapping[str, Any]) -> str | None:
+    raw = block.get("raw_words")
+    if not isinstance(raw, list):
+        raw = block.get("withheld_raw_words")
+    return (json.dumps(raw, separators=(",", ":"), ensure_ascii=True)
+            if isinstance(raw, list) else None)
+
+
+def _block_observation_key(block: Any) -> str:
+    """Stable identity for one original block observation/cached state."""
+    if not isinstance(block, Mapping):
+        return "absent"
+    sequence = block.get("observed_sequence")
+    if isinstance(sequence, bool) or not isinstance(sequence, int):
+        sequence = None
+        provenance = block.get("provenance")
+        if isinstance(provenance, Mapping):
+            candidate = provenance.get("acquisition_sequence")
+            if isinstance(candidate, int) and not isinstance(candidate, bool):
+                sequence = candidate
+    payload = [
+        sequence,
+        block.get("request_started_at"),
+        block.get("response_received_at"),
+        block.get("outcome"),
+        bool(block.get("fresh")),
+        block.get("error_category"),
+        _block_raw_signature(block),
+    ]
+    return hashlib.sha256(
+        json.dumps(payload, separators=(",", ":"),
+                   ensure_ascii=True).encode("utf-8")).hexdigest()
+
+
+def _block_capture_time(block: Any) -> datetime | None:
+    if not isinstance(block, Mapping):
+        return None
+    return _maybe_ts(block.get("response_received_at"))
+
+
+def _energy_source_block(source_name: str) -> str | None:
+    if source_name == "pv_total":
+        return "pv"
+    entry = _CHANNEL_BLOCK.get(source_name)
+    return entry[0] if entry is not None else None
+
+
 def _validate_history_args(*, start: Any = None, end: Any = None,
                            channels: Any = None, limit: int = DEFAULT_HISTORY_LIMIT,
                            after: int | None = None):
@@ -210,18 +257,31 @@ class RamHistory:
                      blocks_raw: Mapping[str, list[int] | None]) -> None:
         with self._lock:
             sequence = int(snapshot.get("sequence") or 0)
+            new_entries = []
             for item in samples:
                 sample = dict(item)
                 sample["measurement_id"] = self._next_measurement_id
                 self._next_measurement_id += 1
                 sample["sequence"] = sequence
-                sample["recorded_at"] = _iso(generated)
+                sample_at = _maybe_ts(sample.get("recorded_at")) or generated
+                sample["recorded_at"] = _iso(sample_at)
                 sample["device_id"] = str(snapshot.get("device_id") or "")
-                self._cycles.append({
-                    "at": generated,
+                new_entries.append({
+                    "at": sample_at,
                     "sample": sample,
                 })
-                self._sample_count += 1
+            if new_entries:
+                new_entries.sort(key=lambda entry: (
+                    entry["at"], entry["sample"]["measurement_id"]))
+                if not self._cycles or \
+                        new_entries[0]["at"] >= self._cycles[-1]["at"]:
+                    self._cycles.extend(new_entries)
+                else:
+                    merged = list(self._cycles) + new_entries
+                    merged.sort(key=lambda entry: (
+                        entry["at"], entry["sample"]["measurement_id"]))
+                    self._cycles = deque(merged)
+                self._sample_count += len(new_entries)
             self._block_count += len(blocks_raw)
             if blocks_raw:
                 self._raw_blocks[sequence] = dict(blocks_raw)
@@ -241,16 +301,27 @@ class RamHistory:
               channels: list[str] | None, limit: int,
               after: int | None, include_raw: bool) -> dict[str, Any]:
         with self._lock:
+            cursor_at = None
+            if after is not None:
+                for entry in self._cycles:
+                    if entry["sample"]["measurement_id"] == after:
+                        cursor_at = entry["at"]
+                        break
             rows = []
             for entry in self._cycles:
                 sample = entry["sample"]
                 recorded = entry["at"]
+                measurement_id = sample["measurement_id"]
                 if recorded < start or recorded > end:
                     continue
                 if channels is not None and sample["name"] not in channels:
                     continue
-                if after is not None and sample["measurement_id"] <= after:
-                    continue
+                if after is not None:
+                    if cursor_at is not None:
+                        if (recorded, measurement_id) <= (cursor_at, after):
+                            continue
+                    elif measurement_id <= after:
+                        continue
                 item = dict(sample)
                 if include_raw:
                     block = self._raw_blocks.get(item.get("sequence"), {}).get(
@@ -258,7 +329,7 @@ class RamHistory:
                     item["raw_words"] = block
                 else:
                     item.pop("raw_words", None)
-                rows.append((recorded, item["measurement_id"], item))
+                rows.append((recorded, measurement_id, item))
             rows.sort(key=lambda entry: (entry[0], entry[1]))
             page = [item for _recorded, _mid, item in rows[:limit + 1]]
             has_more = len(page) > limit
@@ -526,11 +597,13 @@ def load_energy_checkpoint(path: str | Path, device_id: str) -> tuple[dict[str, 
         pcu_stats = data.get("pcu_bucket_stats")
         markers = data.get("restart_markers")
         last_sequence = data.get("last_sequence")
+        last_blocks = data.get("last_block_observations")
         structure_ok = bool(
             _checkpoint_counter_payload_valid(counters) and
             _checkpoint_bucket_payload_valid(bucket) and
             (pcu_stats is None or isinstance(pcu_stats, Mapping)) and
             (markers is None or isinstance(markers, Mapping)) and
+            (last_blocks is None or isinstance(last_blocks, Mapping)) and
             (last_sequence is None or (
                 isinstance(last_sequence, int) and
                 not isinstance(last_sequence, bool))))
@@ -551,6 +624,12 @@ def load_energy_checkpoint(path: str | Path, device_id: str) -> tuple[dict[str, 
             for name, value in markers.items():
                 if not isinstance(name, str) or not isinstance(value, str) or \
                         _maybe_ts(value) is None:
+                    structure_ok = False
+                    break
+        if structure_ok and isinstance(last_blocks, Mapping):
+            for name, value in last_blocks.items():
+                if not isinstance(name, str) or not name or \
+                        not isinstance(value, str) or not value:
                     structure_ok = False
                     break
         if not structure_ok:
@@ -625,6 +704,7 @@ class EnergyIntegrator:
         self._restart_markers: dict[str, str] = {}
         self._integrated_until: dict[str, str] = {}
         self._last_sequence: int | None = None
+        self._last_block_observations: dict[str, str] = {}
         self._last_checkpoint_at: datetime | None = None
         self.legacy_checkpoint_loaded = False
         self.checkpoint_schema_loaded: str | None = None
@@ -745,6 +825,12 @@ class EnergyIntegrator:
                     if isinstance(name, str) and isinstance(value, str) and \
                             _maybe_ts(value) is not None:
                         self._integrated_until[name] = value
+            raw_last_blocks = previous.get("last_block_observations")
+            if isinstance(raw_last_blocks, Mapping):
+                for name, value in raw_last_blocks.items():
+                    if isinstance(name, str) and name and \
+                            isinstance(value, str) and value:
+                        self._last_block_observations[name] = value
         for stat in list(self.bucket_stats.values()):
             previous_at = stat.get("previous_sample_at")
             if isinstance(previous_at, str) and previous_at:
@@ -1119,6 +1205,43 @@ class EnergyIntegrator:
             blocks = snapshot.get("blocks") or {}
             by_name = {name: block for name, block in blocks.items()
                        if isinstance(block, Mapping)}
+            pending_block_keys: dict[str, str] = {}
+            new_block_cache: dict[str, bool] = {}
+            capture_time_cache: dict[str, datetime | None] = {}
+            pcu_block_names = {
+                "pcu_selector", "pcu_state_temperature", "pcu_electrical",
+                "pcu_population", "pcu_identity",
+            }
+            non_pcu_context = any(
+                name not in pcu_block_names for name in by_name)
+
+            def is_new_block(name: str) -> bool:
+                if name in new_block_cache:
+                    return new_block_cache[name]
+                block = by_name.get(name)
+                if block is None:
+                    # Selected-PCU-only documents omit unrelated inverter
+                    # blocks by design. In a normal snapshot with non-PCU
+                    # context, omission is explicit missing evidence and
+                    # breaks continuity once.
+                    if not non_pcu_context:
+                        new_block_cache[name] = False
+                        return False
+                    key = _block_observation_key(None)
+                else:
+                    key = _block_observation_key(block)
+                is_new = self._last_block_observations.get(name) != key
+                new_block_cache[name] = is_new
+                pending_block_keys[name] = key
+                capture_time_cache[name] = _block_capture_time(block)
+                return is_new
+
+            def capture_time_for(name: str) -> datetime | None:
+                if name not in capture_time_cache:
+                    capture_time_cache[name] = _block_capture_time(
+                        by_name.get(name))
+                return capture_time_cache[name]
+
             dual = snapshot.get("pcu_dual")
             dual_enabled = isinstance(dual, Mapping) and dual.get("enabled") is True
             source_values = self._energy_sources(by_name)
@@ -1171,12 +1294,24 @@ class EnergyIntegrator:
             for source_name, specs in grouped.items():
                 if source_name.startswith("pcu_module_"):
                     continue
+                block_name = _energy_source_block(source_name)
+                if block_name is not None and not is_new_block(block_name):
+                    continue
                 current = source_values.get(source_name)
                 signed = _CHANNEL_SOURCE_SIGNED.get(source_name, True)
                 invalid_unsigned = False
+                invalid_capture = False
+                capture_at = (capture_time_for(block_name)
+                              if block_name is not None else None)
                 if current is not None and not signed and float(current) < 0:
                     invalid_unsigned = True
                     current = None
+                if current is not None and capture_at is None:
+                    invalid_capture = True
+                    current = None
+                sample_at = (capture_at if current is not None and
+                             capture_at is not None else generated)
+                source_minute = self._minute_of(sample_at)
                 primary_name = specs[0][0]
                 primary = self.counters[primary_name]
                 last_at = _maybe_ts(primary.get("last_sample_at"))
@@ -1186,16 +1321,17 @@ class EnergyIntegrator:
                            else NORMAL_ENERGY_MAX_GAP_S)
                 if current is None:
                     gap_minute = (self._minute_of(last_at)
-                                  if last_at is not None else minute)
+                                  if last_at is not None else source_minute)
                     if gap_minute < self.bucket_start:
                         gap_minute = self.bucket_start
                     for name, _component, _signed in specs:
                         stat = stat_for(gap_minute, name)
-                        if invalid_unsigned:
+                        if invalid_unsigned or invalid_capture:
                             stat["invalid"] = int(stat.get("invalid") or 0) + 1
                         if last_at is not None:
                             self._increment_gap(stat)
-                            missing_dt = max(0.0, (generated - last_at).total_seconds())
+                            missing_dt = max(
+                                0.0, (sample_at - last_at).total_seconds())
                             current_gap = stat.get("max_gap_s")
                             if current_gap is None or missing_dt > float(current_gap):
                                 stat["max_gap_s"] = missing_dt
@@ -1206,15 +1342,16 @@ class EnergyIntegrator:
                 for name, _component, _signed in specs:
                     marker_at = self._restart_markers.pop(name, None)
                     if marker_at is not None:
-                        marker_dt = (generated - _parse_ts(marker_at)).total_seconds()
+                        marker_dt = (sample_at - _parse_ts(marker_at)).total_seconds()
                         self._increment_gap(
-                            stat_for(minute, name), max_gap_s=max(0.0, marker_dt))
+                            stat_for(source_minute, name),
+                            max_gap_s=max(0.0, marker_dt))
                 if last_at is not None and last_source is not None:
-                    dt = (generated - last_at).total_seconds()
+                    dt = (sample_at - last_at).total_seconds()
                     if dt == 0:
                         bucket_minute = self._minute_of(last_at)
                         if bucket_minute < self.bucket_start:
-                            bucket_minute = minute
+                            bucket_minute = source_minute
                         identical = _finite(last_source) and \
                             math.isclose(float(last_source), current,
                                          rel_tol=1e-12, abs_tol=1e-12)
@@ -1224,13 +1361,13 @@ class EnergyIntegrator:
                             stat[key] = int(stat.get(key) or 0) + 1
                         continue
                     if dt < 0:
-                        bucket_minute = max(self._minute_of(generated),
+                        bucket_minute = max(source_minute,
                                             self.bucket_start)
                         for name, _component, _signed in specs:
                             stat = stat_for(bucket_minute, name)
                             stat["reset"] = int(stat.get("reset") or 0) + 1
                             self._increment_gap(stat, max_gap_s=abs(dt))
-                            self.counters[name]["last_sample_at"] = _iso(generated)
+                            self.counters[name]["last_sample_at"] = _iso(sample_at)
                             self.counters[name]["last_source_value"] = current
                         continue
                     if dt > max_gap:
@@ -1240,17 +1377,17 @@ class EnergyIntegrator:
                         for name, _component, _signed in specs:
                             gap_stat = stat_for(gap_minute, name)
                             self._increment_gap(gap_stat, max_gap_s=dt)
-                            stat = stat_for(minute, name)
-                            self._observe_counter_stat(stat, name, generated)
-                            self.counters[name]["last_sample_at"] = _iso(generated)
+                            stat = stat_for(source_minute, name)
+                            self._observe_counter_stat(stat, name, sample_at)
+                            self.counters[name]["last_sample_at"] = _iso(sample_at)
                             self.counters[name]["last_source_value"] = current
                         continue
                     clipped = self._clip_to_integrated_until(
                         source_name, last_at, float(last_source),
-                        generated, current)
+                        sample_at, current)
                     if clipped is None:
                         for name, _component, _signed in specs:
-                            self.counters[name]["last_sample_at"] = _iso(generated)
+                            self.counters[name]["last_sample_at"] = _iso(sample_at)
                             self.counters[name]["last_source_value"] = current
                         continue
                     ct0, cp0, ct1, cp1 = clipped
@@ -1281,7 +1418,7 @@ class EnergyIntegrator:
                                     stat["max_gap_s"] = dt
                     except ValueError:
                         for name, _component, _signed in specs:
-                            stat = stat_for(minute, name)
+                            stat = stat_for(source_minute, name)
                             stat["invalid"] = int(stat.get("invalid") or 0) + 1
                             self._increment_gap(stat)
                             self.counters[name]["last_sample_at"] = None
@@ -1289,29 +1426,46 @@ class EnergyIntegrator:
                         continue
                     self._advance_integrated_until([source_name], ct1)
                     for name, _component, _signed in specs:
-                        stat = stat_for(minute, name)
-                        self._observe_counter_stat(stat, name, generated)
-                        self.counters[name]["last_sample_at"] = _iso(generated)
+                        stat = stat_for(source_minute, name)
+                        self._observe_counter_stat(stat, name, sample_at)
+                        self.counters[name]["last_sample_at"] = _iso(sample_at)
                         self.counters[name]["last_source_value"] = current
                     continue
                 # First sample establishes baseline and counts as one valid
                 # source observation without fabricating an interval.
                 for name, _component, _signed in specs:
-                    stat = stat_for(minute, name)
-                    self._observe_counter_stat(stat, name, generated)
-                    self.counters[name]["last_sample_at"] = _iso(generated)
+                    stat = stat_for(source_minute, name)
+                    self._observe_counter_stat(stat, name, sample_at)
+                    self.counters[name]["last_sample_at"] = _iso(sample_at)
                     self.counters[name]["last_source_value"] = current
 
             for name in self._summary_channels():
                 if name in self.counters or pcu_energy_module_id(name) is not None:
                     continue
+                channel_block = _CHANNEL_BLOCK.get(name)
+                block_name = (channel_block[0] if channel_block is not None
+                              else None)
+                if block_name is not None and not is_new_block(block_name):
+                    continue
                 sample = valid.get(name)
+                capture_at = (capture_time_for(block_name)
+                              if block_name is not None else None)
+                if sample is not None and capture_at is None:
+                    capture_at = _maybe_ts(sample.get("response_received_at"))
+                invalid_capture = sample is not None and capture_at is None
+                if invalid_capture:
+                    sample = None
+                sample_at = (capture_at if sample is not None and
+                             capture_at is not None else generated)
+                sample_minute = self._minute_of(sample_at)
                 if sample is None:
-                    stat = stat_for(minute, name)
+                    stat = stat_for(sample_minute, name)
+                    if invalid_capture:
+                        stat["invalid"] = int(stat.get("invalid") or 0) + 1
                     prev = _maybe_ts(stat.get("previous_sample_at"))
                     if prev is not None:
                         self._increment_gap(stat)
-                        dt = (generated - prev).total_seconds()
+                        dt = (sample_at - prev).total_seconds()
                         if dt > 0:
                             current_gap = stat.get("max_gap_s")
                             if current_gap is None or dt > float(current_gap):
@@ -1319,10 +1473,10 @@ class EnergyIntegrator:
                         stat["previous_sample_at"] = None
                     continue
                 current = float(sample["value"])
-                stat_cur = stat_for(minute, name)
+                stat_cur = stat_for(sample_minute, name)
                 marker_at = self._restart_markers.pop(name, None)
                 if marker_at is not None:
-                    marker_dt = (generated - _parse_ts(marker_at)).total_seconds()
+                    marker_dt = (sample_at - _parse_ts(marker_at)).total_seconds()
                     self._increment_gap(
                         stat_cur, max_gap_s=max(0.0, marker_dt))
                 prev_stat = None
@@ -1339,7 +1493,7 @@ class EnergyIntegrator:
                         prev_ts = candidate_ts
                         prev_stat = candidate
                 if prev_stat is not None and prev_ts is not None:
-                    dt = (generated - prev_ts).total_seconds()
+                    dt = (sample_at - prev_ts).total_seconds()
                     if dt < 0:
                         stat_cur["reset"] = int(stat_cur.get("reset") or 0) + 1
                         self._increment_gap(stat_cur, max_gap_s=abs(dt))
@@ -1359,7 +1513,7 @@ class EnergyIntegrator:
                         prev_stat["previous_sample_at"] = None
                     else:
                         for seg_minute, a, _pa, b, _pb in self._split_segment_minutes(
-                                prev_ts, 0.0, generated, 1.0):
+                                prev_ts, 0.0, sample_at, 1.0):
                             seg_stat = stat_for(seg_minute, name)
                             seg_dt = (b - a).total_seconds()
                             seg_stat["covered"] = float(
@@ -1371,7 +1525,7 @@ class EnergyIntegrator:
                         prev_stat["previous_sample_at"] = None
                 if stat_cur["count"] == 0:
                     stat_cur["first"] = current
-                    stat_cur["first_at"] = _iso(generated)
+                    stat_cur["first_at"] = _iso(sample_at)
                     stat_cur["min"] = current
                     stat_cur["max"] = current
                 else:
@@ -1380,8 +1534,8 @@ class EnergyIntegrator:
                 stat_cur["count"] = int(stat_cur.get("count") or 0) + 1
                 stat_cur["sum"] = float(stat_cur.get("sum") or 0.0) + current
                 stat_cur["last"] = current
-                stat_cur["last_at"] = _iso(generated)
-                stat_cur["previous_sample_at"] = _iso(generated)
+                stat_cur["last_at"] = _iso(sample_at)
+                stat_cur["previous_sample_at"] = _iso(sample_at)
             failed = any(
                 block.get("outcome") != "success" or not block.get("fresh")
                 for block in blocks.values() if isinstance(block, Mapping))
@@ -1397,6 +1551,7 @@ class EnergyIntegrator:
                 if failed:
                     self.bucket_failed = True
             completed.extend(self._finalize_pcu_rows(now=generated))
+            self._last_block_observations.update(pending_block_keys)
             if self._last_checkpoint_at is None:
                 self._last_checkpoint_at = generated
             checkpoint_due = (
@@ -1863,6 +2018,8 @@ class EnergyIntegrator:
                 "last_sequence": self._last_sequence,
                 "restart_markers": copy.deepcopy(self._restart_markers),
                 "integrated_until": copy.deepcopy(self._integrated_until),
+                "last_block_observations":
+                    copy.deepcopy(self._last_block_observations),
                 "bucket": {
                     "bucket_start": _iso(self.bucket_start) if self.bucket_start else None,
                     "bucket_stats": copy.deepcopy(self.bucket_stats),
@@ -3236,6 +3393,7 @@ class RamFirstRuntime:
         self._last_protection_signature: Any = None
         self._last_ingested_sequence: int | None = None
         self._last_ingested_generated: str | None = None
+        self._last_block_observation_keys: dict[str, str] = {}
         self._checkpoint_path = (
             Path(config.state_dir).expanduser() / "energy_state.json")
         self._protection_path = (
@@ -3313,6 +3471,10 @@ class RamFirstRuntime:
                 decoded = null_block_fields(
                     name, catalogue_id=self.catalogue_id,
                     catalogue_version=self.catalogue_version)
+            block_capture = _block_capture_time(block)
+            sample_time = (block_capture
+                           if outcome == "success" and fresh and
+                           block_capture is not None else None)
             for metric in decoded:
                 samples.append({
                     "name": metric["name"], "value": metric["value"],
@@ -3337,9 +3499,11 @@ class RamFirstRuntime:
                     },
                     "source": "local_acquisition",
                     "block_name": name,
+                    "observed_sequence": block.get("observed_sequence"),
                     "request_started_at": block.get("request_started_at"),
                     "response_received_at": block.get("response_received_at"),
-                    "recorded_at": generated,
+                    "recorded_at": (_iso(sample_time)
+                                    if sample_time is not None else generated),
                 })
         return samples
 
@@ -3368,18 +3532,30 @@ class RamFirstRuntime:
             self._last_ingested_sequence = sequence
             self._last_ingested_generated = generated_iso
         samples = self._decode(snapshot)
+        blocks = snapshot.get("blocks") or {}
+        block_keys = {}
+        changed_blocks = set()
         raw_blocks = {}
-        for name, block in (snapshot.get("blocks") or {}).items():
+        for name, block in blocks.items():
             if not isinstance(block, Mapping):
                 continue
+            key = _block_observation_key(block)
+            block_keys[name] = key
+            if self._last_block_observation_keys.get(name) == key:
+                continue
+            changed_blocks.add(name)
             raw_list = block.get("raw_words")
             if not isinstance(raw_list, list):
                 raw_list = block.get("withheld_raw_words")
             raw_blocks[name] = list(raw_list) if isinstance(raw_list, list) else None
+        new_samples = [
+            sample for sample in samples
+            if sample.get("block_name") in changed_blocks]
         with self._lock:
-            self.ring.add_snapshot(snapshot, samples, generated, raw_blocks)
+            self.ring.add_snapshot(snapshot, new_samples, generated, raw_blocks)
             completed, checkpoint_due = self.energy.ingest(
                 snapshot, samples, generated)
+            self._last_block_observation_keys.update(block_keys)
             events = self.detector.detect(snapshot, samples, generated)
             if completed:
                 self._enqueue(("summaries", completed))

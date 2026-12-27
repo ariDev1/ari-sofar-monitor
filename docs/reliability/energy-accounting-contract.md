@@ -104,6 +104,14 @@ Coverage and quality rules:
 - Coverage is computed from actual valid source observation intervals and
   timestamps, never snapshot ticks; observed-envelope tail gaps to the minute
   boundary are recorded as gaps and prevent a falsely `complete` partial minute.
+- Non-PCU sources and summary statistics use the originating block's original
+  `response_received_at` capture time and observation identity
+  (`observed_sequence`, request/response timestamps, outcome/freshness and raw
+  words), not snapshot `generated_at` or snapshot sequence. Cached snapshot
+  republication of the same block observation is deduplicated for ring history,
+  summaries/statistics and directional energy integration; genuine repeated
+  measurements with identical values remain distinct when a new observation
+  identity/timestamp is present.
 - A missing/stale/failed/decode-failed/attribution-withheld source breaks
   continuity, increments gaps and does not add covered time or fabricated
   energy.

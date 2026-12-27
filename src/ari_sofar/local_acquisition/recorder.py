@@ -223,6 +223,24 @@ BLOCK_BY_RANGE = {
 # Legacy compatibility tuple (name, source channel, transform) for the
 # original eight counters.  Directional integration below uses the exact
 # piecewise-linear directional specifications rather than endpoint transforms.
+DERIVED_SOURCE_BLOCKS = {
+    "battery1_power": "battery",
+    "pv1_power": "pv",
+    "pv2_power": "pv",
+    "pv_total": "pv",
+    "inverter_active_power_total": "ac",
+    "pcc_active_power_total": "ac",
+    "load_active_power_total": "load_total",
+    "inverter_active_power_l1": "ac",
+    "inverter_active_power_l2": "ac",
+    "inverter_active_power_l3": "ac",
+    "pcc_active_power_l1": "ac",
+    "pcc_active_power_l2": "ac",
+    "pcc_active_power_l3": "ac",
+    "load_active_power_l1": "load_l1",
+    "load_active_power_l2": "load_l2",
+    "load_active_power_l3": "load_l3",
+}
 DERIVED_ENERGY_COUNTERS = (
     ("integrated_battery_charge_wh", "battery1_power", lambda v: max(v, 0.0)),
     ("integrated_battery_discharge_wh", "battery1_power", lambda v: max(-v, 0.0)),
@@ -597,13 +615,35 @@ class LocalAcquisitionRecorder:
     @staticmethod
     def _signature(block: Mapping[str, Any]) -> tuple[Any, ...]:
         raw = block.get("raw_words")
+        if not isinstance(raw, list):
+            raw = block.get("withheld_raw_words")
         raw_key = json.dumps(raw, separators=(",", ":")) if isinstance(raw, list) else None
+        sequence = block.get("observed_sequence")
+        if isinstance(sequence, bool) or not isinstance(sequence, int):
+            sequence = None
+            provenance = block.get("provenance")
+            if isinstance(provenance, Mapping):
+                candidate = provenance.get("acquisition_sequence")
+                if isinstance(candidate, int) and not isinstance(candidate, bool):
+                    sequence = candidate
         return (
+            sequence,
             block.get("outcome"), bool(block.get("fresh")),
             block.get("request_started_at"), block.get("response_received_at"),
             block.get("error_category"), block.get("error"), raw_key,
-            block.get("age_s"), block.get("max_age_s"),
         )
+
+    @staticmethod
+    def _block_capture_time(block: Any) -> datetime | None:
+        if not isinstance(block, Mapping):
+            return None
+        raw = block.get("response_received_at")
+        if not isinstance(raw, str) or not raw.strip():
+            return None
+        try:
+            return _parse_ts(raw)
+        except ValueError:
+            return None
 
     def _ensure_cycle(self, *, sequence: int, device_id: str, recorded_at: str,
                       cycle_started_at: str | None = None,
@@ -707,7 +747,9 @@ class LocalAcquisitionRecorder:
 
     def _update_derived_energy_locked(self, *, device_id: str, sequence: int,
                                       generated: str,
-                                      blocks: Mapping[str, Any]) -> int:
+                                      blocks: Mapping[str, Any],
+                                      observed_blocks: set[str] | None = None
+                                      ) -> int:
         """Maintain bounded local integrated-energy counters from snapshots.
 
         These are explicitly separate from device-reported energy counters.
@@ -750,6 +792,9 @@ class LocalAcquisitionRecorder:
         if not selected_derived:
             return 0
         for name, source_name, component, signed in selected_derived:
+            block_name = DERIVED_SOURCE_BLOCKS.get(source_name)
+            if observed_blocks is not None and block_name not in observed_blocks:
+                continue
             row = self.db.execute(
                 """SELECT value_wh,last_sample_at,last_source_value
                    FROM recording_energy_state WHERE device_id=? AND name=?""",
@@ -760,11 +805,18 @@ class LocalAcquisitionRecorder:
             last_source = float(row["last_source_value"]) \
                 if row is not None and row["last_source_value"] is not None else None
             current = sources.get(source_name)
+            capture = self._block_capture_time(
+                blocks.get(block_name) if block_name is not None else None)
             if current is not None and not signed and float(current) < 0:
                 current = None
+            if current is not None and capture is None:
+                current = None
+            sample_dt = (capture if current is not None and capture is not None
+                         else generated_dt)
+            sample_iso = _iso(sample_dt) or generated
             keep_baseline = False
             if current is not None and last_at is not None and last_source is not None:
-                dt = (generated_dt - last_at).total_seconds()
+                dt = (sample_dt - last_at).total_seconds()
                 if dt == 0:
                     # Duplicate/conflicting same timestamp: no energy and no
                     # baseline overwrite (deterministic dedupe/fail-closed).
@@ -793,7 +845,7 @@ class LocalAcquisitionRecorder:
                 new_last_at = row["last_sample_at"]
                 new_last_source = last_source
             else:
-                new_last_at = generated
+                new_last_at = sample_iso
                 new_last_source = float(current)
             self.db.execute(
                 """INSERT INTO recording_energy_state(
@@ -906,6 +958,7 @@ class LocalAcquisitionRecorder:
                     paused=bool(snapshot.get("paused_for_ownership")),
                     config_digest=snapshot.get("config_digest"),
                     gateway_session_id=gateway.get("gateway_session_id"))
+                observed_blocks: set[str] = set()
                 with self.db:
                     for block_name in BLOCK_FIELDS:
                         block = blocks.get(block_name)
@@ -935,24 +988,30 @@ class LocalAcquisitionRecorder:
                         sig = self._signature(effective_block)
                         if self._last_block_signature.get(block_name) == sig:
                             continue
-                        # Cycle snapshot time is the series timestamp; original
-                        # block request/response timestamps remain preserved in
-                        # their own columns and history response fields.
+                        block_recorded_at = generated
+                        if effective_block.get("outcome") == "success" and \
+                                effective_block.get("fresh") is True:
+                            capture = self._block_capture_time(effective_block)
+                            if capture is not None:
+                                block_recorded_at = _iso(capture) or generated
                         inserted = self._record_block_locked(
                             device_id=device_id, sequence=sequence,
                             block_name=block_name, block=effective_block,
-                            recorded_at=generated)
+                            recorded_at=block_recorded_at)
+                        observed_blocks.add(block_name)
+                        self._last_block_signature[block_name] = sig
                         if inserted:
                             recorded_blocks += 1
                             recorded_measurements += len(BLOCK_FIELDS[block_name]["fields"])
-                            self._last_block_signature[block_name] = sig
                     derived_blocks = blocks
                     if snapshot.get("paused_for_ownership") or \
                             snapshot.get("communication_outcome") == "paused_for_ownership":
                         derived_blocks = {}
                     derived = self._update_derived_energy_locked(
                         device_id=device_id, sequence=sequence,
-                        generated=generated, blocks=derived_blocks)
+                        generated=generated, blocks=derived_blocks,
+                        observed_blocks=(observed_blocks
+                                         if derived_blocks else None))
                     if derived:
                         recorded_blocks += 1
                         recorded_measurements += derived
@@ -1142,10 +1201,7 @@ class LocalAcquisitionRecorder:
         if channel_list:
             where.append("m.name IN (" + ",".join("?" for _ in channel_list) + ")")
             params.extend(channel_list)
-        if after is not None:
-            where.append("m.measurement_id>?")
-            params.append(after)
-        sql = """SELECT m.measurement_id,m.sequence,m.name,m.value,m.unit,m.recorded_at,
+        select_sql = """SELECT m.measurement_id,m.sequence,m.name,m.value,m.unit,m.recorded_at,
                         m.quality,m.outcome,m.fresh,m.error_category,m.error,
                         m.semantic_status,m.sign_status,m.catalogue_id,
                         m.catalogue_version,m.decoder_version,m.source,
@@ -1153,12 +1209,28 @@ class LocalAcquisitionRecorder:
                         b.raw_words_json
                  FROM recording_measurements m
                  JOIN recording_blocks b ON b.block_id=m.block_id
-                 WHERE """ + " AND ".join(where) + """
+                 WHERE """
+        order_sql = """
                  ORDER BY m.recorded_at ASC, m.measurement_id ASC LIMIT ?"""
-        params.append(limit + 1)
         with self._lock:
             if self._closed:
                 raise RecorderError("recorder is closed")
+            if after is not None:
+                cursor_row = self.db.execute(
+                    """SELECT recorded_at FROM recording_measurements
+                       WHERE measurement_id=? AND device_id=?""",
+                    (after, self.device_id)).fetchone()
+                if cursor_row is not None:
+                    cursor_at = cursor_row["recorded_at"]
+                    where.append(
+                        "(m.recorded_at>? OR (m.recorded_at=? "
+                        "AND m.measurement_id>?))")
+                    params.extend([cursor_at, cursor_at, after])
+                else:
+                    where.append("m.measurement_id>?")
+                    params.append(after)
+            sql = select_sql + " AND ".join(where) + order_sql
+            params.append(limit + 1)
             rows = self.db.execute(sql, params).fetchall()
         has_more = len(rows) > limit
         if has_more:
