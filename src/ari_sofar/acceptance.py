@@ -4658,31 +4658,53 @@ def _unhealthy_device(item: Mapping[str, Any]) -> bool:
 
 
 class _QuantileTracker:
-    """Bounded streaming quantile tracker for latency metrics.
+    """Bounded streaming latency tracker with exact threshold counters.
 
-    Exact values are retained for small samples; larger streams use fixed
-    1 ms buckets up to 60 s with an overflow bucket (max remains exact). Each
-    bucket retains its count and maximum sample value: the selected bucket's
-    maximum is an upper bound on the exact order statistic, so the histogram
-    estimate is conservative and cannot produce false acceptance decisions at
-    a threshold. Constant values still round-trip exactly without a ceiling
-    jump at the exact-to-histogram transition. Memory stays independent of
-    observation duration.
+    Acceptance decisions use exact streaming counts of samples at or below the
+    configured P95 threshold, independent of the descriptive quantile
+    approximation.
+
+    For descriptive reporting, exact values are retained for small samples;
+    larger streams use fixed 1 ms buckets up to 60 s with an overflow bucket
+    (max remains exact). Each bucket retains its count and maximum sample value,
+    giving a conservative, explicitly approximate upper-bound estimate.
+    Constant values still round-trip exactly without a ceiling jump at the
+    exact-to-histogram transition. Memory stays independent of observation
+    duration.
     """
 
     EXACT_LIMIT = 4096
     MAX_BUCKET_MS = 60000
 
-    def __init__(self) -> None:
+    def __init__(self, threshold: float | None = None) -> None:
         self._exact: list[float] = []
         self._buckets: Any | None = None
         self._bucket_max: Any | None = None
+        self.threshold = (
+            float(threshold) if threshold is not None else None)
+        self.count_at_or_below_threshold = 0
         self.count = 0
         self.maximum: float | None = None
+
+    @property
+    def approximate(self) -> bool:
+        return self._buckets is not None
+
+    @property
+    def percentile_method(self) -> str:
+        return ("histogram_bucket_approximate" if self.approximate
+                else "exact")
+
+    def p95_within_threshold(self) -> bool | None:
+        if self.threshold is None or not self.count:
+            return None
+        return self.count_at_or_below_threshold * 100 >= self.count * 95
 
     def add(self, value: float) -> None:
         number = float(value)
         self.count += 1
+        if self.threshold is not None and number <= self.threshold:
+            self.count_at_or_below_threshold += 1
         if self.maximum is None or number > self.maximum:
             self.maximum = number
         index = min(self.MAX_BUCKET_MS, max(0, int(number)))
@@ -7254,8 +7276,13 @@ class _ObservationStreamEvaluator:
         self.retention_observed_samples = 0
         self.retention_missing_samples = 0
         # Owner-mode accumulators.
+        p95_threshold_ms = _numeric(thresholds.get("max_api_p95_ms"))
+        if p95_threshold_ms is None:
+            p95_threshold_ms = float(DEFAULT_THRESHOLDS["max_api_p95_ms"])
+        self.api_p95_threshold_ms = float(p95_threshold_ms)
         self.endpoint_stats: dict[str, dict[str, Any]] = {}
-        self.overall_latency = _QuantileTracker()
+        self.overall_latency = _QuantileTracker(
+            threshold=self.api_p95_threshold_ms)
         self.total_requests = 0
         self.total_errors = 0
         self.total_5xx = 0
@@ -7296,7 +7323,8 @@ class _ObservationStreamEvaluator:
         self.v_initialized = self.architecture == ARCHITECTURE_VIEWER_SQLITE
         if self.v_initialized:
             self.v_endpoint_stats: dict[str, dict[str, Any]] = {}
-            self.v_overall_latency = _QuantileTracker()
+            self.v_overall_latency = _QuantileTracker(
+                threshold=self.api_p95_threshold_ms)
             self.v_total_requests = 0
             self.v_total_errors = 0
             self.v_total_5xx = 0
@@ -7987,6 +8015,11 @@ class _ObservationStreamEvaluator:
                 "p50_ms": latency.percentile(0.50),
                 "p95_ms": latency.percentile(0.95),
                 "p99_ms": latency.percentile(0.99),
+                "p50_ms_approximate": latency.approximate,
+                "p95_ms_approximate": latency.approximate,
+                "p99_ms_approximate": latency.approximate,
+                "percentiles_approximate": latency.approximate,
+                "percentile_method": latency.percentile_method,
                 "max_ms": (round(float(latency.maximum), 3)
                            if latency.maximum is not None else None),
                 "max_response_bytes": stats["max_response_bytes"],
@@ -7994,13 +8027,18 @@ class _ObservationStreamEvaluator:
         overall_p95 = self.overall_latency.percentile(0.95)
         overall_max = (round(float(self.overall_latency.maximum), 3)
                        if self.overall_latency.maximum is not None else None)
+        overall_p95_within = self.overall_latency.p95_within_threshold()
+        overall_approx = self.overall_latency.approximate
         if self.total_requests == 0:
             self.failures.append("no_http_requests_observed")
-        if overall_p95 is not None and \
-                overall_p95 > float(self.thresholds["max_api_p95_ms"]):
+        if overall_p95_within is False:
             self.failures.append(
-                f"api_p95_latency_exceeds_threshold:{overall_p95}>"
-                f"{self.thresholds['max_api_p95_ms']}")
+                "api_p95_latency_exceeds_threshold:"
+                f"count_at_or_below_threshold="
+                f"{self.overall_latency.count_at_or_below_threshold}:"
+                f"total={self.overall_latency.count}:"
+                f"threshold_ms={self.overall_latency.threshold}:"
+                f"approx_p95_ms={overall_p95}")
         if overall_max is not None and \
                 overall_max > float(self.thresholds["max_api_max_ms"]):
             self.failures.append(
@@ -8028,6 +8066,18 @@ class _ObservationStreamEvaluator:
             "overall_p50_ms": self.overall_latency.percentile(0.50),
             "overall_p95_ms": overall_p95,
             "overall_p99_ms": self.overall_latency.percentile(0.99),
+            "overall_p50_ms_approximate": overall_approx,
+            "overall_p95_ms_approximate": overall_approx,
+            "overall_p99_ms_approximate": overall_approx,
+            "overall_percentiles_approximate": overall_approx,
+            "overall_percentile_method": (
+                self.overall_latency.percentile_method),
+            "overall_p95_decision_method": "exact_threshold_count",
+            "overall_p95_threshold_ms": self.overall_latency.threshold,
+            "overall_p95_count_total": self.overall_latency.count,
+            "overall_p95_count_at_or_below_threshold": (
+                self.overall_latency.count_at_or_below_threshold),
+            "overall_p95_within_threshold": overall_p95_within,
             "overall_max_ms": overall_max,
             "endpoints": endpoint_summary,
             "version_values": [],
@@ -8321,6 +8371,11 @@ class _ObservationStreamEvaluator:
                 "p50_ms": latency.percentile(0.50),
                 "p95_ms": latency.percentile(0.95),
                 "p99_ms": latency.percentile(0.99),
+                "p50_ms_approximate": latency.approximate,
+                "p95_ms_approximate": latency.approximate,
+                "p99_ms_approximate": latency.approximate,
+                "percentiles_approximate": latency.approximate,
+                "percentile_method": latency.percentile_method,
                 "max_ms": (round(float(latency.maximum), 3)
                            if latency.maximum is not None else None),
                 "max_response_bytes": stats["max_response_bytes"],
@@ -8328,13 +8383,18 @@ class _ObservationStreamEvaluator:
         overall_p95 = self.v_overall_latency.percentile(0.95)
         overall_max = (round(float(self.v_overall_latency.maximum), 3)
                        if self.v_overall_latency.maximum is not None else None)
+        overall_p95_within = self.v_overall_latency.p95_within_threshold()
+        overall_approx = self.v_overall_latency.approximate
         if self.v_total_requests == 0:
             self.failures.append("no_http_requests_observed")
-        if overall_p95 is not None and \
-                overall_p95 > float(self.thresholds["max_api_p95_ms"]):
+        if overall_p95_within is False:
             self.failures.append(
-                f"api_p95_latency_exceeds_threshold:{overall_p95}>"
-                f"{self.thresholds['max_api_p95_ms']}")
+                "api_p95_latency_exceeds_threshold:"
+                f"count_at_or_below_threshold="
+                f"{self.v_overall_latency.count_at_or_below_threshold}:"
+                f"total={self.v_overall_latency.count}:"
+                f"threshold_ms={self.v_overall_latency.threshold}:"
+                f"approx_p95_ms={overall_p95}")
         if overall_max is not None and \
                 overall_max > float(self.thresholds["max_api_max_ms"]):
             self.failures.append(
@@ -8378,6 +8438,18 @@ class _ObservationStreamEvaluator:
             "overall_p50_ms": self.v_overall_latency.percentile(0.50),
             "overall_p95_ms": overall_p95,
             "overall_p99_ms": self.v_overall_latency.percentile(0.99),
+            "overall_p50_ms_approximate": overall_approx,
+            "overall_p95_ms_approximate": overall_approx,
+            "overall_p99_ms_approximate": overall_approx,
+            "overall_percentiles_approximate": overall_approx,
+            "overall_percentile_method": (
+                self.v_overall_latency.percentile_method),
+            "overall_p95_decision_method": "exact_threshold_count",
+            "overall_p95_threshold_ms": self.v_overall_latency.threshold,
+            "overall_p95_count_total": self.v_overall_latency.count,
+            "overall_p95_count_at_or_below_threshold": (
+                self.v_overall_latency.count_at_or_below_threshold),
+            "overall_p95_within_threshold": overall_p95_within,
             "overall_max_ms": overall_max,
             "endpoints": endpoint_summary,
             "version_values": sorted(self.v_versions),

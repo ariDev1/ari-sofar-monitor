@@ -101,13 +101,16 @@ Implementation note (Phase 8.7F acceptance-integrity fixes, AUD-22–AUD-24):
   stay coherent, `renewed_at` never regresses and renewals may not skip past
   the previous lease TTL; malformed, missing, expired or discontinuous leases
   fail closed under `ems_ownership`.
-- **Percentile estimator continuity (AUD-24):** bounded 1 ms histogram buckets
-  retain both count and maximum sample value and report the selected bucket's
-  maximum. This is a conservative upper bound on the exact order statistic, so
-  it cannot produce false acceptance decisions at the 250 ms threshold, while
-  constant values round-trip exactly without a ceiling jump/discontinuity when
-  the tracker switches from exact retention to histogram evaluation. Memory
-  stays independent of observation duration.
+- **Exact threshold decisions and bounded descriptive percentiles (AUD-24):**
+  P95 acceptance decisions use exact streaming threshold counters: the check
+  passes only when `count_at_or_below_threshold * 100 >= total_count * 95`
+  against the configured `max_api_p95_ms` threshold. Bounded 1 ms histogram
+  buckets retain count and maximum sample value and remain descriptive only,
+  explicitly labelled approximate in summaries; constant values still
+  round-trip without a ceiling jump when evaluation switches from exact
+  retention to the histogram. Memory stays independent of observation
+  duration, and exact threshold decisions match the independent nearest-rank
+  reference without false acceptance or false rejection.
 
 Focused synthetic regressions for these fixes are in
 `tests/test_phase8_7f_signed_net_energy.py`,
