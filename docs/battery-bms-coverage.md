@@ -88,7 +88,10 @@ multiplies internal temperature by 10; V112351 copies those fields unchanged.
 Existing documented V1.22 scales match V120005. Raw words are preserved; the
 Viewer and local acquisition apply the verified firmware profile and explicitly
 label the unresolved capacity unit, current sign/measurement point and
-low-side scope. See
+low-side scope. Summary history carries per-row scaling provenance; legacy
+pre-scaling rows are rescaled once, already-scaled rows are never rescaled
+again, and mixed/global-marker-only historical rows are explicitly flagged
+ambiguous without guessing from magnitude. See
 [BMS pack telemetry firmware scaling](research/bms-pack-telemetry-firmware-scaling-20261227.md).
 
 ## Nominal battery capacity

@@ -1036,12 +1036,13 @@ async def _fetch_local_history(device, *, start=None, end=None,
 def _apply_bms_firmware_scaling(device, samples):
     """Correct firmware-specific BMS telemetry at the Viewer history boundary.
 
-    New local-acquisition samples carry their own scaling profile and raw
-    values.  Legacy Toshi/Viewer history rows were decoded with one documented
-    scale for both firmware builds; for the verified V112351 build they are
-    rescaled (or re-decoded from preserved raw words) here without rewriting
-    stored evidence.  Capacity unit and current sign remain explicitly
-    unresolved.
+    New local-acquisition samples carry their own per-row scaling profile and
+    raw values.  Legacy Toshi/Viewer history rows were decoded with one
+    documented scale for both firmware builds; for the verified V112351 build
+    they are rescaled (or re-decoded from preserved raw words) here without
+    rewriting stored evidence.  Historical rows with ambiguous scaling
+    provenance are explicitly withheld and flagged, never guessed from value
+    magnitude.  Capacity unit and current sign remain explicitly unresolved.
     """
     firmware = getattr(device, "firmware", None)
     protocol_version = getattr(device, "protocol_version", None)
@@ -1054,6 +1055,37 @@ def _apply_bms_firmware_scaling(device, samples):
             continue
         name = sample.get("name")
         if name not in BMS_LOCAL_HISTORY_CHANNELS:
+            continue
+        if sample.get("firmware_scaling_ambiguous") is True:
+            sample["value"] = None
+            continue
+        provenance = str(sample.get("bms_scaling_provenance") or "")
+        if sample.get("bms_scaling_ambiguous") is True or \
+                provenance.startswith("ambiguous"):
+            if "value_before_firmware_scaling" not in sample:
+                sample["value_before_firmware_scaling"] = sample.get("value")
+            sample["quality_before_firmware_scaling"] = sample.get("quality")
+            sample["quality"] = "scaling_ambiguous"
+            sample["value"] = None
+            sample["firmware_scaling_ambiguous"] = True
+            sample["firmware_scaling_profile"] = None
+            sample["firmware_scale"] = None
+            sample["firmware_scaling_status"] = \
+                "ambiguous_historical_scaling"
+            sample["firmware_scaling_transformation"] = \
+                "withheld_ambiguous_historical_scaling"
+            sample["firmware_scaling_ambiguity_reason"] = (
+                sample.get("bms_scaling_ambiguity_reason") or
+                "historical_scaling_provenance_ambiguous")
+            metadata = bms_field_metadata(
+                name, firmware, protocol_version) or {}
+            for key in ("capacity_unit_status", "current_sign_status"):
+                if metadata.get(key) is not None:
+                    sample[key] = metadata[key]
+            if name == "bms_realtime_capacity":
+                sample["unit"] = "raw"
+                sample["unit_status"] = "unresolved"
+                sample["capacity_unit_status"] = "unresolved"
             continue
         already_scaled = (
             sample.get("firmware_scaling_profile") == profile or
@@ -1183,9 +1215,14 @@ async def local_history(request):
                 if isinstance(sample, dict):
                     sample.pop("raw_words", None)
         result["samples"] = samples
-        result["bms_firmware_scaling"] = resolve_bms_profile(
+        scaling = resolve_bms_profile(
             getattr(device, "firmware", None),
             getattr(device, "protocol_version", None))
+        scaling["ambiguous_historical_samples"] = sum(
+            1 for sample in samples
+            if isinstance(sample, Mapping) and
+            sample.get("firmware_scaling_ambiguous") is True)
+        result["bms_firmware_scaling"] = scaling
         has_more = bool(result.get("has_more"))
         next_after = result.get("next_after")
         next_cursor = result.get("next_cursor")

@@ -31,6 +31,14 @@ BMS_REALTIME_ADDRESS = 0x900E
 BMS_REALTIME_COUNT = 8
 BMS_REALTIME_DECODER_BASIS = "ari_sofar_bms_firmware_scaling_v1"
 BMS_SCALING_DECODER_VERSION = "ari-sofar-bms-firmware/1"
+BMS_SCALING_PROFILE_DOCUMENTED_BASELINE = "documented_baseline"
+BMS_SCALING_PROVENANCE_FIRMWARE = "firmware_verified_static"
+BMS_SCALING_PROVENANCE_DOCUMENTED = "documented_default_firmware_unverified"
+BMS_SCALING_PROVENANCE_LEGACY = "legacy_documented_baseline"
+BMS_SCALING_PROVENANCE_AMBIGUOUS_GLOBAL = "ambiguous_global_profile_marker"
+BMS_SCALING_PROVENANCE_AMBIGUOUS_MIXED = "ambiguous_mixed_scaling_provenance"
+BMS_SCALING_PROVENANCE_AMBIGUOUS_MISSING = "ambiguous_missing_row_provenance"
+BMS_SCALING_PROVENANCE_DERIVED = "derived_same_scaling_profile"
 
 # (field id, word offset, data type, documented scale, documented unit)
 BMS_REALTIME_FIELDS = (

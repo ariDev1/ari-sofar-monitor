@@ -27,7 +27,18 @@ from ..storage_support import (
 )
 from ..private_fs import (ensure_private_dir, ensure_private_parent,
                           secure_sqlite_files)
-from ..bms_telemetry import resolve_profile as resolve_bms_profile
+from ..bms_telemetry import (
+    BMS_LOCAL_HISTORY_CHANNELS,
+    BMS_SCALING_PROFILE_DOCUMENTED_BASELINE,
+    BMS_SCALING_PROVENANCE_AMBIGUOUS_GLOBAL,
+    BMS_SCALING_PROVENANCE_AMBIGUOUS_MISSING,
+    BMS_SCALING_PROVENANCE_AMBIGUOUS_MIXED,
+    BMS_SCALING_PROVENANCE_DERIVED,
+    BMS_SCALING_PROVENANCE_DOCUMENTED,
+    BMS_SCALING_PROVENANCE_FIRMWARE,
+    BMS_SCALING_PROVENANCE_LEGACY,
+    resolve_profile as resolve_bms_profile,
+)
 from ..energy_accounting import (
     CHANNEL_ENERGY_COUNTERS, DIRECTIONAL_DEFINITION, INTERVAL_SEMANTICS,
     SOURCE_CONVENTIONS, directional_metadata, segment_directional_energy_wh,
@@ -71,6 +82,10 @@ ENERGY_CHECKPOINT_SCHEMA_V1 = "ari_sofar_energy_checkpoint_v1"
 ENERGY_CHECKPOINT_SCHEMA_V2 = "ari_sofar_energy_checkpoint_v2"
 ENERGY_CHECKPOINT_VERSION = 2
 SUMMARY_SCHEMA_VERSION = "2"
+SUMMARY_BMS_NULL_PROVENANCE_KEY = "bms_scaling_null_row_provenance"
+SUMMARY_BMS_NULL_PROVENANCE_NONE = "none"
+SUMMARY_BMS_NULL_PROVENANCE_LEGACY = BMS_SCALING_PROVENANCE_LEGACY
+SUMMARY_BMS_NULL_PROVENANCE_AMBIGUOUS = BMS_SCALING_PROVENANCE_AMBIGUOUS_GLOBAL
 ENERGY_SUMMARY_INTEGRATION_BASIS = (
     "exact_piecewise_linear_directional_summary_with_sample_interval_bounds")
 NORMAL_ENERGY_MAX_GAP_S = 5.0
@@ -1884,6 +1899,8 @@ class SummaryStore:
         ("integration_basis", "TEXT"),
         ("quality_details", "TEXT"),
         ("max_gap_s", "REAL"),
+        ("bms_scaling_profile", "TEXT"),
+        ("bms_scaling_provenance", "TEXT"),
     )
 
     def __init__(self, path: str | Path, *, device_id: str,
@@ -1894,6 +1911,7 @@ class SummaryStore:
         self.path = Path(path).expanduser()
         self.device_id = device_id
         self.bms_scaling_profile = bms_scaling_profile
+        self._legacy_null_provenance = SUMMARY_BMS_NULL_PROVENANCE_NONE
         self.minute_retention_days = int(minute_retention_days)
         self.hour_retention_days = int(hour_retention_days)
         self.day_retention_days = int(day_retention_days)
@@ -1941,6 +1959,8 @@ class SummaryStore:
               integration_basis TEXT,
               quality_details TEXT,
               max_gap_s REAL,
+              bms_scaling_profile TEXT,
+              bms_scaling_provenance TEXT,
               UNIQUE(device_id, resolution, bucket_start, channel)
             );
             CREATE INDEX IF NOT EXISTS summary_lookup
@@ -1952,6 +1972,16 @@ class SummaryStore:
                 row[1] for row in self.db.execute(
                     "PRAGMA table_info(summary_rows)").fetchall()
             }
+            existing_meta = {
+                row["key"]: row["value"]
+                for row in self.db.execute(
+                    "SELECT key, value FROM summary_meta").fetchall()
+            }
+            existing_rows = int(self.db.execute(
+                "SELECT COUNT(*) FROM summary_rows").fetchone()[0])
+            had_per_row_bms_provenance = (
+                "bms_scaling_profile" in existing and
+                "bms_scaling_provenance" in existing)
             for column, column_type in self._EXTRA_COLUMNS:
                 if column not in existing:
                     self.db.execute(
@@ -1962,11 +1992,25 @@ class SummaryStore:
             self.db.execute(
                 "INSERT OR REPLACE INTO summary_meta(key,value) VALUES('schema_version',?)",
                 (SUMMARY_SCHEMA_VERSION,))
-            if self.bms_scaling_profile is not None:
+            # A single global profile key was written by bbd982b without
+            # per-row provenance.  Existing legacy rows from a pre-scaling
+            # generation are known documented-baseline rows; rows from a
+            # database carrying that global key are mixed/ambiguous and must
+            # never be inferred from value magnitude.
+            legacy_null = existing_meta.get(SUMMARY_BMS_NULL_PROVENANCE_KEY)
+            if legacy_null is None:
+                if existing_rows <= 0:
+                    legacy_null = SUMMARY_BMS_NULL_PROVENANCE_NONE
+                elif had_per_row_bms_provenance:
+                    legacy_null = SUMMARY_BMS_NULL_PROVENANCE_AMBIGUOUS
+                elif "bms_scaling_profile" in existing_meta:
+                    legacy_null = SUMMARY_BMS_NULL_PROVENANCE_AMBIGUOUS
+                else:
+                    legacy_null = SUMMARY_BMS_NULL_PROVENANCE_LEGACY
                 self.db.execute(
-                    "INSERT OR REPLACE INTO summary_meta(key,value) "
-                    "VALUES('bms_scaling_profile',?)",
-                    (self.bms_scaling_profile,))
+                    "INSERT INTO summary_meta(key,value) VALUES(?,?)",
+                    (SUMMARY_BMS_NULL_PROVENANCE_KEY, legacy_null))
+            self._legacy_null_provenance = str(legacy_null)
             self.db.commit()
 
     @staticmethod
@@ -2002,14 +2046,56 @@ class SummaryStore:
             return dict(row)
         return {key: row[key] for key in row.keys()}
 
+    def _new_row_bms_scaling(
+            self, row: Mapping[str, Any]) -> tuple[str | None, str | None]:
+        if row.get("channel") not in BMS_LOCAL_HISTORY_CHANNELS:
+            return None, None
+        if "bms_scaling_profile" in row or \
+                "bms_scaling_provenance" in row:
+            return row.get("bms_scaling_profile"), \
+                row.get("bms_scaling_provenance")
+        if self.bms_scaling_profile:
+            return str(self.bms_scaling_profile), \
+                BMS_SCALING_PROVENANCE_FIRMWARE
+        return BMS_SCALING_PROFILE_DOCUMENTED_BASELINE, \
+            BMS_SCALING_PROVENANCE_DOCUMENTED
+
+    def _effective_bms_scaling(
+            self, row: Mapping[str, Any], *,
+            legacy_null_provenance: str | None = None
+    ) -> tuple[str | None, str | None, bool]:
+        if row.get("channel") not in BMS_LOCAL_HISTORY_CHANNELS:
+            return None, None, False
+        profile = row.get("bms_scaling_profile")
+        provenance = row.get("bms_scaling_provenance")
+        if profile is None and provenance is None:
+            null_mode = (legacy_null_provenance
+                         if legacy_null_provenance is not None
+                         else self._legacy_null_provenance)
+            if null_mode == SUMMARY_BMS_NULL_PROVENANCE_LEGACY:
+                return (BMS_SCALING_PROFILE_DOCUMENTED_BASELINE,
+                        BMS_SCALING_PROVENANCE_LEGACY, False)
+            if null_mode == SUMMARY_BMS_NULL_PROVENANCE_AMBIGUOUS:
+                return (None, BMS_SCALING_PROVENANCE_AMBIGUOUS_GLOBAL, True)
+            return (None, BMS_SCALING_PROVENANCE_AMBIGUOUS_MISSING, True)
+        if not profile or not provenance or \
+                str(provenance).startswith("ambiguous"):
+            return (None,
+                    str(provenance or
+                        BMS_SCALING_PROVENANCE_AMBIGUOUS_MISSING),
+                    True)
+        return str(profile), str(provenance), False
+
     def _insert_minute_row(self, row: Mapping[str, Any]) -> None:
+        profile, provenance = self._new_row_bms_scaling(row)
         self.db.execute("""INSERT INTO summary_rows(
             device_id,resolution,bucket_start,channel,unit,value,
             min_value,max_value,first_value,last_value,sample_count,
             covered_seconds,expected_seconds,gap_count,quality,
             delta_wh,first_seen_at,last_seen_at,delta_start_at,delta_end_at,
-            integration_basis,quality_details,max_gap_s)
-            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            integration_basis,quality_details,max_gap_s,
+            bms_scaling_profile,bms_scaling_provenance)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (row.get("device_id"), "minute", row.get("bucket_start"),
              row.get("channel"), row.get("unit"), row.get("value"),
              row.get("min_value"), row.get("max_value"),
@@ -2022,15 +2108,17 @@ class SummaryStore:
              row.get("last_seen_at"), row.get("delta_start_at"),
              row.get("delta_end_at"), row.get("integration_basis"),
              self._json_field(row.get("quality_details")),
-             row.get("max_gap_s")))
+             row.get("max_gap_s"), profile, provenance))
 
     def _update_minute_row(self, summary_id: int, row: Mapping[str, Any]) -> None:
+        profile, provenance = self._new_row_bms_scaling(row)
         self.db.execute("""UPDATE summary_rows SET
             unit=?,value=?,min_value=?,max_value=?,first_value=?,last_value=?,
             sample_count=?,covered_seconds=?,expected_seconds=?,gap_count=?,
             quality=?,delta_wh=?,first_seen_at=?,last_seen_at=?,
             delta_start_at=?,delta_end_at=?,integration_basis=?,
-            quality_details=?,max_gap_s=?
+            quality_details=?,max_gap_s=?,
+            bms_scaling_profile=?,bms_scaling_provenance=?
             WHERE summary_id=?""",
             (row.get("unit"), row.get("value"), row.get("min_value"),
              row.get("max_value"), row.get("first_value"),
@@ -2042,7 +2130,7 @@ class SummaryStore:
              row.get("last_seen_at"), row.get("delta_start_at"),
              row.get("delta_end_at"), row.get("integration_basis"),
              self._json_field(row.get("quality_details")),
-             row.get("max_gap_s"), summary_id))
+             row.get("max_gap_s"), profile, provenance, summary_id))
 
     @staticmethod
     def _intervals(row: Mapping[str, Any]):
@@ -2238,18 +2326,54 @@ class SummaryStore:
                     affected_hours: set[tuple[str, str, datetime]] = set()
                     affected_days: set[tuple[str, datetime]] = set()
                     for row in rows:
+                        incoming = dict(row)
+                        if incoming.get("channel") in BMS_LOCAL_HISTORY_CHANNELS:
+                            profile, provenance = self._new_row_bms_scaling(
+                                incoming)
+                            incoming["bms_scaling_profile"] = profile
+                            incoming["bms_scaling_provenance"] = provenance
                         existing_row = self.db.execute(
                             """SELECT * FROM summary_rows
                                WHERE device_id=? AND resolution='minute'
                                  AND bucket_start=? AND channel=?""",
-                            (row["device_id"], row["bucket_start"],
-                             row["channel"])).fetchone()
+                            (incoming["device_id"], incoming["bucket_start"],
+                             incoming["channel"])).fetchone()
                         if existing_row is None:
-                            self._insert_minute_row(row)
-                            merged = row
+                            self._insert_minute_row(incoming)
+                            merged = incoming
                         else:
                             existing = self._row_dict(existing_row)
-                            action, merged = self._merge_minute_row(existing, row)
+                            if incoming.get("channel") in BMS_LOCAL_HISTORY_CHANNELS:
+                                ex_profile, ex_prov, ex_amb = \
+                                    self._effective_bms_scaling(existing)
+                                in_profile, in_prov, in_amb = \
+                                    self._effective_bms_scaling(incoming)
+                                if ex_amb or in_amb or \
+                                        ex_profile != in_profile:
+                                    merged = self._mark_conflict(
+                                        existing,
+                                        "mixed_bms_scaling_provenance",
+                                        incoming)
+                                    merged["quality"] = "integrity_conflict"
+                                    merged["bms_scaling_profile"] = None
+                                    merged["bms_scaling_provenance"] = \
+                                        BMS_SCALING_PROVENANCE_AMBIGUOUS_MIXED
+                                    action = "conflict"
+                                else:
+                                    action, merged = self._merge_minute_row(
+                                        existing, incoming)
+                                    if action != "keep":
+                                        merged["bms_scaling_profile"] = \
+                                            ex_profile
+                                        if ex_prov == in_prov:
+                                            merged["bms_scaling_provenance"] = \
+                                                ex_prov
+                                        else:
+                                            merged["bms_scaling_provenance"] = \
+                                                BMS_SCALING_PROVENANCE_DERIVED
+                            else:
+                                action, merged = self._merge_minute_row(
+                                    existing, incoming)
                             if action == "keep":
                                 continue
                             if action in ("replace", "combine", "conflict"):
@@ -2383,6 +2507,24 @@ class SummaryStore:
             integration_basis = "legacy_or_invalid_child_rows_missing_interval_bounds"
         else:
             integration_basis = "missing_no_valid_source"
+        rollup_profile = None
+        rollup_provenance = None
+        if channel in BMS_LOCAL_HISTORY_CHANNELS and valid:
+            scaling_meta = [self._effective_bms_scaling(row) for row in valid]
+            if any(ambiguous for _profile, _provenance, ambiguous in scaling_meta):
+                rollup_provenance = \
+                    BMS_SCALING_PROVENANCE_AMBIGUOUS_MIXED
+            else:
+                profiles = {profile for profile, _prov, _amb in scaling_meta}
+                provenances = {prov for _profile, prov, _amb in scaling_meta}
+                if len(profiles) == 1:
+                    rollup_profile = next(iter(profiles))
+                    rollup_provenance = (
+                        next(iter(provenances)) if len(provenances) == 1
+                        else BMS_SCALING_PROVENANCE_DERIVED)
+                else:
+                    rollup_provenance = \
+                        BMS_SCALING_PROVENANCE_AMBIGUOUS_MIXED
         details = {
             "expected_seconds": expected_seconds,
             "covered_seconds": valid_covered,
@@ -2401,8 +2543,9 @@ class SummaryStore:
             max_value,first_value,last_value,sample_count,covered_seconds,
             expected_seconds,gap_count,quality,delta_wh,first_seen_at,
             last_seen_at,delta_start_at,delta_end_at,integration_basis,
-            quality_details,max_gap_s)
-            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            quality_details,max_gap_s,bms_scaling_profile,
+            bms_scaling_provenance)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
             ON CONFLICT(device_id,resolution,bucket_start,channel)
             DO UPDATE SET unit=excluded.unit,value=excluded.value,
               min_value=excluded.min_value,max_value=excluded.max_value,
@@ -2418,7 +2561,9 @@ class SummaryStore:
               delta_end_at=excluded.delta_end_at,
               integration_basis=excluded.integration_basis,
               quality_details=excluded.quality_details,
-              max_gap_s=excluded.max_gap_s""",
+              max_gap_s=excluded.max_gap_s,
+              bms_scaling_profile=excluded.bms_scaling_profile,
+              bms_scaling_provenance=excluded.bms_scaling_provenance""",
             (device_id, resolution, _iso(bucket_start), channel, unit, value,
              min_value, max_value, first_value, last_value, count, valid_covered,
              expected_seconds, gaps, quality, delta,
@@ -2426,7 +2571,7 @@ class SummaryStore:
              valid[-1].get("last_seen_at") if valid else None,
              delta_start, delta_end, integration_basis,
              json.dumps(details, sort_keys=True, separators=(",", ":")),
-             max_gap_s))
+             max_gap_s, rollup_profile, rollup_provenance))
 
     def prune(self, now: datetime | None = None) -> int:
         now = now or datetime.now(timezone.utc)
@@ -2506,7 +2651,7 @@ class SummaryStore:
         params.append(limit + 1)
         query_error = None
         unavailable_reason = None
-        summary_profile = None
+        legacy_null_provenance = self._legacy_null_provenance
         try:
             db = open_sqlite_readonly(
                 self.path, timeout=5, row_factory=sqlite3.Row,
@@ -2514,13 +2659,13 @@ class SummaryStore:
             try:
                 rows = db.execute(sql, params).fetchall()
                 try:
-                    profile_row = db.execute(
+                    provenance_row = db.execute(
                         "SELECT value FROM summary_meta WHERE key=?",
-                        ("bms_scaling_profile",)).fetchone()
-                    summary_profile = (profile_row[0]
-                                       if profile_row is not None else None)
+                        (SUMMARY_BMS_NULL_PROVENANCE_KEY,)).fetchone()
+                    if provenance_row is not None:
+                        legacy_null_provenance = str(provenance_row[0])
                 except sqlite3.Error:
-                    summary_profile = None
+                    pass
             finally:
                 db.close()
         except ReadOnlySqliteUnavailable as exc:
@@ -2534,6 +2679,18 @@ class SummaryStore:
         has_more = len(rows) > limit
         samples = []
         for row in page:
+            row_map = self._row_dict(row)
+            scaling_profile, scaling_provenance, scaling_ambiguous = \
+                self._effective_bms_scaling(
+                    row_map, legacy_null_provenance=legacy_null_provenance)
+            scaling_fields: dict[str, Any] = {
+                "bms_scaling_profile": scaling_profile,
+                "bms_scaling_provenance": scaling_provenance,
+                "bms_scaling_ambiguous": scaling_ambiguous,
+            }
+            if scaling_ambiguous:
+                scaling_fields["bms_scaling_ambiguity_reason"] = \
+                    "historical_scaling_provenance_ambiguous"
             value = row["value"]
             details_raw = row["quality_details"]
             try:
@@ -2578,7 +2735,7 @@ class SummaryStore:
                 "catalogue_version": "v2",
                 "decoder_version": "summary/2",
                 "source": "omarchy_summary",
-                "bms_scaling_profile": summary_profile,
+                **scaling_fields,
                 "block_name": "summary",
                 "resolution": row["resolution"],
                 "aggregation": "mean" if not row["channel"].startswith("integrated_") else "end_accumulator",

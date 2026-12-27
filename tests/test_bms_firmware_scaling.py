@@ -255,6 +255,270 @@ def test_local_history_route_rescales_legacy_rows_and_preserves_raw_evidence():
     assert ari_sample[0]["value"] == pytest.approx(8.0)
 
 
+def _legacy_summary_database(path, *, global_profile=None, rows=()):
+    import sqlite3
+    db = sqlite3.connect(path)
+    db.executescript("""
+    CREATE TABLE summary_meta(
+      key TEXT PRIMARY KEY, value TEXT NOT NULL);
+    CREATE TABLE summary_rows(
+      summary_id INTEGER PRIMARY KEY AUTOINCREMENT,
+      device_id TEXT NOT NULL, resolution TEXT NOT NULL,
+      bucket_start TEXT NOT NULL, channel TEXT NOT NULL, unit TEXT NOT NULL,
+      value REAL, min_value REAL, max_value REAL, first_value REAL,
+      last_value REAL, sample_count INTEGER NOT NULL,
+      covered_seconds REAL NOT NULL, expected_seconds REAL NOT NULL,
+      gap_count INTEGER NOT NULL, quality TEXT NOT NULL, delta_wh REAL,
+      first_seen_at TEXT, last_seen_at TEXT,
+      UNIQUE(device_id, resolution, bucket_start, channel)
+    );
+    INSERT INTO summary_meta(key,value) VALUES
+      ('schema','ari_sofar_compact_summaries_v1'),
+      ('schema_version','2');
+    """)
+    if global_profile is not None:
+        db.execute(
+            "INSERT INTO summary_meta(key,value) VALUES('bms_scaling_profile',?)",
+            (global_profile,))
+    for row in rows:
+        if not isinstance(row, dict):
+            db.execute("""INSERT INTO summary_rows(
+                device_id,resolution,bucket_start,channel,unit,value,
+                min_value,max_value,first_value,last_value,sample_count,
+                covered_seconds,expected_seconds,gap_count,quality,delta_wh,
+                first_seen_at,last_seen_at)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", row)
+            continue
+        db.execute("""INSERT INTO summary_rows(
+            device_id,resolution,bucket_start,channel,unit,value,
+            min_value,max_value,first_value,last_value,sample_count,
+            covered_seconds,expected_seconds,gap_count,quality,delta_wh,
+            first_seen_at,last_seen_at)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (row["device_id"], "minute", row["bucket_start"],
+             row["channel"], row["unit"], row["value"],
+             row.get("min_value"), row.get("max_value"),
+             row.get("first_value"), row.get("last_value"),
+             int(row.get("sample_count") or 0),
+             float(row.get("covered_seconds") or 0.0),
+             float(row.get("expected_seconds") or 60.0),
+             int(row.get("gap_count") or 0), row.get("quality"),
+             row.get("delta_wh"), row.get("first_seen_at"),
+             row.get("last_seen_at")))
+    db.commit()
+    db.close()
+
+
+def _summary_channel_rows(device_id, bucket, values):
+    rows = []
+    for channel, value in values.items():
+        rows.append({
+            "device_id": device_id,
+            "bucket_start": bucket,
+            "channel": channel,
+            "unit": ("raw" if channel == "bms_realtime_capacity" else
+                     ("°C" if channel == "bms_cell_average_temperature" else "A")),
+            "value": value,
+            "min_value": value, "max_value": value,
+            "first_value": value, "last_value": value,
+            "sample_count": 60, "covered_seconds": 60.0,
+            "expected_seconds": 60.0, "gap_count": 0,
+            "quality": "complete", "delta_wh": None,
+            "first_seen_at": bucket, "last_seen_at": bucket,
+            "delta_start_at": bucket, "delta_end_at": bucket,
+            "integration_basis": "mean_of_valid_samples_sample_bounds",
+            "max_gap_s": 1.0, "quality_details": {"max_gap_s": 1.0},
+        })
+    return rows
+
+
+def test_mixed_buggy_summary_history_is_ambiguous_and_new_rows_are_not_double_scaled(
+        tmp_path):
+    from ari_sofar.local_acquisition.ram_first import SummaryStore
+
+    path = tmp_path / "summaries.sqlite3"
+    pre = "2026-12-27T12:42:00+00:00"
+    post = "2026-12-27T12:44:00+00:00"
+    rows = _summary_channel_rows("inverter_lab", pre, {
+        "bms_realtime_capacity": 988.0,
+        "bms_cell_average_temperature": 2.4,
+        "bms_total_current": -2.85,
+    }) + _summary_channel_rows("inverter_lab", post, {
+        "bms_realtime_capacity": 98.8,
+        "bms_cell_average_temperature": 24.0,
+        "bms_total_current": -0.285,
+    })
+    # bbd982b wrote a global profile marker while old and new scale rows
+    # coexisted without per-row provenance.
+    _legacy_summary_database(path, global_profile="V112351", rows=rows)
+    store = SummaryStore(
+        path, device_id="inverter_lab", bms_scaling_profile="V112351")
+    try:
+        new_bucket = "2026-12-27T12:45:00+00:00"
+        store.write_minute(_summary_channel_rows("inverter_lab", new_bucket, {
+            "bms_realtime_capacity": 98.8,
+            "bms_cell_average_temperature": 24.0,
+            "bms_total_current": -0.285,
+        }))
+        query = store.query(
+            start=datetime(2026, 12, 27, 12, 40, tzinfo=timezone.utc),
+            end=datetime(2026, 12, 27, 12, 46, tzinfo=timezone.utc),
+            channels=["bms_realtime_capacity", "bms_cell_average_temperature",
+                      "bms_total_current"],
+            limit=100, after=None)
+        by_key = {(sample["recorded_at"], sample["name"]): sample
+                  for sample in query["samples"]}
+        for name in ("bms_realtime_capacity", "bms_cell_average_temperature",
+                     "bms_total_current"):
+            for bucket in (pre, post):
+                sample = by_key[(bucket, name)]
+                assert sample["bms_scaling_ambiguous"] is True
+                assert sample["bms_scaling_provenance"].startswith("ambiguous")
+                assert sample["bms_scaling_profile"] is None
+            fresh = by_key[(new_bucket, name)]
+            assert fresh["bms_scaling_ambiguous"] is False
+            assert fresh["bms_scaling_profile"] == "V112351"
+            assert fresh["bms_scaling_provenance"] == "firmware_verified_static"
+
+        # Original stored evidence is not rewritten by migration/query.
+        stored = {
+            (row["bucket_start"], row["channel"]): row["value"]
+            for row in store.db.execute(
+                "SELECT bucket_start, channel, value FROM summary_rows")
+        }
+        assert stored[(pre, "bms_realtime_capacity")] == pytest.approx(988.0)
+        assert stored[(post, "bms_total_current")] == pytest.approx(-0.285)
+        hour_row = store.db.execute(
+            """SELECT bms_scaling_profile, bms_scaling_provenance
+               FROM summary_rows WHERE resolution='hour' AND channel=?
+                 AND bucket_start='2026-12-27T12:00:00+00:00'""",
+            ("bms_realtime_capacity",)).fetchone()
+        assert hour_row["bms_scaling_profile"] is None
+        assert hour_row["bms_scaling_provenance"] == \
+            "ambiguous_mixed_scaling_provenance"
+
+        samples = query["samples"]
+        _apply_bms_firmware_scaling(_device("V112351", "01.08"), samples)
+        by_key = {(sample["recorded_at"], sample["name"]): sample
+                  for sample in samples}
+        legacy = by_key[(pre, "bms_realtime_capacity")]
+        legacy_new = by_key[(post, "bms_realtime_capacity")]
+        fresh = by_key[(new_bucket, "bms_realtime_capacity")]
+        for sample, stored_value in ((legacy, 988.0), (legacy_new, 98.8)):
+            assert sample["value"] is None
+            assert sample["value_before_firmware_scaling"] == pytest.approx(
+                stored_value)
+            assert sample["firmware_scaling_ambiguous"] is True
+            assert sample["firmware_scaling_status"] == \
+                "ambiguous_historical_scaling"
+            assert sample["quality"] == "scaling_ambiguous"
+        assert fresh["value"] == pytest.approx(98.8)
+        assert "value_before_firmware_scaling" not in fresh
+        # Repeated boundary processing must not overwrite original evidence or
+        # double-scale the already firmware-scaled row.
+        _apply_bms_firmware_scaling(_device("V112351", "01.08"), samples)
+        assert by_key[(pre, "bms_realtime_capacity")]["value_before_firmware_scaling"] == \
+            pytest.approx(988.0)
+        assert fresh["value"] == pytest.approx(98.8)
+        assert fresh["firmware_scaling_profile"] == "V112351"
+
+        # A new row colliding with ambiguous historical data is refused as a
+        # mixed-provenance conflict rather than averaged into false evidence.
+        store.write_minute(_summary_channel_rows("inverter_lab", pre, {
+            "bms_realtime_capacity": 98.8,
+        }))
+        conflict = store.db.execute(
+            """SELECT value, quality, bms_scaling_profile,
+                      bms_scaling_provenance, quality_details
+               FROM summary_rows WHERE bucket_start=? AND channel=?
+                 AND resolution='minute'""",
+            (pre, "bms_realtime_capacity")).fetchone()
+        assert conflict["value"] == pytest.approx(988.0)
+        assert conflict["quality"] == "integrity_conflict"
+        assert conflict["bms_scaling_profile"] is None
+        assert conflict["bms_scaling_provenance"] == \
+            "ambiguous_mixed_scaling_provenance"
+        assert "mixed_bms_scaling_provenance" in conflict["quality_details"]
+    finally:
+        store.close()
+
+
+def test_legacy_generation_rescales_once_and_ari_remains_unaffected(tmp_path):
+    from ari_sofar.local_acquisition.ram_first import SummaryStore
+
+    labor_path = tmp_path / "labor.sqlite3"
+    labor_bucket = "2026-12-27T12:42:00+00:00"
+    _legacy_summary_database(
+        labor_path, rows=_summary_channel_rows("inverter_lab", labor_bucket, {
+            "bms_realtime_capacity": 988.0,
+            "bms_cell_average_temperature": 2.4,
+            "bms_total_current": -2.85,
+        }))
+    labor = SummaryStore(
+        labor_path, device_id="inverter_lab", bms_scaling_profile="V112351")
+    try:
+        samples = labor.query(
+            start=datetime(2026, 12, 27, 12, 40, tzinfo=timezone.utc),
+            end=datetime(2026, 12, 27, 12, 46, tzinfo=timezone.utc),
+            channels=["bms_realtime_capacity", "bms_cell_average_temperature",
+                      "bms_total_current"],
+            limit=100, after=None)["samples"]
+        for sample in samples:
+            assert sample["bms_scaling_ambiguous"] is False
+            assert sample["bms_scaling_profile"] == "documented_baseline"
+            assert sample["bms_scaling_provenance"] == \
+                "legacy_documented_baseline"
+        _apply_bms_firmware_scaling(_device("V112351", "01.08"), samples)
+        by_name = {sample["name"]: sample for sample in samples}
+        assert by_name["bms_realtime_capacity"]["value"] == pytest.approx(98.8)
+        assert by_name["bms_realtime_capacity"]["value_before_firmware_scaling"] == \
+            pytest.approx(988.0)
+        assert by_name["bms_cell_average_temperature"]["value"] == \
+            pytest.approx(24.0)
+        assert by_name["bms_total_current"]["value"] == pytest.approx(-0.285)
+        _apply_bms_firmware_scaling(_device("V112351", "01.08"), samples)
+        assert by_name["bms_realtime_capacity"]["value"] == pytest.approx(98.8)
+        with labor.db:
+            stored = dict(labor.db.execute(
+                """SELECT channel, value FROM summary_rows
+                   WHERE device_id='inverter_lab' AND bucket_start=?""",
+                (labor_bucket,)).fetchall())
+        assert stored["bms_realtime_capacity"] == pytest.approx(988.0)
+        assert stored["bms_cell_average_temperature"] == pytest.approx(2.4)
+    finally:
+        labor.close()
+
+    ari_path = tmp_path / "ari.sqlite3"
+    ari_bucket = "2026-12-27T12:42:00+00:00"
+    _legacy_summary_database(
+        ari_path, rows=_summary_channel_rows("inverter_home", ari_bucket, {
+            "bms_realtime_capacity": 75.0,
+            "bms_cell_average_temperature": 8.0,
+            "bms_total_current": 0.1,
+        }))
+    ari = SummaryStore(
+        ari_path, device_id="inverter_home", bms_scaling_profile="V120005")
+    try:
+        samples = ari.query(
+            start=datetime(2026, 12, 27, 12, 40, tzinfo=timezone.utc),
+            end=datetime(2026, 12, 27, 12, 46, tzinfo=timezone.utc),
+            channels=["bms_realtime_capacity", "bms_cell_average_temperature",
+                      "bms_total_current"],
+            limit=100, after=None)["samples"]
+        _apply_bms_firmware_scaling(_device("V120005", "01.36"), samples)
+        by_name = {sample["name"]: sample for sample in samples}
+        assert by_name["bms_realtime_capacity"]["value"] == pytest.approx(75.0)
+        assert by_name["bms_cell_average_temperature"]["value"] == \
+            pytest.approx(8.0)
+        assert by_name["bms_total_current"]["value"] == pytest.approx(0.1)
+        assert all(sample.get("firmware_scaling_ambiguous") is not True
+                   for sample in samples)
+        _apply_bms_firmware_scaling(_device("V120005", "01.36"), samples)
+        assert by_name["bms_realtime_capacity"]["value"] == pytest.approx(75.0)
+    finally:
+        ari.close()
+
+
 def test_energy_balance_uses_persistent_selected_pcu_identity_for_labor():
     now = datetime(2026, 12, 27, 9, 50, tzinfo=timezone.utc)
     stamp = (now - timedelta(seconds=5)).isoformat()

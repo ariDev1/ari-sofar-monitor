@@ -115,8 +115,12 @@ reconnection. The Viewer battery comparison uses this shared local-acquisition
 history and integrated energy path for both ARI and Labor; legacy Toshi rows
 decoded with the documented baseline BMS scales are corrected at the Viewer
 history boundary from preserved raw words (or legacy summary ratio), while new
-local-owner samples carry a firmware scaling profile marker and are never
-double-scaled. Firmware-specific BMS scaling (V120005 vs V112351) is verified
+local-owner summary rows carry per-row scaling profile/provenance markers and
+are never double-scaled. Summary rows from a pre-scaling database generation
+are classified by that generation; rows from the old global-marker-only
+database are explicitly flagged ambiguous instead of inferred from magnitude,
+with their stored value withheld at the display boundary and preserved in the
+stored evidence. Firmware-specific BMS scaling (V120005 vs V112351) is verified
 from the inverter response builders; capacity unit and BMS current sign remain
 explicitly unresolved.
 
