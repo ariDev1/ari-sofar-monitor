@@ -3258,6 +3258,25 @@ class AutonomousExecutionManager:
                 return scope
         return None
 
+    @staticmethod
+    def _authorization_max_commands(
+            authorization: Mapping[str, Any]) -> int | None:
+        limit = authorization.get("max_commands")
+        if isinstance(limit, int) and not isinstance(limit, bool):
+            return int(limit)
+        return None
+
+    def _authorization_used_commands(
+            self, authorization: Mapping[str, Any]) -> int:
+        digest = authorization.get("authorization_sha256")
+        if digest != self._state.get("authorization_sha256"):
+            return 0
+        try:
+            return max(0, int(
+                self._state.get("authorization_write_count", 0) or 0))
+        except (TypeError, ValueError):
+            return 0
+
     def _revalidate_command_authorization(
             self, authorization: Mapping[str, Any], *,
             restoration: bool) -> dict[str, Any]:
@@ -3550,35 +3569,52 @@ class AutonomousExecutionManager:
                 "message": "Per-boot autonomous write budget is exhausted",
                 "physical_transmission": False,
             }
+        restore_reserve: int | None = None
         if restoration_target is None:
-            reserve = self._restoration_write_reserve(desired)
-            if self._write_count_boot + 1 + reserve > max_writes:
+            restore_reserve = self._restoration_write_reserve(desired)
+            if self._write_count_boot + 1 + restore_reserve > max_writes:
                 return {
                     "request_status": "failure",
                     "error_category":
                         "write_budget_reserved_for_restoration",
                     "message": (
                         "Per-boot autonomous write budget reserves "
-                        f"{reserve} write(s) for restoration; normal write "
-                        "refused"),
+                        f"{restore_reserve} write(s) for restoration; normal "
+                        "write refused"),
                     "physical_transmission": False,
                 }
         authorization_digest = authorization.get("authorization_sha256")
         if authorization_digest != self._state.get("authorization_sha256"):
             self._state["authorization_sha256"] = authorization_digest
             self._state["authorization_write_count"] = 0
-        authorization_limit = authorization.get("max_commands")
-        if isinstance(authorization_limit, int) and \
-                not isinstance(authorization_limit, bool) and \
-                int(self._state.get("authorization_write_count", 0)) >= \
-                authorization_limit:
-            return {
-                "request_status": "failure",
-                "error_category": "authorization_command_limit_exhausted",
-                "message": ("Authorization command limit is exhausted; "
-                            "no further write is permitted"),
-                "physical_transmission": False,
-            }
+        authorization_limit = self._authorization_max_commands(authorization)
+        if authorization_limit is not None:
+            authorization_used = int(
+                self._state.get("authorization_write_count", 0))
+            if authorization_used >= authorization_limit:
+                return {
+                    "request_status": "failure",
+                    "error_category": "authorization_command_limit_exhausted",
+                    "message": ("Authorization command limit is exhausted; "
+                                "no further write is permitted"),
+                    "physical_transmission": False,
+                }
+            if restoration_target is None:
+                if restore_reserve is None:
+                    restore_reserve = self._restoration_write_reserve(desired)
+                if authorization_used + 1 + restore_reserve > \
+                        authorization_limit:
+                    return {
+                        "request_status": "failure",
+                        "error_category": (
+                            "authorization_command_limit_reserved_for_"
+                            "restoration"),
+                        "message": (
+                            "Authorization command limit reserves "
+                            f"{restore_reserve} command(s) for restoration; "
+                            "normal write refused"),
+                        "physical_transmission": False,
+                    }
         if enforce_cooldown and self._last_write_mono is not None and \
                 self.clock() - self._last_write_mono < \
                 self.execution_config.write_cooldown_s:
@@ -3993,6 +4029,34 @@ class AutonomousExecutionManager:
                         f"({self._write_count_boot}/{max_writes} used); "
                         "no write sent"),
                 }
+            authorization_limit = self._authorization_max_commands(
+                authorization)
+            if authorization_limit is not None:
+                authorization_used = self._authorization_used_commands(
+                    authorization)
+                if authorization_used >= authorization_limit:
+                    return False, current, {
+                        "error_category":
+                            "authorization_command_limit_exhausted",
+                        "physical_transmission": False,
+                        "message": (
+                            "Authorization command limit is exhausted; "
+                            "no write sent"),
+                    }
+                if authorization_used + needed + reserve > \
+                        authorization_limit:
+                    return False, current, {
+                        "error_category": (
+                            "authorization_command_limit_reserved_for_"
+                            "restoration"),
+                        "physical_transmission": False,
+                        "message": (
+                            "Authorization command limit cannot perform "
+                            f"{needed} normal write(s) while preserving the "
+                            f"guaranteed {reserve}-command restoration "
+                            f"reserve ({authorization_used}/"
+                            f"{authorization_limit} used); no write sent"),
+                    }
         if current.get("mode") != desired["mode"]:
             result = combine(self._write_words(
                 authorization, 0x1110, [desired["mode"]],
@@ -4890,36 +4954,43 @@ class AutonomousExecutionManager:
 
     def _restoration_steps(self, current: Mapping[str, Any],
                            original: Mapping[str, Any]) -> list[dict[str, Any]]:
+        """Plan restoration against the simulated intermediate inverter state.
+
+        A Passive schedule write is only valid while mode 3 is active. If the
+        original mode is 0 and the current mode is already 0 while the
+        schedule differs, the planner must temporarily enter mode 3, restore
+        the schedule and then explicitly return to mode 0. Planning from the
+        pre-schedule mode instead would leave the inverter in mode 3.
+        """
         steps: list[dict[str, Any]] = []
         schedule_differs = any(current.get(key) != original[key]
                                for key in ("gdes_w", "blo_w", "bup_w"))
-        mode_differs = current.get("mode") != original["mode"]
-        original_mode = original["mode"]
+        original_mode = int(original["mode"])
+        effective_mode = current.get("mode")
         schedule_words = original.get("raw_words", {}).get("schedule") or \
             encode_schedule(original)
         if schedule_words != encode_schedule(original):
             schedule_words = encode_schedule(original)
-        if original_mode == 3:
-            if mode_differs:
-                steps.append({"kind": "mode", "address": 0x1110,
-                              "words": [3], "target": "mode_3_for_restore"})
-            if schedule_differs:
-                steps.append({"kind": "schedule", "address": 0x1187,
-                              "words": list(schedule_words),
-                              "target": "restore_schedule"})
-        else:
-            if schedule_differs:
-                if current.get("mode") != 3:
-                    steps.append({"kind": "mode", "address": 0x1110,
-                                  "words": [3],
-                                  "target": "mode_3_for_schedule_restore"})
-                steps.append({"kind": "schedule", "address": 0x1187,
-                              "words": list(schedule_words),
-                              "target": "restore_schedule"})
-            if mode_differs:
-                steps.append({"kind": "mode", "address": 0x1110,
-                              "words": [original_mode],
-                              "target": "restore_original_mode"})
+        if schedule_differs:
+            if effective_mode != 3:
+                steps.append({
+                    "kind": "mode", "address": 0x1110, "words": [3],
+                    "target": (
+                        "mode_3_for_restore" if original_mode == 3
+                        else "mode_3_for_schedule_restore"),
+                })
+                effective_mode = 3
+            steps.append({"kind": "schedule", "address": 0x1187,
+                          "words": list(schedule_words),
+                          "target": "restore_schedule"})
+        if effective_mode != original_mode:
+            steps.append({
+                "kind": "mode", "address": 0x1110,
+                "words": [original_mode],
+                "target": (
+                    "mode_3_for_restore" if original_mode == 3
+                    else "restore_original_mode"),
+            })
         return steps
 
     def stop_and_restore(self, payload: Mapping[str, Any] | None = None
@@ -5106,6 +5177,40 @@ class AutonomousExecutionManager:
                         blockers)
                 current = dict(snapshot)
                 steps = self._restoration_steps(current, original)
+                required_writes = len(steps)
+                max_writes = int(self.execution_config.max_writes_per_boot)
+                boot_remaining = max(0, max_writes - self._write_count_boot)
+                authorization_limit = self._authorization_max_commands(
+                    authorization)
+                authorization_remaining = (
+                    None if authorization_limit is None else max(
+                        0, authorization_limit -
+                        self._authorization_used_commands(authorization)))
+                reserve_blocker: tuple[str, str] | None = None
+                if required_writes > boot_remaining:
+                    reserve_blocker = (
+                        "write_budget_exhausted",
+                        f"Restoration requires {required_writes} write(s) "
+                        f"but only {boot_remaining} per-boot slot(s) remain; "
+                        "no write sent")
+                elif authorization_remaining is not None and \
+                        required_writes > authorization_remaining:
+                    reserve_blocker = (
+                        "authorization_command_limit_exhausted",
+                        f"Restoration requires {required_writes} command(s) "
+                        f"but only {authorization_remaining} authorization "
+                        "command(s) remain; no write sent")
+                if reserve_blocker is not None:
+                    category, message = reserve_blocker
+                    self._state["last_preflight_blockers"] = [category]
+                    self._state["reason"] = "restoration_preflight_blocked"
+                    if acquired_here:
+                        self._ownership_release(
+                            "restoration_preflight_blocked",
+                            best_effort=True)
+                    self._persist()
+                    return self._blocked_result(
+                        category, message, [category])
                 self._state["state"] = STATE_RESTORING
                 self._state["reason"] = "ordered_restoration_in_progress"
                 if not self._persist():

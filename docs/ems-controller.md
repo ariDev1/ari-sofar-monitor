@@ -126,7 +126,25 @@ Start/Transfer/recovery writes retain a guaranteed per-boot restoration
 reserve equal to the ordered writes required to restore the captured original
 profile: commands are refused before dispatch with
 `write_budget_reserved_for_restoration` if they would consume that reserve,
-while explicit `Stop & Restore` may use it. Zero-write change-only/restart
+while explicit `Stop & Restore` may use it. Restoration planning simulates
+the intermediate inverter state (Phase 8.7D): when the original mode is 0, the
+current mode is already 0 and the Passive schedule differs, the ordered plan
+explicitly enters mode 3, restores the schedule and then returns to mode 0 so
+final readback verifies the original mode and schedule. The restoration
+reserve is computed from the captured original profile and the normal Fixed
+Passive target profile, covering the exact ordered restoration plan from that
+normal target state (including the mode-3 schedule restore and original-mode
+return). Explicit `Stop & Restore` additionally prechecks remaining per-boot
+slots and authorization commands against the actual steps planned from the
+currently observed state before its first write, so an externally changed
+state that needs more than the reserved budget fails closed without a partial
+restoration. The authorization `max_commands`
+limit preserves the same reserve: normal commands that would consume it are
+refused before dispatch with
+`authorization_command_limit_reserved_for_restoration`, while explicit
+`Stop & Restore` prechecks remaining per-boot slots and authorization commands
+before its first write so an insufficient budget cannot cause a partial
+restoration. Zero-write change-only/restart
 recovery does not increment `restart_recovery_writes` and cannot fault merely
 because the configured recovery-write limit was previously reached; that
 counter advances only by actual physical recovery writes.

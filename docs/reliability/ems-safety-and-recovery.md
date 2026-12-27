@@ -161,7 +161,24 @@ Key fields of `ems_controller_execution_v1`:
    Per-boot write budgets retain an exact guaranteed restoration reserve for
    the captured original restore plan: normal autonomous writes are refused
    before dispatch with `write_budget_reserved_for_restoration` rather than
-   consuming slots needed by explicit `Stop & Restore`. Zero-write
+   consuming slots needed by explicit `Stop & Restore`. Restoration planning
+   (Phase 8.7D) simulates each intermediate step: original mode 0 with current
+   mode 0 and a differing Passive schedule orders mode 3 -> schedule -> mode 0
+   so final readback verifies the original mode and schedule; supported
+   original/current mode and matching/differing schedule combinations retain
+   the exact plan count (bounded by three writes). The restoration reserve is
+   computed from the captured original profile and the normal Fixed Passive
+   target profile; explicit `Stop & Restore` prechecks remaining per-boot
+   slots and authorization commands against the actual steps planned from the
+   currently observed state before its first write, so an externally changed
+   state needing more than the reserved budget fails closed without partial
+   restoration. The authorization
+   `max_commands` limit preserves the same reserve: normal commands that
+   would consume reserved authorization slots are refused before dispatch with
+   `authorization_command_limit_reserved_for_restoration`, and explicit
+   `Stop & Restore` prechecks remaining per-boot slots and authorization
+   commands before its first write so insufficient budgets fail closed without
+   partial restoration. Zero-write
    change-only/restart recovery performs no physical write and does not
    increment `restart_recovery_writes`; that counter advances only by actual
    physical recovery writes and cannot block a verified matching recovery.
