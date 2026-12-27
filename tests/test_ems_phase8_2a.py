@@ -95,6 +95,7 @@ class _StaticSnapshotClient:
         self.words = words
         self.sequence = sequence
         self.fetch_count = 0
+        self.gateway_session_id = "gateway-session-1"
 
     def fetch_snapshot(self) -> dict:
         self.fetch_count += 1
@@ -109,11 +110,16 @@ class _StaticSnapshotClient:
                 "request_started_at": now, "response_received_at": now,
                 "latency_ms": 1.0, "observed_sequence": self.sequence,
                 "max_age_s": 60.0,
-                "provenance": {"source": "local_acquisition"},
+                "provenance": {
+                    "source": "local_acquisition",
+                    "device_id": "inverter_home",
+                    "gateway_session_id": self.gateway_session_id,
+                },
             }
         return {
             "device_id": "inverter_home", "sequence": self.sequence,
             "generated_at": now, "read_only": True,
+            "gateway": {"gateway_session_id": self.gateway_session_id},
             "physical_write_capability": False, "blocks": blocks,
         }
 
@@ -497,6 +503,7 @@ def test_snapshot_reader_partial_mask_supported_runs_use_on_demand(
             return {
                 "device_id": "inverter_home", "sequence": 10,
                 "generated_at": now, "read_only": True,
+                "gateway": {"gateway_session_id": "gateway-session-10"},
                 "physical_write_capability": False,
                 "blocks": {
                     "fault_words_1_18": {
@@ -517,6 +524,8 @@ def test_snapshot_reader_partial_mask_supported_runs_use_on_demand(
                         "observed_sequence": 10,
                         "provenance": {
                             "source": "local_acquisition",
+                            "device_id": "inverter_home",
+                            "gateway_session_id": "gateway-session-10",
                             "acquisition_sequence": 10,
                         },
                     },
@@ -529,6 +538,9 @@ def test_snapshot_reader_partial_mask_supported_runs_use_on_demand(
             assert address == 0x0405 and quantity == 12
             return {
                 "request_status": "success",
+                "request_id": request_id,
+                "address": address,
+                "quantity": quantity,
                 "raw_words": [0] * quantity,
                 "request_started_at": now,
                 "response_received_at": now,
@@ -536,6 +548,8 @@ def test_snapshot_reader_partial_mask_supported_runs_use_on_demand(
                 "snapshot_sequence": 10,
                 "provenance": {
                     "source": "local_acquisition",
+                    "device_id": "inverter_home",
+                    "gateway_session_id": "gateway-session-10",
                     "acquisition_sequence": 10,
                 },
             }
@@ -615,12 +629,19 @@ def test_controller_preflight_partial_fault_mask_uses_supported_run_only(
                     f"unsupported fault range requested: {address:#06x}/{quantity}")
             return {
                 "request_status": "success",
+                "request_id": request_id,
+                "address": address,
+                "quantity": quantity,
                 "raw_words": [0] * quantity,
                 "request_started_at": clock.wall().isoformat(),
                 "response_received_at": clock.wall().isoformat(),
                 "latency_ms": 1.0,
                 "snapshot_sequence": 1,
-                "provenance": {"source": "local_acquisition"},
+                "provenance": {
+                    "source": "local_acquisition",
+                    "device_id": "inverter_home",
+                    "gateway_session_id": self.gateway_session_id,
+                },
             }
 
     source = PartialFaultSnapshot()

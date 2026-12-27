@@ -230,6 +230,10 @@ _TRANSIENT_EVIDENCE_BLOCKERS = frozenset({
 WRITE_ENDPOINT = "/v1/command/" + "write"
 WRITE_PROTOCOL = "ari-rtu-gateway/1"
 MAX_RESPONSE_BYTES = 262144
+# Maximum ordered restoration steps for the only writable blocks (mode plus
+# six-word Passive schedule): used only as a fail-closed fallback when the
+# captured original/desired profile is unavailable for exact calculation.
+MAX_RESTORATION_WRITE_STEPS = 3
 
 
 class AutonomousAuthorizationError(ValueError):
@@ -2320,7 +2324,8 @@ class AutonomousExecutionManager:
             return LocalAcquisitionReadClient(
                 self.config.snapshot, clock=self.clock,
                 wall_clock=self.wall_clock,
-                max_age_s=self.config.freshness_max_age_s)
+                max_age_s=self.config.freshness_max_age_s,
+                expected_device_id=self.config.device_id)
         from .client import GatewayReadClient
         return GatewayReadClient(self.config.gateway)
 
@@ -3467,6 +3472,38 @@ class AutonomousExecutionManager:
         })
         return resumed
 
+    @staticmethod
+    def _profile_write_steps(current: Mapping[str, Any],
+                             desired: Mapping[str, Any]) -> int:
+        steps = 0
+        if current.get("mode") != desired.get("mode"):
+            steps += 1
+        if any(current.get(key) != desired.get(key)
+               for key in ("gdes_w", "blo_w", "bup_w")):
+            steps += 1
+        return steps
+
+    def _restoration_write_reserve(
+            self, desired: Mapping[str, Any] | None = None) -> int:
+        """Guaranteed write slots retained for the captured restore plan.
+
+        Normal commands may use only the budget above this reserve; explicit
+        Stop & Restore writes may consume the reserved slots.
+        """
+        original_doc = (self._original
+                        if isinstance(self._original, Mapping) else None)
+        original = (original_doc.get("original")
+                    if isinstance(original_doc, Mapping) else None)
+        if not isinstance(original, Mapping) or \
+                not self._validate_original_snapshot_dict(original):
+            return MAX_RESTORATION_WRITE_STEPS
+        target = (desired if isinstance(desired, Mapping)
+                  else self._current_desired())
+        try:
+            return len(self._restoration_steps(target, original))
+        except (KeyError, TypeError, ValueError):
+            return MAX_RESTORATION_WRITE_STEPS
+
     def _write_words(self, authorization: Mapping[str, Any], register_address: int,
                      words: list[int], *, pre_write_words: list[int] | None,
                      desired: Mapping[str, Any] | None = None,
@@ -3505,13 +3542,27 @@ class AutonomousExecutionManager:
                 "message": "Autonomous command is outside the reviewed scope/bounds",
                 "physical_transmission": False,
             }
-        if self._write_count_boot >= self.execution_config.max_writes_per_boot:
+        max_writes = int(self.execution_config.max_writes_per_boot)
+        if self._write_count_boot >= max_writes:
             return {
                 "request_status": "failure",
                 "error_category": "write_budget_exhausted",
                 "message": "Per-boot autonomous write budget is exhausted",
                 "physical_transmission": False,
             }
+        if restoration_target is None:
+            reserve = self._restoration_write_reserve(desired)
+            if self._write_count_boot + 1 + reserve > max_writes:
+                return {
+                    "request_status": "failure",
+                    "error_category":
+                        "write_budget_reserved_for_restoration",
+                    "message": (
+                        "Per-boot autonomous write budget reserves "
+                        f"{reserve} write(s) for restoration; normal write "
+                        "refused"),
+                    "physical_transmission": False,
+                }
         authorization_digest = authorization.get("authorization_sha256")
         if authorization_digest != self._state.get("authorization_sha256"):
             self._state["authorization_sha256"] = authorization_digest
@@ -3926,6 +3977,22 @@ class AutonomousExecutionManager:
                 "physical_transmission": False,
                 "message": "Stored Passive timeout/action is not 0/0; no write sent",
             }
+        needed = self._profile_write_steps(current, desired)
+        if needed:
+            reserve = self._restoration_write_reserve(desired)
+            max_writes = int(self.execution_config.max_writes_per_boot)
+            if self._write_count_boot + needed + reserve > max_writes:
+                return False, current, {
+                    "error_category":
+                        "write_budget_reserved_for_restoration",
+                    "physical_transmission": False,
+                    "message": (
+                        "Per-boot autonomous write budget cannot perform "
+                        f"{needed} normal write(s) while preserving the "
+                        f"guaranteed {reserve}-write restoration reserve "
+                        f"({self._write_count_boot}/{max_writes} used); "
+                        "no write sent"),
+                }
         if current.get("mode") != desired["mode"]:
             result = combine(self._write_words(
                 authorization, 0x1110, [desired["mode"]],
@@ -5859,7 +5926,8 @@ class AutonomousExecutionManager:
             self._persist()
             return self.status()
         self._comm_failures = 0
-        if self._restart_write_count >= \
+        profile_matches = self._profile_matches(snapshot, desired)
+        if not profile_matches and self._restart_write_count >= \
                 self.execution_config.max_writes_per_boot:
             self._state["state"] = STATE_FAULT
             self._state["reason"] = "restart_recovery_write_budget_exhausted"
@@ -5872,9 +5940,16 @@ class AutonomousExecutionManager:
         enforce_cooldown = bool(
             self._last_write_mono is not None and
             self.execution_config.write_cooldown_s > 0)
+        writes_before = self._write_count_boot
         ok, current, apply_result = self._apply_desired_profile(
             authorization, desired, snapshot,
             enforce_cooldown=enforce_cooldown)
+        # Count only physical recovery writes, including a write that
+        # transmitted but then failed verification; a verified matching
+        # profile completes recovery with zero writes and consumes no budget.
+        performed_writes = max(0, self._write_count_boot - writes_before)
+        if performed_writes:
+            self._restart_write_count += performed_writes
         if not ok:
             if apply_result.get("error_category") == "write_cooldown_active":
                 self._state["state"] = STATE_RECOVERING
@@ -5891,7 +5966,6 @@ class AutonomousExecutionManager:
             self._ownership_release("recovery_failed", best_effort=True)
             self._persist()
             return self.status()
-        self._restart_write_count += 1
         self._state["state"] = STATE_ACTIVE
         self._state["reason"] = "recovered_fixed_passive_verified"
         self._state["last_preflight_blockers"] = []

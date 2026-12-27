@@ -45,8 +45,14 @@ class _MutableSnapshotSource:
                      request_id=None):
         self.request_calls.append((address, quantity))
         if callable(self.request_response):
-            return self.request_response(address, quantity)
-        return copy.deepcopy(self.request_response)
+            result = self.request_response(address, quantity)
+        else:
+            result = copy.deepcopy(self.request_response)
+        if isinstance(result, dict):
+            result.setdefault("request_id", request_id)
+            result.setdefault("address", address)
+            result.setdefault("quantity", quantity)
+        return result
 
     def close(self):
         pass
@@ -89,6 +95,7 @@ def _partial_snapshot(clock):
     return {
         "device_id": "inverter_home", "sequence": 10,
         "generated_at": now, "read_only": True,
+        "gateway": {"gateway_session_id": "gateway-session-1"},
         "physical_write_capability": False,
         "blocks": {
             "fault_words_1_18": {
@@ -105,7 +112,11 @@ def _partial_snapshot(clock):
                 "supported_addresses": supported,
                 "unsupported_addresses": unsupported,
                 "max_age_s": 12.5, "observed_sequence": 10,
-                "provenance": {"source": "local_acquisition"},
+                "provenance": {
+                    "source": "local_acquisition",
+                    "device_id": "inverter_home",
+                    "gateway_session_id": "gateway-session-1",
+                },
             },
         },
     }
@@ -122,7 +133,11 @@ def _on_demand_result(clock, quantity, *, response_at=_MISSING,
         "response_received_at": (now.isoformat()
                                  if response_at is _MISSING else response_at),
         "latency_ms": 1.0, "snapshot_sequence": 1,
-        "provenance": {"source": "local_acquisition"},
+        "provenance": {
+            "source": "local_acquisition",
+            "device_id": "inverter_home",
+            "gateway_session_id": "gateway-session-1",
+        },
     }
 
 
@@ -338,7 +353,14 @@ def test_local_acquisition_on_demand_read_rejects_invalid_timestamps(
     class Proxy:
         def request_read(self, address, quantity, *, timeout_s=4.0,
                          request_id=None):
-            return _on_demand_result(clock, quantity, response_at=values[case])
+            result = _on_demand_result(
+                clock, quantity, response_at=values[case])
+            result.update({
+                "request_id": request_id,
+                "address": address,
+                "quantity": quantity,
+            })
+            return result
 
         def close(self):
             pass
@@ -361,7 +383,13 @@ def test_local_acquisition_on_demand_read_accepts_valid_and_rejects_bad_request_
         result = _on_demand_result(clock, 1, raw=[3])
         def request_read(self, address, quantity, *, timeout_s=4.0,
                          request_id=None):
-            return copy.deepcopy(self.result)
+            result = copy.deepcopy(self.result)
+            result.update({
+                "request_id": request_id,
+                "address": address,
+                "quantity": quantity,
+            })
+            return result
         def close(self):
             pass
     proxy = Proxy()

@@ -57,6 +57,7 @@ class _IncidentSnapshotSource:
         self.partial_fault_mask = False
         self.on_demand_generation_offset = 0
         self.omit_on_demand_sequence = False
+        self.gateway_session_id = "gateway-session-1"
 
     def fetch_snapshot(self) -> dict:
         self.sequence += 1
@@ -86,7 +87,11 @@ class _IncidentSnapshotSource:
                 "latency_ms": None if degraded else 1.0,
                 "observed_sequence": self.sequence,
                 "max_age_s": 60.0,
-                "provenance": {"source": "local_acquisition"},
+                "provenance": {
+                    "source": "local_acquisition",
+                    "device_id": "inverter_home",
+                    "gateway_session_id": self.gateway_session_id,
+                },
             }
             if not degraded and name in self.block_failures:
                 category = self.block_failures[name]
@@ -123,6 +128,9 @@ class _IncidentSnapshotSource:
             "sequence": self.sequence,
             "generated_at": now,
             "read_only": True,
+            "gateway": {
+                "gateway_session_id": self.gateway_session_id,
+            },
             "physical_write_capability": False,
             "blocks": blocks,
         }
@@ -134,12 +142,19 @@ class _IncidentSnapshotSource:
         words = _gateway_words(self.gateway)
         result = {
             "request_status": "success",
+            "request_id": request_id,
+            "address": address,
+            "quantity": quantity,
             "raw_words": [words.get(address + offset, 0)
                           for offset in range(quantity)],
             "request_started_at": now,
             "response_received_at": now,
             "latency_ms": 1.0,
-            "provenance": {"source": "local_acquisition"},
+            "provenance": {
+                "source": "local_acquisition",
+                "device_id": "inverter_home",
+                "gateway_session_id": self.gateway_session_id,
+            },
         }
         if not self.omit_on_demand_sequence:
             result["snapshot_sequence"] = (
@@ -789,6 +804,8 @@ def test_ari_partial_fault_mask_readiness_with_realistic_owner_timing(
     owner_dir = tmp_path / "owner"
     owner_dir.mkdir()
     transport = FakeReadTransport()
+    transport.diagnostics = lambda: {
+        "last_gateway_session_id": "gateway-session-ari"}
     # Actual ARI firmware mask: fault_words_1_18 supports 0x0405..0x0410 (12
     # words) and leaves 0x0411..0x0416 unsupported.
     transport.words[0x0400] = 16383

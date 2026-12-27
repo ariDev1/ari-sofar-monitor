@@ -151,8 +151,20 @@ Key fields of `ems_controller_execution_v1`:
    evidence fails closed at the read client and again at downstream
    preflight/supervision with explicit `invalid_evidence`/`stale_evidence`
    blockers; no write is transmitted and any existing restoration obligation
-   is preserved. Direct legacy gateway FC03 reads remain separate from this
-   snapshot/on-demand timestamp contract.
+   is preserved. On-demand responses must also echo the exact generated
+   `request_id`, requested `address`/`quantity`, and local-acquisition
+   provenance `device_id`/`gateway_session_id`; partial-mask fallback binds
+   those fields to the pinned snapshot's device and gateway session, and
+   missing/mismatched identity fails closed as `invalid_response` without
+   accepting raw words. Direct legacy gateway FC03 reads remain separate from
+   this snapshot/on-demand contract.
+   Per-boot write budgets retain an exact guaranteed restoration reserve for
+   the captured original restore plan: normal autonomous writes are refused
+   before dispatch with `write_budget_reserved_for_restoration` rather than
+   consuming slots needed by explicit `Stop & Restore`. Zero-write
+   change-only/restart recovery performs no physical write and does not
+   increment `restart_recovery_writes`; that counter advances only by actual
+   physical recovery writes and cannot block a verified matching recovery.
 9. **Transient evidence degradation (Phase 8.6):** temporary capability-mask
    reacquisition and missing/stale communication evidence remain bounded
    recoverable degradation rather than an inverter transition or immediate

@@ -5,6 +5,7 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 import time
 from typing import Any, Callable, Mapping
+import uuid
 
 from .client import ReadOutcome
 from .config import SnapshotSourceConfig
@@ -16,6 +17,43 @@ from ..local_acquisition.client import SnapshotClient, SnapshotClientError
 
 def _parse_ts(value: str | None) -> datetime | None:
     return parse_timestamp(value)
+
+
+def _nonempty_identity(value: Any) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _on_demand_identity_error(
+        result: Mapping[str, Any], *, request_id: str, address: int,
+        quantity: int, expected_device_id: str | None,
+        expected_gateway_session_id: str | None) -> str | None:
+    """Validate response binding before accepting on-demand raw words."""
+    if not _nonempty_identity(request_id) or \
+            result.get("request_id") != request_id:
+        return "on-demand read request_id mismatch"
+    response_address = result.get("address")
+    if not isinstance(response_address, int) or \
+            isinstance(response_address, bool) or response_address != address:
+        return "on-demand read address mismatch"
+    response_quantity = result.get("quantity")
+    if not isinstance(response_quantity, int) or \
+            isinstance(response_quantity, bool) or \
+            response_quantity != quantity:
+        return "on-demand read quantity mismatch"
+    provenance = result.get("provenance")
+    if not isinstance(provenance, Mapping):
+        return "on-demand read device provenance missing"
+    device_id = provenance.get("device_id")
+    if not _nonempty_identity(device_id) or (
+            expected_device_id is not None and
+            device_id != expected_device_id):
+        return "on-demand read device provenance mismatch"
+    session = provenance.get("gateway_session_id")
+    if not _nonempty_identity(session) or (
+            expected_gateway_session_id is not None and
+            session != expected_gateway_session_id):
+        return "on-demand read gateway session mismatch"
+    return None
 
 
 class SnapshotReadClient:
@@ -186,8 +224,9 @@ class SnapshotReadClient:
     def _read_supported_partial(
             self, block: dict[str, Any], address: int, count: int
     ) -> ReadOutcome:
-        base_generation = self._snapshot_generation(
-            self._pinned_snapshot if self._pin_depth > 0 else self._snapshot)
+        snapshot = (self._pinned_snapshot if self._pin_depth > 0
+                    else self._snapshot)
+        base_generation = self._snapshot_generation(snapshot)
         proxy = getattr(self.client, "request_read", None)
         if not callable(proxy):
             return ReadOutcome(
@@ -198,9 +237,48 @@ class SnapshotReadClient:
                 snapshot_sequence=block.get("observed_sequence"),
                 snapshot_generation=base_generation,
                 provenance=block.get("provenance"))
+        block_provenance = block.get("provenance")
+        block_provenance = (block_provenance
+                            if isinstance(block_provenance, Mapping) else {})
+        expected_device_id = (snapshot.get("device_id")
+                              if isinstance(snapshot, Mapping) else None)
+        block_device = block_provenance.get("device_id")
+        if not _nonempty_identity(expected_device_id) or (
+                block_device is not None and
+                block_device != expected_device_id):
+            return ReadOutcome(
+                False, None, "invalid_response",
+                "snapshot device provenance missing or inconsistent for "
+                "on-demand binding",
+                retryable_communication_error=False,
+                source="local_acquisition_on_demand",
+                snapshot_generation=base_generation,
+                provenance=dict(block_provenance) or None)
+        expected_sessions = []
+        snapshot_gateway = (snapshot.get("gateway")
+                            if isinstance(snapshot, Mapping) else None)
+        if isinstance(snapshot_gateway, Mapping) and _nonempty_identity(
+                snapshot_gateway.get("gateway_session_id")):
+            expected_sessions.append(
+                snapshot_gateway.get("gateway_session_id"))
+        if _nonempty_identity(block_provenance.get("gateway_session_id")):
+            expected_sessions.append(
+                block_provenance.get("gateway_session_id"))
+        if not expected_sessions or len(set(expected_sessions)) != 1:
+            return ReadOutcome(
+                False, None, "invalid_response",
+                "snapshot gateway session missing or inconsistent for "
+                "on-demand binding",
+                retryable_communication_error=False,
+                source="local_acquisition_on_demand",
+                snapshot_generation=base_generation,
+                provenance=dict(block_provenance) or None)
+        expected_gateway_session_id = expected_sessions[0]
+        request_id = str(uuid.uuid4())
         try:
             result = proxy(
-                address, count, timeout_s=self.config.network_timeout_s)
+                address, count, timeout_s=self.config.network_timeout_s,
+                request_id=request_id)
         except SnapshotClientError as exc:
             category = str(exc.category or "on_demand_failed")
             return ReadOutcome(
@@ -232,6 +310,23 @@ class SnapshotReadClient:
                 str(result.get("error") or "on-demand read failed")[:500],
                 retryable_communication_error=(
                     category in self.RETRYABLE_ON_DEMAND),
+                source="local_acquisition_on_demand",
+                request_started_at=result.get("request_started_at"),
+                response_received_at=result.get("response_received_at"),
+                latency_ms=result.get("latency_ms"),
+                snapshot_sequence=result.get("snapshot_sequence"),
+                snapshot_generation=generation,
+                provenance=(dict(result["provenance"])
+                            if isinstance(result.get("provenance"), dict)
+                            else None))
+        identity_error = _on_demand_identity_error(
+            result, request_id=request_id, address=address, quantity=count,
+            expected_device_id=expected_device_id,
+            expected_gateway_session_id=expected_gateway_session_id)
+        if identity_error is not None:
+            return ReadOutcome(
+                False, None, "invalid_response", identity_error,
+                retryable_communication_error=False,
                 source="local_acquisition_on_demand",
                 request_started_at=result.get("request_started_at"),
                 response_received_at=result.get("response_received_at"),
@@ -438,7 +533,9 @@ class LocalAcquisitionReadClient:
                  client: Any | None = None,
                  clock: Callable[[], float] = time.monotonic,
                  wall_clock: Callable[[], datetime] | None = None,
-                 max_age_s: float | None = None):
+                 max_age_s: float | None = None,
+                 expected_device_id: str | None = None,
+                 expected_gateway_session_id: str | None = None):
         self.config = config
         self.clock = clock
         self.wall_clock = wall_clock or (lambda: datetime.now(timezone.utc))
@@ -448,6 +545,17 @@ class LocalAcquisitionReadClient:
             config.address, port=config.port, token_file=config.token_file,
             use_tls=config.use_tls, ca_file=config.ca_file,
             network_timeout_s=config.network_timeout_s)
+        if expected_device_id is None:
+            expected_device_id = getattr(
+                self.client, "expected_device_id", None)
+        self.expected_device_id = (
+            expected_device_id.strip()
+            if isinstance(expected_device_id, str) and
+            expected_device_id.strip() else None)
+        self.expected_gateway_session_id = (
+            expected_gateway_session_id.strip()
+            if isinstance(expected_gateway_session_id, str) and
+            expected_gateway_session_id.strip() else None)
         self._closed = False
 
     def _age_s(self, value: str | None) -> float | None:
@@ -480,9 +588,11 @@ class LocalAcquisitionReadClient:
                 "local acquisition read client is closed",
                 retryable_communication_error=True,
                 source="local_acquisition_on_demand")
+        request_id = str(uuid.uuid4())
         try:
             result = self.client.request_read(
-                address, count, timeout_s=self.config.network_timeout_s)
+                address, count, timeout_s=self.config.network_timeout_s,
+                request_id=request_id)
         except SnapshotClientError as exc:
             return ReadOutcome(
                 False, None, exc.category, str(exc)[:500],
@@ -508,6 +618,15 @@ class LocalAcquisitionReadClient:
                 False, None, category, message,
                 retryable_communication_error=(
                     category in self.RETRYABLE_CATEGORIES),
+                **self._metadata(result))
+        identity_error = _on_demand_identity_error(
+            result, request_id=request_id, address=address, quantity=count,
+            expected_device_id=self.expected_device_id,
+            expected_gateway_session_id=self.expected_gateway_session_id)
+        if identity_error is not None:
+            return ReadOutcome(
+                False, None, "invalid_response", identity_error,
+                retryable_communication_error=False,
                 **self._metadata(result))
         raw = result.get("raw_words")
         if not isinstance(raw, list) or len(raw) != count or any(

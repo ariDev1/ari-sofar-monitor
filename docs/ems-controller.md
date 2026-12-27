@@ -113,6 +113,23 @@ blocks, partial-mask on-demand fallback and direct on-demand reads. Downstream
 execution preflight/supervision independently revalidates the timestamp
 against its own clock and emits `invalid_evidence:<block>` or
 `stale_evidence:<block>` blockers without transmitting writes.
+On-demand responses are also identity-bound before raw words are accepted:
+the response must echo the exact generated `request_id`, requested `address`
+and `quantity`, and local-acquisition provenance `device_id` and
+`gateway_session_id`. Partial-mask fallback additionally requires the pinned
+snapshot device identity and at least one snapshot/block gateway-session
+provenance to be present, mutually consistent where both exist, and matching
+the response session; direct reads match the configured expected device when
+known. Missing or mismatched identity fails closed as `invalid_response` with
+no raw words accepted. Normal autonomous
+Start/Transfer/recovery writes retain a guaranteed per-boot restoration
+reserve equal to the ordered writes required to restore the captured original
+profile: commands are refused before dispatch with
+`write_budget_reserved_for_restoration` if they would consume that reserve,
+while explicit `Stop & Restore` may use it. Zero-write change-only/restart
+recovery does not increment `restart_recovery_writes` and cannot fault merely
+because the configured recovery-write limit was previously reached; that
+counter advances only by actual physical recovery writes.
 
 Temporary mask reacquisition and missing/stale communication evidence (for
 example a local-owner snapshot with `capability_unknown` blocks during

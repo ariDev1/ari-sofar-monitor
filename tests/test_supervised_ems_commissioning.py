@@ -1556,6 +1556,8 @@ class _ContentionHarness:
         self.channel = _ContentionChannel()
         self.acquisition_transport = _ContentionAcquisitionTransport(
             self.words, self.channel)
+        self.acquisition_transport.diagnostics = lambda: {
+            "last_gateway_session_id": "contention-gateway-session"}
         owner_dir = tmp_path / "owner"
         owner_dir.mkdir()
         self.owner, _ = _owner(
@@ -1826,7 +1828,11 @@ def test_supervised_execution_reads_use_local_acquisition_proxy(
                 "latency_ms": 1.0,
                 "source": "local_acquisition",
                 "snapshot_sequence": 1,
-                "provenance": {"source": "local_acquisition"},
+                "provenance": {
+                    "source": "local_acquisition",
+                    "device_id": "inverter_home",
+                    "gateway_session_id": "gateway-session-1",
+                },
             }
 
         def close(self):
