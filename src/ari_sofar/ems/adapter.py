@@ -368,17 +368,54 @@ class ProductionMeasurementAdapter(MeasurementSourceAdapter):
         if fault_diagnostic and "fault_indicators" not in channels:
             active, unknown_active, block_times = [], [], []
             block_observations = {}
-            read_words = 0
+            addresses = {}
+            conflict = False
+
+            def add_unique(target, entries):
+                seen = {
+                    (item.get("fault_number"), item.get("address"),
+                     item.get("bit"))
+                    if isinstance(item, dict) and "address" in item and
+                    "bit" in item else ("raw", repr(item))
+                    for item in target}
+                for entry in entries or ():
+                    key = ((entry.get("fault_number"), entry.get("address"),
+                            entry.get("bit"))
+                           if isinstance(entry, dict) and "address" in entry and
+                           "bit" in entry else ("raw", repr(entry)))
+                    if key not in seen:
+                        target.append(entry)
+                        seen.add(key)
+
             for parameter_id, record in fault_diagnostic.items():
                 block_times.append(record["observed_at"])
                 block_observations[parameter_id] = record["observed_at"]
                 payload = record.get("value") or {}
                 faults = payload.get("faults") if isinstance(payload, dict) else None
                 if isinstance(faults, dict):
-                    active.extend(faults.get("active") or [])
-                    unknown_active.extend(faults.get("unknown_active") or [])
-                    if isinstance(faults.get("read_word_count"), int):
-                        read_words += faults["read_word_count"]
+                    add_unique(active, faults.get("active"))
+                    add_unique(unknown_active, faults.get("unknown_active"))
+                    start = record.get("raw_address")
+                    raw = record.get("raw_words")
+                    expected = 0x0432 if parameter_id == "fault_words_19_30" else 0x0405
+                    width = 12 if expected == 0x0432 else 18
+                    if (start != expected or not isinstance(raw, (tuple, list))
+                            or not 0 < len(raw) <= width
+                            or len(raw) != faults.get("read_word_count")
+                            or any(type(w) is not int or not 0 <= w <= 65535 for w in raw)):
+                        conflict = True
+                        continue
+                    for address, word in enumerate(raw, expected):
+                        if addresses.setdefault(address, word) != word:
+                            conflict = True
+                else:
+                    conflict = True
+            read_words = 0 if conflict else len(addresses)
+            if any(addresses.values()):
+                from ..faults import decode_fault_words
+                decoded = decode_fault_words(addresses)
+                for target, key in ((active, "active"), (unknown_active, "unknown_active")):
+                    add_unique(target, decoded[key])
             # Both reviewed blocks (18 + 12 words) must be present for complete
             # coverage; a partial read is never promoted to fault-free.
             coverage_complete = (read_words >= 30 and
@@ -407,6 +444,13 @@ class ProductionMeasurementAdapter(MeasurementSourceAdapter):
                                 supported_words += 1
                             else:
                                 unsupported.append(f"0x{address:04X}")
+                    required_addresses = {
+                        a for base, count in FAULT_WORD_RANGES
+                        for a in range(base, base + count)
+                        if mask_supports(tuple(words), 0x0400, a)}
+                    if not required_addresses.issubset(addresses):
+                        read_words = 0
+                        coverage_complete = False
                     mask_evidence = {
                         "address": 0x0400,
                         "raw_words": list(words),

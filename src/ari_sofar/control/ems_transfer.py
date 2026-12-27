@@ -14,6 +14,9 @@ from pathlib import Path
 from typing import Any, Mapping
 
 from ari_sofar.control.evidence import read_persisted_control_evidence
+from ari_sofar.control.freshness import DEFAULT_FRESHNESS_POLICY
+from ari_sofar.ems.config import default_disabled_config
+from ari_sofar.ems.models import iso_now
 from ari_sofar.ems_controller.desired import (
     DesiredConfigError, validate_desired_payload,
 )
@@ -120,8 +123,8 @@ def build_transfer_candidate(evidence: Mapping[str, Any], *,
         if observed is None:
             blockers.append(f"missing_timestamp_{key}")
             continue
-        age_s = max(0.0, (current - observed).total_seconds())
-        if age_s > float(max_age_s):
+        age_s = (current - observed).total_seconds()
+        if age_s < 0 or age_s > float(max_age_s):
             blockers.append(f"stale_evidence_{key}")
             continue
         values[key] = value
@@ -247,8 +250,19 @@ def capture_candidate_from_runtime(runtime, device, *,
             active_session = bool(state.get("active"))
             uncertain = bool(state.get("uncertain_writes"))
     try:
-        evidence = read_persisted_control_evidence(
-            runtime.queries.path, device.id)
+        from .shared_frame import OwnerFrame, shared, overlay
+        queries = getattr(runtime, "queries", None)
+        if shared(device) and queries is None:
+            evidence = {"configuration_readback": {}, "capability_evidence": {}}
+        else:
+            evidence = read_persisted_control_evidence(queries.path, device.id)
+        if shared(device):
+            options = (getattr(runtime, "ems_config", None) or
+                       default_disabled_config()).validation.validation_options()
+            options["freshness_policy"] = DEFAULT_FRESHNESS_POLICY
+            frame = OwnerFrame(runtime, device).frame_for_device(
+                device, now=iso_now(), validation_options=options)
+            evidence = overlay(evidence, frame)
     except Exception as exc:
         return build_transfer_candidate(
             {}, device_id=device.id, now=now, max_age_s=max_age_s,

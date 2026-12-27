@@ -7391,6 +7391,8 @@ class AutonomousExecutionManager:
             "last_verified_at": self._last_verified_at,
             "last_preflight_blockers": list(
                 self._state.get("last_preflight_blockers") or []),
+            "restoration_write_reserve": (
+                self._restoration_write_reserve() if self._state.get("restoration_required") else 0),
             "write_count_boot": self._write_count_boot,
             "max_writes_per_boot": self.execution_config.max_writes_per_boot,
             "write_cooldown_s": self.execution_config.write_cooldown_s,

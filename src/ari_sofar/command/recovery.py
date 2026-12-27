@@ -13,6 +13,7 @@ import json
 import os
 from pathlib import Path
 import time
+from types import SimpleNamespace
 from urllib.request import Request, urlopen
 import uuid
 
@@ -1073,14 +1074,27 @@ def production_preflight(base, *, config_path, ems_config_path,
             raise RecoveryRefused("Single-owner read-only preflight acquisition not fresh")
         options = ems.validation.validation_options()
         options["freshness_policy"] = DEFAULT_FRESHNESS_POLICY
-        frame = ProductionMeasurementAdapter(queries).frame_for_device(
-            device, now=iso_now(), validation_options=options)
+        if getattr(device, "transport", None) == "shared_snapshot":
+            from ari_sofar.control.shared_frame import OwnerFrame, overlay
+            from ari_sofar.runtime import load_device_catalogue
+            catalogue = load_device_catalogue(settings, device, config_path)
+            runtime = SimpleNamespace(
+                queries=queries, catalogues={device.id: catalogue})
+            frame = OwnerFrame(runtime, device, partial=True).frame_for_device(
+                device, now=iso_now(), validation_options=options)
+            evidence = overlay(
+                read_persisted_control_evidence(queries.path, device.id),
+                frame)
+        else:
+            frame = ProductionMeasurementAdapter(queries).frame_for_device(
+                device, now=iso_now(), validation_options=options)
+            evidence = read_persisted_control_evidence(
+                queries.path, device.id)
         recovery_mode = capture.get("recovery_verified_mode_readback")
         if isinstance(recovery_mode, Mapping):
             apply_mode_evidence(
                 frame, verified=recovery_mode,
                 last_change_at=recovery_mode.get("observed_at"))
-        evidence = read_persisted_control_evidence(queries.path, device.id)
         original = capture["original_values"]
         verified = capture["current_verified_values"]
         if address == REMOTE_POWER_BLOCK_ADDRESS:

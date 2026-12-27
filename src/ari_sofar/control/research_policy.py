@@ -152,11 +152,22 @@ def _finite_number_or_none(value):
     return number if math.isfinite(number) else None
 
 
+def _normalized_record_usable(record: Any) -> bool:
+    if not isinstance(record, Mapping):
+        return True
+    if record.get("control_fresh") is False:
+        return False
+    return record.get("quality") in (None, "valid", "derived")
+
+
 def _research_values_from_live(live: Mapping[str, Any]) -> dict[str, Any]:
     computed = live.get("computed") or {}
     normalized = live.get("normalized") or {}
 
     def value(key, normalized_key=None):
+        record = normalized.get(normalized_key or key)
+        if not _normalized_record_usable(record):
+            return None
         item = _finite_number_or_none(computed.get(key))
         if item is None:
             record = normalized.get(normalized_key or key)
@@ -170,14 +181,17 @@ def _research_values_from_live(live: Mapping[str, Any]) -> dict[str, Any]:
 
     def derived_value(name):
         entry = derived.get(name) if isinstance(derived, Mapping) else None
-        return _finite_number_or_none(entry.get("value")) if isinstance(entry, Mapping) else None
+        if not isinstance(entry, Mapping) or entry.get("withheld") is True:
+            return None
+        return _finite_number_or_none(entry.get("value"))
 
     return {
         "energy_management_mode": value("energy_management_mode"),
         "inverter_operating_state": value("inverter_operating_state"),
         "battery_power_w": battery,
-        "battery_charge_power_w": value("battery_charge_power_w"),
-        "battery_discharge_power_w": value("battery_discharge_power_w"),
+        "battery_charge_power_w": value("battery_charge_power_w", "battery_power_w"),
+        "battery_discharge_power_w": value(
+            "battery_discharge_power_w", "battery_power_w"),
         "battery_voltage_v": value("battery_voltage_v"),
         "battery_current_a": value("battery_current_a"),
         "battery_soc_pct": value("battery_soc_pct"),
@@ -189,9 +203,12 @@ def _research_values_from_live(live: Mapping[str, Any]) -> dict[str, Any]:
         "pcc_l2_active_power_w": value("pcc_l2_active_power_w"),
         "pcc_l3_active_power_w": value("pcc_l3_active_power_w"),
         "inverter_active_power_total_w": value("inverter_active_power_total_w"),
-        "inverter_l1_active_power_w": value("inverter_l1_active_power_w"),
-        "inverter_l2_active_power_w": value("inverter_l2_active_power_w"),
-        "inverter_l3_active_power_w": value("inverter_l3_active_power_w"),
+        "inverter_l1_active_power_w": value(
+            "inverter_l1_active_power_w", "l1_active_power_w"),
+        "inverter_l2_active_power_w": value(
+            "inverter_l2_active_power_w", "l2_active_power_w"),
+        "inverter_l3_active_power_w": value(
+            "inverter_l3_active_power_w", "l3_active_power_w"),
         "inverter_reactive_power_total_var": value("inverter_reactive_power_total_var"),
         "l1_reactive_power_var": value("l1_reactive_power_var"),
         "l2_reactive_power_var": value("l2_reactive_power_var"),
@@ -320,11 +337,12 @@ def _default_research_envelope(session: Mapping[str, Any]) -> dict[str, Any]:
     normalized = (session.get("baseline") or {}).get("normalized") or {}
 
     def baseline_value(key, normalized_key):
+        record = normalized.get(normalized_key)
+        if isinstance(record, Mapping) and not _normalized_record_usable(record):
+            return None
         value = _finite_number_or_none(baseline_metrics.get(key))
-        if value is None:
-            record = normalized.get(normalized_key)
-            if isinstance(record, Mapping):
-                value = _finite_number_or_none(record.get("value"))
+        if value is None and isinstance(record, Mapping):
+            value = _finite_number_or_none(record.get("value"))
         return value
 
     total = baseline_value("pcc_total_w", "pcc_active_power_total_w")

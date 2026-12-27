@@ -144,6 +144,12 @@ class SnapshotReadClient:
             return None
         return value
 
+    def pinned_publication(self):
+        """Return the authenticated publication pinned for this evaluation."""
+        if not self._pin_depth:
+            raise RuntimeError("stable_snapshot required")
+        return self._load()
+
     def _load(self) -> dict[str, Any]:
         if self._pin_depth > 0 and self._pinned_snapshot is not None:
             return self._pinned_snapshot
