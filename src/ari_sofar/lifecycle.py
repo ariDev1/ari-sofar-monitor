@@ -2995,8 +2995,18 @@ if __name__ == "__main__":
                     "1", "true", "yes")
         deadline = time.monotonic() + max(0.2, min(self.start_timeout, 30.0))
         statuses: dict[str, dict] = {}
+        last_transient_error = None
         while True:
-            payload = self.http_json(options, "/api/v1/devices", timeout=3.0)
+            try:
+                payload = self.http_json(
+                    options, "/api/v1/devices", timeout=3.0)
+            except LifecycleError as exc:
+                if "Viewer API unavailable" not in str(exc) or \
+                        time.monotonic() >= deadline:
+                    raise
+                last_transient_error = str(exc)
+                self.sleep(min(0.2, max(0.0, deadline - time.monotonic())))
+                continue
             devices = payload.get("devices")
             if not isinstance(devices, list):
                 raise LifecycleError("Viewer device API returned an unexpected payload")
@@ -3019,6 +3029,7 @@ if __name__ == "__main__":
                     "Configured acquisition devices are not exposed by the viewer")
             hard_failures = []
             pending = False
+            transient_error = None
             statuses = {}
             for device_id in expected:
                 if device_id not in workers:
@@ -3030,9 +3041,17 @@ if __name__ == "__main__":
                         options,
                         f"/api/v1/devices/{device_id}/acquisition", timeout=2.0)
                 except LifecycleError as exc:
-                    raise LifecycleError(
+                    if "Viewer API unavailable" not in str(exc) or \
+                            time.monotonic() >= deadline:
+                        raise LifecycleError(
+                            f"Acquisition status for {device_id} is unavailable: "
+                            f"{exc}") from exc
+                    transient_error = (
                         f"Acquisition status for {device_id} is unavailable: "
-                        f"{exc}") from exc
+                        f"{exc}")
+                    last_transient_error = transient_error
+                    pending = True
+                    continue
                 if not isinstance(acquisition, dict):
                     hard_failures.append(
                         f"acquisition worker for {device_id} returned an invalid state")
@@ -3083,6 +3102,8 @@ if __name__ == "__main__":
                     "degraded": False,
                     "allow_degraded": bool(allow_degraded),
                 }
+            if transient_error and time.monotonic() >= deadline:
+                raise LifecycleError(transient_error)
             if hard_failures or pending:
                 if hard_failures and allow_degraded:
                     for entry in statuses.values():
@@ -3105,7 +3126,8 @@ if __name__ == "__main__":
                         if entry.get("actual") != "online")
                     raise LifecycleError(
                         "Expected acquisition devices did not become online "
-                        f"within {self.start_timeout:g}s: {details or 'no state'}")
+                        f"within {self.start_timeout:g}s: "
+                        f"{details or last_transient_error or 'no state'}")
                 self.sleep(min(0.2, max(0.0, deadline - time.monotonic())))
 
     def _launch_standalone(self, manifest: dict, options: ServiceOptions):

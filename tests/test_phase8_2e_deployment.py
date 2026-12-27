@@ -964,6 +964,22 @@ def test_dep07_08_tunnel_ordering_hardening_readiness_linger_and_drift(
         with pytest.raises(LifecycleError, match=actual):
             lifecycle._verify_acquisition(options)
     current_actual[0] = "online"
+    # A cold-start metadata refresh may make the first readiness request
+    # exceed the bounded request timeout; retry transient unavailability
+    # within the start deadline instead of stopping a healthy startup.
+    transient_calls = {"devices": 0}
+
+    def transient_http(options, path, *, timeout=2.0):
+        if path == "/api/v1/devices" and transient_calls["devices"] == 0:
+            transient_calls["devices"] += 1
+            raise LifecycleError(
+                "Viewer API unavailable at /api/v1/devices: timed out")
+        return acquisition_http(options, path, timeout=timeout)
+
+    lifecycle.http_json = transient_http
+    retried = lifecycle._verify_acquisition(options)
+    assert retried["ready"] is True and retried["devices"]["inverter_test"]["actual"] == "online"
+    assert transient_calls["devices"] == 1
     lifecycle.http_json = original_http
 
     # Start with offline actual fails readiness and stops partial service.
