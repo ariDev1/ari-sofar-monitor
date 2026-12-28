@@ -952,12 +952,14 @@ def _local_snapshot_interface(device):
 
 LOCAL_HISTORY_MAX_PAGES = 200
 LOCAL_HISTORY_PAGE_LIMIT = 5000
+LOCAL_HISTORY_MAX_SAMPLES = 50000
 
 
 async def _fetch_local_history_paginated(device, *, start=None, end=None,
                                          channels=None, include_raw=False,
                                          page_limit=LOCAL_HISTORY_PAGE_LIMIT,
-                                         max_pages=LOCAL_HISTORY_MAX_PAGES):
+                                         max_pages=LOCAL_HISTORY_MAX_PAGES,
+                                         max_samples=LOCAL_HISTORY_MAX_SAMPLES):
     """Fetch every required page or report an explicit incomplete/truncated result."""
     samples: list[dict[str, Any]] = []
     pages = 0
@@ -988,6 +990,11 @@ async def _fetch_local_history_paginated(device, *, start=None, end=None,
             break
         resolution = resolution or last_page.get("resolution")
         page_samples = last_page.get("samples") or []
+        if len(samples) + len(page_samples) > int(max_samples):
+            samples.extend(page_samples[:max(0, int(max_samples) - len(samples))])
+            truncated = True
+            error = f"max_samples_exceeded:{int(max_samples)}"
+            break
         samples.extend(page_samples)
         if not last_page.get("has_more"):
             break
@@ -1943,18 +1950,22 @@ async def auxiliary_snapshots(request):
         "snapshots": await _query(request, "auxiliary_snapshots", device.id, limit)})
 
 
+def _redact_private_auxiliary_block(parameter_id, block):
+    if parameter_id != "inverter_serial_14" or not isinstance(block, dict):
+        return block
+    return {**block, "raw_words": None, "value": None, "interpretation": None}
+
+
 async def auxiliary_snapshot(request):
     device = _device(request)
     result = await _query(request, "auxiliary_snapshot", device.id,
                           request.match_info["snapshot_id"])
     if result is None:
         raise web.HTTPNotFound()
-    if result["snapshot"]["kind"] == "device_metadata":
-        for block in result["blocks"]:
-            if block["parameter_id"] == "inverter_serial_14":
-                block["raw_words"] = None
-                block["value"] = None
-                block["interpretation"] = None
+    result["blocks"] = [
+        _redact_private_auxiliary_block(block.get("parameter_id"), block)
+        for block in result["blocks"]
+    ]
     return web.json_response(result)
 
 
@@ -2011,7 +2022,8 @@ async def auxiliary_comparison(request):
                                pair[0]["unit"] == pair[1]["unit"])
         rows.append({"parameter_id": parameter,
                      "category": definition.category if definition else "historical_definition_only",
-                     devices[0]: pair[0], devices[1]: pair[1],
+                     devices[0]: _redact_private_auxiliary_block(parameter, pair[0]),
+                     devices[1]: _redact_private_auxiliary_block(parameter, pair[1]),
                      "comparison": compare_auxiliary(*pair),
                      "observed_raw_relation": (
                          "same_original_words" if pair[0]["raw_words"] == pair[1]["raw_words"]

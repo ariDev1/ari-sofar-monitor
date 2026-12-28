@@ -67,10 +67,25 @@ async def local_security(request, handler):
         raise web.HTTPForbidden(text="Unexpected Host header")
     origin = request.headers.get("Origin")
     if origin:
-        parsed = urlsplit(origin)
+        try:
+            parsed = urlsplit(origin)
+        except ValueError:
+            raise web.HTTPForbidden(text="Invalid Origin header")
         if (parsed.scheme not in ("http", "https") or
             parsed.netloc.lower() != request.host.lower()):
             raise web.HTTPForbidden(text="Cross-origin access is not allowed")
+    if request.method in ("POST", "PUT", "PATCH") and \
+            request.path.startswith("/api/"):
+        fetch_site = request.headers.get("Sec-Fetch-Site", "").strip().lower()
+        if fetch_site and fetch_site not in ("same-origin", "same-site", "none"):
+            raise web.HTTPForbidden(text="Cross-site API request is not allowed")
+        content_type = request.headers.get("Content-Type", "").strip().lower()
+        has_body = bool(
+            request.headers.get("Transfer-Encoding") or
+            (request.headers.get("Content-Length") not in (None, "0")))
+        if has_body and not content_type.startswith("application/json"):
+            raise web.HTTPUnsupportedMediaType(
+                text="JSON Content-Type is required for API requests")
     token = request.app[ACCESS_TOKEN]
     if token:
         header = request.headers.get("Authorization", "")
@@ -79,14 +94,19 @@ async def local_security(request, handler):
             username, password = base64.b64decode(encoded, validate=True).decode().split(":", 1)
         except (ValueError, UnicodeError, binascii.Error):
             scheme = username = password = ""
-        if scheme.lower() != "basic" or not hmac.compare_digest(password, token):
+        try:
+            token_matches = hmac.compare_digest(
+                password.encode("ascii"), token.encode("ascii"))
+        except UnicodeEncodeError:
+            token_matches = False
+        if scheme.lower() != "basic" or not token_matches:
             raise web.HTTPUnauthorized(headers={"WWW-Authenticate": 'Basic realm="ARI SOFAR Monitor"'})
     response = await handler(request)
     response.headers["Cache-Control"] = "no-store"
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["Content-Security-Policy"] = (
         "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; "
-        "connect-src 'self' ws: wss:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'")
+        "connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'")
     return response
 
 
@@ -770,8 +790,8 @@ class MonitorRuntime:
                 metadata={"transport": getattr(device, "transport", None)})
 
     def storage_status(self, *, force=False):
-        result = self.retention.stats(
-            force=force, devices=tuple(d.id for d in self.settings.devices))
+        result = dict(self.retention.stats(
+            force=force, devices=tuple(d.id for d in self.settings.devices)))
         device = next((item for item in self.settings.devices
                        if item.id == "inverter_home" and
                        getattr(item, "transport", None) == "shared_snapshot"), None)
@@ -1209,6 +1229,16 @@ def create_app(settings, catalogues, database, *, start_workers=True,
     app[ACCESS_TOKEN] = access_token
     app[BIND_HOST] = bind_host
 
+    async def security_headers_before_prepare(request, response):
+        response.headers.setdefault("Cache-Control", "no-store")
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault(
+            "Content-Security-Policy",
+            "default-src 'self'; script-src 'self'; style-src 'self'; "
+            "img-src 'self' data:; connect-src 'self'; object-src 'none'; "
+            "base-uri 'none'; frame-ancestors 'none'")
+    app.on_response_prepare.append(security_headers_before_prepare)
+
     async def index(request):
         # local_security sets Cache-Control: no-store on every response, so an
         # updated frontend cannot be served from an older cached bundle.
@@ -1231,6 +1261,10 @@ def create_app(settings, catalogues, database, *, start_workers=True,
         if runtime._shutdown_started:
             await ws.close(code=WSCloseCode.GOING_AWAY,
                            message=b"Service shutting down")
+            return ws
+        if len(runtime._websockets) >= 32:
+            await ws.close(code=WSCloseCode.TRY_AGAIN_LATER,
+                           message=b"Too many WebSocket clients")
             return ws
         runtime.track_websocket(ws)
         queue = asyncio.Queue(maxsize=2)
@@ -1264,6 +1298,10 @@ def create_app(settings, catalogues, database, *, start_workers=True,
         if runtime._shutdown_started:
             await ws.close(code=WSCloseCode.GOING_AWAY,
                            message=b"Service shutting down")
+            return ws
+        if len(runtime._websockets) >= 32:
+            await ws.close(code=WSCloseCode.TRY_AGAIN_LATER,
+                           message=b"Too many WebSocket clients")
             return ws
         runtime.track_websocket(ws)
         if runtime.loop is None:
@@ -1343,13 +1381,31 @@ def main(argv=None):
     parser.add_argument("--port", type=int, default=8788)
     parser.add_argument("--ems-config",
                         help="Optional separate EMS research configuration (disabled by default)")
+    parser.add_argument("--tls-cert", help="TLS certificate chain file (PEM) for HTTPS/WSS")
+    parser.add_argument("--tls-key", help="TLS private key file (PEM) for HTTPS/WSS")
     args = parser.parse_args(argv)
     if not 1 <= args.port <= 65535:
         parser.error("port must be 1..65535")
+    if bool(args.tls_cert) != bool(args.tls_key):
+        parser.error("--tls-cert and --tls-key must be provided together")
+    ssl_context = None
+    if args.tls_cert and args.tls_key:
+        import ssl
+        ssl_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ssl_context.minimum_version = ssl.TLSVersion.TLSv1_2
+        try:
+            ssl_context.load_cert_chain(args.tls_cert, args.tls_key)
+        except OSError as exc:
+            parser.error(f"cannot load TLS certificate/key: {exc}")
     local_hosts = ("127.0.0.1", "::1", "localhost")
     token = os.environ.get("ARI_SOFAR_WEB_TOKEN")
-    if args.host not in local_hosts and not token:
-        parser.error("private-network binding requires ARI_SOFAR_WEB_TOKEN (HTTP Basic password)")
+    if args.host not in local_hosts:
+        if not token:
+            parser.error(
+                "private-network binding requires ARI_SOFAR_WEB_TOKEN (HTTP Basic password)")
+        if ssl_context is None:
+            parser.error(
+                "non-loopback Viewer binding requires --tls-cert and --tls-key")
     config_path = Path(os.path.expandvars(args.config)).expanduser().resolve()
     from ari_sofar.config_files import (ConfigInitializationError,
                                         initialize_config_file)
@@ -1468,7 +1524,8 @@ def main(argv=None):
 
     def announce(_aiohttp_banner):
         # Called only after ownership and server binding have succeeded.
-        print(f"ARI SOFAR Monitor v{__version__}: http://{args.host}:{args.port}/ "
+        scheme = "https" if ssl_context is not None else "http"
+        print(f"ARI SOFAR Monitor v{__version__}: {scheme}://{args.host}:{args.port}/ "
               f"({len(catalogues)} independent workers, "
               f"{len(meter_catalogues)} configured passive meter sources)", flush=True)
 
@@ -1484,6 +1541,7 @@ def main(argv=None):
                                config_path=str(config_path),
                                defer_additive_indexes=True),
                     host=args.host, port=args.port, print=announce,
+                    ssl_context=ssl_context,
                     handle_signals=True, shutdown_timeout=10.0)
     except ServiceOwnershipError as exc:
         print("ARI SOFAR Monitor: cannot start.", file=sys.stderr)

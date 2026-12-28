@@ -25,6 +25,7 @@ from typing import Any, Mapping
 
 from aiohttp import web
 
+from ..gateway.security import token_matches
 from ari_sofar.control.gateway_auth import (WriteAuthorizationGrant,
                                              WRITE_CREDENTIAL_SCOPE)
 from ari_sofar.control.ownership import (BENCH_CONTROL, ControlOwnershipError,
@@ -1264,7 +1265,7 @@ def create_command_gateway_app(
         header = request.headers.get("Authorization", "")
         scheme, _, supplied = header.partition(" ")
         if scheme.lower() != "bearer" or not supplied or \
-                not hmac.compare_digest(supplied, command_token):
+                not token_matches(supplied, command_token):
             return failure(None, "authentication_error",
                            "Separate command credential required or invalid")
         if not limiter.allow(request.remote or "unknown"):

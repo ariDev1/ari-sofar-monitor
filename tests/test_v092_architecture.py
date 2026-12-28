@@ -339,3 +339,34 @@ def test_structured_logging_redacts_credentials_and_serials(tmp_path):
         for handler in list(logger.handlers):
             logger.removeHandler(handler)
             handler.close()
+
+
+def test_solarman_queue_empty_timeout_maps_and_disconnects(monkeypatch):
+    import queue
+    from ari_sofar.transport import solarman_v5
+
+    class Logger:
+        def __init__(self):
+            self.disconnected = 0
+
+        def read_holding_registers(self, **_kwargs):
+            raise queue.Empty()
+
+        def disconnect(self):
+            self.disconnected += 1
+
+    logger = Logger()
+    transport = object.__new__(solarman_v5.SolarmanV5Transport)
+    transport._logger = logger
+    with pytest.raises(TransportTimeoutError, match="SOLARMAN request timeout"):
+        transport.read_holding_registers(0x1110, 1)
+    assert logger.disconnected == 1
+
+
+def test_token_matches_handles_non_ascii_without_crashing():
+    from ari_sofar.gateway.security import token_matches
+    assert token_matches("synthetic-token", "synthetic-token") is True
+    assert token_matches("synthetic-token", "wrong") is False
+    assert token_matches("tökén", "tökén") is True
+    assert token_matches("tökén", "token") is False
+    assert token_matches(None, "token") is False

@@ -13,6 +13,7 @@ import hmac
 import time
 from typing import Any, Mapping
 
+from ..gateway.security import token_matches
 from ari_sofar.ems.models import iso_now, parse_timestamp
 from ari_sofar.control.models import CommandType
 from ari_sofar.control.ownership import (COMMAND_MODES, ControlOwnershipError,
@@ -32,7 +33,7 @@ class WriteCredential:
     def verify(self, presented_secret: str) -> bool:
         return (self.scope == WRITE_CREDENTIAL_SCOPE and
                 isinstance(presented_secret, str) and
-                hmac.compare_digest(self.secret, presented_secret))
+                token_matches(self.secret, presented_secret))
 
 
 @dataclass

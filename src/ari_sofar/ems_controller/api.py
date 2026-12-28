@@ -9,7 +9,9 @@ import threading
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
-from ..gateway.security import TokenFileError, load_owner_only_token
+from ..gateway.security import (
+    TokenFileError, load_owner_only_token, token_matches,
+)
 from ..transport.channel import is_loopback_host
 from . import CONTROLLER_CONTRACT, SERVICE_NAME, VERSION
 from .config import ApiConfig
@@ -56,14 +58,14 @@ class _StatusHandler(BaseHTTPRequestHandler):
         if not provided:
             return False
         expected = self.server.api_token  # type: ignore[attr-defined]
-        return hmac.compare_digest(provided, expected)
+        return token_matches(provided, expected)
 
     def _authenticated_configuration(self) -> bool:
         provided = self._bearer()
         expected = getattr(self.server, "config_token", None)
         if not provided or not expected:
             return False
-        return hmac.compare_digest(provided, expected)
+        return token_matches(provided, expected)
 
     def do_GET(self):  # noqa: N802 - stdlib handler API
         if not self._authenticated():

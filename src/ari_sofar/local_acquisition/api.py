@@ -14,7 +14,7 @@ from typing import Any
 from urllib.parse import parse_qs, urlparse
 import zlib
 
-from ..gateway.security import load_owner_only_token
+from ..gateway.security import load_owner_only_token, token_matches
 from ..transport.channel import is_loopback_host
 from . import SERVICE_NAME, SNAPSHOT_CONTRACT, VERSION
 from .config import LocalApiConfig, LocalPcuCommissioningConfig
@@ -120,6 +120,7 @@ class _BoundedThreadingHTTPServer(ThreadingHTTPServer):
         self.socket_timeout_s = float(socket_timeout_s)
         self._worker_slots = threading.BoundedSemaphore(self.max_workers)
         self._stats_lock = threading.Lock()
+        self.pcu_commissioning_lock = threading.Lock()
         self._active_requests: set[Any] = set()
         self.active_worker_count = 0
         self.total_connection_count = 0
@@ -381,7 +382,7 @@ class _LocalHandler(BaseHTTPRequestHandler):
         provided = header[len(prefix):].strip()
         if not provided:
             return False
-        return hmac.compare_digest(provided, self.server.api_token)  # type: ignore[attr-defined]
+        return token_matches(provided, self.server.api_token)  # type: ignore[attr-defined]
 
     def do_GET(self):  # noqa: N802
         if not self._authenticated():
@@ -483,7 +484,7 @@ class _LocalHandler(BaseHTTPRequestHandler):
         if not header.startswith(prefix):
             return False
         provided = header[len(prefix):].strip()
-        return bool(provided) and hmac.compare_digest(provided, expected)
+        return bool(provided) and token_matches(provided, expected)
 
     def _handle_pcu_commissioning(self, path: str) -> bool:
         config = getattr(self.server, "pcu_commissioning_status", None)
@@ -556,12 +557,13 @@ class _LocalHandler(BaseHTTPRequestHandler):
                 controller_handover=controller)
             operation = ("preflight" if path.endswith("/preflight") else
                          "recover" if path.endswith("/recover") else "run")
-            if operation == "preflight":
-                result = coordinator.preflight()
-            elif operation == "recover":
-                result = coordinator.recover_pending_restoration()
-            else:
-                result = coordinator.run()
+            with self.server.pcu_commissioning_lock:
+                if operation == "preflight":
+                    result = coordinator.preflight()
+                elif operation == "recover":
+                    result = coordinator.recover_pending_restoration()
+                else:
+                    result = coordinator.run()
             try:
                 owner._emit(
                     f"pcu_commissioning_{operation}", "info",
@@ -819,6 +821,7 @@ class LocalAcquisitionApi:
             raise LocalApiError("local acquisition API bind address must be loopback")
         self.config = config
         self.owner = owner
+        self._pcu_commissioning_lock = threading.Lock()
         self._token = token if token is not None else load_local_api_token(
             config.token_file)
         if not isinstance(self._token, str) or not self._token.strip():
@@ -834,7 +837,7 @@ class LocalAcquisitionApi:
             self._pcu_commissioning_token = load_owner_only_token(
                 pcu_commissioning_config.token_file)
             if not self._pcu_commissioning_token or \
-                    hmac.compare_digest(self._pcu_commissioning_token,
+                    token_matches(self._pcu_commissioning_token,
                                         self._token):
                 raise LocalApiError(
                     "PCU commissioning token must be distinct from the "

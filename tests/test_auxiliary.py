@@ -683,3 +683,60 @@ applicability = "test"
 ''')
     with pytest.raises(ValueError):
         load_auxiliary(path)
+
+
+def test_auxiliary_serial_is_redacted_for_all_snapshot_kinds_and_comparison(
+        tmp_path):
+    root = Path(__file__).parents[1]
+    example = load_settings(root / "config.example.toml")
+    settings = replace(example, devices=tuple(replace(d, enabled=True)
+                                               for d in example.devices))
+    database = tmp_path / "serial-redaction.sqlite"
+    store = Store(database)
+    now = datetime.now(timezone.utc)
+    for device_id, snapshot_id, words in (
+            ("inverter_home", "synthetic-home", (0x5631, 0x3030, 0x3035,
+                                                 0x3030, 0x3030, 0x3030, 0x3030)),
+            ("inverter_lab", "synthetic-lab", (0x5631, 0x3030, 0x3035,
+                                               0x3030, 0x3030, 0x3030, 0x3031))):
+        store.begin_auxiliary(
+            snapshot_id, device_id, "device_metadata", now.isoformat(),
+            "candidate3", "0.0.0", "synthetic-decoder")
+        bid = store.add_auxiliary_block(
+            snapshot_id, "inverter_serial_14",
+            BlockResult("inverter_serial_14", 0x0445, 7, now, now, 12,
+                        words, "success"))
+        store.add_auxiliary_value(
+            bid, "SERIAL-VALUE", "identifier", "SERIAL-VALUE",
+            "documented_unverified", "private", "synthetic-decoder")
+        store.finish_auxiliary(snapshot_id, now.isoformat())
+    store.close()
+    electrical = load_catalogue(root / "registers/sofar_hyd_g3.toml")
+
+    async def check():
+        async with TestClient(TestServer(create_app(
+                settings, {d.id: electrical for d in settings.devices}, database,
+                start_workers=False))) as client:
+            for snapshot_id in ("synthetic-home", "synthetic-lab"):
+                response = await client.get(
+                    f"/api/v1/devices/"
+                    f"{'inverter_home' if snapshot_id.endswith('home') else 'inverter_lab'}"
+                    f"/auxiliary/snapshots/{snapshot_id}")
+                assert response.status == 200
+                data = await response.json()
+                serial = next(b for b in data["blocks"]
+                              if b["parameter_id"] == "inverter_serial_14")
+                assert serial["raw_words"] is None
+                assert serial["value"] is None
+                assert serial["interpretation"] is None
+            comparison = await (await client.get(
+                "/api/v1/auxiliary/comparison")).json()
+            serial_row = next(
+                row for row in comparison["parameters"]
+                if row["parameter_id"] == "inverter_serial_14")
+            for device_id in ("inverter_home", "inverter_lab"):
+                assert serial_row[device_id]["raw_words"] is None
+                assert serial_row[device_id]["value"] is None
+                assert serial_row[device_id]["interpretation"] is None
+            assert "SERIAL-VALUE" not in str(comparison)
+    asyncio.run(check())
