@@ -1529,14 +1529,28 @@ async function loadDrawer(name, deviceId, cycleId) {
         transportFields.logger_port = parameters.port;
       }
     }
+    const compatibility = appRevision?.component_compatibility_status || {};
+    const capabilities = Array.isArray(appRevision?.supported_capabilities)
+      ? appRevision.supported_capabilities.join(", ") : appRevision?.supported_capabilities;
     body(name).replaceChildren(card("Application revision", appRevision?.error ? {
       status: `Unavailable: ${appRevision.error}`,
     } : {
-      running_revision: appRevision?.running_revision || "unmanaged (no deployment manifest)",
+      application_version: appRevision?.application_version ?? appRevision?.running_version,
+      git_revision: appRevision?.git_revision ?? appRevision?.running_revision,
       running_branch: appRevision?.running_branch,
       running_dirty: appRevision?.running_dirty,
-      running_version: appRevision?.running_version,
       deployment_id: appRevision?.deployment_id,
+      source_fingerprint: appRevision?.source_fingerprint,
+      api_contract_version: appRevision?.api_contract_version,
+      supported_capabilities: capabilities,
+      process_start_time: appRevision?.process_start_time,
+      component_compatibility_status: compatibility.status
+        ? `${compatibility.status} · ${compatibility.identity_verification_status || "identity unverified"}`
+        : undefined,
+      compatibility_errors: compatibility.errors?.length
+        ? compatibility.errors.join("; ") : undefined,
+      compatibility_warnings: compatibility.warnings?.length
+        ? compatibility.warnings.join("; ") : undefined,
       revision_source: appRevision?.revision_source,
       local_repository_revision: appRevision?.local_repository_revision,
       local_repository_branch: appRevision?.local_repository_branch,

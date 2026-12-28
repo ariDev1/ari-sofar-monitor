@@ -330,8 +330,12 @@ Every failure was investigated:
 4–5. `tests/test_numerical_reference_phase8_2b.py::test_reference_clock_rollback_and_forward_never_negative_or_bridged`
    and `::test_reference_rollback_overlap_and_disjoint_merge_last_value` —
    two energy-integrator reference expectations fail with identical values on
-   deployed `08c3f8a` and `38a1bd7`: **pre-existing energy integration/test
-   drift, not a Phase 10/10B regression.**
+   deployed `08c3f8a` and `38a1bd7`: pre-existing relative to Phase 10
+   (not a Phase 10/10B regression). **Phase 10C follow-up:** the actual root
+   cause was identified as state-machine regression in commit `980286c`
+   (ancestor of both `08c3f8a` and `38a1bd7`); both reference tests are correct
+   and the correction/independent verification is recorded in
+   [Phase 10C](phase10c-measurement-integrity.md).
 
 Additional focused results:
 - Final Phase 10B API/conditional/legacy compatibility tests: **2 passed**.
