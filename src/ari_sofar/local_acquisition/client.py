@@ -4,6 +4,7 @@ from __future__ import annotations
 import copy
 import gzip
 import http.client
+import io
 import json
 from pathlib import Path
 import select
@@ -239,14 +240,35 @@ class SnapshotClient:
             self._pool_lock.notify()
 
     def _decode_body(self, raw: bytes, encoding: str) -> bytes:
+        limit = int(self.max_response_bytes)
         try:
             if encoding == "gzip":
-                return gzip.decompress(raw)
+                with gzip.GzipFile(fileobj=io.BytesIO(raw), mode="rb") as stream:
+                    decoded = stream.read(limit + 1)
+                    if len(decoded) <= limit and stream.read(1):
+                        decoded += b"x"
+                if len(decoded) > limit:
+                    raise SnapshotClientError(
+                        "snapshot decompressed response too large",
+                        category="snapshot_invalid_response")
+                return decoded
             if encoding == "deflate":
-                try:
-                    return zlib.decompress(raw)
-                except zlib.error:
-                    return zlib.decompress(raw, -zlib.MAX_WBITS)
+                for wbits in (zlib.MAX_WBITS, -zlib.MAX_WBITS):
+                    try:
+                        decoder = zlib.decompressobj(wbits)
+                        decoded = decoder.decompress(raw, limit + 1)
+                        if len(decoded) <= limit:
+                            decoded += decoder.flush(limit + 1 - len(decoded))
+                        if len(decoded) > limit:
+                            raise SnapshotClientError(
+                                "snapshot decompressed response too large",
+                                category="snapshot_invalid_response")
+                        return decoded
+                    except zlib.error:
+                        continue
+                raise zlib.error("invalid deflate stream")
+        except SnapshotClientError:
+            raise
         except (OSError, zlib.error, EOFError) as exc:
             raise SnapshotClientError(
                 f"snapshot content decoding failed: {type(exc).__name__}: {exc}",

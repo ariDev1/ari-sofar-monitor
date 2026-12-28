@@ -237,11 +237,16 @@ class SharedSnapshotTransport(RegisterTransport):
                         category="snapshot_invalid_response")
                 response_at = _parse_ts(block.get("response_received_at"))
                 max_age = block.get("max_age_s")
-                age_s = None
-                if response_at is not None:
-                    age_s = max(0.0, (self._now_wall() - response_at).total_seconds())
-                if age_s is not None and isinstance(max_age, (int, float)) and \
-                        age_s > max_age:
+                if (response_at is None or
+                        isinstance(max_age, bool) or
+                        not isinstance(max_age, (int, float)) or
+                        not max_age > 0):
+                    raise SharedSnapshotTransportError(
+                        "shared snapshot block freshness metadata is missing or invalid",
+                        category="snapshot_invalid_response")
+                age_s = max(
+                    0.0, (self._now_wall() - response_at).total_seconds())
+                if age_s > max_age:
                     self.statistics["stale_blocks"] += 1
                     raise SharedSnapshotTransportError(
                         f"shared snapshot block age {age_s:.3f}s exceeds {max_age}s",

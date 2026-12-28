@@ -1250,3 +1250,19 @@ def test_pcu_dual_bounded_trial_expires_locally_and_preserves_restoration(tmp_pa
         assert snapshot["pcu_dual"]["restoration"]["required"] is False
     finally:
         owner.close()
+
+
+def test_pcu_dual_pre_transmission_refusal_is_definite_not_transmitted():
+    from ari_sofar.local_acquisition.pcu_dual import _write_payload
+    from datetime import datetime, timezone
+
+    class Refusal(RuntimeError):
+        selector_pre_transmission_refusal = True
+
+    now = datetime.now(timezone.utc)
+    payload = _write_payload(
+        None, Refusal("journal prepare failed"), now, now, 0.0)
+    assert payload["success"] is False
+    assert payload["definitely_not_transmitted"] is True
+    assert payload["outcome_unknown"] is False
+    assert payload["serial_write_attempted"] is False

@@ -9,7 +9,10 @@ never grants or widens selector authority.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 from datetime import datetime, timezone
+from functools import wraps
+import fcntl
 import hashlib
 import json
 import os
@@ -18,6 +21,53 @@ import threading
 from typing import Any, Callable, Mapping
 
 from ..observability import redact_text
+
+
+_PCU_FILE_LOCKS: dict[str, dict[str, Any]] = {}
+_PCU_FILE_LOCKS_GUARD = threading.Lock()
+
+
+@contextmanager
+def pcu_file_lock(path: str | Path):
+    """Reentrant in-process plus cross-process advisory lock for PCU state."""
+    key = str(Path(path).expanduser().resolve())
+    with _PCU_FILE_LOCKS_GUARD:
+        entry = _PCU_FILE_LOCKS.setdefault(
+            key, {"rlock": threading.RLock(), "depth": 0, "fd": None})
+    with entry["rlock"]:
+        if entry["depth"] == 0:
+            lock_path = Path(key + ".lock")
+            lock_path.parent.mkdir(
+                parents=True, exist_ok=True, mode=0o700)
+            flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(str(lock_path), flags, 0o600)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+            except BaseException:
+                os.close(fd)
+                raise
+            entry["fd"] = fd
+        entry["depth"] += 1
+        try:
+            yield
+        finally:
+            entry["depth"] -= 1
+            if entry["depth"] == 0:
+                fd = entry["fd"]
+                entry["fd"] = None
+                if fd is not None:
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_UN)
+                    finally:
+                        os.close(fd)
+
+
+def locked_journal_method(method):
+    @wraps(method)
+    def wrapper(self, *args, **kwargs):
+        with pcu_file_lock(self.path):
+            return method(self, *args, **kwargs)
+    return wrapper
 
 PCU_SELECTOR_AUDIT_CONTRACT = "ari_sofar_pcu_selector_audit_v1"
 PCU_SELECTOR_AUDIT_MAX_TEXT = 256
@@ -431,6 +481,7 @@ class PcuSelectorAuditJournal:
             "restoration_verified": values.get("restoration_verified"),
         }
 
+    @locked_journal_method
     def append(self, **fields: Any) -> dict[str, Any]:
         with self._lock:
             try:

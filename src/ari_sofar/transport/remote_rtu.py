@@ -533,27 +533,36 @@ class RemoteRtuTransport(RegisterTransport):
             self._transaction_lock.release()
 
     def health(self) -> dict:
-        self._check_cancelled()
-        envelope, status, _ = self._request_json("GET", STATUS_ENDPOINT, None)
-        if envelope.get("protocol") != PROTOCOL_VERSION:
-            raise TransportInvalidResponseError(
-                "Gateway status protocol version mismatch")
-        compatibility = check_gateway_identity(envelope)
-        if not compatibility.get("ok"):
-            raise TransportInvalidResponseError(
-                "Gateway status compatibility rejected: " +
-                "; ".join(compatibility.get("errors") or []))
-        self._diagnostics["compatibility_warnings"] = list(
-            compatibility.get("warnings") or [])
-        if status != 200 or envelope.get("request_status") != "success":
-            if envelope.get("request_status") == "failure":
-                self._raise_gateway_failure(
-                    envelope, self._diagnostics.get("last_network_rtt_ms") or 0.0,
-                    envelope.get("gateway_session_id")
-                    if isinstance(envelope.get("gateway_session_id"), str) else None)
-            raise TransportInvalidResponseError(
-                f"Gateway status failed with HTTP {status}")
-        return envelope
+        if not self._transaction_lock.acquire(blocking=False):
+            raise TransportOwnershipError(
+                "Overlapping remote RTU requests on the same transport are forbidden")
+        try:
+            self._check_cancelled()
+            envelope, status, _ = self._request_json(
+                "GET", STATUS_ENDPOINT, None)
+            if envelope.get("protocol") != PROTOCOL_VERSION:
+                raise TransportInvalidResponseError(
+                    "Gateway status protocol version mismatch")
+            compatibility = check_gateway_identity(envelope)
+            if not compatibility.get("ok"):
+                raise TransportInvalidResponseError(
+                    "Gateway status compatibility rejected: " +
+                    "; ".join(compatibility.get("errors") or []))
+            self._diagnostics["compatibility_warnings"] = list(
+                compatibility.get("warnings") or [])
+            if status != 200 or envelope.get("request_status") != "success":
+                if envelope.get("request_status") == "failure":
+                    self._raise_gateway_failure(
+                        envelope,
+                        self._diagnostics.get("last_network_rtt_ms") or 0.0,
+                        envelope.get("gateway_session_id")
+                        if isinstance(envelope.get("gateway_session_id"), str)
+                        else None)
+                raise TransportInvalidResponseError(
+                    f"Gateway status failed with HTTP {status}")
+            return envelope
+        finally:
+            self._transaction_lock.release()
 
     def diagnostics(self) -> dict:
         diag = dict(self._diagnostics)

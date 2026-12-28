@@ -1812,12 +1812,15 @@ def snapshot_to_latest(snapshot: Mapping[str, Any], device, catalogue) -> dict[s
             if isinstance(raw_age, (int, float)) and not isinstance(raw_age, bool):
                 computed_age = round(max(0.0, float(raw_age)), 3)
         max_age_s = block.get("max_age_s")
-        age_stale = bool(
-            max_age_s is not None and computed_age is not None and
+        age_metadata_valid = bool(
+            computed_age is not None and
             isinstance(max_age_s, (int, float)) and
-            not isinstance(max_age_s, bool) and computed_age > max_age_s)
+            not isinstance(max_age_s, bool) and max_age_s > 0)
+        age_stale = bool(
+            age_metadata_valid and computed_age > max_age_s)
         current_communication_fresh = bool(
-            requested_outcome == "success" and block_fresh_flag and not age_stale)
+            requested_outcome == "success" and block_fresh_flag and
+            age_metadata_valid and not age_stale)
         selector_check = block.get("selector_check")
         attribution_withheld = False
         attribution_reason = None

@@ -25,6 +25,7 @@ import threading
 import time
 from typing import Any, Mapping
 
+from ..private_fs import write_all
 from ..measurements import BlockResult
 from .pcu_audit import (
     PCU_SELECTOR_AUDIT_CONTRACT,
@@ -148,12 +149,16 @@ def _write_payload(result: Any, error: BaseException | None,
                    response_received_at: datetime,
                    latency_ms: float | None) -> dict[str, Any]:
     if error is not None:
-        serial_attempted = getattr(error, "serial_write_attempted", None)
+        pre_transmission = bool(getattr(
+            error, "selector_pre_transmission_refusal", False))
+        serial_attempted = (
+            False if pre_transmission
+            else getattr(error, "serial_write_attempted", None))
         category = (getattr(error, "category", None) or
                     getattr(error, "gateway_error_category", None) or
                     ("communication_error" if isinstance(error, TimeoutError)
                      else "write_error"))
-        definitely_not = bool(serial_attempted is False)
+        definitely_not = bool(pre_transmission or serial_attempted is False)
         return {
             "success": False,
             "outcome": "write_failed",
@@ -265,7 +270,7 @@ class PcuDualRestorationJournal:
             tmp = self.path.with_name(self.path.name + f".tmp-{os.getpid()}")
             fd = os.open(tmp, os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o600)
             try:
-                os.write(fd, data.encode("utf-8"))
+                write_all(fd, data.encode("utf-8"))
                 os.fsync(fd)
             finally:
                 os.close(fd)
@@ -412,7 +417,7 @@ class PcuDualTrialLedger:
                 self.path.name + f".tmp-{os.getpid()}-{threading.get_ident()}")
             fd = os.open(tmp, os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o600)
             try:
-                os.write(fd, data.encode("utf-8"))
+                write_all(fd, data.encode("utf-8"))
                 os.fsync(fd)
             finally:
                 os.close(fd)
@@ -1956,10 +1961,11 @@ class PcuDualScheduler:
     def _apply_write(self, action: Mapping[str, Any], payload: dict[str, Any],
                      now_mono: float) -> None:
         name = action.get("name")
-        self._selector_writes_attempted += 1
-        if payload.get("success"):
-            self._selector_writes_acknowledged += 1
-        self._trial_record_write(payload)
+        if not payload.get("definitely_not_transmitted"):
+            self._selector_writes_attempted += 1
+            if payload.get("success"):
+                self._selector_writes_acknowledged += 1
+            self._trial_record_write(payload)
         if self._phase == "pcu2":
             if name == "select_pcu2":
                 self._capture["target_write_attempted"] = True

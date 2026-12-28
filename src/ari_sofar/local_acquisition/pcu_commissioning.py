@@ -31,6 +31,7 @@ import time
 import uuid
 from typing import Any, Mapping
 
+from ..private_fs import write_all
 from ..gateway.ownership import (
     CommandOwnershipClient, CommandOwnershipClientError,
 )
@@ -49,6 +50,7 @@ from .ems_readiness import (
 from .pcu_audit import (
     PCU_SELECTOR_AUDIT_CONTRACT,
     PcuSelectorAuditJournal,
+    locked_journal_method,
 )
 from .pcu_investigation import (
     PCU_ELECTRICAL_ADDRESS,
@@ -479,6 +481,7 @@ class SelectorRestorationJournal:
                 raise error from exc
             return None
 
+    @locked_journal_method
     def load(self) -> dict[str, Any] | None:
         if not self.path.is_file():
             return None
@@ -517,6 +520,7 @@ class SelectorRestorationJournal:
                     record.get("status") not in (
                         "completed", "aborted_no_selector_write"))
 
+    @locked_journal_method
     def _save(self, record: dict[str, Any]) -> dict[str, Any]:
         record["updated_at"] = _iso()
         record["record_sha256"] = _canonical_digest(record)
@@ -525,8 +529,8 @@ class SelectorRestorationJournal:
             f".{self.path.name}.tmp.{os.getpid()}.{uuid.uuid4().hex[:8]}")
         fd = os.open(temp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
         try:
-            os.write(fd, (json.dumps(record, sort_keys=True, indent=2) + "\n")
-                     .encode("utf-8"))
+            write_all(fd, (json.dumps(record, sort_keys=True, indent=2) + "\n")
+                      .encode("utf-8"))
             os.fsync(fd)
         finally:
             os.close(fd)
@@ -542,6 +546,7 @@ class SelectorRestorationJournal:
             raise
         return dict(record)
 
+    @locked_journal_method
     def begin_transaction(self, *, transaction_id: str,
                           authorization: PcuCommissioningAuthorization,
                           original_selector: int, population: int,
@@ -591,6 +596,7 @@ class SelectorRestorationJournal:
         }
         return self._save(record)
 
+    @locked_journal_method
     def reserve_selector_write(self, *, transaction_id: str, value: int,
                                action: str,
                                now: datetime | None = None) -> dict[str, Any]:
@@ -664,6 +670,7 @@ class SelectorRestorationJournal:
                 raise
         return saved
 
+    @locked_journal_method
     def record_selector_write_outcome(
             self, *, transaction_id: str, value: int, action: str,
             outcome: str, write_acknowledged: bool,
@@ -743,6 +750,7 @@ class SelectorRestorationJournal:
             restoration_verified=bool(record.get("restoration_verified")))
         return saved
 
+    @locked_journal_method
     def record_verification(
             self, *, transaction_id: str, stage: str,
             selector_raw_words: list[int] | None,
@@ -798,6 +806,7 @@ class SelectorRestorationJournal:
             error_category=(None if verified else "restoration_required"))
         return saved
 
+    @locked_journal_method
     def mark_interrupted(self, *, transaction_id: str, reason: str,
                          now: datetime | None = None) -> dict[str, Any]:
         record = self.load()
@@ -831,6 +840,7 @@ class SelectorRestorationJournal:
                 error=reason, error_category="restoration_required")
         return saved
 
+    @locked_journal_method
     def mark_aborted_no_selector_write(self, *, transaction_id: str,
                                        reason: str,
                                        now: datetime | None = None) -> dict[str, Any]:

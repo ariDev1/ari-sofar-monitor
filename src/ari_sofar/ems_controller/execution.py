@@ -32,6 +32,7 @@ import time
 import uuid
 from typing import Any, Callable, Mapping
 
+from ..private_fs import write_all
 from ..gateway.ownership import (
     CommandOwnershipClient, CommandOwnershipClientError,
 )
@@ -301,7 +302,7 @@ def _atomic_json(path: Path, payload: Mapping[str, Any]) -> None:
         f".{path.name}.tmp.{os.getpid()}.{threading.get_ident()}")
     fd = os.open(temp, os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o600)
     try:
-        os.write(fd, encoded)
+        write_all(fd, encoded)
         os.fsync(fd)
     finally:
         os.close(fd)

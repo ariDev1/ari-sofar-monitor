@@ -1370,22 +1370,20 @@ class EnergyIntegrator:
                             self._increment_gap(stat, max_gap_s=gap_dt)
                         self._pcu_channel_adjust(
                             gap_minute, name, update_gap)
-                        if self._is_channel_finalized(minute, name):
-                            continue
-                        stat = self._pcu_stat(minute, name)
-                        self._observe_counter_stat(
-                            stat, name, sample_at)
+                        if not self._is_channel_finalized(minute, name):
+                            stat = self._pcu_stat(minute, name)
+                            self._observe_counter_stat(
+                                stat, name, sample_at)
                         self.counters[name]["last_sample_at"] = _iso(sample_at)
                         self.counters[name]["last_source_value"] = current
                     return
                 clipped = self._clip_to_integrated_until(
                     source_key, last_at, float(last_source), sample_at, current)
                 if clipped is None:
+                    self._integrated_until.pop(source_key, None)
                     for name in channels:
-                        if self._is_channel_finalized(minute, name):
-                            continue
-                        self.counters[name]["last_sample_at"] = _iso(sample_at)
-                        self.counters[name]["last_source_value"] = current
+                        self.counters[name]["last_sample_at"] = None
+                        self.counters[name]["last_source_value"] = None
                     return
                 ct0, cp0, ct1, cp1 = clipped
                 segments = self._split_segment_minutes(ct0, cp0, ct1, cp1)
@@ -1428,10 +1426,9 @@ class EnergyIntegrator:
                             stat["max_gap_s"] = dt
                 self._advance_integrated_until([source_key], ct1)
                 for name in channels:
-                    if self._is_channel_finalized(minute, name):
-                        continue
-                    self._observe_counter_stat(
-                        self._pcu_stat(minute, name), name, sample_at)
+                    if not self._is_channel_finalized(minute, name):
+                        self._observe_counter_stat(
+                            self._pcu_stat(minute, name), name, sample_at)
                     self.counters[name]["last_sample_at"] = _iso(sample_at)
                     self.counters[name]["last_source_value"] = current
                 return
@@ -1511,6 +1508,7 @@ class EnergyIntegrator:
                 self._open_buckets.clear()
                 self._channel_last_seen_at.clear()
                 self._channel_absent_after.clear()
+                self._integrated_until.clear()
                 self._reset_bucket(minute)
                 for state in self.counters.values():
                     state["last_sample_at"] = None
@@ -1717,13 +1715,10 @@ class EnergyIntegrator:
                                     stat, max_gap_s=delta_s)
                             self._channel_adjust(
                                 bucket_minute, name, update_reset)
-                            if not self._is_channel_finalized(
-                                    bucket_minute, name):
-                                self.counters[name]["last_sample_at"] = \
-                                    _iso(sample_at)
-                                self.counters[name]["last_source_value"] = \
-                                    current
+                            self.counters[name]["last_sample_at"] = None
+                            self.counters[name]["last_source_value"] = None
                             self._touch_channel(name, sample_at)
+                        self._integrated_until.pop(source_name, None)
                         continue
                     if dt > max_gap:
                         gap_minute = self._minute_of(last_at)
@@ -1740,16 +1735,17 @@ class EnergyIntegrator:
                                 stat = stat_for(source_minute, name)
                                 self._observe_counter_stat(
                                     stat, name, sample_at)
-                                self.counters[name]["last_sample_at"] = \
-                                    _iso(sample_at)
-                                self.counters[name]["last_source_value"] = \
-                                    current
+                            self.counters[name]["last_sample_at"] = \
+                                _iso(sample_at)
+                            self.counters[name]["last_source_value"] = \
+                                current
                             self._touch_channel(name, sample_at)
                         continue
                     clipped = self._clip_to_integrated_until(
                         source_name, last_at, float(last_source),
                         sample_at, current)
                     if clipped is None:
+                        self._integrated_until.pop(source_name, None)
                         for name, _component, _signed in specs:
                             self.counters[name]["last_sample_at"] = \
                                 _iso(sample_at)
@@ -1817,9 +1813,9 @@ class EnergyIntegrator:
                             stat = stat_for(source_minute, name)
                             self._observe_counter_stat(
                                 stat, name, sample_at)
-                            self.counters[name]["last_sample_at"] = \
-                                _iso(sample_at)
-                            self.counters[name]["last_source_value"] = current
+                        self.counters[name]["last_sample_at"] = \
+                            _iso(sample_at)
+                        self.counters[name]["last_source_value"] = current
                         self._touch_channel(name, sample_at)
                     continue
                 # First sample establishes baseline and counts as one valid
@@ -2975,16 +2971,10 @@ class SummaryStore:
                  math.isclose(ex_delta, in_delta, rel_tol=1e-9, abs_tol=1e-9)))
             if same_delta:
                 return "keep", dict(existing)
-            if float(existing.get("covered_seconds") or 0.0) >= \
-                    float(incoming.get("covered_seconds") or 0.0) and \
-                    int(existing.get("sample_count") or 0) >= \
-                    int(incoming.get("sample_count") or 0):
-                return "keep", dict(existing)
-            if float(incoming.get("covered_seconds") or 0.0) > \
-                    float(existing.get("covered_seconds") or 0.0) or \
-                    int(incoming.get("sample_count") or 0) > \
-                    int(existing.get("sample_count") or 0):
-                return "replace", dict(incoming)
+            # Identical interval with a different integrated delta is an
+            # integrity conflict regardless of sample count/coverage; never
+            # silently keep one value or replace a more complete row with a
+            # less complete conflicting one.
             return "conflict", self._mark_conflict(
                 existing, "same_interval_conflicting_energy", incoming)
         if in_start >= ex_start - timedelta(seconds=tolerance) and \
@@ -4148,12 +4138,30 @@ class RamFirstRuntime:
             if self.sessions.active:
                 self._enqueue(("session_snapshot", snapshot))
 
+    def _safe_writer_tick(self) -> None:
+        try:
+            self._writer_tick()
+        except Exception as exc:
+            with self._lock:
+                self._last_error = f"{type(exc).__name__}: {exc}"
+            self._maybe_emit_writer_error(
+                "persistence_writer_tick_failed",
+                f"{type(exc).__name__}: {exc}")
+
+    def _maybe_emit_writer_error(self, event_type: str, error: str) -> None:
+        try:
+            self.event_log.append(
+                event_type, severity="error",
+                details={"error": error[:300]})
+        except Exception:
+            pass
+
     def _writer_loop(self) -> None:
         while not self._stop.is_set() or not self._queue.empty():
             try:
                 task = self._queue.get(timeout=0.2)
             except queue.Empty:
-                self._writer_tick()
+                self._safe_writer_tick()
                 continue
             try:
                 self._handle_task(task)
@@ -4162,16 +4170,11 @@ class RamFirstRuntime:
                 with self._lock:
                     self._last_error = error_text
                 if task[0] == "checkpoint":
-                    try:
-                        self.event_log.append(
-                            "energy_checkpoint_write_failed", severity="error",
-                            details={"error": error_text,
-                                     "path_name": self._checkpoint_path.name})
-                    except Exception:
-                        pass
+                    self._maybe_emit_writer_error(
+                        "energy_checkpoint_write_failed", error_text)
             finally:
                 self._queue.task_done()
-            self._writer_tick()
+            self._safe_writer_tick()
 
     def _handle_task(self, task: tuple[str, Any]) -> None:
         kind, payload = task
@@ -4208,7 +4211,12 @@ class RamFirstRuntime:
         try:
             fd = os.open(temp, os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o600)
             try:
-                os.write(fd, data)
+                view = memoryview(data)
+                while view:
+                    written = os.write(fd, view)
+                    if written <= 0:
+                        raise OSError("short write while persisting state")
+                    view = view[written:]
                 os.fsync(fd)
             finally:
                 os.close(fd)

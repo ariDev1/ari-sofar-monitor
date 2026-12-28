@@ -73,7 +73,7 @@ class StateStore:
                 f".{self.path.name}.tmp.{os.getpid()}.{threading.get_ident()}")
             fd = os.open(temp, os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o600)
             try:
-                os.write(fd, encoded)
+                write_all(fd, encoded)
                 os.fsync(fd)
             finally:
                 os.close(fd)
@@ -95,3 +95,4 @@ class StateStore:
             return self.path.stat().st_size
         except OSError:
             return 0
+from ..private_fs import write_all

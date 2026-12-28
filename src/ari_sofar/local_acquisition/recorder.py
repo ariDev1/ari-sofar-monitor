@@ -585,6 +585,8 @@ class LocalAcquisitionRecorder:
     def _block_raw(block: Mapping[str, Any]) -> list[int] | None:
         raw = block.get("raw_words")
         if not isinstance(raw, list):
+            raw = block.get("withheld_raw_words")
+        if not isinstance(raw, list):
             return None
         if any(isinstance(word, bool) or not isinstance(word, int) or
                not 0 <= word <= 0xFFFF for word in raw):
@@ -815,6 +817,7 @@ class LocalAcquisitionRecorder:
                          else generated_dt)
             sample_iso = _iso(sample_dt) or generated
             keep_baseline = False
+            clear_baseline = False
             if current is not None and last_at is not None and last_source is not None:
                 dt = (sample_dt - last_at).total_seconds()
                 if dt == 0:
@@ -822,9 +825,9 @@ class LocalAcquisitionRecorder:
                     # baseline overwrite (deterministic dedupe/fail-closed).
                     keep_baseline = True
                 elif dt < 0:
-                    # Clock rollback: never move the continuity baseline
-                    # backward or integrate overlapping intervals twice.
-                    keep_baseline = True
+                    # Clock rollback: reset continuity explicitly instead of
+                    # leaving a future baseline that suppresses integration.
+                    clear_baseline = True
                 elif dt <= DERIVED_MAX_GAP_S:
                     try:
                         energy = segment_directional_energy_wh(
@@ -838,7 +841,7 @@ class LocalAcquisitionRecorder:
                             cumulative += energy["negative_wh"]
                         else:
                             cumulative += energy["net_wh"]
-            if current is None:
+            if current is None or clear_baseline:
                 new_last_at = None
                 new_last_source = None
             elif keep_baseline:
@@ -959,6 +962,7 @@ class LocalAcquisitionRecorder:
                     config_digest=snapshot.get("config_digest"),
                     gateway_session_id=gateway.get("gateway_session_id"))
                 observed_blocks: set[str] = set()
+                pending_signatures: dict[str, tuple[Any, ...]] = {}
                 with self.db:
                     for block_name in BLOCK_FIELDS:
                         block = blocks.get(block_name)
@@ -999,7 +1003,7 @@ class LocalAcquisitionRecorder:
                             block_name=block_name, block=effective_block,
                             recorded_at=block_recorded_at)
                         observed_blocks.add(block_name)
-                        self._last_block_signature[block_name] = sig
+                        pending_signatures[block_name] = sig
                         if inserted:
                             recorded_blocks += 1
                             recorded_measurements += len(BLOCK_FIELDS[block_name]["fields"])
@@ -1015,6 +1019,9 @@ class LocalAcquisitionRecorder:
                     if derived:
                         recorded_blocks += 1
                         recorded_measurements += derived
+                # Update in-memory signatures only after the SQLite transaction
+                # committed; a rolled-back transaction must be retried later.
+                self._last_block_signature.update(pending_signatures)
                 self._last_error = None
                 self._maybe_prune()
             except Exception as exc:

@@ -1,6 +1,7 @@
 """SOLARMAN LSW transport using pysolarmanv5; function code 03 only."""
 from __future__ import annotations
 
+import queue
 import struct
 
 from .base import RegisterTransport
@@ -56,7 +57,13 @@ class SolarmanV5Transport(RegisterTransport):
             if _is_named(exc, "NoSocketAvailableError", NoSocketAvailableError):
                 raise TransportConnectionLostError(
                     f"SOLARMAN connection lost: {type(exc).__name__}: {exc}") from exc
-            if isinstance(exc, TimeoutError):
+            if isinstance(exc, (TimeoutError, queue.Empty)):
+                # Drop the connection after a timeout so a late response can
+                # never be associated with the next request on this socket.
+                try:
+                    self.disconnect()
+                except Exception:
+                    pass
                 raise TransportTimeoutError(
                     f"SOLARMAN request timeout: {type(exc).__name__}: {exc}") from exc
             if _is_named(exc, "V5FrameError", V5FrameError):

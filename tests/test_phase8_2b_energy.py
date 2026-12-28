@@ -1399,3 +1399,45 @@ def test_direct_energy_checkpoint_restores_partial_bucket_state(tmp_path):
     assert battery["delta_wh"] == pytest.approx(100.0 * 6.0 / 3600.0)
     assert battery["covered_seconds"] == pytest.approx(6.0)
     assert battery["gap_count"] >= 1
+
+
+def test_same_interval_conflicting_energy_is_integrity_conflict(tmp_path):
+    from ari_sofar.local_acquisition.ram_first import SummaryStore
+    from datetime import datetime, timezone
+    store = SummaryStore(tmp_path / "conflict.sqlite3",
+                         device_id="inverter_home")
+    try:
+        start = datetime(2026, 12, 26, 15, 0, tzinfo=timezone.utc)
+        end = start + timedelta(seconds=60)
+
+        def row(delta, count, covered):
+            return {
+                "device_id": "inverter_home",
+                "bucket_start": start.isoformat(),
+                "channel": "integrated_battery_charge_wh",
+                "unit": "Wh", "value": delta,
+                "min_value": delta, "max_value": delta,
+                "first_value": delta, "last_value": delta,
+                "sample_count": count, "covered_seconds": covered,
+                "expected_seconds": 60.0, "gap_count": 0,
+                "quality": "complete", "delta_wh": delta,
+                "first_seen_at": start.isoformat(),
+                "last_seen_at": end.isoformat(),
+                "delta_start_at": start.isoformat(),
+                "delta_end_at": end.isoformat(),
+                "integration_basis": "exact",
+                "quality_details": {"max_gap_s": 1.0},
+                "max_gap_s": 1.0,
+            }
+
+        store.write_minute([row(10.0, 60, 60.0)])
+        store.write_minute([row(12.0, 30, 30.0)])
+        stored = store.db.execute(
+            "SELECT quality, quality_details FROM summary_rows "
+            "WHERE bucket_start=? AND channel='integrated_battery_charge_wh' "
+            "AND resolution='minute'",
+            (start.isoformat(),)).fetchone()
+        assert stored["quality"] == "integrity_conflict"
+        assert "same_interval_conflicting_energy" in stored["quality_details"]
+    finally:
+        store.close()
