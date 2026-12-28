@@ -164,19 +164,32 @@ class EmsControllerHttpClient:
             except Exception:
                 pass
 
-    def _connect(self):
+    def _connect(self, *, timeout: float | None = None):
+        effective_timeout = (
+            self.config.network_timeout_s if timeout is None
+            else max(float(self.config.network_timeout_s), float(timeout)))
         if self._connection is not None:
-            return self._connection
+            self._connection.timeout = effective_timeout
+            sock = getattr(self._connection, "sock", None)
+            if sock is not None:
+                try:
+                    sock.settimeout(effective_timeout)
+                except OSError:
+                    self._close()
+                else:
+                    return self._connection
+            if self._connection is not None:
+                return self._connection
         try:
             if self.config.use_tls:
                 connection = http.client.HTTPSConnection(
                     self.config.address, self.config.port,
-                    timeout=self.config.network_timeout_s,
+                    timeout=effective_timeout,
                     context=self._ssl_context)
             else:
                 connection = http.client.HTTPConnection(
                     self.config.address, self.config.port,
-                    timeout=self.config.network_timeout_s)
+                    timeout=effective_timeout)
             connection.connect()
             self._connection = connection
             return connection
@@ -191,7 +204,8 @@ class EmsControllerHttpClient:
                 category="controller_unavailable") from exc
 
     def request(self, method: str, path: str, *, token_file: str | None,
-                payload: Mapping[str, Any] | None = None) -> dict[str, Any]:
+                payload: Mapping[str, Any] | None = None,
+                timeout: float | None = None) -> dict[str, Any]:
         if not token_file:
             raise EmsControllerProxyError(
                 "Required EMS controller token file is not configured",
@@ -211,7 +225,7 @@ class EmsControllerHttpClient:
         if body is not None:
             headers["Content-Type"] = "application/json"
         with self._lock:
-            connection = self._connect()
+            connection = self._connect(timeout=timeout)
             try:
                 connection.request(method, path, body=body, headers=headers)
                 response = connection.getresponse()
@@ -520,9 +534,16 @@ class EmsControllerProxy:
         try:
             self._require_enabled()
             body = dict(payload or {})
-            result = self.client.request(
-                "POST", f"/v1/actions/{action}",
-                token_file=self.config.config_token_file, payload=body)
+            action_timeout = max(float(self.config.network_timeout_s), 60.0)
+            if isinstance(self.client, EmsControllerHttpClient):
+                result = self.client.request(
+                    "POST", f"/v1/actions/{action}",
+                    token_file=self.config.config_token_file, payload=body,
+                    timeout=action_timeout)
+            else:
+                result = self.client.request(
+                    "POST", f"/v1/actions/{action}",
+                    token_file=self.config.config_token_file, payload=body)
             return {
                 **result,
                 "viewer_proxy_contract": "ems_controller_viewer_v1",
@@ -567,9 +588,16 @@ class EmsControllerProxy:
                 "uncertain_physical_writes": False,
                 "restoration_obligations_unchanged": True,
             }
-            result = self.client.request(
-                "PUT", "/v1/configuration/transfer",
-                token_file=self.config.config_token_file, payload=body)
+            transfer_timeout = max(float(self.config.network_timeout_s), 30.0)
+            if isinstance(self.client, EmsControllerHttpClient):
+                result = self.client.request(
+                    "PUT", "/v1/configuration/transfer",
+                    token_file=self.config.config_token_file, payload=body,
+                    timeout=transfer_timeout)
+            else:
+                result = self.client.request(
+                    "PUT", "/v1/configuration/transfer",
+                    token_file=self.config.config_token_file, payload=body)
             transfer_info = result.get("transfer") or {}
             return {
                 "contract": "ems_controller_viewer_v1",
