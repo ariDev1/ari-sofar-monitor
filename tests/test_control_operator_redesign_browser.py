@@ -5,8 +5,8 @@ import pytest
 
 from ari_sofar.ems.simulator import encode_passive_setpoints
 from test_interactive_control_browser import (
-    _apply_control, _authorize_ui, _open_advanced, _open_control_workspace,
-    _open_research, _select_mode, _start_control_service,
+    _apply_control, _authorize_ui, _open_advanced, _open_control_details,
+    _open_control_workspace, _open_research, _select_mode, _start_control_service,
 )
 
 
@@ -31,7 +31,8 @@ def test_operator_redesign_header_modes_pending_discard_empty_and_confirm_browse
                     if message.type == "error" else None)
             try:
                 _open_control_workspace(page, service)
-                # Permanent session header: selected inverter, verified mode,
+                _open_control_details(page)
+                # Diagnostic operator header: selected inverter, verified mode,
                 # session/authorization/restoration, available commands, and
                 # both operator actions remain present (disabled when locked).
                 assert "ARI synthetic" in page.locator("#control-status-text").inner_text()

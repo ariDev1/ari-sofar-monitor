@@ -76,8 +76,6 @@ def test_unified_control_profile_apply_profiles_restore_and_live_editing(tmp_pat
                 intercept_manual_control)
             try:
                 _open_control_workspace(page, service)
-                page.locator("#ems-execution-budget").wait_for(
-                    state="visible", timeout=10000)
                 page.wait_for_function(
                     "() => document.getElementById('unified-ownership')"
                     "?.dataset.ownership === 'automatic'", timeout=15000)
@@ -120,6 +118,11 @@ def test_unified_control_profile_apply_profiles_restore_and_live_editing(tmp_pat
                 assert not page.locator("#control-advanced").evaluate(
                     "node => node.open")
 
+                # Operator-first: profile editor is hidden until Edit profile is clicked.
+                assert page.locator("#unified-profile-editor").is_hidden()
+                page.locator("#unified-profile-edit-toggle").click()
+                page.locator("#unified-profile-editor").wait_for(
+                    state="visible", timeout=5000)
                 # Automatic profile editor fixed fields, bounds and draft.
                 assert page.locator("#unified-profile-mode").is_disabled()
                 assert page.locator("#unified-profile-mode").input_value() == "3"
@@ -349,8 +352,6 @@ def test_unified_control_ownership_states_responsive_themes_and_polling(
                     if message.type == "error" else None)
             try:
                 _open_control_workspace(page, service)
-                page.locator("#ems-execution-budget").wait_for(
-                    state="visible", timeout=10000)
                 page.wait_for_function(
                     "() => document.getElementById('unified-ownership')"
                     "?.dataset.ownership === 'automatic'", timeout=15000)
@@ -386,9 +387,6 @@ def test_unified_control_ownership_states_responsive_themes_and_polling(
                             profileVisible: profile.getBoundingClientRect()
                               .height > 0,
                             overviewVisible: rect(overview).height > 0,
-                            profileWithin: rect(profile).right <=
-                              rect(panel).right + 1 &&
-                              rect(profile).left >= rect(panel).left - 1,
                           };
                         }""")
                         assert geometry["pageOverflow"] <= 1, (
@@ -397,9 +395,28 @@ def test_unified_control_ownership_states_responsive_themes_and_polling(
                             theme, width, geometry)
                         assert geometry["overviewOverflow"] <= 1, (
                             theme, width, geometry)
-                        assert geometry["profileVisible"], (theme, width)
+                        assert not geometry["profileVisible"], (theme, width, geometry)
                         assert geometry["overviewVisible"], (theme, width)
-                        assert geometry["profileWithin"], (theme, width)
+                        page.locator("#unified-profile-edit-toggle").click()
+                        page.locator("#unified-profile-editor").wait_for(
+                            state="visible", timeout=5000)
+                        profile_geometry = page.evaluate("""() => {
+                          const panel = document.getElementById(
+                            'inverter-control-panel');
+                          const profile = document.getElementById(
+                            'unified-profile-editor');
+                          const r = profile.getBoundingClientRect();
+                          const p = panel.getBoundingClientRect();
+                          return {visible: r.height > 0,
+                            within: r.right <= p.right + 1 && r.left >= p.left - 1,
+                            overflow: profile.scrollWidth - profile.clientWidth};
+                        }""")
+                        assert profile_geometry["visible"], (theme, width, profile_geometry)
+                        assert profile_geometry["within"], (theme, width, profile_geometry)
+                        assert profile_geometry["overflow"] <= 1, (theme, width, profile_geometry)
+                        page.locator("#unified-profile-edit-toggle").click()
+                        page.locator("#unified-profile-editor").wait_for(
+                            state="hidden", timeout=5000)
                 _screenshot(page, "unified-workspace-responsive-light.png")
                 page.set_viewport_size({"width": 1440, "height": 1024})
                 page.evaluate("""() => {
@@ -419,6 +436,7 @@ def test_unified_control_ownership_states_responsive_themes_and_polling(
                 assert proxy.execution.state == "manual_ownership"
                 assert "manual" in page.locator(
                     "#unified-operation").inner_text().lower()
+                page.wait_for_timeout(300)
 
                 # Locked/read-only state when no ownership is held.
                 proxy.execution.state = "monitoring"
@@ -427,6 +445,11 @@ def test_unified_control_ownership_states_responsive_themes_and_polling(
                 page.wait_for_function(
                     "() => document.getElementById('unified-ownership')"
                     "?.dataset.ownership === 'locked'", timeout=15000)
+                page.wait_for_timeout(300)
+                page.wait_for_function(
+                    "() => { const e = document.getElementById('unified-ownership');"
+                    " return e?.dataset.ownership === 'locked' &&"
+                    " /Locked/.test(e.textContent || ''); }", timeout=15000)
                 locked_text = page.locator("#unified-ownership").inner_text()
                 assert "Locked" in locked_text
                 _screenshot(page, "unified-workspace-ownership-locked.png")
@@ -495,6 +518,9 @@ def test_unified_workspace_real_controller_proxy_applies_active_profile(
                     "?.dataset.ownership === 'automatic'", timeout=15000)
                 assert "Blo 100 W" in page.locator(
                     "#unified-applied").inner_text()
+                page.locator("#unified-profile-edit-toggle").click()
+                page.locator("#unified-profile-editor").wait_for(
+                    state="visible", timeout=5000)
                 page.locator("#unified-profile-blo").fill("150")
                 page.wait_for_function(
                     "() => (document.getElementById('unified-pending')"

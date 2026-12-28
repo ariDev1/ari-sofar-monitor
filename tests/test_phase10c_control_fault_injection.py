@@ -36,8 +36,8 @@ from test_ems_autonomous_execution import (
 )
 from test_ems_controller import ReadOnlyFakeTransport
 from test_interactive_control_browser import (
-    _apply_control, _authorize_ui, _open_control_workspace, _select_mode,
-    _start_control_service,
+    _apply_control, _authorize_ui, _open_control_details, _open_control_workspace,
+    _select_mode, _start_control_service,
 )
 from test_ems_phase8_2a import _OwnedFakeGateway
 from test_phase9b_lifecycle import (
@@ -162,6 +162,7 @@ def test_phase10c_browser_full_page_reload_during_command_execution(tmp_path):
                         document.getElementById('control-status-badge')
                           ?.textContent || '')""",
                     timeout=10000)
+                _open_control_details(page)
                 assert "differs" in page.locator(
                     "#control-restoration-state").inner_text()
                 page.evaluate("""id => window.dispatchEvent(new CustomEvent(
@@ -240,6 +241,7 @@ def test_phase10c_browser_closure_during_command_execution(tmp_path):
                         document.getElementById('control-status-badge')
                           ?.textContent || '')""",
                     timeout=10000)
+                _open_control_details(page2)
                 assert "differs" in page2.locator(
                     "#control-restoration-state").inner_text()
                 assert service["fake_client"].writes == [(0x1110, [3])]

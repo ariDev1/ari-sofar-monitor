@@ -53,6 +53,7 @@ def test_control_maturity_profiles_compare_reproduce_and_ems_advisory_ui(tmp_pat
             page.locator("#device-select option").nth(1).wait_for(state="attached", timeout=20000)
             page.locator("#control-open").click()
             page.locator("#control-settings-card").wait_for(state="visible", timeout=10000)
+            page.locator("#control-details-diagnostics > summary").click()
             page.locator("#control-operator-details > summary").click()
             page.locator("#control-extensions-open").click()
             page.locator("#control-extensions-drawer").wait_for(state="visible", timeout=5000)

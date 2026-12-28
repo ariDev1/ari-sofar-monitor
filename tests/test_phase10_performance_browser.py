@@ -133,8 +133,9 @@ def test_hidden_tab_pauses_polling_and_visible_tab_reconciles_immediately(
             page.on("pageerror", lambda error: errors.append(str(error)))
             try:
                 _open_control_workspace(page, service)
-                page.locator("#ems-execution-budget").wait_for(
-                    state="visible", timeout=10000)
+                page.wait_for_function(
+                    "() => document.getElementById('unified-ownership')"
+                    "?.dataset.ownership === 'automatic'", timeout=15000)
                 page.wait_for_timeout(400)
                 requests.clear()
                 _set_visibility(page, "hidden")
@@ -203,9 +204,12 @@ def test_ems_editing_keeps_live_safety_status_polling_and_drafts(tmp_path):
                 page.locator("#control-open").click()
                 page.locator("#inverter-control-panel").wait_for(
                     state="visible", timeout=10000)
+                page.locator("#control-details-diagnostics > summary").click()
                 page.locator("#ems-execution-budget").wait_for(
                     state="visible", timeout=10000)
+                page.locator("#unified-profile-edit-toggle").click()
                 editor = page.locator("details[data-section='editor']")
+                editor.wait_for(state="visible", timeout=5000)
                 editor.locator("summary").click()
                 field = page.locator("#ems-config-form input[name='blo_w']")
                 field.fill("150")

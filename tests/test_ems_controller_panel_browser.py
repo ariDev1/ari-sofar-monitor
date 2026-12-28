@@ -69,36 +69,17 @@ network_timeout_s = 4.0
             page.locator("#control-open").click()
             page.locator("#inverter-control-panel").wait_for(
                 state="visible", timeout=10000)
+            page.locator("#control-unified-overview").wait_for(
+                state="visible", timeout=10000)
             panel = page.locator("#ems-controller-panel")
             panel.wait_for(state="visible", timeout=10000)
-            page.locator(".ems-hero").wait_for(state="visible", timeout=10000)
-            # Primary compact summary is visible without opening collapsibles.
-            assert "Battery" in page.locator("#ems-battery-summary").inner_text()
-            assert "Protection" in page.locator("#ems-protection-warning").inner_text()
-            assert "Acquisition" in page.locator("#ems-acquisition-health").inner_text()
-            assert page.locator("#ems-manual-control-open").is_visible()
-            assert page.locator("#ems-transfer-to-ems").is_visible()
-            assert page.locator("#ems-execution-state").is_visible()
-            assert "Monitoring" in page.locator("#ems-execution-state").inner_text()
-            for action_id in ("ems-start-ems", "ems-transfer-activate",
-                              "ems-pause-ems", "ems-stop-restore",
-                              "ems-reconcile"):
-                assert page.locator(f"#{action_id}").count() == 1
-                assert page.locator(f"#{action_id}").is_disabled()
-            for section in ("acquisition", "technical", "editor", "events"):
-                details = page.locator(f"details[data-section='{section}']")
-                assert details.count() == 1
-                assert not details.evaluate("node => node.open")
-            # Stored vs actual is compact and matches the fixture values.
-            settings_text = page.locator(".ems-settings").inner_text()
-            assert "stored vs actual" in settings_text.lower()
-            assert "timeout / action" in settings_text.lower()
-            # No raw JSON dump in the primary panel or events.
-            assert '{"' not in panel.inner_text()
+            page.wait_for_function(
+                "() => document.getElementById('unified-ownership')"
+                "?.dataset.ownership !== 'unknown'", timeout=10000)
             # At 960 px viewport width the panel stays within the page width and
-            # the default compact panel fits comfortably without internal scroll.
+            # the operator-first default fits comfortably without internal scroll.
             geometry = page.evaluate("""() => {
-              const panel = document.getElementById('ems-controller-panel');
+              const panel = document.getElementById('inverter-control-panel');
               const workspace = document.getElementById('inverter-control-panel');
               const rect = panel.getBoundingClientRect();
               const workspaceRect = workspace.getBoundingClientRect();
@@ -118,6 +99,43 @@ network_timeout_s = 4.0
             assert (geometry["workspaceScrollWidth"] <=
                     geometry["workspaceClientWidth"] + 1)
             assert geometry["height"] < 560
+            # Diagnostic/session details are collapsed by default.
+            outer = page.locator("#control-details-diagnostics")
+            assert outer.count() == 1
+            assert not outer.evaluate("node => node.open")
+            assert page.locator(".ems-hero").is_hidden()
+            assert page.locator(".ems-settings").is_hidden()
+            outer.locator(":scope > summary").click()
+            page.wait_for_function(
+                "() => document.getElementById('control-details-diagnostics')?.open === true",
+                timeout=5000)
+            page.locator(".ems-hero").wait_for(state="visible", timeout=10000)
+            # Diagnostic detail is available under Details / Diagnostics.
+            assert "Battery" in page.locator("#ems-battery-summary").inner_text()
+            assert "Protection" in page.locator("#ems-protection-warning").inner_text()
+            assert "Acquisition" in page.locator("#ems-acquisition-health").inner_text()
+            assert page.locator("#ems-manual-control-open").is_visible()
+            assert page.locator("#ems-transfer-to-ems").is_visible()
+            assert page.locator("#ems-execution-state").is_visible()
+            assert "Monitoring" in page.locator("#ems-execution-state").inner_text()
+            for action_id in ("ems-start-ems", "ems-transfer-activate",
+                              "ems-pause-ems", "ems-stop-restore",
+                              "ems-reconcile"):
+                assert page.locator(f"#{action_id}").count() == 1
+                assert page.locator(f"#{action_id}").is_disabled()
+            for section in ("acquisition", "technical", "editor", "events"):
+                details = page.locator(f"details[data-section='{section}']")
+                assert details.count() == 1
+                assert not details.evaluate("node => node.open")
+            # Stored vs actual is hidden unless editing or pending changes exist.
+            page.locator("#unified-profile-edit-toggle").click()
+            page.wait_for_timeout(200)
+            settings_text = page.locator(".ems-settings").inner_text()
+            assert "stored vs actual" in settings_text.lower()
+            assert "timeout / action" in settings_text.lower()
+            page.locator("#unified-profile-edit-toggle").click()
+            # No raw JSON dump in the primary panel or events.
+            assert '{"' not in page.locator("#control-unified-overview").inner_text()
             # Collapsible acquisition details remain available on demand.
             acquisition = page.locator("details[data-section='acquisition']")
             acquisition.locator("summary").click()

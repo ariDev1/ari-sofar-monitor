@@ -27,7 +27,8 @@ from ari_sofar.web.keys import RUNTIME
 
 from test_interactive_control import _add_aux
 from test_interactive_control_browser import (
-    _authorize_ui, _open_auth_permissions, _open_control_workspace, _select_mode,
+    _authorize_ui, _open_auth_permissions, _open_control_details,
+    _open_control_workspace, _select_mode,
 )
 from test_peak_shaving_control import _seed_peak_thresholds
 from test_unbalanced_support_physical import (
@@ -430,6 +431,7 @@ def test_passive_controls_self_use_to_passive_atomic_browser(
                 else None)
             try:
                 _open_control_workspace(page, service)
+                _open_control_details(page)
                 _select_device(page, service, device.id)
                 assert page.locator("#control-verified-mode").inner_text(
                     ).strip() == "Self-use (0)"
@@ -506,6 +508,7 @@ def test_passive_controls_peak_shaving_to_passive_browser(
                 request.url.endswith("/control/authorization") else None)
             try:
                 _open_control_workspace(page, service)
+                _open_control_details(page)
                 _select_device(page, service, device.id)
                 assert page.locator("#control-verified-mode").inner_text(
                     ).strip() == "Peak Shaving (4)"

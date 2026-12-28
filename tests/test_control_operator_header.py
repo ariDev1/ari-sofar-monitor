@@ -13,8 +13,8 @@ import threading
 import pytest
 
 from test_interactive_control_browser import (
-    _apply_control, _authorize_ui, _open_control_workspace, _select_mode,
-    _start_control_service,
+    _apply_control, _authorize_ui, _open_control_details, _open_control_workspace,
+    _select_mode, _start_control_service,
 )
 
 
@@ -176,6 +176,7 @@ def test_browser_operator_bar_restoration_only_blocks_apply_but_not_restore(tmp_
                     if message.type == "error" else None)
             try:
                 _open_control_workspace(page, service)
+                _open_control_details(page)
                 assert page.locator("#control-operator-bar").get_attribute(
                     "data-operator-state") == "locked"
                 assert page.locator("#control-status-badge").text_content().strip() == "Locked"
@@ -373,6 +374,7 @@ def test_browser_operator_executing_and_restoration_in_progress_states(tmp_path)
             try:
                 _open_control_workspace(page, service)
                 _authorize_ui(page, max_commands="6", duration="20")
+                _open_control_details(page)
                 _select_mode(page, "3")
                 _apply_control(page)
                 assert entered_apply.wait(10)
@@ -434,6 +436,7 @@ def test_browser_operator_failed_or_uncertain_outcome_blocks_new_apply(tmp_path)
             try:
                 _open_control_workspace(page, service)
                 _authorize_ui(page, max_commands="6", duration="20")
+                _open_control_details(page)
                 # A definitive backend restriction (restoration time reserve)
                 # disables experimental Apply controls while keeping restore.
                 auth_data = json.loads(service["auth_path"].read_text())
@@ -649,6 +652,7 @@ def test_browser_operator_bar_compact_themes_widths_and_response(tmp_path):
                 page.wait_for_function("""() => document.querySelectorAll(
                     '#control-response-plots .response-plot').length >= 1""",
                     timeout=15000)
+                _open_control_details(page)
 
                 assert page.locator("#compact-console").count() == 0
                 for width in (420, 760, 960, 1440, 1920):

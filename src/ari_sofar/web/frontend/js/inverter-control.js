@@ -1209,14 +1209,6 @@ function mountSkeleton() {
   const restoreFinish = el("button", {type: "button", className: "control-restore-button control-restore-compact",
     id: "control-restore-finish"}, "Restore & finish");
   restoreFinish.hidden = true;
-  const emsWorkflow = el("div", {className: "control-ems-workflow",
-    id: "control-ems-workflow", hidden: "hidden", role: "status"});
-  const emsWorkflowText = el("span", {id: "control-ems-workflow-text"});
-  const emsTakeover = el("button", {type: "button", className: "control-primary",
-    id: "control-ems-takeover"}, "Take over manual control");
-  const emsReturn = el("button", {type: "button", className: "control-primary",
-    id: "control-ems-return"}, "Return to autonomous regulation");
-  emsWorkflow.append(emsWorkflowText, emsTakeover, emsReturn);
   const operatorDetails = el("details", {className: "control-operator-details",
     id: "control-operator-details"});
   const operatorDetailsSummary = el("summary", {}, "Details");
@@ -1230,9 +1222,8 @@ function mountSkeleton() {
     "Capabilities, profiles & EMS advisory");
   operatorPopover.append(operatorTechnical, extensionsOpen);
   operatorDetails.append(operatorDetailsSummary, operatorPopover);
-  statusActions.append(authOpen, emsTransferOpen, restoreFinish, operatorDetails);
+  statusActions.append(emsTransferOpen, operatorDetails);
   const closeButton = document.getElementById("control-close");
-  if (closeButton) statusActions.append(closeButton);
   statusTop.append(toolbarTitle, statusText, verifiedMode, statusActions);
 
   const stateGrid = el("div", {className: "control-state-strip", id: "control-state-strip",
@@ -1282,7 +1273,7 @@ function mountSkeleton() {
     "Readiness", "strong", "control-readiness-state", "Checking…",
     {className: "control-state-item"});
   const restorationItem = toolbarItem(
-    "Restoration", "strong", "control-restoration-state", "No obligation",
+    "Manual session restoration", "strong", "control-restoration-state", "No manual session obligation",
     {className: "control-state-item", valueClass: "control-restoration-note"});
   const latestItem = toolbarItem(
     "Latest command", "strong", "control-last-command-state", "No command yet");
@@ -1311,8 +1302,7 @@ function mountSkeleton() {
   const energyWindow = el("span", {className: "control-energy-compact", id: "control-energy-window"}, "");
   const energyRow = el("div", {className: "control-energy-row"});
   energyRow.append(energySession, energyWindow);
-  statusBand.append(statusTop, stateGrid, criticalAlerts, warningBanner,
-    message, gridBreach);
+  statusBand.append(statusTop, stateGrid);
 
   // Session authorization stays a compact dialog opened only when needed.
   const authModal = el("div", {className: "control-auth-modal", id: "control-auth-modal"});
@@ -2008,10 +1998,38 @@ function mountSkeleton() {
   observationColumn.append(liveStrip, responseCard, researchDetails);
   const mainGrid = el("div", {className: "control-main-grid"});
   mainGrid.append(controlsColumn, observationColumn);
-  const unified = mountUnifiedControl();
-  shell.append(statusBand, unified.overview, emsWorkflow, changeBar,
-    settingsStatus, unified.emsSection, mainGrid, authModal,
-    emsTransferModal, unified.profileModal, unified.restoreModal);
+  const operatorDiagnostics = el("details", {
+    className: "operator-details-card", id: "control-details-diagnostics",
+  });
+  const operatorDiagnosticsSummary = el("summary", {}, "Details / Diagnostics");
+  const operatorDiagnosticsBody = el("div", {
+    className: "operator-details-body", id: "operator-details-body",
+  });
+  const controllerDetailsContent = el("div", {
+    className: "ems-details-content", id: "ems-controller-details-content",
+  });
+  const manualDetailsContent = el("div", {
+    className: "manual-details-content", id: "manual-details-content",
+  });
+  // Session/auth, latest command and operator technical text are diagnostic detail.
+  manualDetailsContent.append(statusBand);
+  operatorDiagnosticsBody.append(controllerDetailsContent, manualDetailsContent);
+  operatorDiagnostics.append(operatorDiagnosticsSummary, operatorDiagnosticsBody);
+  const unified = mountUnifiedControl({detailsHost: controllerDetailsContent});
+  const summaryTools = unified.overview.querySelector("#operator-summary-tools");
+  if (summaryTools) summaryTools.append(authOpen, restoreFinish);
+  if (closeButton && summaryTools) summaryTools.append(closeButton);
+  const manualWorkspace = el("div", {
+    className: "operator-manual-workspace", id: "operator-manual-workspace",
+  });
+  const manualMessages = el("div", {
+    className: "operator-manual-messages", id: "operator-manual-messages",
+  });
+  manualMessages.append(criticalAlerts, warningBanner, message, gridBreach);
+  manualWorkspace.append(manualMessages, changeBar, settingsStatus, mainGrid);
+  shell.append(unified.overview, unified.emsSection, operatorDiagnostics,
+    manualWorkspace, authModal, emsTransferModal, unified.profileModal,
+    unified.restoreModal);
   host.append(shell);
 
   advanced.addEventListener("toggle", () => {
@@ -2024,7 +2042,6 @@ function mountSkeleton() {
   });
   state.elements = {
     statusBand, statusBadge, statusText, verifiedMode, peakWarning,
-    emsWorkflow, emsWorkflowText, emsTakeover, emsReturn,
     changeBar, pendingSummary, pendingSteps, applyReason, applyChanges,
     discardChanges, modeSegmented, modeSegments, selfUseBlock,
     advanced, advancedBody, liveStrip, liveGrid, researchDetails,
@@ -2247,18 +2264,6 @@ function mountSkeleton() {
   startSession.addEventListener("click", () => startAuthorizedSession());
   cancelAuth.addEventListener("click", () => cancelAuthorization());
   restoreFinish.addEventListener("click", () => restoreAndFinish());
-  emsTakeover.addEventListener("click", () => runEmsWorkflowAction(
-    "manual-control", "Take over manual control",
-    "Take over manual control? Autonomous EMS writes stop, ownership is " +
-    "released, the restoration obligation is preserved, and no physical " +
-    "write is sent.").catch(console.error));
-  emsReturn.addEventListener("click", () => runEmsWorkflowAction(
-    "start", "Return to autonomous regulation",
-    "Return control to autonomous EMS? The controller acquires ownership, " +
-    "runs fresh preflight, and resumes the previously active Fixed Passive " +
-    "profile. Any stored reference change remains pending until explicit " +
-    "Activate reference; no write is sent when the settings already match.").catch(
-    console.error));
   emsTransferOpen.addEventListener("click", () => {
     openEmsTransfer().catch(console.error);
   });
@@ -3448,7 +3453,7 @@ function renderStatus(payload, manual, session) {
   } else if (latestCommand.action === "restore" && latestCommand.outcome === "verified") {
     restorationText = "Original restored";
   } else {
-    restorationText = "No obligation";
+    restorationText = "No manual session obligation";
   }
   e.restorationState.title = [
     restorationText, diffSummary ? `Differences: ${diffSummary}` : null,
@@ -6076,7 +6081,6 @@ function render() {
   const manual = payload.manual_research || {};
   const session = payload.session;
   updateControlDeviceLabels(payload.device_id, payload);
-  renderEmsWorkflow(payload, manual, session);
   renderStatus(payload, manual, session);
   renderAuthorization(payload, manual, session);
   renderSettings(payload, manual, session);

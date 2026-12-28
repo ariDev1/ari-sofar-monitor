@@ -110,14 +110,26 @@ def _open_control_workspace(page, service):
     page.locator("#control-open").click()
     panel = page.locator("#inverter-control-panel")
     panel.wait_for(state="visible", timeout=10000)
-    page.locator("#control-settings-card").wait_for(state="visible", timeout=10000)
+    page.locator("#control-unified-overview").wait_for(state="visible", timeout=10000)
     page.wait_for_function(
         "() => !['Loading', 'Loading…'].includes(document.getElementById('control-status-badge')?.textContent?.trim())",
         timeout=15000)
     return panel
 
 
+def _open_control_details(page):
+    details = page.locator("#control-details-diagnostics")
+    if details.count() and not details.evaluate("element => element.open"):
+        details.locator(":scope > summary").click()
+        page.wait_for_function(
+            "() => document.getElementById('control-details-diagnostics')?.open === true",
+            timeout=5000)
+    return details
+
+
 def _authorize_ui(page, *, max_commands="8", duration="20"):
+    if not page.locator("#control-authorize-open").is_visible():
+        _open_control_details(page)
     page.locator("#control-authorize-open").click()
     page.locator("#control-auth-modal").wait_for(state="visible", timeout=5000)
     ack = page.locator("#control-authorize-ack")
@@ -253,6 +265,7 @@ def test_integrated_control_quantitative_criteria_workflow_and_warning_hierarchy
                     "#control-criteria-rows").inner_text().lower()
                 # Neutral experimental difference uses no actionable warning
                 # styling; the restoration note keeps explicit difference text.
+                _open_control_details(page)
                 assert "differs" in page.locator("#control-restoration-state").inner_text()
                 assert page.locator("#control-restoration-state").get_attribute(
                     "data-actionable") == "false"
@@ -592,6 +605,7 @@ def test_integrated_control_passive_schedule_breach_and_restore_simulated(tmp_pa
                 assert service["fake_client"].writes == [
                     (0x1110, [3]), (0x1187, encode_passive_setpoints(150, 100, 250))]
                 assert "150" in page.locator("#control-gdes-verified").inner_text()
+                _open_control_details(page)
                 assert "differs" in page.locator("#control-restoration-state").inner_text()
                 # Technical timing is moved into the Diagnostics utility.
                 open_drawer(page, "diagnostics")
@@ -703,6 +717,7 @@ def test_integrated_control_reactive_q_prepared_rows_and_restore(tmp_path):
                 assert page.locator(".ac-section").is_visible()
                 assert page.locator("#pv-measurements").is_visible()
                 assert page.locator("#battery-measurements").is_visible()
+                _open_control_details(page)
                 assert "differs" in page.locator("#control-restoration-state").inner_text()
                 page.locator("#control-restore-finish").click()
                 page.wait_for_function("""() => /restored and verified/.test(
@@ -920,6 +935,7 @@ def test_integrated_control_original_proportions_policy_and_fine_adjustment(tmp_
                 assert page.locator(".control-state-strip").count() == 1
                 assert page.locator(".control-state-cell").count() == 0
                 assert page.locator(".control-state-item").count() == 5
+                _open_control_details(page)
                 for state_id in ("control-authorization-state", "control-session-state",
                                  "control-readiness-state", "control-command-state",
                                  "control-restoration-state"):
@@ -1239,6 +1255,7 @@ def test_browser_disconnect_and_expired_grant_restore_finish_workflow(tmp_path):
                     if message.type == "error" else None)
             try:
                 _open_control_workspace(page, service)
+                _open_control_details(page)
                 assert "differs" in page.locator("#control-restoration-state").inner_text()
                 assert page.locator("#control-restoration-state").get_attribute(
                     "data-actionable") == "true"
@@ -1501,6 +1518,7 @@ def test_simplified_authorization_minute_session_expiry_warning_and_no_write_bef
                 ).total_seconds()
                 assert validity == 11700.0
                 assert service["fake_client"].writes == []
+                _open_control_details(page)
                 state_text = page.locator("#control-state-strip").inner_text()
                 assert "3 h" in state_text
                 assert "10800 s" not in state_text and "11700 s" not in state_text

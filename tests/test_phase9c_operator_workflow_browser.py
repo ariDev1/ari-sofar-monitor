@@ -12,7 +12,7 @@ from types import SimpleNamespace as NS
 import pytest
 
 from test_interactive_control_browser import (
-    _authorize_ui, _open_control_workspace, _select_mode,
+    _authorize_ui, _open_control_details, _open_control_workspace, _select_mode,
     _start_control_service,
 )
 
@@ -636,18 +636,16 @@ def test_inverter_control_explicit_ems_takeover_and_return_workflow(
             try:
                 _open_control_workspace(page, service)
                 page.wait_for_function(
-                    "() => document.getElementById('control-operator-bar')"
-                    "?.dataset.operatorState === 'manual_handover_required'",
-                    timeout=10000)
-                assert page.locator("#control-status-badge").text_content().strip() == (
-                    "EMS takeover required")
-                assert "Manual Control" in page.locator(
-                    "#control-operator-state-detail").inner_text()
-                workflow = page.locator("#control-ems-workflow")
-                assert workflow.is_visible()
-                takeover = page.locator("#control-ems-takeover")
+                    "() => document.getElementById('unified-ownership')"
+                    "?.dataset.ownership === 'automatic'", timeout=15000)
+                assert "Automatic EMS regulation" in page.locator(
+                    "#unified-ownership").inner_text()
+                takeover = page.locator("#ems-manual-control-open")
                 assert takeover.is_visible() and takeover.is_enabled()
-                assert page.locator("#control-ems-return").is_hidden()
+                assert takeover.inner_text().strip() == "Take manual control"
+                assert page.locator("#control-ems-return").count() == 0
+                if not page.locator("#control-authorize-open").is_visible():
+                    _open_control_details(page)
                 page.locator("#control-authorize-open").click()
                 page.locator("#control-auth-modal").wait_for(
                     state="visible", timeout=5000)
@@ -659,13 +657,11 @@ def test_inverter_control_explicit_ems_takeover_and_return_workflow(
                 page.once("dialog", lambda dialog: dialog.accept())
                 takeover.click()
                 page.wait_for_function(
-                    "() => document.getElementById('control-operator-bar')"
-                    "?.dataset.operatorState === 'locked'", timeout=15000)
-                assert page.locator("#control-status-badge").text_content().strip() == (
-                    "Locked")
+                    "() => document.getElementById('unified-ownership')"
+                    "?.dataset.ownership === 'manual'", timeout=15000)
                 assert fake_proxy.execution.state == "manual_ownership"
                 assert fake_proxy.execution.calls[0][0] == "manual-control"
-                assert page.locator("#control-ems-takeover").is_hidden()
+                assert page.locator("#ems-manual-control-open").is_hidden()
                 return_button = page.locator("#control-ems-return")
                 assert return_button.is_visible() and return_button.is_enabled()
 
@@ -690,12 +686,11 @@ def test_inverter_control_explicit_ems_takeover_and_return_workflow(
                 page.once("dialog", lambda dialog: dialog.accept())
                 page.locator("#control-ems-return").click()
                 page.wait_for_function(
-                    "() => document.getElementById('control-operator-bar')"
-                    "?.dataset.operatorState === 'manual_handover_required'",
-                    timeout=15000)
+                    "() => document.getElementById('unified-ownership')"
+                    "?.dataset.ownership === 'automatic'", timeout=15000)
                 assert fake_proxy.execution.state == "active_regulation"
                 assert fake_proxy.execution.calls[-1][0] == "start"
-                assert page.locator("#control-ems-takeover").is_visible()
+                assert page.locator("#ems-manual-control-open").is_visible()
                 assert not errors, errors
             finally:
                 page.close()
@@ -782,6 +777,9 @@ def test_ems_panel_save_pending_reference_and_explicit_activation(tmp_path):
                 page.locator("#control-open").click()
                 page.locator("#inverter-control-panel").wait_for(
                     state="visible", timeout=10000)
+                page.locator("#control-details-diagnostics > summary").click()
+                page.locator("#ems-execution-budget").wait_for(
+                    state="visible", timeout=10000)
                 budget_text = page.locator("#ems-execution-budget").inner_text()
                 assert "7/8" in budget_text
                 assert "headroom 0" in budget_text
@@ -790,8 +788,11 @@ def test_ems_panel_save_pending_reference_and_explicit_activation(tmp_path):
                 assert "auth valid" in budget_text
                 assert page.locator("#ems-activate-reference").count() == 0
 
+                page.locator("#unified-profile-edit-toggle").click()
+                page.wait_for_timeout(150)
                 editor = page.locator(
                     "details[data-section='editor']")
+                editor.wait_for(state="visible", timeout=5000)
                 editor.locator("summary").click()
                 page.locator("#ems-config-form input[name='blo_w']").fill("150")
                 page.locator("#ems-config-form input[name='bup_w']").fill("350")
@@ -799,7 +800,7 @@ def test_ems_panel_save_pending_reference_and_explicit_activation(tmp_path):
                     "#ems-config-form button[type='submit']").click()
                 page.wait_for_function(
                     "() => /Stored reference saved and verified/.test("
-                    "document.getElementById('ems-controller-body')"
+                    "document.getElementById('control-body')"
                     "?.textContent || '')", timeout=15000)
                 pending = page.locator("#ems-reference-status")
                 pending.wait_for(state="visible", timeout=10000)
@@ -814,7 +815,7 @@ def test_ems_panel_save_pending_reference_and_explicit_activation(tmp_path):
                 page.once("dialog", lambda dialog: dialog.accept())
                 activate.click()
                 page.wait_for_function(
-                    "() => document.getElementById('ems-controller-body')"
+                    "() => document.getElementById('control-body')"
                     "?.textContent?.includes('Active applied reference matches "
                     "the stored desired reference')", timeout=15000)
                 assert fake_proxy.execution.calls[-1][0] == (

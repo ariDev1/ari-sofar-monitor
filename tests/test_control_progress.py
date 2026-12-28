@@ -10,8 +10,8 @@ from ari_sofar.control.system_log import _load_audit_events
 from ari_sofar.web.keys import RUNTIME
 from test_unbalanced_support_physical import _make_physical_service
 from test_interactive_control_browser import (
-    _apply_control, _authorize_ui, _open_control_workspace, _select_mode,
-    _start_control_service,
+    _apply_control, _authorize_ui, _open_control_details, _open_control_workspace,
+    _select_mode, _start_control_service,
 )
 
 
@@ -110,6 +110,7 @@ def test_progress_stays_live_during_blocked_frame_query(tmp_path, monkeypatch):
             page = browser.new_page(viewport={"width": 960, "height": 1024})
             _open_control_workspace(page, service)
             _authorize_ui(page)
+            _open_control_details(page)
             assert "remaining" in page.locator("#control-session-state").inner_text()
             assert page.locator("#compact-console").count() == 0
             posts = []

@@ -108,6 +108,7 @@ def test_legacy_controller_ui_guards_stored_edits_and_warns(tmp_path):
                 page.locator("#control-open").click()
                 page.locator("#inverter-control-panel").wait_for(
                     state="visible", timeout=10000)
+                page.locator("#control-details-diagnostics > summary").click()
                 warning = page.locator("#ems-legacy-compatibility-warning")
                 warning.wait_for(state="visible", timeout=10000)
                 assert "active-profile/pending-reference" in warning.inner_text()
