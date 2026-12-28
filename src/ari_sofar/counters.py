@@ -87,10 +87,14 @@ def _parse(value):
     if value is None:
         return None
     if isinstance(value, datetime):
-        return value
-    if isinstance(value, (int, float)):
+        parsed = value
+    elif isinstance(value, (int, float)):
         return None
-    return datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    else:
+        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
 
 
 def compare_counter_endpoints(*, earlier_snapshot, later_snapshot, first, last):

@@ -10,7 +10,9 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
+import contextlib
 import hashlib
+import hmac
 import json
 import logging
 import math
@@ -8833,16 +8835,28 @@ class InteractiveControlManager:
         temp = capture_path.with_name(
             capture_path.name + f".tmp-{uuid.uuid4().hex}")
         try:
+            from ari_sofar.command.recovery import _digest, load_capture
+            try:
+                mode = capture_path.stat().st_mode
+            except OSError as exc:
+                raise ValueError(f"recovery capture stat failed: {exc}") from exc
+            if mode & 0o077:
+                raise ValueError("recovery capture permissions must be owner-only")
+            try:
+                load_capture(capture_path)
+            except Exception as exc:
+                raise ValueError(
+                    f"recovery capture validation failed: {exc}") from exc
             data = json.loads(capture_path.read_text(encoding="utf-8"))
             if not isinstance(data, dict):
                 raise ValueError("recovery capture must be a JSON object")
             digest = data.pop("capture_sha256", None)
             if not isinstance(digest, str) or not digest:
                 raise ValueError("recovery capture digest is missing")
+            if not hmac.compare_digest(digest, _digest(data)):
+                raise ValueError("recovery capture digest mismatch")
             data[field] = True
-            data["capture_sha256"] = hashlib.sha256(
-                json.dumps(data, sort_keys=True, separators=(",", ":"))
-                .encode("utf-8")).hexdigest()
+            data["capture_sha256"] = _digest(data)
             fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
                 json.dump(data, handle, sort_keys=True, indent=2)
@@ -9340,6 +9354,10 @@ class InteractiveControlManager:
                         COMMAND_EXECUTION_CLASSIFICATION,
                 })
         except BaseException as exc:
+            release_gate_callback = dispatch_tracker.get("release_gate")
+            if callable(release_gate_callback):
+                with contextlib.suppress(Exception):
+                    release_gate_callback()
             self._finish_physical_dispatch(dispatch_tracker.get("token"),
                                            error=exc)
             raise
@@ -10733,6 +10751,8 @@ class InteractiveControlManager:
                 finally:
                     channel_lock_released = True
 
+        if isinstance(dispatch_tracker, dict):
+            dispatch_tracker["release_gate"] = release_gate
         try:
             if self.is_shutting_down():
                 release_gate()

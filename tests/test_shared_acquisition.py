@@ -1596,3 +1596,29 @@ def test_viewer_local_history_route_retrieves_omarchy_history(tmp_path):
     finally:
         api.stop()
         owner.close()
+
+
+def test_local_owner_cycle_yields_when_manual_lease_races_after_read(
+        tmp_path, monkeypatch):
+    clock = FakeClock()
+    transport = FakeReadTransport()
+    owner, _ = _owner(tmp_path, transport, clock)
+    owner.run_cycle()
+    calls_before = len(transport.calls)
+    original_state = owner.ownership.ensure_local_state
+    external = AcquisitionOwnership(
+        owner.ownership.path, wall_clock=clock.wall)
+
+    def raced_state(*args, **kwargs):
+        lease, allowed, signature = original_state(*args, **kwargs)
+        external.acquire(MANUAL_CONTROL, "operator", ttl_s=30.0,
+                         reason="synthetic concurrent handover")
+        return lease, allowed, signature
+
+    monkeypatch.setattr(owner.ownership, "ensure_local_state", raced_state)
+    clock.advance(1.0)
+    snapshot = owner.run_cycle()
+    assert snapshot["paused_for_ownership"] is True
+    assert snapshot["communication_outcome"] == "paused_for_ownership"
+    assert len(transport.calls) == calls_before
+    owner.close()

@@ -991,6 +991,14 @@ def prepare_authorization(capture, *, template_path, authorization_path,
                 f"Gateway template {key} does not match captured device")
     template = {key: value for key, value in template.items()
                 if key not in ("device_id", "firmware", "protocol_version")}
+    verified_for_budget = capture.get("current_verified_values") or original
+    schedule_changed_for_budget = any(
+        verified_for_budget.get(field) != original.get(field)
+        for field in schedule_fields)
+    temporary_passive_for_budget = bool(
+        schedule_changed_for_budget and
+        verified_for_budget.get("energy_storage_mode") != 3 and
+        original.get("energy_storage_mode") != 3)
     now = datetime.now(timezone.utc)
     auth = {
         **template, "authorization_id": "restoration-" + uuid.uuid4().hex,
@@ -1007,7 +1015,8 @@ def prepare_authorization(capture, *, template_path, authorization_path,
                          (1 if feed_in is not None else 0) +
                          (1 if peak is not None else 0) +
                          (1 if remote_on_off is not None else 0) +
-                         (1 if unbalanced is not None else 0)),
+                         (1 if unbalanced is not None else 0) +
+                         (1 if temporary_passive_for_budget else 0)),
         "max_session_duration_s": 600,
         "operator_on_site": True, "independent_shutdown_ready": True,
         "explicit_write_authorization": True, "function_code": 16,
@@ -1149,6 +1158,13 @@ def production_preflight(base, *, config_path, ems_config_path,
                 queries=queries, catalogues={device.id: catalogue})
             frame = OwnerFrame(runtime, device, partial=True).frame_for_device(
                 device, now=iso_now(), validation_options=options)
+            owner_session = (
+                frame.metadata.get("owner_session")
+                if isinstance(getattr(frame, "metadata", None), Mapping)
+                else None)
+            if isinstance(owner_session, str) and owner_session.strip():
+                capture["_recovery_preflight_gateway_session_id"] = \
+                    owner_session.strip()
             evidence = overlay(
                 read_persisted_control_evidence(queries.path, device.id),
                 frame)
@@ -1435,10 +1451,12 @@ def recover(capture, *, base, authorization_path, audit_path, journal_path,
     else:
         verified_schedule = encode_passive_setpoints(
             verified["gdes_w"], verified["blo_w"], verified["bup_w"])
+    schedule_changed = verified_schedule != expected_schedule
+    original_mode = exact["energy_storage_mode"]
+    verified_mode = verified["energy_storage_mode"]
     schedule_step = (0x1187, schedule_width, verified_schedule,
                      expected_schedule)
-    mode_step = (0x1110, 1, [verified["energy_storage_mode"]],
-                 [exact["energy_storage_mode"]])
+    mode_step = (0x1110, 1, [verified_mode], [original_mode])
     if restoring_from_remote_stop:
         # Power-on restoration from an operational stop must not require
         # unchanged schedule/mode preflights that assume grid-connected state 2.
@@ -1461,7 +1479,21 @@ def recover(capture, *, base, authorization_path, audit_path, journal_path,
                     ("operating_mode", 0x1110, 1,
                      [int(exact["energy_storage_mode"])]))
     else:
-        steps.extend([schedule_step, mode_step])
+        if schedule_changed and verified_mode != 3:
+            if original_mode == 3:
+                # Restore Passive first; it is also the schedule prerequisite.
+                steps.append((0x1110, 1, [verified_mode], [3]))
+                steps.append(schedule_step)
+                steps.append(mode_step)
+            else:
+                # Schedule writes require Passive mode. Insert an explicit
+                # temporary Passive transition before restoring the schedule
+                # and the captured original Self-use/other mode.
+                steps.append((0x1110, 1, [verified_mode], [3]))
+                steps.append(schedule_step)
+                steps.append((0x1110, 1, [3], [original_mode]))
+        else:
+            steps.extend([schedule_step, mode_step])
     if peak_step is not None:
         # Ordered after mode restoration by design.
         steps.append(peak_step)
@@ -1584,6 +1616,40 @@ def recover(capture, *, base, authorization_path, audit_path, journal_path,
     return True
 
 
+def _load_current_recovery_authorization(
+        authorization_path, auth,
+        capture: Mapping[str, Any]):
+    """Reload and validate the restoration grant immediately before use."""
+    current_auth = load_physical_command_authorization(authorization_path)
+    if current_auth is None:
+        raise RecoveryRefused(
+            "Restoration grant was removed, changed, or revoked")
+    now = datetime.now(timezone.utc)
+    try:
+        issued = datetime.fromisoformat(current_auth.issued_at)
+        expires = datetime.fromisoformat(current_auth.expires_at)
+        if issued.tzinfo is None:
+            issued = issued.replace(tzinfo=timezone.utc)
+        if expires.tzinfo is None:
+            expires = expires.replace(tzinfo=timezone.utc)
+    except (AttributeError, TypeError, ValueError):
+        raise RecoveryRefused(
+            "Restoration grant timestamps are invalid or missing")
+    if (current_auth.authorization_id != auth.authorization_id or
+            current_auth.purpose != "restore_only" or
+            current_auth.recovery_session_id != capture.get("session_id") or
+            current_auth.recovery_snapshot_sha256 !=
+            capture.get("snapshot_integrity_sha256") or
+            current_auth.recovery_original != auth.recovery_original or
+            now >= expires.astimezone(timezone.utc) or
+            (now - issued.astimezone(timezone.utc)).total_seconds() >
+            current_auth.max_session_duration_s):
+        raise RecoveryRefused(
+            "Restoration grant expired, changed, revoked, or exceeded its "
+            "own duration")
+    return current_auth
+
+
 def _recover_steps(capture, *, base, audit_path, authorization_path, auth,
                    client, steps, expected_schedule, verified,
                    preflight_check, journal_events,
@@ -1591,16 +1657,15 @@ def _recover_steps(capture, *, base, audit_path, authorization_path, auth,
                    local_ownership_owner_id=None,
                    local_ownership_ttl_s=None):
     post_verify_steps = post_verify_steps or {}
+    schedule_restored = not any(
+        address == 0x1187 and list(target) == list(expected_schedule) and
+        list(expected_before) != list(expected_schedule)
+        for address, _width, expected_before, target in steps)
     for step_index, (address, width, expected_before, target) in enumerate(steps):
-        current_auth = load_physical_command_authorization(authorization_path)
-        if (current_auth is None or
-                current_auth.authorization_id != auth.authorization_id or
-                (datetime.now(timezone.utc) -
-                 datetime.fromisoformat(auth.issued_at)).total_seconds() >
-                auth.max_session_duration_s):
-            raise RecoveryRefused("Restoration grant expired, changed, or exceeded its own duration")
+        current_auth = _load_current_recovery_authorization(
+            authorization_path, auth, capture)
         _live_session(base, capture)
-        preflight_check(address, capture, auth)
+        preflight_check(address, capture, current_auth)
         paused = False
         local_acquired = False
         try:
@@ -1630,7 +1695,14 @@ def _recover_steps(capture, *, base, audit_path, authorization_path, auth,
                     "address": address,
                     "mode": "manual_control",
                     "at": datetime.now(timezone.utc).isoformat()})
+            current_auth = _load_current_recovery_authorization(
+                authorization_path, auth, capture)
+            _live_session(base, capture)
             before = client.readback(register_address=address, register_width=width)
+            owner_session = capture.get("_recovery_preflight_gateway_session_id")
+            if owner_session and before.get("gateway_session_id") != owner_session:
+                raise RecoveryRefused(
+                    "Gateway session changed since preflight; refusing write")
             raw = before["raw_words"]
             if raw != expected_before and raw != target:
                 raise RecoveryRefused(
@@ -1639,6 +1711,8 @@ def _recover_steps(capture, *, base, audit_path, authorization_path, auth,
                     verified["energy_storage_mode"] != 3:
                 raise RecoveryRefused("Schedule restoration requires verified Passive mode")
             if raw != target:
+                current_auth = _load_current_recovery_authorization(
+                    authorization_path, auth, capture)
                 _journal(journal_events, {"event": "write_prepared",
                                           "address": address, "target": target,
                                           "at": datetime.now(timezone.utc).isoformat()})
@@ -1721,12 +1795,16 @@ def _recover_steps(capture, *, base, audit_path, authorization_path, auth,
             after = client.readback(register_address=address, register_width=width)
             if after["raw_words"] != target:
                 raise RecoveryRefused(f"0x{address:04X} final readback differs")
+            if address == 0x1187 and list(target) == list(expected_schedule):
+                schedule_restored = True
             if address == 0x1110:
-                schedule_after_mode = client.readback(
-                    register_address=0x1187,
-                    register_width=len(expected_schedule))
-                if schedule_after_mode["raw_words"] != expected_schedule:
-                    raise RecoveryRefused("Schedule changed after Self-use transition")
+                if schedule_restored:
+                    schedule_after_mode = client.readback(
+                        register_address=0x1187,
+                        register_width=len(expected_schedule))
+                    if schedule_after_mode["raw_words"] != expected_schedule:
+                        raise RecoveryRefused(
+                            "Schedule changed after Self-use transition")
                 mode_observed_at = datetime.now(timezone.utc).isoformat()
                 mode_value = int(target[0])
                 verified["energy_storage_mode"] = mode_value

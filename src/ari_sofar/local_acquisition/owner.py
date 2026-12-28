@@ -518,15 +518,20 @@ class LocalAcquisitionOwner:
         return None
 
     def _resolved_gateway_session(self, sequence: int) -> str | None:
+        current = self._gateway_session()
         if sequence == self.sequence and \
                 self._cycle_gateway_session_sequence == sequence:
             session = self._cycle_gateway_session
-            if session is None:
-                session = self._gateway_session()
-                if session is not None:
-                    self._cycle_gateway_session = session
-            return session
-        return self._gateway_session()
+            if current is not None and (
+                    session is None or current != session):
+                # Reconnect/session change during or after the cycle: never
+                # keep attributing blocks/on-demand reads to the old session.
+                self._cycle_gateway_session = current
+                return current
+            if session is not None:
+                return session
+            return current
+        return current
 
     def _provenance(self, *, sequence: int | None = None) -> dict[str, Any]:
         seq = self.sequence if sequence is None else int(sequence)
@@ -1810,6 +1815,24 @@ class LocalAcquisitionOwner:
         error = latest.get("error")
         error_category = latest.get("error_category")
         withheld_raw_words = latest.get("withheld_raw_words")
+        if outcome == "success" and \
+                spec.name in ("pcu_state_temperature", "pcu_electrical"):
+            selector_check = internal.get("selector_check")
+            if not isinstance(selector_check, Mapping) or \
+                    selector_check.get("consistent") is not True or \
+                    selector_check.get("attribution") != "verified":
+                withheld_raw_words = latest.get("raw_words")
+                reason = (
+                    selector_check.get("withheld_reason")
+                    if isinstance(selector_check, Mapping) else None)
+                outcome = "attribution_withheld"
+                error = ("Selected-module attribution withheld: " +
+                         str(reason or "selector attribution unavailable"))
+                error_category = (
+                    "selector_inconsistent"
+                    if not isinstance(selector_check, Mapping) or
+                    selector_check.get("consistent") is not True
+                    else "selector_identity_issue")
         if outcome == "success":
             if gate["gated"] and not gate["allowed"]:
                 # Mask changed/expired/unsupported since the last read: never
@@ -1825,7 +1848,10 @@ class LocalAcquisitionOwner:
                 outcome = "stale"
                 error_category = error_category or "stale"
         elif outcome == "attribution_withheld":
-            withheld_raw_words = latest.get("withheld_raw_words")
+            withheld_raw_words = (
+                withheld_raw_words
+                if isinstance(withheld_raw_words, list)
+                else latest.get("withheld_raw_words"))
         if gate["gated"] and not gate["allowed"] and outcome != "attribution_withheld":
             # Explicit capability skip outcome is authoritative for the public
             # block even when the stored latest entry was a skip recorded
@@ -1927,33 +1953,39 @@ class LocalAcquisitionOwner:
         return (int(stat.st_mtime_ns), int(stat.st_size), int(stat.st_ino))
 
     def _set_ownership_cache(self, status: Mapping[str, Any],
-                             allowed: bool) -> None:
+                             allowed: bool, *,
+                             file_signature: tuple[int, int, int] | None = None
+                             ) -> None:
         with self._ownership_cache_lock:
             self._ownership_cache_status = self._copy_ownership_status(status)
             self._ownership_cache_allowed = bool(allowed)
             self._ownership_cache_valid = True
             self._ownership_cache_generation = \
                 self.ownership.mutation_generation
-            self._ownership_cache_file_signature = \
-                self._ownership_file_signature()
+            self._ownership_cache_file_signature = (
+                file_signature if file_signature is not None
+                else self._ownership_file_signature())
 
-    def _set_ownership_cache_from_lease(self, lease: Mapping[str, Any] | None,
-                                        allowed: bool) -> None:
+    def _set_ownership_cache_from_lease(
+            self, lease: Mapping[str, Any] | None, allowed: bool, *,
+            file_signature: tuple[int, int, int] | None = None) -> None:
         status = self.ownership.status_for_lease(
-            dict(lease) if isinstance(lease, Mapping) else None)
-        self._set_ownership_cache(status, allowed)
+            dict(lease) if isinstance(lease, Mapping) else None,
+            expected_owner_id=self.config.owner_id)
+        self._set_ownership_cache(
+            status, allowed, file_signature=file_signature)
 
     def _refresh_ownership_cache(self) -> tuple[dict[str, Any], bool]:
         with self._ownership_cache_lock:
-            status = self.ownership.status()
+            status, signature = self.ownership.current_with_signature(
+                expected_owner_id=self.config.owner_id)
             allowed = self._ownership_allowed_from_status(status)
             self._ownership_cache_status = self._copy_ownership_status(status)
             self._ownership_cache_allowed = allowed
             self._ownership_cache_valid = True
             self._ownership_cache_generation = \
                 self.ownership.mutation_generation
-            self._ownership_cache_file_signature = \
-                self._ownership_file_signature()
+            self._ownership_cache_file_signature = signature
             return status, allowed
 
     def _ownership_cache_current(self) -> bool:
@@ -2353,12 +2385,15 @@ class LocalAcquisitionOwner:
                 self._invalidate_pcu_selected_identity(
                     "gateway_session_changed_reverify_required",
                     sequence, now_mono)
-        lease, allowed = self.ownership.ensure_local(
+        lease, allowed, lease_signature = self.ownership.ensure_local_state(
             self.config.owner_id, ttl_s=self.config.ownership_ttl_s)
         # Validate ownership once per cycle (including conflict checks); the
         # per-block loop uses this cached decision and is invalidated
-        # immediately by explicit ownership handover methods.
-        self._set_ownership_cache_from_lease(lease, allowed)
+        # immediately by explicit ownership handover methods. The file
+        # signature was captured under the same file lock as the lease read,
+        # so a concurrent handover cannot be associated with the stale lease.
+        self._set_ownership_cache_from_lease(
+            lease, allowed, file_signature=lease_signature)
         if not allowed:
             if not self._paused_for_ownership:
                 self._emit("ownership_yielded", "warning", {
@@ -2732,6 +2767,10 @@ class LocalAcquisitionOwner:
                     "restoration_path_remains_runnable": True,
                 })
             else:
+                try:
+                    exc.selector_pre_transmission_refusal = True
+                except Exception:
+                    pass
                 scheduler.mark_blocked(
                     f"selector_journal_prepare_failed:{type(exc).__name__}: {exc}")
                 error = exc
@@ -3414,14 +3453,15 @@ class LocalAcquisitionOwner:
         Uses the existing owner transport and communication lock; no write,
         second poller or competing client is created.
         """
-        if not self.ownership.allows_local_acquisition(self.config.owner_id):
-            at = _utc(self.wall_clock)
-            return BlockResult(
-                name, int(address), int(quantity), at, at, 0.0, None,
-                "communication_error",
-                "local acquisition yielded to another ownership lease",
-                error_category="ownership_paused")
         with self._condition:
+            if not self.ownership.allows_local_acquisition(
+                    self.config.owner_id):
+                at = _utc(self.wall_clock)
+                return BlockResult(
+                    name, int(address), int(quantity), at, at, 0.0, None,
+                    "communication_error",
+                    "local acquisition yielded to another ownership lease",
+                    error_category="ownership_paused")
             previous_busy = self._gateway_busy
             self._gateway_busy = True
         try:
@@ -3728,8 +3768,13 @@ class LocalAcquisitionOwner:
         # Immediately reflect the new lease in the cycle/reader ownership
         # cache so an in-flight cycle yields at its next block boundary and
         # snapshots report the handover without waiting for another cycle.
-        self._set_ownership_cache_from_lease(
-            lease, allowed=(mode == AUTONOMOUS_CONTROL))
+        # Re-read status/signature atomically in case another process raced
+        # the write; never cache a stale lease decision.
+        status, signature = self.ownership.current_with_signature(
+            expected_owner_id=self.config.owner_id)
+        self._set_ownership_cache(
+            status, self._ownership_allowed_from_status(status),
+            file_signature=signature)
         if mode != AUTONOMOUS_CONTROL:
             deadline = time.monotonic() + max(0.1, float(wait_timeout_s))
             with self._condition:
@@ -3742,14 +3787,18 @@ class LocalAcquisitionOwner:
                                     MANUAL_CONTROL, AUTONOMOUS_CONTROL,
                                     DIAGNOSTICS_RESERVED) and \
                                 previous.get("mode") != mode:
-                            restored = self.ownership.acquire(
+                            self.ownership.acquire(
                                 previous["mode"], owner_id,
                                 ttl_s=float(previous.get("ttl_s", ttl_s)),
                                 reason="restore ownership after failed pause")
-                            self._set_ownership_cache_from_lease(
-                                restored,
-                                allowed=(previous.get("mode") ==
-                                         AUTONOMOUS_CONTROL))
+                            restored_status, restored_signature = \
+                                self.ownership.current_with_signature(
+                                    expected_owner_id=self.config.owner_id)
+                            self._set_ownership_cache(
+                                restored_status,
+                                self._ownership_allowed_from_status(
+                                    restored_status),
+                                file_signature=restored_signature)
                         else:
                             self.ownership.release(owner_id, mode)
                             self._refresh_ownership_cache()
@@ -3793,14 +3842,16 @@ class LocalAcquisitionOwner:
                 "reason": reason, "write_authority": False,
                 "local_acquisition_continues": mode == AUTONOMOUS_CONTROL,
             })
-        status = self.ownership.status()
+        status, status_signature = self.ownership.current_with_signature(
+            expected_owner_id=self.config.owner_id)
         self._set_ownership_cache(
-            status, allowed=self._ownership_allowed_from_status(status))
+            status, allowed=self._ownership_allowed_from_status(status),
+            file_signature=status_signature)
         status["handover"] = {
             "mode": mode, "owner_id": owner_id,
             "local_acquisition_yielded": mode != AUTONOMOUS_CONTROL,
             "local_acquisition_continues": mode == AUTONOMOUS_CONTROL,
-            "lease": lease,
+            "lease": status.get("lease"),
         }
         return status
 
@@ -3814,9 +3865,11 @@ class LocalAcquisitionOwner:
         self._emit("ownership_released_for_control", "info", {
             "owner_id": owner_id, "mode": mode, "released": bool(released),
         })
-        status = self.ownership.status()
+        status, status_signature = self.ownership.current_with_signature(
+            expected_owner_id=self.config.owner_id)
         self._set_ownership_cache(
-            status, allowed=self._ownership_allowed_from_status(status))
+            status, allowed=self._ownership_allowed_from_status(status),
+            file_signature=status_signature)
         status["released"] = bool(released)
         return status
 
@@ -4207,7 +4260,6 @@ class LocalAcquisitionOwner:
                     "service_closed", can_restore=False)
                 self._finish_pcu_investigation_if_done()
             self._fail_pending("service_closed", "local acquisition owner is closing")
-            self._persist()
             self._emit("local_acquisition_stopped", "info", {
                 "sequence": self.sequence,
                 "cycle_count": self.cycle_count,
@@ -4221,6 +4273,10 @@ class LocalAcquisitionOwner:
                     self.runtime.close()
                 except Exception:
                     pass
+            # Persist the final state only after the runtime writer has drained
+            # older queued owner_state documents, so close cannot be overwritten
+            # by a stale async persistence task.
+            self._persist()
             if self.recorder is not None:
                 try:
                     self.recorder.close()

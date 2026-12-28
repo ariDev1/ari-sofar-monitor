@@ -47,20 +47,18 @@ def _session_lock_path(path: str | Path, session_id: str) -> Path:
     return _session_lock_dir(path) / f"{digest}.lock"
 
 
-def register_active_session(path: str | Path, session_id: str) -> None:
+def register_active_session(path: str | Path, session_id: str) -> bool:
     """Claim cross-process ownership of one active session.
 
-    A process-local set alone is insufficient because independent CLI replay
-    or maintenance processes open the same EMS database.  The per-session
-    advisory lock is released automatically by the OS if the owning process
-    crashes, so absence from another process's local registry is never treated
-    as abandonment while the lock is held.
+    Returns True only when this call acquired a new lock; a duplicate
+    same-process registration returns False without changing ownership so a
+    failed duplicate begin_session() cannot unregister the live session.
     """
     key = _store_key(path)
     sid = str(session_id)
     with _ACTIVE_SESSION_LOCK:
         if sid in _ACTIVE_SESSION_IDS.get(key, ()):
-            return
+            return False
         lock_dir = _session_lock_dir(path)
         lock_dir.mkdir(parents=True, exist_ok=True)
         lock_path = _session_lock_path(path, sid)
@@ -73,6 +71,7 @@ def register_active_session(path: str | Path, session_id: str) -> None:
                 f"EMS session {sid!r} is already owned by another process") from exc
         _ACTIVE_SESSION_IDS.setdefault(key, set()).add(sid)
         _ACTIVE_SESSION_HANDLES[(key, sid)] = (handle, lock_path)
+        return True
 
 
 def unregister_active_session(path: str | Path, session_id: str) -> None:
@@ -364,9 +363,10 @@ class EmsResearchStore:
         try:
             if claim_ownership:
                 # Acquire the cross-process ownership lock before the
-                # in_progress row becomes visible to another process.
-                register_active_session(self.path, session_id)
-                registered = True
+                # in_progress row becomes visible to another process. A
+                # duplicate registration reports False and must not be
+                # released by this failed attempt.
+                registered = register_active_session(self.path, session_id)
             try:
                 self.db.execute(
                     """INSERT INTO ems_sessions(session_id,kind,mode,started_at,status,

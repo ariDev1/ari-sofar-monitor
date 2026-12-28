@@ -171,10 +171,23 @@ class ControlAuditStore:
             electrical_after_json TEXT,
             restoration_outcome_json TEXT,
             physical_transmission INTEGER NOT NULL CHECK(physical_transmission IN (0,1)),
-            execution_classification TEXT NOT NULL);
+            execution_classification TEXT NOT NULL,
+            chain_hash TEXT);
           CREATE INDEX IF NOT EXISTS physical_commands_session
             ON physical_commands(session_id, command_audit_id);
+          CREATE TABLE IF NOT EXISTS physical_command_chain_heads(
+            session_id TEXT PRIMARY KEY
+              REFERENCES control_sessions(session_id) ON DELETE CASCADE,
+            row_count INTEGER NOT NULL,
+            head_hash TEXT NOT NULL);
         """)
+        columns = {
+            row[1] for row in self.db.execute(
+                "PRAGMA table_info(physical_commands)")}
+        if "chain_hash" not in columns:
+            self.db.execute(
+                "ALTER TABLE physical_commands ADD COLUMN chain_hash TEXT")
+        self._backfill_physical_command_chains()
         row = self.db.execute(
             "SELECT version FROM control_audit_schema_info LIMIT 1").fetchone()
         if row is None:
@@ -377,6 +390,80 @@ class ControlAuditStore:
             "entry_hash": row[5],
         } for row in rows]
 
+    _PHYSICAL_COMMAND_COLUMNS = (
+        "command_audit_id", "session_id", "recorded_at", "command_id",
+        "command_type", "device_id", "firmware", "payload_json",
+        "validation_result_json", "transmission_result_json", "readback_json",
+        "electrical_before_json", "electrical_after_json",
+        "restoration_outcome_json", "physical_transmission",
+        "execution_classification",
+    )
+
+    @staticmethod
+    def _physical_command_chain_hash(previous: str,
+                                     row: Mapping[str, Any]) -> str:
+        body = {key: row.get(key) for key in
+                ControlAuditStore._PHYSICAL_COMMAND_COLUMNS}
+        return _hash_entry(previous, body)
+
+    def _physical_command_row(self, command_audit_id: int) -> dict[str, Any]:
+        columns = ", ".join(self._PHYSICAL_COMMAND_COLUMNS)
+        row = self.db.execute(
+            f"SELECT {columns} FROM physical_commands WHERE command_audit_id=?",
+            (int(command_audit_id),)).fetchone()
+        if row is None:
+            raise ValueError("physical command row disappeared")
+        return dict(zip(self._PHYSICAL_COMMAND_COLUMNS, row))
+
+    def _physical_command_rows(self, session_id: str) -> list[dict[str, Any]]:
+        columns = ", ".join(self._PHYSICAL_COMMAND_COLUMNS)
+        rows = self.db.execute(
+            f"SELECT {columns} FROM physical_commands WHERE session_id=? "
+            "ORDER BY command_audit_id", (session_id,)).fetchall()
+        return [dict(zip(self._PHYSICAL_COMMAND_COLUMNS, row))
+                for row in rows]
+
+    def _update_physical_command_head(self, session_id: str,
+                                      row_count: int, head_hash: str) -> None:
+        self.db.execute(
+            """INSERT INTO physical_command_chain_heads(session_id,row_count,
+                   head_hash) VALUES(?,?,?)
+               ON CONFLICT(session_id) DO UPDATE SET
+                   row_count=excluded.row_count,
+                   head_hash=excluded.head_hash""",
+            (session_id, int(row_count), head_hash))
+
+    def _backfill_physical_command_chains(self) -> None:
+        """Migrate legacy command rows once with a deterministic chain."""
+        sessions = [row[0] for row in self.db.execute(
+            "SELECT DISTINCT session_id FROM physical_commands")]
+        changed = False
+        for session_id in sessions:
+            rows = self.db.execute(
+                f"SELECT {', '.join(self._PHYSICAL_COMMAND_COLUMNS)},chain_hash "
+                "FROM physical_commands WHERE session_id=? "
+                "ORDER BY command_audit_id", (session_id,)).fetchall()
+            hashes = [row[-1] for row in rows]
+            if hashes and all(isinstance(item, str) and item for item in hashes):
+                head = self.db.execute(
+                    "SELECT row_count,head_hash FROM physical_command_chain_heads "
+                    "WHERE session_id=?", (session_id,)).fetchone()
+                if head is not None:
+                    continue
+            previous = "GENESIS"
+            for row in rows:
+                data = dict(zip(self._PHYSICAL_COMMAND_COLUMNS, row[:-1]))
+                previous = self._physical_command_chain_hash(previous, data)
+                self.db.execute(
+                    "UPDATE physical_commands SET chain_hash=? "
+                    "WHERE command_audit_id=?",
+                    (previous, int(data["command_audit_id"])))
+            self._update_physical_command_head(
+                session_id, len(rows), previous)
+            changed = True
+        if changed:
+            self._commit()
+
     def record_physical_command(
         self, session_id: str, *, command: Any,
         validation_result: Mapping[str, Any] | None = None,
@@ -395,25 +482,53 @@ class ControlAuditStore:
         data["execution_classification"] = execution_classification
         data["physical_transmission"] = bool(physical_transmission)
         data = _redact(data)
-        cursor = self.db.execute(
-            """INSERT INTO physical_commands(session_id,recorded_at,command_id,
-               command_type,device_id,firmware,payload_json,validation_result_json,
-               transmission_result_json,readback_json,electrical_before_json,
-               electrical_after_json,restoration_outcome_json,physical_transmission,
-               execution_classification)
-               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-            (session_id, iso_now(), data.get("command_id", str(uuid.uuid4())),
-             data.get("command_type", "unknown"), data.get("device_id", "unknown"),
-             data.get("firmware"), _canonical(data),
-             _canonical(_redact(dict(validation_result or {}))),
-             _canonical(_redact(dict(transmission_result or {}))),
-             _canonical(_redact(dict(readback or {}))),
-             _canonical(_redact(dict(electrical_before or {}))),
-             _canonical(_redact(dict(electrical_after or {}))),
-             _canonical(_redact(dict(restoration_outcome or {}))),
-             1 if physical_transmission else 0, execution_classification))
-        self._commit()
-        return int(cursor.lastrowid)
+        with self._lock:
+            self.db.execute("BEGIN IMMEDIATE")
+            try:
+                previous_row = self.db.execute(
+                    "SELECT chain_hash FROM physical_commands "
+                    "WHERE session_id=? ORDER BY command_audit_id DESC LIMIT 1",
+                    (session_id,)).fetchone()
+                previous = (str(previous_row[0])
+                            if previous_row and previous_row[0]
+                            else "GENESIS")
+                cursor = self.db.execute(
+                    """INSERT INTO physical_commands(session_id,recorded_at,command_id,
+                       command_type,device_id,firmware,payload_json,validation_result_json,
+                       transmission_result_json,readback_json,electrical_before_json,
+                       electrical_after_json,restoration_outcome_json,physical_transmission,
+                       execution_classification)
+                       VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    (session_id, iso_now(),
+                     data.get("command_id", str(uuid.uuid4())),
+                     data.get("command_type", "unknown"),
+                     data.get("device_id", "unknown"),
+                     data.get("firmware"), _canonical(data),
+                     _canonical(_redact(dict(validation_result or {}))),
+                     _canonical(_redact(dict(transmission_result or {}))),
+                     _canonical(_redact(dict(readback or {}))),
+                     _canonical(_redact(dict(electrical_before or {}))),
+                     _canonical(_redact(dict(electrical_after or {}))),
+                     _canonical(_redact(dict(restoration_outcome or {}))),
+                     1 if physical_transmission else 0,
+                     execution_classification))
+                command_audit_id = int(cursor.lastrowid)
+                row = self._physical_command_row(command_audit_id)
+                chain_hash = self._physical_command_chain_hash(previous, row)
+                self.db.execute(
+                    "UPDATE physical_commands SET chain_hash=? "
+                    "WHERE command_audit_id=?",
+                    (chain_hash, command_audit_id))
+                count_row = self.db.execute(
+                    "SELECT COUNT(*) FROM physical_commands WHERE session_id=?",
+                    (session_id,)).fetchone()
+                self._update_physical_command_head(
+                    session_id, int(count_row[0]), chain_hash)
+                self._commit()
+            except BaseException:
+                self.db.rollback()
+                raise
+            return command_audit_id
 
     def physical_commands(self, session_id: str) -> list[dict[str, Any]]:
         rows = self.db.execute(
@@ -462,7 +577,40 @@ class ControlAuditStore:
             if _hash_entry(previous, record) != event["entry_hash"]:
                 return False
             previous = event["entry_hash"]
-        return True
+        return self._verify_physical_command_chain(session_id)
+
+    def _verify_physical_command_chain(self, session_id: str) -> bool:
+        rows = self._physical_command_rows(session_id)
+        try:
+            head = self.db.execute(
+                "SELECT row_count,head_hash FROM physical_command_chain_heads "
+                "WHERE session_id=?", (session_id,)).fetchone()
+        except sqlite3.OperationalError:
+            # Legacy read-only audit database without chain metadata: fail
+            # closed when physical commands exist and could not be verified.
+            return not rows
+        if not rows:
+            return head is None or int(head[0]) == 0
+        if head is None or int(head[0]) != len(rows):
+            return False
+        try:
+            chain_hashes = {
+                int(row["command_audit_id"]): value
+                for row, value in zip(
+                    rows, [item[0] for item in self.db.execute(
+                        "SELECT chain_hash FROM physical_commands WHERE session_id=? "
+                        "ORDER BY command_audit_id", (session_id,))])
+            }
+        except sqlite3.OperationalError:
+            return False
+        previous = "GENESIS"
+        for row in rows:
+            expected = self._physical_command_chain_hash(previous, row)
+            stored = chain_hashes.get(int(row["command_audit_id"]))
+            if not isinstance(stored, str) or stored != expected:
+                return False
+            previous = expected
+        return head[1] == previous
 
     def finish_session(self, session_id: str, *, status: str,
                        finished_at: str | None = None) -> None:

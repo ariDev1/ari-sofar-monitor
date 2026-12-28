@@ -18,7 +18,7 @@ from aiohttp import web
 from .channels import GatewayChannelManager, GatewayChannelManagerClosed
 from .config import GatewayConfig, GatewayConfigurationError
 from .ownership import CommandOwnershipError, CommandOwnershipStore
-from .security import TokenFileError, load_owner_only_token
+from .security import TokenFileError, load_owner_only_token, token_matches
 from .protocol import (
     COMMAND_OWNERSHIP_ACQUIRE_ENDPOINT,
     COMMAND_OWNERSHIP_RELEASE_ENDPOINT,
@@ -205,7 +205,7 @@ def create_gateway_app(config: GatewayConfig, *, token: str | None = None,
         if not isinstance(resolved_command_token, str) or not resolved_command_token:
             raise GatewayConfigurationError(
                 "Gateway command write token must be non-empty")
-        if hmac.compare_digest(resolved_command_token, auth_token):
+        if token_matches(resolved_command_token, auth_token):
             raise GatewayConfigurationError(
                 "Gateway command write token must be distinct from the read token")
         autonomous_file = getattr(
@@ -219,10 +219,10 @@ def create_gateway_app(config: GatewayConfig, *, token: str | None = None,
                     not resolved_autonomous_token:
                 raise GatewayConfigurationError(
                     "Gateway autonomous command token must be non-empty")
-            if hmac.compare_digest(resolved_autonomous_token, auth_token):
+            if token_matches(resolved_autonomous_token, auth_token):
                 raise GatewayConfigurationError(
                     "Gateway autonomous command token must be distinct from the read token")
-            if hmac.compare_digest(resolved_autonomous_token,
+            if token_matches(resolved_autonomous_token,
                                    resolved_command_token):
                 raise GatewayConfigurationError(
                     "Gateway autonomous command token must be distinct from the manual command token")
@@ -244,7 +244,7 @@ def create_gateway_app(config: GatewayConfig, *, token: str | None = None,
                     ("read", auth_token),
                     ("manual command", resolved_command_token),
                     ("autonomous command", resolved_autonomous_token)):
-                if other is not None and hmac.compare_digest(
+                if other is not None and token_matches(
                         resolved_commissioning_token, other):
                     raise GatewayConfigurationError(
                         "Gateway commissioning command token must be distinct "
@@ -269,7 +269,7 @@ def create_gateway_app(config: GatewayConfig, *, token: str | None = None,
                     ("manual command", resolved_command_token),
                     ("autonomous command", resolved_autonomous_token),
                     ("commissioning command", resolved_commissioning_token)):
-                if other is not None and hmac.compare_digest(
+                if other is not None and token_matches(
                         resolved_pcu_telemetry_token, other):
                     raise GatewayConfigurationError(
                         "Gateway PCU telemetry command token must be distinct "
@@ -345,7 +345,7 @@ def create_gateway_app(config: GatewayConfig, *, token: str | None = None,
         header = request.headers.get("Authorization", "")
         scheme, _, supplied = header.partition(" ")
         if scheme.lower() != "bearer" or not supplied or \
-                not hmac.compare_digest(supplied, expected_token):
+                not token_matches(supplied, expected_token):
             _LOGGER.warning("event=%s remote=%s", event, request.remote)
             return failure_response(
                 request_id=None, category="authentication_error",
@@ -371,22 +371,22 @@ def create_gateway_app(config: GatewayConfig, *, token: str | None = None,
                 request_id=None, category="authentication_error",
                 message="Gateway authentication required or invalid")
         matched = None
-        if resolved_command_token and hmac.compare_digest(
+        if resolved_command_token and token_matches(
                 supplied, resolved_command_token):
             matched = "manual_control"
-        if resolved_autonomous_token and hmac.compare_digest(
+        if resolved_autonomous_token and token_matches(
                 supplied, resolved_autonomous_token):
             if matched is not None:
                 matched = None
             else:
                 matched = "autonomous_control"
-        if resolved_commissioning_token and hmac.compare_digest(
+        if resolved_commissioning_token and token_matches(
                 supplied, resolved_commissioning_token):
             if matched is not None:
                 matched = None
             else:
                 matched = "commissioning_control"
-        if resolved_pcu_telemetry_token and hmac.compare_digest(
+        if resolved_pcu_telemetry_token and token_matches(
                 supplied, resolved_pcu_telemetry_token):
             if matched is not None:
                 matched = None
@@ -655,12 +655,14 @@ def create_gateway_app(config: GatewayConfig, *, token: str | None = None,
                 _LOGGER.error(
                     "event=gateway_command_internal_error request_id=%s operation=%s "
                     "error_class=%s", key, operation, type(exc).__name__)
+                is_write = operation == "write"
                 envelope = failure_envelope(
                     request_id=key, gateway_session_id=gateway_session_id,
                     category="gateway_internal_error",
                     message=f"Gateway internal error: {type(exc).__name__}",
-                    physical_transmission=False, serial_transmission=False,
-                    outcome_unknown=False, write_acknowledged=False,
+                    physical_transmission=is_write,
+                    serial_transmission=is_write,
+                    outcome_unknown=is_write, write_acknowledged=False,
                     operation=operation)
                 registry.complete(key, (envelope, 500))
                 return envelope, 500

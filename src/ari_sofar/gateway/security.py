@@ -1,6 +1,7 @@
 """Shared gateway credential-file handling (owner-only token files)."""
 from __future__ import annotations
 
+import hmac
 import os
 from pathlib import Path
 
@@ -44,3 +45,10 @@ def load_owner_only_token(token_file: str | Path) -> str:
     if not token:
         raise TokenFileError("Gateway credential file is empty")
     return token
+
+
+def token_matches(provided: str | None, expected: str | None) -> bool:
+    """Constant-time comparison safe for arbitrary Unicode header values."""
+    if not isinstance(provided, str) or not isinstance(expected, str):
+        return False
+    return hmac.compare_digest(provided.encode("utf-8"), expected.encode("utf-8"))

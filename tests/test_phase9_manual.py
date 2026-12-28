@@ -850,3 +850,113 @@ def test_shared_verify_control_preflight_does_not_wake_viewer_on_demand(
     assert result["all_telemetry_fresh"] is True, result
     assert result["normal_acquisition_resumed"] is True
     assert result["results"], result
+
+
+def test_recovery_capture_flag_update_rejects_corrupted_digest(tmp_path):
+    from ari_sofar.command.physical import build_physical_snapshot_from_readback
+    from ari_sofar.command.recovery import _digest
+    manager = object.__new__(interactive.InteractiveControlManager)
+    db_path = tmp_path / "viewer.sqlite"
+    db_path.write_text("", encoding="utf-8")
+    manager.runtime = NS(queries=NS(path=str(db_path)))
+    captures = tmp_path / "control-recovery-snapshots"
+    captures.mkdir()
+    snapshot = build_physical_snapshot_from_readback({
+        "energy_storage_mode": 0, "timeout_s": 0, "timeout_action": 0,
+        "gdes_w": 0, "blo_w": 0, "bup_w": 0,
+        "raw_words": {0x1110: [0], 0x1184: [0, 0], 0x1187: [0] * 6}})
+    original_values = {"energy_storage_mode": 0, "gdes_w": 0,
+                       "blo_w": 0, "bup_w": 0}
+    capture = {
+        "contract": "ari_restoration_recovery_snapshot_v1",
+        "session_id": "session-digest-audit",
+        "audit_session_id": "audit-digest-audit",
+        "device_id": "inverter_home",
+        "original_values": original_values,
+        "current_verified_values": dict(original_values),
+        "physical_snapshot": snapshot,
+        "snapshot_integrity_sha256": snapshot["integrity_sha256"],
+        "feed_in_limit_used": False,
+        "extended_schedule_used": False,
+        "remote_on_off_used": False,
+        "peak_shaving_thresholds_used": False,
+    }
+    capture["capture_sha256"] = _digest(capture)
+    path = captures / (capture["session_id"] + ".json")
+    path.write_text(__import__("json").dumps(capture), encoding="utf-8")
+    path.chmod(0o600)
+    original = path.read_bytes()
+    corrupted = dict(capture)
+    corrupted["feed_in_limit_used"] = True
+    path.write_text(__import__("json").dumps(corrupted), encoding="utf-8")
+    path.chmod(0o600)
+    before = path.read_bytes()
+    with pytest.raises(interactive.RecoveryCapturePersistenceError,
+                       match="digest mismatch"):
+        manager._mark_recovery_capture(
+            {"session_id": capture["session_id"]}, "feed_in_limit_used")
+    assert path.read_bytes() == before
+    # A valid owner-only capture is updated and re-signed atomically.
+    path.write_bytes(original)
+    path.chmod(0o600)
+    manager._mark_recovery_capture(
+        {"session_id": capture["session_id"]}, "feed_in_limit_used")
+    updated = __import__("json").loads(path.read_text(encoding="utf-8"))
+    assert updated["feed_in_limit_used"] is True
+    digest = updated.pop("capture_sha256")
+    assert digest == _digest(updated)
+
+
+def test_physical_command_audit_exception_releases_gate_and_channel_lock(
+        tmp_path, monkeypatch):
+    import asyncio
+    from aiohttp.test_utils import TestClient, TestServer
+    from test_commissioning_baseline import (
+        _control_service, _phase2c_bound_apply_post,
+    )
+    from test_unbalanced_support_physical import _refresh_telemetry_timestamps
+    from ari_sofar.web.keys import RUNTIME
+
+    app, home, _production, manager, _gateway, _auth = _control_service(tmp_path)
+    runtime = app[RUNTIME]
+    control = runtime.controls[home.id]
+    original_event = manager._physical_audit_event
+
+    def failing_event(session, event_type, payload):
+        if event_type == "physical_command_attempt_prepared":
+            raise RuntimeError("synthetic audit persistence failure")
+        return original_event(session, event_type, payload)
+
+    async def run():
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            started = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/session",
+                json={"operator": "test-op",
+                      "experiment_id": "gate-release-audit"})).json()
+            assert started["request_status"] == "success", started
+            _refresh_telemetry_timestamps(
+                runtime.queries.path, home.id)
+            proposed = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/propose",
+                json={"values": {"blo_w": 100, "bup_w": 400}})).json()
+            assert proposed["request_status"] == "success", proposed
+            reviewed = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/review",
+                json={})).json()
+            assert reviewed["review"]["executable"] is True, reviewed
+            monkeypatch.setattr(
+                manager, "_physical_audit_event", failing_event)
+            response = await _phase2c_bound_apply_post(
+                client, home.id, {"recovery_wait_s": 0})
+            assert response.status >= 400 or (
+                await response.json()).get("request_status") != "success"
+            assert control.requested is True
+            assert control.actual == "online"
+            lock = manager._physical_channel_lock_for(home)
+            assert lock.acquire(blocking=False) is True
+            lock.release()
+        finally:
+            await client.close()
+    asyncio.run(run())

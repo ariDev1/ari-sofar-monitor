@@ -931,3 +931,50 @@ def test_interrupted_recovery_handover_preserves_manual_obligation_and_retries_e
         assert audit_store.verify_physical_chain(capture["audit_session_id"])
     finally:
         audit_store.close()
+
+
+def test_gateway_post_write_diagnostics_exception_is_outcome_unknown(
+        tmp_path, monkeypatch):
+    from ari_sofar.gateway.channels import GatewayChannel
+    from ari_sofar.gateway.config import (
+        GatewayAllowInterval, GatewayChannelConfig, GatewayCommandRule,
+    )
+
+    serial_path = tmp_path / "synthetic-serial"
+    serial_path.write_text("")
+    config = GatewayChannelConfig(
+        id="inverter_1", serial_path=str(serial_path),
+        slave_ids=(1,),
+        allowlist=(GatewayAllowInterval(1, 0x1110, 1),))
+    rule = GatewayCommandRule(register_address=0x1110, width=1,
+                              function_code=16, allowed_values=(0, 3))
+
+    class Transport:
+        fail_diagnostics = True
+
+        def write_multiple_registers(self, address, words):
+            return {"raw_request_hex": "AA", "raw_response_hex": "BB"}
+
+        def diagnostics(self):
+            if self.fail_diagnostics:
+                raise RuntimeError("synthetic diagnostics failure")
+            return {}
+
+        def read_holding_registers(self, address, quantity):
+            return [3]
+
+        def disconnect(self):
+            pass
+
+    channel = GatewayChannel(config, write_rule=rule)
+    channel._transport = Transport()
+    result = channel.execute_command_write(
+        slave_id=1, register_address=0x1110, function_code=16,
+        words=[3], readback_address=0x1110, readback_quantity=1,
+        ownership_validator=lambda: None)
+    assert result["request_status"] == "failure"
+    assert result["physical_transmission"] is True
+    assert result["serial_transmission"] is True
+    assert result["write_acknowledged"] is True
+    assert result["outcome_unknown"] is True
+    assert result["outcome"] == "readback_failed"

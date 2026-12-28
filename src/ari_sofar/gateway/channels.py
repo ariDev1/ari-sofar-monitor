@@ -632,7 +632,29 @@ class GatewayChannel:
                     modbus_exception_code=code, quarantined=quarantined,
                     recovery_remaining_ms=remaining)
             write_at = time.monotonic()
-            write_diag = self._transport.diagnostics()
+            try:
+                write_diag = self._transport.diagnostics()
+            except Exception as exc:
+                with self._state_lock:
+                    self.statistics["command_readback_failed"] += 1
+                    self._last_failure_category = "gateway_internal_error"
+                    self._last_failure_message = (
+                        f"Write acknowledged but post-write diagnostics failed: "
+                        f"{type(exc).__name__}: {exc}")
+                return self._command_failure(
+                    "gateway_internal_error",
+                    f"Write acknowledged but post-write diagnostics failed: "
+                    f"{type(exc).__name__}: {exc}",
+                    timing=self._timing_base(
+                        serial_call_ms=(time.monotonic() - serial_started) * 1000.0,
+                        channel_wait_ms=wait_ms,
+                        processing_ms=(time.monotonic() - started) * 1000.0),
+                    physical_transmission=True, serial_transmission=True,
+                    write_acknowledged=True, outcome="readback_failed",
+                    outcome_unknown=True,
+                    raw_request_hex=write_result.get("raw_request_hex"),
+                    raw_response_hex=write_result.get("raw_response_hex"),
+                    quarantined=True)
             with self._state_lock:
                 self.statistics["command_write_acknowledged"] += 1
             # Immediate exact-register readback under the same channel lock.
@@ -665,7 +687,29 @@ class GatewayChannel:
                     raw_bytes_hex=raw_hex, modbus_exception_code=code,
                     quarantined=True)
             completed = time.monotonic()
-            diagnostics = self._transport.diagnostics()
+            try:
+                diagnostics = self._transport.diagnostics()
+            except Exception as exc:
+                with self._state_lock:
+                    self.statistics["command_readback_failed"] += 1
+                    self._last_failure_category = "gateway_internal_error"
+                    self._last_failure_message = (
+                        f"Write and readback acknowledged but diagnostics "
+                        f"failed: {type(exc).__name__}: {exc}")
+                return self._command_failure(
+                    "gateway_internal_error",
+                    f"Write and readback acknowledged but diagnostics failed: "
+                    f"{type(exc).__name__}: {exc}",
+                    timing=self._timing_base(
+                        serial_call_ms=(time.monotonic() - serial_started) * 1000.0,
+                        channel_wait_ms=wait_ms,
+                        processing_ms=(time.monotonic() - started) * 1000.0),
+                    physical_transmission=True, serial_transmission=True,
+                    write_acknowledged=True, outcome="readback_failed",
+                    outcome_unknown=True,
+                    raw_request_hex=write_result.get("raw_request_hex"),
+                    raw_response_hex=write_result.get("raw_response_hex"),
+                    quarantined=True)
             with self._state_lock:
                 self.statistics["command_readback_successful"] += 1
                 self._last_success_at = completed
