@@ -1259,10 +1259,13 @@ function updateOverviewLive() {
       Number.isFinite(Number(raw));
     if (key === "battery_power_w" && numeric) {
       const battery = Number(raw);
-      const direction = battery > 0 ? "charging" : battery < 0 ? "discharging" : "idle";
-      node.textContent = `${fmtValue(battery, unit)} ${direction}`;
+      node.textContent = fmtValue(battery);
+      node.title = battery > 0 ? "Battery active power · charging"
+        : battery < 0 ? "Battery active power · discharging"
+        : "Battery active power · idle";
     } else {
-      node.textContent = numeric ? fmtValue(Number(raw), unit) : "—";
+      node.textContent = numeric ? fmtValue(Number(raw)) : "—";
+      node.removeAttribute("title");
     }
     node.classList.toggle("unavailable", !numeric);
   }
