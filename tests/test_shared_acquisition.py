@@ -377,6 +377,30 @@ use_tls = false
     assert by_id["inverter_lab"].transport == "shared_snapshot"
 
 
+def test_local_acquisition_accepts_stable_custom_device_identity(tmp_path):
+    """A site can name another physical inverter without reusing old IDs."""
+    config = load_local_acquisition_config(_write_local_config(
+        tmp_path, device_id="inverter_lab_2", firmware="V120005",
+        protocol_version="01.36"))
+    assert config.device_id == "inverter_lab_2"
+    assert config.firmware == "V120005"
+    assert config.protocol_version == "01.36"
+    assert config.pcu_enabled is False
+    bad_dir = tmp_path / "bad-id"
+    bad_dir.mkdir()
+    with pytest.raises(ValueError, match="device_id must start"):
+        load_local_acquisition_config(
+            _write_local_config(bad_dir, device_id="../inverter_lab_2"))
+    pcu_dir = tmp_path / "custom-pcu"
+    pcu_dir.mkdir()
+    pcu_config = _write_local_config(pcu_dir, device_id="inverter_lab_2")
+    pcu_config.write_text(
+        pcu_config.read_text(encoding="utf-8") +
+        "\n[pcu_commissioning]\nenabled = true\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="ARI V120005-only"):
+        load_local_acquisition_config(pcu_config)
+
+
 def test_labor_local_acquisition_config_pcu_disabled_and_snapshot(tmp_path):
     """Labor local owner works without copying ARI PCU assumptions."""
     transport = FakeReadTransport()

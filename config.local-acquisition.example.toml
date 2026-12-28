@@ -5,7 +5,10 @@
 # Paths support ~, $HOME/${HOME} and config-file-relative values.
 
 enabled = false
-device_id = "inverter_home"          # inverter_home or inverter_lab
+# Stable identity for one physical inverter. Legacy inverter_home /
+# inverter_lab keep their documented firmware defaults; any new stable ID
+# (letters, digits, '_' or '-') should set firmware/protocol_version explicitly.
+device_id = "inverter_home"
 owner_id = "omarchy-local-acquisition"
 catalogue_id = "sofar_hyd_g3_v06"
 catalogue_version = "0.6.0"

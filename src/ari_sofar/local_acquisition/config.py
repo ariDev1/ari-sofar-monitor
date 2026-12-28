@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 import hashlib
 import math
 from pathlib import Path
+import re
 import tomllib
 from typing import Any, Mapping
 
@@ -17,6 +18,7 @@ from ..transport.channel import is_loopback_host
 
 LOCAL_DEVICE_ID = "inverter_home"
 LOCAL_DEVICE_IDS = frozenset({"inverter_home", "inverter_lab"})
+DEVICE_ID_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}\Z")
 # Documented deployment identities for legacy configs that predate the
 # optional explicit firmware/protocol_version keys.  Explicit config values
 # always take precedence; unknown identities fall back to documented scales.
@@ -783,10 +785,10 @@ def load_local_acquisition_config(path: str | Path) -> LocalAcquisitionConfig:
         "local acquisition configuration")
     enabled = _boolean(data.get("enabled", False), "enabled")
     device_id = _string(data.get("device_id", LOCAL_DEVICE_ID), "device_id")
-    if device_id not in LOCAL_DEVICE_IDS:
+    if not DEVICE_ID_PATTERN.fullmatch(device_id):
         raise ValueError(
-            "local acquisition device_id must be one of "
-            + ", ".join(sorted(LOCAL_DEVICE_IDS)))
+            "local acquisition device_id must start with an ASCII letter or "
+            "digit and contain only letters, digits, '_' or '-' (max 64 chars)")
     owner_id = _string(data.get("owner_id", "omarchy-local-acquisition"),
                        "owner_id")
     catalogue_id = _string(data.get("catalogue_id", "sofar_hyd_g3_v06"),

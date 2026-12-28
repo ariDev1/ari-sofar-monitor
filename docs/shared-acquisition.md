@@ -174,6 +174,47 @@ transport provenance hooks.
   shared acquisition remains installed; no configuration switch or service
   restart is required.
 
+## Multiple inverters per site and profile switching
+
+A site may test different physical inverters on the same battery or gateway
+without reusing an old device identity or causing a second gateway poller:
+
+* Each physical inverter has its own stable device ID (ASCII letters, digits,
+  `_` or `-`, max 64 characters). Existing `inverter_home`/`inverter_lab`
+  keep their documented default firmware mappings; a new ID should declare
+  `firmware` and `protocol_version` explicitly in both owner and Viewer
+  configuration so BMS scaling and provenance stay unambiguous.
+* The site local-acquisition owner keeps one profile per inverter under its
+  private config directory (`profiles/<device_id>.toml`) with a matching
+  `device_id`, explicit identity fields and a separate `state_dir` for each
+  inverter. History, energy checkpoints and PCU identity files therefore do
+  not mix when hardware is swapped.
+* The Viewer lists all inverter profiles for the site, but only one is enabled
+  at a time. Every profile selects its `shared_snapshot` interface; the
+  configured `remote_rtu` interface remains an inactive control target and
+  never competes with the owner for normal acquisition.
+* `./switch-inverter.sh <site> <device_id>` (with `--dry-run` for a
+  validation-only plan) uses the private
+  `~/.config/ari-sofar-monitor/inverter-switch.json` manifest to stop the
+  Viewer safely, validate/install the matching site-owner profile, restart and
+  verify the owner snapshot identity, update the Viewer profile flags (and
+  restart/verify the Viewer). On failure it restores the previous owner and
+  Viewer configuration. Gateway rules, tokens, authorization files and
+  physical-control permissions are never changed by this switch; an
+  uncommissioned inverter keeps `control_enabled = false`.
+* When the same physical inverter moves to another site, keep its stable
+  device ID and create the matching owner profile on the target site. After
+  stopping the old owners and physically rewiring, run
+  `./switch-inverter.sh <target-site> <device_id> --move` (or `--dry-run
+  --move` first). The move variant copies the target site's
+  `shared_snapshot`/`remote_rtu` interface endpoints into that inverter's
+  Viewer profile, stops the previous site's owner service, then performs the
+  normal validation/activation/verification flow. The previous site's owner
+  profile and state remain available for switching back later.
+
+Focused synthetic coverage: `tests/test_shared_acquisition.py` and
+`tests/test_inverter_switch.py`.
+
 ## Focused validation
 
 `tests/test_shared_acquisition.py` covers snapshot contract/provenance, stale
