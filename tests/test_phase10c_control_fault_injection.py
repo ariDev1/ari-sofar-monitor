@@ -221,6 +221,11 @@ def test_phase10c_browser_closure_during_command_execution(tmp_path):
             assert service["fake_client"].writes == [(0x1110, [3])]
             assert (state["manual_research"]["restoration"]["required"]
                     is True)
+            deadline = time.monotonic() + 5.0
+            while (time.monotonic() < deadline and
+                   service["manager"].shutdown_status()
+                   ["active_physical_dispatches"] != 0):
+                time.sleep(0.02)
             assert (service["manager"].shutdown_status()
                     ["active_physical_dispatches"] == 0)
 

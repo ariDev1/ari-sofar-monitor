@@ -198,14 +198,55 @@ Implemented in the isolated Viewer candidate:
 
 ## 8. Outstanding control failure scenarios
 
-Implemented and verified in isolated synthetic fault-injection tests on branch
-`phase10c/control-fault-tests` (see section 10 for exact results): full browser
-page reload and closure during command execution, manual takeover interrupted
-before/after ownership release, return to automatic regulation interrupted
-during preflight/execution, acquisition-owner restart during an active command,
-gateway restart between physical write and readback, controller restart during
-restoration, lost acknowledgement after a successful simulated write, and
-simultaneous operator requests from two browser tabs.
+Implemented in isolated synthetic tests
+`tests/test_phase10c_control_fault_injection.py` (11 scenarios):
+
+1. Full browser page reload during command execution: server-side command
+   completes once, one physical write and one audit command; fresh page
+   reconciles; restoration required.
+2. Browser/context closure during command execution: admitted command completes
+   once; no duplicate on reopen; restoration preserved; no active dispatch.
+3. Manual takeover interrupted before ownership release: release failure keeps
+   both leases intact and fails closed (`fault` / `manual_handover_release_failed`);
+   no writes; explicit retry succeeds.
+4. Manual takeover interrupted after ownership release: both leases released
+   before crash; restart reports `manual_ownership`, no reactivation, no writes,
+   restoration/original snapshot preserved.
+5. Return to automatic regulation interrupted during preflight: persisted
+   `starting` normalizes to `recovery_required`; no startup/tick writes; explicit
+   reconcile pauses; explicit return is zero-write no-change.
+6. Return to automatic regulation interrupted during execution: durable
+   inflight marker preserved; restart reports unresolved write, no retry or
+   reactivation; read-only reconcile confirms; explicit return completes with no
+   duplicate write.
+7. Acquisition-owner restart during active command: restarted owner preserves
+   manual lease, pauses acquisition and refuses on-demand reads; command
+   completes once; release clears lease and local acquisition resumes.
+8. Gateway restart between physical write and readback: outcome reported
+   uncertain, no retry, uncertain write blocks session end; reconnect
+   reconciliation reads applied value; restore writes original once.
+9. Controller restart during restoration: partial restoration reports
+   `controller_restarted_during_restoration`; no automatic retry/writes;
+   explicit Stop & Restore performs only the remaining exact write.
+10. Lost acknowledgement after successful simulated write: uncertain state
+    persisted, no retry; read-only reconcile confirms; explicit restoration is
+    exact with no duplicate.
+11. Simultaneous operator requests from two browser tabs: first succeeds,
+    second refused with no transmission; one physical write/audit command and
+    no stuck dispatch.
+
+Defect found and fixed in isolated branch `phase10c/control-fault-tests`
+(cherry-picked as `89b1f8b`): **manual takeover interrupted after ownership
+release could auto-reactivate autonomous regulation on restart**. The prior
+code released local/gateway leases before durable execution state recorded
+`manual_ownership`; a crash between release and state persistence left durable
+`active_regulation`, so restart normalization/recovery could reacquire
+ownership. `src/ari_sofar/ems_controller/execution.py::manual_control` now
+persists the `manual_ownership` handover intent while ownership is still held,
+then releases ownership, then persists the ready state; persistence failures
+return blocked/failed results instead of claiming handover success or
+transmitting writes. No other implementation defects were found in these 11
+scenarios.
 
 ## 9. Endurance test checkpoint (Phase 10B candidate frozen)
 
@@ -237,8 +278,10 @@ the Phase 10C worktree):
   **6 passed**.
 - Electrical visualization geometry and EMS removed-endpoint browser tests:
   **2 passed**.
-- Control fault-injection suite: see branch `phase10c/control-fault-tests`
-  commit and test result recorded in final report.
+- Control fault-injection suite + directly affected control/EMS/Phase 9B/9C/
+  browser tests on integrated branch: **158 passed** (includes 11 new
+  fault-injection tests; the new browser-closure test was adjusted to wait for
+  dispatch drain deterministically after observing a brief state/dispatch race).
 
 Remaining production deployment blockers:
 
