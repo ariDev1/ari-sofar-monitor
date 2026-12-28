@@ -149,6 +149,25 @@ recovery does not increment `restart_recovery_writes` and cannot fault merely
 because the configured recovery-write limit was previously reached; that
 counter advances only by actual physical recovery writes.
 
+Phase 11 adds optional reviewed continuous-operation write governance:
+`[execution] write_management_mode = "rolling_window"`, `write_window_s`
+(default 3600 s), `max_normal_writes_per_window` (default 60) and persisted
+`write_cooldown_s`. Normal profile edits and activation/recovery writes are
+bounded by the persisted rolling window and transaction-level cooldown;
+explicit Stop & Restore is exempt from the normal window because restoration is
+the emergency backstop, while still enforcing fresh preflight, ownership,
+authorization command limits/reserve, immediate and fresh readback, and no
+retry of uncertain writes. `write_count_boot` and `restart_recovery_writes`
+remain monotonic historical telemetry. Legacy `per_boot_legacy` remains the
+default until explicitly configured, preserving fail-closed compatibility.
+Named operating profiles (`operating_profiles.json`, `/v1/profiles`) and
+confirmed in-place active profile apply (`/v1/actions/preview-profile` and
+`/v1/actions/apply-profile`) allow editing Blo 100→150 while active regulation
+continues without takeover, mode write or intermediate restoration; saving a
+profile never activates it and all existing restoration obligations remain
+immutable. Config-file `[desired]` now accepts the same reviewed Fixed Passive
+bounds as the configuration API instead of only hard-coded 0/100/400.
+
 Temporary mask reacquisition and missing/stale communication evidence (for
 example a local-owner snapshot with `capability_unknown` blocks during
 conservative mask revalidation or a short serial timeout/quarantine) are

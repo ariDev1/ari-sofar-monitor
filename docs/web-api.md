@@ -154,3 +154,29 @@ running or configured. The pre-existing generic CHINT meter API and offline
   `physical_write_capability=false`, `requires_review_apply=true`); physical
   execution remains exclusively through the existing explicit authorization,
   review, apply/readback and restoration workflow.
+
+
+## Unified Control workspace and operating profiles (Phase 11)
+
+* `GET /api/v1/ems-controller/control` — unified Phase 11 control payload
+  (controller `/v1/control`, status token): execution/ownership, active versus
+  desired and pending profiles, named profiles, restoration preview, write-
+  management rolling window/cooldown and compact electrical/protection
+  evidence.
+* `GET/PUT /api/v1/ems-controller/profiles` and
+  `DELETE /api/v1/ems-controller/profiles/{name}` — named Fixed Passive
+  operating-profile presets. Mutations use the separate configuration token;
+  saving/loading/deleting never activates or transmits writes
+  (`activation_performed=false`).
+* `POST /api/v1/ems-controller/actions/preview-profile` — read-only review of
+  an active automatic profile change: exact changes, account of write impact
+  (change-only, no takeover/mode change/intermediate restore), restoration
+  preview, blockers and `preview_digest`.
+* `POST /api/v1/ems-controller/actions/apply-profile` — explicit confirmation
+  (`confirm=true`, matching `preview_digest` and `expected_active`) applies the
+  profile in place while active regulation continues, verifies immediate and
+  fresh readback and preserves the immutable restoration obligation.
+* `GET /api/v1/control/profiles` remains the separate research/config snapshot
+  profile library; named operating profiles above are controller-side active
+  regulation presets. Existing manual control/authorization/session routes are
+  unchanged.

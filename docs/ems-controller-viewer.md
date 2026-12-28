@@ -90,11 +90,26 @@ Viewer backend routes (same-origin, existing local security middleware):
 
 * `GET /api/v1/ems-controller/status?limit=20` — proxy status + recent events,
   always returns explicit offline/disabled state on failure;
+* `GET /api/v1/ems-controller/control` — Phase 11 unified control payload
+  (controller `/v1/control`, status token) combining execution/ownership,
+  active/desired profiles, pending change, named profiles, restoration preview,
+  write-management limits and compact electrical/protection evidence;
+* `GET /api/v1/ems-controller/profiles` and `PUT /api/v1/ems-controller/profiles`
+  / `DELETE /api/v1/ems-controller/profiles/{name}` — named Fixed Passive
+  operating-profile presets. Saving/loading/deleting never activates or writes
+  the inverter; explicit review/confirm apply is required;
+* `POST /api/v1/ems-controller/actions/preview-profile` and
+  `POST /api/v1/ems-controller/actions/apply-profile` — read-only review
+  (`preview_digest`, exact changes, write impact, restoration preview) then
+  explicit `confirm=true` + digest + `expected_active` change-only in-place
+  apply while automatic regulation continues (no takeover, mode write or
+  intermediate restore);
 * `GET /api/v1/ems-controller/events?limit=50`;
 * `GET /api/v1/ems-controller/configuration`;
 * `PUT /api/v1/ems-controller/configuration` — bounded JSON, validated against
   the Fixed Passive reviewed bounds, forwarded to the controller with the
-  separate configuration token and returning persisted readback;
+  separate configuration token and returning persisted readback (stored draft
+  only; no activation);
 * `GET /api/v1/ems/devices/{device_id}/control/ems-transfer` — read-only
   preview of fresh verified manual settings versus the existing EMS stored
   profile;
@@ -214,3 +229,29 @@ ownership handover/conflict/yield. `tests/test_ems_controller_panel_browser.py`
 covers the compact 960 px panel, collapsible sections, disabled future slots
 and verified transfer dialog when Playwright Chromium is available (otherwise
 explicitly skipped).
+
+
+## Phase 11 unified Control workspace and rolling write governance
+
+The former separate Inverter Control and EMS Controller operator interfaces
+are merged into one Control workspace in `index.html`,
+`web/frontend/js/unified-control.js` (plus adapted manual/EMS modules), and
+`control.css`. The workspace presents one ownership/operation header, applied
+versus pending settings, live measurements while editing, named operating
+profiles, review/confirm profile apply with clear command feedback, exact
+Stop & Restore destination preview, and collapsible technical diagnostics and
+manual advanced controls. All existing manual authorization/confirmation and
+EMS legacy-controller guards remain in force.
+
+The controller API adds `GET /v1/control`, `GET/PUT/DELETE /v1/profiles`,
+`POST /v1/actions/preview-profile` and `POST /v1/actions/apply-profile`
+(separate configuration token for mutations). The reviewed continuous-operation
+write model (`[execution] write_management_mode = "rolling_window"`) uses a
+bounded persisted rolling window of normal writes plus persisted cooldown;
+normal commands cannot consume restoration's separate guaranteed emergency
+allowance, and explicit Stop & Restore remains available even when the normal
+window is full. The default remains fail-closed legacy `per_boot_legacy` until
+the owner explicitly opts in to `rolling_window`; legacy counters
+`write_count_boot`/`restart_recovery_writes` remain monotonic historical
+telemetry. No gateway scope/rule/token, authorization gate, restoration
+obligation, readback, no-retry or audit safety boundary was broadened.

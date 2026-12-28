@@ -77,10 +77,14 @@ is explicitly scoped to alter them.
 - Capture and preserve an immutable original-configuration snapshot with
   provenance/digest before physical writes. The standing restoration
   obligation remains distinct from an unresolved write or failed restoration.
-- Writes are change-only, ordered, readback-verified and bounded by per-boot
-  write budgets/cooldowns; timeout/action remains untouched unless separately
+- Writes are change-only, ordered, readback-verified and bounded by reviewed
+  write-management limits (explicit legacy per-boot budget or reviewed rolling
+  normal-write window plus cooldown; restoration is a separate guaranteed
+  emergency allowance); timeout/action remains untouched unless separately
   authorized. Preserve restoration obligations across errors, restarts and
-  communication loss.
+  communication loss. Normal profile edits while active are explicit
+  review/confirm change-only operations that do not require takeover, mode
+  changes or intermediate restoration.
 - `Stop & Restore` is the explicit emergency restoration path; it revalidates
   authorization, ownership and captured original state live. Failed/uncertain
   restoration requires durable failure/recovery state, read-only reconciliation
