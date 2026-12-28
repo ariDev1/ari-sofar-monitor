@@ -817,7 +817,6 @@ class LocalAcquisitionRecorder:
                          else generated_dt)
             sample_iso = _iso(sample_dt) or generated
             keep_baseline = False
-            clear_baseline = False
             if current is not None and last_at is not None and last_source is not None:
                 dt = (sample_dt - last_at).total_seconds()
                 if dt == 0:
@@ -825,9 +824,11 @@ class LocalAcquisitionRecorder:
                     # baseline overwrite (deterministic dedupe/fail-closed).
                     keep_baseline = True
                 elif dt < 0:
-                    # Clock rollback: reset continuity explicitly instead of
-                    # leaving a future baseline that suppresses integration.
-                    clear_baseline = True
+                    # Clock rollback: never move the continuity baseline
+                    # backward or integrate overlapping intervals twice;
+                    # retain the covered watermark so the next forward sample
+                    # integrates only new time beyond it.
+                    keep_baseline = True
                 elif dt <= DERIVED_MAX_GAP_S:
                     try:
                         energy = segment_directional_energy_wh(
@@ -841,7 +842,7 @@ class LocalAcquisitionRecorder:
                             cumulative += energy["negative_wh"]
                         else:
                             cumulative += energy["net_wh"]
-            if current is None or clear_baseline:
+            if current is None:
                 new_last_at = None
                 new_last_source = None
             elif keep_baseline:

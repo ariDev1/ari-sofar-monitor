@@ -129,6 +129,22 @@ Coverage and quality rules:
   without bridging or fabricating energy. Present-but-stale/gated or absent
   source blocks provide explicit missing evidence at snapshot time so open
   frames remain bounded.
+- Out-of-order, overlap and clock-rollback semantics (clarified Phase 10C):
+  within the same minute/channel, a rollback (`dt < 0`) records reset/gap
+  detail, rebases live continuity to the rollback sample, retains the
+  integrated watermark, and clips future forward segments at that watermark so
+  the covered union is integrated exactly once. A replay entirely covered by
+  the watermark adds no energy but advances the continuity baseline without
+  discarding the watermark, so a later segment past the watermark contributes
+  only new time. PCU capture integration uses the same watermark/clipping
+  semantics. A rollback across a minute boundary finalizes open frames,
+  preserves the tombstoned minute/channel rows, resets watermarks and rebases
+  the current bucket so a disjoint earlier, previously unseen timeline
+  integrates normally without recreating duplicate/conflicting rows or adding
+  negative energy. The legacy `LocalAcquisitionRecorder` derived-counter path
+  is an independent SQLite implementation; same-minute rollback retains its
+  covered baseline and does not double-count overlaps or drop the next forward
+  interval.
 - Non-counter summary coverage is cadence-aware from the configured source
   block cadence (for example the BMS protection cadence) with a bounded timing
   tolerance of `min(poll_interval_s, 0.25 * nominal_cadence)`. Intervals within

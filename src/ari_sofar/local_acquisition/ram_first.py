@@ -1380,10 +1380,13 @@ class EnergyIntegrator:
                 clipped = self._clip_to_integrated_until(
                     source_key, last_at, float(last_source), sample_at, current)
                 if clipped is None:
-                    self._integrated_until.pop(source_key, None)
+                    # Overlapping/replayed capture entirely covered by the
+                    # integrated watermark: add no energy, keep the watermark,
+                    # and advance continuity to this capture so a later
+                    # capture past the watermark integrates only new time.
                     for name in channels:
-                        self.counters[name]["last_sample_at"] = None
-                        self.counters[name]["last_source_value"] = None
+                        self.counters[name]["last_sample_at"] = _iso(sample_at)
+                        self.counters[name]["last_source_value"] = current
                     return
                 ct0, cp0, ct1, cp1 = clipped
                 segments = self._split_segment_minutes(ct0, cp0, ct1, cp1)
@@ -1508,6 +1511,10 @@ class EnergyIntegrator:
                 self._open_buckets.clear()
                 self._channel_last_seen_at.clear()
                 self._channel_absent_after.clear()
+                # Cross-minute rebase: finalized minute/channel rows remain
+                # tombstoned so they cannot be recreated, while watermarks
+                # reset so a disjoint earlier timeline is not suppressed by
+                # a stale future watermark.
                 self._integrated_until.clear()
                 self._reset_bucket(minute)
                 for state in self.counters.values():
@@ -1715,10 +1722,13 @@ class EnergyIntegrator:
                                     stat, max_gap_s=delta_s)
                             self._channel_adjust(
                                 bucket_minute, name, update_reset)
-                            self.counters[name]["last_sample_at"] = None
-                            self.counters[name]["last_source_value"] = None
+                            if not self._is_channel_finalized(
+                                    bucket_minute, name):
+                                self.counters[name]["last_sample_at"] = \
+                                    _iso(sample_at)
+                                self.counters[name]["last_source_value"] = \
+                                    current
                             self._touch_channel(name, sample_at)
-                        self._integrated_until.pop(source_name, None)
                         continue
                     if dt > max_gap:
                         gap_minute = self._minute_of(last_at)
@@ -1745,7 +1755,10 @@ class EnergyIntegrator:
                         source_name, last_at, float(last_source),
                         sample_at, current)
                     if clipped is None:
-                        self._integrated_until.pop(source_name, None)
+                        # Replayed/overlapping sample fully covered by the
+                        # integrated watermark: add no energy, keep the
+                        # watermark, and advance continuity so future samples
+                        # integrate only time beyond the covered union.
                         for name, _component, _signed in specs:
                             self.counters[name]["last_sample_at"] = \
                                 _iso(sample_at)
