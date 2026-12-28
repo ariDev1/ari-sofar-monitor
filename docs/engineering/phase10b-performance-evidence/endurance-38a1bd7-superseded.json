@@ -1,0 +1,11 @@
+{
+  "status": "superseded_partial",
+  "reason": "Phase 10B frontend runtime fixes introduced frozen candidate 5ed237e; partially collected evidence preserved without overwrite",
+  "superseded_at_utc": "2026-12-28T16:52:10Z",
+  "last_checkpoint_status": "running",
+  "last_elapsed_s": 662.65,
+  "last_api_requests": 1988,
+  "last_error_count": 0,
+  "last_rss_kb": 128972,
+  "last_browser_heap_bytes": 11900000
+}

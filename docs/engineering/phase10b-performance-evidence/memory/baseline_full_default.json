@@ -1,0 +1,209 @@
+{
+  "after": {
+    "allocated_blocks": 333731,
+    "fds": 15,
+    "gc_count": [
+      79,
+      0,
+      0
+    ],
+    "gc_stats": [
+      {
+        "collected": 0,
+        "collections": 0,
+        "uncollectable": 0
+      },
+      {
+        "collected": 1741,
+        "collections": 80,
+        "uncollectable": 0
+      },
+      {
+        "collected": 30,
+        "collections": 2,
+        "uncollectable": 0
+      }
+    ],
+    "hwm_kb": 112232,
+    "object_counts": {
+      "dict": 8938,
+      "list": 3408,
+      "tuple": 9426
+    },
+    "rss_anon_kb": 93484,
+    "rss_file_kb": 18684,
+    "rss_kb": 112232,
+    "sqlite_fds": 7,
+    "threads": 11
+  },
+  "after_1s": {
+    "allocated_blocks": 333694,
+    "fds": 15,
+    "gc_count": [
+      72,
+      0,
+      0
+    ],
+    "gc_stats": [
+      {
+        "collected": 0,
+        "collections": 0,
+        "uncollectable": 0
+      },
+      {
+        "collected": 1741,
+        "collections": 80,
+        "uncollectable": 0
+      },
+      {
+        "collected": 30,
+        "collections": 2,
+        "uncollectable": 0
+      }
+    ],
+    "hwm_kb": 112232,
+    "object_counts": {
+      "dict": 8933,
+      "list": 3406,
+      "tuple": 9426
+    },
+    "rss_anon_kb": 93484,
+    "rss_file_kb": 18684,
+    "rss_kb": 112232,
+    "sqlite_fds": 7,
+    "threads": 11
+  },
+  "after_burst": {
+    "allocated_blocks": 334631,
+    "fds": 22,
+    "gc_count": [
+      70,
+      0,
+      0
+    ],
+    "gc_stats": [
+      {
+        "collected": 0,
+        "collections": 0,
+        "uncollectable": 0
+      },
+      {
+        "collected": 1741,
+        "collections": 80,
+        "uncollectable": 0
+      },
+      {
+        "collected": 12,
+        "collections": 1,
+        "uncollectable": 0
+      }
+    ],
+    "hwm_kb": 112104,
+    "object_counts": {
+      "dict": 8922,
+      "list": 3409,
+      "tuple": 9426
+    },
+    "rss_anon_kb": 93356,
+    "rss_file_kb": 18684,
+    "rss_kb": 112104,
+    "sqlite_fds": 14,
+    "threads": 11
+  },
+  "after_gc": {
+    "allocated_blocks": 333577,
+    "fds": 11,
+    "gc_count": [
+      35,
+      0,
+      0
+    ],
+    "gc_stats": [
+      {
+        "collected": 0,
+        "collections": 0,
+        "uncollectable": 0
+      },
+      {
+        "collected": 1741,
+        "collections": 80,
+        "uncollectable": 0
+      },
+      {
+        "collected": 30,
+        "collections": 2,
+        "uncollectable": 0
+      }
+    ],
+    "hwm_kb": 112072,
+    "object_counts": {
+      "dict": 8926,
+      "list": 3398,
+      "tuple": 9425
+    },
+    "rss_anon_kb": 93356,
+    "rss_file_kb": 18684,
+    "rss_kb": 112072,
+    "sqlite_fds": 3,
+    "threads": 11
+  },
+  "before": {
+    "allocated_blocks": 331994,
+    "fds": 11,
+    "gc_count": [
+      35,
+      0,
+      0
+    ],
+    "gc_stats": [
+      {
+        "collected": 0,
+        "collections": 0,
+        "uncollectable": 0
+      },
+      {
+        "collected": 1597,
+        "collections": 11,
+        "uncollectable": 0
+      },
+      {
+        "collected": 12,
+        "collections": 1,
+        "uncollectable": 0
+      }
+    ],
+    "hwm_kb": 104600,
+    "object_counts": {
+      "dict": 8911,
+      "list": 3390,
+      "tuple": 9417
+    },
+    "rss_anon_kb": 84136,
+    "rss_file_kb": 18620,
+    "rss_kb": 102788,
+    "sqlite_fds": 3,
+    "threads": 11
+  },
+  "burst": {
+    "elapsed_s": 9.52,
+    "error_count": 0,
+    "errors": [],
+    "latency_p50_ms": 235.088,
+    "latency_p95_ms": 277.89,
+    "max_payload_bytes": 848313,
+    "min_payload_bytes": 848301,
+    "requests": 240
+  },
+  "clients": 6,
+  "env": {
+    "MALLOC_ARENA_MAX": null,
+    "MALLOC_TRIM_THRESHOLD_": null,
+    "cpu_count": 8,
+    "platform": "Linux-7.0.0-56-generic-x86_64-with-glibc2.43",
+    "python": "3.14.4 (main, Aug 20 2026, 10:41:58) [GCC 15.2.0]"
+  },
+  "label": "baseline_full_default",
+  "mode": "burst",
+  "requests_per_client": 40,
+  "view": "full"
+}

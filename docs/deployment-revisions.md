@@ -49,3 +49,22 @@ Gateway and local-acquisition runtime projects correspond to revision
 `73dc63c`; the controller runtime project corresponds to published hotfix
 revision `3b1f6cf`. The branch also contains subsequent documentation and
 focused regression coverage on top of the deployed controller hotfix.
+
+## Phase 10B live verification note (2026-12-28 UTC)
+
+During read-only Phase 10B verification the running EMS controller `/api/v1/status`
+response exposed `execution.active_profile`, `execution.pending_reference_change`,
+`execution.pending_reference_change_fields`, `execution.restoration_write_reserve`,
+`execution.normal_write_headroom`, `execution.restart_recovery_writes_note` and
+`actions["activate-reference"]`. Those fields/action are absent from documented
+revision `3b1f6cf` source and were introduced by the later Phase 9C controller
+commits (semantic surface matching `4b1f801`/`802bd26`). Live services still report
+application version `0.11.0`.
+
+This means the controller revision record above is stale or refers to a different
+artifact than the live process. Exact remote Git/venv identity has not been verified
+because no remote filesystem/maintenance access was performed in Phase 10B. Before any
+Viewer/controller deployment, verify the actual Omarchy project/venv manifest and
+update this record. Do not rely on application version `0.11.0` alone as
+cross-version compatibility evidence. See
+[Phase 10B independent verification](engineering/phase10b-readiness-verification.md).

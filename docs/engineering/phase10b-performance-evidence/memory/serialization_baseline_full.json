@@ -1,0 +1,173 @@
+{
+  "after": {
+    "allocated_blocks": 328348,
+    "fds": 31,
+    "gc_count": [
+      96,
+      0,
+      0
+    ],
+    "gc_stats": [
+      {
+        "collected": 0,
+        "collections": 0,
+        "uncollectable": 0
+      },
+      {
+        "collected": 1565,
+        "collections": 10,
+        "uncollectable": 0
+      },
+      {
+        "collected": 314,
+        "collections": 2,
+        "uncollectable": 0
+      }
+    ],
+    "hwm_kb": 119088,
+    "object_counts": {
+      "dict": 9888,
+      "list": 4775,
+      "tuple": 9418
+    },
+    "rss_anon_kb": 100256,
+    "rss_file_kb": 18692,
+    "rss_kb": 119012,
+    "sqlite_fds": 23,
+    "threads": 11
+  },
+  "before": {
+    "allocated_blocks": 322551,
+    "fds": 11,
+    "gc_count": [
+      98,
+      0,
+      0
+    ],
+    "gc_stats": [
+      {
+        "collected": 0,
+        "collections": 0,
+        "uncollectable": 0
+      },
+      {
+        "collected": 1565,
+        "collections": 10,
+        "uncollectable": 0
+      },
+      {
+        "collected": 44,
+        "collections": 1,
+        "uncollectable": 0
+      }
+    ],
+    "hwm_kb": 111444,
+    "object_counts": {
+      "dict": 8911,
+      "list": 3390,
+      "tuple": 9429
+    },
+    "rss_anon_kb": 92688,
+    "rss_file_kb": 18692,
+    "rss_kb": 111396,
+    "sqlite_fds": 3,
+    "threads": 11
+  },
+  "clients": 6,
+  "env": {
+    "MALLOC_ARENA_MAX": null,
+    "MALLOC_TRIM_THRESHOLD_": null,
+    "cpu_count": 8,
+    "platform": "Linux-7.0.0-56-generic-x86_64-with-glibc2.43",
+    "python": "3.14.4 (main, Aug 20 2026, 10:41:58) [GCC 15.2.0]"
+  },
+  "label": "serialization_baseline_full",
+  "mode": "serialization",
+  "requests_per_client": 30,
+  "serialization": {
+    "bytes_last": 810739,
+    "elapsed_s": 15.386,
+    "iterations": 30,
+    "tracemalloc_current_bytes": 35046795,
+    "tracemalloc_peak_bytes": 39099656
+  },
+  "tracemalloc": {
+    "current_bytes": 34982914,
+    "peak_bytes": 39099656,
+    "top_allocations": [
+      {
+        "count": 156058,
+        "file": "<frozen importlib._bootstrap_external>",
+        "line": 511,
+        "size_bytes": 21245888
+      },
+      {
+        "count": 5751,
+        "file": "/usr/lib/python3.14/dataclasses.py",
+        "line": 506,
+        "size_bytes": 862241
+      },
+      {
+        "count": 1,
+        "file": "/tmp/opencode/ari-phase10-membase/tools/memory_phase10_workload.py",
+        "line": 135,
+        "size_bytes": 810772
+      },
+      {
+        "count": 2094,
+        "file": "<frozen abc>",
+        "line": 106,
+        "size_bytes": 568559
+      },
+      {
+        "count": 3171,
+        "file": "<frozen importlib._bootstrap>",
+        "line": 491,
+        "size_bytes": 369739
+      },
+      {
+        "count": 1949,
+        "file": "<frozen abc>",
+        "line": 123,
+        "size_bytes": 198069
+      },
+      {
+        "count": 1350,
+        "file": "/home/rene1/ari-sofar-monitor/.venv/lib/python3.14/site-packages/attr/_make.py",
+        "line": 226,
+        "size_bytes": 158874
+      },
+      {
+        "count": 978,
+        "file": "/usr/lib/python3.14/dataclasses.py",
+        "line": 411,
+        "size_bytes": 125184
+      },
+      {
+        "count": 1880,
+        "file": "/usr/lib/python3.14/tomllib/_parser.py",
+        "line": 647,
+        "size_bytes": 110111
+      },
+      {
+        "count": 1426,
+        "file": "/usr/lib/python3.14/mimetypes.py",
+        "line": 108,
+        "size_bytes": 109280
+      },
+      {
+        "count": 896,
+        "file": "<frozen importlib._bootstrap_external>",
+        "line": 133,
+        "size_bytes": 109270
+      },
+      {
+        "count": 414,
+        "file": "/home/rene1/ari-sofar-monitor/.venv/lib/python3.14/site-packages/attr/_make.py",
+        "line": 283,
+        "size_bytes": 100320
+      }
+    ]
+  },
+  "view": "full"
+}

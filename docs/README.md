@@ -55,6 +55,7 @@ grant authority. See [interactive physical control](interactive-physical-control
 - [Web API](web-api.md) — `/api/v1` and WebSocket contracts, compact/full modes and exports.
 - Configuration examples: [config.example.toml](../config.example.toml), [config.gateway.example.toml](../config.gateway.example.toml), [config.ems.example.toml](../config.ems.example.toml), [gateway service example](ari-sofar-gateway.service.example).
 - [Workstation-local authorization templates](workstation-authorization-setup.md) — per-workstation/per-device template paths, validation and provisioning procedure.
+- [Phase 10B independent verification and production readiness](engineering/phase10b-readiness-verification.md) — live/deployed revision evidence, cross-version compatibility matrix, memory investigation, failure scenarios, remaining frontend workload and 24 h synthetic endurance record.
 - [Phase 10 performance and reliability](engineering/phase10-performance-reliability.md) — industrial Viewer performance baseline, shared refresh scheduler, compact conditional control API, memory investigation and synthetic soak evidence.
 - [Application lifecycle management](application-lifecycle.md) — start/stop/restart/status/update, manual vs automatic startup, immutable version-consistent snapshots and safe rollback.
 - [ARI Omarchy deployed component revisions](deployment-revisions.md) — current gateway, local-acquisition and controller snapshot/revision record and verified deployment invariants.

@@ -1,0 +1,70 @@
+{
+  "api_errors": 0,
+  "api_requests": 4,
+  "browser_heap_used_bytes_last": 11200000,
+  "checkpoint_interval_s": 60.0,
+  "elapsed_s": 0.0,
+  "error_samples": [],
+  "gc_counts_current": [
+    3,
+    0,
+    0
+  ],
+  "latency_ms_p50": 23.57,
+  "latency_ms_p95": 70.102,
+  "max_payload_bytes": {
+    "control_full": 810735,
+    "control_summary": 48305,
+    "ems_status": 625,
+    "latest": 645
+  },
+  "metadata": {
+    "branch": "HEAD",
+    "duration_s": 86400.0,
+    "expected_completion_utc": "2026-12-29T16:52:15Z",
+    "git_status": "",
+    "harness_sha256": "1bfdc7c5221bf13b35572955c0f0272231ebaff78ccfe5bb2437ff96fb536f24",
+    "isolation": {
+      "fixture": "temporary synthetic app + temporary SQLite only",
+      "fixture_database": "/tmp/opencode/ari-phase10-soak-z_p0yqn0/production.sqlite",
+      "physical_hardware_required": false,
+      "production_ports_opened": false,
+      "temp_dir": "/tmp/opencode/ari-phase10-soak-z_p0yqn0",
+      "temp_parent": "/tmp/opencode",
+      "viewer_url": "http://127.0.0.1:36575/"
+    },
+    "label": "phase10b-24h-5ed237e",
+    "output_file": "/tmp/opencode/phase10-endurance-5ed237e/final.json",
+    "pid": 223756,
+    "progress_file": "/tmp/opencode/phase10-endurance-5ed237e/progress.json",
+    "revision": "5ed237ee1032677c8c902213cef04ce4da1ddbeb",
+    "root": "/tmp/opencode/ari-phase10b-endurance-5ed237e",
+    "source_fingerprint": "6fe2f3aaa9f6ab91df324f831cf29acaefaafd1632a17feecc89c343b6734412",
+    "started_utc": "2026-12-28T16:52:15Z"
+  },
+  "recent_samples": [
+    {
+      "browser_heap_used_bytes": 11200000,
+      "cpu_seconds": 0.01,
+      "gc_counts": [
+        3,
+        0,
+        0
+      ],
+      "requests": 4,
+      "rss_anon_kb": 95720,
+      "rss_kb": 114652,
+      "t_s": 0.0,
+      "threads": 12,
+      "tree_rss_kb": 772192
+    }
+  ],
+  "remaining_s": 86400.0,
+  "rss_anon_kb_current": 95720,
+  "rss_kb_current": 114652,
+  "samples_recorded": 1,
+  "status": "running",
+  "threads_current": 12,
+  "tree_rss_kb_current": 772192,
+  "updated_utc": "2026-12-28T16:52:17Z"
+}
