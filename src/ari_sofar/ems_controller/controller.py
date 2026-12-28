@@ -1342,8 +1342,12 @@ class ShadowController:
                 "physical_write_capability": False,
                 "physical_transmission": False,
                 "command_credentials_configured": False,
-                "note": ("Changes affect shadow reference values only; no "
-                         "inverter write or automatic correction occurs"),
+                "pending_reference_activation_required": True,
+                "note": ("Saving updates the stored reference only; no inverter "
+                         "write or automatic correction occurs. When active, "
+                         "an explicit Activate reference action applies the "
+                         "pending reference through fresh preflight and "
+                         "change-only verified writes."),
             }
 
     def update_desired(self, payload: Mapping[str, Any]) -> dict[str, Any]:
@@ -1374,7 +1378,8 @@ class ShadowController:
                 "shadow_reference_only": True,
                 "physical_write_capability": False,
                 "message": (
-                    "Shadow desired reference updated: "
+                    "Stored desired reference updated and pending explicit "
+                    "activation: "
                     f"Gdes {validated['gdes_w']} W, Blo {validated['blo_w']} W, "
                     f"Bup {validated['bup_w']} W (previous "
                     f"Gdes {previous.get('gdes_w')} W, Blo {previous.get('blo_w')} W, "

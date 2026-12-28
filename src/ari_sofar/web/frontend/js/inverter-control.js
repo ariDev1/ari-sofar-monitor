@@ -8,6 +8,7 @@ import {
   interactiveControlResearchEnvelope,
   interactiveControlRestorationAuthorization, interactiveControlReconcile,
   interactiveControlEmsTransferPreview, interactiveControlEmsTransfer,
+  emsControllerAction,
 } from "./api.js";
 import {baselineForField, getBaselineState} from "./baseline.js";
 import {ELECTRICAL_CLASSES, electricalPresentation, applyElectricalValue}
@@ -172,8 +173,9 @@ const state = {
   controlDeviceId: null,
   error: false,
   localBusy: false,
-  get busy() { return this.localBusy || Boolean(activeProgress()); },
+  get busy() { return this.localBusy || Boolean(activeProgress()) || this.emsWorkflowBusy; },
   set busy(value) { this.localBusy = value; },
+  emsWorkflowBusy: false,
   message: "",
   scheduleDrafts: {gdes_w: null, blo_w: null, bup_w: null},
   extendedDrafts: {allowed_feed_in_w: null, allowed_grid_import_w: null},
@@ -961,6 +963,10 @@ function scheduleApplyReason(payload, manual, session, values,
   if (payload && !(payload.control_capabilities?.write_path?.available ?? true)) {
     return controlCapabilityNote(payload) || "Physical writes unavailable for this device.";
   }
+  const handoverReason = emsHandoverReason(manual);
+  if (handoverReason) {
+    return `${handoverReason} Take over manual control first.`;
+  }
   if (!session) return "No active session — start an authorized session to enable Apply controls.";
   const auth = manual?.authorization || {};
   const authorized = Boolean(auth.purpose !== "restore_only" &&
@@ -1190,6 +1196,14 @@ function mountSkeleton() {
   const restoreFinish = el("button", {type: "button", className: "control-restore-button control-restore-compact",
     id: "control-restore-finish"}, "Restore & finish");
   restoreFinish.hidden = true;
+  const emsWorkflow = el("div", {className: "control-ems-workflow",
+    id: "control-ems-workflow", hidden: "hidden", role: "status"});
+  const emsWorkflowText = el("span", {id: "control-ems-workflow-text"});
+  const emsTakeover = el("button", {type: "button", className: "control-primary",
+    id: "control-ems-takeover"}, "Take over manual control");
+  const emsReturn = el("button", {type: "button", className: "control-primary",
+    id: "control-ems-return"}, "Return to autonomous regulation");
+  emsWorkflow.append(emsWorkflowText, emsTakeover, emsReturn);
   const operatorDetails = el("details", {className: "control-operator-details",
     id: "control-operator-details"});
   const operatorDetailsSummary = el("summary", {}, "Details");
@@ -1596,8 +1610,10 @@ function mountSkeleton() {
       el("span", {}, `${spec.symbol} · ${spec.semantics}`), actual);
     const slider = el("input", {type: "range", id: `control-${spec.short}-slider`,
       step: "1", value: "0", "aria-label": `${spec.title} slider watts`});
-    const number = el("input", {type: "number", id: `control-${spec.short}-number`,
-      step: "1", value: "0", "aria-label": `${spec.title} precise watts`});
+    const number = el("input", {type: "text", inputmode: "numeric",
+      pattern: "[+-]?[0-9]*", className: "control-schedule-number",
+      id: `control-${spec.short}-number`, step: "1", value: "0",
+      "aria-label": `${spec.title} precise watts`});
     const desiredCell = el("div", {className: "control-schedule-controls"});
     desiredCell.append(proposed, number, el("span", {className: "control-unit"}, "W"));
     const row = el("div", {className: "control-schedule-row", dataset: {schedule: spec.key},
@@ -1624,8 +1640,10 @@ function mountSkeleton() {
     const title = el("div", {className: "control-schedule-title",
       title: "V1.41/V1.43 signed I32 W field; sign/scope conflict with 2021 definitions unresolved"});
     title.append(el("strong", {}, spec.title), el("span", {}, spec.semantics));
-    const number = el("input", {type: "number", id: `control-${spec.short}-number`,
-      step: "1", value: "0", "aria-label": `${spec.title} watts`});
+    const number = el("input", {type: "text", inputmode: "numeric",
+      pattern: "[+-]?[0-9]*", className: "control-schedule-number",
+      id: `control-${spec.short}-number`, step: "1", value: "0",
+      "aria-label": `${spec.title} watts`});
     const row = el("div", {className: "control-schedule-row control-extended-schedule-row",
       dataset: {extendedSchedule: spec.key}});
     row.append(title, stats, number, el("span", {className: "control-unit"}, "W"));
@@ -1977,12 +1995,13 @@ function mountSkeleton() {
   observationColumn.append(liveStrip, responseCard, researchDetails);
   const mainGrid = el("div", {className: "control-main-grid"});
   mainGrid.append(controlsColumn, observationColumn);
-  shell.append(statusBand, changeBar, settingsStatus, mainGrid, authModal,
-    emsTransferModal);
+  shell.append(statusBand, emsWorkflow, changeBar, settingsStatus, mainGrid,
+    authModal, emsTransferModal);
   host.append(shell);
 
   state.elements = {
     statusBand, statusBadge, statusText, verifiedMode, peakWarning,
+    emsWorkflow, emsWorkflowText, emsTakeover, emsReturn,
     changeBar, pendingSummary, pendingSteps, applyReason, applyChanges,
     discardChanges, modeSegmented, modeSegments, selfUseBlock,
     advanced, advancedBody, liveStrip, liveGrid, researchDetails,
@@ -2077,7 +2096,9 @@ function mountSkeleton() {
     });
     row.number.addEventListener("input", () => {
       const raw = row.number.value;
-      state.scheduleDrafts[spec.key] = raw === "" ? "" : Number(raw);
+      // Keep the exact typed text so intermediate entries such as "-" do not
+      // become NaN or lose the sign while editing.
+      state.scheduleDrafts[spec.key] = raw;
       if (raw !== "" && Number.isFinite(Number(raw))) {
         const min = Number(row.slider.min);
         const max = Number(row.slider.max);
@@ -2203,6 +2224,18 @@ function mountSkeleton() {
   startSession.addEventListener("click", () => startAuthorizedSession());
   cancelAuth.addEventListener("click", () => cancelAuthorization());
   restoreFinish.addEventListener("click", () => restoreAndFinish());
+  emsTakeover.addEventListener("click", () => runEmsWorkflowAction(
+    "manual-control", "Take over manual control",
+    "Take over manual control? Autonomous EMS writes stop, ownership is " +
+    "released, the restoration obligation is preserved, and no physical " +
+    "write is sent.").catch(console.error));
+  emsReturn.addEventListener("click", () => runEmsWorkflowAction(
+    "start", "Return to autonomous regulation",
+    "Return control to autonomous EMS? The controller acquires ownership, " +
+    "runs fresh preflight, and resumes the previously active Fixed Passive " +
+    "profile. Any stored reference change remains pending until explicit " +
+    "Activate reference; no write is sent when the settings already match.").catch(
+    console.error));
   emsTransferOpen.addEventListener("click", () => {
     openEmsTransfer().catch(console.error);
   });
@@ -2392,14 +2425,23 @@ function updateAuthorizationButtons() {
     (payload?.control_capabilities?.available_commands === undefined ||
      payload.control_capabilities.available_commands.length > 0));
   const confirmed = Boolean(e.authorizeAck?.checked);
+  const handoverReason = emsHandoverReason(manual);
   const limits = setup.limits || {};
   const formValidation = authorizationInputValidation(e, limits);
   e.authorizeStart.disabled = Boolean(!allowed || !writeAvailable || state.busy || session || auth.granted ||
-    !setup.configured || !confirmed || compatibility.incompatible || !formValidation.valid);
+    !setup.configured || !confirmed || compatibility.incompatible ||
+    Boolean(handoverReason) || !formValidation.valid);
+  e.authorizeStart.title = handoverReason
+    ? `${handoverReason} Take over manual control first.`
+    : "Create short-lived owner-only authorization and start the manual session";
   e.authorizeRestore.disabled = Boolean(!allowed || state.busy ||
     !manual.restoration_renewal_available || !confirmed || !setup.configured ||
     compatibility.incompatible);
-  e.startSession.disabled = Boolean(!allowed || state.busy || session || !auth.granted);
+  e.startSession.disabled = Boolean(!allowed || state.busy || session || !auth.granted ||
+    Boolean(handoverReason));
+  e.startSession.title = handoverReason
+    ? `${handoverReason} Take over manual control first.`
+    : "Start the authorized manual session";
   e.cancelAuth.disabled = Boolean(!allowed || state.busy || session || !auth.granted);
   e.authorizeStart.hidden = Boolean(auth.granted || session || !setup.configured);
   e.authorizeRestore.hidden = !manual.restoration_renewal_available;
@@ -2413,6 +2455,80 @@ function emsGuardText(manual) {
   const guard = manual.ems_guard;
   if (!guard?.state) return "";
   return `EMS ${guard.state} · writes ${guard.used ?? "—"}/${guard.limit ?? "—"} · restore reserve ${guard.reserve ?? "—"}`;
+}
+
+function emsHandoverReason(manual) {
+  const guard = manual?.ems_guard || {};
+  if (!guard.blocked) return "";
+  return String(guard.reason || "EMS handover required before manual control.");
+}
+
+function renderEmsWorkflow(payload, manual, session) {
+  const e = state.elements;
+  if (!e?.emsWorkflow) return;
+  const guard = manual?.ems_guard || {};
+  const activeTakeover = Boolean(
+    guard.blocked && guard.state === "active_regulation");
+  const manualOwnership = Boolean(
+    guard.state === "manual_ownership" && guard.blocked === false);
+  const visible = Boolean(guard.state && (guard.blocked || manualOwnership));
+  e.emsWorkflow.hidden = !visible;
+  if (!visible) return;
+  let text = "";
+  if (activeTakeover) {
+    text = `${guard.reason || "EMS owns control."} Take over manual control first ` +
+      `(writes ${guard.used ?? "—"}/${guard.limit ?? "—"} · restore reserve ` +
+      `${guard.reserve ?? "—"}).`;
+  } else if (manualOwnership) {
+    text = session
+      ? "Manual ownership is active. Restore the manual baseline with Restore & finish before returning control to autonomous EMS."
+      : "Manual ownership is active and no manual session is running. Return control to autonomous EMS when ready.";
+  } else {
+    text = String(guard.reason ||
+      "EMS ownership status is not ready; verify EMS Controller status.");
+  }
+  sameText(e.emsWorkflowText, text);
+  e.emsWorkflow.dataset.state = activeTakeover ? "takeover_required" :
+    manualOwnership ? "manual_ownership" : "blocked";
+  e.emsTakeover.hidden = !activeTakeover;
+  e.emsTakeover.disabled = Boolean(!activeTakeover || state.emsWorkflowBusy ||
+    !payload?.control_allowed);
+  e.emsTakeover.title = activeTakeover
+    ? "Stop autonomous writes, release EMS ownership and preserve the " +
+      "restoration obligation; no physical write is sent"
+    : "";
+  e.emsReturn.hidden = !manualOwnership;
+  const returnBlockedReason = manualOwnership && session
+    ? "Finish the active manual session with Restore & finish before returning to autonomous regulation."
+    : "";
+  e.emsReturn.disabled = Boolean(!manualOwnership || state.emsWorkflowBusy ||
+    Boolean(returnBlockedReason));
+  e.emsReturn.title = manualOwnership
+    ? (returnBlockedReason ||
+      "Acquire autonomous ownership, run fresh preflight and resume Fixed Passive regulation")
+    : "";
+}
+
+async function runEmsWorkflowAction(action, label, confirmText) {
+  if (!state.active || state.emsWorkflowBusy) return;
+  if (confirmText && !window.confirm(confirmText)) return;
+  state.emsWorkflowBusy = true;
+  state.message = `${label}…`;
+  render();
+  try {
+    const result = await emsControllerAction(action, {});
+    if (result?.request_status !== "success") {
+      throw new Error(result?.message || `${label} was refused`);
+    }
+    state.message = result.message || `${label} complete`;
+    window.dispatchEvent(new CustomEvent("ari:ems-controller-updated"));
+    await refresh();
+  } catch (error) {
+    state.message = `${label} failed: ${error?.message || error}`;
+  } finally {
+    state.emsWorkflowBusy = false;
+    if (state.active) render();
+  }
 }
 
 function renderAuthorization(payload, manual, session) {
@@ -2598,7 +2714,10 @@ function renderAuthorization(payload, manual, session) {
       ? "good" : (compatibility.incompatible ? "danger" : "warning");
   }
   const capabilityNote = controlCapabilityNote(payload);
-  sameText(e.authSetupNote, manual.restoration_renewal_available
+  const handoverReason = emsHandoverReason(manual);
+  sameText(e.authSetupNote, handoverReason
+    ? `${handoverReason} Take over manual control in the EMS workflow before authorizing a manual session.`
+    : manual.restoration_renewal_available
     ? "Restoration only: restore the exact captured original operating mode, Passive schedule " +
       "and Inverter AC block. No experimental adjustments are permitted."
     : !capabilityNote && setup.configured
@@ -2996,6 +3115,8 @@ function operatorPresentation(payload, manual, session, auth, alerts) {
   const templates = {
     forbidden: {badge: "Forbidden", badgeState: "danger", tone: "danger"},
     locked: {badge: "Locked", badgeState: "idle", tone: "neutral"},
+    manual_handover_required: {
+      badge: "EMS takeover required", badgeState: "warning", tone: "warning"},
     authorized_inactive: {badge: "Authorized", badgeState: "accent", tone: "accent"},
     active_available: {badge: "Session active", badgeState: "accent", tone: "accent"},
     active_blocked: {badge: "Command blocked", badgeState: "warning", tone: "warning"},
@@ -3008,7 +3129,10 @@ function operatorPresentation(payload, manual, session, auth, alerts) {
     const template = templates[state];
     let label = "Available — preflight on Apply";
     let detail = "";
-    if (state === "active_blocked") {
+    if (state === "manual_handover_required") {
+      label = "Manual takeover required";
+      detail = operator.detail || emsHandoverReason(manual);
+    } else if (state === "active_blocked") {
       const restriction = permissionRestrictionText(applyPermission);
       label = restriction.label;
       detail = restriction.detail;
@@ -4203,7 +4327,9 @@ function renderPendingChanges(payload, manual, session, pending) {
   sameText(e.pendingSteps, stepText);
   e.pendingSteps.hidden = !stepText;
   let reason = "";
+  const handoverReason = emsHandoverReason(manual);
   if (!allowed) reason = payload.control_forbidden_reason || "Control is unavailable for this device.";
+  else if (handoverReason) reason = `${handoverReason} Take over manual control first.`;
   else if (!session) reason = "Start an authorization session to apply changes.";
   else if (!authorized) reason = "Physical authorization missing, expired or not bound to this session.";
   else if (state.busy) reason = progressLabel() || "Command in progress.";
@@ -4253,8 +4379,11 @@ function renderSettings(payload, manual, session) {
     !applyBlockReason);
   const pending = computePendingPlan(payload, manual, session);
   const settingsCapabilityNote = controlCapabilityNote(payload);
+  const handoverReason = emsHandoverReason(manual);
   sameText(e.settingsStatus, !allowed
     ? (payload.control_forbidden_reason || "Control restricted for this device.")
+    : handoverReason
+      ? `Controls locked — ${handoverReason} Take over manual control first.`
     : settingsCapabilityNote && !session
       ? `${settingsCapabilityNote} Actual verified settings remain visible; controls are locked.`
     : !session
@@ -4545,29 +4674,39 @@ function renderSettings(payload, manual, session) {
     const hasDraft = draft !== null && draft !== undefined;
     const value = displayValues[spec.key];
     const rawValue = rawValues[spec.key];
-    const numericValue = Number(rawValue);
-    const validNumeric = rawValue !== "" && Number.isFinite(numericValue);
+    const numericValue = parseStrictInteger(rawValue);
+    const validNumeric = numericValue !== null;
     const verifiedValue = verifiedValues[spec.key];
     row.slider.min = String(min);
     row.slider.max = String(max);
     row.number.min = String(min);
     row.number.max = String(max);
     row.slider.value = String(validNumeric
-      ? Math.min(max, Math.max(min, Math.round(numericValue)))
+      ? Math.min(max, Math.max(min, numericValue))
       : Math.min(max, Math.max(min, verifiedValue ?? min)));
-    if (document.activeElement !== row.number || hasDraft) {
-      row.number.value = hasDraft && draft === "" ? "" :
-        String(validNumeric ? rawValue : (value ?? ""));
+    if (hasDraft) {
+      row.number.value = String(draft);
+    } else if (document.activeElement !== row.number) {
+      row.number.value = String(validNumeric ? numericValue : (value ?? ""));
     }
     row.slider.disabled = !canControl || !passiveSelected;
     row.number.disabled = !canControl || !passiveSelected;
+    const disabledTitle = handoverReason
+      ? `${handoverReason} Take over manual control first.`
+      : !session ? "Start an authorized session to enable settings."
+      : !authorized ? "Authorization is required to enable settings."
+      : !canControl ? "Control is currently unavailable."
+      : "";
+    row.number.title = disabledTitle ||
+      `Precise ${spec.title} target in W (${min}..${max}, integer)`;
+    row.slider.title = disabledTitle || `${spec.title} slider`;
     const invalidNumber = hasDraft && (draft === "" || !validNumeric ||
-      !Number.isInteger(numericValue) || numericValue < min || numericValue > max);
+      numericValue < min || numericValue > max);
     row.number.setAttribute("aria-invalid", String(invalidNumber));
     row.row.classList.toggle("is-modified",
       pending.changes.some(item => item.group === "Passive" && item.key === spec.key));
     sameText(row.actual, `Measured ${formatNumber(parameter.actual_physical_value, "W")}`);
-    sameText(row.proposed, `Desired ${hasDraft && draft === "" ? "—" :
+    sameText(row.proposed, `Desired ${!hasDraft || draft === "" ? "—" :
       (validNumeric ? `${numericValue} W` : "—")}`);
     sameText(row.verified,
       `Verified ${verifiedValue === null || verifiedValue === undefined ? "—" : `${verifiedValue} W`}`);
@@ -5883,6 +6022,7 @@ function render() {
   const manual = payload.manual_research || {};
   const session = payload.session;
   updateControlDeviceLabels(payload.device_id, payload);
+  renderEmsWorkflow(payload, manual, session);
   renderStatus(payload, manual, session);
   renderAuthorization(payload, manual, session);
   renderSettings(payload, manual, session);

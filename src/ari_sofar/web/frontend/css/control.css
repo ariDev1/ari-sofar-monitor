@@ -26,6 +26,15 @@
 }
 
 .control-workspace { padding: 0; }
+.control-ems-workflow {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px;
+  padding: 3px 7px; border: 1px solid var(--warning);
+  border-radius: var(--radius-panel); background: var(--warn-soft);
+  color: var(--text); font: 600 .58rem/1.3 var(--mono);
+}
+.control-ems-workflow[hidden] { display: none; }
+.control-ems-workflow > span { flex: 1 1 260px; min-width: 0; overflow-wrap: anywhere; }
+.control-ems-workflow button[hidden] { display: none; }
 .control-shell { display: grid; gap: 4px; }
 .control-inline { gap: 4px; }
 .control-main-grid {
@@ -485,7 +494,8 @@
   accent-color: var(--accent); border: 0; cursor: pointer;
 }
 .control-schedule-row input[type="range"]:disabled { cursor: not-allowed; opacity: .5; }
-.control-schedule-row input[type="number"] {
+.control-schedule-row input[type="number"],
+.control-schedule-row input.control-schedule-number {
   width: 100%; min-height: 24px; padding: 1px 4px; text-align: right;
   background: var(--input); color: var(--text); border: 1px solid var(--border-strong);
   font: 700 0.66rem/1.1 var(--mono);
@@ -1086,7 +1096,8 @@
   .control-schedule-title { grid-area: title; }
   .control-schedule-stats { grid-area: stats; }
   .control-schedule-row > input[type="range"] { grid-area: slider; }
-  .control-schedule-row > input[type="number"] { grid-area: number; }
+  .control-schedule-row > input[type="number"],
+  .control-schedule-row > input.control-schedule-number { grid-area: number; }
   .control-schedule-row > .control-unit { grid-area: unit; }
   .control-schedule-readback { max-width: 100%; }
 }
@@ -1631,13 +1642,15 @@
   font: 600 0.44rem/1.2 var(--mono); white-space: nowrap;
   overflow: hidden; text-overflow: ellipsis;
 }
-.control-passive-block .control-schedule-row input[type="number"] {
+.control-passive-block .control-schedule-row input[type="number"],
+.control-passive-block .control-schedule-row input.control-schedule-number {
   width: 100%; min-width: 0; min-height: 23px; padding: 1px 4px;
   text-align: right; background: var(--input); color: var(--text);
   border: 1px solid var(--border-strong);
   font: 700 0.64rem/1.1 var(--mono); font-variant-numeric: tabular-nums;
 }
-.control-passive-block .control-schedule-row input[type="number"][aria-invalid="true"] {
+.control-passive-block .control-schedule-row input[type="number"][aria-invalid="true"],
+.control-passive-block .control-schedule-row input.control-schedule-number[aria-invalid="true"] {
   border-color: var(--warning);
 }
 .control-passive-block .control-schedule-row input[type="range"] {
@@ -1881,3 +1894,13 @@
 .control-transfer-evidence-body { display: grid; gap: 3px; margin-top: 4px; }
 .control-transfer-evidence-list { margin: 0; padding-left: 16px; color: var(--muted);
   font: .54rem/1.4 var(--mono); }
+
+/* Explicit EMS handover / return and reference activation controls. */
+.control-ems-workflow .control-primary {
+  min-height: 22px; padding: 1px 7px;
+  font: 700 .56rem/1.2 var(--mono);
+  border: 1px solid var(--warning); border-radius: var(--radius-control);
+  background: var(--surface); color: var(--text);
+}
+.control-ems-workflow .control-primary:disabled { opacity: .55; cursor: not-allowed; }
+#ems-activate-reference { margin-top: 2px; justify-self: start; }

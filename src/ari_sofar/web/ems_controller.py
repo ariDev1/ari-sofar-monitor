@@ -526,8 +526,8 @@ class EmsControllerProxy:
 
     def execution_action(self, action: str, payload: Mapping[str, Any] | None = None
                          ) -> dict[str, Any]:
-        allowed = {"start", "transfer-activate", "pause", "manual-control",
-                   "stop-restore", "reconcile"}
+        allowed = {"start", "activate-reference", "transfer-activate",
+                   "pause", "manual-control", "stop-restore", "reconcile"}
         if action not in allowed:
             raise EmsControllerProxyError(
                 "Unsupported EMS action", category="invalid_action", status=400)
