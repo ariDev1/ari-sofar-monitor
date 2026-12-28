@@ -239,8 +239,9 @@ def test_shared_apply(shared, tmp_path, monkeypatch, problem):
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("stale_optional_after_pause", [False, True])
 def test_shared_apply_revalidates_owner_telemetry_after_acquisition_pause(
-        shared, tmp_path, monkeypatch):
+        shared, tmp_path, monkeypatch, stale_optional_after_pause):
     """A monitor pause/drain may consume control freshness while the local
     acquisition owner keeps publishing. Apply must rebuild command preflight
     from the fresh owner snapshot after the gate is held instead of refusing
@@ -333,6 +334,31 @@ def test_shared_apply_revalidates_owner_telemetry_after_acquisition_pause(
         return result
 
     monkeypatch.setattr(manager, "_acquire_acquisition_gate", pause_and_publish)
+    post_pause_calls = {"n": 0}
+    if stale_optional_after_pause:
+        original_preflight = manager._physical_preflight
+
+        def flaky_post_pause_preflight(*args, **kwargs):
+            preflight, frame = original_preflight(*args, **kwargs)
+            if clock_shift["s"] > 0 and post_pause_calls["n"] == 0:
+                post_pause_calls["n"] += 1
+                modified = dict(preflight)
+                modified.update(
+                    ready=False,
+                    status="BLOCKED",
+                    blockers=[{
+                        "code": "required_measurement_not_control_fresh",
+                        "measurement": "dc_bus_voltage_v",
+                        "quality": "valid",
+                        "classification": "research_usable",
+                        "detail": "Optional dc-bus telemetry stale after pause",
+                    }],
+                    blocker_codes=["required_measurement_not_control_fresh"])
+                return modified, frame
+            return preflight, frame
+
+        monkeypatch.setattr(manager, "_physical_preflight",
+                            flaky_post_pause_preflight)
 
     url = f"/api/v1/ems/devices/{device.id}/control/"
 
@@ -355,6 +381,8 @@ def test_shared_apply_revalidates_owner_telemetry_after_acquisition_pause(
             assert gateway.writes[-1] == (0x1187, [0, 0, 0, 197, 0, 400])
             timing = result["timing"]
             assert timing["dispatch_preflight_s"] >= 0
+            assert timing["dispatch_preflight_attempts"] == (
+                2 if stale_optional_after_pause else 1)
             assert timing["dispatch_preflight_reserve_s"] == 1.0
             assert timing["dispatch_preflight_margin_blockers"] == []
 

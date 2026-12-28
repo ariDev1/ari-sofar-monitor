@@ -395,6 +395,7 @@ DEFAULT_POST_WRITE_REFRESH_WAIT_S = 25.0
 # rebuilt before local/gateway command ownership handover and pre-write
 # readback. The reserve only has to cover that short dispatch tail.
 DISPATCH_FRESHNESS_RESERVE_S = 1.0
+DISPATCH_PREFLIGHT_MAX_ATTEMPTS = 4
 CONTROL_ACQUISITION_OPTIONAL = ("state", "dc_bus_voltage")
 # Required measurements refreshed by an essential electrical/optional cycle.
 # Diagnostic-derived evidence (faults, BMS, mode, passive config) is excluded.
@@ -10792,54 +10793,95 @@ class InteractiveControlManager:
                 # keeps publishing fresh snapshots. Rebuild the command
                 # preflight from that owner snapshot after the gate is held so
                 # the final freshness check covers only ownership handover and
-                # pre-write readback.
+                # pre-write readback. Optional control telemetry (for example
+                # dc_bus_voltage_v, polled every few seconds) can still be
+                # between owner cycles on the first post-pause publication;
+                # retry a bounded number of times for freshness-only blockers.
                 progress.stage(
                     "Revalidating telemetry after acquisition pause")
                 dispatch_preflight_started = time.perf_counter()
-                fresh_preflight, fresh_frame = self._physical_preflight(
-                    device, session, authorization,
-                    original_value=original_value,
-                    proposed_value=proposed_value, changes=changes,
-                    current_value=current_value,
-                    current_mode=current_verified.get("energy_storage_mode"),
-                    action=action, register_address=register)
+                dispatch_preflight_attempts = 0
+                dispatch_preflight_sleep_s = 0.0
+                margin_blockers = []
+                fresh_preflight = {}
+                fresh_frame = None
+                poll_interval = 1.0
+                try:
+                    poll_interval = float(getattr(device, "poll_interval", 1.0))
+                except (TypeError, ValueError):
+                    pass
+                retry_sleep_s = min(1.0, max(0.1, poll_interval))
+                while True:
+                    dispatch_preflight_attempts += 1
+                    fresh_preflight, fresh_frame = self._physical_preflight(
+                        device, session, authorization,
+                        original_value=original_value,
+                        proposed_value=proposed_value, changes=changes,
+                        current_value=current_value,
+                        current_mode=current_verified.get("energy_storage_mode"),
+                        action=action, register_address=register)
+                    margin_blockers = []
+                    if fresh_preflight.get("ready"):
+                        required = _dispatch_required_measurements(
+                            fresh_frame, is_schedule=is_schedule, action=action,
+                            proposed_value=proposed_value)
+                        future_reference = (
+                            datetime.now(timezone.utc) +
+                            timedelta(seconds=DISPATCH_FRESHNESS_RESERVE_S))
+                        fresh_future = DEFAULT_FRESHNESS_POLICY.evaluate_frame(
+                            fresh_frame,
+                            reference_time=future_reference.isoformat())
+                        expiring = sorted(
+                            name for name in required
+                            if name not in fresh_future or
+                            not fresh_future[name].usable_for_control)
+                        if expiring:
+                            fresh_preflight = dict(fresh_preflight)
+                            fresh_preflight["ready"] = False
+                            fresh_preflight["status"] = (
+                                "RETRYING_DISPATCH_FRESHNESS")
+                            margin_blockers = [{
+                                "code": "required_measurement_not_control_fresh",
+                                "measurement": name,
+                                "detail": (
+                                    "Fresh owner telemetry remains "
+                                    "control-usable now but expires within the "
+                                    "post-pause ownership handover/dispatch "
+                                    "reserve "
+                                    f"({DISPATCH_FRESHNESS_RESERVE_S:g}s)"),
+                                "classification": "stale",
+                            } for name in expiring]
+                            fresh_preflight["blockers"] = list(
+                                fresh_preflight.get("blockers") or ()) + (
+                                margin_blockers)
+                            fresh_preflight["blocker_codes"] = list(dict.fromkeys([
+                                *(fresh_preflight.get("blocker_codes") or ()),
+                                *(item["code"] for item in margin_blockers)]))
+                    if fresh_preflight.get("ready"):
+                        break
+                    retryable_post_pause = bool(
+                        fresh_preflight.get("blockers") and
+                        all(
+                            isinstance(item, Mapping) and
+                            item.get("code") == (
+                                "required_measurement_not_control_fresh") and
+                            item.get("classification") != "unsupported" and
+                            item.get("quality") != "unsupported"
+                            for item in fresh_preflight.get("blockers") or ()))
+                    if (not retryable_post_pause or
+                            dispatch_preflight_attempts >=
+                            DISPATCH_PREFLIGHT_MAX_ATTEMPTS):
+                        break
+                    time.sleep(retry_sleep_s)
+                    dispatch_preflight_sleep_s += retry_sleep_s
                 dispatch_preflight_elapsed = round(
                     time.perf_counter() - dispatch_preflight_started, 3)
-                margin_blockers = []
-                if fresh_preflight.get("ready"):
-                    required = _dispatch_required_measurements(
-                        fresh_frame, is_schedule=is_schedule, action=action,
-                        proposed_value=proposed_value)
-                    future_reference = (
-                        datetime.now(timezone.utc) +
-                        timedelta(seconds=DISPATCH_FRESHNESS_RESERVE_S))
-                    fresh_future = DEFAULT_FRESHNESS_POLICY.evaluate_frame(
-                        fresh_frame, reference_time=future_reference.isoformat())
-                    expiring = sorted(
-                        name for name in required
-                        if name not in fresh_future or
-                        not fresh_future[name].usable_for_control)
-                    if expiring:
-                        fresh_preflight = dict(fresh_preflight)
-                        fresh_preflight["ready"] = False
-                        fresh_preflight["status"] = "RETRYING_DISPATCH_FRESHNESS"
-                        margin_blockers = [{
-                            "code": "required_measurement_not_control_fresh",
-                            "measurement": name,
-                            "detail": (
-                                "Fresh owner telemetry remains control-usable "
-                                "now but expires within the post-pause "
-                                "ownership handover/dispatch reserve "
-                                f"({DISPATCH_FRESHNESS_RESERVE_S:g}s)"),
-                            "classification": "stale",
-                        } for name in expiring]
-                        fresh_preflight["blockers"] = list(
-                            fresh_preflight.get("blockers") or ()) + margin_blockers
-                        fresh_preflight["blocker_codes"] = list(dict.fromkeys([
-                            *(fresh_preflight.get("blocker_codes") or ()),
-                            *(item["code"] for item in margin_blockers)]))
                 if timing is not None:
                     timing["dispatch_preflight_s"] = dispatch_preflight_elapsed
+                    timing["dispatch_preflight_attempts"] = (
+                        dispatch_preflight_attempts)
+                    timing["dispatch_preflight_sleep_s"] = round(
+                        dispatch_preflight_sleep_s, 3)
                     timing["dispatch_preflight_reserve_s"] = (
                         DISPATCH_FRESHNESS_RESERVE_S)
                     timing["dispatch_preflight_margin_blockers"] = list(
