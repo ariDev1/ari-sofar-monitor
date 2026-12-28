@@ -1995,7 +1995,10 @@ restoration or audit contracts.
   of hiding offered modes. Mode-specific editor visibility follows the local
   desired selection, not the verified mode: selecting Passive immediately shows
   all three Passive fields from Self-use or Peak Shaving, never waits for Peak
-  Shaving threshold setup and never transmits a command by itself.
+  Shaving threshold setup and never transmits a command by itself. If a
+  refresh temporarily lacks mode evidence, the panel retains the last verified
+  mode and shows `Mode unverified · last Passive (3)` instead of coercing a
+  missing value to Self-use (0) and jumping between mode panels.
 * **Mode-specific settings:** Self-use shows a concise autonomous-operation
   description. Passive shows all three atomic `0x1187/6` settings together as
   `Grid power target (Gdes)`, `Battery minimum (Blo)` and `Maximum battery

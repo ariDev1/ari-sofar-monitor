@@ -2244,3 +2244,109 @@ def test_operating_mode_controls_have_no_overlap_at_1024_and_1920(tmp_path):
                 browser.close()
     finally:
         service["stop"]()
+
+
+def test_operating_mode_panel_stays_passive_when_evidence_temporarily_missing(
+        tmp_path):
+    playwright = pytest.importorskip("playwright.sync_api")
+    from test_unbalanced_support_physical import _seed_energy_storage_mode
+    service = _start_control_service(tmp_path, with_template=True)
+    _seed_energy_storage_mode(service["production"], service["home"].id, 3)
+    try:
+        with playwright.sync_playwright() as tool:
+            browser = tool.chromium.launch()
+            page = browser.new_page(viewport={"width": 1280, "height": 1000})
+            errors = []
+            page.on("pageerror", lambda error: errors.append(str(error)))
+            page.on("console", lambda message: errors.append(message.text)
+                    if message.type == "error" else None)
+            state = {"missing": False}
+
+            def mutate_control(route):
+                if route.request.method != "GET":
+                    route.continue_()
+                    return
+                response = route.fetch()
+                payload = response.json()
+                if state["missing"]:
+                    manual = payload.get("manual_research") or {}
+                    mode_control = manual.setdefault("mode_control", {})
+                    mode_control["current_verified_mode"] = None
+                    mode_control["actual_physical_mode"] = None
+                    live = manual.setdefault("live", {})
+                    live.setdefault("values", {})["energy_management_mode"] = None
+                    for parameter in payload.get("parameters") or []:
+                        if parameter.get("key") == "energy_storage_mode":
+                            parameter["actual_physical_value"] = None
+                    top_live = payload.get("live") or {}
+                    top_live.setdefault("computed", {})[
+                        "energy_management_mode"] = None
+                route.fulfill(response=response, json=payload)
+
+            page.route(
+                "**/api/v1/ems/devices/inverter_home/control",
+                mutate_control)
+            try:
+                _open_control_workspace(page, service)
+                page.wait_for_function(
+                    """() => document.getElementById('control-mode-actual')
+                        ?.textContent?.trim() === 'Passive (3)'""",
+                    timeout=15000)
+                assert page.locator("#control-mode-segment-3").get_attribute(
+                    "aria-checked") == "true"
+                assert page.locator("#control-schedule-block").is_visible()
+                assert page.locator("#control-self-use-block").is_hidden()
+                page.evaluate("""() => {
+                    window.__selectedModes = ['3'];
+                    const record = () => {
+                        for (const mode of ['0', '3', '4']) {
+                            const node = document.getElementById(
+                                `control-mode-segment-${mode}`);
+                            if (node?.getAttribute('aria-checked') === 'true') {
+                                if (window.__selectedModes.at(-1) !== mode) {
+                                    window.__selectedModes.push(mode);
+                                }
+                            }
+                        }
+                    };
+                    const observer = new MutationObserver(record);
+                    for (const mode of ['0', '3', '4']) {
+                        const node = document.getElementById(
+                            `control-mode-segment-${mode}`);
+                        if (node) observer.observe(node, {
+                            attributes: true,
+                            attributeFilter: ['aria-checked', 'class'],
+                        });
+                    }
+                    window.__modeObserver = observer;
+                }""")
+                state["missing"] = True
+                page.wait_for_function(
+                    """() => /Mode unverified/.test(
+                        document.getElementById('control-mode-actual')
+                        ?.textContent || '')""",
+                    timeout=12000)
+                assert page.locator("#control-mode-segment-3").get_attribute(
+                    "aria-checked") == "true"
+                assert page.locator("#control-mode-segment-0").get_attribute(
+                    "aria-checked") == "false"
+                assert page.locator("#control-schedule-block").is_visible()
+                assert page.locator("#control-self-use-block").is_hidden()
+                assert "last Passive (3)" in (
+                    page.locator("#control-mode-actual").inner_text())
+                page.wait_for_timeout(1200)
+                assert page.evaluate("() => window.__selectedModes") == ["3"]
+                state["missing"] = False
+                page.wait_for_function(
+                    """() => document.getElementById('control-mode-actual')
+                        ?.textContent?.trim() === 'Passive (3)'""",
+                    timeout=12000)
+                assert page.locator("#control-mode-segment-3").get_attribute(
+                    "aria-checked") == "true"
+                assert page.evaluate("() => window.__selectedModes") == ["3"]
+                assert not errors, errors
+            finally:
+                page.close()
+                browser.close()
+    finally:
+        service["stop"]()

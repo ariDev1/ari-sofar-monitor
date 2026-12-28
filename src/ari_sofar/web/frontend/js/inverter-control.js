@@ -180,6 +180,7 @@ const state = {
   peakShavingDrafts: {peak_shaving_threshold_1_w: null,
                       peak_shaving_threshold_2_w: null},
   modeDraft: null,
+  lastKnownMode: null,
   remoteDraftMode: "reactive_q",
   remoteDraftValue: null,
   remoteModeDirty: false,
@@ -2244,6 +2245,7 @@ function resetWorkspaceForDevice(deviceId) {
   state.busy = false;
   state.message = "";
   clearAllDrafts();
+  state.lastKnownMode = null;
   state.lastBreach = null;
   state.authFormInitialized = false;
   state.authDialogOpen = false;
@@ -3167,8 +3169,14 @@ function renderStatus(payload, manual, session) {
     ? (payload.device_name || payload.device_id)
     : (payload.control_forbidden_reason || "Physical control unavailable"));
   const verifiedMode = verifiedActualMode(payload, manual);
+  if (verifiedMode !== null && [0, 3, 4].includes(Number(verifiedMode))) {
+    state.lastKnownMode = Number(verifiedMode);
+  }
   sameText(e.verifiedMode, verifiedMode === null
-    ? "Mode unverified" : `${modeLabel(verifiedMode)} (${verifiedMode})`);
+    ? (state.lastKnownMode !== null
+      ? `Mode unverified · last ${modeLabel(state.lastKnownMode)} (${state.lastKnownMode})`
+      : "Mode unverified")
+    : `${modeLabel(verifiedMode)} (${verifiedMode})`);
   e.verifiedMode.dataset.mode = verifiedMode === null ? "" : String(verifiedMode);
   if (capabilityNote) e.statusText.title = capabilityNote;
 
@@ -3700,7 +3708,13 @@ function computePendingPlan(payload, manual, session) {
   let error = "";
   const setError = message => { if (!error && message) error = message; };
   const verifiedMode = verifiedActualMode(payload, manual);
-  let selectedMode = state.modeDraft !== null ? Number(state.modeDraft) : verifiedMode;
+  if (verifiedMode !== null && [0, 3, 4].includes(Number(verifiedMode))) {
+    state.lastKnownMode = Number(verifiedMode);
+  }
+  const stableMode = verifiedMode !== null
+    ? Number(verifiedMode) : state.lastKnownMode;
+  let selectedMode = state.modeDraft !== null
+    ? Number(state.modeDraft) : stableMode;
   if (![0, 3, 4].includes(selectedMode)) selectedMode = 0;
   const modeChanged = verifiedMode === null
     ? state.modeDraft !== null : selectedMode !== Number(verifiedMode);
@@ -4258,8 +4272,14 @@ function renderSettings(payload, manual, session) {
   const actualPhysicalMode = mode.actual_physical_mode;
   const displayedActualMode = actualPhysicalMode ?? liveMode;
   const verifiedMode = verifiedActualMode(payload, manual);
-  const modeDraft = state.modeDraft !== null ? state.modeDraft : verifiedMode;
-  const selectedMode = [0, 3, 4].includes(Number(modeDraft)) ? Number(modeDraft) : 0;
+  if (verifiedMode !== null && [0, 3, 4].includes(Number(verifiedMode))) {
+    state.lastKnownMode = Number(verifiedMode);
+  }
+  const stableMode = verifiedMode !== null
+    ? Number(verifiedMode) : state.lastKnownMode;
+  const modeDraft = state.modeDraft !== null ? state.modeDraft : stableMode;
+  const selectedMode = modeDraft !== null &&
+    [0, 3, 4].includes(Number(modeDraft)) ? Number(modeDraft) : null;
   const peakControlForMode = payload.peak_shaving_control || {};
   const peakModeThresholds = session?.current_verified_values ||
     peakControlForMode.current_verified || peakControlForMode.actual || {};
@@ -4278,19 +4298,22 @@ function renderSettings(payload, manual, session) {
   const modeApplyReason = peakModeThresholdsRequired && !pendingThresholdEdit &&
     !pending.error
     ? "Apply threshold settings first." : (pending.error || applyBlockReason);
-  e.modeSelect.value = String(selectedMode);
+  e.modeSelect.value = selectedMode === null ? "" : String(selectedMode);
   e.modeSelect.disabled = !allowed || state.busy;
   for (const [value, segment] of Object.entries(e.modeSegments || {})) {
     const numeric = Number(value);
     // Mode selection never transmits; keep all offered modes reviewable and
     // explain any apply restriction through the pending action bar instead
-    // of hiding modes.
+    // of hiding modes. A missing transient verification never fabricates
+    // Self-use: retain the last known selection until fresh evidence returns.
     segment.disabled = Boolean(!allowed || state.busy);
-    segment.classList.toggle("is-selected", numeric === selectedMode);
+    segment.classList.toggle("is-selected",
+      selectedMode !== null && numeric === selectedMode);
     segment.classList.toggle("is-verified", verifiedMode !== null && numeric === Number(verifiedMode));
     segment.classList.toggle("is-pending", verifiedMode !== null &&
       numeric === selectedMode && numeric !== Number(verifiedMode));
-    segment.setAttribute("aria-checked", String(numeric === selectedMode));
+    segment.setAttribute("aria-checked", String(
+      selectedMode !== null && numeric === selectedMode));
     segment.title = verifiedMode !== null && numeric === Number(verifiedMode)
       ? `${modeLabel(numeric)} (${numeric}) · verified active mode` +
         (numeric === selectedMode ? "" : " · select to keep or switch desired mode")
@@ -4300,7 +4323,10 @@ function renderSettings(payload, manual, session) {
   e.modeApply.title = modeApplyReason ||
     (canControl ? "Apply selected operating mode" : "Control is unavailable.");
   sameText(e.modeActual, verifiedMode === null
-    ? "Mode unverified" : `${modeLabel(verifiedMode)} (${verifiedMode})`);
+    ? (stableMode !== null
+      ? `Mode unverified · last ${modeLabel(stableMode)} (${stableMode})`
+      : "Mode unverified")
+    : `${modeLabel(verifiedMode)} (${verifiedMode})`);
   e.modeActual.dataset.mode = verifiedMode === null ? "" : String(verifiedMode);
   const pendingMode = state.modeDraft !== null &&
     Number(state.modeDraft) !== Number(verifiedMode);
