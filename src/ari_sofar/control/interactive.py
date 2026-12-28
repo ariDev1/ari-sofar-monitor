@@ -14320,7 +14320,11 @@ class InteractiveControlManager:
             verified_families.append(schedule_family)
 
             remote_expected = _session_original_remote_power(session)
-            if remote_expected is not None:
+            remote_obligated = bool(
+                "remote_power_block" in (
+                    session.get("restoration_obligations") or ()) or
+                session.get("remote_power_block_used"))
+            if remote_expected is not None and remote_obligated:
                 remote_actual = remote_power_values_from_config(config)
                 for name in REMOTE_POWER_KEYS:
                     record = config.get(REMOTE_POWER_EVIDENCE_KEYS[name])

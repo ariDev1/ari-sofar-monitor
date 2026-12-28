@@ -5488,6 +5488,45 @@ def test_reconcile_requires_fresh_verification_of_audit_derived_feed_in_family(
     assert recovered.end_session(home.id)["request_status"] == "success"
 
 
+def test_reconcile_skips_unobligated_stale_remote_power_evidence(tmp_path):
+    """Recovery reconciliation verifies remote power only when captured audit
+    evidence actually obligated that register family."""
+    from ari_sofar.control.interactive import InteractiveControlManager
+
+    app, home, lab, production = _make_physical_service(tmp_path)
+    _seed_zero_schedule(production, home.id)
+    _seed_remote_power_evidence(production, home.id)
+    runtime = app[RUNTIME]
+    runtime.ownership = DummyOwnership()
+    runtime.controls[home.id] = RecordingAcquisitionControl()
+    manager = runtime.interactive_control
+    started = manager.request_session(
+        home.id, {"operator": "test-op", "experiment_id": "stale-remote"})
+    assert started["request_status"] == "success", started
+    assert started["session"]["original_remote_power"]["power_control_flags"] == 0
+    old = (datetime.now(timezone.utc) - timedelta(days=2)).isoformat()
+    with sqlite3.connect(production) as db:
+        db.execute(
+            "UPDATE auxiliary_snapshots SET started_at=?,completed_at=? "
+            "WHERE kind='targeted_regulation_research'", (old, old))
+        db.execute(
+            "UPDATE auxiliary_blocks SET request_started_at=?,"
+            "response_received_at=? WHERE snapshot_id IN ("
+            "SELECT snapshot_id FROM auxiliary_snapshots "
+            "WHERE kind='targeted_regulation_research')", (old, old))
+        db.commit()
+
+    recovered = InteractiveControlManager(runtime)
+    session = recovered.state(home.id)["session"]
+    assert session["recovery_requires_reconciliation"] is True
+    assert "remote_power_block" not in (
+        session.get("restoration_obligations") or ())
+    reconciled = recovered.reconcile_restored_session(home.id)
+    assert reconciled["request_status"] == "success", reconciled
+    assert "remote_power_block" not in reconciled["verified_families"]
+    assert recovered.end_session(home.id)["request_status"] == "success"
+
+
 def test_reconcile_verifies_all_audit_obligated_optional_families(tmp_path):
     from ari_sofar.command.unbalanced_support import (
         encode_peak_shaving_block,
