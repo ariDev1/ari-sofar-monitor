@@ -5353,6 +5353,19 @@ class AutonomousExecutionManager:
                     f"{state!r}",
                     [f"state_{state}"])
             if self._state.get("ownership_held"):
+                # Persist the handover intent before releasing the lease so an
+                # interruption between release and final state persistence can
+                # never leave durable ACTIVE state that auto-reactivates on
+                # restart. Ownership itself remains held until release returns.
+                self._state["state"] = STATE_MANUAL_OWNERSHIP
+                self._state["reason"] = "manual_control_handover_pending"
+                if not self._persist():
+                    return self._persistence_blocked_result() or \
+                        self._blocked_result(
+                            "state_persistence_failed",
+                            "Manual handover intent could not be durably "
+                            "persisted; no write was sent",
+                            ["state_persistence_failed"])
                 if not self._ownership_release("manual_control_handover",
                                                best_effort=False):
                     # Existing ownership remains intact; explicit fail-closed
@@ -5368,7 +5381,13 @@ class AutonomousExecutionManager:
             self._state["state"] = STATE_MANUAL_OWNERSHIP
             self._state["reason"] = "manual_control_handover_ready"
             self._state["last_preflight_blockers"] = []
-            self._persist()
+            if not self._persist():
+                return self._persistence_blocked_result() or \
+                    self._blocked_result(
+                        "state_persistence_failed",
+                        "Manual handover state could not be durably persisted; "
+                        "no write was performed",
+                        ["state_persistence_failed"])
             self._emit("autonomous_manual_handover_ready", "info", {
                 "autonomous_writes_stopped": True,
                 "ownership_released": not bool(
