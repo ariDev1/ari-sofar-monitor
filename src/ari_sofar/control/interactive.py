@@ -391,6 +391,9 @@ RESTORATION_WARNING_S = 600.0
 DEFAULT_RESTORE_RECOVERY_WAIT_S = 90.0
 DEFAULT_APPLY_RECOVERY_WAIT_S = 20.0
 DEFAULT_POST_WRITE_REFRESH_WAIT_S = 25.0
+# Preflight must leave enough control freshness for gate pause, ownership
+# handover and pre-write readback before dispatch revalidates evidence.
+DISPATCH_FRESHNESS_RESERVE_S = 3.0
 CONTROL_ACQUISITION_OPTIONAL = ("state", "dc_bus_voltage")
 # Required measurements refreshed by an essential electrical/optional cycle.
 # Diagnostic-derived evidence (faults, BMS, mode, passive config) is excluded.
@@ -548,6 +551,23 @@ RETRYABLE_FRESHNESS_BLOCKER_CODES = frozenset({
     "battery_limit_voltage_unavailable",
     "battery_current_limit_missing_or_stale",
 })
+
+def _dispatch_required_measurements(frame, *, is_schedule: bool,
+                                    action: str, proposed_value) -> set[str]:
+    from ..command.unbalanced_support import _required_control_measurements
+    required = set(_required_control_measurements(
+        frame, lambda *args, **kwargs: None))
+    if is_schedule and action != "restore" and \
+            isinstance(proposed_value, Mapping):
+        if max(proposed_value.get("blo_w", 0),
+               proposed_value.get("bup_w", 0)) > 0:
+            required.update(("battery_charge_limit_a",
+                             "battery_configured_charge_limit_a"))
+        if proposed_value.get("blo_w", 0) < 0:
+            required.update(("battery_discharge_limit_a",
+                             "battery_configured_discharge_limit_a"))
+    return required
+
 
 def _retryable_evidence(blockers):
     missing = {item.get("measurement") for item in blockers
@@ -10548,6 +10568,55 @@ class InteractiveControlManager:
                         DEFAULT_FRESHNESS_POLICY.rule_for(name).control_max_age_s
                         if name else None),
                 })
+            if preflight.get("ready"):
+                required = _dispatch_required_measurements(
+                    frame, is_schedule=is_schedule, action=action,
+                    proposed_value=proposed_value)
+                future_reference = (datetime.now(timezone.utc) +
+                                    timedelta(seconds=DISPATCH_FRESHNESS_RESERVE_S))
+                reference_text = future_reference.isoformat()
+                fresh_future = DEFAULT_FRESHNESS_POLICY.evaluate_frame(
+                    frame, reference_time=reference_text)
+                expiring = sorted(
+                    name for name in required
+                    if name not in fresh_future or
+                    not fresh_future[name].usable_for_control)
+                if expiring:
+                    now_iso = iso_now()
+                    margin_blockers = [{
+                        "code": "required_measurement_not_control_fresh",
+                        "measurement": name,
+                        "detail": (
+                            "Evidence remains control-usable now but expires "
+                            "within the handover/dispatch freshness reserve "
+                            f"({DISPATCH_FRESHNESS_RESERVE_S:g}s)"),
+                        "classification": "stale",
+                    } for name in expiring]
+                    preflight = dict(preflight)
+                    preflight["ready"] = False
+                    preflight["status"] = "RETRYING_DISPATCH_FRESHNESS"
+                    preflight["blockers"] = list(
+                        preflight.get("blockers") or ()) + margin_blockers
+                    preflight["blocker_codes"] = list(dict.fromkeys([
+                        *(preflight.get("blocker_codes") or ()),
+                        *(item["code"] for item in margin_blockers)]))
+                    for name in expiring:
+                        measurement = frame.measurements.get(name)
+                        freshness_blockers.append({
+                            "measurement": name,
+                            "quality": measurement.quality if measurement else "missing",
+                            "classification": "dispatch_margin_expired",
+                            "observed_at": measurement.observed_at if measurement else None,
+                            "cycle_id": measurement.cycle_id if measurement else None,
+                            "measurement_id": (measurement.measurement_id
+                                               if measurement else None),
+                            "block_id": measurement.block_id if measurement else None,
+                            "source": measurement.source if measurement else None,
+                            "control_max_age_s": (
+                                DEFAULT_FRESHNESS_POLICY.rule_for(name).control_max_age_s),
+                            "reference_time": now_iso,
+                            "reserve_s": DISPATCH_FRESHNESS_RESERVE_S,
+                        })
             attempts += 1
             if initial_evidence_source is None:
                 initial_evidence_source = evidence_source
@@ -11240,15 +11309,9 @@ class InteractiveControlManager:
                                                 "remaining for restoration; request a fresh "
                                                 "authorization or Restore and finish")}])
                             if dispatch_refusal is None:
-                                from ..command.unbalanced_support import _required_control_measurements
-                                required = set(_required_control_measurements(frame, lambda *a, **kw: None))
-                                if is_schedule and action != "restore":
-                                    if max(proposed_value["blo_w"], proposed_value["bup_w"]) > 0:
-                                        required.update(("battery_charge_limit_a",
-                                                         "battery_configured_charge_limit_a"))
-                                    if proposed_value["blo_w"] < 0:
-                                        required.update(("battery_discharge_limit_a",
-                                                         "battery_configured_discharge_limit_a"))
+                                required = _dispatch_required_measurements(
+                                    frame, is_schedule=is_schedule, action=action,
+                                    proposed_value=proposed_value)
                                 fresh = DEFAULT_FRESHNESS_POLICY.evaluate_frame(
                                     frame, reference_time=iso_now())
                                 expired = sorted(k for k in required
