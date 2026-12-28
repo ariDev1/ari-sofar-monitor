@@ -1,0 +1,10 @@
+{
+  "measured_utc": "2026-12-28T18:05Z",
+  "fixture": "synthetic in-memory rolling controller + loopback StatusApi; not production",
+  "control_payload_bytes": 29290,
+  "control_status_p50_ms": 1.808,
+  "control_status_p95_ms": 2.871,
+  "preview_profile_p50_ms": 4.083,
+  "apply_profile_p50_ms": 5.998,
+  "profile_apply_writes": 22
+}

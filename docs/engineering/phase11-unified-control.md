@@ -170,15 +170,21 @@ tests plus directly affected suites):
 - Integrated targeted browser/backend suite after merge: **42 passed** across
   unified browser/backend, Phase 9C operator workflow, EMS panel, Phase 10B
   compatibility, Phase 10 performance browser/API, compact console, EMS browser
-  and controller-viewer tests. Legacy hidden EMS compatibility selectors remain
-  only for static/old-contract tests; the visible operator interface has one
-  Control entry.
+  and controller-viewer tests. Additional browser interaction/manual/operator
+  header/response/capability/preset/Phase 9C tests after the unified merge:
+  **45 passed**. Legacy hidden EMS compatibility selectors remain only for
+  static/old-contract tests; the visible operator interface has one Control
+  entry. One pre-existing restore-render timing race in
+  `test_interactive_control_browser.py` was stabilized by waiting for the
+  already-expected restored mode DOM state; no assertion was weakened.
 - Screenshots (synthetic fixture; outside Git):
   `/tmp/opencode/phase11-screenshots/unified-workspace-automatic.png`,
   `unified-profile-review-modal.png`, `unified-stop-restore-modal.png`,
   `unified-workspace-responsive-light.png`,
   `unified-workspace-ownership-locked.png`.
-- Synthetic performance measurements (`/tmp/opencode/phase11-measurements/`):
+- Synthetic performance measurements (`/tmp/opencode/phase11-measurements/`;
+  committed JSON evidence under
+  `docs/engineering/phase11-performance-evidence/`):
   unified controller `/v1/control` payload **29,290 B**, status p50 **1.81 ms**,
   p95 **2.87 ms**; preview/apply p50 **4.08/6.00 ms** (in-memory synthetic
   gateway). Viewer benchmark (browser 8 s): 15 requests, 214,561 B transferred,

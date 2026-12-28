@@ -1,0 +1,83 @@
+{
+  "api": {
+    "control_full": {
+      "etag": "\"f45bfd4e69ee3eb8871d57966c491baa69f3759b14a3cd6bf5cff3a368542074\"",
+      "max_ms": 39.5935,
+      "p50_ms": 33.3613,
+      "p95_ms": 39.5935,
+      "payload_bytes": 810719,
+      "status": 200
+    },
+    "control_summary": {
+      "etag": "\"579c116acb167183b3c4d2953d02efcd1a2130ebbacad848e057dee61d433e80\"",
+      "max_ms": 21.7792,
+      "p50_ms": 19.2356,
+      "p95_ms": 21.7792,
+      "payload_bytes": 48305,
+      "status": 200
+    },
+    "ems_status": {
+      "etag": null,
+      "max_ms": 0.7756,
+      "p50_ms": 0.6185,
+      "p95_ms": 0.7756,
+      "payload_bytes": 625,
+      "status": 200
+    },
+    "latest": {
+      "etag": null,
+      "max_ms": 1.0007,
+      "p50_ms": 0.8054,
+      "p95_ms": 1.0007,
+      "payload_bytes": 645,
+      "status": 200
+    }
+  },
+  "browser": {
+    "available": true,
+    "duration_s": 5.0,
+    "heap": {
+      "limit": 3760000000,
+      "total": 18200000,
+      "used": 14300000
+    },
+    "heap_after_panel_toggle": {
+      "limit": 3760000000,
+      "total": 18200000,
+      "used": 14300000
+    },
+    "page_errors": [],
+    "request_count": 14,
+    "request_paths": {
+      "/api/v1/devices/inverter_home/diagnostics": 1,
+      "/api/v1/devices/inverter_home/history/series": 7,
+      "/api/v1/devices/inverter_home/latest": 1,
+      "/api/v1/devices/inverter_home/local-history": 2,
+      "/api/v1/devices/inverter_lab/diagnostics": 1,
+      "/api/v1/ems-controller/status": 1,
+      "/api/v1/ems/devices/inverter_home/control": 1
+    },
+    "requests_per_s": 2.8,
+    "resource_entries": 92,
+    "response_bytes_by_path": {
+      "/api/v1/devices/inverter_home/diagnostics": 6809,
+      "/api/v1/devices/inverter_home/history/series": 1646,
+      "/api/v1/devices/inverter_home/latest": 182062,
+      "/api/v1/devices/inverter_home/local-history": 526,
+      "/api/v1/devices/inverter_lab/diagnostics": 4575,
+      "/api/v1/ems-controller/status": 625,
+      "/api/v1/ems/devices/inverter_home/control": 10054
+    },
+    "transferred_bytes_visible": 206297,
+    "ui_panel_toggle_ms": 0.1
+  },
+  "label": "phase11-baseline-old-ui",
+  "note": "Synthetic in-process Viewer fixture; CPU includes the benchmark process and synthetic fixture threads; not a production measurement.",
+  "process": {
+    "idle_cpu_pct": 0.0,
+    "idle_seconds": 3.0,
+    "rss_kb_after": 101340,
+    "rss_kb_before": 83228
+  },
+  "timestamp_utc": "2026-12-28T18:06:41Z"
+}
