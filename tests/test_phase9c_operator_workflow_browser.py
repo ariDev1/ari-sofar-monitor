@@ -5,6 +5,8 @@ configuration, serial port, gateway or inverter is accessed.
 """
 from __future__ import annotations
 
+import hashlib
+import json
 from types import SimpleNamespace as NS
 
 import pytest
@@ -32,9 +34,64 @@ class _FakeEmsExecution:
         self.desired = dict(self.active_profile)
         self.calls = []
 
+    def restoration_preview(self):
+        destination = {
+            "mode": 0, "gdes_w": 0, "blo_w": 0, "bup_w": 0,
+            "timeout_s": 0, "timeout_action": 0,
+        }
+        current = dict(self.active_profile)
+        changes = [
+            {"field": key, "current": current.get(key),
+             "target": destination[key]}
+            for key in ("mode", "gdes_w", "blo_w", "bup_w",
+                        "timeout_s", "timeout_action")
+            if current.get(key) != destination[key]
+        ]
+        return {
+            "available": bool(self.state == "active_regulation"),
+            "reason": None if self.state == "active_regulation"
+            else "restoration_not_required",
+            "destination": destination,
+            "current_profile": current,
+            "steps": [
+                {
+                    "kind": "schedule", "target": "passive_schedule",
+                    "register_address": 0x1187, "register_hex": "0x1187",
+                    "words": [0, 0, 0, 0, 0, 0],
+                    "values": {
+                        "mode": 3, "gdes_w": 0, "blo_w": 0, "bup_w": 0,
+                        "timeout_s": 0, "timeout_action": 0,
+                    },
+                },
+                {
+                    "kind": "mode", "target": "operating_mode",
+                    "register_address": 0x1110, "register_hex": "0x1110",
+                    "words": [0], "values": {"mode": 0},
+                },
+            ],
+            "step_count": 2,
+            "changes": changes,
+            "original_snapshot_digest": "synthetic-original-digest-0123456789abcdef",
+            "no_automatic_retry": True,
+            "preview_only": True,
+        }
+
+    def write_management(self):
+        return {
+            "mode": "rolling_boot_window",
+            "window_s": 600,
+            "max_normal_writes_per_window": 4,
+            "normal_writes_in_window": 7,
+            "normal_write_headroom": max(0, 8 - 7),
+            "restoration_write_reserve": 1,
+            "restoration_writes_bypass_normal_window": True,
+        }
+
     def execution_payload(self):
         active = self.state == "active_regulation"
         return {
+            "configured": True,
+            "enabled": True,
             "state": self.state,
             "active_regulation": active,
             "regulation_confirmed": active,
@@ -60,7 +117,14 @@ class _FakeEmsExecution:
             "desired": dict(self.desired),
             "active_profile": dict(self.active_profile),
             "pending_reference_change": self.desired != self.active_profile,
+            "pending_reference_change_fields": [
+                key for key in ("mode", "gdes_w", "blo_w", "bup_w",
+                                "timeout_s", "timeout_action")
+                if self.desired.get(key) != self.active_profile.get(key)
+            ],
             "normal_write_headroom": 0,
+            "write_management": self.write_management(),
+            "restoration_preview": self.restoration_preview(),
             "status_publication": {
                 "fresh": True,
                 "execution_status_fresh": True,
@@ -104,14 +168,35 @@ class _FakeEmsProxy:
                          config_token_file="synthetic")
         self.execution = _FakeEmsExecution()
         self.client = NS(request=self._client_request)
+        self.profiles = []
+        self.profile_calls = []
 
     def _client_request(self, method, path, token_file=None, payload=None):
         if method == "GET" and path == "/v1/execution":
             return self.execution.execution_payload()
         raise AssertionError(f"unexpected controller request {method} {path}")
 
+    @staticmethod
+    def _profile_digest(name, desired):
+        payload = {"name": name, "profile": "fixed_passive",
+                   "desired": dict(desired)}
+        return hashlib.sha256(json.dumps(
+            payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+    @staticmethod
+    def _preview_digest(active, target):
+        payload = {
+            "contract": "ems_controller_profile_preview_v1",
+            "device_id": "inverter_home",
+            "active_profile": dict(active),
+            "target_profile": dict(target),
+        }
+        return hashlib.sha256(json.dumps(
+            payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
     def execution_action(self, action, payload=None):
-        self.execution.calls.append((action, dict(payload or {})))
+        payload = dict(payload or {})
+        self.execution.calls.append((action, payload))
         if action == "manual-control":
             self.execution.state = "manual_ownership"
             return {
@@ -136,7 +221,250 @@ class _FakeEmsProxy:
                 "changed": True,
                 "physical_transmission": False,
             }
+        if action == "pause":
+            self.execution.state = "paused"
+            return {
+                "request_status": "success",
+                "message": "EMS paused; settings unchanged",
+                "physical_transmission": False,
+            }
+        if action == "stop-restore":
+            self.execution.state = "monitoring"
+            return {
+                "request_status": "success",
+                "message": "Stop & Restore complete; original settings restored and verified",
+                "changed": True,
+                "physical_transmission": False,
+            }
+        if action == "reconcile":
+            return {
+                "request_status": "success",
+                "message": "Reconciliation complete; no write was sent",
+                "physical_transmission": False,
+            }
+        if action == "transfer-activate":
+            self.execution.state = "active_regulation"
+            return {
+                "request_status": "success",
+                "message": "Manual settings transferred and autonomous regulation active",
+                "physical_transmission": False,
+            }
+        if action == "preview-profile":
+            active = dict(self.execution.active_profile)
+            target = dict(payload.get("profile") or {})
+            expected = payload.get("expected_active")
+            if expected is not None and dict(expected) != active:
+                return {
+                    "contract": "ems_controller_profile_preview_v1",
+                    "request_status": "failure",
+                    "ready": False,
+                    "blockers": ["active_profile_changed"],
+                    "blocker_reason": {"message": "Active profile changed"},
+                    "active_profile": active,
+                    "target_profile": target,
+                    "changes": [],
+                    "no_change": True,
+                    "write_impact": {},
+                    "restoration_preview": self.execution.restoration_preview(),
+                    "preview_digest": None,
+                    "physical_transmission": False,
+                }
+            changes = [
+                {"field": key, "current": active.get(key),
+                 "target": target.get(key)}
+                for key in ("mode", "gdes_w", "blo_w", "bup_w",
+                            "timeout_s", "timeout_action")
+                if active.get(key) != target.get(key)
+            ]
+            writes = 1 if any(item["field"] in (
+                "gdes_w", "blo_w", "bup_w") for item in changes) else 0
+            return {
+                "contract": "ems_controller_profile_preview_v1",
+                "request_status": "success",
+                "ready": True,
+                "blockers": [],
+                "blocker_reason": None,
+                "active_profile": active,
+                "target_profile": target,
+                "changes": changes,
+                "no_change": not changes,
+                "write_impact": {
+                    "physical_writes_required": writes,
+                    "change_only": True,
+                    "manual_takeover_required": False,
+                    "operating_mode_change_required": False,
+                    "intermediate_restore_required": False,
+                    "continues_automatic_regulation": True,
+                    "write_management": self.execution.write_management(),
+                },
+                "restoration_preview": self.execution.restoration_preview(),
+                "preview_digest": self._preview_digest(active, target),
+                "physical_transmission": False,
+                "no_automatic_retry": True,
+                "message": "Profile change is ready for explicit confirmation",
+            }
+        if action == "apply-profile":
+            active = dict(self.execution.active_profile)
+            target = dict(payload.get("profile") or {})
+            if payload.get("confirm") is not True:
+                return {
+                    "request_status": "failure",
+                    "error_category": "profile_confirmation_required",
+                    "message": "Explicit confirmation is required",
+                    "blockers": ["profile_confirmation_required"],
+                    "physical_transmission": False,
+                }
+            expected = payload.get("expected_active")
+            if expected is not None and dict(expected) != active:
+                return {
+                    "request_status": "failure",
+                    "error_category": "active_profile_changed",
+                    "message": "The active profile changed since review",
+                    "blockers": ["active_profile_changed"],
+                    "physical_transmission": False,
+                }
+            expected_digest = self._preview_digest(active, target)
+            if payload.get("preview_digest") != expected_digest:
+                return {
+                    "request_status": "failure",
+                    "error_category": "profile_review_stale",
+                    "message": "Profile review is missing or outdated",
+                    "blockers": ["profile_review_stale"],
+                    "physical_transmission": False,
+                }
+            changed = active != target
+            self.execution.active_profile = dict(target)
+            self.execution.desired = dict(target)
+            return {
+                "contract": "ems_controller_profile_apply_v1",
+                "request_status": "success",
+                "changed": changed,
+                "no_change": not changed,
+                "message": "Active profile already matches; no write sent"
+                if not changed else
+                "Automatic profile applied in place; change-only write verified",
+                "active_profile": dict(target),
+                "previous_active_profile": active,
+                "performed_writes": 1 if changed else 0,
+                "write_count_boot": 8 if changed else 7,
+                "physical_transmission": False,
+                "profile_name": payload.get("profile_name"),
+            }
         raise AssertionError(f"unexpected action {action}")
+
+    def profiles_payload(self):
+        return {
+            "contract": "ems_controller_viewer_v1",
+            "configured": True,
+            "online": True,
+            "error": None,
+            "profiles": [dict(item) for item in self.profiles],
+            "saving_never_activates": True,
+            "physical_write_capability": False,
+            "physical_transmission": False,
+        }
+
+    def save_profile(self, payload):
+        self.profile_calls.append(("save_profile", dict(payload)))
+        name = str(payload.get("name") or "").strip()
+        label = str(payload.get("label") or name).strip() or name
+        desired = {
+            key: int(payload["desired"][key])
+            for key in ("mode", "gdes_w", "blo_w", "bup_w",
+                        "timeout_s", "timeout_action")
+        }
+        existing = next((item for item in self.profiles
+                         if item["name"] == name), None)
+        if existing is not None and not payload.get("overwrite"):
+            raise ValueError("operating profile already exists: " + name)
+        profile = {
+            "name": name,
+            "label": label,
+            "desired": desired,
+            "digest": self._profile_digest(name, desired),
+            "profile": "fixed_passive",
+            "activation_performed": False,
+        }
+        self.profiles = [item for item in self.profiles
+                         if item["name"] != name] + [profile]
+        self.profiles.sort(key=lambda item: item["name"])
+        return {
+            "contract": "ems_controller_viewer_v1",
+            "configured": True,
+            "online": True,
+            "saved": True,
+            "profile": profile,
+            "profiles": [dict(item) for item in self.profiles],
+            "activation_performed": False,
+            "physical_write_capability": False,
+            "physical_transmission": False,
+        }
+
+    def delete_profile(self, name):
+        self.profile_calls.append(("delete_profile", name))
+        before = len(self.profiles)
+        self.profiles = [item for item in self.profiles
+                         if item["name"] != name]
+        return {
+            "contract": "ems_controller_viewer_v1",
+            "configured": True,
+            "online": True,
+            "deleted": len(self.profiles) != before,
+            "profiles": [dict(item) for item in self.profiles],
+            "activation_performed": False,
+            "physical_write_capability": False,
+            "physical_transmission": False,
+        }
+
+    def control_payload(self):
+        status = self.status_payload(events_limit=50)
+        controller = status["controller"]
+        execution = self.execution.execution_payload()
+        desired = dict(self.execution.desired)
+        configuration = {
+            "contract": "ems_controller_configuration_v1",
+            "device_id": "inverter_home",
+            "profile": "fixed_passive",
+            "desired": desired,
+            "editable_fields": ["gdes_w", "blo_w", "bup_w"],
+            "editable_bounds": {
+                "gdes_w": {"min": -500, "max": 400, "unit": "W"},
+                "blo_w": {"min": -200, "max": 400, "unit": "W"},
+                "bup_w": {"min": 0, "max": 400, "unit": "W"},
+            },
+            "fixed_fields": {"mode": 3, "timeout_s": 0, "timeout_action": 0},
+            "constraints": ["blo_w <= bup_w", "integers only"],
+            "storage": {"source": "test"},
+            "previous_profile": None,
+            "rollback_available": False,
+        }
+        return {
+            "contract": "ems_controller_viewer_v1",
+            "configured": True,
+            "online": True,
+            "error": None,
+            "control": {
+                "contract": "ari_sofar_unified_control_v1",
+                "device_id": "inverter_home",
+                "service": "ems-controller",
+                "service_version": "test",
+                "status_publication": status["status_publication"],
+                "overall_status": controller["overall_status"],
+                "execution": execution,
+                "configuration": configuration,
+                "profiles": [dict(item) for item in self.profiles],
+                "restoration_preview": self.execution.restoration_preview(),
+                "evidence": controller.get("evidence") or {
+                    "battery": {}, "protection": {}, "operating_state": None,
+                    "faults": []},
+                "communication": {"state": "online",
+                                  "consecutive_failures": 0},
+                "physical_write_capability": True,
+                "physical_transmission": False,
+            },
+            "physical_write_capability": True,
+            "physical_transmission": False,
+        }
 
     def _differences(self):
         fields = (
@@ -379,6 +707,17 @@ def test_inverter_control_explicit_ems_takeover_and_return_workflow(
 class _LegacyEmsProxy(_FakeEmsProxy):
     """Simulate the previous controller without the new confirmation contract."""
 
+    def control_payload(self):
+        return {
+            "contract": "ems_controller_viewer_v1",
+            "configured": True,
+            "online": False,
+            "error": {"category": "controller_unavailable",
+                      "message": "legacy controller does not expose unified control"},
+            "control": None,
+            "physical_write_capability": False,
+        }
+
     def status_payload(self, *, events_limit=50):
         payload = super().status_payload(events_limit=events_limit)
         execution = payload["controller"]["execution"]
@@ -407,8 +746,8 @@ def test_ems_panel_with_legacy_controller_hides_new_activation_contract(
                 page.goto(service["url"])
                 page.locator("#device-select option").nth(1).wait_for(
                     state="attached", timeout=20000)
-                page.locator("#ems-controller-open").click()
-                page.locator("#ems-controller-panel").wait_for(
+                page.locator("#control-open").click()
+                page.locator("#inverter-control-panel").wait_for(
                     state="visible", timeout=10000)
                 page.locator("#ems-controller-actions").wait_for(
                     state="visible", timeout=10000)
@@ -440,8 +779,8 @@ def test_ems_panel_save_pending_reference_and_explicit_activation(tmp_path):
                 page.goto(service["url"])
                 page.locator("#device-select option").nth(1).wait_for(
                     state="attached", timeout=20000)
-                page.locator("#ems-controller-open").click()
-                page.locator("#ems-controller-panel").wait_for(
+                page.locator("#control-open").click()
+                page.locator("#inverter-control-panel").wait_for(
                     state="visible", timeout=10000)
                 budget_text = page.locator("#ems-execution-budget").inner_text()
                 assert "7/8" in budget_text

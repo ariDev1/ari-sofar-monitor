@@ -4,27 +4,39 @@
 import {
   emsControllerStatus, emsControllerConfiguration,
   emsControllerSaveConfiguration, emsControllerAction,
+  emsControllerControl, emsControllerProfiles,
+  emsControllerProfileSave, emsControllerProfileDelete,
 } from "./api.js";
-import {createRefreshScheduler} from "./refresh-scheduler.js";
 
 const REFRESH_MS = 5000;
-let refreshScheduler = null;
 const DEFAULT_BOUNDS = {
   gdes_w: {min: -500, max: 400},
   blo_w: {min: -200, max: 400},
   bup_w: {min: 0, max: 400},
+};
+const PROFILE_FIELDS = ["mode", "gdes_w", "blo_w", "bup_w",
+  "timeout_s", "timeout_action"];
+const PROFILE_LABELS = {
+  mode: "Mode", gdes_w: "Gdes", blo_w: "Blo", bup_w: "Bup",
+  timeout_s: "Timeout", timeout_action: "Timeout action",
 };
 const state = {
   open: false,
   loaded: false,
   online: null,
   status: null,
+  controlEnvelope: null,
+  unified: null,
   events: [],
+  profiles: [],
+  profilesLoaded: false,
+  needsProfiles: true,
   configuration: null,
   editing: false,
   dirty: false,
   busy: false,
   actionBusy: false,
+  profileBusy: false,
   reconciling: false,
   statusInFlight: false,
   statusSeq: 0,
@@ -33,12 +45,23 @@ const state = {
   needsConfiguration: true,
   configurationSignature: null,
   drafts: {},
+  profileDraft: null,
+  profileDraftDirty: false,
+  loadedProfileName: null,
+  profilePreview: null,
+  profileModal: {open: false, busy: false, preview: null, error: ""},
+  restoreModal: {open: false, busy: false, error: ""},
+  feedback: {tone: "", text: ""},
+  manual: null,
+  liveNodes: new Map(),
   message: "",
   error: "",
   timer: null,
   sections: {},
   elements: {},
 };
+let refreshHook = null;
+let windowListenersBound = false;
 
 function el(tag, attrs = {}, text = null) {
   const node = document.createElement(tag);
@@ -238,48 +261,130 @@ function openManualControlPanel() {
   if (panel?.hidden) document.getElementById("control-open")?.click();
 }
 
+function requestUnifiedRefresh() {
+  if (refreshHook) {
+    try { refreshHook(); return; } catch (error) { console.error(error); }
+  }
+}
+
 async function runExecutionAction(action, label, {
-  confirmText = "", openManual = false, payload = {},
+  confirmText = "", openManual = false, payload = {}, skipConfirm = false,
 } = {}) {
-  if (state.actionBusy || state.reconciling) return;
+  if (state.actionBusy || state.reconciling) return false;
   const stale = controlsAreStale();
   if (stale && action !== "stop-restore") {
     state.error = "Authoritative status is stale; wait for a fresh status before using this control.";
     state.message = "";
+    state.feedback = {tone: "danger", text: state.error};
     render();
-    return;
+    return false;
   }
-  if (confirmText && !window.confirm(confirmText)) return;
+  if (confirmText && !skipConfirm && !window.confirm(confirmText)) return false;
   state.actionBusy = true;
   state.message = "";
   state.error = "";
+  state.feedback = {tone: "", text: `${label}…`};
   render();
+  let succeeded = false;
   try {
     const result = await emsControllerAction(action, payload);
     if (result?.request_status !== "success") {
       throw new Error(result?.message || `${label} was refused`);
     }
     state.message = result.message || `${label} complete`;
+    state.feedback = {tone: "good", text: state.message};
+    succeeded = true;
     if (openManual || action === "manual-control") openManualControlPanel();
     window.dispatchEvent(new CustomEvent("ari:ems-controller-updated"));
   } catch (error) {
     state.error = sanitizeMessage(error, `${label} could not be completed`);
+    state.feedback = {tone: "danger", text: state.error};
   } finally {
     state.actionBusy = false;
-    await refreshStatus();
+    if (state.open) {
+      if (action === "manual-control" || action === "start" ||
+          action === "stop-restore" || action === "pause" ||
+          action === "reconcile" || action === "transfer-activate") {
+        requestUnifiedRefresh();
+      } else {
+        await refreshStatus();
+      }
+    }
+    render();
   }
+  return succeeded;
+}
+
+function mergedController() {
+  const status = state.status || {};
+  const base = status.controller || {};
+  const unified = state.unified || state.controlEnvelope?.control || null;
+  if (!unified || typeof unified !== "object" || !unified.contract) return base;
+  const baseConfig = base.configuration || {};
+  const unifiedConfig = unified.configuration || {};
+  const baseExec = base.execution || {};
+  const unifiedExec = unified.execution || {};
+  const baseEvidence = base.evidence || {};
+  const unifiedEvidence = unified.evidence || {};
+  const restorationPreview = unified.restoration_preview ??
+    unifiedExec.restoration_preview ?? baseExec.restoration_preview ??
+    base.restoration_preview ?? null;
+  return {
+    ...base,
+    ...unified,
+    overall_status: unified.overall_status ?? base.overall_status,
+    status_publication: unified.status_publication ?? base.status_publication ??
+      status.status_publication,
+    execution: {
+      ...baseExec,
+      ...unifiedExec,
+      ownership: {
+        ...(baseExec.ownership || {}),
+        ...(unifiedExec.ownership || {}),
+      },
+      actions: unifiedExec.actions || baseExec.actions || {},
+      restoration_preview: restorationPreview,
+    },
+    configuration: {
+      ...baseConfig,
+      ...unifiedConfig,
+      actual: baseConfig.actual ?? unifiedConfig.actual,
+      desired: unifiedConfig.desired ?? baseConfig.desired,
+      differences: baseConfig.differences ?? unifiedConfig.differences ?? [],
+      comparison_status: baseConfig.comparison_status ??
+        unifiedConfig.comparison_status,
+    },
+    evidence: {
+      ...baseEvidence,
+      ...unifiedEvidence,
+      battery: {...(baseEvidence.battery || {}),
+        ...(unifiedEvidence.battery || {})},
+      protection: {...(baseEvidence.protection || {}),
+        ...(unifiedEvidence.protection || {})},
+    },
+    acquisition: base.acquisition,
+    freshness: base.freshness,
+    blockers: base.blockers || [],
+    controller: base.controller,
+    profiles: Array.isArray(state.profiles) && state.profiles.length
+      ? state.profiles : (unified.profiles || base.profiles || []),
+    restoration_preview: restorationPreview,
+    communication: unified.communication ?? base.communication ?? {},
+  };
 }
 
 function configValues() {
+  const controller = mergedController();
   const desired = state.configuration?.configuration?.desired ||
-    state.status?.controller?.configuration?.desired ||
-    state.status?.controller?.profile?.desired || {};
-  const actual = state.status?.controller?.configuration?.actual || {};
+    controller?.configuration?.desired ||
+    controller?.profile?.desired || {};
+  const actual = controller?.configuration?.actual || {};
   return {desired, actual};
 }
 
 function differenceFields() {
-  const differences = state.status?.controller?.configuration?.differences || [];
+  const controller = mergedController();
+  const differences = controller?.configuration?.differences || [];
   return new Set(differences.map(item => item.field));
 }
 
@@ -297,6 +402,127 @@ function profileSummary(controller) {
       .some(value => value === null || value === undefined)) return "";
   const modeName = values.mode === 3 ? "Passive" : "Mode";
   return `${modeName} ${values.mode} / ${values.gdes_w} / ${values.blo_w} / ${values.bup_w}`;
+}
+
+function formatProfile(profile, {short = false} = {}) {
+  if (!profile || typeof profile !== "object") return "—";
+  const mode = profile.mode ?? "—";
+  const g = profile.gdes_w ?? "—";
+  const lo = profile.blo_w ?? "—";
+  const up = profile.bup_w ?? "—";
+  if (short) return `Mode ${mode} / ${g} / ${lo} / ${up} W`;
+  return `Mode ${mode} / Gdes ${g} W / Blo ${lo} W / Bup ${up} W` +
+    (profile.timeout_s !== undefined || profile.timeout_action !== undefined
+      ? ` / timeout ${profile.timeout_s ?? "—"} s action ${profile.timeout_action ?? "—"}`
+      : "");
+}
+
+function sameProfile(a, b) {
+  if (!a || !b) return false;
+  return PROFILE_FIELDS.every(key => Number(a[key]) === Number(b[key]));
+}
+
+function activeProfile(controller = mergedController()) {
+  const execution = controller?.execution || {};
+  if (execution.active_profile && typeof execution.active_profile === "object")
+    return {...execution.active_profile};
+  const actual = controller?.configuration?.actual;
+  if (actual && actual.mode !== null && actual.mode !== undefined) {
+    const profile = {};
+    for (const key of PROFILE_FIELDS) profile[key] = actual[key];
+    if (PROFILE_FIELDS.every(key => profile[key] !== null &&
+        profile[key] !== undefined && Number.isFinite(Number(profile[key]))))
+      return profile;
+  }
+  return null;
+}
+
+function restorationPreview(controller = mergedController()) {
+  return controller?.restoration_preview ||
+    controller?.execution?.restoration_preview || null;
+}
+
+function profileDraftValues() {
+  const draft = state.profileDraft;
+  if (!draft) return null;
+  return {...draft};
+}
+
+function validateProfileDraft() {
+  const draft = state.profileDraft;
+  const bounds = state.unified?.configuration?.editable_bounds ||
+    state.configuration?.configuration?.editable_bounds || DEFAULT_BOUNDS;
+  if (!draft) return {valid: false, error: "No automatic profile draft loaded."};
+  const values = {};
+  for (const key of PROFILE_FIELDS) {
+    const raw = String(draft[key] ?? "").trim();
+    if (raw === "" || !/^[+-]?\d+$/.test(raw)) {
+      return {valid: false, error: `${PROFILE_LABELS[key]}: integer value required`};
+    }
+    const value = Number(raw);
+    if (!Number.isInteger(value)) {
+      return {valid: false, error: `${PROFILE_LABELS[key]}: integer value required`};
+    }
+    if (bounds[key] && (value < Number(bounds[key].min) ||
+        value > Number(bounds[key].max))) {
+      return {valid: false, error: `${PROFILE_LABELS[key]} must be within ` +
+        `${bounds[key].min}..${bounds[key].max} ${bounds[key].unit || "W"}`.trim()};
+    }
+    values[key] = value;
+  }
+  if (values.mode !== 3) return {valid: false, error: "Fixed Passive mode must be 3"};
+  if (values.timeout_s !== 0 || values.timeout_action !== 0)
+    return {valid: false, error: "Timeout and action are fixed at 0/0"};
+  if (values.blo_w > values.bup_w)
+    return {valid: false, error: "Blo must be <= Bup"};
+  return {valid: true, values};
+}
+
+function profileApplyAvailability() {
+  const controller = mergedController();
+  const execution = controller?.execution || {};
+  const legacy = !hasActiveProfileContract(controller);
+  const configured = Boolean(state.status?.configured ?? state.controlEnvelope?.configured ?? true);
+  if (!configured) return {available: false,
+    reason: "EMS Controller is not configured for this Viewer"};
+  if (state.online === false) return {available: false,
+    reason: "EMS Controller is offline"};
+  if (legacy) return {available: false,
+    reason: "Controller lacks the active-profile/pending-reference contract"};
+  if (controlsAreStale()) return {available: false,
+    reason: "Authoritative status is stale/timeout; wait for fresh status"};
+  if (!state.online) return {available: false,
+    reason: "Waiting for authoritative controller status"};
+  const rawState = execution.current_status?.state || execution.state;
+  if (rawState !== "active_regulation" || execution.regulation_confirmed !== true)
+    return {available: false,
+      reason: "Review & apply requires verified active automatic regulation"};
+  if (execution.supervised_commissioning || execution.execution_mode ===
+      "supervised_commissioning")
+    return {available: false,
+      reason: "Supervised commissioning supports only Start EMS and Stop & Restore"};
+  if (!activeProfile(controller)) return {available: false,
+    reason: "Active applied profile is unavailable"};
+  const validation = validateProfileDraft();
+  if (!validation.valid) return {available: false, reason: validation.error};
+  if (sameProfile(validation.values, activeProfile(controller)))
+    return {available: false, reason: "No changes from the active applied profile"};
+  return {available: true, reason: "Ready for read-only preview before explicit confirmation"};
+}
+
+function namedProfileValidation() {
+  const draft = state.profileDraft || {};
+  const validation = validateProfileDraft();
+  if (!validation.valid) return validation;
+  const name = String(state.elements.profileName?.value || "").trim();
+  if (!/^[A-Za-z0-9][A-Za-z0-9._ -]{0,47}$/.test(name))
+    return {valid: false,
+      error: "Profile name must be 1..48 chars: letters, digits, spaces, dot, underscore or hyphen"};
+  return {valid: true, name, values: validation.values};
+}
+
+function setFeedback(tone, text) {
+  state.feedback = {tone: tone || "", text: text || ""};
 }
 
 function ownershipSummary(controller) {
@@ -342,11 +568,10 @@ function ownershipSummary(controller) {
 
 function renderSummary() {
   const node = document.getElementById("ems-controller-summary");
-  if (!node) return;
   const title = document.getElementById("ems-controller-title");
   const subtitle = document.getElementById("ems-controller-subtitle");
   const status = state.status || {};
-  const controller = status.controller || null;
+  const controller = mergedController() || null;
   const executionInfo = executionStateInfo(controller);
   const profile = profileSummary(controller);
   const overall = controller?.overall_status || "unknown";
@@ -405,7 +630,7 @@ function renderSummary() {
       ? "EMS Controller proxy is not configured for this Viewer"
       : `Controller unreachable · ${status.error?.message || "no response"}`;
   }
-  node.textContent = summary;
+  if (node) node.textContent = summary;
   if (title) title.textContent = heading;
   if (subtitle) subtitle.textContent = sub;
 }
@@ -643,12 +868,1158 @@ function renderEvents(host) {
     });
 }
 
+function manualRuntime() {
+  const manualState = state.manual || {};
+  const payload = manualState.payload || null;
+  const manual = payload?.manual_research || {};
+  return {
+    manualState, payload, manual,
+    session: payload?.session || null,
+    operator: manual.operator_status || {},
+    guard: manual.ems_guard || {},
+    auth: manual.authorization || {},
+  };
+}
+
+function overviewOwnership(controller, ownershipOverride = null) {
+  const {manualState, payload, manual, session, operator, guard, auth} =
+    manualRuntime();
+  const execution = controller?.execution || {};
+  const own = execution.ownership || {};
+  const local = controller?.acquisition?.snapshot?.ownership || {};
+  const lease = local.lease || {};
+  const manualLease = Boolean(
+    local.local_acquisition_paused_for_manual ||
+    lease.mode === "manual_control" ||
+    String(lease.owner_id || "").startsWith("viewer-manual-control"));
+  const manualStates = new Set([
+    "active_available", "active_blocked", "restoration_only",
+    "restoration_required", "restoration_verified", "failed_or_uncertain",
+  ]);
+  const manualActive = Boolean(
+    session || manualLease || guard.state === "manual_ownership" ||
+    manualStates.has(operator.state) || ownershipOverride === "manual");
+  if (manualActive) {
+    const label = session
+      ? "Manual control · operator session active"
+      : guard.state === "manual_ownership" || execution.state === "manual_ownership"
+        ? "Manual ownership · autonomous EMS writes stopped"
+        : "Manual control · operator ownership";
+    const parts = [];
+    if (manualState.authorizationState)
+      parts.push(`Manual authority: ${manualState.authorizationState}`);
+    else parts.push(`Manual authority: ${auth.granted ? "authorized" : "no authorization"}`);
+    if (manualState.sessionState)
+      parts.push(`session ${manualState.sessionState}`);
+    else parts.push(session ? "session active" : "no session");
+    if (manualState.budgetState && manualState.budgetState !== "—")
+      parts.push(`commands ${manualState.budgetState}`);
+    if (manualState.readinessState)
+      parts.push(`readiness ${manualState.readinessState}`);
+    if (guard.state) parts.push(`EMS guard ${guard.state}`);
+    if (operator.detail) parts.push(operator.detail);
+    return {state: "manual", label, detail: parts.join(" · ")};
+  }
+  if (state.online !== false && own.held && own.mode === "autonomous_control") {
+    const executionAuth = execution.authorization || {};
+    const parts = [
+      `Automatic authority: ${executionAuth.valid ? "authorization valid" : "authorization invalid"}`,
+      `writes ${fmtValue(execution.write_count_boot)}/${fmtValue(execution.max_writes_per_boot)}`,
+      `normal headroom ${fmtValue(execution.normal_write_headroom)}`,
+      `restore reserve ${fmtValue(execution.restoration_write_reserve)}`,
+      `restoration obligation ${execution.restoration_required ? "preserved" : "none"}`,
+    ];
+    if (execution.write_management?.mode)
+      parts.push(`write window ${execution.write_management.mode} ` +
+        `${fmtValue(execution.write_management.normal_writes_in_window)}/` +
+        `${fmtValue(execution.write_management.max_normal_writes_per_window)}`);
+    return {
+      state: "automatic",
+      label: `Automatic · EMS controller owns control (${own.owner_id || "controller"})`,
+      detail: parts.join(" · "),
+    };
+  }
+  if (auth.granted) {
+    return {
+      state: "locked",
+      label: "Locked · session not active",
+      detail: `Authorization granted · ${manualState.sessionState || "session inactive"}`,
+    };
+  }
+  return {
+    state: "locked",
+    label: "Locked · read-only",
+    detail: "Authorization required · no ownership",
+  };
+}
+
+function overviewOperation(controller, ownership) {
+  const {manualState, operator} = manualRuntime();
+  const execution = controller?.execution || {};
+  const info = executionStateInfo(controller);
+  if (ownership?.state === "manual") {
+    const label = "Manual operation" +
+      (manualState.verifiedMode ? ` · verified mode ${manualState.verifiedMode}` : "") +
+      (operator.state ? ` · ${operator.state.replaceAll("_", " ")}` : "");
+    const detail = [manualState.operatorState,
+      manualState.operatorStateDetail, manualState.statusBadge]
+      .filter(Boolean).join(" · ");
+    return {label, detail: detail || "Automatic EMS writes are not controlling the inverter."};
+  }
+  if (state.online === true && controller &&
+      (execution.state || execution.current_status || controller.contract)) {
+    let label = info.label;
+    if (info.regulationConfirmed) label += " · confirmed";
+    if (info.activeUnconfirmed) label += " · unconfirmed";
+    if (state.status?.persistent_timeout) label += " · last known (unreachable)";
+    else if (state.status?.transient_timeout) label += " · last known (timeout)";
+    else if (controller && !publicationIsFresh(controller)) label += " · stale publication";
+    if (execution.supervised_commissioning || info.supervised)
+      label += " · supervised";
+    const details = [];
+    if (execution.active_profile)
+      details.push(`Automatic Fixed Passive profile ${formatProfile(execution.active_profile, {short: true})}`);
+    if (execution.reason) details.push(String(execution.reason).replaceAll("_", " "));
+    if (info.summary) details.push(info.summary);
+    if (execution.ownership?.held)
+      details.push(`ownership held by ${execution.ownership.owner_id || "controller"}`);
+    return {label, detail: details.join(" · ")};
+  }
+  return {
+    label: manualState.operatorState || "No control state",
+    detail: [manualState.operatorStateDetail, manualState.verifiedMode]
+      .filter(Boolean).join(" · ") ||
+      "EMS Controller is not configured or unavailable.",
+  };
+}
+
+function pendingAutomaticChanges(active) {
+  if (!state.profileDraftDirty || !state.profileDraft || !active) return [];
+  return PROFILE_FIELDS.filter(key => {
+    const draft = state.profileDraft[key];
+    if (String(draft ?? "").trim() === "") return true;
+    const numeric = Number(draft);
+    return Number.isFinite(numeric)
+      ? numeric !== Number(active[key]) : String(draft) !== String(active[key]);
+  });
+}
+
+function overviewPending(controller) {
+  const {manualState} = manualRuntime();
+  const execution = controller?.execution || {};
+  const active = activeProfile(controller);
+  const parts = [];
+  const automaticChanges = pendingAutomaticChanges(active);
+  if (state.profileDraftDirty && automaticChanges.length) {
+    parts.push("Automatic draft " + automaticChanges.map(key =>
+      `${PROFILE_LABELS[key]} ${active?.[key] ?? "—"} → ${state.profileDraft[key] || "—"}`).join(", ") +
+      " (not applied)");
+  } else if (state.profileDraftDirty && state.profileDraft) {
+    parts.push("Automatic draft edited (no difference from applied profile)");
+  }
+  const pendingReference = Boolean(execution.pending_reference_change) ||
+    (Array.isArray(execution.pending_reference_change_fields) &&
+      execution.pending_reference_change_fields.length > 0);
+  if (pendingReference) {
+    const fields = Array.isArray(execution.pending_reference_change_fields)
+      ? execution.pending_reference_change_fields
+      : PROFILE_FIELDS.filter(key => active && execution.desired &&
+        Number(execution.desired[key]) !== Number(active[key]));
+    parts.push(`Stored reference change pending activation (${fields.join(", ") || "values"})`);
+  }
+  const manualPending = String(manualState.pendingSummary || "").trim();
+  if (manualPending && !/^No pending changes$/i.test(manualPending)) {
+    parts.push(`Manual draft: ${manualPending}`);
+  }
+  if (!parts.length) return {label: "None", detail: "No pending changes."};
+  return {label: parts.join(" · "),
+    detail: "Explicit review and confirmation are required before any write."};
+}
+
+function overviewRestoration(controller) {
+  const {manualState} = manualRuntime();
+  const preview = restorationPreview(controller);
+  if (preview?.available && preview.destination) {
+    const dest = preview.destination;
+    return {
+      label: `Mode ${dest.mode} / Gdes ${dest.gdes_w} W / Blo ${dest.blo_w} W / Bup ${dest.bup_w} W`,
+      detail: `${preview.steps?.length ?? preview.step_count ?? 0} restoration step(s) · ` +
+        `timeout ${dest.timeout_s ?? "—"} s action ${dest.timeout_action ?? "—"}` +
+        (preview.original_snapshot_digest
+          ? ` · digest ${String(preview.original_snapshot_digest).slice(0, 12)}` : ""),
+    };
+  }
+  if (manualState.restorationState &&
+      manualState.restorationState !== "No obligation") {
+    return {label: manualState.restorationState,
+      detail: "Manual restoration destination is shown in the operator bar and Restore & finish flow."};
+  }
+  return {
+    label: "No obligation",
+    detail: preview?.reason
+      ? `Restoration preview: ${String(preview.reason).replaceAll("_", " ")}`
+      : "No captured original destination.",
+  };
+}
+
+function overviewApplied(controller) {
+  const {manualState} = manualRuntime();
+  const execution = controller?.execution || {};
+  const active = activeProfile(controller);
+  if (active) {
+    return {
+      label: formatProfile(active, {short: false}),
+      detail: `Active applied profile${execution.regulation_confirmed
+        ? " · verified active regulation"
+        : " · not currently regulating"} · timeout ${active.timeout_s ?? "—"} s action ${active.timeout_action ?? "—"}`,
+    };
+  }
+  const actual = controller?.configuration?.actual;
+  if (actual && actual.mode !== null && actual.mode !== undefined) {
+    return {
+      label: formatProfile(actual, {short: true}),
+      detail: "Readback actual settings (no active applied profile reported)",
+    };
+  }
+  return {
+    label: manualState.verifiedMode || "No verified setting",
+    detail: "Manual verified mode (EMS unavailable)",
+  };
+}
+
+function updateOverviewLive() {
+  const {payload, manual} = manualRuntime();
+  const values = manual.live?.values || {};
+  const specs = [
+    ["battery_power_w", "Battery", "W"],
+    ["pcc_total_w", "Grid / PCC", "W"],
+    ["pv_power_w", "DC input", "W"],
+    ["inverter_active_power_total_w", "Inverter AC", "W"],
+    ["battery_soc_pct", "SOC", "%"],
+  ];
+  for (const [key, , unit] of specs) {
+    const node = state.liveNodes.get(key);
+    if (!node) continue;
+    const raw = values[key];
+    const numeric = raw !== null && raw !== undefined &&
+      Number.isFinite(Number(raw));
+    node.textContent = numeric ? fmtValue(Number(raw), unit) : "—";
+    node.classList.toggle("unavailable", !numeric);
+  }
+  const stamp = state.elements?.liveStamp;
+  if (stamp) {
+    stamp.textContent = manual.live?.timestamp
+      ? `Live · ${fmtTime(manual.live.timestamp)}` : "Live measurements";
+  }
+}
+
+function renderOverview() {
+  const e = state.elements;
+  if (!e?.overview) return;
+  const controller = mergedController();
+  const {manualState} = manualRuntime();
+  const ownership = overviewOwnership(controller);
+  const operation = overviewOperation(controller, ownership);
+  const applied = overviewApplied(controller);
+  const pending = overviewPending(controller);
+  const restoration = overviewRestoration(controller);
+  if (e.ownership) {
+    e.ownership.textContent = ownership.label;
+    e.ownership.dataset.ownership = ownership.state;
+  }
+  if (e.ownershipDetail) e.ownershipDetail.textContent = ownership.detail;
+  if (e.operation) e.operation.textContent = operation.label;
+  if (e.operationDetail) e.operationDetail.textContent = operation.detail;
+  if (e.applied) e.applied.textContent = applied.label;
+  if (e.appliedDetail) e.appliedDetail.textContent = applied.detail;
+  if (e.pending) e.pending.textContent = pending.label;
+  e.pending.dataset.pending = String(pending.label !== "None");
+  if (e.pendingDetail) e.pendingDetail.textContent = pending.detail;
+  if (e.restoration) e.restoration.textContent = restoration.label;
+  if (e.restorationDetail) e.restorationDetail.textContent = restoration.detail;
+  updateOverviewLive();
+  if (e.feedback) {
+    const configured = Boolean(state.status?.configured ??
+      state.controlEnvelope?.configured ?? false);
+    const text = state.feedback.text || state.message ||
+      (configured && state.error ? state.error : "") ||
+      manualState.message || "";
+    const tone = state.feedback.tone || (state.error ? "danger" :
+      (state.message ? "good" : ""));
+    e.feedback.textContent = text || "";
+    e.feedback.dataset.tone = tone || "";
+    e.feedback.hidden = !text;
+  }
+  const ownershipTag = e.overview.querySelector("[data-unified-ownership]");
+  if (ownershipTag) ownershipTag.dataset.ownership = ownership.state;
+}
+
+function syncProfileDraft(controller) {
+  const active = activeProfile(controller) ||
+    controller?.configuration?.desired || null;
+  if (!active) return;
+  if (!state.profileDraft || !state.profileDraftDirty) {
+    const next = {};
+    for (const key of PROFILE_FIELDS)
+      next[key] = String(active[key] ?? "");
+    state.profileDraft = next;
+  }
+}
+
+function setInputValue(input, value) {
+  if (!input) return;
+  const next = value === null || value === undefined ? "" : String(value);
+  if (input.value !== next) input.value = next;
+}
+
+function updateProfileSelects() {
+  const select = state.elements?.profileSelect;
+  if (!select) return;
+  const profiles = Array.isArray(state.profiles) ? state.profiles : [];
+  const signature = JSON.stringify(profiles.map(item =>
+    [item.name, item.label, item.digest]));
+  if (state.profileSelectSignature !== signature) {
+    const selected = state.profileSelectValue || select.value || "";
+    select.replaceChildren();
+    if (!profiles.length) {
+      const option = el("option", {value: ""}, "No saved profiles");
+      option.disabled = true;
+      option.selected = true;
+      select.append(option);
+    } else {
+      for (const profile of profiles) {
+        const option = el("option", {value: profile.name},
+          profile.label && profile.label !== profile.name
+            ? `${profile.label} (${profile.name})` : profile.name);
+        select.append(option);
+      }
+      if (profiles.some(item => item.name === selected))
+        select.value = selected;
+    }
+    state.profileSelectSignature = signature;
+  }
+  state.profileSelectValue = select.value;
+  const hasSelection = Boolean(select.value && profiles.some(
+    item => item.name === select.value));
+  if (state.elements.profileLoad)
+    state.elements.profileLoad.disabled = !hasSelection || state.profileBusy;
+  if (state.elements.profileDelete)
+    state.elements.profileDelete.disabled = !hasSelection || state.profileBusy;
+}
+
+function renderProfileEditor() {
+  const e = state.elements;
+  const editor = e?.profileEditor;
+  if (!editor) return;
+  const configured = Boolean(state.status?.configured ??
+    state.controlEnvelope?.configured ?? false);
+  const controller = mergedController();
+  const legacy = !hasActiveProfileContract(controller);
+  const show = configured && !legacy;
+  editor.hidden = !show;
+  if (!show) {
+    updateOverviewLive();
+    return;
+  }
+  syncProfileDraft(controller);
+  const bounds = state.unified?.configuration?.editable_bounds ||
+    state.configuration?.configuration?.editable_bounds || DEFAULT_BOUNDS;
+  const draft = state.profileDraft || {};
+  const editable = !state.profileBusy;
+  for (const key of ["gdes_w", "blo_w", "bup_w"]) {
+    const input = e[`profile_${key}`];
+    if (!input) continue;
+    const bound = bounds[key];
+    if (bound) {
+      input.min = String(bound.min);
+      input.max = String(bound.max);
+      input.title = `${PROFILE_LABELS[key]} reviewed bounds ` +
+        `${bound.min}..${bound.max} ${bound.unit || "W"}`;
+    }
+    setInputValue(input, draft[key] ?? "");
+    input.disabled = !editable;
+  }
+  for (const [key, input] of [
+    ["mode", e.profile_mode], ["timeout_s", e.profile_timeout],
+    ["timeout_action", e.profile_action],
+  ]) {
+    if (input) {
+      setInputValue(input, draft[key] ?? (key === "mode" ? "3" : "0"));
+      input.disabled = true;
+    }
+  }
+  updateProfileSelects();
+  const availability = profileApplyAvailability();
+  if (e.profileAvailability) {
+    e.profileAvailability.textContent = availability.available
+      ? "Ready: review shows exact change, write impact and restoration before confirmation."
+      : `Unavailable: ${availability.reason}`;
+    e.profileAvailability.dataset.tone = availability.available ? "good" : "warning";
+  }
+  if (e.profileReview) {
+    e.profileReview.disabled = !availability.available || state.profileBusy;
+    e.profileReview.title = availability.reason;
+    e.profileReview.textContent = state.profileBusy ? "Reviewing…" : "Review & apply";
+  }
+  if (e.profileReset) {
+    e.profileReset.disabled = state.profileBusy ||
+      (!state.profileDraftDirty && sameProfile(draft,
+        activeProfile(controller) || {}));
+  }
+  if (e.profileSave) {
+    e.profileSave.disabled = state.profileBusy;
+    e.profileSave.textContent = state.profileBusy ? "Saving…" : "Save profile";
+  }
+  const active = activeProfile(controller);
+  if (e.profileActiveSummary) {
+    e.profileActiveSummary.textContent = active
+      ? `Applied: ${formatProfile(active, {short: true})}` : "Applied profile unavailable";
+  }
+  if (e.profileDraftSummary) {
+    const changes = pendingAutomaticChanges(active);
+    e.profileDraftSummary.textContent = state.profileDraftDirty && changes.length
+      ? `Pending draft: ${changes.map(key =>
+        `${PROFILE_LABELS[key]} ${active?.[key]}→${state.profileDraft[key]}`).join(", ")}`
+      : state.profileDraftDirty
+        ? "Pending draft: edited (no difference from applied)"
+        : "Draft matches applied profile";
+  }
+}
+
+function closeProfileModal() {
+  if (state.profileModal.busy) return;
+  state.profileModal = {open: false, busy: false, preview: null, error: ""};
+  if (state.elements?.profileModal) state.elements.profileModal.hidden = true;
+}
+
+function renderProfileModal() {
+  const modal = state.elements?.profileModal;
+  const host = state.elements?.profileModalBody;
+  if (!modal || !host) return;
+  const modalState = state.profileModal;
+  modal.hidden = !modalState.open;
+  if (!modalState.open) return;
+  host.replaceChildren();
+  const preview = modalState.preview;
+  if (modalState.error) {
+    host.append(el("p", {className: "control-transfer-error", role: "alert"},
+      modalState.error));
+  }
+  if (!preview) {
+    if (!modalState.error)
+      host.append(el("p", {className: "control-note"},
+        "Requesting read-only profile preview…"));
+  } else {
+    const active = preview.active_profile || {};
+    const target = preview.target_profile || {};
+    const changes = Array.isArray(preview.changes) ? preview.changes :
+      PROFILE_FIELDS.filter(key => Number(active[key]) !== Number(target[key]));
+    host.append(el("p", {className: "control-note"},
+      `Applied active profile → target profile. Preview contract ` +
+      `${preview.contract || "ems_controller_profile_preview_v1"} · ` +
+      `review only, nothing transmitted yet.`));
+    const table = el("div", {className: "control-transfer-table", role: "table",
+      "aria-label": "Applied active profile versus target profile"});
+    const head = el("div", {className: "control-transfer-row control-transfer-head", role: "row"});
+    for (const label of ["Setting", "Applied active", "Target", "Change"])
+      head.append(el("span", {role: "columnheader"}, label));
+    table.append(head);
+    for (const key of PROFILE_FIELDS) {
+      const row = el("div", {className: "control-transfer-row", role: "row",
+        dataset: {field: key}});
+      const changed = Number(active[key]) !== Number(target[key]);
+      const unit = key === "gdes_w" || key === "blo_w" || key === "bup_w"
+        ? " W" : key === "timeout_s" ? " s" : "";
+      const valueText = value => value === null || value === undefined
+        ? "—" : `${value}${unit}`;
+      row.append(
+        el("span", {className: "control-transfer-label"}, PROFILE_LABELS[key]),
+        el("strong", {}, valueText(active[key])),
+        el("strong", {className: changed ? "control-transfer-changed" : ""},
+          valueText(target[key])),
+        el("strong", {className: changed ? "control-transfer-changed" : ""},
+          changed
+            ? `${valueText(active[key])} → ${valueText(target[key])}`
+            : "unchanged"));
+      table.append(row);
+    }
+    host.append(table);
+    const impact = preview.write_impact || {};
+    const writes = Number(impact.physical_writes_required || 0);
+    const restore = preview.restoration_preview || {};
+    const destination = restore.destination
+      ? `Mode ${restore.destination.mode} / Gdes ${restore.destination.gdes_w} W / ` +
+        `Blo ${restore.destination.blo_w} W / Bup ${restore.destination.bup_w} W`
+      : "captured original snapshot";
+    const impactList = el("ul", {className: "unified-impact-list"});
+    impactList.append(
+      el("li", {}, writes > 0
+        ? `${writes} change-only schedule write required`
+        : "No physical write required (no changes)"),
+      el("li", {}, impact.change_only === false
+        ? "Change-only write behavior not confirmed"
+        : "Change-only write (no full-profile overwrite)"),
+      el("li", {}, impact.manual_takeover_required
+        ? "Manual takeover required" : "No manual takeover required"),
+      el("li", {}, impact.operating_mode_change_required
+        ? "Operating mode change required" : "No operating mode change required"),
+      el("li", {}, impact.intermediate_restore_required
+        ? "Intermediate restore required" : "No intermediate restore required"),
+      el("li", {}, impact.continues_automatic_regulation === false
+        ? "Automatic regulation does not continue"
+        : "Automatic regulation continues while applying in place"),
+      el("li", {}, `Restoration obligation preserved · destination ${destination}`),
+    );
+    host.append(impactList);
+    if (impact.write_management) {
+      const wm = impact.write_management;
+      host.append(el("p", {className: "control-note"},
+        `Write management: ${wm.mode || "—"} · normal window ` +
+        `${fmtValue(wm.normal_writes_in_window)}/${fmtValue(wm.max_normal_writes_per_window)} · ` +
+        `normal headroom ${fmtValue(wm.normal_write_headroom)} · restore reserve ` +
+        `${fmtValue(wm.restoration_write_reserve)} · restoration writes bypass normal window: ` +
+        `${wm.restoration_writes_bypass_normal_window ? "yes" : "no"}`));
+    }
+    if (Array.isArray(preview.blockers) && preview.blockers.length) {
+      const blockers = el("p", {className: "control-transfer-error", role: "alert"},
+        `Blocked: ${preview.blockers.join(", ")}` +
+        (preview.blocker_reason?.message
+          ? ` — ${preview.blocker_reason.message}` : ""));
+      host.append(blockers);
+    }
+    if (preview.preview_digest) {
+      host.append(el("p", {className: "control-note"},
+        `Preview digest: ${preview.preview_digest}`));
+    }
+    host.append(el("p", {className: "control-note"},
+      preview.ready
+        ? "Review complete. Confirm applies only the exact reviewed change set; no automatic retry."
+        : "Profile change is blocked until the listed reasons are resolved."));
+  }
+  const confirm = state.elements?.profileConfirm;
+  const cancel = state.elements?.profileCancel;
+  if (confirm) {
+    confirm.disabled = Boolean(!preview?.ready || modalState.busy ||
+      modalState.error || state.profileBusy);
+    confirm.textContent = modalState.busy ? "Applying…" : "Confirm apply";
+  }
+  if (cancel) cancel.disabled = Boolean(modalState.busy);
+  if (state.elements?.profileModalDigest)
+    state.elements.profileModalDigest.textContent = preview?.preview_digest
+      ? `Digest ${String(preview.preview_digest).slice(0, 16)}…` : "";
+}
+
+function closeRestoreModal() {
+  if (state.restoreModal.busy) return;
+  state.restoreModal = {open: false, busy: false, error: ""};
+  if (state.elements?.restoreModal) state.elements.restoreModal.hidden = true;
+}
+
+function openRestoreModal() {
+  state.restoreModal = {open: true, busy: false, error: ""};
+  renderRestoreModal();
+}
+
+function renderRestoreModal() {
+  const modal = state.elements?.restoreModal;
+  const host = state.elements?.restoreModalBody;
+  if (!modal || !host) return;
+  const modalState = state.restoreModal;
+  modal.hidden = !modalState.open;
+  if (!modalState.open) return;
+  const controller = mergedController();
+  const execution = controller?.execution || {};
+  const preview = restorationPreview(controller);
+  const available = actionAvailability(execution, "stop-restore");
+  host.replaceChildren();
+  if (modalState.error) {
+    host.append(el("p", {className: "control-transfer-error", role: "alert"},
+      modalState.error));
+  }
+  const stale = controlsAreStale();
+  host.append(el("p", {className: "control-note"},
+    "Stop & Restore restores the exact captured original destination and stops " +
+    "autonomous regulation. No automatic retry; the controller revalidates " +
+    "authorization, ownership and the restoration snapshot live." +
+    (stale
+      ? " Displayed status is stale: emergency path remains available with live controller validation."
+      : "")));
+  if (!preview || !preview.available) {
+    host.append(el("p", {className: "control-transfer-error", role: "alert"},
+      "No captured restoration destination is available" +
+      (preview?.reason
+        ? ` (${String(preview.reason).replaceAll("_", " ")})` : "") + "."));
+  } else {
+    const dest = preview.destination || {};
+    const current = preview.current_profile || {};
+    host.append(el("p", {className: "control-note"},
+      `Restoration destination (exact captured original snapshot` +
+      (preview.original_snapshot_digest
+        ? ` · digest ${preview.original_snapshot_digest}` : "") +
+      "):"));
+    const table = el("div", {className: "control-transfer-table", role: "table",
+      "aria-label": "Restoration destination settings"});
+    const head = el("div", {className: "control-transfer-row control-transfer-head", role: "row"});
+    for (const label of ["Setting", "Current profile", "Restore destination"])
+      head.append(el("span", {role: "columnheader"}, label));
+    table.append(head);
+    for (const key of PROFILE_FIELDS) {
+      const row = el("div", {className: "control-transfer-row", role: "row",
+        dataset: {field: key}});
+      const unit = key === "gdes_w" || key === "blo_w" || key === "bup_w"
+        ? " W" : key === "timeout_s" ? " s" : "";
+      const valueText = value => value === null || value === undefined
+        ? "—" : `${value}${unit}`;
+      const differs = current[key] !== undefined &&
+        Number(current[key]) !== Number(dest[key]);
+      row.append(
+        el("span", {className: "control-transfer-label"}, PROFILE_LABELS[key]),
+        el("strong", {}, valueText(current[key])),
+        el("strong", {className: differs ? "control-transfer-changed" : ""},
+          valueText(dest[key])));
+      table.append(row);
+    }
+    host.append(table);
+    const steps = Array.isArray(preview.steps) ? preview.steps : [];
+    host.append(el("p", {className: "control-note"},
+      `Ordered restoration steps (${steps.length}):`));
+    if (steps.length) {
+      const list = el("ol", {className: "unified-restore-steps"});
+      for (const step of steps) {
+        const words = Array.isArray(step.words) ? step.words.join(", ") : "—";
+        const values = step.values && typeof step.values === "object"
+          ? " · values " + Object.entries(step.values)
+            .map(([key, value]) => `${key}=${value}`).join(", ")
+          : "";
+        list.append(el("li", {},
+          `${step.kind || "step"} → ${step.target || "target"} · ` +
+          `${step.register_hex || step.register_address || "—"} · words [${words}]${values}`));
+      }
+      host.append(list);
+    } else {
+      host.append(el("p", {className: "control-note"},
+        "No differing restoration steps are required; destination matches the captured original."));
+    }
+  }
+  const confirm = state.elements?.restoreConfirm;
+  const cancel = state.elements?.restoreCancel;
+  if (confirm) {
+    confirm.disabled = Boolean(
+      !available.available || modalState.busy || state.actionBusy || state.reconciling);
+    confirm.title = available.available
+      ? "Confirm Stop & Restore with live controller validation"
+      : available.reason;
+    confirm.textContent = modalState.busy ? "Stopping & restoring…" : "Confirm Stop & Restore";
+  }
+  if (cancel) cancel.disabled = Boolean(modalState.busy);
+}
+
+async function reviewProfileApply() {
+  if (state.profileBusy || state.actionBusy) return;
+  const availability = profileApplyAvailability();
+  if (!availability.available) {
+    setFeedback("danger", availability.reason);
+    renderOverview();
+    return;
+  }
+  const controller = mergedController();
+  const active = activeProfile(controller);
+  const validation = validateProfileDraft();
+  if (!active || !validation.valid) {
+    setFeedback("danger", validation.error || "Active profile unavailable");
+    renderOverview();
+    return;
+  }
+  state.profileBusy = true;
+  state.profilePreview = null;
+  state.profileModal = {open: true, busy: false, preview: null, error: ""};
+  setFeedback("", "Requesting read-only profile preview…");
+  renderProfileEditor();
+  renderOverview();
+  renderProfileModal();
+  try {
+    const preview = await emsControllerAction("preview-profile", {
+      profile: {...validation.values},
+      expected_active: {...active},
+    });
+    if (!preview || typeof preview !== "object") {
+      throw new Error("Profile preview response was invalid");
+    }
+    const refused = preview.request_status &&
+      preview.request_status !== "success";
+    state.profilePreview = preview;
+    state.profileModal = {
+      open: true, busy: false, preview,
+      error: refused ? (preview.message || "Profile preview was refused") : "",
+    };
+    if (refused || !preview.ready) {
+      setFeedback("warning", preview.message ||
+        "Profile change preview has blockers; review before applying.");
+    } else {
+      setFeedback("", "Profile change preview ready; confirm to apply the exact reviewed change.");
+    }
+  } catch (error) {
+    const message = sanitizeMessage(error,
+      "Profile preview could not be loaded. Please try again.");
+    state.profileModal = {open: true, busy: false, preview: null, error: message};
+    setFeedback("danger", message);
+  } finally {
+    state.profileBusy = false;
+    renderProfileEditor();
+    renderOverview();
+    renderProfileModal();
+  }
+}
+
+async function confirmProfileApply() {
+  const preview = state.profileModal.preview || state.profilePreview;
+  if (!preview || preview.ready !== true || state.profileModal.busy ||
+      state.profileBusy || state.actionBusy) return;
+  if (!preview.preview_digest || !preview.target_profile || !preview.active_profile) return;
+  state.profileModal.busy = true;
+  state.profileModal.error = "";
+  renderProfileModal();
+  try {
+    const body = {
+      profile: {...preview.target_profile},
+      expected_active: {...preview.active_profile},
+      preview_digest: preview.preview_digest,
+      confirm: true,
+    };
+    if (state.loadedProfileName &&
+        sameProfile(preview.target_profile, state.profileDraft || {}))
+      body.profile_name = state.loadedProfileName;
+    const result = await emsControllerAction("apply-profile", body);
+    if (result?.request_status !== "success") {
+      const blockers = Array.isArray(result?.blockers) && result.blockers.length
+        ? ` (${result.blockers.join(", ")})` : "";
+      throw new Error((result?.message || result?.error_category ||
+        "Automatic profile apply was refused") + blockers);
+    }
+    state.profileModal = {open: false, busy: false, preview: null, error: ""};
+    state.profilePreview = null;
+    state.profileDraftDirty = false;
+    state.profileDraft = null;
+    state.loadedProfileName = null;
+    state.message = result.message || "Automatic profile applied and verified";
+    state.error = "";
+    setFeedback("good", state.message);
+  } catch (error) {
+    const message = sanitizeMessage(error,
+      "Automatic profile could not be applied. Review the settings and try again.");
+    state.profileModal.busy = false;
+    state.profileModal.error = message;
+    setFeedback("danger", message);
+  }
+  state.profileModal.busy = false;
+  renderProfileModal();
+  if (!state.profileModal.open) {
+    renderProfileEditor();
+    renderOverview();
+  } else {
+    renderProfileEditor();
+    renderOverview();
+  }
+  if (!state.profileModal.open) {
+    try {
+      await refreshStatus({force: true});
+    } catch (error) {
+      console.error(error);
+    }
+  }
+}
+
+async function saveNamedProfile() {
+  if (state.profileBusy || state.actionBusy) return;
+  const validation = namedProfileValidation();
+  if (!validation.valid) {
+    setFeedback("danger", validation.error);
+    renderOverview();
+    return;
+  }
+  state.profileBusy = true;
+  setFeedback("", `Saving named profile ${validation.name}…`);
+  renderProfileEditor();
+  renderOverview();
+  try {
+    const body = {
+      name: validation.name,
+      label: String(state.elements.profileLabel?.value || "").trim() ||
+        validation.name,
+      desired: validation.values,
+    };
+    if (state.elements.profileOverwrite?.checked) body.overwrite = true;
+    const result = await emsControllerProfileSave(body);
+    if (result?.saved === false) {
+      throw new Error(result?.error?.message || "Named profile was not saved");
+    }
+    if (Array.isArray(result.profiles)) state.profiles = result.profiles;
+    state.profilesLoaded = true;
+    state.profileSelectValue = validation.name;
+    state.loadedProfileName = validation.name;
+    setFeedback("good",
+      `Named profile ${validation.name} saved — no activation or inverter write was performed.`);
+    window.dispatchEvent(new CustomEvent("ari:ems-controller-updated"));
+  } catch (error) {
+    setFeedback("danger", sanitizeMessage(error,
+      "Named profile could not be saved. Please try again."));
+  } finally {
+    state.profileBusy = false;
+    renderProfileEditor();
+    renderOverview();
+  }
+}
+
+async function deleteSelectedProfile() {
+  if (state.profileBusy || state.actionBusy) return;
+  const name = state.elements.profileSelect?.value;
+  if (!name) return;
+  if (!window.confirm(
+      `Delete named operating profile "${name}"? This never changes the active ` +
+      "or stored reference and never writes the inverter.")) return;
+  state.profileBusy = true;
+  setFeedback("", `Deleting named profile ${name}…`);
+  renderProfileEditor();
+  renderOverview();
+  try {
+    const result = await emsControllerProfileDelete(name);
+    if (Array.isArray(result.profiles)) state.profiles = result.profiles;
+    if (state.loadedProfileName === name) state.loadedProfileName = null;
+    state.profileSelectValue = "";
+    setFeedback(result.deleted === false
+      ? `Named profile ${name} was already absent.`
+      : `Named profile ${name} deleted — no activation or inverter write was performed.`);
+    window.dispatchEvent(new CustomEvent("ari:ems-controller-updated"));
+  } catch (error) {
+    setFeedback("danger", sanitizeMessage(error,
+      "Named profile could not be deleted. Please try again."));
+  } finally {
+    state.profileBusy = false;
+    renderProfileEditor();
+    renderOverview();
+  }
+}
+
+function loadSelectedProfile() {
+  if (state.profileBusy) return;
+  const name = state.elements.profileSelect?.value;
+  const profile = state.profiles.find(item => item.name === name);
+  if (!profile) return;
+  const next = {};
+  for (const key of PROFILE_FIELDS)
+    next[key] = String(profile.desired?.[key] ?? "");
+  state.profileDraft = next;
+  state.profileDraftDirty = true;
+  state.loadedProfileName = profile.name;
+  if (state.elements.profileName)
+    state.elements.profileName.value = profile.name;
+  if (state.elements.profileLabel)
+    state.elements.profileLabel.value = profile.label || profile.name;
+  setFeedback("", `Loaded named profile ${profile.name} into the draft — not ` +
+    "activated; review & apply to change the inverter.");
+  renderProfileEditor();
+  renderOverview();
+}
+
+function resetProfileDraft() {
+  if (state.profileBusy) return;
+  state.profileDraftDirty = false;
+  state.profileDraft = null;
+  state.loadedProfileName = null;
+  setFeedback("", "Draft reset to the active applied profile.");
+  renderProfileEditor();
+  renderOverview();
+}
+
+function buildOverview() {
+  const overview = el("section", {
+    className: "unified-overview", id: "control-unified-overview",
+    "aria-label": "Unified control overview",
+  });
+  const grid = el("div", {className: "unified-overview-grid"});
+  const fact = (key, label) => {
+    const wrap = el("div", {className: "unified-fact",
+      dataset: {fact: key}});
+    wrap.append(el("span", {className: "unified-label"}, label));
+    const value = el("strong", {className: "unified-value",
+      id: `unified-${key}`}, "—");
+    const detail = el("span", {className: "unified-detail",
+      id: `unified-${key}-detail`}, "");
+    wrap.append(value, detail);
+    grid.append(wrap);
+    return {value, detail};
+  };
+  const ownership = fact("ownership", "Ownership & authority");
+  const operation = fact("operation", "Current operation");
+  const applied = fact("applied", "Applied settings");
+  const pending = fact("pending", "Pending settings");
+  const restoration = fact("restoration", "Restoration destination");
+  overview.append(grid);
+  const liveRow = el("div", {className: "unified-live-row",
+    id: "unified-live-measurements", "aria-label": "Live measurements"});
+  const liveStamp = el("span", {className: "unified-live-stamp",
+    id: "unified-live-stamp"}, "Live measurements");
+  liveRow.append(liveStamp);
+  for (const [key, label, unit] of [
+    ["battery_power_w", "Battery", "W"],
+    ["pcc_total_w", "Grid / PCC", "W"],
+    ["pv_power_w", "DC input", "W"],
+    ["inverter_active_power_total_w", "Inverter AC", "W"],
+    ["battery_soc_pct", "SOC", "%"],
+  ]) {
+    const item = el("span", {className: "unified-live-item",
+      dataset: {unifiedLive: key}});
+    item.append(el("span", {className: "unified-live-label"}, label));
+    const value = el("strong", {className: "unified-live-value",
+      id: `unified-live-${key}`}, "—");
+    item.append(value);
+    if (unit) item.append(el("span", {className: "unified-live-unit"}, unit));
+    liveRow.append(item);
+    state.liveNodes.set(key, value);
+  }
+  overview.append(liveRow);
+  const feedback = el("p", {className: "unified-feedback",
+    id: "unified-feedback", role: "status", "aria-live": "polite"});
+  feedback.hidden = true;
+  overview.append(feedback);
+
+  const editor = el("div", {className: "unified-profile-editor",
+    id: "unified-profile-editor", hidden: "hidden"});
+  const editorHead = el("div", {className: "unified-profile-head"});
+  editorHead.append(
+    el("strong", {}, "Automatic operating profile (Fixed Passive)"),
+    el("span", {className: "unified-profile-active", id: "unified-profile-active-summary"}, "—"),
+    el("span", {className: "unified-profile-draft", id: "unified-profile-draft-summary"}, ""));
+  editor.append(editorHead);
+  const profileGrid = el("div", {className: "unified-profile-grid"});
+  const numberField = (key, label, unit) => {
+    const wrap = el("label", {className: "unified-profile-field"});
+    wrap.append(el("span", {}, `${label}${unit ? ` (${unit})` : ""}`));
+    const input = el("input", {type: "number", step: "1", name: key,
+      id: `unified-profile-${key === "gdes_w" ? "gdes" :
+        key === "blo_w" ? "blo" : "bup"}`, autocomplete: "off"});
+    input.addEventListener("input", () => {
+      state.profileDraft = {...(state.profileDraft || {}), [key]: input.value};
+      state.profileDraftDirty = true;
+      state.message = "";
+      renderProfileEditor();
+      renderOverview();
+    });
+    wrap.append(input);
+    profileGrid.append(wrap);
+    return input;
+  };
+  const modeInput = el("input", {type: "text", name: "mode", id: "unified-profile-mode",
+    value: "3", disabled: "disabled", autocomplete: "off"});
+  const modeField = el("label", {className: "unified-profile-field"});
+  modeField.append(el("span", {}, "Mode (fixed)"), modeInput);
+  profileGrid.append(modeField);
+  const gdesInput = numberField("gdes_w", "Gdes", "W");
+  const bloInput = numberField("blo_w", "Blo", "W");
+  const bupInput = numberField("bup_w", "Bup", "W");
+  const timeoutInput = el("input", {type: "text", name: "timeout_s",
+    id: "unified-profile-timeout", value: "0", disabled: "disabled",
+    autocomplete: "off"});
+  const timeoutField = el("label", {className: "unified-profile-field"});
+  timeoutField.append(el("span", {}, "Timeout (fixed)"), timeoutInput);
+  profileGrid.append(timeoutField);
+  const actionInput = el("input", {type: "text", name: "timeout_action",
+    id: "unified-profile-action", value: "0", disabled: "disabled",
+    autocomplete: "off"});
+  const actionField = el("label", {className: "unified-profile-field"});
+  actionField.append(el("span", {}, "Action (fixed)"), actionInput);
+  profileGrid.append(actionField);
+  editor.append(profileGrid);
+  const profileActions = el("div", {className: "unified-profile-actions"});
+  const review = el("button", {type: "button", className: "ems-primary",
+    id: "unified-profile-review", title: "Review automatic profile change"}, "Review & apply");
+  const reset = el("button", {type: "button", className: "ems-secondary",
+    id: "unified-profile-reset"}, "Reset draft");
+  const availability = el("span", {className: "unified-profile-availability",
+    id: "unified-profile-availability", role: "status"}, "");
+  review.addEventListener("click", () => { reviewProfileApply().catch(console.error); });
+  reset.addEventListener("click", resetProfileDraft);
+  profileActions.append(review, reset, availability);
+  editor.append(profileActions);
+
+  const namedRow = el("div", {className: "unified-profiles-row"});
+  const selectWrap = el("label", {className: "unified-profile-field"});
+  selectWrap.append(el("span", {}, "Named operating profiles"));
+  const profileSelect = el("select", {id: "unified-profile-select",
+    "aria-label": "Named operating profile"});
+  profileSelect.addEventListener("change", () => {
+    state.profileSelectValue = profileSelect.value;
+    updateProfileSelects();
+  });
+  selectWrap.append(profileSelect);
+  namedRow.append(selectWrap);
+  const nameWrap = el("label", {className: "unified-profile-field"});
+  nameWrap.append(el("span", {}, "Profile name"));
+  const profileName = el("input", {type: "text", id: "unified-profile-name",
+    name: "unified_profile_name", maxlength: "48", autocomplete: "off",
+    title: "1..48 characters: letters, digits, spaces, dot, underscore or hyphen"});
+  nameWrap.append(profileName);
+  namedRow.append(nameWrap);
+  const labelWrap = el("label", {className: "unified-profile-field"});
+  labelWrap.append(el("span", {}, "Label"));
+  const profileLabel = el("input", {type: "text", id: "unified-profile-label",
+    name: "unified_profile_label", maxlength: "80", autocomplete: "off"});
+  labelWrap.append(profileLabel);
+  namedRow.append(labelWrap);
+  const load = el("button", {type: "button", className: "ems-secondary",
+    id: "unified-profile-load"}, "Load into draft");
+  const save = el("button", {type: "button", className: "ems-secondary",
+    id: "unified-profile-save"}, "Save profile");
+  const overwriteLabel = el("label", {className: "unified-profile-check"});
+  const overwrite = el("input", {type: "checkbox", id: "unified-profile-overwrite"});
+  overwriteLabel.append(overwrite, el("span", {}, "Overwrite"));
+  const remove = el("button", {type: "button", className: "ems-secondary ems-danger",
+    id: "unified-profile-delete"}, "Delete");
+  const note = el("span", {className: "ems-hint", id: "unified-profile-note"},
+    "Saving, loading or deleting a named profile never activates it or writes the inverter.");
+  load.addEventListener("click", loadSelectedProfile);
+  save.addEventListener("click", () => { saveNamedProfile().catch(console.error); });
+  remove.addEventListener("click", () => { deleteSelectedProfile().catch(console.error); });
+  namedRow.append(load, save, overwriteLabel, remove);
+  editor.append(namedRow, note);
+  overview.append(editor);
+
+  state.elements.overview = overview;
+  state.elements.ownership = ownership.value;
+  state.elements.ownershipDetail = ownership.detail;
+  state.elements.operation = operation.value;
+  state.elements.operationDetail = operation.detail;
+  state.elements.applied = applied.value;
+  state.elements.appliedDetail = applied.detail;
+  state.elements.pending = pending.value;
+  state.elements.pendingDetail = pending.detail;
+  state.elements.restoration = restoration.value;
+  state.elements.restorationDetail = restoration.detail;
+  state.elements.feedback = feedback;
+  state.elements.liveStamp = liveStamp;
+  state.elements.profileEditor = editor;
+  state.elements.profileActiveSummary = editorHead.querySelector(
+    "#unified-profile-active-summary");
+  state.elements.profileDraftSummary = editorHead.querySelector(
+    "#unified-profile-draft-summary");
+  state.elements.profile_mode = modeInput;
+  state.elements.profile_timeout = timeoutInput;
+  state.elements.profile_action = actionInput;
+  state.elements.profile_gdes_w = gdesInput;
+  state.elements.profile_blo_w = bloInput;
+  state.elements.profile_bup_w = bupInput;
+  state.elements.profileReview = review;
+  state.elements.profileReset = reset;
+  state.elements.profileAvailability = availability;
+  state.elements.profileSelect = profileSelect;
+  state.elements.profileName = profileName;
+  state.elements.profileLabel = profileLabel;
+  state.elements.profileLoad = load;
+  state.elements.profileSave = save;
+  state.elements.profileDelete = remove;
+  state.elements.profileOverwrite = overwrite;
+  state.elements.profileNote = note;
+  state.elements.profileEditor = editor;
+  return overview;
+}
+
+function buildProfileModal() {
+  const modal = el("div", {className: "control-auth-modal",
+    id: "unified-profile-apply-modal", hidden: "hidden"});
+  const card = el("section", {className: "control-card control-auth-dialog unified-dialog",
+    id: "unified-profile-apply-card", role: "dialog", "aria-modal": "true",
+    "aria-labelledby": "unified-profile-apply-title"});
+  const head = el("div", {className: "control-auth-dialog-head"});
+  head.append(
+    el("h3", {id: "unified-profile-apply-title"}, "Review automatic profile change"),
+    el("span", {className: "control-note", id: "unified-profile-apply-digest"}, ""));
+  card.append(head);
+  const body = el("div", {className: "unified-dialog-body",
+    id: "unified-profile-apply-body", "aria-live": "polite"});
+  const actions = el("div", {className: "control-button-row"});
+  const confirm = el("button", {type: "button", className: "control-primary",
+    id: "unified-profile-apply-confirm"}, "Confirm apply");
+  const cancel = el("button", {type: "button",
+    id: "unified-profile-apply-cancel"}, "Cancel");
+  confirm.addEventListener("click", () => { confirmProfileApply().catch(console.error); });
+  cancel.addEventListener("click", closeProfileModal);
+  actions.append(confirm, cancel);
+  card.append(body, actions);
+  modal.append(card);
+  modal.addEventListener("click", event => {
+    if (event.target === modal) closeProfileModal();
+  });
+  state.elements.profileModal = modal;
+  state.elements.profileModalBody = body;
+  state.elements.profileConfirm = confirm;
+  state.elements.profileCancel = cancel;
+  state.elements.profileModalDigest = head.querySelector(
+    "#unified-profile-apply-digest");
+  return modal;
+}
+
+function buildRestoreModal() {
+  const modal = el("div", {className: "control-auth-modal",
+    id: "unified-stop-restore-modal", hidden: "hidden"});
+  const card = el("section", {className: "control-card control-auth-dialog unified-dialog",
+    id: "unified-stop-restore-card", role: "dialog", "aria-modal": "true",
+    "aria-labelledby": "unified-stop-restore-title"});
+  const head = el("div", {className: "control-auth-dialog-head"});
+  head.append(el("h3", {id: "unified-stop-restore-title"},
+    "Review Stop & Restore destination"));
+  card.append(head);
+  const body = el("div", {className: "unified-dialog-body",
+    id: "unified-stop-restore-body", "aria-live": "polite"});
+  const actions = el("div", {className: "control-button-row"});
+  const confirm = el("button", {type: "button", className: "control-restore-button",
+    id: "unified-stop-restore-confirm"}, "Confirm Stop & Restore");
+  const cancel = el("button", {type: "button",
+    id: "unified-stop-restore-cancel"}, "Cancel");
+  confirm.addEventListener("click", () => { confirmRestoreAction().catch(console.error); });
+  cancel.addEventListener("click", closeRestoreModal);
+  actions.append(confirm, cancel);
+  card.append(body, actions);
+  modal.append(card);
+  modal.addEventListener("click", event => {
+    if (event.target === modal) closeRestoreModal();
+  });
+  state.elements.restoreModal = modal;
+  state.elements.restoreModalBody = body;
+  state.elements.restoreConfirm = confirm;
+  state.elements.restoreCancel = cancel;
+  return modal;
+}
+
+async function confirmRestoreAction() {
+  if (state.restoreModal.busy) return;
+  state.restoreModal.busy = true;
+  state.restoreModal.error = "";
+  renderRestoreModal();
+  const ok = await runExecutionAction("stop-restore", "Stop & Restore", {
+    skipConfirm: true,
+  });
+  state.restoreModal.busy = false;
+  if (ok) {
+    state.restoreModal.open = false;
+  } else {
+    state.restoreModal.error = state.error && state.error.includes("Stale")
+      ? "Authoritative status is stale; wait for a fresh status before Stop & Restore."
+      : (state.error || "Stop & Restore was refused.");
+  }
+  renderRestoreModal();
+  renderOverview();
+}
+
 function renderPanel() {
   const host = state.elements.body;
   if (!host) return;
+  const configured = Boolean(state.status?.configured ??
+    state.controlEnvelope?.configured ?? false);
+  if (state.elements.emsSection)
+    state.elements.emsSection.hidden = !configured;
   host.replaceChildren();
   const status = state.status || {};
-  const controller = status.controller || null;
+  const controller = mergedController() || null;
   const online = state.online === true && controller;
   const linkTimeout = Boolean(
     !online && controller && (status.transient_timeout || status.persistent_timeout));
@@ -781,7 +2152,7 @@ function renderPanel() {
   const actions = el("div", {className: "ems-actions", id: "ems-controller-actions"});
   const actionButton = (action, label, id, {primary = false, danger = false,
     title = "", confirmText = "", openManual = false, payload = {},
-    emergency = false} = {}) => {
+    emergency = false, onClick = null} = {}) => {
     const availability = actionAvailability(execution, action);
     const staleBlocked = staleControls && !emergency;
     const availableForClick = availability.available && !staleBlocked;
@@ -800,6 +2171,10 @@ function renderPanel() {
       "aria-disabled": String(!availableForClick || state.actionBusy),
     }, state.actionBusy ? `${label}…` : label);
     button.addEventListener("click", () => {
+      if (onClick) {
+        onClick();
+        return;
+      }
       runExecutionAction(action, label, {
         confirmText, openManual, payload,
       }).catch(console.error);
@@ -871,10 +2246,9 @@ function renderPanel() {
     actionButton("stop-restore", "Stop & Restore", "ems-stop-restore", {
       danger: true,
       emergency: true,
-      title: "Restore captured original settings in order and stop EMS",
-      confirmText: staleControls
-        ? "EMERGENCY Stop & Restore: displayed status is stale, and the controller will revalidate authorization, ownership and the captured restoration snapshot live. Restore original settings and stop EMS now?"
-        : "Stop EMS and restore the captured original configuration?",
+      title: "Review exact restoration destination and confirm Stop & Restore",
+      confirmText: "",
+      onClick: openRestoreModal,
     }),
     actionButton("reconcile", "Reconcile", "ems-reconcile", {
       title: "Read-only reconciliation of an unresolved physical write",
@@ -884,6 +2258,29 @@ function renderPanel() {
     transfer,
   );
   host.append(actions);
+  const actionReasons = [];
+  for (const [action, label] of [
+    ["start", supervised ? "Start Supervised EMS" : "Start EMS"],
+    ["transfer-activate", "Transfer & Activate"],
+    ["pause", "Pause EMS"],
+    ["manual-control", "Manual Control"],
+    ["stop-restore", "Stop & Restore"],
+    ["reconcile", "Reconcile"],
+  ]) {
+    if (!execution.actions || !Object.prototype.hasOwnProperty.call(
+        execution.actions, action)) continue;
+    const availability = actionAvailability(execution, action);
+    if (!availability.available) actionReasons.push(`${label}: ${availability.reason}`);
+  }
+  if (staleControls) {
+    actionReasons.unshift(
+      "Authoritative status is stale/timeout; mutating controls except emergency Stop & Restore are disabled");
+  }
+  if (actionReasons.length) {
+    host.append(el("p", {className: "ems-compact-line ems-action-availability",
+      id: "ems-action-availability"},
+      `Unavailable actions · ${actionReasons.join(" · ")}`));
+  }
   const ownershipInfo = ownershipSummary(controller);
   host.append(el("div", {
     className: "ems-compact-line",
@@ -1277,14 +2674,16 @@ function renderPanel() {
 
 function panelStatusSignature() {
   const status = state.status || {};
-  const controller = status.controller || {};
+  const controller = mergedController() || {};
   const execution = controller.execution || {};
   const publication = publicationFor(controller) || {};
+  const unified = state.unified || state.controlEnvelope?.control || null;
   return JSON.stringify({
     online: state.online,
     error: state.error,
     transient: status.transient_timeout,
     persistent: status.persistent_timeout,
+    configured: status.configured ?? state.controlEnvelope?.configured,
     overall: controller.overall_status,
     state: execution.state,
     confirmed: execution.regulation_confirmed,
@@ -1295,10 +2694,23 @@ function panelStatusSignature() {
       event.sequence ?? event.event_id ?? event.type ?? ""),
     fresh: publicationIsFresh(controller),
     reconciling: state.reconciling,
+    contract: Boolean(unified?.contract),
+    activeProfile: execution.active_profile,
+    desired: execution.desired,
+    pending: execution.pending_reference_change,
+    pendingFields: execution.pending_reference_change_fields,
+    restoration: controller.restoration_preview || execution.restoration_preview,
+    profiles: (state.profiles || []).map(item =>
+      [item.name, item.label, item.digest]),
+    writeManagement: execution.write_management,
+    writeCount: execution.write_count_boot,
+    restorationRequired: execution.restoration_required,
+    feedback: state.feedback.text,
   });
 }
 
 async function refreshStatus({signal = undefined, force = false} = {}) {
+  if (!state.open) return false;
   if (state.statusInFlight && !force) return false;
   if (force && state.statusController) state.statusController.abort();
   const seq = ++state.statusSeq;
@@ -1308,16 +2720,42 @@ async function refreshStatus({signal = undefined, force = false} = {}) {
   state.statusInFlight = true;
   let succeeded = false;
   try {
-    const result = await emsControllerStatus(activeSignal, 50);
+    const wantProfiles = Boolean(state.open && state.needsProfiles);
+    const controlPromise = emsControllerControl(activeSignal).catch(error => {
+      if (error?.name === "AbortError") throw error;
+      return null;
+    });
+    const profilesPromise = wantProfiles
+      ? emsControllerProfiles(activeSignal).catch(error => {
+        if (error?.name === "AbortError") throw error;
+        return null;
+      })
+      : Promise.resolve(null);
+    const [result, controlResult, profilesResult] = await Promise.all([
+      emsControllerStatus(activeSignal, 50),
+      controlPromise,
+      profilesPromise,
+    ]);
     if (seq !== state.statusSeq || activeSignal.aborted) return false;
     state.status = result;
     state.online = Boolean(result.online);
     state.events = result.events || [];
+    state.controlEnvelope = controlResult || null;
+    state.unified = controlResult?.control || null;
+    if (wantProfiles) state.needsProfiles = false;
+    if (profilesResult && profilesResult.online &&
+        Array.isArray(profilesResult.profiles)) {
+      state.profiles = profilesResult.profiles;
+      state.profilesLoaded = true;
+    } else if (state.unified && Array.isArray(state.unified.profiles)) {
+      state.profiles = state.unified.profiles;
+      state.profilesLoaded = true;
+    }
     const linkTimeout = Boolean(result.transient_timeout || result.persistent_timeout);
     const controllerPayload = result.controller || {};
     const configSignature = JSON.stringify(controllerPayload.configuration || {});
     const needConfiguration = Boolean(
-      result.online && !state.dirty && state.open &&
+      result.online && !state.dirty && !state.profileDraftDirty && state.open &&
       (state.needsConfiguration || !state.configuration ||
        configSignature !== state.configurationSignature));
     if (needConfiguration) {
@@ -1345,6 +2783,8 @@ async function refreshStatus({signal = undefined, force = false} = {}) {
     state.online = false;
     state.status = {configured: true, online: false,
       error: {category: "viewer_proxy_error", message: error.message}};
+    state.controlEnvelope = null;
+    state.unified = null;
     state.error = `Viewer proxy error: ${error.message}`;
   } finally {
     if (state.statusController === controller) state.statusController = null;
@@ -1352,23 +2792,28 @@ async function refreshStatus({signal = undefined, force = false} = {}) {
   }
   state.loaded = true;
   renderSummary();
+  renderOverview();
+  renderProfileEditor();
   if (state.open) {
     const signature = panelStatusSignature();
     if (!state.dirty || signature !== state.panelStatusSignature) {
       const active = document.activeElement;
       const activeName = active?.getAttribute?.("name") || null;
+      const activeId = active?.id || null;
       const selectionStart = typeof active?.selectionStart === "number"
         ? active.selectionStart : null;
       const selectionEnd = typeof active?.selectionEnd === "number"
         ? active.selectionEnd : null;
       state.panelStatusSignature = signature;
       renderPanel();
-      if (activeName) {
+      if (activeName || activeId) {
         const replacement = state.elements.body?.querySelector(
-          `input[name="${activeName}"]`);
+          activeName ? `input[name="${activeName}"]`
+            : `[id="${activeId}"]`);
         if (replacement) {
           replacement.focus();
-          if (selectionStart !== null && typeof replacement.setSelectionRange === "function") {
+          if (selectionStart !== null &&
+              typeof replacement.setSelectionRange === "function") {
             try { replacement.setSelectionRange(selectionStart, selectionEnd); }
             catch (_error) { /* input type may not support selection */ }
           }
@@ -1376,65 +2821,110 @@ async function refreshStatus({signal = undefined, force = false} = {}) {
       }
     }
   }
+  if (state.profileModal.open) renderProfileModal();
+  if (state.restoreModal.open) renderRestoreModal();
   return succeeded;
 }
 
 function render() {
   renderSummary();
+  renderOverview();
+  renderProfileEditor();
   if (state.open) renderPanel();
+  if (state.profileModal.open) renderProfileModal();
+  if (state.restoreModal.open) renderRestoreModal();
 }
 
-function ensureRefreshScheduler() {
-  if (refreshScheduler) return refreshScheduler;
-  refreshScheduler = createRefreshScheduler({
-    intervalMs: REFRESH_MS,
-    refresh: ({signal}) => refreshStatus({signal}),
-    shouldRun: () => state.open && !state.busy && !state.actionBusy,
-    onVisibleStart: () => {
-      state.reconciling = true;
-      renderSummary();
-      if (state.open) renderPanel();
-    },
-  });
-  return refreshScheduler;
+function emsSectionFallback() {
+  const section = el("section", {className: "ems-controller-panel unified-ems-section",
+    id: "ems-controller-panel", "aria-label": "Automatic control (EMS)"});
+  const head = el("div", {className: "ems-section-head"});
+  head.append(el("strong", {id: "ems-controller-title"}, "Automatic control"),
+    el("span", {className: "control-panel-subtitle",
+      id: "ems-controller-subtitle"}, "Loading controller state…"));
+  const body = el("div", {className: "ems-controller-body",
+    id: "ems-controller-body", "aria-live": "polite"});
+  section.append(head, body);
+  return section;
+}
+
+export function mountUnifiedControl() {
+  const overview = buildOverview();
+  const template = document.getElementById("unified-control-template");
+  let emsSection;
+  if (template?.content?.firstElementChild) {
+    emsSection = template.content.firstElementChild.cloneNode(true);
+  } else {
+    emsSection = emsSectionFallback();
+  }
+  emsSection.classList.add("unified-ems-section");
+  state.elements.overview = overview;
+  state.elements.emsSection = emsSection;
+  state.elements.body = emsSection.querySelector("#ems-controller-body");
+  state.elements.emsTitle = emsSection.querySelector("#ems-controller-title");
+  state.elements.emsSubtitle = emsSection.querySelector("#ems-controller-subtitle");
+  const profileModal = buildProfileModal();
+  const restoreModal = buildRestoreModal();
+  renderSummary();
+  renderOverview();
+  renderProfileEditor();
+  renderPanel();
+  return {overview, emsSection, profileModal, restoreModal};
+}
+
+export function setUnifiedControlActive(active) {
+  state.open = Boolean(active);
+  if (state.open) {
+    state.needsProfiles = true;
+    state.needsConfiguration = true;
+    renderOverview();
+    renderProfileEditor();
+    return;
+  }
+  if (state.statusController) {
+    state.statusController.abort();
+    state.statusController = null;
+  }
+  state.statusInFlight = false;
+  state.statusSeq++;
+  state.reconciling = false;
+  state.profileModal = {open: false, busy: false, preview: null, error: ""};
+  state.restoreModal = {open: false, busy: false, error: ""};
+  if (state.elements.profileModal) state.elements.profileModal.hidden = true;
+  if (state.elements.restoreModal) state.elements.restoreModal.hidden = true;
+}
+
+export function pauseUnifiedControl() {
+  setUnifiedControlActive(false);
+}
+
+export function setUnifiedRefreshTrigger(trigger) {
+  refreshHook = typeof trigger === "function" ? trigger : null;
+}
+
+export async function refreshUnifiedControl(options = {}) {
+  return refreshStatus(options);
+}
+
+export function updateUnifiedManualState(data) {
+  if (!state.elements.overview) return;
+  state.manual = data || null;
+  renderOverview();
 }
 
 export function setupEmsController() {
-  const openButton = document.getElementById("ems-controller-open");
-  const panel = document.getElementById("ems-controller-panel");
-  const closeButton = document.getElementById("ems-controller-close");
-  const body = document.getElementById("ems-controller-body");
-  if (!openButton || !panel || !body) return;
-  state.elements = {openButton, panel, body};
-  openButton.addEventListener("click", () => {
-    state.open = !state.open;
-    panel.hidden = !state.open;
-    openButton.setAttribute("aria-expanded", String(state.open));
-    if (state.open) {
-      if (!state.loaded) render();
-      state.needsConfiguration = true;
-      const scheduler = ensureRefreshScheduler();
-      scheduler.start();
-      scheduler.trigger({force: true}).catch(() => {});
-    } else {
-      refreshScheduler?.stop();
-    }
-  });
-  closeButton?.addEventListener("click", () => {
-    state.open = false;
-    panel.hidden = true;
-    openButton.setAttribute("aria-expanded", "false");
-    refreshScheduler?.stop();
-  });
+  if (windowListenersBound || typeof window === "undefined") return;
+  windowListenersBound = true;
   window.addEventListener("ari:ems-controller-updated", () => {
-    if (state.open) {
-      const scheduler = ensureRefreshScheduler();
-      scheduler.start();
-      scheduler.trigger({force: true}).catch(() => {});
-    }
+    if (!state.open) return;
+    if (refreshHook) requestUnifiedRefresh();
+    else refreshStatus({force: true}).catch(() => {});
   });
-  render();
-  // One bounded status fetch populates the header summary without changing
-  // device acquisition or starting any polling while the panel is closed.
-  refreshStatus().catch(() => {});
+  const legacyOpen = document.getElementById("ems-controller-open");
+  if (legacyOpen) {
+    legacyOpen.addEventListener("click", () => {
+      const panel = document.getElementById("inverter-control-panel");
+      if (panel?.hidden) document.getElementById("control-open")?.click();
+    });
+  }
 }

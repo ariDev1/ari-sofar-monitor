@@ -70,6 +70,17 @@ def test_legacy_controller_ui_guards_stored_edits_and_warns(tmp_path):
 
     class ExactLegacyProxy(_FakeEmsProxy):
         """Shape matching documented deployed 3b1f6cf controller response."""
+        def control_payload(self):
+            return {
+                "contract": "ems_controller_viewer_v1",
+                "configured": True,
+                "online": False,
+                "error": {"category": "controller_unavailable",
+                          "message": "legacy controller does not expose unified control"},
+                "control": None,
+                "physical_write_capability": False,
+            }
+
         def status_payload(self, *, events_limit=50):
             payload = super().status_payload(events_limit=events_limit)
             execution = payload["controller"]["execution"]
@@ -94,8 +105,8 @@ def test_legacy_controller_ui_guards_stored_edits_and_warns(tmp_path):
                 page.goto(service["url"])
                 page.locator("#device-select option").nth(1).wait_for(
                     state="attached", timeout=20000)
-                page.locator("#ems-controller-open").click()
-                page.locator("#ems-controller-panel").wait_for(
+                page.locator("#control-open").click()
+                page.locator("#inverter-control-panel").wait_for(
                     state="visible", timeout=10000)
                 warning = page.locator("#ems-legacy-compatibility-warning")
                 warning.wait_for(state="visible", timeout=10000)

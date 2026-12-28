@@ -133,8 +133,7 @@ def test_hidden_tab_pauses_polling_and_visible_tab_reconciles_immediately(
             page.on("pageerror", lambda error: errors.append(str(error)))
             try:
                 _open_control_workspace(page, service)
-                page.locator("#ems-controller-open").click()
-                page.locator("#ems-controller-panel").wait_for(
+                page.locator("#ems-execution-budget").wait_for(
                     state="visible", timeout=10000)
                 page.wait_for_timeout(400)
                 requests.clear()
@@ -201,8 +200,8 @@ def test_ems_editing_keeps_live_safety_status_polling_and_drafts(tmp_path):
                 assert not any(
                     "/api/v1/ems-controller/configuration" in item["url"]
                     for item in requests)
-                page.locator("#ems-controller-open").click()
-                page.locator("#ems-controller-panel").wait_for(
+                page.locator("#control-open").click()
+                page.locator("#inverter-control-panel").wait_for(
                     state="visible", timeout=10000)
                 page.locator("#ems-execution-budget").wait_for(
                     state="visible", timeout=10000)

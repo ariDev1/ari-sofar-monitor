@@ -156,6 +156,41 @@ export const emsControllerEvents = (limit = 50) => get(
   `/api/v1/ems-controller/events?${new URLSearchParams({limit})}`);
 export const emsControllerConfiguration = (signal, headers) => get(
   "/api/v1/ems-controller/configuration", signal, headers);
+export const emsControllerControl = (signal) => get(
+  "/api/v1/ems-controller/control", signal);
+export const emsControllerProfiles = (signal) => get(
+  "/api/v1/ems-controller/profiles", signal);
+async function emsControllerProfileRequest(path, {method, body} = {}) {
+  const response = await fetch(path, {
+    method, credentials: "same-origin",
+    headers: body !== undefined ? {"Content-Type": "application/json"} : undefined,
+    body: body !== undefined ? JSON.stringify(body) : undefined,
+  });
+  const text = await response.text();
+  let data = null;
+  try { data = text ? JSON.parse(text) : null; } catch { data = null; }
+  if (!response.ok) {
+    const message =
+      (typeof data?.error?.message === "string" && data.error.message.trim()) ||
+      (typeof data?.message === "string" && data.message.trim()) ||
+      (response.status === 409
+        ? "Operating profile request was refused."
+        : "Operating profile request failed. Please try again.");
+    throw new Error(message);
+  }
+  if (!data || typeof data !== "object") {
+    throw new Error("Operating profile response was invalid. Please try again.");
+  }
+  return data;
+}
+export const emsControllerProfileSave = payload =>
+  emsControllerProfileRequest("/api/v1/ems-controller/profiles", {
+    method: "PUT", body: payload,
+  });
+export const emsControllerProfileDelete = name =>
+  emsControllerProfileRequest(
+    `/api/v1/ems-controller/profiles/${encodeURIComponent(name)}`,
+    {method: "DELETE"});
 export async function emsControllerSaveConfiguration(payload) {
   const response = await fetch("/api/v1/ems-controller/configuration", {
     method: "PUT", credentials: "same-origin",

@@ -135,7 +135,7 @@ def test_ems_shadow_research_workspace_removed_preserving_monitoring_and_control
                 assert removed not in body_text, removed
             # Permanent compact main navigation remains available.
             nav = page.locator(".utility-controls")
-            for label in ("Inverter Control", "Monitoring", "Log", "Tools", "Settings"):
+            for label in ("Control", "Monitoring", "Log", "Tools", "Settings"):
                 assert label in nav.inner_text(), label
             assert page.locator("#theme-toggle").is_visible()
             # Electrical monitoring remains the primary viewer.

@@ -66,10 +66,9 @@ network_timeout_s = 4.0
             page.goto(service["url"])
             page.locator("#device-select option").nth(1).wait_for(
                 state="attached", timeout=20000)
-            page.wait_for_function(
-                "() => !['Checking…', ''].includes(document.getElementById('ems-controller-summary')?.textContent?.trim())",
-                timeout=15000)
-            page.locator("#ems-controller-open").click()
+            page.locator("#control-open").click()
+            page.locator("#inverter-control-panel").wait_for(
+                state="visible", timeout=10000)
             panel = page.locator("#ems-controller-panel")
             panel.wait_for(state="visible", timeout=10000)
             page.locator(".ems-hero").wait_for(state="visible", timeout=10000)
@@ -100,17 +99,25 @@ network_timeout_s = 4.0
             # the default compact panel fits comfortably without internal scroll.
             geometry = page.evaluate("""() => {
               const panel = document.getElementById('ems-controller-panel');
+              const workspace = document.getElementById('inverter-control-panel');
               const rect = panel.getBoundingClientRect();
+              const workspaceRect = workspace.getBoundingClientRect();
               return {
                 width: rect.width, height: rect.height,
+                workspaceWidth: workspaceRect.width,
                 viewportWidth: window.innerWidth,
                 scrollWidth: panel.scrollWidth,
                 clientWidth: panel.clientWidth,
+                workspaceScrollWidth: workspace.scrollWidth,
+                workspaceClientWidth: workspace.clientWidth,
               };
             }""")
             assert geometry["width"] <= geometry["viewportWidth"]
+            assert geometry["workspaceWidth"] <= geometry["viewportWidth"]
             assert geometry["scrollWidth"] <= geometry["clientWidth"] + 1
-            assert geometry["height"] < 520
+            assert (geometry["workspaceScrollWidth"] <=
+                    geometry["workspaceClientWidth"] + 1)
+            assert geometry["height"] < 560
             # Collapsible acquisition details remain available on demand.
             acquisition = page.locator("details[data-section='acquisition']")
             acquisition.locator("summary").click()

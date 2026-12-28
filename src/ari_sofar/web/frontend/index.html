@@ -39,8 +39,8 @@
       </details>
     </div>
     <nav class="utility-controls" aria-label="Evidence utilities">
-      <button type="button" class="utility-button control-open-button" id="control-open" aria-expanded="false" aria-controls="inverter-control-panel" title="Toggle integrated inverter control panel"><small>Inverter Control</small><strong id="control-summary">Selected inverter</strong></button>
-      <button type="button" class="utility-button" id="ems-controller-open" aria-expanded="false" aria-controls="ems-controller-panel" title="Compact EMS Controller status panel (read-only monitoring plus explicit authorized controller actions)"><small>EMS Controller</small><strong id="ems-controller-summary">Checking…</strong></button>
+      <button type="button" class="utility-button control-open-button" id="control-open" aria-expanded="false" aria-controls="inverter-control-panel" title="Toggle unified manual and automatic Control workspace"><small>Control</small><strong id="control-summary">Selected inverter</strong></button>
+      <button type="button" id="ems-controller-open" hidden aria-hidden="true" tabindex="-1" data-compat="integrated-control"></button>
       <button type="button" class="utility-button console-group-toggle" popovertarget="console-monitoring" title="Monitoring options"><small>Monitoring ▾</small><strong>Diagnostics · Energy · Meter</strong></button>
       <div class="console-options" popover="auto" id="console-monitoring">
         <button type="button" class="utility-button" data-open="diagnostics" title="Communication and acquisition diagnostics"><small>Diagnostics</small><strong id="diag-summary">No data</strong></button>
@@ -70,20 +70,22 @@
     <div id="device-chips" class="device-chips" aria-label="Configured inverter states"></div>
     <span class="strip-state" id="strip-state" role="status" aria-live="polite"></span>
   </section>
-  <section class="inverter-control-panel" id="inverter-control-panel" hidden aria-label="Integrated inverter control panel">
+  <section class="inverter-control-panel" id="inverter-control-panel" hidden aria-label="Unified inverter control panel">
     <div class="control-panel-head">
-      <div><strong>Inverter Control</strong><span id="control-panel-subtitle" class="control-panel-subtitle">Selected inverter · integrated operator panel</span></div>
-      <button type="button" id="control-close" class="control-close" aria-label="Close inverter control panel">Close</button>
+      <div><strong>Control</strong><span id="control-panel-subtitle" class="control-panel-subtitle">Selected inverter · unified manual &amp; automatic operator workspace</span></div>
+      <button type="button" id="control-close" class="control-close" aria-label="Close unified control workspace">Close</button>
     </div>
     <div id="control-body" class="control-workspace" aria-live="polite"></div>
   </section>
-  <section class="ems-controller-panel" id="ems-controller-panel" hidden aria-label="EMS Controller">
-    <div class="control-panel-head">
-      <div><strong id="ems-controller-title">EMS Controller</strong><span id="ems-controller-subtitle" class="control-panel-subtitle">Loading controller state…</span></div>
-      <button type="button" id="ems-controller-close" class="control-close" aria-label="Close EMS Controller panel">Close</button>
-    </div>
-    <div id="ems-controller-body" class="ems-controller-body" aria-live="polite"></div>
-  </section>
+  <template id="unified-control-template">
+    <section class="ems-controller-panel unified-ems-section" id="ems-controller-panel" hidden aria-label="Automatic control (EMS)">
+      <div class="ems-section-head">
+        <strong id="ems-controller-title">Automatic control</strong>
+        <span id="ems-controller-subtitle" class="control-panel-subtitle">Loading controller state…</span>
+      </div>
+      <div id="ems-controller-body" class="ems-controller-body" aria-live="polite"></div>
+    </section>
+  </template>
   <section class="ac-section" aria-label="Three-phase electrical measurements">
     <div class="ac-header">
       <div id="ac-keys" class="ac-keys" aria-label="Key reported totals"></div>

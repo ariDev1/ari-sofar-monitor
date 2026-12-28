@@ -13,6 +13,10 @@ import {
 import {baselineForField, getBaselineState} from "./baseline.js";
 import {createRefreshScheduler} from "./refresh-scheduler.js";
 import {interactiveControlSummary, clearConditionalCache} from "./api.js";
+import {
+  mountUnifiedControl, refreshUnifiedControl, setUnifiedControlActive,
+  pauseUnifiedControl, setUnifiedRefreshTrigger, updateUnifiedManualState,
+} from "./ems-controller.js";
 import {ELECTRICAL_CLASSES, electricalPresentation, applyElectricalValue}
   from "./color-semantics.js";
 import {
@@ -2004,8 +2008,10 @@ function mountSkeleton() {
   observationColumn.append(liveStrip, responseCard, researchDetails);
   const mainGrid = el("div", {className: "control-main-grid"});
   mainGrid.append(controlsColumn, observationColumn);
-  shell.append(statusBand, emsWorkflow, changeBar, settingsStatus, mainGrid,
-    authModal, emsTransferModal);
+  const unified = mountUnifiedControl();
+  shell.append(statusBand, unified.overview, emsWorkflow, changeBar,
+    settingsStatus, unified.emsSection, mainGrid, authModal,
+    emsTransferModal, unified.profileModal, unified.restoreModal);
   host.append(shell);
 
   advanced.addEventListener("toggle", () => {
@@ -2282,6 +2288,7 @@ function mountSkeleton() {
 
 function resetWorkspaceForDevice(deviceId) {
   refreshScheduler?.abort();
+  pauseUnifiedControl();
   if (state.controller) state.controller.abort();
   state.controller = null;
   state.inFlight = false;
@@ -6017,6 +6024,27 @@ function renderExperiment(payload, manual, session) {
   e.criteriaRows.replaceChildren(table);
 }
 
+function publishUnifiedManualState(payload = null) {
+  const e = state.elements || {};
+  updateUnifiedManualState({
+    deviceId: payload?.device_id || state.deviceId || null,
+    payload,
+    verifiedMode: e.verifiedMode?.textContent || "",
+    operatorState: e.operatorState?.textContent || "",
+    operatorStateDetail: e.operatorStateDetail?.textContent || "",
+    statusBadge: e.statusBadge?.textContent || "",
+    message: e.message?.textContent || state.message || "",
+    pendingSummary: e.pendingSummary?.textContent || "",
+    applyReason: e.applyReason?.textContent || "",
+    sessionState: e.sessionState?.textContent || "",
+    authorizationState: e.authorizationState?.textContent || "",
+    budgetState: e.budgetState?.textContent || "",
+    readinessState: e.readinessState?.textContent || "",
+    restorationState: e.restorationState?.textContent || "",
+    statusText: e.statusText?.textContent || "",
+  });
+}
+
 function render() {
   if (!state.mounted) return;
   renderQueued = false;
@@ -6042,6 +6070,7 @@ function render() {
       row.number.disabled = true;
     }
     for (const row of Object.values(e.peakRows || {})) row.input.disabled = true;
+    publishUnifiedManualState(null);
     return;
   }
   const manual = payload.manual_research || {};
@@ -6053,6 +6082,7 @@ function render() {
   renderSettings(payload, manual, session);
   renderExperiment(payload, manual, session);
   renderLiveValues(manual, payload);
+  publishUnifiedManualState(payload);
 }
 
 // The browser clock spans the whole click, including all HTTP requests.
@@ -7670,7 +7700,14 @@ function ensureRefreshScheduler() {
   if (refreshScheduler) return refreshScheduler;
   refreshScheduler = createRefreshScheduler({
     intervalMs: REFRESH_MS,
-    refresh: ({signal, force}) => refresh({signal, forceFull: force}),
+    refresh: async ({signal, force}) => {
+      const results = await Promise.allSettled([
+        refresh({signal, forceFull: force}),
+        refreshUnifiedControl({signal, force: Boolean(force)}),
+      ]);
+      const failed = results.find(item => item.status === "rejected");
+      if (failed) throw failed.reason;
+    },
     shouldRun: () => state.active && !activeProgress(),
     onHidden: () => {
       if (state.controller) {
@@ -7702,6 +7739,7 @@ export async function loadControlWorkspace(deviceId) {
   if (changed) resetWorkspaceForDevice(deviceId);
   if (!state.mounted) mountSkeleton();
   state.active = true;
+  setUnifiedControlActive(true);
   updateTimer();
   loadResponseWorkspace(deviceId).catch(console.error);
   if (changed) state.generation++;
@@ -7709,7 +7747,10 @@ export async function loadControlWorkspace(deviceId) {
   scheduler.start();
   if (changed || !state.fullLoaded) {
     render();
-    await refresh({forceFull: true});
+    await Promise.all([
+      refresh({forceFull: true}),
+      refreshUnifiedControl({force: true}),
+    ]);
   } else {
     render();
     scheduler.trigger({force: true}).catch(() => {});
@@ -7722,6 +7763,7 @@ export function pauseControlWorkspace() {
   state.busy = false;
   state.reconciling = false;
   pauseResponseWorkspace();
+  pauseUnifiedControl();
   updateTimer();
   refreshScheduler?.stop();
   if (state.timers.measurement !== null) {
@@ -7739,6 +7781,14 @@ export function setupInverterControl() {
   const panel = document.getElementById("inverter-control-panel");
   const close = document.getElementById("control-close");
   if (!button || !panel) return;
+  setUnifiedRefreshTrigger(() => {
+    if (!state.active) return;
+    if (refreshScheduler) {
+      refreshScheduler.trigger({force: true}).catch(() => {});
+    } else {
+      refreshUnifiedControl({force: true}).catch(() => {});
+    }
+  });
   const setOpen = async open => {
     panel.hidden = !open;
     button.setAttribute("aria-expanded", String(open));
