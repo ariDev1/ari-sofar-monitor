@@ -7,7 +7,7 @@ import json
 from pathlib import Path
 import threading
 from typing import Any
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 from ..gateway.security import (
     TokenFileError, load_owner_only_token, token_matches,
@@ -124,6 +124,12 @@ class _StatusHandler(BaseHTTPRequestHandler):
         if path == "/v1/execution":
             self._json(200, controller.published_execution_status())
             return
+        if path == "/v1/control":
+            self._json(200, controller.unified_control_payload())
+            return
+        if path == "/v1/profiles":
+            self._json(200, controller.operating_profiles_payload())
+            return
         self._json(404, {
             "contract": CONTROLLER_CONTRACT,
             "error": "not_found",
@@ -133,6 +139,8 @@ class _StatusHandler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         allowed_actions = {
             "start": "start", "activate-reference": "activate-reference",
+            "preview-profile": "preview-profile",
+            "apply-profile": "apply-profile",
             "transfer-activate": "transfer-activate",
             "pause": "pause", "manual-control": "manual-control",
             "stop-restore": "stop-restore", "reconcile": "reconcile",
@@ -185,7 +193,8 @@ class _StatusHandler(BaseHTTPRequestHandler):
 
     def do_PUT(self):  # noqa: N802
         parsed = urlparse(self.path)
-        if parsed.path in ("/v1/configuration", "/v1/configuration/transfer"):
+        if parsed.path in ("/v1/configuration", "/v1/configuration/transfer",
+                           "/v1/profiles"):
             if not self._authenticated_configuration():
                 self._json(401, {
                     "contract": "ems_controller_configuration_v1",
@@ -213,7 +222,9 @@ class _StatusHandler(BaseHTTPRequestHandler):
                 return
             controller = self.server.controller  # type: ignore[attr-defined]
             try:
-                if parsed.path == "/v1/configuration/transfer":
+                if parsed.path == "/v1/profiles":
+                    result = controller.save_operating_profile(payload)
+                elif parsed.path == "/v1/configuration/transfer":
                     result = controller.transfer_verified_profile(payload)
                 else:
                     result = controller.update_desired(payload)
@@ -233,6 +244,29 @@ class _StatusHandler(BaseHTTPRequestHandler):
         self._method_not_allowed()
 
     def do_DELETE(self):  # noqa: N802
+        parsed = urlparse(self.path)
+        if parsed.path.startswith("/v1/profiles/"):
+            if not self._authenticated_configuration():
+                self._json(401, {
+                    "contract": "ems_controller_operating_profiles_v1",
+                    "error": "configuration_authentication_required",
+                    "separate_configuration_token_required": True,
+                }, authenticate=True)
+                return
+            name = unquote(parsed.path[len("/v1/profiles/"):])
+            controller = self.server.controller  # type: ignore[attr-defined]
+            try:
+                result = controller.delete_operating_profile(name)
+            except ValueError as exc:
+                self._json(400, {
+                    "contract": "ems_controller_operating_profiles_v1",
+                    "error": "profile_rejected",
+                    "message": str(exc),
+                    "physical_write_capability": False,
+                })
+                return
+            self._json(200, result)
+            return
         self._method_not_allowed()
 
     def _method_not_allowed(self):

@@ -21,6 +21,7 @@ import copy
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import hashlib
+import hmac
 import http.client
 import json
 import os
@@ -1342,6 +1343,7 @@ class AutonomousExecutionManager:
 
     def __init__(self, config: EmsControllerConfig, *,
                  desired_provider: Callable[[], Mapping[str, Any]],
+                 desired_writer: Callable[[Mapping[str, Any]], Mapping[str, Any]] | None = None,
                  emit: Callable[[str, str, Mapping[str, Any]], None],
                  read_client: Any | None = None,
                  writer: Any | None = None,
@@ -1353,6 +1355,7 @@ class AutonomousExecutionManager:
         self.config = config
         self.execution_config = config.execution
         self._desired_provider = desired_provider
+        self._desired_writer = desired_writer
         self._emit_callback = emit
         self.clock = clock
         self.wall_clock = wall_clock or (lambda: datetime.now(timezone.utc))
@@ -1384,6 +1387,10 @@ class AutonomousExecutionManager:
         self._write_count_boot = int(self._state.get("write_count_boot", 0))
         self._restart_write_count = int(
             self._state.get("restart_recovery_writes", 0))
+        self._write_history: list[str] = [
+            str(item) for item in (self._state.get("write_history") or [])
+            if isinstance(item, str) and item
+        ]
         self._last_write_mono: float | None = None
         self._last_verified_actual: dict[str, Any] | None = \
             self._state.get("last_verified_actual")
@@ -1750,6 +1757,7 @@ class AutonomousExecutionManager:
             "last_communication_failure_at": None,
             "last_preflight_blockers": [],
             "write_count_boot": 0,
+            "write_history": [],
             "restart_recovery_writes": 0,
             "authorization_sha256": None,
             "authorization_write_count": 0,
@@ -1892,6 +1900,7 @@ class AutonomousExecutionManager:
             return False
         self._state["schema"] = EXECUTION_SCHEMA_V2
         self._state["write_count_boot"] = self._write_count_boot
+        self._state["write_history"] = list(self._write_history)
         self._state["restart_recovery_writes"] = self._restart_write_count
         self._state["unresolved_write"] = self._unresolved_write
         self._state["inflight_write"] = self._inflight_write
@@ -3547,6 +3556,111 @@ class AutonomousExecutionManager:
                 self._state.get("restoration_required")),
             active_profile=self._stored_active_profile())
 
+    def _write_history_in_window(self) -> list[str]:
+        window = max(0.0, float(getattr(self.execution_config, "write_window_s", 3600.0)))
+        now = self.wall_clock()
+        if now.tzinfo is None:
+            now = now.replace(tzinfo=timezone.utc)
+        now_epoch = now.astimezone(timezone.utc).timestamp()
+        kept: list[str] = []
+        for raw in self._write_history:
+            try:
+                stamp = datetime.fromisoformat(
+                    str(raw).replace("Z", "+00:00"))
+                if stamp.tzinfo is None:
+                    stamp = stamp.replace(tzinfo=timezone.utc)
+                age = now_epoch - stamp.astimezone(timezone.utc).timestamp()
+            except ValueError:
+                continue
+            if -1.0 <= age <= window:
+                kept.append(str(raw))
+        self._write_history = kept
+        return list(kept)
+
+    def _write_management_status(
+            self, desired: Mapping[str, Any] | None = None) -> dict[str, Any]:
+        mode = getattr(self.execution_config, "write_management_mode", "per_boot_legacy")
+        max_writes = int(self.execution_config.max_writes_per_boot)
+        reserve = self._restoration_write_reserve(desired)
+        window_s = float(getattr(self.execution_config, "write_window_s", 3600.0))
+        max_normal = int(getattr(self.execution_config, "max_normal_writes_per_window", 60))
+        history = self._write_history_in_window()
+        in_window = len(history)
+        if mode == "per_boot_legacy":
+            headroom = max(0, max_writes - self._write_count_boot - reserve)
+            next_available_at = None
+        else:
+            headroom = max(0, max_normal - in_window)
+            next_available_at = None
+            if history and headroom == 0:
+                try:
+                    stamps = []
+                    for raw in history:
+                        stamp = datetime.fromisoformat(
+                            str(raw).replace("Z", "+00:00"))
+                        if stamp.tzinfo is None:
+                            stamp = stamp.replace(tzinfo=timezone.utc)
+                        stamps.append(stamp.astimezone(timezone.utc))
+                    next_available_at = (
+                        min(stamps).timestamp() + window_s)
+                    next_available_at = datetime.fromtimestamp(
+                        next_available_at, timezone.utc).isoformat()
+                except (ValueError, OverflowError):
+                    next_available_at = None
+        return {
+            "mode": mode,
+            "window_s": window_s,
+            "max_normal_writes_per_window": max_normal,
+            "normal_writes_in_window": in_window,
+            "normal_write_headroom": headroom,
+            "next_headroom_at": next_available_at,
+            "restoration_write_reserve": reserve,
+            "restoration_writes_bypass_normal_window": (
+                mode == "rolling_window"),
+            "legacy_max_writes_per_boot": max_writes,
+            "write_count_boot": self._write_count_boot,
+            "write_cooldown_s": self.execution_config.write_cooldown_s,
+        }
+
+    def _normal_write_budget_blocker(
+            self, needed: int = 1,
+            desired: Mapping[str, Any] | None = None,
+            *, reserve: int | None = None) -> dict[str, Any] | None:
+        mode = getattr(self.execution_config, "write_management_mode",
+                       "per_boot_legacy")
+        max_writes = int(self.execution_config.max_writes_per_boot)
+        if mode == "per_boot_legacy":
+            if reserve is None:
+                reserve = self._restoration_write_reserve(desired)
+            if self._write_count_boot + needed + reserve > max_writes:
+                return {
+                    "error_category":
+                        "write_budget_reserved_for_restoration",
+                    "physical_transmission": False,
+                    "message": (
+                        "Per-boot autonomous write budget cannot perform "
+                        f"{needed} normal write(s) while preserving the "
+                        f"guaranteed {reserve}-write restoration reserve "
+                        f"({self._write_count_boot}/{max_writes} used); "
+                        "no write sent"),
+                }
+            return None
+        history = self._write_history_in_window()
+        max_normal = int(
+            getattr(self.execution_config, "max_normal_writes_per_window", 60))
+        if len(history) + needed > max_normal:
+            return {
+                "error_category": "write_rate_window_exceeded",
+                "physical_transmission": False,
+                "retry_later": True,
+                "message": (
+                    f"Normal write rate window allows {max_normal} write(s) "
+                    f"per {getattr(self.execution_config, "write_window_s", 3600.0):g} s; "
+                    f"{len(history)} already used and {needed} requested; "
+                    "restoration remains available; no write sent"),
+            }
+        return None
+
     def _prewrite_plan_blocker(
             self, authorization: Mapping[str, Any],
             desired: Mapping[str, Any], snapshot: Mapping[str, Any],
@@ -3573,18 +3687,10 @@ class AutonomousExecutionManager:
         reserve = self._restoration_write_reserve_from(
             original_record, desired, restoration_required=True,
             active_profile=self._stored_active_profile())
-        max_writes = int(self.execution_config.max_writes_per_boot)
-        if self._write_count_boot + needed + reserve > max_writes:
-            return {
-                "error_category": "write_budget_reserved_for_restoration",
-                "physical_transmission": False,
-                "message": (
-                    "Per-boot autonomous write budget cannot perform "
-                    f"{needed} normal write(s) while preserving the "
-                    f"guaranteed {reserve}-write restoration reserve "
-                    f"({self._write_count_boot}/{max_writes} used); "
-                    "no write sent"),
-            }
+        budget_blocker = self._normal_write_budget_blocker(
+            needed, desired, reserve=reserve)
+        if budget_blocker is not None:
+            return budget_blocker
         authorization_limit = self._authorization_max_commands(authorization)
         if authorization_limit is not None:
             authorization_used = self._authorization_used_commands(authorization)
@@ -3678,27 +3784,23 @@ class AutonomousExecutionManager:
                 "physical_transmission": False,
             }
         max_writes = int(self.execution_config.max_writes_per_boot)
-        if self._write_count_boot >= max_writes:
+        restore_reserve: int | None = None
+        if restoration_target is None:
+            budget_blocker = self._normal_write_budget_blocker(1, desired)
+            if budget_blocker is not None:
+                return {
+                    "request_status": "failure",
+                    **budget_blocker,
+                }
+            restore_reserve = self._restoration_write_reserve(desired)
+        elif getattr(self.execution_config, "write_management_mode", "per_boot_legacy") == "per_boot_legacy" \
+                and self._write_count_boot >= max_writes:
             return {
                 "request_status": "failure",
                 "error_category": "write_budget_exhausted",
                 "message": "Per-boot autonomous write budget is exhausted",
                 "physical_transmission": False,
             }
-        restore_reserve: int | None = None
-        if restoration_target is None:
-            restore_reserve = self._restoration_write_reserve(desired)
-            if self._write_count_boot + 1 + restore_reserve > max_writes:
-                return {
-                    "request_status": "failure",
-                    "error_category":
-                        "write_budget_reserved_for_restoration",
-                    "message": (
-                        "Per-boot autonomous write budget reserves "
-                        f"{restore_reserve} write(s) for restoration; normal "
-                        "write refused"),
-                    "physical_transmission": False,
-                }
         authorization_digest = authorization.get("authorization_sha256")
         if authorization_digest != self._state.get("authorization_sha256"):
             self._state["authorization_sha256"] = authorization_digest
@@ -3772,7 +3874,8 @@ class AutonomousExecutionManager:
             return self._dispatch_command_words(
                 transaction["authorization"], register_address, words,
                 pre_write_words=pre_write_words, request_id=request_id,
-                nonce=nonce)
+                nonce=nonce,
+                track_normal_window=restoration_target is None)
         finally:
             self._end_command_transaction(
                 transaction,
@@ -3781,7 +3884,8 @@ class AutonomousExecutionManager:
     def _dispatch_command_words(
             self, authorization: Mapping[str, Any], register_address: int,
             words: list[int], *, pre_write_words: list[int] | None,
-            request_id: str, nonce: str) -> dict[str, Any]:
+            request_id: str, nonce: str,
+            track_normal_window: bool = True) -> dict[str, Any]:
         marker = {
             "register_address": register_address,
             "register_hex": f"0x{register_address:04X}",
@@ -3829,6 +3933,10 @@ class AutonomousExecutionManager:
         if isinstance(result, Mapping):
             self._inflight_write["phase"] = "writer_result_received"
         self._write_count_boot += 1
+        if track_normal_window:
+            self._write_history.append(_utc_iso(self.wall_clock))
+            self._write_history = [
+                stamp for stamp in self._write_history_in_window()]
         self._state["authorization_write_count"] = (
             int(self._state.get("authorization_write_count", 0)) + 1)
         self._last_write_mono = self.clock()
@@ -4597,8 +4705,9 @@ class AutonomousExecutionManager:
                     authorization, desired, snapshot,
                     candidate_original_record)
                 if blocker is not None and \
-                        blocker.get("error_category") == \
-                        "write_budget_reserved_for_restoration":
+                        blocker.get("error_category") in (
+                            "write_budget_reserved_for_restoration",
+                            "write_rate_window_exceeded"):
                     category = str(
                         blocker.get("error_category") or "activation_blocked")
                     self._ownership_release(category, best_effort=True)
@@ -4945,8 +5054,9 @@ class AutonomousExecutionManager:
             blocker = self._prewrite_plan_blocker(
                 authorization, desired, snapshot, candidate_original_record)
             if blocker is not None and \
-                    blocker.get("error_category") == \
-                    "write_budget_reserved_for_restoration":
+                    blocker.get("error_category") in (
+                        "write_budget_reserved_for_restoration",
+                        "write_rate_window_exceeded"):
                 category = str(
                     blocker.get("error_category") or "activation_blocked")
                 self._ownership_release(category, best_effort=True)
@@ -5069,6 +5179,469 @@ class AutonomousExecutionManager:
                 changed=not no_change,
                 physical_transmission=bool(
                     apply_result.get("physical_transmission")),
+                original_snapshot_digest=(
+                    self._original or {}).get("capture_sha256"),
+                snapshot=self._public_actual(current))
+
+    @staticmethod
+    def _profile_plan_changes(current: Mapping[str, Any],
+                              target: Mapping[str, Any]) -> list[dict[str, Any]]:
+        changes = []
+        for key in ("mode", "gdes_w", "blo_w", "bup_w",
+                    "timeout_s", "timeout_action"):
+            if current.get(key) != target.get(key):
+                changes.append({
+                    "field": key,
+                    "current": current.get(key),
+                    "target": target.get(key),
+                })
+        return changes
+
+    def _profile_preview_digest(self, active_profile: Mapping[str, Any],
+                                target_profile: Mapping[str, Any]) -> str:
+        payload = {
+            "contract": "ems_controller_profile_preview_v1",
+            "device_id": self.config.device_id,
+            "active_profile": dict(active_profile),
+            "target_profile": dict(target_profile),
+        }
+        return hashlib.sha256(json.dumps(
+            payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
+
+    def _restoration_preview(self) -> dict[str, Any]:
+        original_doc = self._original if isinstance(self._original, Mapping) else None
+        original = (original_doc.get("original")
+                    if isinstance(original_doc, Mapping) else None)
+        if not isinstance(original, Mapping) or \
+                not self._validate_original_snapshot_dict(original):
+            return {
+                "available": False,
+                "reason": "no_original_snapshot",
+                "destination": None,
+                "steps": [],
+                "step_count": 0,
+                "no_automatic_retry": True,
+            }
+        destination = {key: original.get(key) for key in (
+            "mode", "gdes_w", "blo_w", "bup_w", "timeout_s",
+            "timeout_action")}
+        current = self._stored_active_profile()
+        if current is None and isinstance(self._last_verified_actual, Mapping):
+            candidate = {}
+            for key in ("mode", "gdes_w", "blo_w", "bup_w",
+                        "timeout_s", "timeout_action"):
+                value = self._last_verified_actual.get(key)
+                if isinstance(value, bool) or not isinstance(value, int):
+                    candidate = None
+                    break
+                candidate[key] = value
+            if candidate is not None:
+                try:
+                    current = validate_desired_payload(candidate)
+                except DesiredConfigError:
+                    current = None
+        steps_payload = []
+        if current is not None:
+            try:
+                for step in self._restoration_steps(current, original):
+                    words = list(step.get("words") or [])
+                    item = {
+                        "kind": step.get("kind"),
+                        "target": step.get("target"),
+                        "register_address": step.get("address"),
+                        "register_hex": f"0x{int(step.get('address', 0)):04X}",
+                        "words": words,
+                    }
+                    if step.get("kind") == "schedule" and len(words) == 6:
+                        item["values"] = decode_schedule(words)
+                    elif step.get("kind") == "mode" and len(words) == 1:
+                        item["values"] = {"mode": words[0]}
+                    steps_payload.append(item)
+            except Exception:
+                steps_payload = []
+        available = bool(
+            self._state.get("restoration_required") and
+            not self._unresolved_write and not self._persist_failed and
+            not self._state_corrupt)
+        return {
+            "available": available,
+            "reason": None if available else (
+                "unresolved_write" if self._unresolved_write else
+                "restoration_not_required" if not self._state.get(
+                    "restoration_required") else
+                "state_persistence_failed" if self._persist_failed else
+                "execution_state_corrupt"),
+            "destination": destination,
+            "current_profile": dict(current) if current is not None else None,
+            "steps": steps_payload,
+            "step_count": len(steps_payload),
+            "changes": self._profile_plan_changes(
+                current or {}, destination),
+            "original_snapshot_digest": original_doc.get("capture_sha256"),
+            "no_automatic_retry": True,
+            "preview_only": True,
+        }
+
+    def preview_profile_apply(self, payload: Mapping[str, Any] | None = None
+                              ) -> dict[str, Any]:
+        """Read-only review of an in-place automatic profile change."""
+        with self._lock:
+            payload = dict(payload or {})
+            allowed = {"profile", "expected_active"}
+            unknown = sorted(set(payload) - allowed)
+            if unknown:
+                return self._blocked_result(
+                    "invalid_request",
+                    "Unsupported profile preview field(s): " +
+                    ", ".join(unknown), ["invalid_request"])
+            try:
+                target = validate_desired_payload(payload.get("profile"))
+            except DesiredConfigError as exc:
+                return self._blocked_result(
+                    "desired_profile_invalid", str(exc),
+                    ["desired_profile_invalid"])
+            authorization, blocked = self._validate_ready()
+            if blocked is not None:
+                return blocked
+            if self._is_supervised_session():
+                return self._blocked_result(
+                    "supervised_commissioning_only_supports_start",
+                    "Supervised commissioning supports only Start EMS and "
+                    "Stop & Restore; profile apply requires permanent "
+                    "autonomous regulation",
+                    ["supervised_commissioning_only_supports_start"])
+            state = self._state.get("state")
+            if state != STATE_ACTIVE:
+                return self._blocked_result(
+                    "execution_state_invalid",
+                    "Profile preview/apply requires verified active autonomous "
+                    f"regulation (current state {state!r})",
+                    [f"state_{state}"])
+            try:
+                active = self._required_active_profile()
+            except DesiredConfigError as exc:
+                return self._blocked_result(
+                    "active_profile_unavailable", str(exc),
+                    ["active_profile_unavailable"])
+            if "expected_active" in payload:
+                try:
+                    expected = validate_desired_payload(
+                        payload.get("expected_active"))
+                except DesiredConfigError as exc:
+                    return self._blocked_result(
+                        "active_profile_confirmation_invalid", str(exc),
+                        ["active_profile_confirmation_invalid"])
+                if expected != active:
+                    return self._blocked_result(
+                        "active_profile_changed",
+                        "The active profile changed since review; refresh "
+                        "before applying", ["active_profile_changed"])
+            lease_ok, lease_reason = self._ownership_lease_valid_for_active()
+            if not lease_ok:
+                return self._blocked_result(
+                    "ownership_conflict",
+                    "Autonomous ownership lease is not valid for profile apply: "
+                    f"{lease_reason or 'ownership_not_held'}; no write was sent",
+                    [lease_reason or "ownership_not_held"])
+            snapshot, read_blockers, _comm_failure = self._read_fresh_snapshot(
+                read_client=self._readiness_read_client())
+            blockers = list(read_blockers)
+            if not self._profile_matches(snapshot, active):
+                blockers.append("external_operator_change_detected")
+            blockers.extend(self._preflight(
+                snapshot, [], authorization, target))
+            blocker = self._prewrite_plan_blocker(
+                authorization, target, snapshot, self._original)
+            if blocker is not None:
+                category = str(blocker.get("error_category") or
+                               "preflight_blocked")
+                blockers.append(category)
+            blockers = list(dict.fromkeys(blockers))
+            changes = self._profile_plan_changes(active, target)
+            return {
+                "contract": "ems_controller_profile_preview_v1",
+                "request_status": "success",
+                "ready": not blockers,
+                "blockers": blockers,
+                "blocker_reason": blocker if blocker is not None else None,
+                "active_profile": dict(active),
+                "target_profile": dict(target),
+                "changes": changes,
+                "no_change": not changes,
+                "write_impact": {
+                    "physical_writes_required": (
+                        1 if any(item["field"] in (
+                            "gdes_w", "blo_w", "bup_w") for item in changes)
+                        else 0),
+                    "change_only": True,
+                    "manual_takeover_required": False,
+                    "operating_mode_change_required": False,
+                    "intermediate_restore_required": False,
+                    "continues_automatic_regulation": True,
+                    "write_management": self._write_management_status(),
+                },
+                "restoration_preview": self._restoration_preview(),
+                "preview_digest": self._profile_preview_digest(active, target),
+                "physical_transmission": False,
+                "no_automatic_retry": True,
+                "message": (
+                    "Profile change is ready for explicit confirmation"
+                    if not blockers else
+                    "Profile change is blocked; review the listed reasons"),
+            }
+
+    def apply_profile(self, payload: Mapping[str, Any] | None = None
+                      ) -> dict[str, Any]:
+        """Apply a confirmed profile in place while automatic regulation stays active."""
+        with self._lock:
+            payload = dict(payload or {})
+            allowed = {"profile", "expected_active", "preview_digest",
+                       "confirm", "profile_name"}
+            unknown = sorted(set(payload) - allowed)
+            if unknown:
+                return self._blocked_result(
+                    "invalid_request",
+                    "Unsupported profile apply field(s): " +
+                    ", ".join(unknown), ["invalid_request"])
+            if payload.get("confirm") is not True:
+                return self._blocked_result(
+                    "profile_confirmation_required",
+                    "Explicit confirmation is required after reviewing the "
+                    "profile change", ["profile_confirmation_required"])
+            try:
+                target = validate_desired_payload(payload.get("profile"))
+            except DesiredConfigError as exc:
+                return self._blocked_result(
+                    "desired_profile_invalid", str(exc),
+                    ["desired_profile_invalid"])
+            authorization, blocked = self._validate_ready()
+            if blocked is not None:
+                return blocked
+            if self._is_supervised_session():
+                return self._blocked_result(
+                    "supervised_commissioning_only_supports_start",
+                    "Supervised commissioning supports only Start EMS and "
+                    "Stop & Restore; profile apply requires permanent "
+                    "autonomous regulation",
+                    ["supervised_commissioning_only_supports_start"])
+            state = self._state.get("state")
+            if state != STATE_ACTIVE:
+                return self._blocked_result(
+                    "execution_state_invalid",
+                    "Profile apply requires verified active autonomous "
+                    f"regulation (current state {state!r})",
+                    [f"state_{state}"])
+            try:
+                active = self._required_active_profile()
+            except DesiredConfigError as exc:
+                return self._blocked_result(
+                    "active_profile_unavailable", str(exc),
+                    ["active_profile_unavailable"])
+            if "expected_active" in payload:
+                try:
+                    expected = validate_desired_payload(
+                        payload.get("expected_active"))
+                except DesiredConfigError as exc:
+                    return self._blocked_result(
+                        "active_profile_confirmation_invalid", str(exc),
+                        ["active_profile_confirmation_invalid"])
+                if expected != active:
+                    return self._blocked_result(
+                        "active_profile_changed",
+                        "The active profile changed since review; refresh and "
+                        "review again", ["active_profile_changed"])
+            expected_digest = self._profile_preview_digest(active, target)
+            if not isinstance(payload.get("preview_digest"), str) or \
+                    not hmac.compare_digest(
+                        str(payload.get("preview_digest")), expected_digest):
+                return self._blocked_result(
+                    "profile_review_stale",
+                    "Profile review is missing or outdated; review the change "
+                    "again before confirmation", ["profile_review_stale"])
+            lease_ok, lease_reason = self._ownership_lease_valid_for_active()
+            if not lease_ok:
+                return self._blocked_result(
+                    "ownership_conflict",
+                    "Autonomous ownership lease is not valid for profile apply: "
+                    f"{lease_reason or 'ownership_not_held'}; no write was sent",
+                    [lease_reason or "ownership_not_held"])
+            snapshot, read_blockers, comm_failure = self._read_fresh_snapshot(
+                read_client=self._readiness_read_client())
+            if comm_failure:
+                self._mark_communication_failure()
+            if not self._profile_matches(snapshot, active):
+                return self._blocked_result(
+                    "external_operator_change_detected",
+                    "Current inverter settings differ from the active applied "
+                    "reference; use Manual Control to reconcile and never "
+                    "overwrite an external change automatically",
+                    ["external_operator_change_detected"])
+            blockers = self._preflight(
+                snapshot, read_blockers, authorization, target)
+            if blockers:
+                self._emit("autonomous_profile_apply_blocked", "warning", {
+                    "error_category": "preflight_blocked",
+                    "blockers": list(blockers),
+                    "active_profile": dict(active),
+                    "target_profile": dict(target),
+                    "physical_transmission": False,
+                    "no_automatic_retry": True,
+                })
+                return self._blocked_result(
+                    "preflight_blocked",
+                    "Profile apply blocked by fresh preflight/safety "
+                    "requirements; no write was sent", blockers)
+            changes = self._profile_plan_changes(active, target)
+            if not changes:
+                self._state["active_profile"] = dict(active)
+                self._last_verified_actual = self._public_actual(snapshot)
+                self._last_verified_at = _utc_iso(self.wall_clock)
+                self._last_verified_operating_state = snapshot.get(
+                    "operating_state")
+                self._mark_supervision_success()
+                if not self._persist():
+                    return self._blocked_result(
+                        "state_persistence_failed",
+                        "Profile verification state could not be durably "
+                        "persisted; fail-closed blocking applied",
+                        ["state_persistence_failed"])
+                return self._result(
+                    "success",
+                    message="Active profile already matches; no write sent",
+                    no_change=True, changed=False,
+                    physical_transmission=False,
+                    active_profile=dict(active),
+                    previous_active_profile=dict(active),
+                    snapshot=self._public_actual(snapshot))
+            writes_before = self._write_count_boot
+            ok, current, apply_result = self._apply_desired_profile(
+                authorization, target, snapshot)
+            performed_writes = max(0, self._write_count_boot - writes_before)
+            if not ok:
+                category = str(
+                    apply_result.get("error_category") or
+                    "profile_apply_failed")
+                message = str(apply_result.get("message") or category)
+                if self._unresolved_write:
+                    self._state["state"] = STATE_RECOVERY_REQUIRED
+                    self._state["reason"] = category
+                    self._state["last_preflight_blockers"] = [category]
+                    if self._state.get("ownership_held"):
+                        self._ownership_release(
+                            "profile_apply_failed", best_effort=True)
+                elif performed_writes:
+                    self._state["last_preflight_blockers"] = [category]
+                self._persist()
+                self._emit("autonomous_profile_apply_blocked", "warning", {
+                    "error_category": category,
+                    "message": message,
+                    "blockers": [category],
+                    "active_profile": dict(active),
+                    "target_profile": dict(target),
+                    "write_count_boot": self._write_count_boot,
+                    "performed_writes": performed_writes,
+                    "physical_transmission": bool(
+                        apply_result.get("physical_transmission")),
+                    "no_automatic_retry": True,
+                })
+                return self._result(
+                    "failure", error_category=category, message=message,
+                    blockers=[category],
+                    physical_transmission=bool(
+                        apply_result.get("physical_transmission")))
+            desired_persist_error = None
+            if self._desired_writer is not None:
+                try:
+                    self._desired_writer(target)
+                except Exception as exc:
+                    desired_persist_error = (
+                        f"{type(exc).__name__}: {exc}"[:300])
+            if desired_persist_error is not None:
+                self._state["active_profile"] = dict(target)
+                self._state["state"] = STATE_FAULT
+                self._state["reason"] = "stored_reference_persist_failed"
+                self._state["last_preflight_blockers"] = [
+                    "stored_reference_persist_failed"]
+                self._last_verified_actual = self._public_actual(current)
+                self._last_verified_at = _utc_iso(self.wall_clock)
+                self._last_verified_operating_state = current.get(
+                    "operating_state")
+                self._persist()
+                self._emit("autonomous_profile_applied_persist_failed",
+                           "error", {
+                    "error": desired_persist_error,
+                    "active_profile": dict(target),
+                    "physical_transmission": bool(
+                        apply_result.get("physical_transmission")),
+                    "fail_closed": True,
+                    "no_automatic_retry": True,
+                })
+                return self._result(
+                    "failure",
+                    error_category="stored_reference_persist_failed",
+                    message=(
+                        "Profile was verified on the inverter but stored "
+                        "reference persistence failed; fail-closed state "
+                        "requires explicit recovery"),
+                    blockers=["stored_reference_persist_failed"],
+                    physical_transmission=bool(
+                        apply_result.get("physical_transmission")),
+                    active_profile=dict(target))
+            self._state["state"] = STATE_ACTIVE
+            self._state["reason"] = "active_profile_applied_in_place"
+            self._state["active_profile"] = dict(target)
+            self._state["last_preflight_blockers"] = []
+            self._last_verified_actual = self._public_actual(current)
+            self._last_verified_at = _utc_iso(self.wall_clock)
+            self._last_verified_operating_state = current.get(
+                "operating_state")
+            self._mark_supervision_success()
+            if not self._persist():
+                return self._result(
+                    "failure",
+                    error_category="state_persistence_failed",
+                    message="Applied profile state could not be durably "
+                            "persisted; fail-closed blocking applied",
+                    blockers=["state_persistence_failed"],
+                    physical_transmission=bool(
+                        apply_result.get("physical_transmission")))
+            self._emit("autonomous_profile_applied", "info", {
+                "state": STATE_ACTIVE,
+                "previous_active_profile": dict(active),
+                "active_profile": dict(target),
+                "profile_name": payload.get("profile_name"),
+                "change_only": True,
+                "performed_writes": performed_writes,
+                "write_count_boot": self._write_count_boot,
+                "manual_takeover_required": False,
+                "operating_mode_change_required": False,
+                "intermediate_restore_required": False,
+                "restoration_required": bool(
+                    self._state.get("restoration_required")),
+                "original_snapshot_digest": (
+                    self._original or {}).get("capture_sha256"),
+                "physical_transmission": bool(
+                    apply_result.get("physical_transmission")),
+                "message": (
+                    "Operating profile applied in place and readback verified; "
+                    "automatic regulation continues with restoration obligation "
+                    "preserved"),
+            })
+            return self._result(
+                "success",
+                message=(
+                    "Operating profile applied in place and verified; "
+                    "automatic regulation continues without manual takeover"),
+                no_change=False,
+                changed=True,
+                physical_transmission=bool(
+                    apply_result.get("physical_transmission")),
+                active_profile=dict(target),
+                previous_active_profile=dict(active),
+                profile_name=payload.get("profile_name"),
+                performed_writes=performed_writes,
+                write_count_boot=self._write_count_boot,
                 original_snapshot_digest=(
                     self._original or {}).get("capture_sha256"),
                 snapshot=self._public_actual(current))
@@ -5638,13 +6211,15 @@ class AutonomousExecutionManager:
                         0, authorization_limit -
                         self._authorization_used_commands(authorization)))
                 reserve_blocker: tuple[str, str] | None = None
-                if required_writes > boot_remaining:
+                if getattr(self.execution_config, "write_management_mode", "per_boot_legacy") == \
+                        "per_boot_legacy" and required_writes > boot_remaining:
                     reserve_blocker = (
                         "write_budget_exhausted",
                         f"Restoration requires {required_writes} write(s) "
                         f"but only {boot_remaining} per-boot slot(s) remain; "
                         "no write sent")
-                elif authorization_remaining is not None and \
+                if reserve_blocker is None and \
+                        authorization_remaining is not None and \
                         required_writes > authorization_remaining:
                     reserve_blocker = (
                         "authorization_command_limit_exhausted",
@@ -6529,7 +7104,10 @@ class AutonomousExecutionManager:
             return self.status()
         self._comm_failures = 0
         profile_matches = self._profile_matches(snapshot, desired)
-        if not profile_matches and self._restart_write_count >= \
+        if not profile_matches and \
+                getattr(self.execution_config, "write_management_mode", "per_boot_legacy") == \
+                "per_boot_legacy" and \
+                self._restart_write_count >= \
                 self.execution_config.max_writes_per_boot:
             self._state["state"] = STATE_FAULT
             self._state["reason"] = "restart_recovery_write_budget_exhausted"
@@ -6553,9 +7131,14 @@ class AutonomousExecutionManager:
         if performed_writes:
             self._restart_write_count += performed_writes
         if not ok:
-            if apply_result.get("error_category") == "write_cooldown_active":
+            if apply_result.get("error_category") in (
+                    "write_cooldown_active", "write_rate_window_exceeded"):
                 self._state["state"] = STATE_RECOVERING
-                self._state["reason"] = "recovery_write_cooldown_active"
+                self._state["reason"] = (
+                    "recovery_write_cooldown_active"
+                    if apply_result.get("error_category") ==
+                    "write_cooldown_active" else
+                    "recovery_write_rate_limited")
                 self._persist()
                 return self.status()
             self._state["state"] = (
@@ -7313,6 +7896,10 @@ class AutonomousExecutionManager:
                     ["state_persistence_failed"])
         if action == "start":
             return self.start_ems(payload)
+        if action == "preview-profile":
+            return self.preview_profile_apply(payload)
+        if action == "apply-profile":
+            return self.apply_profile(payload)
         if action == "activate-reference":
             return self.activate_reference(payload)
         if action == "transfer-activate":
@@ -7559,8 +8146,9 @@ class AutonomousExecutionManager:
                     blocker = self._prewrite_plan_blocker(
                         authorization, desired, snapshot, original_record)
                     if blocker is not None and \
-                            blocker.get("error_category") == \
-                            "write_budget_reserved_for_restoration":
+                            blocker.get("error_category") in (
+                                "write_budget_reserved_for_restoration",
+                                "write_rate_window_exceeded"):
                         preflight_blockers = [
                             str(blocker.get("error_category") or
                                 "preflight_blocked")]
@@ -7718,15 +8306,27 @@ class AutonomousExecutionManager:
             activate_reference_reason = "no_pending_reference_change"
         elif restoration_failed:
             activate_reference_reason = "restoration_failed"
-        elif (self._write_count_boot + 1 +
-              self._restoration_write_reserve(pending_target) >
-              self.execution_config.max_writes_per_boot):
-            activate_reference_reason = "write_budget_reserved_for_restoration"
+        elif self._normal_write_budget_blocker(1, pending_target) is not None:
+            activate_reference_reason = str(
+                self._normal_write_budget_blocker(
+                    1, pending_target).get("error_category"))
         else:
             activate_reference_reason = None
         return {
             "start": action(
                 start_available, start_reason, start_blockers or None),
+            "apply-profile": action(
+                configured and state == STATE_ACTIVE and
+                not restoration_failed and not persistence_blocked and
+                not supervised,
+                "supervised_commissioning_only_supports_start"
+                if supervised else (reason or "not_active")),
+            "preview-profile": action(
+                configured and state == STATE_ACTIVE and
+                not restoration_failed and not persistence_blocked and
+                not supervised,
+                "supervised_commissioning_only_supports_start"
+                if supervised else (reason or "not_active")),
             "activate-reference": action(
                 activate_reference_reason is None,
                 activate_reference_reason),
@@ -7872,8 +8472,9 @@ class AutonomousExecutionManager:
             self._restoration_write_reserve()
             if restoration_required else 0)
         max_writes = int(self.execution_config.max_writes_per_boot)
-        normal_write_headroom = max(
-            0, max_writes - self._write_count_boot - restoration_reserve)
+        write_management = self._write_management_status()
+        normal_write_headroom = int(
+            write_management.get("normal_write_headroom", 0))
         return {
             "contract": "ems_controller_execution_v1",
             "enabled": bool(self.execution_config.enabled),
@@ -7977,6 +8578,7 @@ class AutonomousExecutionManager:
                 "error": self._original_error,
             },
             "restoration_required": restoration_required,
+            "restoration_preview": self._restoration_preview(),
             "restoration_verified": bool(
                 self._state.get("restoration_verified")),
             "last_restoration_verified_at": self._state.get(
@@ -7991,6 +8593,7 @@ class AutonomousExecutionManager:
             "write_count_boot": self._write_count_boot,
             "max_writes_per_boot": max_writes,
             "normal_write_headroom": normal_write_headroom,
+            "write_management": write_management,
             "write_cooldown_s": self.execution_config.write_cooldown_s,
             "restart_recovery_writes": self._restart_write_count,
             "restart_recovery_writes_note": (

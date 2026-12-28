@@ -26,6 +26,9 @@ from .desired import (DesiredConfigError, DesiredConfigStore, EDITABLE_BOUNDS,
                       FIXED_FIELDS, validate_desired_payload)
 from .events import EventLog
 from .execution import AutonomousExecutionManager
+from .operating_profiles import (
+    OperatingProfileError, OperatingProfileStore,
+)
 from .plan import (
     BLOCK_ORDER, BLOCK_SPECS, CONFIG_BLOCKS, MASK_ORDER, MASK_SPECS,
     BlockSpec, decode_block, full_block_supported, mask_self_bits_set,
@@ -69,6 +72,9 @@ class ShadowController:
         self.clock = clock
         self.desired_store = DesiredConfigStore(
             Path(config.state_dir).expanduser() / "desired.json",
+            device_id=config.device_id, wall_clock=wall_clock)
+        self.operating_profiles = OperatingProfileStore(
+            Path(config.state_dir).expanduser() / "operating_profiles.json",
             device_id=config.device_id, wall_clock=wall_clock)
         persisted_desired = self.desired_store.load()
         desired_metadata: dict[str, Any] = {
@@ -122,6 +128,7 @@ class ShadowController:
                 readiness_reader = self.client
             self.execution = AutonomousExecutionManager(
                 config, desired_provider=lambda: dict(self.config.desired),
+                desired_writer=self._persist_desired_profile,
                 emit=self._emit, read_client=manager_reader,
                 writer=execution_writer, ownership=execution_ownership,
                 transaction_read_client=execution_transaction_reader,
@@ -1317,6 +1324,124 @@ class ShadowController:
     def reconcile_ems(self, payload: Mapping[str, Any] | None = None
                       ) -> dict[str, Any]:
         return self.execution_action("reconcile", payload)
+
+    def _persist_desired_profile(self, desired: Mapping[str, Any]
+                                 ) -> dict[str, Any]:
+        """Persist an explicitly confirmed profile as the stored reference."""
+        validated = validate_desired_payload(desired)
+        with self._lock:
+            if self._closed:
+                raise DesiredConfigError("controller is closed")
+            previous = dict(self.config.desired)
+            stored = self.desired_store.save(validated)
+            self.config = replace(self.config, desired=dict(validated))
+            self._desired_metadata = {
+                "source": stored["source"],
+                "persisted": True,
+                "updated_at": stored.get("updated_at"),
+                "path_name": stored.get("path_name"),
+                "digest": stored.get("digest"),
+                "previous": stored.get("previous"),
+                "rollback_available": bool(stored.get("rollback_available")),
+                "applied_from_unified_control": True,
+            }
+            return {
+                **stored,
+                "previous_desired": previous,
+            }
+
+    def operating_profiles_payload(self) -> dict[str, Any]:
+        with self._lock:
+            return self.operating_profiles.public_payload()
+
+    def save_operating_profile(self, payload: Mapping[str, Any]
+                               ) -> dict[str, Any]:
+        if not isinstance(payload, Mapping):
+            raise OperatingProfileError("profile payload must be an object")
+        allowed = {"name", "label", "desired", "overwrite"}
+        unknown = sorted(set(payload) - allowed)
+        if unknown:
+            raise OperatingProfileError(
+                "unsupported profile field(s): " + ", ".join(unknown))
+        if payload.get("overwrite") not in (None, False, True):
+            raise OperatingProfileError("overwrite must be a boolean")
+        with self._lock:
+            if self._closed:
+                raise OperatingProfileError("controller is closed")
+            profile = self.operating_profiles.save(
+                payload, overwrite=bool(payload.get("overwrite", False)))
+            self._emit("operating_profile_saved", "info", {
+                "name": profile["name"],
+                "label": profile["label"],
+                "desired": dict(profile["desired"]),
+                "digest": profile["digest"],
+                "activation_performed": False,
+                "physical_transmission": False,
+                "message": (
+                    "Named operating profile saved; no activation or "
+                    "inverter write was performed"),
+            })
+            return {
+                "contract": "ems_controller_operating_profiles_v1",
+                "device_id": self.config.device_id,
+                "saved": True,
+                "profile": profile,
+                "profiles": self.operating_profiles.list(),
+                "activation_performed": False,
+                "physical_transmission": False,
+                "physical_write_capability": False,
+            }
+
+    def delete_operating_profile(self, name: str) -> dict[str, Any]:
+        with self._lock:
+            if self._closed:
+                raise OperatingProfileError("controller is closed")
+            removed = self.operating_profiles.delete(name)
+            if removed:
+                self._emit("operating_profile_deleted", "info", {
+                    "name": name,
+                    "activation_performed": False,
+                    "physical_transmission": False,
+                })
+            return {
+                "contract": "ems_controller_operating_profiles_v1",
+                "device_id": self.config.device_id,
+                "deleted": bool(removed),
+                "profiles": self.operating_profiles.list(),
+                "activation_performed": False,
+                "physical_transmission": False,
+                "physical_write_capability": False,
+            }
+
+    def unified_control_payload(self) -> dict[str, Any]:
+        """Compact single-read operator view from cached publication state."""
+        report = self.status()
+        execution = copy.deepcopy(report.get("execution") or {})
+        configuration = self.configuration_payload()
+        profiles = self.operating_profiles_payload()
+        return {
+            "contract": "ari_sofar_unified_control_v1",
+            "device_id": self.config.device_id,
+            "service": SERVICE_NAME,
+            "service_version": VERSION,
+            "status_publication": report.get("status_publication"),
+            "overall_status": report.get("overall_status"),
+            "execution": execution,
+            "configuration": configuration,
+            "profiles": profiles.get("profiles") or [],
+            "restoration_preview": execution.get("restoration_preview"),
+            "evidence": {
+                "battery": (report.get("evidence") or {}).get("battery"),
+                "protection": (report.get("evidence") or {}).get("protection"),
+                "operating_state": (
+                    report.get("evidence") or {}).get("operating_state"),
+                "faults": (report.get("evidence") or {}).get("faults"),
+            },
+            "communication": report.get("communication"),
+            "physical_write_capability": bool(
+                execution.get("physical_write_capability")),
+            "physical_transmission": False,
+        }
 
     def configuration_payload(self) -> dict[str, Any]:
         with self._lock:

@@ -21,7 +21,7 @@ import time
 from pathlib import Path
 import tomllib
 from typing import Any, Mapping
-from urllib.parse import quote, urlencode, urlparse
+from urllib.parse import quote, unquote, urlencode, urlparse
 
 from aiohttp import web
 
@@ -273,6 +273,10 @@ class EmsControllerHttpClient:
             expected_contract = "ari_sofar_ems_controller_shadow_v1"
         elif path == "/v1/configuration":
             expected_contract = "ems_controller_configuration_v1"
+        elif path == "/v1/control":
+            expected_contract = "ari_sofar_unified_control_v1"
+        elif path == "/v1/profiles":
+            expected_contract = "ems_controller_operating_profiles_v1"
         if parsed.get("service_version") is not None or \
                 (expected_contract and parsed.get("contract") is not None):
             check = check_component_identity(
@@ -524,9 +528,108 @@ class EmsControllerProxy:
             raise
 
 
+    def control_payload(self) -> dict[str, Any]:
+        try:
+            self._require_enabled()
+            result = self.client.request(
+                "GET", "/v1/control",
+                token_file=self.config.status_token_file)
+            return {
+                "contract": "ems_controller_viewer_v1",
+                "configured": True,
+                "online": True,
+                "error": None,
+                "control": result,
+                "physical_write_capability": bool(
+                    (result.get("execution") or {}).get(
+                        "physical_write_capability")),
+            }
+        except EmsControllerProxyError as exc:
+            payload = self._offline_payload(exc)
+            payload["control"] = None
+            return payload
+
+    def profiles_payload(self) -> dict[str, Any]:
+        try:
+            self._require_enabled()
+            result = self.client.request(
+                "GET", "/v1/profiles",
+                token_file=self.config.status_token_file)
+            return {
+                "contract": "ems_controller_viewer_v1",
+                "configured": True,
+                "online": True,
+                "error": None,
+                "profiles": result.get("profiles") or [],
+                "saving_never_activates": True,
+                "physical_write_capability": False,
+                "physical_transmission": False,
+            }
+        except EmsControllerProxyError as exc:
+            payload = self._offline_payload(exc)
+            payload["profiles"] = []
+            payload["saving_never_activates"] = True
+            return payload
+
+    def save_profile(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        try:
+            self._require_enabled()
+            if not isinstance(payload, Mapping):
+                raise EmsControllerProxyError(
+                    "profile payload must be an object",
+                    category="configuration_rejected", status=400)
+            result = self.client.request(
+                "PUT", "/v1/profiles",
+                token_file=self.config.config_token_file, payload=dict(payload))
+            return {
+                "contract": "ems_controller_viewer_v1",
+                "configured": True,
+                "online": True,
+                "saved": bool(result.get("saved")),
+                "profile": result.get("profile"),
+                "profiles": result.get("profiles") or [],
+                "activation_performed": False,
+                "physical_write_capability": False,
+                "physical_transmission": False,
+            }
+        except EmsControllerProxyError as exc:
+            if exc.category in ("controller_rejected",):
+                raise EmsControllerProxyError(
+                    str(exc), category="configuration_rejected",
+                    status=400) from exc
+            raise
+
+    def delete_profile(self, name: str) -> dict[str, Any]:
+        try:
+            self._require_enabled()
+            if not isinstance(name, str) or not name.strip():
+                raise EmsControllerProxyError(
+                    "profile name is required",
+                    category="configuration_rejected", status=400)
+            result = self.client.request(
+                "DELETE", "/v1/profiles/" + quote(name, safe=""),
+                token_file=self.config.config_token_file)
+            return {
+                "contract": "ems_controller_viewer_v1",
+                "configured": True,
+                "online": True,
+                "deleted": bool(result.get("deleted")),
+                "profiles": result.get("profiles") or [],
+                "activation_performed": False,
+                "physical_write_capability": False,
+                "physical_transmission": False,
+            }
+        except EmsControllerProxyError as exc:
+            if exc.category in ("controller_rejected",):
+                raise EmsControllerProxyError(
+                    str(exc), category="configuration_rejected",
+                    status=400) from exc
+            raise
+
     def execution_action(self, action: str, payload: Mapping[str, Any] | None = None
                          ) -> dict[str, Any]:
-        allowed = {"start", "activate-reference", "transfer-activate",
+        allowed = {"start", "activate-reference", "preview-profile",
+                   "apply-profile", "transfer-activate",
                    "pause", "manual-control", "stop-restore", "reconcile"}
         if action not in allowed:
             raise EmsControllerProxyError(
@@ -765,7 +868,61 @@ def register_ems_controller_routes(app: web.Application) -> None:
             }, status=status_code)
         return web.json_response(result)
 
+    async def control_get(request):
+        result = await asyncio.to_thread(
+            proxy(request).control_payload)
+        return web.json_response(result)
+
+    async def profiles_get(request):
+        result = await asyncio.to_thread(
+            proxy(request).profiles_payload)
+        return web.json_response(result)
+
+    async def profiles_put(request):
+        body = await request.read()
+        if len(body) > MAX_REQUEST_BYTES:
+            raise web.HTTPRequestEntityTooLarge(
+                max_size=MAX_REQUEST_BYTES, actual_size=len(body))
+        try:
+            payload = json.loads(body.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError) as exc:
+            raise web.HTTPBadRequest(text="valid JSON object required") from exc
+        if not isinstance(payload, dict):
+            raise web.HTTPBadRequest(text="JSON object required")
+        try:
+            result = await asyncio.to_thread(
+                proxy(request).save_profile, payload)
+        except EmsControllerProxyError as exc:
+            status_code = 400 if exc.category == "configuration_rejected" else 503
+            return web.json_response({
+                "contract": "ems_controller_viewer_v1",
+                "saved": False,
+                "error": {"category": exc.category, "message": str(exc)},
+                "physical_write_capability": False,
+            }, status=status_code)
+        return web.json_response(result)
+
+    async def profiles_delete(request):
+        name = unquote(request.match_info.get("profile_name", ""))
+        try:
+            result = await asyncio.to_thread(
+                proxy(request).delete_profile, name)
+        except EmsControllerProxyError as exc:
+            status_code = 400 if exc.category == "configuration_rejected" else 503
+            return web.json_response({
+                "contract": "ems_controller_viewer_v1",
+                "deleted": False,
+                "error": {"category": exc.category, "message": str(exc)},
+                "physical_write_capability": False,
+            }, status=status_code)
+        return web.json_response(result)
+
     app.router.add_get("/api/v1/ems-controller/status", status)
+    app.router.add_get("/api/v1/ems-controller/control", control_get)
+    app.router.add_get("/api/v1/ems-controller/profiles", profiles_get)
+    app.router.add_put("/api/v1/ems-controller/profiles", profiles_put)
+    app.router.add_delete(
+        "/api/v1/ems-controller/profiles/{profile_name}", profiles_delete)
     app.router.add_get("/api/v1/ems-controller/events", events)
     app.router.add_get("/api/v1/ems-controller/configuration",
                        configuration_get)

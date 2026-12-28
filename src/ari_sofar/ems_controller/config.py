@@ -179,6 +179,9 @@ class ExecutionConfig:
     ownership_ttl_s: float = 30.0
     write_cooldown_s: float = 30.0
     max_writes_per_boot: int = 8
+    write_management_mode: str = "per_boot_legacy"
+    write_window_s: float = 3600.0
+    max_normal_writes_per_window: int = 60
     verify_interval_s: float = 10.0
     startup_preflight_timeout_s: float = 60.0
     communication_loss_limit: int = 3
@@ -207,6 +210,10 @@ class ExecutionConfig:
             "ownership_ttl_s": self.ownership_ttl_s,
             "write_cooldown_s": self.write_cooldown_s,
             "max_writes_per_boot": self.max_writes_per_boot,
+            "write_management_mode": self.write_management_mode,
+            "write_window_s": self.write_window_s,
+            "max_normal_writes_per_window":
+                self.max_normal_writes_per_window,
             "verify_interval_s": self.verify_interval_s,
             "startup_preflight_timeout_s": self.startup_preflight_timeout_s,
             "communication_loss_limit": self.communication_loss_limit,
@@ -465,6 +472,8 @@ def _load_execution(data: Mapping[str, Any], config_path: Path) -> ExecutionConf
         "enabled", "mode", "authorization_file", "write_token_file",
         "ownership_address", "ownership_port", "ownership_token_file",
         "ownership_ttl_s", "write_cooldown_s", "max_writes_per_boot",
+        "write_management_mode", "write_window_s",
+        "max_normal_writes_per_window",
         "verify_interval_s", "startup_preflight_timeout_s",
         "communication_loss_limit"}, "execution")
     enabled = _boolean(raw.get("enabled", False), "execution.enabled")
@@ -505,7 +514,25 @@ def _load_execution(data: Mapping[str, Any], config_path: Path) -> ExecutionConf
         minimum=0.0, maximum=3600.0)
     max_writes = _integer(
         raw.get("max_writes_per_boot", 8), "execution.max_writes_per_boot",
-        minimum=1, maximum=32)
+        minimum=1, maximum=256)
+    if "write_management_mode" in raw:
+        write_management_mode = _string(
+            raw.get("write_management_mode"),
+            "execution.write_management_mode")
+    else:
+        # Legacy per-boot cap remains the fail-closed default unless the
+        # owner explicitly selects the reviewed rolling-window model.
+        write_management_mode = "per_boot_legacy"
+    if write_management_mode not in ("rolling_window", "per_boot_legacy"):
+        raise ControllerConfigError(
+            "execution.write_management_mode must be 'rolling_window' or "
+            "'per_boot_legacy'")
+    write_window = _finite(
+        raw.get("write_window_s", 3600.0), "execution.write_window_s",
+        minimum=60.0, maximum=86400.0)
+    max_normal_window = _integer(
+        raw.get("max_normal_writes_per_window", 60),
+        "execution.max_normal_writes_per_window", minimum=1, maximum=240)
     verify = _finite(
         raw.get("verify_interval_s", 10.0), "execution.verify_interval_s",
         minimum=1.0, maximum=3600.0)
@@ -527,7 +554,11 @@ def _load_execution(data: Mapping[str, Any], config_path: Path) -> ExecutionConf
         ownership_address=ownership_address, ownership_port=ownership_port,
         ownership_token_file=ownership_token_file,
         ownership_ttl_s=ownership_ttl, write_cooldown_s=cooldown,
-        max_writes_per_boot=max_writes, verify_interval_s=verify,
+        max_writes_per_boot=max_writes,
+        write_management_mode=write_management_mode,
+        write_window_s=write_window,
+        max_normal_writes_per_window=max_normal_window,
+        verify_interval_s=verify,
         startup_preflight_timeout_s=preflight,
         communication_loss_limit=comm_limit)
 
