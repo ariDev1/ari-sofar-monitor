@@ -25,7 +25,10 @@ from ari_sofar.control.activity import operating_state_transitions
 from ari_sofar.local_acquisition.ram_first import SummaryStore
 from ari_sofar.local_acquisition.recorder import LocalAcquisitionRecorder
 from ari_sofar.local_acquisition.ram_first import SessionManager
-from ari_sofar.retention import plan_retention, storage_report
+from ari_sofar.retention import (
+    REUSABLE_WARNING_MIN_BYTES, REUSABLE_WARNING_RATIO,
+    _substantial_reusable_space, plan_retention, storage_report,
+)
 from ari_sofar.storage import (
     JOURNAL_SIZE_LIMIT_BYTES, WAL_AUTOCHECKPOINT_PAGES, Store,
 )
@@ -388,6 +391,43 @@ def test_backup_cli_low_disk_error_path_is_clean(tmp_path, monkeypatch, capsys):
     assert "Insufficient destination space" in captured.err
     assert "required" in captured.err and "shortfall" in captured.err
     assert not list(backup_dir.iterdir())
+
+
+def test_storage_report_reusable_warning_uses_32_mib_absolute_and_20_percent_relative(
+        tmp_path, monkeypatch):
+    mib = 1024 * 1024
+    assert REUSABLE_WARNING_MIN_BYTES == 32 * mib
+    assert REUSABLE_WARNING_RATIO == 0.20
+    # Typical 1-2 MiB cleanup churn on the compacted measurement DB must not
+    # trigger the absolute warning threshold.
+    assert not _substantial_reusable_space(2 * mib, 155 * mib)
+    assert not _substantial_reusable_space(30 * mib, 155 * mib)
+    # 32 MiB absolute threshold still triggers regardless of allocation size.
+    assert _substantial_reusable_space(32 * mib, 1000 * mib)
+    # Relative 20% threshold still triggers below 32 MiB, and just below the
+    # boundary does not.
+    assert _substantial_reusable_space(20 * mib, 100 * mib)
+    assert not _substantial_reusable_space(20 * mib - 1, 100 * mib)
+
+    database = tmp_path / "relative-threshold.sqlite"
+    store = Store(database)
+    try:
+        store.db.execute("""CREATE TABLE IF NOT EXISTS payload(
+            id INTEGER PRIMARY KEY, body BLOB NOT NULL)""")
+        store.db.executemany("INSERT INTO payload(body) VALUES(?)",
+                             [(b"z" * 4000,) for _ in range(400)])
+        store.db.execute("DELETE FROM payload")
+        store.db.commit()
+        monkeypatch.setattr(
+            "ari_sofar.retention.shutil.disk_usage",
+            lambda _path: _fake_disk_usage(free=10 * 1024 ** 3,
+                                           total=100 * 1024 ** 3))
+        report = storage_report(database, 24)
+    finally:
+        store.close()
+    assert report["database"]["reusable_bytes"] > 0
+    assert any("reusable/freelist pages are substantial" in warning
+               for warning in report["warnings"])
 
 
 def test_storage_report_actionable_low_disk_and_compaction_guidance(

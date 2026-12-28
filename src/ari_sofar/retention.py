@@ -26,6 +26,14 @@ CLOCK_JUMP_TOLERANCE_S = 300.0
 STATS_CACHE_S = 15.0
 LOW_DISK_MIN_BYTES = 1024 ** 3
 LOW_DISK_FRACTION = 0.05
+REUSABLE_WARNING_MIN_BYTES = 32 * 1024 * 1024
+REUSABLE_WARNING_RATIO = 0.20
+
+
+def _substantial_reusable_space(reusable: int, allocated: int) -> bool:
+    return reusable > 0 and (
+        reusable >= REUSABLE_WARNING_MIN_BYTES or
+        (allocated > 0 and reusable / allocated >= REUSABLE_WARNING_RATIO))
 
 
 class RetentionError(ValueError):
@@ -254,8 +262,7 @@ def storage_report(database_path, hours: int | None, state: dict | None = None,
             "on a verified copy or after a verified backup.")
     allocated = database.get("allocated_bytes") or 0
     reusable = database.get("reusable_bytes") or 0
-    if reusable > 0 and (reusable >= 1024 * 1024 or
-                         (allocated > 0 and reusable / allocated >= 0.20)):
+    if _substantial_reusable_space(reusable, allocated):
         report["warnings"].append(
             "SQLite reusable/freelist pages are substantial; the allocated "
             "database file will not shrink through retention deletes alone. "

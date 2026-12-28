@@ -191,9 +191,11 @@ while a database may be live is still forbidden.
 ### Capacity warnings and operator-approved compaction
 
 Storage status/overview warnings report actionable low-disk and substantial
-freelist/reusable-page guidance: use an external or alternate destination with
-sufficient free space, never delete `-wal`/`-shm` manually and never auto-VACUUM
-a live database. Backup and restore preflight destination capacity (source
+freelist/reusable-page guidance: the measurement-store warning triggers when
+reusable bytes reach 32 MiB or 20% of allocated bytes; use an external or
+alternate destination with sufficient free space, never delete `-wal`/`-shm`
+manually and never auto-VACUUM a live database. Backup and restore preflight
+destination capacity (source
 output plus a reserve of `max(1 GiB, 5% filesystem)`) and refuse before creating
 any file. To reclaim space without touching the live source, an operator may use
 the offline compaction command against a new path:
