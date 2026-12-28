@@ -170,9 +170,17 @@ def test_ems_shadow_research_workspace_removed_preserving_monitoring_and_control
                 assert response.status == 404, (path, response.status)
             for path in ("/api/v1/ems/recording/start",
                          "/api/v1/ems/recording/stop"):
-                response = page.request.post(service["url"].rstrip("/") + path,
-                                             data="{}")
+                # Removed API routes must be reached through the same JSON
+                # media-type contract as other API mutations; a non-JSON
+                # body is still rejected with 415 by security middleware.
+                response = page.request.post(
+                    service["url"].rstrip("/") + path, data="{}",
+                    headers={"Content-Type": "application/json"})
                 assert response.status == 404, (path, response.status)
+                rejected = page.request.post(
+                    service["url"].rstrip("/") + path, data="{}",
+                    headers={"Content-Type": "text/plain"})
+                assert rejected.status == 415, (path, rejected.status)
             assert not [url for url in page.evaluate(
                 "() => performance.getEntriesByType('resource').map(e => e.name)")
                 if "/ems/recording" in url or "research-recording" in url]

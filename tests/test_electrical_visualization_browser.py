@@ -8,7 +8,7 @@ import json
 
 import pytest
 
-from test_workspace_browser import open_viewer, workspace_service  # noqa: F401
+from test_workspace_browser import PANELS, open_viewer, workspace_service  # noqa: F401
 from test_control_response_browser import _start_response_service, _wait_response
 from test_interactive_control_browser import _open_control_workspace, _authorize_ui
 
@@ -794,7 +794,11 @@ def test_themes_layouts_and_responsive_widths_preserve_geometry(workspace_servic
             assert page.locator("#pq-plot").is_visible()
             page.locator("#workspace-collapse").click()
             page.wait_for_timeout(150)
-            assert page.locator("[data-panel-summary]:visible").count() == 9
+            assert page.locator("[data-panel-summary]:visible").count() == len(PANELS)
+            visible_panels = page.locator(
+                "[data-panel-summary]:visible").evaluate_all(
+                "nodes => nodes.map(n => n.dataset.panelSummary).sort()")
+            assert visible_panels == sorted(PANELS)
             assert page.evaluate(
                 "document.documentElement.scrollWidth <= "
                 "document.documentElement.clientWidth + 1") is True, (width, "compact")
