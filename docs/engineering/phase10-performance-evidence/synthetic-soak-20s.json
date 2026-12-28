@@ -1,0 +1,91 @@
+{
+  "api_errors": 0,
+  "api_requests": 68,
+  "browser": {
+    "enabled": true,
+    "heap_growth_bytes": 0,
+    "heap_samples": 10,
+    "heap_used_first": 11200000,
+    "heap_used_last": 11200000
+  },
+  "cpu_pct_of_one_core": 5.09,
+  "cpu_seconds": 1.02,
+  "duration_s": 20.03,
+  "error_samples": [],
+  "label": "phase10-synthetic-soak-20s",
+  "latency_ms_p50": 1.152,
+  "latency_ms_p95": 35.703,
+  "max_payload_bytes": {
+    "control_full": 810717,
+    "control_summary": 48305,
+    "ems_status": 625,
+    "latest": 645
+  },
+  "note": "Synthetic isolated Viewer fixture; short bounded run does not replace a full 24 h production-like soak. Script supports --seconds 86400.",
+  "rss_growth_kb": 2516,
+  "rss_kb_end": 90828,
+  "rss_kb_start": 88312,
+  "samples": [
+    {
+      "browser_heap_used_bytes": 11200000,
+      "requests": 4,
+      "rss_kb": 88312,
+      "t_s": 0.0
+    },
+    {
+      "browser_heap_used_bytes": 11200000,
+      "requests": 10,
+      "rss_kb": 88864,
+      "t_s": 2.01
+    },
+    {
+      "browser_heap_used_bytes": 11200000,
+      "requests": 16,
+      "rss_kb": 89436,
+      "t_s": 4.01
+    },
+    {
+      "browser_heap_used_bytes": 11200000,
+      "requests": 23,
+      "rss_kb": 90100,
+      "t_s": 6.01
+    },
+    {
+      "browser_heap_used_bytes": 11200000,
+      "requests": 29,
+      "rss_kb": 90612,
+      "t_s": 8.02
+    },
+    {
+      "browser_heap_used_bytes": 11200000,
+      "requests": 36,
+      "rss_kb": 90720,
+      "t_s": 10.02
+    },
+    {
+      "browser_heap_used_bytes": 11200000,
+      "requests": 42,
+      "rss_kb": 90732,
+      "t_s": 12.02
+    },
+    {
+      "browser_heap_used_bytes": 11200000,
+      "requests": 48,
+      "rss_kb": 90732,
+      "t_s": 14.02
+    },
+    {
+      "browser_heap_used_bytes": 11200000,
+      "requests": 55,
+      "rss_kb": 90792,
+      "t_s": 16.03
+    },
+    {
+      "browser_heap_used_bytes": 11200000,
+      "requests": 61,
+      "rss_kb": 90816,
+      "t_s": 18.03
+    }
+  ],
+  "timestamp_utc": "2026-12-28T16:29:38Z"
+}

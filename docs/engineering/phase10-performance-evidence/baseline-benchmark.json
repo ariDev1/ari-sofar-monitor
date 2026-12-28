@@ -1,0 +1,83 @@
+{
+  "api": {
+    "control_full": {
+      "etag": null,
+      "max_ms": 48.1611,
+      "p50_ms": 25.6897,
+      "p95_ms": 42.6482,
+      "payload_bytes": 848287,
+      "status": 200
+    },
+    "control_summary": {
+      "etag": null,
+      "max_ms": 43.5468,
+      "p50_ms": 29.0139,
+      "p95_ms": 42.7518,
+      "payload_bytes": 848287,
+      "status": 200
+    },
+    "ems_status": {
+      "etag": null,
+      "max_ms": 1.3104,
+      "p50_ms": 0.9046,
+      "p95_ms": 1.1934,
+      "payload_bytes": 625,
+      "status": 200
+    },
+    "latest": {
+      "etag": null,
+      "max_ms": 2.0167,
+      "p50_ms": 1.3328,
+      "p95_ms": 1.9207,
+      "payload_bytes": 645,
+      "status": 200
+    }
+  },
+  "browser": {
+    "available": true,
+    "duration_s": 11.0,
+    "heap": {
+      "limit": 3760000000,
+      "total": 21700000,
+      "used": 17100000
+    },
+    "heap_after_panel_toggle": {
+      "limit": 3760000000,
+      "total": 21700000,
+      "used": 17100000
+    },
+    "page_errors": [],
+    "request_count": 27,
+    "request_paths": {
+      "/api/v1/devices/inverter_home/diagnostics": 2,
+      "/api/v1/devices/inverter_home/history/series": 14,
+      "/api/v1/devices/inverter_home/latest": 2,
+      "/api/v1/devices/inverter_home/local-history": 4,
+      "/api/v1/devices/inverter_lab/diagnostics": 1,
+      "/api/v1/ems-controller/status": 2,
+      "/api/v1/ems/devices/inverter_home/control": 2
+    },
+    "requests_per_s": 2.455,
+    "resource_entries": 104,
+    "response_bytes_by_path": {
+      "/api/v1/devices/inverter_home/diagnostics": 13611,
+      "/api/v1/devices/inverter_home/history/series": 3292,
+      "/api/v1/devices/inverter_home/latest": 364046,
+      "/api/v1/devices/inverter_home/local-history": 1052,
+      "/api/v1/devices/inverter_lab/diagnostics": 4569,
+      "/api/v1/ems-controller/status": 1250,
+      "/api/v1/ems/devices/inverter_home/control": 1696574
+    },
+    "transferred_bytes_visible": 2084394,
+    "ui_panel_toggle_ms": 0.3
+  },
+  "label": "baseline",
+  "note": "Synthetic in-process Viewer fixture; CPU includes the benchmark process and synthetic fixture threads; not a production measurement.",
+  "process": {
+    "idle_cpu_pct": 0.0,
+    "idle_seconds": 1.0,
+    "rss_kb_after": 92536,
+    "rss_kb_before": 69896
+  },
+  "timestamp_utc": "2026-12-28T16:32:32Z"
+}
