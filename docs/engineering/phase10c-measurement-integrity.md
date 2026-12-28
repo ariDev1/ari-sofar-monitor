@@ -255,8 +255,9 @@ Candidate `5ed237ee1032677c8c902213cef04ce4da1ddbeb` in
 through Phase 10C development. The test continues running detached (PID
 `223756`) with synthetic isolated infrastructure and no production access.
 Example measured checkpoint (see `progress.json` for current values):
-elapsed ~3,131 s, 9,716 API requests, 0 errors, p50 ~1.09 ms, p95 ~32.3 ms,
-process RSS ~129.9 MB, browser heap ~10 MB, 12 threads; `/tmp` free ~7.1 GiB.
+elapsed ~3,553 s (1 h), 11,018 API requests, 0 errors, p50 ~1.11 ms,
+p95 ~32.9 ms, process RSS ~130.0 MB (process tree including headless Chromium
+~1.07 GB), browser heap ~10 MB, 12 threads; `/tmp` free ~7.0 GiB.
 No Phase 10C runtime changes are claimed as covered by the running endurance
 candidate.
 
