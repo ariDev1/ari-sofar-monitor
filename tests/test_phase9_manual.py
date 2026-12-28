@@ -239,6 +239,128 @@ def test_shared_apply(shared, tmp_path, monkeypatch, problem):
     asyncio.run(run())
 
 
+def test_shared_apply_revalidates_owner_telemetry_after_acquisition_pause(
+        shared, tmp_path, monkeypatch):
+    """A monitor pause/drain may consume control freshness while the local
+    acquisition owner keeps publishing. Apply must rebuild command preflight
+    from the fresh owner snapshot after the gate is held instead of refusing
+    or dispatching stale handover evidence."""
+    import asyncio
+    import sqlite3
+    from dataclasses import replace
+    from aiohttp.test_utils import TestClient, TestServer
+    from ari_sofar.devices import CommunicationInterface
+    from test_commissioning_baseline import (
+        _control_service, _phase2c_bound_apply_post)
+
+    _, _, snap, owner = shared
+    app, home, db, manager, gateway, authorization = _control_service(tmp_path)
+    _partial(snap, owner)
+    old = (datetime.now(timezone.utc) - timedelta(days=2)).isoformat()
+    with sqlite3.connect(db) as conn:
+        conn.execute("UPDATE cycles SET started_at=?,completed_at=?", (old, old))
+        for table in ("blocks", "measurements"):
+            conn.execute(
+                f"UPDATE {table} SET request_started_at=?,response_received_at=?",
+                (old, old))
+        conn.execute(
+            "UPDATE auxiliary_snapshots SET started_at=?,completed_at=?",
+            (old, old))
+        conn.execute(
+            "UPDATE auxiliary_blocks SET request_started_at=?,response_received_at=?",
+            (old, old))
+
+    def retimestamp_snapshot(age_s):
+        now = datetime.now(timezone.utc)
+        observed = (now - timedelta(seconds=age_s)).isoformat()
+        snap["generated_at"] = now.isoformat()
+        snap["cycle_completed_at"] = now.isoformat()
+        for block in snap["blocks"].values():
+            if isinstance(block, dict) and block.get("response_received_at"):
+                block["response_received_at"] = observed
+                if block.get("request_started_at"):
+                    block["request_started_at"] = observed
+
+    retimestamp_snapshot(2.5)
+    runtime = manager.runtime
+    remote = CommunicationInterface(
+        "direct", transport="remote_rtu", address="127.0.0.1", port=18080,
+        gateway_channel="inverter_1", use_tls=False)
+    local = CommunicationInterface(
+        "owner", transport="shared_snapshot", address="127.0.0.1",
+        port=18082, use_tls=False)
+    device = replace(home, transport="shared_snapshot",
+                     interfaces=(remote, local), active_interface="owner",
+                     port=18082)
+    runtime.settings = replace(
+        runtime.settings, devices=(device, runtime.settings.devices[1]))
+    gateway.registers.update({0x1110: [3], 0x1187: [0, 0, 0, 100, 0, 400]})
+    original_readback = gateway.readback
+
+    def readback(**kwargs):
+        envelope = original_readback(**kwargs)
+        envelope["gateway_session_id"] = "test-session"
+        return envelope
+
+    gateway.readback = readback
+    owner.acquire_ownership = lambda *a, **kw: {"mode": "manual_control"}
+    owner.release_ownership = lambda *a, **kw: {}
+    monkeypatch.setattr(manager, "_local_ownership_client", lambda d: owner)
+    monkeypatch.setattr(
+        interactive, "manual_guard",
+        lambda rt, d: {"blocked": False, "reason": None})
+
+    from ari_sofar.ems import models as ems_models
+    real_iso_now = ems_models.iso_now
+    clock_shift = {"s": 0.0}
+
+    def shifted_iso_now():
+        return (real_iso_now_datetime() +
+                timedelta(seconds=clock_shift["s"])).isoformat()
+
+    def real_iso_now_datetime():
+        return datetime.fromisoformat(real_iso_now())
+
+    monkeypatch.setattr(interactive, "iso_now", shifted_iso_now)
+    original_gate = manager._acquire_acquisition_gate
+
+    def pause_and_publish(device_id):
+        result = original_gate(device_id)
+        # Simulate 3 s of pause/drain during which the local acquisition
+        # owner publishes a fresh snapshot.
+        clock_shift["s"] = 3.0
+        retimestamp_snapshot(0.05)
+        return result
+
+    monkeypatch.setattr(manager, "_acquire_acquisition_gate", pause_and_publish)
+
+    url = f"/api/v1/ems/devices/{device.id}/control/"
+
+    async def run():
+        async with TestClient(TestServer(app)) as client:
+            async def post(path, body):
+                return await (await client.post(url + path, json=body)).json()
+            started = await post(
+                "session", dict(operator="test", experiment_id="shared"))
+            assert started["request_status"] == "success", str(started)[:300]
+            proposed = await post("propose", {"values": {"blo_w": 197}})
+            assert proposed["request_status"] == "success", proposed
+            review = await post("review", {})
+            assert review["review"]["executable"], str(review["review"])[:500]
+            result = await (await _phase2c_bound_apply_post(
+                client, home.id, {"recovery_wait_s": 0})).json()
+            assert result["request_status"] == "success", str(
+                result.get("blockers") or result)[:1600]
+            assert result["result_classification"] == "verified_readback"
+            assert gateway.writes[-1] == (0x1187, [0, 0, 0, 197, 0, 400])
+            timing = result["timing"]
+            assert timing["dispatch_preflight_s"] >= 0
+            assert timing["dispatch_preflight_reserve_s"] == 1.0
+            assert timing["dispatch_preflight_margin_blockers"] == []
+
+    asyncio.run(run())
+
+
 def test_fault_aliases(shared):
     from ari_sofar.control.shared_frame import OwnerFrame
     manager, device, _, _ = shared

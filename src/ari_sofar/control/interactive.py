@@ -391,9 +391,10 @@ RESTORATION_WARNING_S = 600.0
 DEFAULT_RESTORE_RECOVERY_WAIT_S = 90.0
 DEFAULT_APPLY_RECOVERY_WAIT_S = 20.0
 DEFAULT_POST_WRITE_REFRESH_WAIT_S = 25.0
-# Preflight must leave enough control freshness for gate pause, ownership
-# handover and pre-write readback before dispatch revalidates evidence.
-DISPATCH_FRESHNESS_RESERVE_S = 3.0
+# After the acquisition gate has drained, shared-snapshot preflight is
+# rebuilt before local/gateway command ownership handover and pre-write
+# readback. The reserve only has to cover that short dispatch tail.
+DISPATCH_FRESHNESS_RESERVE_S = 1.0
 CONTROL_ACQUISITION_OPTIONAL = ("state", "dc_bus_voltage")
 # Required measurements refreshed by an essential electrical/optional cycle.
 # Diagnostic-derived evidence (faults, BMS, mode, passive config) is excluded.
@@ -10568,55 +10569,6 @@ class InteractiveControlManager:
                         DEFAULT_FRESHNESS_POLICY.rule_for(name).control_max_age_s
                         if name else None),
                 })
-            if preflight.get("ready"):
-                required = _dispatch_required_measurements(
-                    frame, is_schedule=is_schedule, action=action,
-                    proposed_value=proposed_value)
-                future_reference = (datetime.now(timezone.utc) +
-                                    timedelta(seconds=DISPATCH_FRESHNESS_RESERVE_S))
-                reference_text = future_reference.isoformat()
-                fresh_future = DEFAULT_FRESHNESS_POLICY.evaluate_frame(
-                    frame, reference_time=reference_text)
-                expiring = sorted(
-                    name for name in required
-                    if name not in fresh_future or
-                    not fresh_future[name].usable_for_control)
-                if expiring:
-                    now_iso = iso_now()
-                    margin_blockers = [{
-                        "code": "required_measurement_not_control_fresh",
-                        "measurement": name,
-                        "detail": (
-                            "Evidence remains control-usable now but expires "
-                            "within the handover/dispatch freshness reserve "
-                            f"({DISPATCH_FRESHNESS_RESERVE_S:g}s)"),
-                        "classification": "stale",
-                    } for name in expiring]
-                    preflight = dict(preflight)
-                    preflight["ready"] = False
-                    preflight["status"] = "RETRYING_DISPATCH_FRESHNESS"
-                    preflight["blockers"] = list(
-                        preflight.get("blockers") or ()) + margin_blockers
-                    preflight["blocker_codes"] = list(dict.fromkeys([
-                        *(preflight.get("blocker_codes") or ()),
-                        *(item["code"] for item in margin_blockers)]))
-                    for name in expiring:
-                        measurement = frame.measurements.get(name)
-                        freshness_blockers.append({
-                            "measurement": name,
-                            "quality": measurement.quality if measurement else "missing",
-                            "classification": "dispatch_margin_expired",
-                            "observed_at": measurement.observed_at if measurement else None,
-                            "cycle_id": measurement.cycle_id if measurement else None,
-                            "measurement_id": (measurement.measurement_id
-                                               if measurement else None),
-                            "block_id": measurement.block_id if measurement else None,
-                            "source": measurement.source if measurement else None,
-                            "control_max_age_s": (
-                                DEFAULT_FRESHNESS_POLICY.rule_for(name).control_max_age_s),
-                            "reference_time": now_iso,
-                            "reserve_s": DISPATCH_FRESHNESS_RESERVE_S,
-                        })
             attempts += 1
             if initial_evidence_source is None:
                 initial_evidence_source = evidence_source
@@ -10834,6 +10786,77 @@ class InteractiveControlManager:
                                           "while the service is shutting down")}],
                     preflight=preflight,
                     extra={"recovery_wait": recovery_wait_info})
+            if shared(device):
+                # The monitor pause/drain can consume most of the short
+                # control freshness window while the local-acquisition owner
+                # keeps publishing fresh snapshots. Rebuild the command
+                # preflight from that owner snapshot after the gate is held so
+                # the final freshness check covers only ownership handover and
+                # pre-write readback.
+                progress.stage(
+                    "Revalidating telemetry after acquisition pause")
+                dispatch_preflight_started = time.perf_counter()
+                fresh_preflight, fresh_frame = self._physical_preflight(
+                    device, session, authorization,
+                    original_value=original_value,
+                    proposed_value=proposed_value, changes=changes,
+                    current_value=current_value,
+                    current_mode=current_verified.get("energy_storage_mode"),
+                    action=action, register_address=register)
+                dispatch_preflight_elapsed = round(
+                    time.perf_counter() - dispatch_preflight_started, 3)
+                margin_blockers = []
+                if fresh_preflight.get("ready"):
+                    required = _dispatch_required_measurements(
+                        fresh_frame, is_schedule=is_schedule, action=action,
+                        proposed_value=proposed_value)
+                    future_reference = (
+                        datetime.now(timezone.utc) +
+                        timedelta(seconds=DISPATCH_FRESHNESS_RESERVE_S))
+                    fresh_future = DEFAULT_FRESHNESS_POLICY.evaluate_frame(
+                        fresh_frame, reference_time=future_reference.isoformat())
+                    expiring = sorted(
+                        name for name in required
+                        if name not in fresh_future or
+                        not fresh_future[name].usable_for_control)
+                    if expiring:
+                        fresh_preflight = dict(fresh_preflight)
+                        fresh_preflight["ready"] = False
+                        fresh_preflight["status"] = "RETRYING_DISPATCH_FRESHNESS"
+                        margin_blockers = [{
+                            "code": "required_measurement_not_control_fresh",
+                            "measurement": name,
+                            "detail": (
+                                "Fresh owner telemetry remains control-usable "
+                                "now but expires within the post-pause "
+                                "ownership handover/dispatch reserve "
+                                f"({DISPATCH_FRESHNESS_RESERVE_S:g}s)"),
+                            "classification": "stale",
+                        } for name in expiring]
+                        fresh_preflight["blockers"] = list(
+                            fresh_preflight.get("blockers") or ()) + margin_blockers
+                        fresh_preflight["blocker_codes"] = list(dict.fromkeys([
+                            *(fresh_preflight.get("blocker_codes") or ()),
+                            *(item["code"] for item in margin_blockers)]))
+                if timing is not None:
+                    timing["dispatch_preflight_s"] = dispatch_preflight_elapsed
+                    timing["dispatch_preflight_reserve_s"] = (
+                        DISPATCH_FRESHNESS_RESERVE_S)
+                    timing["dispatch_preflight_margin_blockers"] = list(
+                        margin_blockers)
+                if not fresh_preflight.get("ready"):
+                    release_gate()
+                    return refused(
+                        "REFUSED_PRECONDITIONS_NOT_SATISFIED",
+                        "physical_execution_restricted",
+                        "Post-pause freshness revalidation blocked the write; "
+                        "no write was transmitted.",
+                        blockers=fresh_preflight.get("blockers") or [],
+                        preflight=fresh_preflight,
+                        extra={"recovery_wait": recovery_wait_info,
+                               "revalidated_after_pause": True})
+                preflight = fresh_preflight
+                frame = fresh_frame
             # Manual/autonomous handover: local acquisition must yield the
             # shared channel before the direct gateway readback/write.
             handover_started = time.perf_counter()
