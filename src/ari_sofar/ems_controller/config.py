@@ -333,16 +333,12 @@ def _load_desired(data: Mapping[str, Any]) -> dict[str, int]:
     _reject_unknown(desired, set(FIXED_PASSIVE), "desired")
     values = {key: desired.get(key, default)
               for key, default in FIXED_PASSIVE.items()}
-    for key, value in list(values.items()):
-        values[key] = _integer(value, f"desired.{key}")
-    for key, expected in FIXED_PASSIVE.items():
-        if values[key] != expected:
-            raise ControllerConfigError(
-                f"desired.{key}={values[key]} is not the shadow Fixed Passive "
-                f"reference value {expected}; only profile fixed_passive "
-                "(mode 3, Gdes 0 W, Blo 100 W, Bup 400 W, timeout/action 0/0) "
-                "is supported in Phase 2")
-    return values
+    try:
+        from .desired import validate_desired_payload
+        return validate_desired_payload(values)
+    except Exception as exc:
+        raise ControllerConfigError(
+            f"desired profile is invalid: {exc}") from exc
 
 
 def _load_gateway(data: Mapping[str, Any], config_path: Path) -> GatewayEndpointConfig:

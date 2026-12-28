@@ -206,7 +206,22 @@ def test_config_rejects_non_fixed_profile_bad_targets_and_write_credentials(tmp_
                                             "profile = \"adaptive\""))
     with pytest.raises(ControllerConfigError):
         load_controller_config(bad)
-    bad.write_text(path.read_text().replace("blo_w = 100", "blo_w = 120"))
+    # Phase 11: reviewed Fixed Passive bounds are accepted in the config file;
+    # out-of-bounds values, fixed-field changes and blo > bup remain rejected.
+    accepted = tmp_path / "accepted-reviewed-bounds.toml"
+    accepted.write_text(path.read_text().replace("blo_w = 100", "blo_w = 150"))
+    assert load_controller_config(accepted).desired["blo_w"] == 150
+    for old, new in (
+            ("blo_w = 100", "blo_w = 999"),
+            ("mode = 3", "mode = 2"),
+            ("timeout_s = 0", "timeout_s = 5"),
+            ("blo_w = 100", "blo_w = 401")):
+        bad.write_text(path.read_text().replace(old, new))
+        with pytest.raises(ControllerConfigError):
+            load_controller_config(bad)
+    bad.write_text(path.read_text().replace(
+        "blo_w = 100", "blo_w = 400").replace(
+        "bup_w = 400", "bup_w = 100"))
     with pytest.raises(ControllerConfigError):
         load_controller_config(bad)
     bad.write_text(path.read_text() + 'command_token_file = "/tmp/secret"\n')

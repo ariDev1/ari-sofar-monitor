@@ -38,6 +38,12 @@ timeout_action = 0
 # authorization_file = "~/.config/ari-sofar-ems-controller/authorization.json"
 # write_token_file = "~/.config/ari-sofar-ems-controller/write.token"
 # ownership_token_file = "~/.config/ari-sofar-ems-controller/ownership.token"
+# Reviewed continuous-operation write governance (opt-in; legacy fail-closed
+# per_boot_legacy remains the default until the owner reviews and enables):
+# write_management_mode = "rolling_window"
+# write_window_s = 3600.0
+# max_normal_writes_per_window = 60
+# write_cooldown_s = 30.0
 
 [gateway]
 # Existing local gateway read-only endpoint. This credential is the gateway

@@ -1392,6 +1392,7 @@ class AutonomousExecutionManager:
             if isinstance(item, str) and item
         ]
         self._last_write_mono: float | None = None
+        self._last_write_at: str | None = self._state.get("last_write_at")
         self._last_verified_actual: dict[str, Any] | None = \
             self._state.get("last_verified_actual")
         self._last_verified_at: str | None = self._state.get("last_verified_at")
@@ -1758,6 +1759,7 @@ class AutonomousExecutionManager:
             "last_preflight_blockers": [],
             "write_count_boot": 0,
             "write_history": [],
+            "last_write_at": None,
             "restart_recovery_writes": 0,
             "authorization_sha256": None,
             "authorization_write_count": 0,
@@ -1901,6 +1903,7 @@ class AutonomousExecutionManager:
         self._state["schema"] = EXECUTION_SCHEMA_V2
         self._state["write_count_boot"] = self._write_count_boot
         self._state["write_history"] = list(self._write_history)
+        self._state["last_write_at"] = self._last_write_at
         self._state["restart_recovery_writes"] = self._restart_write_count
         self._state["unresolved_write"] = self._unresolved_write
         self._state["inflight_write"] = self._inflight_write
@@ -3577,6 +3580,30 @@ class AutonomousExecutionManager:
         self._write_history = kept
         return list(kept)
 
+    def _write_cooldown_remaining_s(self) -> float:
+        cooldown = max(0.0, float(
+            getattr(self.execution_config, "write_cooldown_s", 0.0)))
+        if cooldown <= 0:
+            return 0.0
+        if self._last_write_at is None:
+            return 0.0
+        now = self.wall_clock()
+        if now.tzinfo is None:
+            now = now.replace(tzinfo=timezone.utc)
+        now_epoch = now.astimezone(timezone.utc).timestamp()
+        try:
+            stamp = datetime.fromisoformat(
+                str(self._last_write_at).replace("Z", "+00:00"))
+            if stamp.tzinfo is None:
+                stamp = stamp.replace(tzinfo=timezone.utc)
+            elapsed = now_epoch - stamp.astimezone(timezone.utc).timestamp()
+        except (ValueError, OverflowError):
+            return cooldown
+        if elapsed < 0:
+            # Invalid future persisted timestamp keeps the cooldown active.
+            return cooldown
+        return max(0.0, cooldown - elapsed)
+
     def _write_management_status(
             self, desired: Mapping[str, Any] | None = None) -> dict[str, Any]:
         mode = getattr(self.execution_config, "write_management_mode", "per_boot_legacy")
@@ -3620,6 +3647,8 @@ class AutonomousExecutionManager:
             "legacy_max_writes_per_boot": max_writes,
             "write_count_boot": self._write_count_boot,
             "write_cooldown_s": self.execution_config.write_cooldown_s,
+            "write_cooldown_remaining_s": round(
+                self._write_cooldown_remaining_s(), 3),
         }
 
     def _normal_write_budget_blocker(
@@ -3940,6 +3969,7 @@ class AutonomousExecutionManager:
         self._state["authorization_write_count"] = (
             int(self._state.get("authorization_write_count", 0)) + 1)
         self._last_write_mono = self.clock()
+        self._last_write_at = _utc_iso(self.wall_clock)
         if not isinstance(result, Mapping):
             result = {
                 "request_status": "failure",
@@ -4233,12 +4263,23 @@ class AutonomousExecutionManager:
             authorization, desired, current, self._original)
         if blocker is not None:
             return False, current, blocker
+        cooldown_remaining = self._write_cooldown_remaining_s()
+        if cooldown_remaining > 0:
+            return False, current, {
+                "error_category": "write_cooldown_active",
+                "message": (
+                    "Write cooldown is still active; wait "
+                    f"{cooldown_remaining:.1f} s and review again"),
+                "physical_transmission": False,
+                "retry_later": True,
+                "retry_after_s": round(cooldown_remaining, 3),
+            }
         if current.get("mode") != desired["mode"]:
             result = combine(self._write_words(
                 authorization, 0x1110, [desired["mode"]],
                 pre_write_words=current.get("mode_raw"),
                 desired=desired,
-                enforce_cooldown=enforce_cooldown))
+                enforce_cooldown=False))
             if result.get("request_status") != "success":
                 return False, current, result
             read = self._read_single(0x1110, 1)
@@ -4268,7 +4309,7 @@ class AutonomousExecutionManager:
                 authorization, 0x1187, words,
                 pre_write_words=current.get("schedule_raw"),
                 desired=desired,
-                enforce_cooldown=enforce_cooldown))
+                enforce_cooldown=False))
             if result.get("request_status") != "success":
                 return False, current, result
             read = self._read_single(0x1187, 6)
@@ -5641,6 +5682,10 @@ class AutonomousExecutionManager:
                 previous_active_profile=dict(active),
                 profile_name=payload.get("profile_name"),
                 performed_writes=performed_writes,
+                manual_takeover_required=False,
+                operating_mode_change_required=False,
+                intermediate_restore_required=False,
+                continues_automatic_regulation=True,
                 write_count_boot=self._write_count_boot,
                 original_snapshot_digest=(
                     self._original or {}).get("capture_sha256"),

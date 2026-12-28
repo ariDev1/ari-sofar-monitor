@@ -3177,7 +3177,25 @@ def _owner_ems_execution_summary(payload: Any,
         inc("ems_write_history", "ems_max_writes_per_boot_invalid")
     if not _nonnegative_int(restart_writes):
         inc("ems_write_history", "ems_restart_recovery_writes_invalid")
-    if _nonnegative_int(write_count) and _positive_int(max_writes) and \
+    write_management = payload.get("write_management")
+    rolling_management = bool(
+        isinstance(write_management, Mapping) and
+        write_management.get("mode") == "rolling_window")
+    if isinstance(write_management, Mapping):
+        summary["write_management"] = dict(write_management)
+        if rolling_management:
+            in_window = write_management.get("normal_writes_in_window")
+            limit = write_management.get("max_normal_writes_per_window")
+            if not _nonnegative_int(in_window):
+                inc("ems_write_history", "ems_normal_writes_in_window_invalid")
+            if not _positive_int(limit):
+                inc("ems_write_history",
+                    "ems_max_normal_writes_per_window_invalid")
+            if _nonnegative_int(in_window) and _positive_int(limit) and \
+                    in_window > limit:
+                inc("ems_write_history", "ems_write_rate_window_exceeded_sample")
+    if not rolling_management and \
+            _nonnegative_int(write_count) and _positive_int(max_writes) and \
             write_count > max_writes:
         inc("ems_write_history", "ems_write_count_exceeds_budget")
     if _nonnegative_int(restart_writes) and _nonnegative_int(write_count) and \
