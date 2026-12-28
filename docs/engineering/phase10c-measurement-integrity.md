@@ -257,3 +257,25 @@ Remaining production deployment blockers:
 6. Legacy recorder cross-minute rollback limitation and lower-priority frontend
    workload items from Phase 10B remain follow-up work, not production blockers
    for the corrected measurement paths.
+
+## 11. Recommended next engineering steps
+
+1. Keep Phase 10B endurance candidate `5ed237e` evidence separate. After the
+   current run completes and its durable private copy is SHA-256 verified, start
+   a new frozen endurance candidate containing the Phase 10C energy and runtime
+   identity fixes if a fresh 24 h verification is required for the next rollout.
+2. Before any production rollout, obtain explicit owner authorization for a
+   coordinated Viewer + Omarchy/Toshiba component deployment, complete with
+   backups/rollback bundles and post-deploy verification. Do not treat software
+   rollback as physical restoration.
+3. Adopt `ari_sofar_runtime_identity_v1` on every component (Viewer, local
+   acquisition, EMS controller, gateway), persist deployment identifiers and
+   source fingerprints in manifests, and validate component versions/contracts
+   at startup instead of relying on `0.11.0` strings or stale venv metadata.
+4. Investigate the recurring ~900 MB production RSS high-water with an
+   authorized restart/heap profiling session; verify the proposed 350 MB
+   steady-state budget before setting alerts.
+5. Address remaining follow-up items: legacy recorder cross-minute rollback
+   watermark/tombstone unification or migration, lower-priority frontend
+   incremental rendering work, and independent fault-injection/rollback tests
+   identified by Phase 10C control work.
