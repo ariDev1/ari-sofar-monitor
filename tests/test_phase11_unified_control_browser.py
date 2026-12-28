@@ -450,3 +450,87 @@ def test_unified_control_ownership_states_responsive_themes_and_polling(
                 browser.close()
     finally:
         service["stop"]()
+
+
+def test_unified_workspace_real_controller_proxy_applies_active_profile(
+        tmp_path):
+    """End-to-end synthetic acceptance: unified UI -> Viewer proxy -> real
+    controller execution -> synthetic gateway, with no manual takeover."""
+    from ari_sofar.ems_controller.api import StatusApi
+    from ari_sofar.web.ems_controller import (
+        EmsControllerProxy, EmsControllerViewConfig,
+    )
+    from test_phase11_unified_control import _rolling_controller
+    from ari_sofar.ems_controller.execution import encode_schedule
+
+    playwright = pytest.importorskip("playwright.sync_api")
+    controller_dir = tmp_path / "controller"
+    controller_dir.mkdir()
+    controller, gateway, ownership, clock = _rolling_controller(controller_dir)
+    api = StatusApi(controller.config.api, controller).start()
+    viewer_dir = tmp_path / "viewer"
+    viewer_dir.mkdir()
+    service = _start_control_service(viewer_dir, with_template=True)
+    service["runtime"].ems_controller_proxy = EmsControllerProxy(
+        EmsControllerViewConfig(
+            enabled=True, address="127.0.0.1", port=api.port,
+            status_token_file=str(controller_dir / "api.token"),
+            config_token_file=str(controller_dir / "configuration.token")))
+    try:
+        assert controller.start_ems()["request_status"] == "success"
+        original_path = controller_dir / "state" / "original-snapshot.json"
+        original_bytes = original_path.read_bytes()
+        assert len(gateway.write_attempts) == 2
+        with playwright.sync_playwright() as tool:
+            browser = tool.chromium.launch()
+            page = browser.new_page(viewport={"width": 1440, "height": 1024})
+            errors = []
+            page.on("pageerror", lambda error: errors.append(str(error)))
+            page.on("console", lambda message: errors.append(message.text)
+                    if message.type == "error" else None)
+            try:
+                _open_control_workspace(page, service)
+                page.wait_for_function(
+                    "() => document.getElementById('unified-ownership')"
+                    "?.dataset.ownership === 'automatic'", timeout=15000)
+                assert "Blo 100 W" in page.locator(
+                    "#unified-applied").inner_text()
+                page.locator("#unified-profile-blo").fill("150")
+                page.wait_for_function(
+                    "() => (document.getElementById('unified-pending')"
+                    "?.textContent || '').includes('Blo 100 → 150')",
+                    timeout=5000)
+                page.locator("#unified-profile-review").click()
+                modal = page.locator("#unified-profile-apply-modal")
+                modal.wait_for(state="visible", timeout=10000)
+                page.locator("#unified-profile-apply-confirm").click()
+                modal.wait_for(state="hidden", timeout=10000)
+                page.wait_for_function(
+                    "() => (document.getElementById('unified-applied')"
+                    "?.textContent || '').includes('Blo 150 W')",
+                    timeout=15000)
+                assert gateway.write_attempts[:2] == [
+                    (0x1110, [3]),
+                    (0x1187, encode_schedule({
+                        "gdes_w": 0, "blo_w": 100, "bup_w": 400})),
+                ]
+                assert gateway.write_attempts[2:] == [
+                    (0x1187, encode_schedule({
+                        "gdes_w": 0, "blo_w": 150, "bup_w": 400}))]
+                status = controller.execution_status()
+                assert status["state"] == "active_regulation"
+                assert status["active_profile"]["blo_w"] == 150
+                assert status["desired"]["blo_w"] == 150
+                assert status["restoration_required"] is True
+                assert original_path.read_bytes() == original_bytes
+                assert service["fake_client"].writes == []
+                assert service["manager"].state(
+                    service["home"].id)["session"] is None
+                assert not errors, errors
+            finally:
+                page.close()
+                browser.close()
+    finally:
+        service["stop"]()
+        api.stop()
+        controller.close()

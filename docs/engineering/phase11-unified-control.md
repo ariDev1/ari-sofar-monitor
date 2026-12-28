@@ -154,7 +154,40 @@ tests plus directly affected suites):
   synthetic control payload ~29 KB, p50 ~1.8 ms, profile preview ~4.1 ms,
   apply ~6.0 ms (in-memory synthetic gateway, not production).
 
-Frontend/browser verification and screenshots are recorded below.
+### Frontend/browser verification and screenshots
+
+- Unified browser acceptance suite (`tests/test_phase11_unified_control_browser.py`):
+  **3 passed**, including the end-to-end synthetic acceptance using the real
+  Viewer proxy + real loopback controller API + synthetic execution/gateway:
+  active 0/100/400, edit Blo→150, live measurement update while editing, review
+  modal with exact change/write impact/digest, confirm apply writes exactly one
+  `0x1187/6` schedule command (no mode write, takeover, session or intermediate
+  restore), active stays `active_regulation`, original snapshot bytes unchanged.
+  Named profile save/load/delete performs no activation/write; Stop & Restore
+  modal shows exact destination/steps; single visible Control entry; technical
+  diagnostics collapsed; responsive themes; hidden/closed workspace makes zero
+  control/EMS polls.
+- Integrated targeted browser/backend suite after merge: **42 passed** across
+  unified browser/backend, Phase 9C operator workflow, EMS panel, Phase 10B
+  compatibility, Phase 10 performance browser/API, compact console, EMS browser
+  and controller-viewer tests. Legacy hidden EMS compatibility selectors remain
+  only for static/old-contract tests; the visible operator interface has one
+  Control entry.
+- Screenshots (synthetic fixture; outside Git):
+  `/tmp/opencode/phase11-screenshots/unified-workspace-automatic.png`,
+  `unified-profile-review-modal.png`, `unified-stop-restore-modal.png`,
+  `unified-workspace-responsive-light.png`,
+  `unified-workspace-ownership-locked.png`.
+- Synthetic performance measurements (`/tmp/opencode/phase11-measurements/`):
+  unified controller `/v1/control` payload **29,290 B**, status p50 **1.81 ms**,
+  p95 **2.87 ms**; preview/apply p50 **4.08/6.00 ms** (in-memory synthetic
+  gateway). Viewer benchmark (browser 8 s): 15 requests, 214,561 B transferred,
+  1.875 requests/s, JS heap 17.1 MB (flat), panel toggle 0.6 ms, no page errors;
+  compact `/control?view=summary` remains 48,305 B (−94% vs full), unified
+  proxy payload 5,066 B (fake proxy fixture; real controller ~29 KB), profiles
+  207 B. Phase 10 hidden/closed zero-polling and conditional/summary reductions
+  are preserved; unified workspace adds one compact control payload alongside
+  existing status/events without a second polling interval.
 
 ## 5. Deployment recommendation and remaining limitations
 
