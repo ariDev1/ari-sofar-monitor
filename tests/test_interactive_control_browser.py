@@ -1884,6 +1884,10 @@ def test_operating_mode_dependent_controls_and_restoration_availability(tmp_path
                     timeout=30000)
                 assert service["fake_client"].writes == [
                     (0x1110, [3]), (0x1110, [0])]
+                page.wait_for_function(
+                    """() => document.getElementById(
+                        'control-mode-actual')?.textContent?.trim() ===
+                        'Self-use (0)'""", timeout=10000)
                 assert page.locator("#control-mode-actual").inner_text().strip() == "Self-use (0)"
                 assert page.locator("#control-schedule-block").is_hidden()
                 assert page.locator("#control-remote-block").is_visible()
