@@ -1352,7 +1352,12 @@ class ShadowController:
 
     def operating_profiles_payload(self) -> dict[str, Any]:
         with self._lock:
-            return self.operating_profiles.public_payload()
+            payload = self.operating_profiles.public_payload()
+            payload.update({
+                "service": SERVICE_NAME,
+                "service_version": VERSION,
+            })
+            return payload
 
     def save_operating_profile(self, payload: Mapping[str, Any]
                                ) -> dict[str, Any]:
@@ -1383,6 +1388,8 @@ class ShadowController:
             })
             return {
                 "contract": "ems_controller_operating_profiles_v1",
+                "service": SERVICE_NAME,
+                "service_version": VERSION,
                 "device_id": self.config.device_id,
                 "saved": True,
                 "profile": profile,
@@ -1405,6 +1412,8 @@ class ShadowController:
                 })
             return {
                 "contract": "ems_controller_operating_profiles_v1",
+                "service": SERVICE_NAME,
+                "service_version": VERSION,
                 "device_id": self.config.device_id,
                 "deleted": bool(removed),
                 "profiles": self.operating_profiles.list(),
