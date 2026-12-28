@@ -2,6 +2,7 @@
 // this module only reads statistics and applies a validated local policy.
 import {storageStatus, updateRetention, startRecordingSession,
   stopRecordingSession} from "./api.js";
+import {createRefreshScheduler} from "./refresh-scheduler.js";
 
 const ROOT_ID = "storage-settings";
 const SUMMARY_ID = "settings-summary";
@@ -13,6 +14,10 @@ let built = false;
 let current = null;
 let pending = null;
 let busy = false;
+let loadSeq = 0;
+let loadController = null;
+let loadInFlight = false;
+let storageScheduler = null;
 
 const el = (tag, className = "", text = "") => {
   const node = document.createElement(tag);
@@ -377,14 +382,23 @@ async function submit(hours, confirm) {
   }
 }
 
-export async function loadStorageSettings(force = false) {
+export async function loadStorageSettings(force = false, {signal = undefined} = {}) {
   const root = document.getElementById(ROOT_ID);
-  if (!root) return;
+  if (!root || loadInFlight) return;
+  if (!force && built &&
+      document.getElementById("retention-confirm")?.hidden === false) return;
+  loadInFlight = true;
+  const seq = ++loadSeq;
+  const controller = signal ? null : new AbortController();
+  const activeSignal = signal || controller.signal;
+  if (controller) loadController = controller;
   try {
-    const data = await storageStatus();
+    const data = await storageStatus(activeSignal);
+    if (activeSignal.aborted || seq !== loadSeq) return;
     render(data);
     built = true;
   } catch (error) {
+    if (error?.name === "AbortError" || seq !== loadSeq) return;
     if (!built) {
       root.replaceChildren();
       const card = el("section", "storage-card");
@@ -393,16 +407,41 @@ export async function loadStorageSettings(force = false) {
       root.append(card);
       built = true;
     }
+  } finally {
+    if (loadController === controller) loadController = null;
+    if (!signal || !controller) loadInFlight = false;
   }
+}
+
+function storageDrawerVisible() {
+  return Boolean(document.querySelector('[data-drawer="settings"]:not([hidden])'));
 }
 
 export function setupStorage() {
   for (const button of document.querySelectorAll('[data-open="settings"]')) {
-    button.addEventListener("click", () => loadStorageSettings(true).catch(() => {}));
+    button.addEventListener("click", () => {
+      if (storageScheduler) {
+        storageScheduler.start();
+        storageScheduler.trigger({force: true}).catch(() => {});
+      } else {
+        loadStorageSettings(true).catch(() => {});
+      }
+    });
   }
+  // One bounded startup fetch populates the settings warning summary while
+  // the drawer is closed; no hidden-tab periodic polling is started.
   loadStorageSettings().catch(() => {});
-  setInterval(() => {
-    if (document.querySelector('[data-drawer="settings"]:not([hidden])'))
-      loadStorageSettings(true).catch(() => {});
-  }, 30000);
+  if (!storageScheduler) {
+    storageScheduler = createRefreshScheduler({
+      intervalMs: 30000,
+      refresh: ({signal}) => loadStorageSettings(false, {signal}),
+      shouldRun: () => storageDrawerVisible(),
+      onHidden: () => {
+        loadController?.abort();
+        loadController = null;
+        loadInFlight = false;
+      },
+    });
+    storageScheduler.start();
+  }
 }

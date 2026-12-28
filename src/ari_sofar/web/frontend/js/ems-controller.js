@@ -30,6 +30,8 @@ const state = {
   statusSeq: 0,
   statusController: null,
   panelStatusSignature: null,
+  needsConfiguration: true,
+  configurationSignature: null,
   drafts: {},
   message: "",
   error: "",
@@ -437,7 +439,15 @@ function collapsible(host, key, title, builder, {open = null} = {}) {
   return details;
 }
 
-function renderEditor(container, {staleControls = false} = {}) {
+function hasActiveProfileContract(controller) {
+  const execution = controller?.execution;
+  return Boolean(execution && typeof execution === "object" &&
+    Object.prototype.hasOwnProperty.call(execution, "active_profile") &&
+    execution.actions &&
+    Object.prototype.hasOwnProperty.call(execution.actions, "activate-reference"));
+}
+
+function renderEditor(container, {staleControls = false, legacyController = false} = {}) {
   const {desired} = configValues();
   const bounds = state.configuration?.configuration?.editable_bounds || DEFAULT_BOUNDS;
   const form = el("form", {className: "ems-config-form", id: "ems-config-form"});
@@ -459,14 +469,16 @@ function renderEditor(container, {staleControls = false} = {}) {
     const input = el("input", {
       type: "number", step: "1", name: key,
       value: draftValue !== null ? draftValue : (desired[key] ?? ""),
-      ...((fixed || staleControls) ? {disabled: "disabled"} : {}),
+      ...((fixed || staleControls || legacyController) ? {disabled: "disabled"} : {}),
     });
     if (bounds[key]) {
       input.min = bounds[key].min;
       input.max = bounds[key].max;
-      input.title = staleControls
-        ? "Disabled while authoritative status is stale/timeout"
-        : `${label} reviewed bounds ${bounds[key].min}..${bounds[key].max} ${unit}`;
+      input.title = legacyController
+        ? "Disabled: controller does not advertise active-profile/pending-reference contract; coordinate controller deployment"
+        : staleControls
+          ? "Disabled while authoritative status is stale/timeout"
+          : `${label} reviewed bounds ${bounds[key].min}..${bounds[key].max} ${unit}`;
       input.addEventListener("input", () => {
         state.dirty = true;
         state.editing = true;
@@ -481,7 +493,9 @@ function renderEditor(container, {staleControls = false} = {}) {
   form.append(grid);
   form.append(el("p", {className: "ems-hint"},
     "Mode 3, timeout 0 and action 0 are fixed by the Fixed Passive profile. " +
-    (staleControls
+    (legacyController
+      ? "Stored-reference editing is disabled: this controller lacks the active-profile/pending-reference contract. Saving here would immediately change controller supervision semantics without explicit activation. Coordinate compatible controller deployment first."
+      : staleControls
       ? "Stored-reference editing/save is disabled until a fresh authoritative status is published."
       : state.dirty
         ? "Unsaved edits — not persisted yet. Save desired reference to store them; " +
@@ -501,7 +515,7 @@ function renderEditor(container, {staleControls = false} = {}) {
       ? "Disabled while authoritative status is stale/timeout; await fresh status"
       : "Persist stored reference values on Omarchy"},
     state.busy ? "Saving…" : "Save desired reference");
-  save.disabled = state.busy || staleControls;
+  save.disabled = state.busy || staleControls || legacyController;
   const reset = el("button", {type: "button", className: "ems-secondary",
     title: "Discard unsaved local edits"}, "Reset");
   reset.addEventListener("click", () => {
@@ -523,6 +537,12 @@ function renderEditor(container, {staleControls = false} = {}) {
 
 async function saveConfiguration(inputs) {
   if (state.busy) return;
+  if (!hasActiveProfileContract(state.status?.controller)) {
+    state.error = "Stored-reference editing requires a controller with the active-profile/pending-reference contract; coordinate controller deployment.";
+    state.message = "";
+    render();
+    return;
+  }
   if (controlsAreStale()) {
     state.error = "Authoritative status is stale; wait for a fresh status before saving the stored reference.";
     state.message = "";
@@ -572,6 +592,8 @@ async function saveConfiguration(inputs) {
       throw new Error("Configuration readback verification failed");
     }
     state.configuration = {configuration: result.configuration};
+    state.configurationSignature = null;
+    state.needsConfiguration = true;
     state.dirty = false;
     state.editing = false;
     state.drafts = {};
@@ -1239,8 +1261,15 @@ function renderPanel() {
     for (const line of lines) body.append(el("p", {className: "ems-hint"}, line));
   });
 
+  const legacyController = !hasActiveProfileContract(controller);
+  if (legacyController) {
+    host.append(el("p", {
+      className: "ems-inline-warning",
+      id: "ems-legacy-compatibility-warning",
+    }, "Controller does not advertise active-profile/pending-reference semantics. Stored-reference editing is disabled; coordinate compatible controller deployment before changing the stored reference."));
+  }
   collapsible(host, "editor", "Edit stored reference", body => {
-    renderEditor(body, {staleControls});
+    renderEditor(body, {staleControls, legacyController});
   });
 
   renderEvents(host);
@@ -1285,12 +1314,20 @@ async function refreshStatus({signal = undefined, force = false} = {}) {
     state.online = Boolean(result.online);
     state.events = result.events || [];
     const linkTimeout = Boolean(result.transient_timeout || result.persistent_timeout);
-    if (result.online && !state.dirty && state.open) {
+    const controllerPayload = result.controller || {};
+    const configSignature = JSON.stringify(controllerPayload.configuration || {});
+    const needConfiguration = Boolean(
+      result.online && !state.dirty && state.open &&
+      (state.needsConfiguration || !state.configuration ||
+       configSignature !== state.configurationSignature));
+    if (needConfiguration) {
       try {
         const config = await emsControllerConfiguration(activeSignal);
         if (seq !== state.statusSeq || activeSignal.aborted) return false;
         if (config.online && config.configuration) {
           state.configuration = {configuration: config.configuration};
+          state.configurationSignature = configSignature;
+          state.needsConfiguration = false;
         }
       } catch (error) {
         if (error?.name === "AbortError") return false;
@@ -1375,6 +1412,7 @@ export function setupEmsController() {
     openButton.setAttribute("aria-expanded", String(state.open));
     if (state.open) {
       if (!state.loaded) render();
+      state.needsConfiguration = true;
       const scheduler = ensureRefreshScheduler();
       scheduler.start();
       scheduler.trigger({force: true}).catch(() => {});

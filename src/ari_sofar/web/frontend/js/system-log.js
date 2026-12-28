@@ -63,6 +63,7 @@ const state = {
   renderFrame: null,
   renderMode: "bottom",
   loadingOlder: false,
+  catchUpInFlight: false,
   devicesLoaded: false,
   deviceNames: new Map(),
   health: null,
@@ -752,6 +753,7 @@ function healthWarning(health) {
 
 async function loadOlder() {
   if (state.loadingOlder || !state.oldest || !state.hasOlder) return;
+  const loadSequence = state.loadSequence;
   let params;
   try {
     params = buildParams({order: "desc", before: state.oldest.timestamp_utc,
@@ -766,6 +768,7 @@ async function loadOlder() {
   setStatus("Loading older persisted events…");
   try {
     const payload = await systemLog(params);
+    if (loadSequence !== state.loadSequence) return;
     if (state.health) state.health = payload.health || state.health;
     for (const event of payload.events || []) rememberEvent(event);
     state.hasOlder = Boolean(payload.pagination?.has_more);
@@ -805,7 +808,11 @@ function suspendStream() {
 }
 
 async function catchUp() {
-  if (!state.open || document.visibilityState === "hidden" || isFocusMode()) return;
+  if (!state.open || document.visibilityState === "hidden" || isFocusMode() ||
+      state.catchUpInFlight) return;
+  state.catchUpInFlight = true;
+  const loadSequence = state.loadSequence;
+  try {
   if (!state.newest) {
     await reload({silent: true});
     return;
@@ -849,7 +856,11 @@ async function catchUp() {
       scheduleRender(state.follow && !state.paused && isNearBottom() ? "bottom" : "top");
       updateSummary();
     }
+    if (loadSequence !== state.loadSequence) break;
     if (!payload.pagination?.has_more) break;
+  }
+  } finally {
+    state.catchUpInFlight = false;
   }
 }
 

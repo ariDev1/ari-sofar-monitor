@@ -535,7 +535,9 @@ export async function loadMeterDrawer(deviceId, isCurrent = null) {
   const current = () => !isCurrent || isCurrent();
   const target = body();
   target.replaceChildren(card("Loading stored CHINT evidence", {status: "Reading local SQLite only"}));
-  const [listing, latest] = await Promise.all([meters(), meterLatestForDevice(deviceId)]);
+  const listing = await meters();
+  if (!current()) return;
+  const latest = await meterLatestForDevice(deviceId, listing);
   if (!current()) return;
   const meter = listing.meters.find(item => item.installation_id === deviceId);
   if (!meter) {
@@ -575,10 +577,10 @@ export async function loadMeterDrawer(deviceId, isCurrent = null) {
   target.append(comparisonSection(meter, latest));
 }
 
-async function meterLatestForDevice(deviceId) {
+async function meterLatestForDevice(deviceId, listing = null) {
   try {
-    const listing = await meters();
-    const meter = listing.meters.find(item => item.installation_id === deviceId);
+    const resolvedListing = listing || await meters();
+    const meter = resolvedListing.meters.find(item => item.installation_id === deviceId);
     return meter ? await meterLatest(meter.meter_id) : null;
   } catch {
     return null;

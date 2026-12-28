@@ -10,6 +10,7 @@ import {attachPanel, pcuStateLabel, isPanelContentHidden,
 import {AcPersistence} from "./ac-persistence.js";
 import {applyMeasurementIndicator, measurementIndicator}
   from "./measurement-presentation.js";
+import {pageHidden} from "./refresh-scheduler.js";
 
 const acPersistence = new AcPersistence();
 let acAnimationFrame = null;
@@ -149,6 +150,7 @@ const BATTERY_COMPARISON_WINDOW_MS = 75000;
 let batteryComparisonDeviceId = null;
 let batteryComparisonFetchedAt = 0;
 let batteryComparisonSeq = 0;
+let batteryComparisonController = null;
 const BATTERY_COMPARISON_ROWS = [
   ["SOC", "soc", "Inverter battery SOC (0x0608) vs BMS pack SOC (0x9012)"],
   ["Δ SOC (BMS − inverter)", "dsoc", "Calculated only from paired same-snapshot SOC values; not a calibrated agreement"],
@@ -509,12 +511,16 @@ function scheduleBatteryComparison(deviceId) {
     return;
   }
   block.hidden = false;
+  if (pageHidden() || isPanelContentHidden("battery")) return;
   const now = Date.now();
   if (batteryComparisonDeviceId === deviceId &&
       now - batteryComparisonFetchedAt < 4000) return;
   batteryComparisonDeviceId = deviceId;
   batteryComparisonFetchedAt = now;
   const requestSeq = ++batteryComparisonSeq;
+  batteryComparisonController?.abort();
+  const controller = new AbortController();
+  batteryComparisonController = controller;
   const end = new Date();
   const start = new Date(end.getTime() - BATTERY_COMPARISON_WINDOW_MS);
   const energyStart = new Date(end.getTime() - 6 * 60 * 60 * 1000);
@@ -529,11 +535,11 @@ function scheduleBatteryComparison(deviceId) {
       start: start.toISOString(), end: end.toISOString(),
       channels: BATTERY_COMPARISON_RAW_CHANNELS, limit: 2500,
       includeRaw: true,
-    }),
+    }, controller.signal),
     queryLocalHistory(deviceId, {
       start: energyStart.toISOString(), end: end.toISOString(),
       channels: BATTERY_COMPARISON_ENERGY_CHANNELS, limit: 2000,
-    }).catch(() => ({samples: []})),
+    }, controller.signal).catch(() => ({samples: []})),
   ]).then(([raw, energy]) => ({
     ...raw,
     samples: [...(raw?.samples || []), ...(energy?.samples || [])],
@@ -541,11 +547,14 @@ function scheduleBatteryComparison(deviceId) {
   }));
   request.then(payload => {
     if (requestSeq !== batteryComparisonSeq ||
-        batteryComparisonDeviceId !== deviceId) return;
+        batteryComparisonDeviceId !== deviceId || pageHidden() ||
+        isPanelContentHidden("battery")) return;
     renderBatteryComparison(block, payload);
   }).catch(error => {
-    if (requestSeq !== batteryComparisonSeq ||
-        batteryComparisonDeviceId !== deviceId) return;
+    if (error?.name === "AbortError" ||
+        requestSeq !== batteryComparisonSeq ||
+        batteryComparisonDeviceId !== deviceId || pageHidden() ||
+        isPanelContentHidden("battery")) return;
     renderBatteryComparisonUnavailable(block, error);
   });
 }
@@ -1883,6 +1892,7 @@ function renderPcuEnergy(grid, meta, payload, error = null, moduleId = null) {
 }
 function schedulePcuEnergy(grid, meta, deviceId, hasPcu, moduleId) {
   if (!grid) return;
+  if (pageHidden() || isPanelContentHidden("battery-pcu")) return;
   const validModule = Number.isInteger(moduleId) && moduleId >= 1 && moduleId <= 32;
   let state = pcuEnergyRequests.get(grid);
   if (!state) {
@@ -1909,13 +1919,16 @@ function schedulePcuEnergy(grid, meta, deviceId, hasPcu, moduleId) {
   state.moduleId = moduleId;
   state.fetchedAt = now;
   const requestSeq = ++state.seq;
+  state.controller?.abort();
+  const controller = new AbortController();
+  state.controller = controller;
   const end = new Date();
   const start = new Date(end.getTime() - 6 * 60 * 60 * 1000);
   const channels = pcuEnergyChannels(moduleId);
   queryLocalHistory(deviceId, {
     start: start.toISOString(), end: end.toISOString(),
     channels, limit: 2000,
-  }).then(payload => {
+  }, controller.signal).then(payload => {
     if (requestSeq !== state.seq || state.deviceId !== deviceId ||
         state.moduleId !== moduleId) return;
     renderPcuEnergy(grid, meta, payload, null, moduleId);

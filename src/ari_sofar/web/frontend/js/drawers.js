@@ -1676,6 +1676,7 @@ function showError(error) {
   if (open) open.querySelector(".drawer-body").replaceChildren(card("Data request failed", {detail: error.message}));
 }
 function close() {
+  drawerRender += 1;
   const open = document.querySelector(".drawer:not([hidden])");
   const wasOpen = Boolean(open);
   if (exportRollingTimer !== null) {

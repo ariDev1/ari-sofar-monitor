@@ -7,6 +7,7 @@ import {
   controlProfileReproduceTransfer, emsSupervisedRegulation,
   emsSupervisedRegulationTransfer,
 } from "./api.js";
+import {createRefreshScheduler} from "./refresh-scheduler.js";
 
 const state = {
   deviceId: null,
@@ -24,7 +25,11 @@ const state = {
   advisory: null,
   lastLoadAt: 0,
   loading: false,
+  advisorySign: null,
+  advisoryController: null,
+  advisoryInFlight: false,
 };
+let advisoryScheduler = null;
 
 function el(tag, attrs = {}, text = null) {
   const node = document.createElement(tag);
@@ -776,19 +781,30 @@ function renderAdvisory() {
 }
 
 async function loadAdvisory(force = false, deviceId = state.deviceId,
-                            generation = state.generation) {
+                            generation = state.generation, signal = undefined) {
   const e = state.elements;
-  if (!deviceId || !e.advisoryStatus) return;
+  if (!deviceId || !e.advisoryStatus || state.advisoryInFlight) return;
+  state.advisoryInFlight = true;
+  const controller = signal ? null : new AbortController();
+  const activeSignal = signal || controller.signal;
+  if (controller) state.advisoryController = controller;
   try {
-    const payload = await emsSupervisedRegulation(deviceId);
-    if (!currentContext(deviceId, generation)) return;
+    const payload = await emsSupervisedRegulation(deviceId, activeSignal);
+    if (activeSignal.aborted || !currentContext(deviceId, generation)) return;
     if (payload?.device_id && payload.device_id !== deviceId) return;
+    const signature = JSON.stringify(payload);
     state.advisory = payload;
-    renderAdvisory();
+    if (force || signature !== state.advisorySign) {
+      state.advisorySign = signature;
+      renderAdvisory();
+    }
   } catch (error) {
-    if (!currentContext(deviceId, generation)) return;
+    if (error?.name === "AbortError" || !currentContext(deviceId, generation)) return;
     setStatus(e.advisoryStatus, `EMS advisory inspection unavailable: ${errorText(error)}`, "error");
     e.advisoryContent.replaceChildren();
+  } finally {
+    if (state.advisoryController === controller) state.advisoryController = null;
+    if (!signal || state.advisoryController === null) state.advisoryInFlight = false;
   }
 }
 
@@ -806,6 +822,7 @@ async function loadDevice(deviceId, {force = false} = {}) {
   const generation = ++state.generation;
   state.lastLoadAt = now;
   state.inventory = null;
+  state.advisorySign = null;
   renderInventory();
   try {
     const payload = await controlInventory(deviceId);
@@ -833,18 +850,40 @@ function selectedDeviceId() {
   return state.deviceId || select?.value || null;
 }
 
+function ensureAdvisoryScheduler() {
+  if (advisoryScheduler) return advisoryScheduler;
+  advisoryScheduler = createRefreshScheduler({
+    intervalMs: 6000,
+    refresh: ({signal}) => loadAdvisory(false, state.deviceId,
+      state.generation, signal),
+    shouldRun: () => drawerVisible() && Boolean(state.deviceId),
+    onHidden: () => {
+      state.advisoryController?.abort();
+      state.advisoryController = null;
+      state.advisoryInFlight = false;
+    },
+  });
+  return advisoryScheduler;
+}
+
 function openExtensionsDrawer() {
   const drawer = document.getElementById("control-extensions-drawer");
   if (!drawer) return;
   drawer.hidden = false;
   ensureMounted();
   const deviceId = selectedDeviceId();
+  const scheduler = ensureAdvisoryScheduler();
+  scheduler.start();
   if (deviceId) loadDevice(deviceId, {force: true}).catch(() => {});
 }
 
 function closeExtensionsDrawer() {
   const drawer = document.getElementById("control-extensions-drawer");
   if (drawer) drawer.hidden = true;
+  advisoryScheduler?.stop();
+  state.advisoryController?.abort();
+  state.advisoryController = null;
+  state.advisoryInFlight = false;
 }
 
 export function setupControlExtensions() {
@@ -875,10 +914,6 @@ export function setupControlExtensions() {
   window.addEventListener("keydown", event => {
     if (event.key === "Escape" && drawerVisible()) closeExtensionsDrawer();
   });
-  window.setInterval(() => {
-    if (!drawerVisible() || !state.deviceId) return;
-    loadAdvisory();
-  }, 6000);
 }
 
 export function refreshControlExtensions() {

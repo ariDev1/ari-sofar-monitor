@@ -273,6 +273,67 @@ def test_interrupted_summary_communication_recovers_on_visibility(tmp_path):
         service["stop"]()
 
 
+def test_visibility_change_during_inflight_apply_does_not_duplicate_or_cancel(
+        tmp_path, monkeypatch):
+    playwright = pytest.importorskip("playwright.sync_api")
+    from test_interactive_control_browser import (
+        _apply_control, _authorize_ui, _select_mode,
+    )
+    service = _start_control_service(tmp_path)
+    manager = service["manager"]
+    original = manager._fresh_frame_for_physical
+    entered, release = __import__("threading").Event(), __import__("threading").Event()
+    armed = {"value": False}
+
+    def delayed(device):
+        if armed["value"]:
+            entered.set()
+            assert release.wait(10)
+        return original(device)
+
+    monkeypatch.setattr(manager, "_fresh_frame_for_physical", delayed)
+    try:
+        with playwright.sync_playwright() as tool:
+            browser = tool.chromium.launch()
+            page = browser.new_page(viewport={"width": 1100, "height": 1000})
+            errors = []
+            page.on("pageerror", lambda error: errors.append(str(error)))
+            try:
+                _open_control_workspace(page, service)
+                _authorize_ui(page)
+                posts = []
+                page.on("request", lambda request: posts.append(request.url)
+                        if request.method == "POST" and
+                        request.url.endswith("/control/apply") else None)
+                _select_mode(page, "3")
+                armed["value"] = True
+                _apply_control(page)
+                assert entered.wait(5)
+                # Hide during the in-flight command: polling stops, but the
+                # command POST is not aborted or retried.
+                _set_visibility(page, "hidden")
+                page.wait_for_timeout(300)
+                _set_visibility(page, "visible")
+                page.wait_for_timeout(150)
+                assert len(posts) == 1
+                release.set()
+                page.wait_for_function(
+                    """() => /Mode 3 · Passive applied and verified/.test(
+                        document.getElementById('control-message')
+                        ?.textContent || '')""",
+                    timeout=15000)
+                assert len(posts) == 1
+                assert len(service["fake_client"].writes) == 1
+                assert not errors, errors
+            finally:
+                release.set()
+                page.close()
+                browser.close()
+    finally:
+        release.set()
+        service["stop"]()
+
+
 def test_repeated_panel_open_close_stops_timers_and_multiple_tabs_isolated(
         tmp_path):
     playwright = pytest.importorskip("playwright.sync_api")

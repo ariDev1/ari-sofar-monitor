@@ -16,7 +16,7 @@ import {setupInverterControl} from "./inverter-control.js";
 import {setupEmsController} from "./ems-controller.js";
 import {setupSystemLog} from "./system-log.js";
 import {setupControlExtensions} from "./control-extensions.js";
-import {onVisibilityChange, pageHidden} from "./refresh-scheduler.js";
+import {onVisibilityChange, pageHidden, backoffDelayMs} from "./refresh-scheduler.js";
 const text = (id, value) => { document.getElementById(id).textContent = value ?? "—"; };
 const devices = new Map();
 const SOCKET_STALL_MS = 5000;
@@ -33,6 +33,9 @@ let acquisition = null;
 let acquisitionPollTimer = null;
 let acquisitionPollUntil = 0;
 let acquisitionPending = false;
+let acquisitionPollInFlight = false;
+let acquisitionPollController = null;
+let reconnectAttempt = 0;
 async function refreshRegistry() {
   const result = await registry(undefined, {fresh: true});
   for (const device of result.devices) devices.set(device.id, device);
@@ -84,6 +87,9 @@ function clearAcquisitionPoll() {
     clearInterval(acquisitionPollTimer);
     acquisitionPollTimer = null;
   }
+  acquisitionPollController?.abort();
+  acquisitionPollController = null;
+  acquisitionPollInFlight = false;
 }
 function renderAcquisition(value) {
   if (!acceptAcquisition(value)) return;
@@ -165,20 +171,32 @@ function startAcquisitionPoll() {
   if (acquisitionPollTimer !== null) return;
   acquisitionPollUntil = Date.now() + 30000;
   acquisitionPollTimer = setInterval(async () => {
-    if (!selected || (lastStatus && lastStatus.worker_running === false)) {
-      clearAcquisitionPoll(); return;
+    if (pageHidden() || !selected ||
+        (lastStatus && lastStatus.worker_running === false)) {
+      clearAcquisitionPoll();
+      return;
     }
+    if (acquisitionPollInFlight) return;
+    acquisitionPollInFlight = true;
+    const controller = new AbortController();
+    acquisitionPollController = controller;
     try {
-      const state = await acquisitionState(selected);
-      renderAcquisition(state);
+      const state = await acquisitionState(selected, controller.signal);
+      if (!controller.signal.aborted) renderAcquisition(state);
       if (["paused", "online", "offline"].includes(state.actual)) {
         clearAcquisitionPoll();
         return;
       }
     } catch (error) {
+      if (error?.name === "AbortError") return;
       clearAcquisitionPoll();
       text("strip-state", `Acquisition state unavailable · ${error.message}`);
       return;
+    } finally {
+      if (acquisitionPollController === controller) {
+        acquisitionPollController = null;
+        acquisitionPollInFlight = false;
+      }
     }
     if (Date.now() > acquisitionPollUntil) {
       clearAcquisitionPoll();
@@ -403,12 +421,17 @@ async function select(id) {
   renderAcquisition(null);
   await refresh(id, token, {force: true, forceStatus: true});
 }
-function scheduleReconnect(delay = 2000) {
+function scheduleReconnect(delay = null) {
   if (reconnectTimer !== null) return;
+  if (pageHidden()) return;
+  const wait = delay === null ? backoffDelayMs(reconnectAttempt, {
+    baseMs: 1000, maxMs: 30000, jitter: 0.25,
+  }) : delay;
+  reconnectAttempt = Math.min(6, reconnectAttempt + 1);
   reconnectTimer = setTimeout(() => {
     reconnectTimer = null;
-    connect();
-  }, delay);
+    if (!pageHidden()) connect();
+  }, wait);
 }
 function connect() {
   if (reconnectTimer !== null) {
@@ -421,6 +444,7 @@ function connect() {
   text("stream-state", "Connecting");
   socket.onopen = () => {
     if (socket !== connection) return;
+    reconnectAttempt = 0;
     window.dispatchEvent(new CustomEvent("ari:progress-reset"));
     text("stream-state", "Connected");
     // Per-device freshness starts from the socket open; each device must
@@ -431,7 +455,8 @@ function connect() {
   };
   socket.onmessage = event => {
     if (socket !== connection) return;
-    const payload = JSON.parse(event.data);
+    let payload;
+    try { payload = JSON.parse(event.data); } catch { return; }
     if (payload.type === "control_progress") {
       window.dispatchEvent(new CustomEvent("ari:control-progress", {detail: payload}));
       return;
@@ -640,7 +665,17 @@ async function init() {
   onVisibilityChange(hidden => {
     if (hidden) {
       abortActiveRefresh();
+      clearAcquisitionPoll();
       return;
+    }
+    if (reconnectTimer !== null) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
+    reconnectAttempt = 0;
+    if (acquisition &&
+        ["pausing", "resuming"].includes(acquisition.actual)) {
+      startAcquisitionPoll();
     }
     if (!socket || socket.readyState === WebSocket.CLOSED ||
         socket.readyState === WebSocket.CLOSING) {

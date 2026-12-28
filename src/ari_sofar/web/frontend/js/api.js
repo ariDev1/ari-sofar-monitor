@@ -33,8 +33,8 @@ async function getConditional(path, signal, key = path) {
 const path = id => `/api/v1/devices/${encodeURIComponent(id)}`;
 export const version = () => get("/api/v1/version");
 export const application = () => get("/api/v1/application");
-export const storageStatus = () => get("/api/v1/storage");
-export const acquisitionState = id => get(`${path(id)}/acquisition`);
+export const storageStatus = (signal) => get("/api/v1/storage", signal);
+export const acquisitionState = (id, signal) => get(`${path(id)}/acquisition`, signal);
 export async function setAcquisition(id, action) {
   const response = await fetch(`${path(id)}/acquisition`, {
     method: "PUT", credentials: "same-origin",
