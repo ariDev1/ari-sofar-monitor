@@ -35,7 +35,7 @@ from ari_sofar.local_acquisition.recorder import (
     HISTORY_CONTRACT, LocalAcquisitionRecorder,
 )
 from ari_sofar.local_acquisition.plan import (
-    ALL_SPECS, ESSENTIAL_SPECS, PHASE3A_MEASURED_LATENCY_S,
+    ALL_SPECS, ESSENTIAL_SPECS, MASK_NAMES, PHASE3A_MEASURED_LATENCY_S,
 )
 from ari_sofar.storage import Store
 from ari_sofar.transport.factory import build_transport, supported_transport_ids
@@ -583,6 +583,41 @@ def test_local_owner_stale_and_failed_blocks_never_substitute(tmp_path):
     assert stale["blocks"]["ac"]["raw_words"] is None
     assert stale["blocks"]["ac"]["fresh"] is False
     owner.close()
+
+
+def test_local_owner_first_cycle_uses_gateway_session_once_known(tmp_path):
+    class FirstCycleSessionTransport(FakeReadTransport):
+        def __init__(self):
+            super().__init__()
+            self.session = None
+
+        def read_holding_registers(self, address, quantity):
+            words = super().read_holding_registers(address, quantity)
+            if self.session is None:
+                self.session = "first-cycle-session"
+            return words
+
+        def diagnostics(self):
+            return {"last_gateway_session_id": self.session}
+
+    clock = FakeClock()
+    transport = FirstCycleSessionTransport()
+    owner, _ = _owner(
+        tmp_path, transport, clock, max_control_blocks_per_cycle=20)
+    try:
+        snapshot = owner.run_cycle()
+        assert snapshot["gateway"]["gateway_session_id"] == \
+            "first-cycle-session"
+        successful = [
+            (name, block) for name, block in snapshot["blocks"].items()
+            if block["outcome"] == "success"]
+        assert successful
+        assert any(name in MASK_NAMES for name, _block in successful)
+        for name, block in successful:
+            assert block["provenance"]["gateway_session_id"] == \
+                "first-cycle-session", (name, block["provenance"])
+    finally:
+        owner.close()
 
 
 def test_local_owner_uses_phase3a_measured_timings_and_spreads_control(tmp_path):

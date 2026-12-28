@@ -517,13 +517,20 @@ class LocalAcquisitionOwner:
                 return session if isinstance(session, str) else None
         return None
 
+    def _resolved_gateway_session(self, sequence: int) -> str | None:
+        if sequence == self.sequence and \
+                self._cycle_gateway_session_sequence == sequence:
+            session = self._cycle_gateway_session
+            if session is None:
+                session = self._gateway_session()
+                if session is not None:
+                    self._cycle_gateway_session = session
+            return session
+        return self._gateway_session()
+
     def _provenance(self, *, sequence: int | None = None) -> dict[str, Any]:
         seq = self.sequence if sequence is None else int(sequence)
-        if seq == self.sequence and \
-                self._cycle_gateway_session_sequence == seq:
-            session = self._cycle_gateway_session
-        else:
-            session = self._gateway_session()
+        session = self._resolved_gateway_session(seq)
         key = (seq, session)
         cached = self._provenance_cache.get(key)
         if cached is not None:
@@ -2048,10 +2055,7 @@ class LocalAcquisitionOwner:
                 else:
                     frozen[key] = value
             blocks_copy[name] = frozen
-        if self._cycle_gateway_session_sequence == self.sequence:
-            gateway_session = self._cycle_gateway_session
-        else:
-            gateway_session = self._gateway_session()
+        gateway_session = self._resolved_gateway_session(self.sequence)
         current_provenance = self._provenance(sequence=self.sequence)
         investigation_pending = None
         if self._pcu_investigation is not None:
