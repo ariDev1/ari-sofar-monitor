@@ -5,6 +5,31 @@ async function get(path, signal, headers = undefined) {
   if (!response.ok) throw new Error(`${response.status} ${await response.text()}`);
   return response.json();
 }
+const conditionalCache = new Map();
+export function clearConditionalCache(prefix = "") {
+  for (const key of [...conditionalCache.keys()]) {
+    if (!prefix || key.startsWith(prefix)) conditionalCache.delete(key);
+  }
+}
+async function getConditional(path, signal, key = path) {
+  const cached = conditionalCache.get(key);
+  const headers = cached?.etag ? {"If-None-Match": cached.etag} : undefined;
+  const response = await fetch(path, {
+    signal, credentials: "same-origin",
+    ...(headers ? {headers} : {}),
+  });
+  if (response.status === 304 && cached) {
+    return {data: cached.data, etag: cached.etag, notModified: true};
+  }
+  if (response.status === 304) {
+    throw new Error("304 without conditional cache entry");
+  }
+  if (!response.ok) throw new Error(`${response.status} ${await response.text()}`);
+  const data = await response.json();
+  const etag = response.headers.get("ETag");
+  if (etag) conditionalCache.set(key, {etag, data});
+  return {data, etag, notModified: false};
+}
 const path = id => `/api/v1/devices/${encodeURIComponent(id)}`;
 export const version = () => get("/api/v1/version");
 export const application = () => get("/api/v1/application");
@@ -129,8 +154,8 @@ export const emsControllerStatus = (signal, limit = 20) => get(
   `/api/v1/ems-controller/status?${new URLSearchParams({limit})}`, signal);
 export const emsControllerEvents = (limit = 50) => get(
   `/api/v1/ems-controller/events?${new URLSearchParams({limit})}`);
-export const emsControllerConfiguration = () => get(
-  "/api/v1/ems-controller/configuration");
+export const emsControllerConfiguration = (signal, headers) => get(
+  "/api/v1/ems-controller/configuration", signal, headers);
 export async function emsControllerSaveConfiguration(payload) {
   const response = await fetch("/api/v1/ems-controller/configuration", {
     method: "PUT", credentials: "same-origin",
@@ -170,6 +195,12 @@ export async function emsControllerAction(action, payload = {}) {
 
 const controlPath = id => `/api/v1/ems/devices/${encodeURIComponent(id)}/control`;
 export const interactiveControlState = (id, signal) => get(controlPath(id), signal);
+export async function interactiveControlSummary(id, signal = undefined,
+                                                {force = false} = {}) {
+  const path = `${controlPath(id)}?view=summary`;
+  if (force) clearConditionalCache(path);
+  return getConditional(path, signal, path);
+}
 export const interactiveControlSession = (id, body = {}) =>
   postJson(`${controlPath(id)}/session`, body);
 export const interactiveControlAuthorization = (id, body) =>

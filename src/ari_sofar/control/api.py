@@ -7,6 +7,8 @@ while the execution prerequisites remain unresolved.
 """
 from __future__ import annotations
 
+import json
+
 import asyncio
 from pathlib import Path
 import time
@@ -442,8 +444,33 @@ async def control_readiness(request):
 
 async def control_state(request):
     device = _device(request)
-    return web.json_response(await asyncio.to_thread(
-        _manager(request).state, device.id))
+    view = (request.query.get("view") or "full").strip().lower()
+    if view not in ("full", "summary"):
+        raise web.HTTPBadRequest(text="view must be full or summary")
+    summary = view == "summary"
+    payload = await asyncio.to_thread(
+        _manager(request).state, device.id, summary=summary)
+    import gzip as _gzip
+    import hashlib as _hashlib
+    body = json.dumps(
+        payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    etag = '"' + _hashlib.sha256(body).hexdigest() + '"'
+    headers = {
+        "ETag": etag,
+        "Cache-Control": "private, no-cache",
+        "Vary": "Accept-Encoding",
+    }
+    if_none_match = request.headers.get("If-None-Match") or ""
+    if any(item.strip() == etag for item in if_none_match.split(",")):
+        return web.Response(status=304, headers=headers)
+    encoded = body
+    accept = request.headers.get("Accept-Encoding") or ""
+    if len(body) > 1024 and "gzip" in accept.lower():
+        encoded = _gzip.compress(body, compresslevel=6)
+        headers["Content-Encoding"] = "gzip"
+    return web.Response(
+        body=encoded, status=200, content_type="application/json",
+        charset="utf-8", headers=headers)
 
 
 def _profile_repository(runtime) -> ControlProfileRepository:

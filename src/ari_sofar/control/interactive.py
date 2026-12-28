@@ -736,6 +736,75 @@ def _viewer_frame(runtime, device, *, partial=False):
         device, now=iso_now(), validation_options=options)
 
 
+CONTROL_SUMMARY_OMITTED_KEYS = frozenset({
+    "capabilities", "control_capabilities", "firmware_semantics",
+    "firmware_control_applicability", "control_function_inventory",
+    "ac_power_regulation", "ac_power_regulation_note",
+    "command_readiness", "restrictions", "categories", "confirmations",
+    "recent_events", "passive_charging_windows", "notes",
+})
+CONTROL_SUMMARY_MANUAL_OMITTED_KEYS = frozenset({
+    "authorization_setup", "control_capabilities",
+    "experimental_policy_info",
+})
+
+
+def _control_state_summary(payload: Mapping[str, Any],
+                           live_summary: Mapping[str, Any]) -> dict[str, Any]:
+    """Build a compact periodic-refresh view without static/detail tables.
+
+    The full state endpoint remains the compatibility contract for actions,
+    initial load and advanced views. Dynamic safety evidence (session,
+    authorization, command permission, restoration, readiness, live values)
+    is always built fresh and included; no dynamic field is served from cache.
+    """
+    result = {
+        key: value for key, value in payload.items()
+        if key not in CONTROL_SUMMARY_OMITTED_KEYS
+    }
+    manual = payload.get("manual_research")
+    if isinstance(manual, Mapping):
+        compact_manual = {
+            key: value for key, value in manual.items()
+            if key not in CONTROL_SUMMARY_MANUAL_OMITTED_KEYS
+        }
+        live_block = compact_manual.get("live")
+        if isinstance(live_block, Mapping):
+            compact_live = dict(live_block)
+            normalized = live_block.get("normalized")
+            keep_normalized = (
+                "battery_power_w", "pcc_active_power_total_w",
+                "pcc_total_w", "inverter_active_power_total_w",
+                "pv_power_w",
+            )
+            if isinstance(normalized, Mapping):
+                compact_live["normalized"] = {
+                    key: normalized[key] for key in keep_normalized
+                    if key in normalized
+                }
+            # Derived reactive estimates, computed compatibility aliases and
+            # full normalized provenance tables are detail-only; summary keeps
+            # the values that the periodic control workspace renders and the
+            # timestamp/cycle.
+            compact_live.pop("derived_reactive_estimates", None)
+            compact_live.pop("computed", None)
+            compact_manual["live"] = compact_live
+        result["manual_research"] = compact_manual
+    session = result.get("session")
+    if isinstance(session, Mapping):
+        # Experiment baseline sample arrays are display/detail-only and can be
+        # large during a long session; restore and safety fields stay fresh.
+        compact_session = {
+            key: value for key, value in session.items()
+            if key not in ("baseline", "baseline_metrics")
+        }
+        result["session"] = compact_session
+    result["summary"] = True
+    result["live"] = dict(live_summary)
+    result["summary_omitted_keys"] = sorted(CONTROL_SUMMARY_OMITTED_KEYS)
+    return result
+
+
 def _build_readiness(runtime, device, *, evidence=None, frame=None) -> dict[str, Any]:
     if frame is None:
         frame = _viewer_frame(runtime, device)
@@ -3716,7 +3785,7 @@ class InteractiveControlManager:
             }
 
     @progress.measured("state", "Updating control state")
-    def state(self, device_id: str) -> dict[str, Any]:
+    def state(self, device_id: str, *, summary: bool = False) -> dict[str, Any]:
         device = self._device(device_id)
         forbidden = self._forbidden(device)
         evidence, ari_evidence, labor_evidence = self._evidence_pair(device)
@@ -3781,7 +3850,8 @@ class InteractiveControlManager:
                     actual_physical_mode=_actual_int(
                         records.get("energy_storage_mode")),
                     capabilities=manual_research_capabilities,
-                    recent_events=recent_events)
+                    recent_events=recent_events,
+                    include_static=not summary)
                 proposed_values = dict(session["proposed"])
                 if physical_authorization is not None:
                     scope_labels = [
@@ -3818,7 +3888,8 @@ class InteractiveControlManager:
                     actual_physical_mode=_actual_int(
                         records.get("energy_storage_mode")),
                     capabilities=manual_research_capabilities,
-                    recent_events=recent_events)
+                    recent_events=recent_events,
+                    include_static=not summary)
         verified_mode_for_capabilities = _actual_int(
             records.get("energy_storage_mode"))
         if isinstance(session, Mapping):
@@ -3835,45 +3906,50 @@ class InteractiveControlManager:
                               bool(session_public))
             for spec in PARAMETERS
         ]
-        ac_power_regulation = [
-            _public_ac_regulation(
-                spec, ac_records.get(spec["key"]),
-                proposed_values.get(spec["key"]), bool(session_public),
-                ari_ac_records.get(spec["key"]),
-                labor_ac_records.get(spec["key"]),
-                ari_evidence, labor_evidence, limits)
-            for spec in AC_REGULATION_SETTINGS
-        ]
-        command_readiness = _command_readiness(
-            restrictions, session, records, ac_records)
-        # Firmware-aware interpretation metadata is additive only; raw values
-        # and existing command gates are unchanged.
-        firmware_semantics = firmware_semantics_summary(device)
-        for entry in ac_power_regulation:
-            address = entry.get("address")
-            if address is None:
-                continue
-            entry["firmware_interpretation"] = {
-                "selected_device": interpret_register(
-                    device_firmware, device_protocol, address,
-                    entry.get("actual_raw_words")),
-                "ari": interpret_register(
-                    "V120005", "01.36", address,
-                    entry.get("ari_actual_raw_words")),
-                "labor": interpret_register(
-                    "V112351", "01.08", address,
-                    entry.get("labor_actual_raw_words")),
-            }
-            if entry.get("key") == "feed_in_limitation_mode":
-                entry["mode_interpretations"] = {
-                    "ari": feed_in_mode_interpretation(
-                        entry.get("ari_actual_physical_value") or 0),
-                    "labor": feed_in_mode_interpretation(
-                        entry.get("labor_actual_physical_value") or 0),
+        ac_power_regulation = []
+        command_readiness = []
+        firmware_semantics = {}
+        inventory = {}
+        if not summary:
+            ac_power_regulation = [
+                _public_ac_regulation(
+                    spec, ac_records.get(spec["key"]),
+                    proposed_values.get(spec["key"]), bool(session_public),
+                    ari_ac_records.get(spec["key"]),
+                    labor_ac_records.get(spec["key"]),
+                    ari_evidence, labor_evidence, limits)
+                for spec in AC_REGULATION_SETTINGS
+            ]
+            command_readiness = _command_readiness(
+                restrictions, session, records, ac_records)
+            # Firmware-aware interpretation metadata is additive only; raw
+            # values and existing command gates are unchanged.
+            firmware_semantics = firmware_semantics_summary(device)
+            for entry in ac_power_regulation:
+                address = entry.get("address")
+                if address is None:
+                    continue
+                entry["firmware_interpretation"] = {
+                    "selected_device": interpret_register(
+                        device_firmware, device_protocol, address,
+                        entry.get("actual_raw_words")),
+                    "ari": interpret_register(
+                        "V120005", "01.36", address,
+                        entry.get("ari_actual_raw_words")),
+                    "labor": interpret_register(
+                        "V112351", "01.08", address,
+                        entry.get("labor_actual_raw_words")),
                 }
-        inventory = control_function_inventory(
-            device=device, capabilities=capabilities,
-            firmware_semantics=firmware_semantics)
+                if entry.get("key") == "feed_in_limitation_mode":
+                    entry["mode_interpretations"] = {
+                        "ari": feed_in_mode_interpretation(
+                            entry.get("ari_actual_physical_value") or 0),
+                        "labor": feed_in_mode_interpretation(
+                            entry.get("labor_actual_physical_value") or 0),
+                    }
+            inventory = control_function_inventory(
+                device=device, capabilities=capabilities,
+                firmware_semantics=firmware_semantics)
         summary_metrics = _fresh_live_metrics(live)
         for key in ("battery_voltage_v", "battery_current_a",
                     "pv1_power_w", "pv2_power_w", "load_power_w",
@@ -3970,7 +4046,7 @@ class InteractiveControlManager:
                              "available", False)),
                 })
                 authorized_commands.append(entry)
-        return {
+        state_payload = {
             "contract": INTERACTIVE_CONTRACT,
             "research_only": True,
             "passive_charging_windows": {
@@ -4139,6 +4215,9 @@ class InteractiveControlManager:
                 "an independent electrical shutdown.",
             ],
         }
+        if summary:
+            state_payload = _control_state_summary(state_payload, live_summary)
+        return state_payload
 
     def _restoration_differences(self, session: Mapping[str, Any]) -> dict[str, Any]:
         original = session.get("original") or {}
@@ -6179,7 +6258,8 @@ class InteractiveControlManager:
                                  auth_error_info: Mapping[str, Any] | None = None,
                                  actual_physical_mode: int | None = None,
                                  capabilities: Mapping[str, Any] | None = None,
-                                 recent_events: Sequence[Mapping[str, Any]] | None = None
+                                 recent_events: Sequence[Mapping[str, Any]] | None = None,
+                                 include_static: bool = True
                                  ) -> dict[str, Any]:
         if capabilities is None:
             capabilities = self._capabilities_for(
@@ -6408,7 +6488,7 @@ class InteractiveControlManager:
             budget=command_budget, permission=command_permission,
             restoration=restoration, latest_command=latest_command,
             guard=guard)
-        return {
+        payload = {
             "contract": "manual_research_control_v1",
             "ems_guard": guard,
             "device_id": device.id,
@@ -6424,10 +6504,6 @@ class InteractiveControlManager:
             "operator_status": operator_status,
             "restoration_renewal_available": renewal_available,
             "restoration_renewal_reason": renewal_reason,
-            "authorization_setup": self._authorization_setup_status(
-                device, authorization=authorization,
-                capabilities=capabilities),
-            "control_capabilities": capabilities,
             "continuous_acquisition": {
                 "available": control is not None,
                 "active": bool(hold and hold.get("active")),
@@ -6541,6 +6617,12 @@ class InteractiveControlManager:
             },
             "restoration": restoration,
         }
+        if include_static:
+            payload["authorization_setup"] = self._authorization_setup_status(
+                device, authorization=authorization,
+                capabilities=capabilities)
+            payload["control_capabilities"] = capabilities
+        return payload
 
     def _session_public(self, session: Mapping[str, Any]) -> dict[str, Any]:
         return {

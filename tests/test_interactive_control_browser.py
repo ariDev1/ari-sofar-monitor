@@ -2284,7 +2284,9 @@ def test_operating_mode_panel_stays_passive_when_evidence_temporarily_missing(
                 route.fulfill(response=response, json=payload)
 
             page.route(
-                "**/api/v1/ems/devices/inverter_home/control",
+                __import__("re").compile(
+                    r".*/api/v1/ems/devices/inverter_home/control"
+                    r"(\?.*)?$"),
                 mutate_control)
             try:
                 _open_control_workspace(page, service)

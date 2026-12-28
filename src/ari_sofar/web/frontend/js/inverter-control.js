@@ -11,6 +11,8 @@ import {
   emsControllerAction,
 } from "./api.js";
 import {baselineForField, getBaselineState} from "./baseline.js";
+import {createRefreshScheduler} from "./refresh-scheduler.js";
+import {interactiveControlSummary, clearConditionalCache} from "./api.js";
 import {ELECTRICAL_CLASSES, electricalPresentation, applyElectricalValue}
   from "./color-semantics.js";
 import {
@@ -19,6 +21,7 @@ import {
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 const REFRESH_MS = 5000;
+let refreshScheduler = null;
 const MAX_SAMPLES = 240;
 const PASSIVE_REQUIRED_MESSAGE = "Requires verified Passive mode.";
 const POLICY_STRICT = "battery_charging_no_additional_grid_import";
@@ -173,7 +176,13 @@ const state = {
   controlDeviceId: null,
   error: false,
   localBusy: false,
-  get busy() { return this.localBusy || Boolean(activeProgress()) || this.emsWorkflowBusy; },
+  reconciling: false,
+  fullLoaded: false,
+  forceFullRefresh: false,
+  get busy() {
+    return this.reconciling || this.localBusy ||
+      Boolean(activeProgress()) || this.emsWorkflowBusy;
+  },
   set busy(value) { this.localBusy = value; },
   emsWorkflowBusy: false,
   message: "",
@@ -1999,6 +2008,14 @@ function mountSkeleton() {
     authModal, emsTransferModal);
   host.append(shell);
 
+  advanced.addEventListener("toggle", () => {
+    // Advanced evidence tables are lazily refreshed at full fidelity when
+    // opened instead of being carried in every compact summary poll.
+    if (advanced.open && state.active) {
+      state.forceFullRefresh = true;
+      refreshScheduler?.trigger({force: true}).catch(() => {});
+    }
+  });
   state.elements = {
     statusBand, statusBadge, statusText, verifiedMode, peakWarning,
     emsWorkflow, emsWorkflowText, emsTakeover, emsReturn,
@@ -2264,9 +2281,14 @@ function mountSkeleton() {
 }
 
 function resetWorkspaceForDevice(deviceId) {
+  refreshScheduler?.abort();
   if (state.controller) state.controller.abort();
   state.controller = null;
   state.inFlight = false;
+  state.fullLoaded = false;
+  state.forceFullRefresh = false;
+  state.reconciling = false;
+  clearConditionalCache("/api/v1/ems/devices/");
   if (state.timers.measurement !== null) {
     clearTimeout(state.timers.measurement);
     state.timers.measurement = null;
@@ -2334,6 +2356,8 @@ function applyControlResult(result, {deviceId = state.deviceId,
   if (localOperations.has(state.deviceId)) state.controller?.abort();
   state.control = payload;
   state.controlDeviceId = deviceId;
+  state.fullLoaded = true;
+  state.forceFullRefresh = true;
   state.error = false;
   notifyControlState(payload);
   return true;
@@ -4328,7 +4352,8 @@ function renderPendingChanges(payload, manual, session, pending) {
   e.pendingSteps.hidden = !stepText;
   let reason = "";
   const handoverReason = emsHandoverReason(manual);
-  if (!allowed) reason = payload.control_forbidden_reason || "Control is unavailable for this device.";
+  if (state.reconciling) reason = "Reconciling fresh control state before enabling changes…";
+  else if (!allowed) reason = payload.control_forbidden_reason || "Control is unavailable for this device.";
   else if (handoverReason) reason = `${handoverReason} Take over manual control first.`;
   else if (!session) reason = "Start an authorization session to apply changes.";
   else if (!authorized) reason = "Physical authorization missing, expired or not bound to this session.";
@@ -6144,36 +6169,81 @@ function receiveProgress({detail: event}) {
   queueRender();
 }
 
-async function refresh() {
-  if (!state.active || !state.deviceId || state.inFlight) return;
+function mergeControlSummary(previous, summary) {
+  if (!previous || previous.device_id !== summary.device_id ||
+      !previous.manual_research || !summary.manual_research) {
+    return summary;
+  }
+  const merged = {...previous, ...summary};
+  merged.manual_research = {
+    ...previous.manual_research,
+    ...summary.manual_research,
+  };
+  // Summary omits static detail tables; retain the last full values only for
+  // those display-only sections. Dynamic safety evidence and live telemetry
+  // always come from the fresh summary response.
+  for (const key of summary.summary_omitted_keys || []) {
+    if (key in previous && !(key in summary)) merged[key] = previous[key];
+  }
+  return merged;
+}
+
+async function refresh({signal = undefined, forceFull = false} = {}) {
+  if (!state.active || !state.deviceId || state.inFlight) return false;
   const generation = state.generation;
   const deviceId = state.deviceId;
   state.inFlight = true;
-  const controller = new AbortController();
-  state.controller = controller;
+  const ownController = signal ? null : new AbortController();
+  const activeSignal = signal || ownController.signal;
+  if (ownController) state.controller = ownController;
   try {
-    const data = await interactiveControlState(deviceId, controller.signal);
-    if (controller.signal.aborted || generation !== state.generation ||
-        deviceId !== state.deviceId || !state.active) return;
-    if (!data || data.contract !== "interactive_physical_control_v1" ||
-        data.device_id !== deviceId || !Array.isArray(data.parameters)) {
-      throw new Error("Invalid or mismatched interactive control response");
+    const full = Boolean(
+      forceFull || state.forceFullRefresh || !state.fullLoaded);
+    let data;
+    if (full) {
+      data = await interactiveControlState(deviceId, activeSignal);
+      if (activeSignal.aborted || generation !== state.generation ||
+          deviceId !== state.deviceId || !state.active) return false;
+      if (!data || data.contract !== "interactive_physical_control_v1" ||
+          data.device_id !== deviceId || !Array.isArray(data.parameters)) {
+        throw new Error("Invalid or mismatched interactive control response");
+      }
+      state.forceFullRefresh = false;
+      state.fullLoaded = true;
+    } else {
+      const result = await interactiveControlSummary(
+        deviceId, activeSignal, {force: false});
+      if (activeSignal.aborted || generation !== state.generation ||
+          deviceId !== state.deviceId || !state.active) return false;
+      const summary = result?.data;
+      if (!summary || summary.summary !== true ||
+          summary.contract !== "interactive_physical_control_v1" ||
+          summary.device_id !== deviceId || !summary.manual_research) {
+        state.forceFullRefresh = true;
+        throw new Error("Invalid or mismatched interactive control summary");
+      }
+      data = mergeControlSummary(currentPayload(), summary);
     }
     state.control = data;
     state.controlDeviceId = deviceId;
     state.error = false;
+    if (state.reconciling) state.reconciling = false;
     notifyControlState(data);
     updateTimer();
     queueRender();
+    return true;
   } catch (error) {
     if (error?.name === "AbortError" || generation !== state.generation ||
-        deviceId !== state.deviceId) return;
+        deviceId !== state.deviceId) return false;
     state.error = true;
     queueRender();
+    return false;
   } finally {
-    if (state.controller === controller) {
+    if (state.controller === ownController) {
       state.inFlight = false;
       state.controller = null;
+    } else if (!ownController) {
+      state.inFlight = false;
     }
   }
 }
@@ -7586,13 +7656,41 @@ if (typeof window !== "undefined") {
     const detail = event?.detail || {};
     if (!state.active || !detail.deviceId || detail.deviceId !== state.deviceId) return;
     state.message = "Advisory values transferred into session proposed values — review and apply remain explicit manual actions (no transmission occurred).";
-    refresh();
+    state.forceFullRefresh = true;
+    refreshScheduler?.trigger({force: true}).catch(() => {});
   });
   window.addEventListener("ari:ems-transfer-open", () => {
     const panel = document.getElementById("inverter-control-panel");
     if (panel?.hidden) document.getElementById("control-open")?.click();
     window.setTimeout(() => openEmsTransfer().catch(console.error), 160);
   });
+}
+
+function ensureRefreshScheduler() {
+  if (refreshScheduler) return refreshScheduler;
+  refreshScheduler = createRefreshScheduler({
+    intervalMs: REFRESH_MS,
+    refresh: ({signal, force}) => refresh({signal, forceFull: force}),
+    shouldRun: () => state.active && !activeProgress(),
+    onHidden: () => {
+      if (state.controller) {
+        state.controller.abort();
+        state.controller = null;
+      }
+      state.inFlight = false;
+    },
+    onVisibleStart: () => {
+      state.reconciling = true;
+      state.forceFullRefresh = true;
+      render();
+    },
+    onVisibleDone: () => {
+      if (!state.reconciling) return;
+      state.reconciling = false;
+      render();
+    },
+  });
+  return refreshScheduler;
 }
 
 export async function loadControlWorkspace(deviceId) {
@@ -7607,30 +7705,25 @@ export async function loadControlWorkspace(deviceId) {
   updateTimer();
   loadResponseWorkspace(deviceId).catch(console.error);
   if (changed) state.generation++;
-  if (state.timers.refresh === null) {
-    state.timers.refresh = setInterval(() => {
-      if (state.active && !state.inFlight && !activeProgress()) refresh();
-    }, REFRESH_MS);
-  }
-  if (changed) {
+  const scheduler = ensureRefreshScheduler();
+  scheduler.start();
+  if (changed || !state.fullLoaded) {
     render();
-    await refresh();
+    await refresh({forceFull: true});
   } else {
     render();
-    refresh();
+    scheduler.trigger({force: true}).catch(() => {});
   }
 }
 
 export function pauseControlWorkspace() {
-  if (!state.active && state.timers.refresh === null && state.controller === null) return;
+  if (!state.active && refreshScheduler === null && state.controller === null) return;
   state.active = false;
   state.busy = false;
+  state.reconciling = false;
   pauseResponseWorkspace();
   updateTimer();
-  if (state.timers.refresh !== null) {
-    clearInterval(state.timers.refresh);
-    state.timers.refresh = null;
-  }
+  refreshScheduler?.stop();
   if (state.timers.measurement !== null) {
     clearTimeout(state.timers.measurement);
     state.timers.measurement = null;

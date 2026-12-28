@@ -3,6 +3,7 @@
 // physical inverter request and never deletes stored evidence.
 import {systemLog, systemLogExport, systemLogHealth, storageOverview, registry} from "./api.js";
 import {isFocusMode, onFocusChange} from "./workspace.js";
+import {backoffDelayMs} from "./refresh-scheduler.js";
 
 const STORAGE_KEY = "ari-sofar.system-log.v1";
 const PAGE_SIZE = 250;
@@ -55,6 +56,7 @@ const state = {
   hasOlder: false,
   socket: null,
   reconnectTimer: null,
+  reconnectAttempt: 0,
   connected: false,
   loadSequence: 0,
   controller: null,
@@ -862,6 +864,7 @@ function connectStream() {
     if (state.socket !== socket) return;
     state.connected = true;
     state.reconnectPending = false;
+    state.reconnectAttempt = 0;
     const health = state.health ? healthWarning(state.health) : "";
     setStatus(`Live follow · backend recording active${health}`, "ok");
     updateSummary();
@@ -929,10 +932,14 @@ function connectStream() {
       return;
     }
     if (!state.reconnectTimer) {
+      const delay = backoffDelayMs(state.reconnectAttempt, {
+        baseMs: 1000, maxMs: 30000, jitter: 0.25,
+      });
+      state.reconnectAttempt = Math.min(6, state.reconnectAttempt + 1);
       state.reconnectTimer = setTimeout(() => {
         state.reconnectTimer = null;
         connectStream();
-      }, 2000);
+      }, delay);
     }
   };
   socket.onerror = () => {
@@ -1542,6 +1549,7 @@ function setupSystemLog() {
       return;
     }
     if (!state.open || isFocusMode()) return;
+    state.reconnectAttempt = 0;
     if (!state.socket && (state.reconnectPending || streamAllowed())) {
       state.reconnectPending = false;
       connectStream();

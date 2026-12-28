@@ -9,6 +9,7 @@ evidence is incomplete the result stays explicitly ``unproven`` or
 """
 from __future__ import annotations
 
+import json
 import math
 from typing import Any, Mapping
 
@@ -868,10 +869,12 @@ def control_applicability_notes(firmware: Any, protocol_version: Any,
     }
 
 
-def firmware_semantics_summary(device) -> dict[str, Any]:
-    firmware = getattr(device, "firmware", None)
-    protocol = getattr(device, "protocol_version", None)
-    fw, proto = firmware_key(firmware, protocol)
+_FIRMWARE_SUMMARY_CACHE: dict[tuple[str | None, str | None], dict[str, Any]] = {}
+_FIRMWARE_SUMMARY_CACHE_LIMIT = 16
+
+
+def _firmware_semantics_summary_uncached(
+        fw: str | None, proto: str | None) -> dict[str, Any]:
     measurements = measurement_validity_notes(fw, proto)
     controls = control_applicability_notes(fw, proto)
     register_interpretations = {}
@@ -893,6 +896,21 @@ def firmware_semantics_summary(device) -> dict[str, Any]:
             "docs/research/ari-labor-internal-power-regulation-dc-bus.md "
             "§9.9-§9.13; static findings do not prove runtime causality."),
     }
+
+
+def firmware_semantics_summary(device) -> dict[str, Any]:
+    firmware = getattr(device, "firmware", None)
+    protocol = getattr(device, "protocol_version", None)
+    fw, proto = firmware_key(firmware, protocol)
+    key = (fw, proto)
+    cached = _FIRMWARE_SUMMARY_CACHE.get(key)
+    if cached is not None:
+        return json.loads(json.dumps(cached))
+    result = _firmware_semantics_summary_uncached(fw, proto)
+    if len(_FIRMWARE_SUMMARY_CACHE) >= _FIRMWARE_SUMMARY_CACHE_LIMIT:
+        _FIRMWARE_SUMMARY_CACHE.pop(next(iter(_FIRMWARE_SUMMARY_CACHE)))
+    _FIRMWARE_SUMMARY_CACHE[key] = json.loads(json.dumps(result))
+    return result
 
 
 def attach_firmware_semantics(frame, device) -> Any:

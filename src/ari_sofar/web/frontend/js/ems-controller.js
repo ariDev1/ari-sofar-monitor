@@ -5,8 +5,10 @@ import {
   emsControllerStatus, emsControllerConfiguration,
   emsControllerSaveConfiguration, emsControllerAction,
 } from "./api.js";
+import {createRefreshScheduler} from "./refresh-scheduler.js";
 
 const REFRESH_MS = 5000;
+let refreshScheduler = null;
 const DEFAULT_BOUNDS = {
   gdes_w: {min: -500, max: 400},
   blo_w: {min: -200, max: 400},
@@ -23,6 +25,12 @@ const state = {
   dirty: false,
   busy: false,
   actionBusy: false,
+  reconciling: false,
+  statusInFlight: false,
+  statusSeq: 0,
+  statusController: null,
+  panelStatusSignature: null,
+  drafts: {},
   message: "",
   error: "",
   timer: null,
@@ -231,7 +239,7 @@ function openManualControlPanel() {
 async function runExecutionAction(action, label, {
   confirmText = "", openManual = false, payload = {},
 } = {}) {
-  if (state.actionBusy) return;
+  if (state.actionBusy || state.reconciling) return;
   const stale = controlsAreStale();
   if (stale && action !== "stop-restore") {
     state.error = "Authoritative status is stale; wait for a fresh status before using this control.";
@@ -345,7 +353,11 @@ function renderSummary() {
   let summary = "Checking…";
   let heading = "EMS Controller";
   let sub = "Loading controller state…";
-  if (state.online === true && controller && stalePublication) {
+  if (state.reconciling) {
+    summary = "Reconciling fresh status…";
+    heading = "EMS Controller · reconciling";
+    sub = "Fetching fresh authoritative status before enabling mutating controls; live acquisition and safety status continue.";
+  } else if (state.online === true && controller && stalePublication) {
     summary = `Status stale · last ${executionInfo.label}`;
     heading = `EMS Controller · stale evaluated state · last ${executionInfo.label}`;
     sub = `Last authoritative evaluation ${fmtTime(publication?.evaluated_at)} ` +
@@ -442,9 +454,11 @@ function renderEditor(container, {staleControls = false} = {}) {
   for (const [key, label, unit, fixed] of fieldDefs) {
     const wrapper = el("label", {className: "ems-config-field"});
     wrapper.append(el("span", {}, `${label}${unit ? ` (${unit})` : ""}`));
+    const draftValue = Object.prototype.hasOwnProperty.call(state.drafts, key)
+      ? state.drafts[key] : null;
     const input = el("input", {
       type: "number", step: "1", name: key,
-      value: desired[key] ?? "",
+      value: draftValue !== null ? draftValue : (desired[key] ?? ""),
       ...((fixed || staleControls) ? {disabled: "disabled"} : {}),
     });
     if (bounds[key]) {
@@ -456,6 +470,7 @@ function renderEditor(container, {staleControls = false} = {}) {
       input.addEventListener("input", () => {
         state.dirty = true;
         state.editing = true;
+        state.drafts[key] = input.value;
         state.message = "";
       });
     }
@@ -492,6 +507,7 @@ function renderEditor(container, {staleControls = false} = {}) {
   reset.addEventListener("click", () => {
     state.dirty = false;
     state.editing = false;
+    state.drafts = {};
     state.message = "";
     state.error = "";
     render();
@@ -558,6 +574,7 @@ async function saveConfiguration(inputs) {
     state.configuration = {configuration: result.configuration};
     state.dirty = false;
     state.editing = false;
+    state.drafts = {};
     const comparison = result.configuration.comparison_status || "updated";
     state.message = `Stored reference saved and verified · ${fmtTime(result.readback.read_back_at)} · ` +
       `${comparison}` +
@@ -615,7 +632,7 @@ function renderPanel() {
     !online && controller && (status.transient_timeout || status.persistent_timeout));
   const publication = publicationFor(controller);
   const publicationStale = Boolean(online && controller && !publicationIsFresh(controller));
-  const staleControls = Boolean(linkTimeout || publicationStale);
+  const staleControls = Boolean(linkTimeout || publicationStale || state.reconciling);
   if (state.online === false && status.configured === false) {
     host.append(el("div", {className: "ems-banner warning"},
       "EMS Controller proxy is not configured for this Viewer."));
@@ -1229,20 +1246,54 @@ function renderPanel() {
   renderEvents(host);
 }
 
-async function refreshStatus() {
+function panelStatusSignature() {
+  const status = state.status || {};
+  const controller = status.controller || {};
+  const execution = controller.execution || {};
+  const publication = publicationFor(controller) || {};
+  return JSON.stringify({
+    online: state.online,
+    error: state.error,
+    transient: status.transient_timeout,
+    persistent: status.persistent_timeout,
+    overall: controller.overall_status,
+    state: execution.state,
+    confirmed: execution.regulation_confirmed,
+    actions: execution.actions,
+    ownership: execution.ownership,
+    blockers: execution.optional_operation_readiness?.blockers,
+    events: (state.events || []).slice(0, 5).map(event =>
+      event.sequence ?? event.event_id ?? event.type ?? ""),
+    fresh: publicationIsFresh(controller),
+    reconciling: state.reconciling,
+  });
+}
+
+async function refreshStatus({signal = undefined, force = false} = {}) {
+  if (state.statusInFlight && !force) return false;
+  if (force && state.statusController) state.statusController.abort();
+  const seq = ++state.statusSeq;
+  const controller = signal ? null : new AbortController();
+  const activeSignal = signal || controller.signal;
+  if (controller) state.statusController = controller;
+  state.statusInFlight = true;
+  let succeeded = false;
   try {
-    const result = await emsControllerStatus(undefined, 50);
+    const result = await emsControllerStatus(activeSignal, 50);
+    if (seq !== state.statusSeq || activeSignal.aborted) return false;
     state.status = result;
     state.online = Boolean(result.online);
     state.events = result.events || [];
     const linkTimeout = Boolean(result.transient_timeout || result.persistent_timeout);
-    if (result.online) {
+    if (result.online && !state.dirty && state.open) {
       try {
-        const config = await emsControllerConfiguration();
+        const config = await emsControllerConfiguration(activeSignal);
+        if (seq !== state.statusSeq || activeSignal.aborted) return false;
         if (config.online && config.configuration) {
           state.configuration = {configuration: config.configuration};
         }
       } catch (error) {
+        if (error?.name === "AbortError") return false;
         // Status remains usable; configuration read errors are shown below.
       }
     }
@@ -1250,14 +1301,45 @@ async function refreshStatus() {
       ? `${result.error.category || "error"}: ${result.error.message}`
       : (state.error && state.online ? "" : (linkTimeout ? "" : state.error));
     if (result.online && !state.error) state.error = "";
+    state.reconciling = false;
+    succeeded = true;
   } catch (error) {
+    if (error?.name === "AbortError" || seq !== state.statusSeq) return false;
     state.online = false;
     state.status = {configured: true, online: false,
       error: {category: "viewer_proxy_error", message: error.message}};
     state.error = `Viewer proxy error: ${error.message}`;
+  } finally {
+    if (state.statusController === controller) state.statusController = null;
+    if (seq === state.statusSeq) state.statusInFlight = false;
   }
   state.loaded = true;
-  render();
+  renderSummary();
+  if (state.open) {
+    const signature = panelStatusSignature();
+    if (!state.dirty || signature !== state.panelStatusSignature) {
+      const active = document.activeElement;
+      const activeName = active?.getAttribute?.("name") || null;
+      const selectionStart = typeof active?.selectionStart === "number"
+        ? active.selectionStart : null;
+      const selectionEnd = typeof active?.selectionEnd === "number"
+        ? active.selectionEnd : null;
+      state.panelStatusSignature = signature;
+      renderPanel();
+      if (activeName) {
+        const replacement = state.elements.body?.querySelector(
+          `input[name="${activeName}"]`);
+        if (replacement) {
+          replacement.focus();
+          if (selectionStart !== null && typeof replacement.setSelectionRange === "function") {
+            try { replacement.setSelectionRange(selectionStart, selectionEnd); }
+            catch (_error) { /* input type may not support selection */ }
+          }
+        }
+      }
+    }
+  }
+  return succeeded;
 }
 
 function render() {
@@ -1265,13 +1347,19 @@ function render() {
   if (state.open) renderPanel();
 }
 
-function refreshLoop() {
-  if (state.timer !== null) return;
-  state.timer = window.setInterval(() => {
-    if (document.visibilityState === "hidden") return;
-    if (!state.open || state.busy || state.actionBusy || state.dirty) return;
-    refreshStatus();
-  }, REFRESH_MS);
+function ensureRefreshScheduler() {
+  if (refreshScheduler) return refreshScheduler;
+  refreshScheduler = createRefreshScheduler({
+    intervalMs: REFRESH_MS,
+    refresh: ({signal}) => refreshStatus({signal}),
+    shouldRun: () => state.open && !state.busy && !state.actionBusy,
+    onVisibleStart: () => {
+      state.reconciling = true;
+      renderSummary();
+      if (state.open) renderPanel();
+    },
+  });
+  return refreshScheduler;
 }
 
 export function setupEmsController() {
@@ -1287,17 +1375,25 @@ export function setupEmsController() {
     openButton.setAttribute("aria-expanded", String(state.open));
     if (state.open) {
       if (!state.loaded) render();
-      refreshStatus();
-      refreshLoop();
+      const scheduler = ensureRefreshScheduler();
+      scheduler.start();
+      scheduler.trigger({force: true}).catch(() => {});
+    } else {
+      refreshScheduler?.stop();
     }
   });
   closeButton?.addEventListener("click", () => {
     state.open = false;
     panel.hidden = true;
     openButton.setAttribute("aria-expanded", "false");
+    refreshScheduler?.stop();
   });
   window.addEventListener("ari:ems-controller-updated", () => {
-    if (state.open) refreshStatus();
+    if (state.open) {
+      const scheduler = ensureRefreshScheduler();
+      scheduler.start();
+      scheduler.trigger({force: true}).catch(() => {});
+    }
   });
   render();
   // One bounded status fetch populates the header summary without changing

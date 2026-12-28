@@ -16,6 +16,7 @@ import {setupInverterControl} from "./inverter-control.js";
 import {setupEmsController} from "./ems-controller.js";
 import {setupSystemLog} from "./system-log.js";
 import {setupControlExtensions} from "./control-extensions.js";
+import {onVisibilityChange, pageHidden} from "./refresh-scheduler.js";
 const text = (id, value) => { document.getElementById(id).textContent = value ?? "—"; };
 const devices = new Map();
 const SOCKET_STALL_MS = 5000;
@@ -636,8 +637,8 @@ async function init() {
     }));
   if (initialDevice) await select(initialDevice);
   connect();
-  document.addEventListener("visibilitychange", () => {
-    if (document.visibilityState === "hidden") {
+  onVisibilityChange(hidden => {
+    if (hidden) {
       abortActiveRefresh();
       return;
     }
@@ -668,7 +669,7 @@ async function init() {
     }
   });
   refreshTimer = setInterval(() => {
-    if (document.visibilityState === "hidden") return;
+    if (pageHidden()) return;
     (async () => {
       if (Date.now() - lastRegistryRefresh >= 30000) await refreshRegistry();
       // WebSocket cycle events drive live refresh. The fallback watchdog is
