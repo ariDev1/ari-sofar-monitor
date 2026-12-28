@@ -149,7 +149,8 @@ class FakeLifecycle(Lifecycle):
                 "invalid_devices": [],
             }
         if path == "/api/v1/devices/inverter_test/acquisition":
-            return {"requested": True, "actual": "online"}
+            return {"requested": True, "actual": "online",
+                    "updated_at": datetime.now(timezone.utc).isoformat()}
         if path.endswith("/control"):
             if self.control_payload is not None:
                 return self.control_payload

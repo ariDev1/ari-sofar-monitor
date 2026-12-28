@@ -290,3 +290,27 @@ def test_check_db_and_backup_restore_cli(tmp_path, capsys):
     assert main(["--config", str(config), "backup", "--output",
                  str(backup)]) == 2
     assert "refusing to overwrite" in capsys.readouterr().err
+
+
+def test_backup_restore_and_compaction_reject_source_sidecar_destinations(
+        tmp_path):
+    from ari_sofar.backup import compact_database
+    source = tmp_path / "source.sqlite"
+    connection = sqlite3.connect(source)
+    connection.execute("PRAGMA journal_mode=WAL")
+    connection.execute("CREATE TABLE synthetic(x INTEGER)")
+    connection.execute("INSERT INTO synthetic VALUES (1)")
+    connection.commit()
+    connection.close()
+    for suffix in ("-wal", "-shm", "-journal"):
+        destination = Path(str(source) + suffix)
+        with pytest.raises(BackupError, match="sidecar"):
+            create_backup(source, destination, minimum_reserve_bytes=0,
+                          reserve_bytes=0, reserve_fraction=0)
+        with pytest.raises(BackupError, match="sidecar"):
+            restore_backup(source, destination, minimum_reserve_bytes=0,
+                           reserve_bytes=0, reserve_fraction=0)
+        with pytest.raises(BackupError, match="sidecar"):
+            compact_database(source, destination, minimum_reserve_bytes=0,
+                             reserve_bytes=0, reserve_fraction=0)
+        assert not destination.exists()

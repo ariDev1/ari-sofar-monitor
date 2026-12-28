@@ -12,6 +12,7 @@ import fcntl
 import hashlib
 import os
 from pathlib import Path
+import stat
 import tempfile
 import threading
 import time
@@ -39,7 +40,8 @@ def migration_ownership(database_path, *, timeout: float | None = None):
             f"Timed out waiting for local database migration ownership for "
             f"{canonical} after {timeout:g} s; another local process/thread is "
             "initializing or migrating the schema. No schema change was made.")
-    lock_dir = Path(tempfile.gettempdir()) / "ari-sofar-monitor-migration-locks"
+    lock_dir = Path(tempfile.gettempdir()) / (
+        f"ari-sofar-monitor-migration-locks-{os.getuid()}")
     lock_path = lock_dir / (
         hashlib.sha256(canonical.encode("utf-8")).hexdigest() + ".lock")
     fd = None
@@ -47,7 +49,24 @@ def migration_ownership(database_path, *, timeout: float | None = None):
     try:
         try:
             lock_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-            fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+            dir_info = lock_dir.lstat()
+            if (not stat.S_ISDIR(dir_info.st_mode) or
+                    stat.S_ISLNK(dir_info.st_mode) or
+                    dir_info.st_uid != os.getuid() or
+                    stat.S_IMODE(dir_info.st_mode) & 0o077):
+                raise MigrationLockError(
+                    f"Migration lock directory {lock_dir} is not a private "
+                    "owner-only directory")
+            flags = (os.O_CREAT | os.O_RDWR | getattr(os, "O_CLOEXEC", 0) |
+                     getattr(os, "O_NOFOLLOW", 0))
+            fd = os.open(lock_path, flags, 0o600)
+            file_info = os.fstat(fd)
+            if not stat.S_ISREG(file_info.st_mode) or \
+                    file_info.st_uid != os.getuid():
+                raise MigrationLockError(
+                    f"Migration lock {lock_path} is not an owner regular file")
+        except MigrationLockError:
+            raise
         except OSError as exc:
             raise MigrationLockError(
                 f"Unable to create local migration ownership lock for {canonical}: "

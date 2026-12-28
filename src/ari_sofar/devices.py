@@ -9,6 +9,7 @@ from pathlib import Path
 import math
 import os
 import re
+import stat
 import tempfile
 import tomllib
 
@@ -591,6 +592,9 @@ def _toml_retention_value(hours: int | None) -> str:
 def update_retention_setting(path: str | Path, hours: int | None) -> None:
     hours = parse_retention_hours(hours)
     path = Path(path)
+    if path.is_symlink():
+        raise ValueError(
+            "Refusing to modify symlinked configuration; update the target directly")
     original = path.read_text(encoding="utf-8")
     before = tomllib.loads(original)
     lines = original.splitlines(keepends=True)
@@ -614,7 +618,7 @@ def update_retention_setting(path: str | Path, hours: int | None) -> None:
     for key in set(before) | set(after):
         if key not in ("retention_hours",) and before.get(key) != after.get(key):
             raise ValueError("Refusing to change unrelated configuration while saving retention")
-    mode = path.stat().st_mode if path.exists() else 0o600
+    mode = (stat.S_IMODE(path.stat().st_mode) if path.exists() else 0o600)
     handle = tempfile.NamedTemporaryFile("w", encoding="utf-8", delete=False,
                                          dir=path.parent, prefix=f".{path.name}.",
                                          suffix=".tmp")
@@ -651,8 +655,12 @@ def validate_service_table(service) -> dict:
     unknown = sorted(set(service) - SERVICE_CONFIG_KEYS)
     if unknown:
         raise ValueError("[service] unsupported field(s): " + ", ".join(unknown))
+    def _no_control(value: str, name: str) -> None:
+        if any(ch in value for ch in ("\n", "\r", "\0")):
+            raise ValueError(f"{name} must not contain control characters")
     if "host" in service:
         _nonempty_string(service["host"], "service.host")
+        _no_control(service["host"], "service.host")
     if "port" in service:
         value = service["port"]
         if isinstance(value, bool) or not isinstance(value, int) or \
@@ -663,10 +671,12 @@ def validate_service_table(service) -> dict:
     for key in ("ems_config", "branch"):
         if key in service:
             _nonempty_string(service[key], f"service.{key}")
+            _no_control(service[key], f"service.{key}")
     if "tunnel_unit" in service:
         value = service["tunnel_unit"]
         if not isinstance(value, str) or not value.strip():
             raise ValueError("service.tunnel_unit must be a non-empty string")
+        _no_control(value, "service.tunnel_unit")
         value = value.strip()
         if not value.endswith(".service") or "/" in value or "\\" in value:
             raise ValueError(

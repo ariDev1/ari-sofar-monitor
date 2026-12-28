@@ -951,7 +951,8 @@ def test_dep07_08_tunnel_ordering_hardening_readiness_linger_and_drift(
 
     def acquisition_http(options, path, *, timeout=2.0):
         if path == "/api/v1/devices/inverter_test/acquisition":
-            return {"requested": True, "actual": current_actual[0]}
+            return {"requested": True, "actual": current_actual[0],
+                    "updated_at": datetime.now(timezone.utc).isoformat()}
         return original_http(options, path, timeout=timeout)
 
     current_actual = ["online"]
@@ -1400,3 +1401,66 @@ def test_dep10_compatibility_matrix_clients_and_mixed_exceptions(
                  "config_examples"):
         assert name in status["compatibility"]["components"]
     assert status["compatibility"]["approved_mixed_revision_exceptions"]
+
+
+def test_audit_rollback_survives_restart_and_snapshot_tamper_fails_closed(
+        tmp_path, monkeypatch):
+    work, remote, lifecycle, _state = _prepare_workstation(tmp_path, monkeypatch)
+    lifecycle.start()
+    _push_change(remote, tmp_path, version="1.1.0",
+                 frontend_marker="frontend-audit-v2")
+    lifecycle.update(branch=BRANCH)
+    rolled = lifecycle.update(rollback=True)
+    rolled_id = rolled["deployment_id"]
+    active = lifecycle._load_active()
+    assert active.get("rollback_pin", {}).get("deployment_id") == rolled_id
+    restarted = lifecycle.restart()
+    assert restarted["deployment"]["deployment_id"] == rolled_id
+    assert lifecycle._load_active()["current"]["deployment_id"] == rolled_id
+
+    snapshot = Path(restarted["deployment"]["deployment_dir"])
+    target = snapshot / "src/ari_sofar/__init__.py"
+    target.write_text("__version__ = 'tampered'\n", encoding="utf-8")
+    with pytest.raises(LifecycleError, match="fingerprint"):
+        lifecycle._validate_active_deployment(
+            lifecycle._load_active()["current"])
+    env = {
+        "HOME": lifecycle.env["HOME"],
+        "PATH": os.environ.get("PATH", ""),
+    }
+    result = subprocess.run(
+        [str(lifecycle.python_bin), str(lifecycle.launcher_path),
+         "--config", str(work / "config.toml")],
+        env=env, capture_output=True, text=True, timeout=30, check=False)
+    assert result.returncode != 0
+    assert "fingerprint" in result.stderr
+
+
+def test_audit_readiness_fails_closed_when_settings_unavailable(
+        tmp_path, monkeypatch):
+    work, _remote, lifecycle, _state = _prepare_workstation(tmp_path, monkeypatch)
+    options = lifecycle.service_options()
+    monkeypatch.setattr(
+        lifecycle, "_load_settings_safe", lambda: (None, "synthetic failure"))
+    with pytest.raises(LifecycleError, match="cannot load device settings"):
+        lifecycle._verify_acquisition(options)
+
+
+def test_audit_malformed_control_capture_does_not_crash_lifecycle_status(
+        tmp_path, monkeypatch):
+    work, _remote, lifecycle, _state = _prepare_workstation(tmp_path, monkeypatch)
+    captures = work / "control-recovery-snapshots"
+    captures.mkdir(exist_ok=True)
+    (captures / "bad.json").write_text("[]", encoding="utf-8")
+    state = lifecycle.assess_control_state(
+        lifecycle.service_options(), running_instance={"running": False})
+    assert state["unresolved_restorations"]
+    assert any("invalid recovery capture" in item.get("reason", "")
+               for item in state["unresolved_restorations"])
+
+
+def test_tunnel_ssh_option_audit_uses_first_openssh_value():
+    options = Lifecycle._unit_ssh_options(
+        "/usr/bin/ssh -o StrictHostKeyChecking=no "
+        "-o StrictHostKeyChecking=yes host")
+    assert options["StrictHostKeyChecking"] == "no"

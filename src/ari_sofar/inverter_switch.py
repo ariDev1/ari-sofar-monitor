@@ -31,6 +31,7 @@ from .devices import expand_portable_path, resolve_config_path
 DEFAULT_MANIFEST = "~/.config/ari-sofar-monitor/inverter-switch.json"
 DEVICE_HEADER = "[[devices]]"
 INTERFACE_HEADER = "[[devices.interfaces]]"
+DEVICE_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 
 
 class SwitchError(RuntimeError):
@@ -95,7 +96,8 @@ def load_manifest(path: str | Path) -> dict[str, SiteSpec]:
                         "owner_python"):
                 if any(ch in fields[key] for ch in ("\n", "\r", "\0")):
                     raise ValueError(f"invalid {key}")
-            if not re.fullmatch(r"[A-Za-z0-9_.@:-]+", fields["ssh_target"]):
+            if not re.fullmatch(r"[A-Za-z0-9_.@:-]+", fields["ssh_target"]) or \
+                    fields["ssh_target"].startswith("-"):
                 raise ValueError("invalid ssh_target")
         except (KeyError, TypeError, ValueError) as exc:
             raise SwitchError(f"Invalid site {name!r}: {exc}") from exc
@@ -126,6 +128,10 @@ def _device_snapshot_interface(row: dict, snapshot_port: int):
 
 def plan_switch(config_text: str, config_path: str | Path, *,
                 snapshot_port: int, target_id: str) -> DevicePlan:
+    if not isinstance(target_id, str) or not DEVICE_ID_PATTERN.fullmatch(target_id):
+        raise SwitchError(
+            "target device id must start with an ASCII letter or digit and "
+            "contain only letters, digits, '_' or '-' (max 64 chars)")
     try:
         data = tomllib.loads(config_text)
     except tomllib.TOMLDecodeError as exc:
@@ -330,6 +336,10 @@ def relocate_device_config(config_text: str, *, device_id: str,
     fields; only its shared_snapshot and remote_rtu interface blocks are copied
     from an existing profile at the target site.
     """
+    if not isinstance(device_id, str) or not DEVICE_ID_PATTERN.fullmatch(device_id):
+        raise SwitchError(
+            "device id must start with an ASCII letter or digit and contain "
+            "only letters, digits, '_' or '-' (max 64 chars)")
     try:
         data = tomllib.loads(config_text)
     except tomllib.TOMLDecodeError as exc:
@@ -393,6 +403,11 @@ def relocate_device_config(config_text: str, *, device_id: str,
                 template = template_snapshot
             elif interface.get("transport") == "remote_rtu":
                 template = template_remote
+                if template is None:
+                    raise SwitchError(
+                        f"Target site snapshot port {snapshot_port} has no "
+                        "remote_rtu template interface; refusing to leave "
+                        "stale source-site gateway endpoints")
             if template is None:
                 continue
             updated = dict(template)
@@ -438,7 +453,7 @@ def _ssh_command(site: SiteSpec, remote_script: str) -> list[str]:
     return [
         "ssh", "-i", ssh_key, "-o", "IdentitiesOnly=yes",
         "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
-        "-o", "ConnectTimeout=10", site.ssh_target,
+        "-o", "ConnectTimeout=10", "--", site.ssh_target,
         "bash", "-s",
     ]
 
@@ -487,17 +502,29 @@ cfg={_remote_shell_path(config)}
 service={shlex.quote(service)}
 py={shlex.quote(python)}
 test -f "$profile"
-tmp="${{cfg}}.next.$$"
-backup="${{cfg}}.bak-switch-$(date -u +%Y%m%dT%H%M%SZ)"
+tmp="$(mktemp "${{cfg}}.next.XXXXXX")"
+backup="${{cfg}}.bak-switch-$(date -u +%Y%m%dT%H%M%S)-$$"
 trap 'rm -f "$tmp"' EXIT
 install -m 600 "$profile" "$tmp"
 "$py" -m ari_sofar.local_acquisition.cli --config "$tmp" --check >/dev/null
 cp -p "$cfg" "$backup"
 chmod 600 "$backup"
+rollback_remote() {{
+  rc=$?
+  if [ "$rc" -ne 0 ]; then
+    cp -p "$backup" "$cfg"
+    chmod 600 "$cfg"
+    systemctl --user restart "$service" >/dev/null 2>&1 || true
+  fi
+  exit "$rc"
+}}
+trap rollback_remote EXIT
 mv "$tmp" "$cfg"
 chmod 600 "$cfg"
-trap - EXIT
-systemctl --user restart "$service"
+if ! systemctl --user restart "$service"; then
+  echo "owner profile restart failed; previous config restored" >&2
+  exit 1
+fi
 state=""
 for _ in $(seq 1 30); do
   state=$(systemctl --user is-active "$service" 2>/dev/null || true)
@@ -505,12 +532,10 @@ for _ in $(seq 1 30); do
   sleep 0.4
 done
 if [ "$state" != active ]; then
-  cp -p "$backup" "$cfg"
-  chmod 600 "$cfg"
-  systemctl --user restart "$service" >/dev/null 2>&1 || true
   echo "owner profile activation failed; previous config restored" >&2
   exit 1
 fi
+trap - EXIT
 printf '%s\\n' "$backup"
 """
     result = _run_ssh(site, script, timeout=60.0)
@@ -531,9 +556,15 @@ umask 077
 cfg={_remote_shell_path(site.owner_config)}
 backup={shlex.quote(backup_path)}
 service={shlex.quote(site.owner_service)}
+py={shlex.quote(site.owner_python)}
 test -f "$backup"
-cp -p "$backup" "$cfg"
+tmp="$(mktemp "${{cfg}}.restore.XXXXXX")"
+trap 'rm -f "$tmp"' EXIT
+install -m 600 "$backup" "$tmp"
+"$py" -m ari_sofar.local_acquisition.cli --config "$tmp" --check >/dev/null
+mv "$tmp" "$cfg"
 chmod 600 "$cfg"
+trap - EXIT
 systemctl --user restart "$service"
 """
     result = _run_ssh(site, script, timeout=60.0)
@@ -577,6 +608,45 @@ def _run_root_script(root: Path, name: str, args: list[str] | None = None,
     return subprocess.run(
         [str(script), *(args or [])], cwd=str(root), text=True,
         capture_output=True, timeout=timeout, check=False)
+
+
+def _viewer_running(root: Path) -> bool:
+    result = _run_root_script(
+        root, "status-sofar-monitor.sh", ["--json"], timeout=30.0)
+    if result.returncode != 0:
+        raise SwitchError(
+            "Cannot inspect Viewer running state before profile switch: "
+            + (result.stderr or result.stdout).strip())
+    try:
+        payload = json.loads(result.stdout)
+        running = (payload.get("application") or {}).get("running")
+    except (TypeError, ValueError, AttributeError) as exc:
+        raise SwitchError(
+            "Viewer status did not return valid JSON before profile switch") from exc
+    if not isinstance(running, bool):
+        raise SwitchError(
+            "Viewer status did not report a boolean application.running state")
+    return running
+
+
+def _start_remote_owner(site: SiteSpec) -> None:
+    service = shlex.quote(site.owner_service)
+    script = f"""set -euo pipefail
+systemctl --user start {service}
+state=""
+for _ in $(seq 1 30); do
+  state=$(systemctl --user is-active {service} 2>/dev/null || true)
+  if [ "$state" = active ]; then exit 0; fi
+  sleep 0.2
+done
+echo "owner service did not become active" >&2
+exit 1
+"""
+    result = _run_ssh(site, script, timeout=30.0)
+    if result.returncode != 0:
+        raise SwitchError(
+            f"Could not restart previous site owner on {site.name}: "
+            + (result.stderr or result.stdout).strip())
 
 
 def switch_profile(*, root: str | Path, config_path: str | Path,
@@ -650,14 +720,15 @@ def switch_profile(*, root: str | Path, config_path: str | Path,
     if dry_run:
         return summary
 
+    viewer_was_running = _viewer_running(root_path)
     viewer_stopped = False
-    stop_result = _run_root_script(root_path, "stop-sofar-monitor.sh")
-    if stop_result.returncode == 0:
+    if viewer_was_running:
+        stop_result = _run_root_script(root_path, "stop-sofar-monitor.sh")
+        if stop_result.returncode != 0:
+            raise SwitchError(
+                "Cannot safely stop Viewer before profile switch: "
+                + (stop_result.stderr or stop_result.stdout).strip())
         viewer_stopped = True
-    elif "stopped" not in (stop_result.stdout + stop_result.stderr).lower():
-        raise SwitchError(
-            "Cannot safely stop Viewer before profile switch: "
-            + (stop_result.stderr or stop_result.stdout).strip())
 
     source_owner_stopped = False
     if relocated_from is not None:
@@ -667,7 +738,7 @@ def switch_profile(*, root: str | Path, config_path: str | Path,
             timeout=30.0)
         if stop_source.returncode != 0:
             detail = (stop_source.stderr or stop_source.stdout).strip()
-            if viewer_stopped and not no_start:
+            if viewer_was_running and not no_start:
                 _run_root_script(root_path, "start-sofar-monitor.sh")
             raise SwitchError(
                 f"Cannot stop previous site owner on {relocated_from.name}: "
@@ -685,18 +756,39 @@ def switch_profile(*, root: str | Path, config_path: str | Path,
                 raise SwitchError(
                     "Viewer did not start after profile switch: "
                     + (start_result.stderr or start_result.stdout).strip())
-    except Exception:
+    except Exception as exc:
+        rollback_errors: list[str] = []
         if remote_backup is not None:
             try:
                 _restore_remote_profile(site, remote_backup)
-            except Exception:
-                pass
+            except Exception as restore_exc:
+                rollback_errors.append(
+                    f"target owner restore failed: {restore_exc}")
+        if source_owner_stopped and relocated_from is not None:
+            try:
+                _start_remote_owner(relocated_from)
+                source_owner_stopped = False
+            except Exception as restart_exc:
+                rollback_errors.append(str(restart_exc))
         try:
             _write_atomic(config_path, original_config)
-        except Exception:
-            pass
-        if viewer_stopped and not no_start and not source_owner_stopped:
-            _run_root_script(root_path, "start-sofar-monitor.sh")
+        except Exception as config_exc:
+            rollback_errors.append(
+                f"Viewer config restore failed: {config_exc}")
+        if viewer_was_running and not no_start:
+            try:
+                start_result = _run_root_script(
+                    root_path, "start-sofar-monitor.sh")
+                if start_result.returncode != 0:
+                    rollback_errors.append(
+                        "Viewer restart failed: " +
+                        (start_result.stderr or start_result.stdout).strip())
+            except Exception as start_exc:
+                rollback_errors.append(f"Viewer restart failed: {start_exc}")
+        if rollback_errors:
+            raise SwitchError(
+                f"{exc}; rollback incomplete: " + "; ".join(rollback_errors)
+            ) from exc
         raise
 
     summary["owner_backup"] = remote_backup

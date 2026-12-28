@@ -296,6 +296,22 @@ def _destination_conflicts(path: Path) -> list[Path]:
     # Kept intentionally conservative: even a leftover sidecar protects data.
 
 
+def _reject_source_sidecar_destination(source: Path, destination: Path,
+                                       operation: str) -> None:
+    reserved = {
+        source,
+        Path(str(source) + "-wal"),
+        Path(str(source) + "-shm"),
+        Path(str(source) + "-journal"),
+    }
+    resolved = destination.resolve(strict=False)
+    if any(resolved == candidate.resolve(strict=False)
+           for candidate in reserved):
+        raise BackupError(
+            f"{operation} destination collides with the source database or "
+            "one of its SQLite sidecar paths")
+
+
 def _wal_sidecars(path: Path) -> tuple[Path, Path]:
     return (Path(str(path) + "-wal"), Path(str(path) + "-shm"))
 
@@ -363,9 +379,17 @@ def _ro_connect(path: Path, timeout: float = 30.0) -> sqlite3.Connection:
         except ReadOnlySqliteUnavailable:
             if not _is_clean_closed_wal(path):
                 raise
+    wal, shm = _wal_sidecars(path)
+    if wal.exists() or shm.exists():
+        raise BackupError(
+            "Database changed while opening clean WAL snapshot; retry check")
     uri = path.resolve().as_uri() + "?mode=ro&immutable=1"
     connection = sqlite3.connect(uri, uri=True, timeout=timeout)
     connection.row_factory = sqlite3.Row
+    if wal.exists() or shm.exists():
+        connection.close()
+        raise BackupError(
+            "Database changed during immutable WAL read; refusing torn check")
     return connection
 
 
@@ -769,6 +793,7 @@ def create_backup(source: str | os.PathLike[str],
     destination_path = _destination_path(destination)
     if destination_path.resolve(strict=False) == source_path:
         raise BackupError("Source and destination must be different files")
+    _reject_source_sidecar_destination(source_path, destination_path, "Backup")
     # Refuse before creating any temp/destination/metadata file.
     _require_capacity(
         source_path, destination_path, operation="backup",
@@ -777,9 +802,10 @@ def create_backup(source: str | os.PathLike[str],
         reserve_fraction=reserve_fraction)
     metadata_path = Path(str(destination_path) + ".backup.json")
     temporary = _write_private_temp(destination_path)
-    metadata_temp = _write_private_temp(metadata_path)
+    metadata_temp = None
     destination_created = metadata_created = False
     try:
+        metadata_temp = _write_private_temp(metadata_path)
         _copy_snapshot(source_path, temporary)
         os.chmod(temporary, 0o600)
         verification = check_database(
@@ -822,6 +848,7 @@ def create_backup(source: str | os.PathLike[str],
                     "metadata_extra may not replace protected fields: "
                     + ", ".join(conflicts))
             metadata.update(metadata_extra)
+        metadata["elapsed_seconds"] = round(time.perf_counter() - started, 4)
         with metadata_temp.open("w", encoding="utf-8") as handle:
             json.dump(metadata, handle, indent=2, sort_keys=True)
             handle.write("\n")
@@ -834,7 +861,6 @@ def create_backup(source: str | os.PathLike[str],
         destination_created = True
         _link_no_overwrite(metadata_temp, metadata_path)
         metadata_created = True
-        metadata["elapsed_seconds"] = round(time.perf_counter() - started, 4)
         # Keep the link creation atomic and clean temp files/sidecars.
         temporary.unlink(missing_ok=True)
         metadata_temp.unlink(missing_ok=True)
@@ -843,6 +869,8 @@ def create_backup(source: str | os.PathLike[str],
         return metadata
     except BaseException:
         for path in (temporary, metadata_temp):
+            if path is None:
+                continue
             try:
                 path.unlink(missing_ok=True)
             except OSError:
@@ -922,6 +950,8 @@ def compact_database(source: str | os.PathLike[str],
     destination_path = _destination_path(destination)
     if destination_path.resolve(strict=False) == source_path:
         raise BackupError("Source and destination must be different files")
+    _reject_source_sidecar_destination(
+        source_path, destination_path, "Compaction")
     main_before = source_path.stat()
     wal_before_path = Path(str(source_path) + "-wal")
     wal_before = (wal_before_path.stat().st_size
@@ -1090,6 +1120,8 @@ def restore_backup(source: str | os.PathLike[str],
     destination_path = _destination_path(destination)
     if destination_path.resolve(strict=False) == source_path:
         raise BackupError("Restore source and destination must be different files")
+    _reject_source_sidecar_destination(
+        source_path, destination_path, "Restore")
     _require_capacity(
         source_path, destination_path, operation="restore",
         reserve_bytes=reserve_bytes,

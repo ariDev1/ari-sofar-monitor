@@ -188,7 +188,22 @@ def provision_owner_only_token(target: str | Path, *, token_text: str | None = N
                 handle.flush()
                 os.fsync(handle.fileno())
             os.replace(temporary, path)
-            os.chmod(path, 0o600)
+            # The temporary file was already created/fchmodded 0600; avoid a
+            # post-rename path-based chmod that could follow a swapped symlink.
+            if os.name == "posix":
+                dir_fd = None
+                try:
+                    dir_fd = os.open(
+                        path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+                    os.fsync(dir_fd)
+                except OSError:
+                    pass
+                finally:
+                    if dir_fd is not None:
+                        try:
+                            os.close(dir_fd)
+                        except OSError:
+                            pass
         finally:
             if fd >= 0:
                 os.close(fd)

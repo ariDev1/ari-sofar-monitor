@@ -85,3 +85,15 @@ def test_installed_bundle_register_fallback_is_only_used_when_local_asset_missin
     local.parent.mkdir()
     local.write_text("catalogue_id = 'local'\n")
     assert resolve_config_path(config, "registers/example.toml") == local
+
+
+def test_service_table_rejects_unit_directive_control_characters():
+    import pytest
+    from ari_sofar.devices import validate_service_table
+    for field, value in (
+            ("host", "127.0.0.1\nExecStartPre=/bin/true"),
+            ("ems_config", "config.toml\r"),
+            ("branch", "main\n"),
+            ("tunnel_unit", "tunnel.service\n")):
+        with pytest.raises(ValueError, match="control characters"):
+            validate_service_table({field: value})

@@ -171,19 +171,21 @@ class Store:
         ensure_private_parent(self.path)
         if fresh_store:
             create_private_file(self.path)
-        self.db = sqlite3.connect(self.path, timeout=30, check_same_thread=False)
-        secure_sqlite_files(self.path)
-        self.db.execute("PRAGMA busy_timeout=30000")
-        if fresh_store:
-            self.db.execute("PRAGMA auto_vacuum=INCREMENTAL")
-        self.db.execute("PRAGMA journal_mode=WAL")
-        self.db.execute(f"PRAGMA synchronous={WAL_SYNCHRONOUS}")
-        self.db.execute(
-            f"PRAGMA wal_autocheckpoint={WAL_AUTOCHECKPOINT_PAGES}")
-        self.db.execute(
-            f"PRAGMA journal_size_limit={JOURNAL_SIZE_LIMIT_BYTES}")
-        self.db.execute("PRAGMA foreign_keys=ON")
-        secure_sqlite_files(self.path)
+        with migration_ownership(self.path):
+            self.db = sqlite3.connect(
+                self.path, timeout=30, check_same_thread=False)
+            secure_sqlite_files(self.path)
+            self.db.execute("PRAGMA busy_timeout=30000")
+            if fresh_store:
+                self.db.execute("PRAGMA auto_vacuum=INCREMENTAL")
+            self.db.execute("PRAGMA journal_mode=WAL")
+            self.db.execute(f"PRAGMA synchronous={WAL_SYNCHRONOUS}")
+            self.db.execute(
+                f"PRAGMA wal_autocheckpoint={WAL_AUTOCHECKPOINT_PAGES}")
+            self.db.execute(
+                f"PRAGMA journal_size_limit={JOURNAL_SIZE_LIMIT_BYTES}")
+            self.db.execute("PRAGMA foreign_keys=ON")
+            secure_sqlite_files(self.path)
         self._txn_depth = 0
         self._savepoint_counter = 0
         self._initialize()

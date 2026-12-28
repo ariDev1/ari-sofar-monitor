@@ -97,6 +97,8 @@ class ServiceOptions:
         host = self.host
         if host in ("0.0.0.0", "::"):
             host = "127.0.0.1"
+        if ":" in host and not host.startswith("["):
+            host = f"[{host}]"
         return f"http://{host}:{self.port}/"
 
 
@@ -400,8 +402,12 @@ class Lifecycle:
             current = None
         if not isinstance(previous, dict):
             previous = None
+        rollback_pin = data.get("rollback_pin")
+        if not isinstance(rollback_pin, dict):
+            rollback_pin = None
         return {"contract": ACTIVE_CONTRACT, "current": current,
-                "previous": previous, "updated_at": data.get("updated_at")}
+                "previous": previous, "rollback_pin": rollback_pin,
+                "updated_at": data.get("updated_at")}
 
     def _deployment_dir(self, deployment: dict | None) -> Path | None:
         if not deployment:
@@ -439,6 +445,29 @@ import sys
 LAUNCHER_CONTRACT = "{LAUNCHER_CONTRACT}"
 DEPLOYMENT_CONTRACT = "{DEPLOYMENT_CONTRACT}"
 ACTIVE_CONTRACT = "{ACTIVE_CONTRACT}"
+RUNTIME_PATHS = ("pyproject.toml", "src/ari_sofar", "registers",
+                 "requirements.lock")
+
+
+def _fingerprint(base: Path) -> str:
+    digest = hashlib.sha256()
+    for relative in RUNTIME_PATHS:
+        candidate = base / relative
+        if candidate.is_file():
+            paths = [candidate]
+        elif candidate.is_dir():
+            paths = sorted(
+                path for path in candidate.rglob("*")
+                if path.is_file() and "__pycache__" not in path.parts
+                and path.suffix not in (".pyc", ".pyo"))
+        else:
+            paths = []
+        for path in paths:
+            rel = path.relative_to(base).as_posix()
+            digest.update(rel.encode("utf-8") + b"\\0")
+            digest.update(path.read_bytes())
+            digest.update(b"\\0")
+    return digest.hexdigest()
 
 
 def _fail(message: str) -> "NoReturn":
@@ -496,6 +525,14 @@ def main(argv=None) -> int:
             _fail(f"cannot verify launcher hash: {{exc}}")
         if actual_launcher != expected_launcher:
             _fail("launcher hash does not match active deployment manifest")
+    expected_fingerprint = manifest.get("source_fingerprint")
+    try:
+        actual_fingerprint = _fingerprint(deployment_dir)
+    except OSError as exc:
+        _fail(f"cannot fingerprint deployment snapshot: {{exc}}")
+    if not isinstance(expected_fingerprint, str) or \
+            actual_fingerprint != expected_fingerprint:
+        _fail("deployment snapshot fingerprint does not match active deployment manifest")
     environment = manifest.get("environment") if isinstance(
         manifest.get("environment"), dict) else {{}}
     python_exec = str(environment.get("python") or sys.executable)
@@ -592,6 +629,16 @@ if __name__ == "__main__":
             raise LifecycleError(
                 "Active deployment launcher hash does not match the stable "
                 "state-owned launcher; refusing to execute an unverified mix")
+        expected_fp = manifest.get("source_fingerprint")
+        try:
+            actual_fp = self._fingerprint(resolved)
+        except OSError as exc:
+            raise LifecycleError(
+                f"Active deployment snapshot cannot be fingerprinted: {exc}") from exc
+        if not isinstance(expected_fp, str) or actual_fp != expected_fp:
+            raise LifecycleError(
+                "Active deployment snapshot fingerprint does not match its "
+                "manifest; refusing to execute modified snapshot contents")
         return resolved
 
     def _launcher_command(self, options: ServiceOptions) -> list[str]:
@@ -621,11 +668,16 @@ if __name__ == "__main__":
             "previous": previous,
             "updated_at": _utc_now(),
         }
-        _safe_json(self.active_path, payload)
+        try:
+            _safe_json(self.active_path, payload)
+        except OSError as exc:
+            raise LifecycleError(
+                f"Cannot activate deployment pointer {self.active_path}: {exc}") from exc
 
     def _restore_previous_deployment(self, previous: dict | None, *,
                                      keep_current_as_previous: bool = True,
-                                     fallback_previous: dict | None = None) -> bool:
+                                     fallback_previous: dict | None = None,
+                                     pin_rollback: bool = False) -> bool:
         if not previous or not self._deployment_dir(previous):
             return False
         if not self._rollback_schema_compatible(previous):
@@ -635,12 +687,23 @@ if __name__ == "__main__":
             new_previous = active.get("current")
         else:
             new_previous = fallback_previous
-        _safe_json(self.active_path, {
+        payload = {
             "contract": ACTIVE_CONTRACT,
             "current": previous,
             "previous": new_previous,
             "updated_at": _utc_now(),
-        })
+        }
+        if pin_rollback:
+            payload["rollback_pin"] = {
+                "deployment_id": previous.get("deployment_id"),
+                "revision": previous.get("revision"),
+                "pinned_at": _utc_now(),
+            }
+        try:
+            _safe_json(self.active_path, payload)
+        except OSError as exc:
+            raise LifecycleError(
+                f"Cannot restore deployment pointer {self.active_path}: {exc}") from exc
         return True
 
     # ---------------------------------------------------------- configuration
@@ -838,9 +901,17 @@ if __name__ == "__main__":
                 _atomic_text(backup, existing, 0o600)
             _atomic_text(unit_path, desired, 0o644)
             if self.systemd_available():
-                self._systemctl("daemon-reload", timeout=10)
+                result = self._systemctl("daemon-reload", timeout=10)
+                if result.returncode != 0:
+                    raise LifecycleError(
+                        "systemctl daemon-reload failed: " +
+                        (result.stderr.strip() or result.stdout.strip()))
         if enable and self.systemd_available():
-            self._systemctl("enable", unit_name, timeout=10)
+            result = self._systemctl("enable", unit_name, timeout=10)
+            if result.returncode != 0:
+                raise LifecycleError(
+                    f"systemctl enable {unit_name} failed: " +
+                    (result.stderr.strip() or result.stdout.strip()))
         return {
             "unit": unit_name,
             "path": str(unit_path),
@@ -1388,11 +1459,15 @@ if __name__ == "__main__":
             return {}
         options: dict[str, str] = {}
         for index, token in enumerate(tokens):
+            key = value = None
             if token == "-o" and index + 1 < len(tokens):
                 key, _, value = tokens[index + 1].partition("=")
-                options[key] = value
             elif token.startswith("-o") and "=" in token[2:]:
                 key, _, value = token[2:].partition("=")
+            if key is not None and key not in options:
+                # OpenSSH uses the first obtained value for duplicate -o keys;
+                # mirror that so a later secure-looking duplicate cannot mask
+                # an earlier insecure effective option.
                 options[key] = value
         return options
 
@@ -1646,15 +1721,25 @@ if __name__ == "__main__":
                     # service.json only carries legacy/effective options.
                     _safe_json(self.state_dir / "service.json", legacy_merged)
             _atomic_text(unit_path, desired, 0o644)
-            self._systemctl("daemon-reload", timeout=10)
+            result = self._systemctl("daemon-reload", timeout=10)
+            if result.returncode != 0:
+                raise LifecycleError(
+                    "systemctl daemon-reload failed: " +
+                    (result.stderr.strip() or result.stdout.strip()))
         if options.auto_start_explicit:
-            if options.auto_start:
-                self._systemctl("enable", SERVICE_NAME, timeout=10)
-            else:
-                self._systemctl("disable", SERVICE_NAME, timeout=10)
+            action = "enable" if options.auto_start else "disable"
+            result = self._systemctl(action, SERVICE_NAME, timeout=10)
+            if result.returncode != 0:
+                raise LifecycleError(
+                    f"systemctl {action} {SERVICE_NAME} failed: " +
+                    (result.stderr.strip() or result.stdout.strip()))
         elif new_unit:
             # Manual viewer startup is the default for new installations.
-            self._systemctl("disable", SERVICE_NAME, timeout=10)
+            result = self._systemctl("disable", SERVICE_NAME, timeout=10)
+            if result.returncode != 0:
+                raise LifecycleError(
+                    f"systemctl disable {SERVICE_NAME} failed: " +
+                    (result.stderr.strip() or result.stdout.strip()))
         return True
 
     # ------------------------------------------------------------- deployments
@@ -1803,6 +1888,13 @@ if __name__ == "__main__":
                 active_usable = False
         revision, branch, dirty, git_ok = self._git_revision_info_state()
         if active_usable:
+            rollback_pin = active.get("rollback_pin")
+            if (isinstance(rollback_pin, dict) and
+                    rollback_pin.get("deployment_id") ==
+                    current.get("deployment_id")):
+                # Explicit operator rollback remains pinned across starts and
+                # restarts until a new update/deployment replaces it.
+                return current
             if not git_ok:
                 # Corrupt/unavailable Git metadata must not prevent restart of
                 # a verified active snapshot (DEP-02).
@@ -2841,6 +2933,12 @@ if __name__ == "__main__":
                     "path": str(path), "reason": f"unreadable recovery capture: {exc}",
                 })
                 continue
+            if not isinstance(payload, dict):
+                unresolved.append({
+                    "path": str(path),
+                    "reason": "invalid recovery capture: JSON value must be an object",
+                })
+                continue
             capture_audit_id = payload.get("audit_session_id")
             session_id = payload.get("session_id")
             device_id = payload.get("device_id")
@@ -3011,18 +3109,27 @@ if __name__ == "__main__":
             if not isinstance(devices, list):
                 raise LifecycleError("Viewer device API returned an unexpected payload")
             workers = set(payload.get("workers") or [])
-            settings, _error = self._load_settings_safe()
+            settings, settings_error = self._load_settings_safe()
+            if settings is None:
+                raise LifecycleError(
+                    "Acquisition readiness cannot load device settings: "
+                    + str(settings_error or "unknown configuration error"))
             expected = []
-            if settings is not None:
-                try:
-                    from ari_sofar.devices import device_has_active_interface
-                    expected = [device.id for device in settings.devices
-                                if device.enabled and
-                                device_has_active_interface(device)
-                                and device.address and
-                                device.address != "SET_LOCALLY"]
-                except Exception:  # noqa: BLE001
-                    expected = []
+            try:
+                from ari_sofar.devices import device_has_active_interface
+                expected = [device.id for device in settings.devices
+                            if device.enabled and
+                            device_has_active_interface(device)
+                            and device.address and
+                            device.address != "SET_LOCALLY"]
+            except Exception as exc:  # noqa: BLE001
+                raise LifecycleError(
+                    f"Acquisition readiness cannot inspect configured devices: "
+                    f"{type(exc).__name__}: {exc}") from exc
+            if not expected:
+                raise LifecycleError(
+                    "Acquisition readiness found no enabled configured "
+                    "acquisition devices to verify")
             configured = {item.get("id") for item in devices}
             if expected and not configured.intersection(expected):
                 raise LifecycleError(
@@ -3066,22 +3173,29 @@ if __name__ == "__main__":
                 }
                 if actual == "online":
                     updated_at = acquisition.get("updated_at")
-                    if isinstance(updated_at, str) and updated_at.strip():
-                        try:
-                            observed = datetime.fromisoformat(
-                                updated_at.strip().replace("Z", "+00:00"))
-                            if observed.tzinfo is None:
-                                observed = observed.replace(tzinfo=timezone.utc)
-                            age_s = (datetime.now(timezone.utc) -
-                                     observed.astimezone(timezone.utc)).total_seconds()
-                            max_age_s = max(30.0, self.start_timeout * 2.0)
-                            if age_s > max_age_s:
-                                statuses[device_id]["stale"] = True
-                                statuses[device_id]["age_s"] = round(age_s, 3)
-                                pending = True
-                                continue
-                        except ValueError:
-                            pass
+                    if not isinstance(updated_at, str) or not updated_at.strip():
+                        hard_failures.append(
+                            f"device {device_id} acquisition online state is "
+                            "missing a fresh updated_at timestamp")
+                        continue
+                    try:
+                        observed = datetime.fromisoformat(
+                            updated_at.strip().replace("Z", "+00:00"))
+                        if observed.tzinfo is None:
+                            observed = observed.replace(tzinfo=timezone.utc)
+                        age_s = (datetime.now(timezone.utc) -
+                                 observed.astimezone(timezone.utc)).total_seconds()
+                        max_age_s = max(30.0, self.start_timeout * 2.0)
+                        if age_s > max_age_s:
+                            statuses[device_id]["stale"] = True
+                            statuses[device_id]["age_s"] = round(age_s, 3)
+                            pending = True
+                            continue
+                    except ValueError:
+                        hard_failures.append(
+                            f"device {device_id} acquisition online state has "
+                            "an invalid updated_at timestamp")
+                        continue
                     continue
                 if actual in ("offline", "paused"):
                     hard_failures.append(
@@ -3134,9 +3248,13 @@ if __name__ == "__main__":
         self._validate_active_deployment(manifest)
         launcher = self._ensure_launcher()
         logs = self.state_dir / "logs"
-        logs.mkdir(mode=0o700, parents=True, exist_ok=True)
-        log_path = logs / "standalone.log"
-        log = open(log_path, "ab", buffering=0)
+        try:
+            logs.mkdir(mode=0o700, parents=True, exist_ok=True)
+            log_path = logs / "standalone.log"
+            log = open(log_path, "ab", buffering=0)
+        except OSError as exc:
+            raise LifecycleError(
+                f"Cannot open standalone service log: {exc}") from exc
         try:
             os.chmod(log_path, 0o600)
         except OSError:
@@ -3147,10 +3265,15 @@ if __name__ == "__main__":
         if options.ems_config:
             command.extend(["--ems-config", options.ems_config])
         env = self._launcher_env()
-        process = subprocess.Popen(
-            command, cwd=str(self.state_dir), env=env,
-            stdin=subprocess.DEVNULL, stdout=log, stderr=log,
-            start_new_session=True, close_fds=True)
+        try:
+            process = subprocess.Popen(
+                command, cwd=str(self.state_dir), env=env,
+                stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+                start_new_session=True, close_fds=True)
+        except OSError as exc:
+            log.close()
+            raise LifecycleError(
+                f"Cannot launch standalone service: {exc}") from exc
         log.close()
         _safe_json(self.state_dir / "standalone.json", {
             "pid": process.pid,
@@ -3942,22 +4065,27 @@ if __name__ == "__main__":
                 self._remove_unreferenced_deployment(manifest)
                 raise
             # Re-check live session state immediately before stopping.
-            if was_running:
-                latest_instance = self._inspect_running(options)
-                if latest_instance["running"]:
-                    self._assert_safe_to_stop(options, latest_instance)
-                    self._stop_locked(options, latest_instance)
+            try:
+                if was_running:
+                    latest_instance = self._inspect_running(options)
+                    if latest_instance["running"]:
+                        self._assert_safe_to_stop(options, latest_instance)
+                        self._stop_locked(options, latest_instance)
+            except BaseException:
+                self._remove_unreferenced_deployment(manifest)
+                raise
             previous = active_before.get("current")
-            self._activate_deployment(manifest)
             failure = None
             try:
+                self._activate_deployment(manifest)
                 started = self._start_locked(options, use_active_deployment=True)
                 if not was_running:
                     latest = self._inspect_running(options)
                     if latest["running"]:
                         self._stop_locked(options, latest)
-            except LifecycleError as exc:
-                failure = exc
+            except Exception as exc:
+                failure = (exc if isinstance(exc, LifecycleError)
+                           else LifecycleError(f"{type(exc).__name__}: {exc}"))
                 # Stop a partially started new deployment before recovery.
                 with contextlib.suppress(Exception):
                     latest = self._inspect_running(options)
@@ -4025,14 +4153,14 @@ if __name__ == "__main__":
         if was_running:
             self._assert_safe_to_stop(options, instance)
             self._stop_locked(options, instance)
-        self._restore_previous_deployment(previous)
         try:
+            self._restore_previous_deployment(previous, pin_rollback=True)
             started = self._start_locked(options, use_active_deployment=True)
             if not was_running:
                 latest = self._inspect_running(options)
                 if latest["running"]:
                     self._stop_locked(options, latest)
-        except LifecycleError as exc:
+        except Exception as exc:
             with contextlib.suppress(Exception):
                 latest = self._inspect_running(options)
                 if latest["running"]:

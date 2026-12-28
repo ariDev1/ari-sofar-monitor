@@ -49,21 +49,39 @@ def ensure_private_dir(path: str | Path) -> Path:
     return target
 
 
+def write_all(fd: int, data: bytes) -> None:
+    """Write all bytes to an open file descriptor, rejecting short writes."""
+    view = memoryview(data)
+    while view:
+        written = os.write(fd, view)
+        if not isinstance(written, int) or written <= 0:
+            raise OSError("short write while persisting private file")
+        view = view[written:]
+
+
 def secure_private_file(path: str | Path, mode: int = PRIVATE_FILE_MODE) -> None:
     """Best-effort chmod of a private regular file (never follows symlinks)."""
     target = Path(path)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
     try:
-        info = target.lstat()
+        fd = os.open(str(target), flags)
     except OSError:
         return
-    if not stat.S_ISREG(info.st_mode):
-        return
-    if stat.S_IMODE(info.st_mode) == mode:
-        return
     try:
-        os.chmod(target, mode)
-    except OSError:
-        pass
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            return
+        if stat.S_IMODE(info.st_mode) == mode:
+            return
+        try:
+            os.fchmod(fd, mode)
+        except OSError:
+            pass
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
 
 
 def create_private_file(path: str | Path, *,
@@ -119,6 +137,13 @@ def audit_permissions(paths: Iterable[str | Path]) -> dict:
             continue
         inspected += 1
         if stat.S_ISLNK(info.st_mode):
+            findings.append({
+                "path": str(path), "exists": True, "kind": "symlink",
+                "mode": None, "exposed": False,
+                "reason": "symlink_not_followed",
+                "group_or_other_readable": False,
+                "group_or_other_writable": False,
+            })
             continue
         mode = stat.S_IMODE(info.st_mode)
         expected = PRIVATE_DIR_MODE if stat.S_ISDIR(info.st_mode) else PRIVATE_FILE_MODE
@@ -168,25 +193,41 @@ def remediate_permissions(paths: Iterable[str | Path], *,
         if stat.S_ISLNK(info.st_mode):
             skipped.append({"path": str(path), "reason": "symlink_not_followed"})
             continue
-        if stat.S_ISDIR(info.st_mode):
-            target_mode = PRIVATE_DIR_MODE
-        elif stat.S_ISREG(info.st_mode):
-            # Preserve owner-executable private scripts (for example the
-            # deployment launcher) as 0700; ordinary private files become 0600.
-            target_mode = (0o700 if info.st_mode & 0o100
-                           else PRIVATE_FILE_MODE)
-        else:
+        if not (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode)):
             skipped.append({"path": str(path), "reason": "not_regular_or_directory"})
             continue
-        before = stat.S_IMODE(info.st_mode)
-        if before == target_mode:
-            continue
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | \
+            getattr(os, "O_CLOEXEC", 0)
+        if stat.S_ISDIR(info.st_mode):
+            flags |= getattr(os, "O_DIRECTORY", 0)
+        fd = None
         try:
-            os.chmod(path, target_mode)
+            fd = os.open(str(path), flags)
+            opened = os.fstat(fd)
+            if stat.S_ISDIR(opened.st_mode) and stat.S_ISDIR(info.st_mode):
+                target_mode = PRIVATE_DIR_MODE
+            elif stat.S_ISREG(opened.st_mode) and stat.S_ISREG(info.st_mode):
+                target_mode = (0o700 if opened.st_mode & 0o100
+                               else PRIVATE_FILE_MODE)
+            else:
+                skipped.append({
+                    "path": str(path),
+                    "reason": "path_type_changed_during_remediation"})
+                continue
+            before = stat.S_IMODE(opened.st_mode)
+            if before == target_mode:
+                continue
+            os.fchmod(fd, target_mode)
         except OSError as exc:
             skipped.append({"path": str(path),
                             "reason": f"{type(exc).__name__}: {exc}"})
             continue
+        finally:
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
         changed.append({
             "path": str(path),
             "before": f"{before:04o}",
