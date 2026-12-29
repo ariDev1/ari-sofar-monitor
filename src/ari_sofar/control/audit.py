@@ -756,13 +756,41 @@ class ControlAuditStore:
         return events
 
 
+    def _session_row(self, row) -> dict[str, Any]:
+        return {
+            "session_id": row[0], "started_at": row[1],
+            "finished_at": row[2], "device_id": row[3],
+            "firmware": row[4], "operator": row[5],
+            "authorization": _safe_json(row[6]) or {},
+            "status": row[7],
+            "physical_transmission": bool(row[8]),
+        }
+
+    def activity_sessions(self, device_ids: list[str] | tuple[str, ...]
+                          ) -> list[dict[str, Any]]:
+        """Read-only session metadata for bounded per-session projections."""
+        ids = list(dict.fromkeys(str(item) for item in device_ids if item))
+        if not ids:
+            return []
+        placeholders = ",".join("?" for _ in ids)
+        with self._lock:
+            rows = self.db.execute(
+                f"""SELECT session_id,started_at,finished_at,device_id,firmware,
+                           operator,authorization_json,status,physical_transmission
+                    FROM control_sessions WHERE device_id IN ({placeholders})
+                    ORDER BY started_at,session_id""", ids).fetchall()
+        return [self._session_row(row) for row in rows]
+
     def activity_snapshot(self, device_ids: list[str] | tuple[str, ...],
                           *, start_at: str | None = None,
-                          end_at: str | None = None) -> dict[str, Any]:
+                          end_at: str | None = None,
+                          session_ids: list[str] | tuple[str, ...] | None = None
+                          ) -> dict[str, Any]:
         """Read-only raw audit rows used to build the canonical activity log.
 
         Every row keeps its original table identity, session, sequence and
         hash-chain fields.  No writes or schema initialisation occur here.
+        ``session_ids`` optionally bounds the snapshot to specific sessions.
         """
         ids = list(dict.fromkeys(str(item) for item in device_ids if item))
         result: dict[str, Any] = {
@@ -771,41 +799,52 @@ class ControlAuditStore:
         }
         if not ids:
             return result
+        selected_sessions = None
+        if session_ids is not None:
+            selected_sessions = list(dict.fromkeys(
+                str(item) for item in session_ids if item))
+            if not selected_sessions:
+                return result
         placeholders = ",".join("?" for _ in ids)
+        session_placeholders = (",".join("?" for _ in selected_sessions)
+                                if selected_sessions is not None else "")
+        session_clause = (f" AND session_id IN ({session_placeholders})"
+                          if selected_sessions is not None else "")
+        join_session_clause = (f" AND s.session_id IN ({session_placeholders})"
+                               if selected_sessions is not None else "")
+        session_scope_params = tuple(selected_sessions or ())
         with self._lock:
             sessions = self.db.execute(
                 f"""SELECT session_id,started_at,finished_at,device_id,firmware,
                            operator,authorization_json,status,physical_transmission
-                    FROM control_sessions WHERE device_id IN ({placeholders})
-                    ORDER BY started_at,session_id""", ids).fetchall()
-            result["sessions"] = [{
-                "session_id": row[0], "started_at": row[1],
-                "finished_at": row[2], "device_id": row[3],
-                "firmware": row[4], "operator": row[5],
-                "authorization": _safe_json(row[6]) or {},
-                "status": row[7],
-                "physical_transmission": bool(row[8]),
-            } for row in sessions]
+                    FROM control_sessions
+                    WHERE device_id IN ({placeholders}){session_clause}
+                    ORDER BY started_at,session_id""",
+                (*ids, *session_scope_params)).fetchall()
+            result["sessions"] = [self._session_row(row) for row in sessions]
             bounds = "(? IS NULL OR e.created_at>=?) AND (? IS NULL OR e.created_at<=?)"
-            params = (ids, start_at, start_at, end_at, end_at)
             control_rows = self.db.execute(
                 f"""SELECT e.event_id,e.session_id,e.sequence,e.created_at,
                            e.event_type,e.payload_json,e.previous_hash,e.entry_hash,
                            s.device_id,s.firmware,s.operator,s.status
                     FROM control_audit_events e
                     JOIN control_sessions s ON s.session_id=e.session_id
-                    WHERE s.device_id IN ({placeholders}) AND {bounds}
+                    WHERE s.device_id IN ({placeholders}){join_session_clause}
+                      AND {bounds}
                     ORDER BY e.created_at,e.sequence,e.event_id""",
-                (*ids, start_at, start_at, end_at, end_at)).fetchall()
+                (*ids, *session_scope_params,
+                 start_at, start_at, end_at, end_at)).fetchall()
             physical_rows = self.db.execute(
                 f"""SELECT e.event_id,e.session_id,e.sequence,e.created_at,
                            e.event_type,e.payload_json,e.previous_hash,e.entry_hash,
                            s.device_id,s.firmware,s.operator,s.status
                     FROM physical_audit_events e
                     JOIN control_sessions s ON s.session_id=e.session_id
-                    WHERE s.device_id IN ({placeholders}) AND {bounds}
+                    WHERE s.device_id IN ({placeholders}){join_session_clause}
+                      AND {bounds}
                     ORDER BY e.created_at,e.sequence,e.event_id""",
-                (*ids, start_at, start_at, end_at, end_at)).fetchall()
+                (*ids, *session_scope_params,
+                 start_at, start_at, end_at, end_at)).fetchall()
             command_rows = self.db.execute(
                 f"""SELECT c.command_audit_id,c.session_id,c.recorded_at,
                            c.command_id,c.command_type,c.device_id,c.firmware,
@@ -816,11 +855,12 @@ class ControlAuditStore:
                            c.execution_classification,s.status,s.operator
                     FROM physical_commands c
                     JOIN control_sessions s ON s.session_id=c.session_id
-                    WHERE s.device_id IN ({placeholders})
+                    WHERE s.device_id IN ({placeholders}){join_session_clause}
                       AND (? IS NULL OR c.recorded_at>=?)
                       AND (? IS NULL OR c.recorded_at<=?)
                     ORDER BY c.recorded_at,c.command_audit_id""",
-                (*ids, start_at, start_at, end_at, end_at)).fetchall()
+                (*ids, *session_scope_params,
+                 start_at, start_at, end_at, end_at)).fetchall()
 
         def event_row(row):
             payload = _safe_json(row[5])

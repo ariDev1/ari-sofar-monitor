@@ -803,6 +803,29 @@ def test_operating_state_transition_cache_invalidates_after_retention(tmp_path):
     assert second == []
 
 
+def test_activity_snapshot_session_scope_filters_all_evidence(tmp_path):
+    path = tmp_path / "scoped-audit.sqlite"
+    _create_audit(path)
+    store = ControlAuditStore(path, read_only=True)
+    try:
+        sessions = store.activity_sessions(["inverter_home"])
+        assert len(sessions) >= 2
+        selected = sessions[0]["session_id"]
+        snapshot = store.activity_snapshot(
+            ["inverter_home"], session_ids=[selected])
+        assert [item["session_id"] for item in snapshot["sessions"]] == [selected]
+        assert all(item["session_id"] == selected
+                   for item in snapshot["control_events"])
+        assert all(item["session_id"] == selected
+                   for item in snapshot["physical_events"])
+        assert all(item["session_id"] == selected
+                   for item in snapshot["physical_commands"])
+        assert store.activity_snapshot(
+            ["inverter_home"], session_ids=[])["sessions"] == []
+    finally:
+        store.close()
+
+
 def test_audit_hash_chain_concurrent_writers_and_readers(tmp_path):
     import threading
     from ari_sofar.control import activity as activity_module

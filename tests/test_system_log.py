@@ -603,6 +603,55 @@ def test_system_log_api_filters_pagination_csv_txt_jsonl_and_read_only(tmp_path)
             "SELECT count(*) FROM measurements").fetchone()[0] == measurements_before
 
 
+def test_system_log_audit_pages_use_compact_scan_and_hydrate_details(
+        tmp_path, monkeypatch):
+    app, home, lab, production = _service(tmp_path)
+    audit_path = tmp_path / "ari-sofar-control-audit.sqlite"
+    _create_audit(audit_path)
+    runtime = app[RUNTIME]
+    devices = [{"id": home.id, "name": home.name},
+               {"id": lab.id, "name": lab.name}]
+
+    def fail_full_snapshot(*_args, **_kwargs):
+        raise AssertionError("normal System Log page loaded full audit snapshot")
+
+    monkeypatch.setattr(system_log, "_load_audit_events_with_status",
+                        fail_full_snapshot)
+    compact, sessions, error = system_log._load_audit_events_compact_with_status(
+        runtime, devices, None, None)
+    assert error is None
+    assert compact and len(sessions) == len(compact)
+    assert all(event["details"] == {} for event in compact)
+    cached, cached_sessions, _ = \
+        system_log._load_audit_events_compact_with_status(
+            runtime, devices, None, None)
+    assert len(cached) == len(compact) and len(cached_sessions) == len(sessions)
+
+    async def run():
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            first = await (await client.get(
+                "/api/v1/system-log",
+                params={"page_size": 1, "order": "asc"})).json()
+            second = await (await client.get(
+                "/api/v1/system-log",
+                params={"page_size": 1, "page": 2, "order": "asc"})).json()
+            assert first["total"] == second["total"] > 1
+            first_event = first["events"][0]
+            second_event = second["events"][0]
+            assert first_event["event_id"] != second_event["event_id"]
+            for event in (first_event, second_event):
+                assert event["details"]
+                assert "activity_details" in event["details"]
+            assert first["pagination"]["oldest_included"]["details"] == \
+                first_event["details"]
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
 def test_system_log_observed_fault_bms_meter_and_config_events(tmp_path):
     app, home, lab, production = _service(tmp_path)
     now = datetime.now(timezone.utc)

@@ -1545,7 +1545,8 @@ def _refusal_message(details: Mapping[str, Any], event: Mapping[str, Any],
     return f"{label}: {reason}"
 
 
-def _map_activity_event(event: Mapping[str, Any]) -> dict[str, Any]:
+def _map_activity_event(event: Mapping[str, Any], *,
+                        compact: bool = False) -> dict[str, Any]:
     original_event_type = event.get("event_type") or "activity_event"
     event_type = original_event_type
     event_class = event.get("event_class")
@@ -1762,9 +1763,9 @@ def _map_activity_event(event: Mapping[str, Any]) -> dict[str, Any]:
         ingestion_timestamp=created,
         device_id=device_id,
         device_name=device_name,
-        previous_value=old_values,
-        requested_value=new_values,
-        observed_value=observed,
+        previous_value=None if compact else old_values,
+        requested_value=None if compact else new_values,
+        observed_value=None if compact else observed,
         unit=unit,
         register_address=event.get("register_address"),
         function_code=event.get("function_code"),
@@ -1772,7 +1773,7 @@ def _map_activity_event(event: Mapping[str, Any]) -> dict[str, Any]:
         session_id=event.get("session_id"),
         correlation_id=event.get("activity_id"),
         evidence_reference=f"{event.get('source_table')}:{event.get('source_id')}",
-        metadata={
+        metadata={} if compact else {
             "activity_id": event.get("activity_id"),
             "original_activity_event_type": original_event_type,
             "event_class": event_class,
@@ -1796,8 +1797,15 @@ def _map_activity_event(event: Mapping[str, Any]) -> dict[str, Any]:
             "changes": changes,
             "blocker_reason": blocker_reason or None,
         },
-        details={"activity_details": details},
+        details={} if compact else {"activity_details": details},
     )
+
+
+_AUDIT_COMPACT_EVENT_CACHE: OrderedDict[
+    tuple[Any, ...], tuple[list[dict[str, Any]], dict[str, str], str | None]
+] = OrderedDict()
+_AUDIT_COMPACT_EVENT_CACHE_LIMIT = 4
+_AUDIT_COMPACT_EVENT_CACHE_LOCK = threading.Lock()
 
 
 def _load_audit_events_with_status(
@@ -1823,6 +1831,103 @@ def _load_audit_events_with_status(
     except (sqlite3.Error, OSError, ValueError) as exc:
         return [], redact_text(f"{type(exc).__name__}: {exc}")
     return ([_map_activity_event(item) for item in activity_events], None)
+
+
+def _load_audit_events_compact_with_status(
+        runtime, devices: list[dict[str, str]],
+        start: str | None, end: str | None
+) -> tuple[list[dict[str, Any]], dict[str, str], str | None]:
+    """Stream audit sessions into lightweight events for System Log paging.
+
+    Full event details are hydrated later only for the returned page (or all
+    events on export).  This avoids materialising every historical audit
+    payload at once while preserving filter, facet, order and provenance
+    semantics.
+    """
+    from ari_sofar.control import activity as activity_module
+    from ari_sofar.control.audit import ControlAuditStore
+    path = _audit_path(runtime)
+    if not path.is_file() or not devices:
+        return [], {}, None
+    try:
+        signature = activity_module._state_path_signature(path)
+    except OSError:
+        signature = None
+    cache_key = (
+        str(path.resolve()), start, end,
+        tuple((item["id"], item.get("name")) for item in devices), signature)
+    with _AUDIT_COMPACT_EVENT_CACHE_LOCK:
+        cached = _AUDIT_COMPACT_EVENT_CACHE.get(cache_key)
+        if cached is not None:
+            _AUDIT_COMPACT_EVENT_CACHE.move_to_end(cache_key)
+            events, sessions, error = cached
+            return list(events), dict(sessions), error
+    device_ids = [item["id"] for item in devices]
+    devices_by_id = {item["id"]: item for item in devices}
+    events: list[dict[str, Any]] = []
+    event_sessions: dict[str, str] = {}
+    try:
+        store = ControlAuditStore(path, read_only=True)
+        try:
+            for session in store.activity_sessions(device_ids):
+                session_id = session["session_id"]
+                snapshot = store.activity_snapshot(
+                    device_ids, start_at=start, end_at=end,
+                    session_ids=[session_id])
+                canonical = activity_module.build_audit_events(
+                    snapshot, devices_by_id)
+                for item in canonical:
+                    event = _map_activity_event(item, compact=True)
+                    events.append(event)
+                    event_sessions[event["event_id"]] = session_id
+        finally:
+            store.close()
+    except (sqlite3.Error, OSError, ValueError) as exc:
+        return [], {}, redact_text(f"{type(exc).__name__}: {exc}")
+    if signature is not None:
+        with _AUDIT_COMPACT_EVENT_CACHE_LOCK:
+            _AUDIT_COMPACT_EVENT_CACHE[cache_key] = (
+                list(events), dict(event_sessions), None)
+            _AUDIT_COMPACT_EVENT_CACHE.move_to_end(cache_key)
+            while len(_AUDIT_COMPACT_EVENT_CACHE) > \
+                    _AUDIT_COMPACT_EVENT_CACHE_LIMIT:
+                _AUDIT_COMPACT_EVENT_CACHE.popitem(last=False)
+    return events, event_sessions, None
+
+
+def _hydrate_audit_events(
+        runtime, devices: list[dict[str, str]],
+        start: str | None, end: str | None,
+        wanted_by_session: Mapping[str, set[str]]) -> dict[str, dict[str, Any]]:
+    from ari_sofar.control import activity as activity_module
+    from ari_sofar.control.audit import ControlAuditStore
+    path = _audit_path(runtime)
+    result: dict[str, dict[str, Any]] = {}
+    if not path.is_file() or not wanted_by_session:
+        return result
+    device_ids = [item["id"] for item in devices]
+    devices_by_id = {item["id"]: item for item in devices}
+    try:
+        store = ControlAuditStore(path, read_only=True)
+        try:
+            for session_id in sorted(wanted_by_session):
+                wanted = wanted_by_session[session_id]
+                if not wanted:
+                    continue
+                snapshot = store.activity_snapshot(
+                    device_ids, start_at=start, end_at=end,
+                    session_ids=[session_id])
+                canonical = activity_module.build_audit_events(
+                    snapshot, devices_by_id)
+                for item in canonical:
+                    event_id = f"activity:{item.get('activity_id')}"
+                    if event_id in wanted:
+                        result[event_id] = _map_activity_event(item)
+        finally:
+            store.close()
+    except (sqlite3.Error, OSError, ValueError):
+        return result
+    return result
 
 
 def _load_audit_events(runtime, devices: list[dict[str, str]],
@@ -4157,8 +4262,14 @@ def collect_events(runtime, *, device_ids: list[str] | None = None,
         except (sqlite3.Error, OSError) as exc:
             truncated = True
             store_error = redact_text(f"{type(exc).__name__}: {exc}")
-    audit_events, audit_error = _load_audit_events_with_status(
-        runtime, selected_devices, start, end)
+    audit_sessions: dict[str, str] = {}
+    if export_all:
+        audit_events, audit_error = _load_audit_events_with_status(
+            runtime, selected_devices, start, end)
+    else:
+        audit_events, audit_sessions, audit_error = \
+            _load_audit_events_compact_with_status(
+                runtime, selected_devices, start, end)
     for event in audit_events:
         if event["event_id"] not in persisted_ids:
             events_by_id.setdefault(event["event_id"], event)
@@ -4374,6 +4485,21 @@ def collect_events(runtime, *, device_ids: list[str] | None = None,
         total_pages = 1 if total else 0
     else:
         page_events = events[start_index:start_index + page_size_value]
+    if not export_all and audit_sessions and page_events:
+        wanted_by_session: dict[str, set[str]] = {}
+        for event in page_events:
+            event_id = event.get("event_id")
+            session_id = audit_sessions.get(event_id)
+            if session_id:
+                wanted_by_session.setdefault(session_id, set()).add(event_id)
+        if wanted_by_session:
+            hydrated = _hydrate_audit_events(
+                runtime, selected_devices, start, end, wanted_by_session)
+            if hydrated:
+                page_events = [
+                    presentation_event(hydrated[event["event_id"]])
+                    if event.get("event_id") in hydrated else event
+                    for event in page_events]
     return {
         "contract": SYSTEM_LOG_CONTRACT,
         "read_only": True,
