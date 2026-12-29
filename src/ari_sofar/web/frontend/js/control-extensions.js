@@ -915,8 +915,3 @@ export function setupControlExtensions() {
     if (event.key === "Escape" && drawerVisible()) closeExtensionsDrawer();
   });
 }
-
-export function refreshControlExtensions() {
-  if (state.deviceId) return loadDevice(state.deviceId, {force: true});
-  return Promise.resolve();
-}

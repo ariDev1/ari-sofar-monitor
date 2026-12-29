@@ -10,23 +10,6 @@ from datetime import datetime, timezone
 import math
 from typing import Any, Mapping
 
-MEASUREMENT_QUALITIES = frozenset({
-    "valid", "derived", "stale", "missing", "unsupported", "invalid",
-})
-FRAME_VALIDATION_STATUSES = frozenset({
-    "valid", "degraded", "invalid", "unavailable",
-})
-STRATEGY_VALIDITY_STATUSES = frozenset({
-    "valid", "valid_with_limitations", "analysis_only", "unavailable", "invalid",
-})
-CONSTRAINT_STATUSES = frozenset({
-    "accepted", "constraint_adjusted", "rejected", "analysis_only",
-    "not_applicable",
-})
-SIMULATION_STATUSES = frozenset({
-    "accepted", "rejected", "timeout", "readback_mismatch",
-    "control_authority_lost", "fallback_transition", "not_applicable",
-})
 I32_MIN = -2147483648
 I32_MAX = 2147483647
 
@@ -199,15 +182,6 @@ class MeasurementFrame:
                 "sign_conversion": item.sign_conversion,
             })
         return refs
-
-    def evidence_subset(self, *names: str) -> dict[str, dict[str, Any]]:
-        """Minimal measurement evidence needed to reproduce a decision."""
-        out = {}
-        for name in names:
-            item = self.measurements.get(name)
-            if item is not None:
-                out[name] = item.to_dict()
-        return out
 
     def to_dict(self, *, include_measurements: bool = True) -> dict[str, Any]:
         return {

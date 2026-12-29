@@ -127,7 +127,6 @@ _SECRET_KEY_RE = re.compile(
 _EVENT_RE = re.compile(r"(?:^|\s)event=([A-Za-z0-9_.:-]+)")
 _DEVICE_RE = re.compile(r"(?:^|\s)device=([A-Za-z0-9_.:-]+)")
 _CATEGORY_RE = re.compile(r"(?:^|\s)category=([A-Za-z0-9_.:-]+)")
-_LIMIT_RE = re.compile(r"(?:^|\s)remaining_cycles=([A-Za-z0-9_.:-]+)")
 
 
 def _safe_json(value: Any) -> str:
@@ -3031,13 +3030,6 @@ def derive_observed_events_with_status(
     return events, truncated
 
 
-def derive_observed_events(runtime, devices: list[dict[str, str]],
-                           start: str | None, end: str | None) -> list[dict[str, Any]]:
-    events, _truncated = derive_observed_events_with_status(
-        runtime, devices, start, end)
-    return events
-
-
 def _sort_key(event: Mapping[str, Any]) -> tuple[float, str]:
     parsed = parse_timestamp(event.get("timestamp_utc"))
     time_key = parsed.timestamp() if parsed is not None else float("-inf")
@@ -3410,13 +3402,6 @@ def clean_display_message(message: Any, source: Any = None) -> str:
         if text.startswith(repeated):
             text = source_text + " " + text[len(repeated):]
     return text
-
-
-_EVENT_SEVERITY_MAP = {
-    "debug": "DEBUG", "info": "INFO", "success": "SUCCESS",
-    "warning": "WARNING", "warn": "WARNING", "error": "ERROR",
-    "critical": "CRITICAL",
-}
 
 
 def _remote_severity(raw: Mapping[str, Any], default: str = "INFO") -> str:

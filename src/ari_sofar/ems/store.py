@@ -831,12 +831,6 @@ class EmsResearchStore:
         return {table: self.db.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
                 for table in tables}
 
-    def latest_reference_time(self, device_id: str) -> str | None:
-        row = self.db.execute(
-            "SELECT max(reference_time) FROM ems_frames WHERE device_id=?",
-            (device_id,)).fetchone()
-        return row[0] if row else None
-
     def reconcile_orphaned_sessions(
             self, *, active_session_ids: Any = None,
             now: datetime | None = None) -> dict[str, int]:

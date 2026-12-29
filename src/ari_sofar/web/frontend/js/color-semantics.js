@@ -363,9 +363,3 @@ export function applyElectricalValue(element, info, {dataset = false} = {}) {
   }
   return info;
 }
-
-export function directionTitleQualifier(name, value, measurement = null, options = {}) {
-  const info = electricalPresentation(name, value, measurement, options);
-  if (!info.direction) return "";
-  return info.direction.accessibleLabel;
-}

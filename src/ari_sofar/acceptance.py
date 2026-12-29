@@ -4136,27 +4136,6 @@ def _collect_sample(options: ObservationOptions, *, index: int,
     return sample
 
 
-def _sample_lines(path: Path) -> tuple[list[dict[str, Any]], int]:
-    samples: list[dict[str, Any]] = []
-    malformed = 0
-    if not path.is_file():
-        return samples, malformed
-    with path.open("r", encoding="utf-8", errors="replace") as handle:
-        for line in handle:
-            if not line.strip():
-                continue
-            try:
-                value = json.loads(line)
-            except ValueError:
-                malformed += 1
-                continue
-            if isinstance(value, dict):
-                samples.append(value)
-            else:
-                malformed += 1
-    return samples, malformed
-
-
 def _sample_cursors(samples: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     cursors: dict[str, Any] = {}
     for sample in samples:
@@ -4851,9 +4830,6 @@ class _ProcessSegment:
         self.full.add(item)
         if warmup_ready:
             self.after_warmup.add(item)
-
-
-_EVENT_HASH_ZERO = "0" * 64
 
 
 def _verify_event_row(row: Any, *, expected_contract: str,

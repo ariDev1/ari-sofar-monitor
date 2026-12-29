@@ -1576,9 +1576,3 @@ export function pauseResponseWorkspace() {
     responseState.renderFrame = null;
   }
 }
-
-// A lightweight hook used by inverter-control after a verified command.
-export function refreshResponseAfterCommand(deviceId) {
-  if (!responseState.active || responseState.deviceId !== deviceId) return;
-  scheduleRefresh(true, {fetchEvents: true});
-}

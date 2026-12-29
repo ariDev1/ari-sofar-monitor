@@ -173,11 +173,6 @@ export function getBaselineState() {
   return state.baseline;
 }
 
-export function onBaselineChange(handler) {
-  listeners.add(handler);
-  return () => listeners.delete(handler);
-}
-
 function comparisonFor(key) {
   const baseline = finite(state.baseline?.values?.[key]);
   const current = finite(state.latest?.values?.[key]);
@@ -188,12 +183,6 @@ function comparisonFor(key) {
   const difference = baseline !== null && (obs !== null || current !== null)
     ? (obs ?? current) - baseline : null;
   return {baseline, current, observation: obs, difference};
-}
-
-export function getBaselineComparison() {
-  const result = {};
-  for (const [key] of BASELINE_FIELDS) result[key] = comparisonFor(key);
-  return result;
 }
 
 export function baselineForField(key) {

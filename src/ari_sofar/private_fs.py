@@ -17,10 +17,6 @@ PRIVATE_FILE_MODE = 0o600
 SQLITE_SIDECAR_SUFFIXES = ("", "-wal", "-shm", "-journal")
 
 
-class PermissionAuditError(RuntimeError):
-    """Invalid permission audit/remediation request."""
-
-
 def ensure_private_parent(path: str | Path) -> Path:
     """Create a missing parent directory with owner-only mode.
 
@@ -107,12 +103,6 @@ def secure_sqlite_files(database_path: str | Path,
     base = str(Path(database_path).expanduser())
     for suffix in SQLITE_SIDECAR_SUFFIXES:
         secure_private_file(base + suffix, mode)
-
-
-def secure_path_if_created(path: str | Path, existed: bool,
-                           mode: int = PRIVATE_FILE_MODE) -> None:
-    if not existed:
-        secure_private_file(path, mode)
 
 
 def audit_permissions(paths: Iterable[str | Path]) -> dict:

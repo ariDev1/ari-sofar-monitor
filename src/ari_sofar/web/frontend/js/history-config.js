@@ -291,15 +291,6 @@ export function isPersistentHistoryGroup(group) {
 export function persistentSeries(field) {
   return (PERSISTENT_FIELDS[field] || []).map(item => ({...item}));
 }
-export function persistentLocalChannels(field) {
-  const channels = new Set();
-  for (const series of PERSISTENT_FIELDS[field] || []) {
-    for (const channel of series.dependencies || [series.channel]) {
-      if (!channel.startsWith("derived_")) channels.add(channel);
-    }
-  }
-  return [...channels];
-}
 
 export function isDiagnosticGroup(group) {
   return Boolean(DIAGNOSTIC_FIELDS[group]);

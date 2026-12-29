@@ -271,8 +271,3 @@ def apply_constraints(decision: StrategyDecision, frame: MeasurementFrame,
             "frame_status": validation.status if validation else None,
             "frame_cycle_id": frame.cycle_id,
         })
-
-
-def validate_decision(decision: StrategyDecision, frame: MeasurementFrame,
-                      limits: EmsLimits) -> tuple[ConstraintResult, Any]:
-    return apply_constraints(decision, frame, limits), None

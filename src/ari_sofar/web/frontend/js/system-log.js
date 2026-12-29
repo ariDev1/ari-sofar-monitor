@@ -1581,10 +1581,6 @@ function setupSystemLog() {
   });
 }
 
-export function openSystemLogPanel() {
-  setupSystemLog();
-  if (!state.open) openSystemLog();
-}
 export {setupSystemLog};
 
 function setupCompactNavigation() {

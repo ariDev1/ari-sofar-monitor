@@ -229,13 +229,6 @@ def _aggregate_points(points: list[dict[str, Any]], *,
     return result
 
 
-def _window_metrics(frames: list[dict[str, Any]], *, noise_threshold_w: float,
-                    compact: bool = False) -> dict[str, Any]:
-    points = _metric_points(frames, noise_threshold_w=noise_threshold_w,
-                            compact=compact)
-    return _aggregate_points(points, include_points=not compact)
-
-
 def _hypothetical_summary(decisions: list[dict[str, Any]]) -> dict[str, Any]:
     by_strategy: dict[str, dict[str, Any]] = {}
     for item in decisions:

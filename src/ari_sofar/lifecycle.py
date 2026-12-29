@@ -58,8 +58,6 @@ RUNTIME_PATHS = ("pyproject.toml", "src/ari_sofar", "registers",
 DEFAULT_EXTRAS = ("solarman", "rtu", "gateway")
 SYSTEMD_STOP_TIMEOUT_S = 30.0
 STOP_TIMEOUT_MARGIN_S = 10.0
-SECRET_KEY_HINTS = ("token", "secret", "password", "credential", "authorization",
-                    "cookie", "api_key", "private_key")
 TUNNEL_REQUIRED_SSH_OPTIONS = {
     "StrictHostKeyChecking": "yes",
     "BatchMode": "yes",
@@ -324,14 +322,6 @@ def _lockfile_info(pyproject_path: Path) -> tuple[Path | None, dict[str, str], s
         if match:
             pins[_normalize_dist_name(match.group(1))] = match.group(2).strip()
     return candidate, pins, hashlib.sha256(raw).hexdigest()
-
-
-def _dict_preview(value) -> str:
-    if value is None or value == "":
-        return "—"
-    if isinstance(value, bool):
-        return "yes" if value else "no"
-    return str(value)
 
 
 class Lifecycle:
@@ -640,16 +630,6 @@ if __name__ == "__main__":
                 "Active deployment snapshot fingerprint does not match its "
                 "manifest; refusing to execute modified snapshot contents")
         return resolved
-
-    def _launcher_command(self, options: ServiceOptions) -> list[str]:
-        command = [
-            str(self.python_bin), str(self.launcher_path),
-            "--root", str(self.root), "--config", str(self.config_path),
-            "--host", options.host, "--port", str(options.port),
-        ]
-        if options.ems_config:
-            command.extend(["--ems-config", options.ems_config])
-        return command
 
     def _launcher_env(self) -> dict:
         env = dict(self.env)
@@ -1260,22 +1240,6 @@ if __name__ == "__main__":
         except (OSError, ValueError, IndexError):
             return None
 
-    def _pid_alive(self, pid: int) -> bool:
-        try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
-            return False
-        except PermissionError:
-            return True
-        except OSError:
-            return False
-        try:
-            stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
-            fields = stat.rsplit(")", 1)[1].split()
-            return fields and fields[0] != "Z"
-        except OSError:
-            return False
-
     def _pid_cmdline(self, pid: int) -> list[str]:
         try:
             raw = Path(f"/proc/{pid}/cmdline").read_bytes()
@@ -1829,10 +1793,6 @@ if __name__ == "__main__":
         if status_result.returncode != 0:
             return revision, branch, True, False
         return revision, branch, bool(status_result.stdout.strip()), True
-
-    def _git_revision_info(self) -> tuple[str | None, str | None, bool]:
-        revision, branch, dirty, _git_ok = self._git_revision_info_state()
-        return revision, branch, dirty
 
     def _copy_working_tree(self, target: Path) -> None:
         for relative in RUNTIME_PATHS:

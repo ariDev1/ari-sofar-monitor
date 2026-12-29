@@ -87,8 +87,6 @@ export const localHistory = (id, {start, end, channels = [], limit = 1000,
   if (includeRaw) params.set("include_raw", "1");
   return get(`${path(id)}/local-history?${params}`, signal);
 };
-export const recordingSessions = (id = "inverter_home", signal) =>
-  get(`${path(id)}/recording-sessions`, signal);
 export const startRecordingSession = (body, id = "inverter_home") =>
   postJson(`${path(id)}/recording-sessions/start`, body);
 export const stopRecordingSession = (sessionId, id = "inverter_home") =>
@@ -149,7 +147,6 @@ export const emsSupervisedRegulation = (id, signal) => get(
   `/api/v1/ems/devices/${encodeURIComponent(id)}/supervised-regulation`, signal);
 export const emsSupervisedRegulationTransfer = id => postJson(
   `/api/v1/ems/devices/${encodeURIComponent(id)}/supervised-regulation/transfer`, {});
-export const emsStatus = signal => get("/api/v1/ems/status", signal);
 export const emsControllerStatus = (signal, limit = 20) => get(
   `/api/v1/ems-controller/status?${new URLSearchParams({limit})}`, signal);
 export const emsControllerEvents = (limit = 50) => get(

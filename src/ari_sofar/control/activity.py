@@ -103,16 +103,6 @@ COMMAND_EVENT_TYPES = {
     "physical_command_verification_recorded",
 }
 
-REGISTER_REG = {
-    "prepare_operating_mode_transition": "0x1110",
-    "prepare_combined_passive_target": "0x1187",
-    "prepare_remote_power_block": "0x1105",
-    "prepare_feed_in_limit_block": "0x1023",
-    "prepare_remote_on_off_control": "0x1104",
-    "prepare_unbalanced_support_mode": "0x1038",
-}
-
-
 def _json(value: Any) -> Any:
     if value is None:
         return None
@@ -1466,12 +1456,6 @@ def annotate_measurement_history(events: list[dict[str, Any]],
             "window_seconds": MEASUREMENT_LINK_WINDOW_SECONDS,
             "exact_stored_measurement": False,
         }
-
-
-def build_observed_events(queries_path: str | Path | None,
-                          devices: list[Mapping[str, Any]],
-                          start_at: str | None, end_at: str | None) -> list[dict[str, Any]]:
-    return _observed_state_events(queries_path, devices, start_at, end_at)
 
 
 def build_observed_events_with_status(
