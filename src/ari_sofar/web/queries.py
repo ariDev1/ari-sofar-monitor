@@ -706,55 +706,71 @@ class EvidenceQueries:
             filter_params.append(kind)
         if require_decoded:
             filters.append("b.decode_outcome='success'")
+        if require_value:
+            filters.append("""EXISTS (SELECT 1 FROM auxiliary_values ev
+                WHERE ev.block_id=b.block_id)""")
         filter_sql = " AND ".join(filters)
+        branch_order = ("ORDER BY b.response_received_at DESC, "
+                        "b.block_id DESC LIMIT 1")
         branches = []
         params = []
 
-        branches.append(f"""SELECT b.block_id AS block_id,
-                    b.response_received_at AS response_received_at
+        branches.append(f"""SELECT * FROM (
+            SELECT b.block_id AS block_id,
+                   b.response_received_at AS response_received_at
             FROM auxiliary_blocks b CROSS JOIN auxiliary_snapshots s
             WHERE s.snapshot_id=b.snapshot_id AND b.parameter_id=?
-              AND b.outcome='success' AND {filter_sql}""")
+              AND b.outcome='success' AND {filter_sql}
+            {branch_order})""")
         params.extend([parameter_id, *filter_params])
 
         prefix = f"{parameter_id}_"
         prefix_upper = parameter_id + chr(ord("_") + 1)
         if plan_block is not None:
-            branches.append(f"""SELECT b.block_id AS block_id,
-                        b.response_received_at AS response_received_at
+            branches.append(f"""SELECT * FROM (
+                SELECT b.block_id AS block_id,
+                       b.response_received_at AS response_received_at
                 FROM auxiliary_blocks b CROSS JOIN auxiliary_snapshots s
                 WHERE s.snapshot_id=b.snapshot_id
                   AND b.parameter_id>=? AND b.parameter_id<?
                   AND b.outcome='success'
                   AND b.start_address>=?
                   AND b.start_address+b.register_count<=?
-                  AND {filter_sql}""")
+                  AND {filter_sql}
+                {branch_order})""")
             params.extend([prefix, prefix_upper, plan_block.address,
                            plan_block.address + plan_block.count,
                            *filter_params])
         else:
-            branches.append(f"""SELECT b.block_id AS block_id,
-                        b.response_received_at AS response_received_at
+            branches.append(f"""SELECT * FROM (
+                SELECT b.block_id AS block_id,
+                       b.response_received_at AS response_received_at
                 FROM auxiliary_blocks b CROSS JOIN auxiliary_snapshots s
                 WHERE s.snapshot_id=b.snapshot_id
                   AND b.parameter_id>=? AND b.parameter_id<?
-                  AND b.outcome='success' AND {filter_sql}""")
+                  AND b.outcome='success' AND {filter_sql}
+                {branch_order})""")
             params.extend([prefix, prefix_upper, *filter_params])
-
-        branches.append(f"""SELECT b.block_id AS block_id,
-                    b.response_received_at AS response_received_at
-            FROM auxiliary_values v CROSS JOIN auxiliary_blocks b
-            CROSS JOIN auxiliary_snapshots s
-            WHERE s.snapshot_id=b.snapshot_id AND b.block_id=v.block_id
-              AND json_extract(v.value_json,'$.plan_block_name')=?
-              AND b.outcome='success' AND {filter_sql}""")
-        params.extend([parameter_id, *filter_params])
 
         candidate = db.execute(
             "SELECT block_id,response_received_at FROM ("
             + " UNION ALL ".join(branches) +
             ") ORDER BY response_received_at DESC,block_id DESC LIMIT 1",
             params).fetchone()
+        if candidate is None:
+            # Compatibility fallback for rows whose stored plan_block_name is
+            # present but whose parameter id is not the reviewed block name or
+            # bounded parent prefix. Current diagnostic blocks always match the
+            # structural branches above; only legacy/custom rows need this.
+            candidate = db.execute(f"""SELECT b.block_id AS block_id,
+                        b.response_received_at AS response_received_at
+                FROM auxiliary_values v CROSS JOIN auxiliary_blocks b
+                CROSS JOIN auxiliary_snapshots s
+                WHERE s.snapshot_id=b.snapshot_id AND b.block_id=v.block_id
+                  AND json_extract(v.value_json,'$.plan_block_name')=?
+                  AND b.outcome='success' AND {filter_sql}
+                ORDER BY b.response_received_at DESC,b.block_id DESC LIMIT 1""",
+                [parameter_id, *filter_params]).fetchone()
         if candidate is None:
             return None
         value_join = ("JOIN" if require_value else "LEFT JOIN")
