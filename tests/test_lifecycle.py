@@ -446,6 +446,12 @@ def test_lifecycle_stop_timeout_has_margin_beyond_systemd(tmp_path, monkeypatch)
     assert default_lifecycle.stop_timeout >= 40.0
     unit = default_lifecycle._render_unit(default_lifecycle.service_options())
     assert "TimeoutStopSec=30" in unit
+    assert "Environment=MALLOC_ARENA_MAX=2" in unit
+    assert default_lifecycle._launcher_env()["MALLOC_ARENA_MAX"] == "2"
+    override_env = {**default_lifecycle.env, "MALLOC_ARENA_MAX": "4"}
+    override_lifecycle = Lifecycle(
+        work, state_dir=work / ".ari-sofar-runtime", env=override_env)
+    assert override_lifecycle._launcher_env()["MALLOC_ARENA_MAX"] == "4"
 
     captured = []
     original = lifecycle._systemctl

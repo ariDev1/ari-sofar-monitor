@@ -202,6 +202,9 @@ Measured facts (read-only production process, not modified):
   production measurement: set `MALLOC_ARENA_MAX=2` in the service environment
   (or verify allocator behavior after compact response deployment), record RSS
   every minute for 24 h, and inspect top heap mappings if still above budget.
+  The lifecycle-rendered Viewer unit now sets `Environment=MALLOC_ARENA_MAX=2`
+  and standalone launches default the same variable while preserving an
+  explicit operator override.
   Database maintenance/compaction remains a separate authorized operation with
   backup; no production DB maintenance was performed in this phase.
 

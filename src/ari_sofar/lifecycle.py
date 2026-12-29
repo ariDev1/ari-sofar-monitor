@@ -634,6 +634,9 @@ if __name__ == "__main__":
     def _launcher_env(self) -> dict:
         env = dict(self.env)
         env.pop("PYTHONPATH", None)
+        # Bound glibc per-thread allocator arenas for the multi-threaded Viewer;
+        # Phase 10 evidence showed lower retained RSS under serialization load.
+        env.setdefault("MALLOC_ARENA_MAX", "2")
         env["ARI_SOFAR_STATE_DIR"] = str(self.state_dir)
         return env
 
@@ -1653,6 +1656,7 @@ if __name__ == "__main__":
             f"WorkingDirectory={self.state_dir}",
             "UMask=0077",
             "NoNewPrivileges=yes",
+            "Environment=MALLOC_ARENA_MAX=2",
             f"ExecStart={exec_line}",
             "Restart=on-failure",
             "RestartSec=5",
