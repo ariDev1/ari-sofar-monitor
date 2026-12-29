@@ -1444,7 +1444,7 @@ def test_browser_pcc_source_note_and_battery_direction(browser_service):
           power.value = 0;
           measurements.renderMeasurements(snapshot, device, {fresh: true});
           const idle = direction();
-          return {note, helpTitle: help.title, helpText:
+          return {note, helpTitle: help.getAttribute('aria-label') || '', helpText:
             document.getElementById('ac-help-text').textContent,
             charging, discharging, idle};
         }""")

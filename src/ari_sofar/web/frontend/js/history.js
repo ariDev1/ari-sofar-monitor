@@ -1496,7 +1496,7 @@ export function renderPlot() {
       electricalPresentation(s.channel, seriesSample.value, seriesSample, {
         valueText: "value",
       }).direction : null;
-    segment.title = `${s.channel} · ${persistent ?
+    segment.dataset.title = `${s.channel} · ${persistent ?
       "persistent Omarchy recorded history" :
       diagnostic ? "stored diagnostic evidence" :
       s.channel.includes("candidate") ? "provisional definition" : "exact stored channel"}${unsupported ?
@@ -1971,7 +1971,7 @@ export async function select(item, pin = true) {
         indicator, info, prefix: span.textContent,
         suffix: color ? undefined : undefined});
     }
-    span.title = [directionTitle, info?.symbols ? info.description : null]
+    span.dataset.title = [directionTitle, info?.symbols ? info.description : null]
       .filter(Boolean).join("; ");
     summary.append(span);
   };
@@ -2085,7 +2085,7 @@ function renderDiagnosticSelection(pinned) {
       span.append(indicator);
       applyMeasurementIndicator(span, measurement, {
         indicator, info, prefix: span.textContent});
-      span.title = info.description;
+      span.dataset.title = info.description;
     }
     summary.append(span);
   };

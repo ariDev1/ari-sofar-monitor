@@ -3205,7 +3205,7 @@ function renderEnergyBalance(payload) {
       entry.cell.dataset.valueAvailable = "false";
       entry.cell.dataset.available = "false";
       entry.cell.dataset.reason = valueRow.reason || "unavailable";
-      entry.row.title = `${spec.label} unavailable: ${valueRow.reason || "unavailable"}`;
+      entry.row.dataset.title = `${spec.label} unavailable: ${valueRow.reason || "unavailable"}`;
       entry.strong.title = `Unavailable · ${valueRow.reason || "unavailable"}`;
       const info = {symbols: "", description: "", origin: "unavailable"};
       applyMeasurementIndicator(entry.cell, null,
@@ -3247,7 +3247,7 @@ function renderEnergyBalance(payload) {
       info.description];
     entry.strong.textContent = prefix + number.toFixed(digits);
     entry.strong.title = titleParts.filter(Boolean).join(" · ");
-    entry.row.title = titleParts.filter(Boolean).join(" · ");
+    entry.row.dataset.title = titleParts.filter(Boolean).join(" · ");
   }
 }
 function energyBalanceKey(deviceId, windowS, snapshotKey) {
@@ -3603,7 +3603,7 @@ export function renderMeasurements(snapshot, device = null, status = null) {
     const info = measurementIndicator(calculation, {
       valueText: strong.textContent, direction: presentation.direction,
     });
-    span.title = calculation ? `${evidence}; ${info.description}` : evidence;
+    span.dataset.title = calculation ? `${evidence}; ${info.description}` : evidence;
     if (calculation) {
       const indicator = document.createElement("sup");
       indicator.className = "measurement-indicator";

@@ -373,12 +373,12 @@ def test_history_channel_markers_exact_sample_inspection_and_clipboard(workspace
             valueColour: getComputedStyle(value).color,
             valueRect: value.getBoundingClientRect(),
             whiteSpace: getComputedStyle(value).whiteSpace,
-            title: measurement.title,
+            title: measurement.dataset.title || '',
             indicator: measurement.querySelector('.measurement-indicator')?.textContent || "",
             indicatorAria: measurement.querySelector('.measurement-indicator')
               ?.getAttribute('aria-label') || "",
             l1Colour: rowL1 ? getComputedStyle(rowL1.querySelector('strong')).color : null,
-            l1Title: rowL1?.title || '',
+            l1Title: rowL1?.dataset.title || '',
           };
         }""")
         assert "W" in summary["valueText"] and (
@@ -454,7 +454,7 @@ def test_four_quadrant_direction_components_and_estimated_quality(workspace_serv
                   colour: getComputedStyle(row.querySelector('strong')).color,
                   className: row.querySelector('strong').className,
                   indicator: row.querySelector('.measurement-indicator')?.textContent || '',
-                  title: row.title}]));
+                  title: row.dataset.title || ''}]));
               return {
                 pStroke: pComp ? getComputedStyle(pComp).stroke : null,
                 qStroke: qComp ? getComputedStyle(qComp).stroke : null,

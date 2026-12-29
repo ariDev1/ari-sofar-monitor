@@ -317,7 +317,7 @@ export function renderQuadrant(snapshot) {
       applyMeasurementIndicator(number, measurement, {
         indicator, info: indicatorInfo, prefix: evidence, separator: "; "});
     }
-    row.title = [evidence,
+    row.dataset.title = [evidence,
       presentation.direction ?
         presentation.direction.accessibleLabel : null,
       indicatorInfo?.description].filter(Boolean).join("; ");

@@ -49,7 +49,8 @@ def read_cell(page, channel):
         badge: cell.querySelector('.diagnostic-badge') !== null,
         className: cell.className,
         title: strong.title,
-        markerTitle: marker ? marker.title : '',
+        markerTitle: marker ? marker.getAttribute('title') : null,
+        markerTooltip: marker ? marker.dataset.measurementTooltip || '' : '',
         markerAria: marker ? marker.getAttribute('aria-label') : '',
         markerTabindex: marker ? marker.getAttribute('tabindex') : null,
         indicatorMinWidth: marker ? getComputedStyle(marker).minWidth : null,
@@ -109,6 +110,9 @@ def test_measurement_symbol_semantics_and_tooltips(workspace_service):
         assert "Assumption:" in apparent["title"]
         assert "Calculation eligibility:" in apparent["title"]
         assert apparent["markerTabindex"] == "0"
+        assert apparent["markerTitle"] is None
+        assert "S = U_RMS × I_RMS" in apparent["markerTooltip"]
+        assert "Measurement origin" in apparent["markerTooltip"]
         assert "Indicator *" in apparent["markerAria"]
         assert apparent["indicatorMinWidth"] not in ("0px", "auto")
         # Nonactive magnitude and PF are calculated; formulas and source
@@ -441,7 +445,7 @@ def test_quadrant_readout_symbols_and_geometry_preserved(workspace_service):
             const strong = row.querySelector('strong');
             rows[label] = {text: strong?.textContent,
               symbol: row.querySelector('.measurement-indicator')?.textContent || '',
-              title: row.title,
+              title: row.dataset.title || '',
               colour: strong ? getComputedStyle(strong).color : null};
           }
           const svg = document.querySelector('#pq-plot');
@@ -502,6 +506,74 @@ def test_indicator_elements_are_reused_not_rebuilt(workspace_service):
         }""")
         assert reused == {"sameNode": True, "sameKey": True, "symbols": "*"}
         page.close()
+        browser.close()
+
+
+def test_provenance_marker_custom_tooltip_has_no_native_title_across_refreshes(
+        workspace_service):
+    playwright = pytest.importorskip("playwright.sync_api")
+    with playwright.sync_playwright() as tool:
+        browser = tool.chromium.launch()
+        page = browser.new_page(viewport={"width": 1665, "height": 895})
+        errors = []
+        page.on("pageerror", lambda error: errors.append(str(error)))
+        open_viewer(page, workspace_service)
+        device_id = workspace_service["first"].id
+        _render_fresh(page, device_id)
+        marker = page.locator(
+            "td[data-channel=inverter_apparent_power_l1] .measurement-indicator")
+        assert marker.inner_text() == "*"
+        assert marker.get_attribute("title") is None
+        marker_state = marker.evaluate("""m => ({
+          tooltip: m.dataset.measurementTooltip || '',
+          aria: m.getAttribute('aria-label') || '',
+          ancestorTitle: Boolean(m.closest('[title]')),
+        })""")
+        assert "Measurement origin" in marker_state["tooltip"]
+        assert "S = U_RMS × I_RMS" in marker_state["tooltip"]
+        assert "Indicator *" in marker_state["aria"]
+        assert marker_state["ancestorTitle"] is False
+        marker.hover()
+        tooltip = page.locator("#measurement-origin-tooltip")
+        tooltip.wait_for(state="visible", timeout=5000)
+        first_text = tooltip.inner_text()
+        assert "Measurement origin" in first_text
+        assert "S = U_RMS × I_RMS" in first_text
+        native_sources = page.evaluate("""() => [...document.querySelectorAll(
+          '.measurement-indicator:not(.is-empty)')].flatMap(marker => {
+            const hits = [];
+            if (marker.hasAttribute('title')) hits.push('self');
+            let ancestor = marker.parentElement;
+            while (ancestor && ancestor !== document.body) {
+              if (ancestor.hasAttribute('title'))
+                hits.push(ancestor.tagName + '.' + ancestor.className);
+              ancestor = ancestor.parentElement;
+            }
+            return hits;
+          })""")
+        assert native_sources == []
+        assert all(button.get_attribute("title") is None
+                   for button in page.locator(".context-help").all())
+        for cycle in range(2):
+            page.evaluate("""async ({deviceId, cycle}) => {
+              const measurements = await import('/static/js/measurements.js');
+              const snapshot = await (await fetch(
+                `/api/v1/devices/${deviceId}/latest`)).json();
+              const derived = snapshot.derived.inverter_apparent_power_l1;
+              derived.sources = (derived.sources || []).map((source, index) => ({
+                ...source,
+                response_received_at: new Date(
+                  Date.now() + (cycle + 1) * 1000 + index).toISOString(),
+              }));
+              derived.formula = `${derived.formula || ''} refresh-${cycle}`;
+              measurements.renderMeasurements(snapshot, {id: deviceId}, {fresh: true});
+            }""", {"deviceId": device_id, "cycle": cycle})
+            page.wait_for_timeout(150)
+            assert marker.get_attribute("title") is None
+            assert marker.evaluate("m => !m.closest('[title]')")
+            assert tooltip.is_visible()
+            assert tooltip.inner_text() == first_text
+        assert not errors, errors
         browser.close()
 
 

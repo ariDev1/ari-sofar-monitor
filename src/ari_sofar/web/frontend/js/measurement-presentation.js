@@ -421,6 +421,9 @@ export function applyMeasurementIndicator(host, measurement, options = {}) {
   const stateKey = `${info.symbols}|${info.origin}|${
     info.qualification || ""}|${info.estimated}|${info.unavailable}`;
   const key = info.symbols ? `${stateKey}|${tooltip}` : stateKey;
+  // The custom Viewer tooltip owns this element's hover/focus content; a
+  // native title attribute would render a second browser tooltip.
+  indicator.removeAttribute("title");
   if (indicator.dataset.indicatorKey !== key) {
     indicator.dataset.indicatorKey = key;
     indicator.textContent = info.symbols;
@@ -432,15 +435,16 @@ export function applyMeasurementIndicator(host, measurement, options = {}) {
       indicator.removeAttribute("aria-hidden");
       indicator.setAttribute("tabindex", "0");
       indicator.setAttribute("role", "note");
+      indicator.dataset.measurementTooltip = tooltip;
       indicator.setAttribute("aria-label", [
-        info.accessibleLabel, options.suffix].filter(Boolean).join(". "));
-      indicator.title = tooltip;
+        options.prefix, info.accessibleLabel, options.suffix
+      ].filter(Boolean).join(". "));
     } else {
       indicator.setAttribute("aria-hidden", "true");
       indicator.removeAttribute("tabindex");
       indicator.removeAttribute("role");
       indicator.removeAttribute("aria-label");
-      indicator.removeAttribute("title");
+      delete indicator.dataset.measurementTooltip;
     }
   }
   return info;
@@ -478,7 +482,7 @@ function positionTooltip(target) {
 
 function showOriginTooltip(target) {
   if (!target) return;
-  const text = target.title || "";
+  const text = target.dataset.measurementTooltip || "";
   if (!text) return;
   const node = ensureTooltipNode();
   node.textContent = text.replace(/;\s+/g, "\n");

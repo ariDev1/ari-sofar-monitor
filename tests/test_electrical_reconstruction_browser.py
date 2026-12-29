@@ -205,7 +205,7 @@ def _read_cell(page, channel):
         value: strong.textContent.replace(/[*†≈]/g, ''),
         symbol: marker ? marker.textContent : null,
         origin: cell.dataset.origin, qualification: cell.dataset.qualification,
-        title: strong.title, markerTitle: marker ? marker.title : '',
+        title: strong.title, markerTitle: marker ? marker.getAttribute('title') : null,
         markerAria: marker ? marker.getAttribute('aria-label') : ''};
     }""", channel)
 
@@ -438,7 +438,7 @@ def test_quadrant_unsigned_magnitude_never_becomes_signed_vector(
             const label = row.querySelector('b')?.textContent;
             rows[label] = {text: row.querySelector('strong')?.textContent,
               symbol: row.querySelector('.measurement-indicator')?.textContent || '',
-              title: row.title};
+              title: row.dataset.title || ''};
           }
           return {rows, vectors: document.querySelectorAll('#pq-plot .vector').length,
             activeOnly: document.querySelectorAll('#pq-plot .active-only').length,

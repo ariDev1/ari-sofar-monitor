@@ -532,7 +532,10 @@ function renderChannels(entries) {
     if (!entry.available) {
       const missing = node("sup", {className: "measurement-indicator"},
         "—");
-      missing.title = "Unavailable channel for this device/definition";
+      missing.dataset.measurementTooltip =
+        "Unavailable channel for this device/definition";
+      missing.setAttribute("aria-label",
+        "Unavailable channel for this device/definition");
       chip.append(missing);
     } else if (info.symbols) {
       const sup = node("sup", {className: "measurement-indicator"});
@@ -785,11 +788,14 @@ function renderLegend(entries, events) {
     styleChannelDot(dot, entry);
     item.append(dot, document.createTextNode(
       `${entry.label}${entry.unit ? ` (${entry.unit})` : ""}`));
+    let itemTitle = "";
     if (!entry.available) {
       const missing = node("sup", {className: "measurement-indicator"}, "—");
-      missing.title = "Unavailable measurement for this device";
+      missing.dataset.measurementTooltip =
+        "Unavailable measurement for this device";
+      missing.setAttribute("aria-label", "Unavailable measurement for this device");
       item.append(missing);
-      item.title = `${entry.label} is unavailable for this device/definition`;
+      itemTitle = `${entry.label} is unavailable for this device/definition`;
     } else if (info.symbols) {
       const sup = node("sup", {className: "measurement-indicator"});
       item.append(sup);
@@ -798,8 +804,9 @@ function renderLegend(entries, events) {
       });
     }
     if (samples.length) {
-      item.title = item.title || `${entry.channel} · ${samples.length} stored samples`;
+      itemTitle = itemTitle || `${entry.channel} · ${samples.length} stored samples`;
     }
+    if (itemTitle) item.dataset.title = itemTitle;
     el.legend.append(item);
   }
   if (events.length) {
@@ -870,7 +877,6 @@ function renderSampleInspector(entries) {
   if (presentation.direction) {
     valueLine.dataset.direction = presentation.direction.state;
     valueLine.dataset.directionUnvalidated = presentation.direction.unvalidated ? "true" : "false";
-    valueLine.title = presentation.direction.accessibleLabel;
     valueLine.setAttribute("aria-label", `${sampleText}; ` +
       presentation.direction.accessibleLabel);
   }
@@ -1392,7 +1398,7 @@ function buildElements(card) {
   const legend = node("div", {className: "response-legend", id: "control-response-legend"});
   const sample = node("div", {className: "response-sample-inspector",
     id: "control-response-sample"});
-  card.title = "Stored history only · no extra device requests · markers distinguish " +
+  card.dataset.title = "Stored history only · no extra device requests · markers distinguish " +
     "verified parameter changes from failed, uncertain, unverified or refused outcomes.";
   body.append(toolbar, config, cardStatus, plots, legend, sample);
   card.append(body);
