@@ -12,6 +12,7 @@ import {
 } from "./api.js";
 import {baselineForField, getBaselineState} from "./baseline.js";
 import {createRefreshScheduler} from "./refresh-scheduler.js";
+import {bindExpandable, setExpandableDevice} from "./expandable-state.js";
 import {interactiveControlSummary, clearConditionalCache} from "./api.js";
 import {
   mountUnifiedControl, refreshUnifiedControl, setUnifiedControlActive,
@@ -2019,6 +2020,19 @@ function mountSkeleton() {
   const summaryTools = unified.overview.querySelector("#operator-summary-tools");
   if (summaryTools) summaryTools.append(authOpen, restoreFinish);
   if (closeButton && summaryTools) summaryTools.append(closeButton);
+  for (const node of [
+    operatorDetails, authAdvanced, authTechnical, peakTechnical,
+    remoteTechnicalDetails, commissioning, criteriaDetails, criteriaConfig,
+    advanced, researchDetails,
+  ]) {
+    if (!node || !node.id) continue;
+    bindExpandable(node, `inverter-control:${node.id}`, {defaultOpen: false});
+  }
+  // The top-level Details / Diagnostics container is Viewer panel chrome used
+  // across device switches (status/authorization header lives inside it).
+  bindExpandable(operatorDiagnostics,
+    "inverter-control:control-details-diagnostics",
+    {defaultOpen: false, scope: "global"});
   const manualWorkspace = el("div", {
     className: "operator-manual-workspace", id: "operator-manual-workspace",
   });
@@ -2306,6 +2320,7 @@ function resetWorkspaceForDevice(deviceId) {
     state.timers.measurement = null;
   }
   state.deviceId = deviceId;
+  setExpandableDevice(deviceId);
   state.control = null;
   state.controlDeviceId = null;
   state.error = false;
@@ -7658,6 +7673,8 @@ function renderEmsTransferModal() {
       "Previous stored profile remains available for rollback."));
   }
   evidenceDetails.append(evidenceBody);
+  bindExpandable(evidenceDetails, "inverter-control:control-ems-transfer-evidence",
+    {defaultOpen: false});
   host.append(evidenceDetails);
   const actions = el("div", {className: "control-button-row"});
   const confirm = el("button", {type: "button", className: "control-primary",
@@ -7813,6 +7830,7 @@ export function setupInverterControl() {
   window.addEventListener("ari:selected-device", event => {
     const deviceId = event?.detail?.deviceId || null;
     if (!deviceId) return;
+    setExpandableDevice(deviceId);
     state.selectedDevice = deviceId;
     updateControlDeviceLabels(deviceId);
     if (!panel.hidden) loadControlWorkspace(deviceId).catch(console.error);
@@ -7835,6 +7853,8 @@ export async function loadControlTechnicalDiagnostics(deviceId, host) {
   pre.className = "control-pre";
   pre.textContent = "Loading inverter control diagnostics…";
   details.append(summary, pre);
+  bindExpandable(details, "inverter-control:control-technical-diagnostics",
+    {defaultOpen: false});
   host.append(details);
   try {
     const payload = await interactiveControlState(deviceId);

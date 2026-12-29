@@ -7,6 +7,7 @@ import {
   emsControllerControl, emsControllerProfiles,
   emsControllerProfileSave, emsControllerProfileDelete,
 } from "./api.js";
+import {bindExpandable, setExpandableDevice} from "./expandable-state.js";
 
 const REFRESH_MS = 5000;
 const DEFAULT_BOUNDS = {
@@ -654,14 +655,13 @@ function valueRow(label, stored, actual, unit, differs, key = null) {
 
 function collapsible(host, key, title, builder, {open = null} = {}) {
   const details = el("details", {className: "ems-collapsible", dataset: {section: key}});
-  if (open !== null ? open : Boolean(state.sections[key])) details.open = true;
-  details.addEventListener("toggle", () => {
-    state.sections[key] = details.open;
-  });
   details.append(el("summary", {}, title));
   const body = el("div", {className: "ems-collapsible-body"});
   builder(body);
   details.append(body);
+  bindExpandable(details, `inverter-control:ems:${key}`, {
+    defaultOpen: open !== null ? Boolean(open) : false,
+  });
   host.append(details);
   return details;
 }
@@ -1235,6 +1235,7 @@ function renderOperatorWarnings(controller) {
     summary.append(el("strong", {}, item.title),
       el("span", {className: "operator-warning-meaning"}, item.meaning));
     node.append(summary, el("p", {className: "operator-warning-detail"}, item.detail || item.meaning));
+    bindExpandable(node, `inverter-control:warning:${item.key}`, {defaultOpen: false});
     host.append(node);
   }
 }
@@ -2306,6 +2307,8 @@ function renderPanel() {
     details.append(el("summary", {}, "Details / Diagnostics"));
     detailsHost = el("div", {className: "operator-details-body", id: "operator-details-body"});
     details.append(detailsHost);
+    bindExpandable(details, "inverter-control:control-details-diagnostics",
+      {defaultOpen: false});
     outerHost.append(details);
   }
   detailsHost.replaceChildren();
@@ -2458,6 +2461,8 @@ function renderPanel() {
   unavailable.append(el("summary", {}, "Unavailable actions"));
   const unavailableBody = el("div", {className: "operator-unavailable-body"});
   unavailable.append(unavailableBody);
+  bindExpandable(unavailable, "inverter-control:operator-unavailable-actions",
+    {defaultOpen: false});
   primarySection.append(unavailable);
   const actionButton = (action, label, id, {primary = false, danger = false,
     title = "", confirmText = "", openManual = false, payload = {},
@@ -3300,6 +3305,7 @@ export async function refreshUnifiedControl(options = {}) {
 
 export function updateUnifiedManualState(data) {
   if (!state.elements.overview) return;
+  if (data?.deviceId) setExpandableDevice(data.deviceId);
   state.manual = data || null;
   renderOverview();
   if (state.open) {

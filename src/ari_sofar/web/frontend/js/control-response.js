@@ -7,6 +7,7 @@ import {
   series as querySeries,
 } from "./api.js";
 import {renderTimeSeriesChart} from "./chart.js";
+import {bindExpandable} from "./expandable-state.js";
 import {formatValue} from "./formatting.js";
 import {state as historyState} from "./history.js";
 import {
@@ -911,6 +912,8 @@ function renderSampleInspector(entries) {
     dl.append(node("dt", {}, key), node("dd", {}, String(value ?? "—")));
   }
   details.append(dl);
+  bindExpandable(details, "inverter-control:response-sample-details",
+    {defaultOpen: false});
   el.sample.append(details);
 }
 
