@@ -801,21 +801,94 @@ async def cycle(request):
     return web.json_response(result)
 
 
-INTERNAL_RAW_BLOCK_NAMES = frozenset({"state", "internal_mask", "dc_bus_voltage"})
+INTERNAL_RAW_BLOCK_NAMES = frozenset({
+    "state", "internal_mask", "internal_measurement_mask", "dc_bus_voltage",
+})
 RAW_BLOCK_NAMES = frozenset({
     "all", "ac", "pv", "battery", "connection", "internal",
     *INTERNAL_RAW_BLOCK_NAMES,
 })
 
 
+def _attach_raw_registers(blocks, measurements, definitions, *, snapshot=False):
+    for block in blocks:
+        words = block["raw_words"]
+        block["registers"] = []
+        if snapshot:
+            provenance = block.get("provenance")
+            evidence_catalogue = (
+                (provenance.get("catalogue_id"),
+                 provenance.get("catalogue_version"))
+                if isinstance(provenance, Mapping) else (None, None))
+        else:
+            evidence_catalogue = (
+                block.get("catalogue_id"), block.get("catalogue_version"))
+        block["current_catalogue_mapping_matches_evidence"] = (
+            evidence_catalogue == (definitions.id, definitions.version))
+        if words is None:
+            continue
+        for offset, word in enumerate(words):
+            address = block["start_address"] + offset
+            # Never attach a newer catalogue's definitions to historical raw evidence.
+            definition = (definitions.at(address)
+                          if block["current_catalogue_mapping_matches_evidence"] else None)
+            decoded = next((m for m in measurements
+                            if m.get("block_id") == block["block_id"]
+                            and m.get("raw_address") is not None
+                            and m["raw_address"] <= address <
+                            m["raw_address"] + len(m.get("raw_words") or [])), None)
+            block["registers"].append({"address": address, "offset": offset,
+                "word": word, "hex": f"0x{word:04X}",
+                "signed_i16_candidate": word - 65536 if word >= 32768 else word,
+                "definition": definition.id if definition else None,
+                "data_type": definition.data_type if definition else None,
+                "scale": definition.scale if definition else None,
+                "location": definition.location if definition else None,
+                "semantic_status": definition.semantic_status if definition else None,
+                "sign_status": definition.sign_status if definition else None})
+            block["registers"][-1].update({
+                "decoded_measurement_id": decoded["name"] if decoded else None,
+                "decoded_value": decoded["value"] if decoded else None,
+                "decoded_unit": decoded["unit"] if decoded else None,
+                "decoded_original_words": decoded["raw_words"] if decoded else None})
+
+
 async def raw(request):
     device = _device(request)
-    result = await _query(request, "raw", device.id, request.query.get("cycle_id"))
-    if result is None:
-        raise web.HTTPNotFound()
     block_name = request.query.get("block", "all")
     if block_name not in RAW_BLOCK_NAMES:
         raise web.HTTPBadRequest(text="Unknown block")
+    definitions = _runtime(request).catalogues.get(device.id)
+    requested_cycle = request.query.get("cycle_id")
+    snapshot_projection = bool(
+        getattr(device, "transport", None) == "shared_snapshot" and
+        (not requested_cycle or
+         requested_cycle.startswith(f"omarchy:{device.id}:")))
+    if snapshot_projection:
+        try:
+            projected = await _ari_snapshot_latest(request, device)
+        except Exception as exc:
+            return web.json_response({
+                "device_id": device.id,
+                "online": False,
+                "source": "omarchy_ram_snapshot",
+                "error": str(exc),
+            }, status=503)
+        result = {
+            "device_id": device.id,
+            "cycle_id": projected["cycle"]["cycle_id"],
+            # Copy blocks before register enrichment; the projection is cached
+            # and must remain identical to the /latest response.
+            "blocks": [dict(block) for block in projected.get("blocks") or []],
+        }
+        measurements = projected.get("measurements") or []
+    else:
+        result = await _query(request, "raw", device.id, requested_cycle)
+        if result is None:
+            raise web.HTTPNotFound()
+        decoded_cycle = (await _query(request, "cycle", device.id, result["cycle_id"])
+                         if result["cycle_id"] else None)
+        measurements = decoded_cycle["measurements"] if decoded_cycle else []
     if block_name == "internal":
         # Internal evidence is stored under the actual reviewed block names;
         # preserve those block identities and raw words unchanged.
@@ -823,41 +896,9 @@ async def raw(request):
                             if b["name"] in INTERNAL_RAW_BLOCK_NAMES]
     elif block_name != "all":
         result["blocks"] = [b for b in result["blocks"] if b["name"] == block_name]
-    decoded_cycle = (await _query(request, "cycle", device.id, result["cycle_id"])
-                     if result["cycle_id"] else None)
-    measurements = decoded_cycle["measurements"] if decoded_cycle else []
-    definitions = _runtime(request).catalogues.get(device.id)
     if definitions:
-        for block in result["blocks"]:
-            words = block["raw_words"]
-            block["registers"] = []
-            block["current_catalogue_mapping_matches_evidence"] = (
-                block["catalogue_id"] == definitions.id and
-                block["catalogue_version"] == definitions.version)
-            if words is None:
-                continue
-            for offset, word in enumerate(words):
-                address = block["start_address"] + offset
-                # Never attach a newer catalogue's definitions to historical raw evidence.
-                definition = (definitions.at(address)
-                              if block["current_catalogue_mapping_matches_evidence"] else None)
-                decoded = next((m for m in measurements if m["block_id"] == block["block_id"]
-                                and m["raw_address"] <= address <
-                                m["raw_address"] + len(m["raw_words"])), None)
-                block["registers"].append({"address": address, "offset": offset,
-                    "word": word, "hex": f"0x{word:04X}",
-                    "signed_i16_candidate": word - 65536 if word >= 32768 else word,
-                    "definition": definition.id if definition else None,
-                    "data_type": definition.data_type if definition else None,
-                    "scale": definition.scale if definition else None,
-                    "location": definition.location if definition else None,
-                    "semantic_status": definition.semantic_status if definition else None,
-                    "sign_status": definition.sign_status if definition else None})
-                block["registers"][-1].update({
-                    "decoded_measurement_id": decoded["name"] if decoded else None,
-                    "decoded_value": decoded["value"] if decoded else None,
-                    "decoded_unit": decoded["unit"] if decoded else None,
-                    "decoded_original_words": decoded["raw_words"] if decoded else None})
+        _attach_raw_registers(result["blocks"], measurements, definitions,
+                              snapshot=snapshot_projection)
     return web.json_response(result)
 
 
