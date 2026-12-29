@@ -1,5 +1,20 @@
 // Display only. Never use formatted strings as measurement evidence.
 import {powerSignClass, quantityOf, electricalPresentation} from "./color-semantics.js";
+const CANONICAL_UNITS = Object.freeze({
+  w: "W", v: "V", a: "A", va: "VA", var: "var", wh: "Wh", kwh: "kWh",
+  kw: "kW", mw: "MW", hz: "Hz", c: "°C", "°c": "°C", raw: "raw", pp: "pp",
+  "%": "%",
+});
+export function normalizeUnit(unit) {
+  if (unit === null || unit === undefined) return "";
+  const text = String(unit).trim();
+  if (!text) return "";
+  const lowered = text.toLowerCase();
+  if (CANONICAL_UNITS[lowered]) return CANONICAL_UNITS[lowered];
+  if (/^code(\s+.*)?$/i.test(text))
+    return `Code${text.slice(4)}`;
+  return text;
+}
 export function signedQuantity(name, unit) {
   if (name === "configured_capacity") return false;
   if (name?.includes("estimated_reactive_power")) return false;

@@ -175,7 +175,7 @@ def test_browser_independent_previous_bus_observation(internal_previous_service)
         assert latest["internal"]["dc_bus"]["latest_cycle_measurement"] is None
         assert latest["internal"]["dc_bus"]["measurement"]["raw_words"] == [6840]
         assert latest["internal"]["dc_bus"]["observed_at"] !=             latest["internal"]["state"]["observed_at"]
-        assert "Previous observation" in page.locator(
+        assert "Latest observation — not in current snapshot" in page.locator(
             "#internal-bus-status").inner_text()
         page.locator(".internal-technical > summary").click()
         assert "fresh_previous_observation" in page.locator(

@@ -3,7 +3,7 @@
 // Presentation only: collapsing changes nothing about acquisition, storage,
 // calculations or provenance. The workspace preference belongs to this browser
 // and is keyed by stable panel identifiers, never by device.
-import {formatValue} from "./formatting.js";
+import {formatValue, normalizeUnit} from "./formatting.js";
 import {electricalPresentation} from "./color-semantics.js";
 
 export const PANEL_IDS = Object.freeze([
@@ -455,7 +455,7 @@ const statusText = (measurement, status) => {
   return marks.length ? ` · ${marks.join(" · ")}` : "";
 };
 const valueText = (measurement, name) => measurement ?
-  `${formatValue(measurement.value, name, measurement.unit)} ${measurement.unit}` :
+  `${formatValue(measurement.value, name, measurement.unit)} ${normalizeUnit(measurement.unit)}`.trim() :
   "not available";
 const valuePart = (measurement, name, {stale = false} = {}) => {
   if (!measurement) return "not available";
@@ -477,8 +477,8 @@ const humanState = value => {
 };
 const internalText = item => {
   if (!item?.measurement) return "not observed";
-  const units = item.measurement.unit;
-  const value = `${formatValue(item.measurement.value, item.measurement.name, units)} ${units}`;
+  const units = normalizeUnit(item.measurement.unit);
+  const value = `${formatValue(item.measurement.value, item.measurement.name, units)} ${units}`.trim();
   const flags = {stale_observation: "stale", fresh_previous_observation: "previous",
     unsupported: "unsupported", never_acquired: "not observed",
     capability_unknown: "capability unknown"};
@@ -543,7 +543,7 @@ export function updateSummaries({snapshot, status, quadrant} = {}) {
         combined.value, derived, {valueText: "value", unit: combined.unit, stale});
       setPanelSummaryParts("dc-input", [{
         text: `${formatValue(combined.value, "pv_interface_combined_power", combined.unit)} ` +
-          `${combined.unit} *`,
+          `${normalizeUnit(combined.unit)} *`,
         className: info.className,
         title: info.direction ? info.direction.accessibleLabel : "",
         direction: info.direction?.state || "",
@@ -615,7 +615,7 @@ export function updateSummaries({snapshot, status, quadrant} = {}) {
         Math.trunc(Number(pcuSelector.value)) : null;
       const stateLabel = pcuState ? pcuStateLabel(pcuState.value) : null;
       if (!pcuSelector && !pcuState && !pcuPower) {
-        setPanelSummary("battery-pcu", `PCU telemetry not acquired${stale ? " · stale" : ""}`);
+        setPanelSummary("battery-pcu", `PCU telemetry not in current snapshot${stale ? " · stale" : ""}`);
       } else {
         setPanelSummaryParts("battery-pcu", [
           selectorValue != null ? `PCU ${selectorValue}` : "PCU —",
@@ -643,9 +643,9 @@ export function updateSummaries({snapshot, status, quadrant} = {}) {
     const qInfo = quadrant.q ? electricalPresentation(qName, quadrant.q.value,
       quadrant.q, {valueText: "value", unit: quadrant.q.unit, stale}) : null;
     const p = quadrant.p ? `${formatValue(quadrant.p.value, pName, quadrant.p.unit)} ` +
-      `${quadrant.p.unit}` : "not available";
+      `${normalizeUnit(quadrant.p.unit)}` : "not available";
     const q = quadrant.q ? `${formatValue(quadrant.q.value, qName, quadrant.q.unit)} ` +
-      `${quadrant.q.unit}` : "not available";
+      `${normalizeUnit(quadrant.q.unit)}` : "not available";
     setPanelSummaryParts("quadrant", [location, " · ", phase, " · P ", {
       text: p, className: pInfo?.className || "", title: pInfo?.direction ?
         pInfo.direction.accessibleLabel : "",

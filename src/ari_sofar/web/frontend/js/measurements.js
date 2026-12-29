@@ -1,5 +1,5 @@
 // SOFAR labels map to stable catalogue IDs, never to inferred flow directions.
-import {formatValue} from "./formatting.js";
+import {formatValue, normalizeUnit} from "./formatting.js";
 import {localHistory as queryLocalHistory,
   batteryEnergyBalance}
   from "./api.js";
@@ -79,10 +79,12 @@ const AC_MATRICES = [
         `inverter_apparent_power_${p}`, calc: true, meter: "unsigned", group: "inverter_apparent_power"},
       {label: "Nonactive N", channel: p => p === "total" ? null :
         `inverter_non_active_power_${p}`, diagnosticChannel: p => p === "total" ? null :
-        `inverter_diagnostic_non_active_power_${p}`, calc: true},
-      {label: "Estimated |Q|", channel: p => p === "total" ? null :
-        `inverter_estimated_reactive_power_${p}`, diagnosticChannel: p => p === "total" ? null :
-        `inverter_diagnostic_estimated_reactive_power_${p}`, calc: true},
+        `inverter_diagnostic_non_active_power_${p}`, calc: true,
+       alternate: p => p === "total" ? null :
+        `inverter_estimated_reactive_power_${p}`,
+       alternateDiagnostic: p => p === "total" ? null :
+        `inverter_diagnostic_estimated_reactive_power_${p}`,
+       alternateLabel: "Estimated |Q|"},
       {label: "Calculated PF", channel: p => p === "total" ? null :
         `inverter_calculated_pf_${p}`, diagnosticChannel: p => p === "total" ? null :
         `inverter_diagnostic_pf_${p}`, calc: true, meter: "signed",
@@ -98,8 +100,6 @@ const AC_MATRICES = [
        meter: "unsigned", group: "pcc_current"},
       {label: "Active power", channel: p => `pcc_active_power_${p}`, meter: "signed", group: "pcc_active_power"},
       {label: "Reactive power", channel: p => `pcc_reactive_power_${p}`},
-      {label: "Estimated |Q|", channel: p => p === "total" ? null :
-        `pcc_estimated_reactive_power_${p}`, calc: true},
       {label: "Power factor", channel: p => p === "total" ? null :
         `pcc_power_factor_${p}`},
       {label: "Calculated PF", channel: p => p === "total" ? null :
@@ -109,7 +109,10 @@ const AC_MATRICES = [
       {label: "Apparent S (est.)", channel: p => p === "total" ? null :
         `pcc_apparent_power_${p}`, calc: true},
       {label: "Nonactive N (est.)", channel: p => p === "total" ? null :
-        `pcc_non_active_power_${p}`, calc: true},
+        `pcc_non_active_power_${p}`, calc: true,
+       alternate: p => p === "total" ? null :
+        `pcc_estimated_reactive_power_${p}`,
+       alternateLabel: "Estimated |Q|"},
     ],
   },
   {
@@ -229,6 +232,13 @@ function buildBatteryComparison(battery) {
     tbody.append(tr);
   }
   table.append(thead, tbody);
+  const gloss = document.createElement("p");
+  gloss.className = "battery-comparison-gloss";
+  gloss.textContent = "Markers: * calculated · † unvalidated source · ≈ estimated · " +
+    "raw = raw count (physical unit unresolved) · pp = percentage points";
+  gloss.title = "Markers follow the shared measurement legend. BMS capacity is a " +
+    "firmware-scaled raw count whose physical unit remains unresolved; Δ SOC is " +
+    "shown in percentage points (pp).";
   const energy = document.createElement("div");
   energy.className = "battery-energy";
   const energyHeading = document.createElement("h4");
@@ -258,13 +268,14 @@ function buildBatteryComparison(battery) {
   energy.append(energyGrid);
   const note = document.createElement("details");
   note.className = "battery-comparison-note";
+  note.open = false;
   const noteSummary = document.createElement("summary");
   noteSummary.textContent = "Sources & limitations · device-reported energy counters in Battery information";
   const noteBody = document.createElement("p");
   noteBody.dataset.batteryComparisonNoteFull = "";
   noteBody.textContent = BATTERY_COMPARISON_NOTE_OMARCHY;
   note.append(noteSummary, noteBody);
-  section.append(header, table, energy, note);
+  section.append(header, table, gloss, energy, note);
   battery.append(section);
 }
 function comparisonMeasurement(sample, extra = {}) {
@@ -288,6 +299,7 @@ function setComparisonCell(cell, measurement, title = "") {
   if (!measurement) {
     strong.textContent = "—";
     unit.textContent = "";
+    unit.title = "";
     strong.title = title || "No fresh persistent Omarchy sample";
     cell.dataset.valueAvailable = "false";
     const info = {symbols: "", description: "", origin: "unavailable"};
@@ -300,7 +312,10 @@ function setComparisonCell(cell, measurement, title = "") {
     formatValue(measurement.value, measurement.name || measurement.channel,
       measurement.unit);
   strong.textContent = valueText;
-  unit.textContent = measurement.unit || "";
+  unit.textContent = normalizeUnit(measurement.unit || "");
+  unit.title = unit.textContent === "raw" ?
+    "Raw count from firmware-scaled telemetry; physical unit unresolved" :
+    unit.textContent === "pp" ? "Percentage points" : "";
   const info = measurementIndicator(measurement, {valueText});
   applyMeasurementIndicator(cell, measurement, {
     indicator, info, prefix: title || measurement.name,
@@ -877,10 +892,10 @@ function buildPcuPanel(host) {
   meta.dataset.pcuMeta = "";
   const selected = document.createElement("span");
   selected.dataset.pcuSelected = "";
-  selected.textContent = "Selected module: not acquired";
+  selected.textContent = "Selected module: not in current snapshot";
   const freshness = document.createElement("span");
   freshness.dataset.pcuFreshness = "";
-  freshness.textContent = "Freshness: not acquired";
+  freshness.textContent = "Freshness: not in current snapshot";
   const scope = document.createElement("span");
   scope.dataset.pcuScope = "";
   scope.textContent = "Scope: selected module only";
@@ -917,7 +932,7 @@ function buildPcuPanel(host) {
   const singleEnergy = buildPcuEnergyGroup();
   const note = document.createElement("p");
   note.className = "pcu-scope-note";
-  note.textContent = "Selected module only (0x6044 read-only) · module 2 not acquired · no high-side current/power or efficiency estimate.";
+  note.textContent = "Selected module only (0x6044 read-only) · module 2 not in current snapshot · no high-side current/power or efficiency estimate.";
   note.title = "Selected PCU module telemetry only; selector 0x6044 is read-only and never written. Module 2 values are not acquired or fabricated. High-side current/power and conversion efficiency are not documented or estimated.";
   single.append(identity, hv, lv, thermal, singleEnergy.energy, note);
 
@@ -936,6 +951,7 @@ function buildPcuPanel(host) {
   const provenanceDetails = document.createElement("details");
   provenanceDetails.className = "pcu-details pcu-provenance-details";
   provenanceDetails.dataset.pcuProvenanceDetails = "";
+  provenanceDetails.open = false;
   const provenanceSummary = document.createElement("summary");
   provenanceSummary.textContent = "Serial numbers & technical provenance";
   const provenanceBody = document.createElement("div");
@@ -962,6 +978,7 @@ function buildPcuPanel(host) {
   const history = document.createElement("details");
   history.className = "pcu-details pcu-history";
   history.dataset.pcuHistory = "";
+  history.open = false;
   history.hidden = true;
   const historySummary = document.createElement("summary");
   historySummary.textContent = "Historical sequential one-shot comparison (not live)";
@@ -998,7 +1015,11 @@ function setPcuDisplayRow(row, text, measurement, title,
     (allowLastVerified ? pcuTextMeasurementAvailable(measurement, stale, true) :
       (pcuMeasurementFresh(measurement, stale) && !(measurement.fresh === false))));
   strong.textContent = text || "—";
-  if (unitEl) unitEl.textContent = available ? unit : "";
+  if (unitEl) {
+    unitEl.textContent = available ? normalizeUnit(unit) : "";
+    unitEl.classList.toggle("state-code-badge",
+      available && unitEl.textContent.startsWith("Code"));
+  }
   const info = measurementIndicator(available ? measurement : null, {valueText: strong.textContent});
   const rawTitle = available ?
     `${measurement.semantic_status}; ${measurement.response_received_at || "calculation"}; ${title}` :
@@ -1079,7 +1100,11 @@ function setPcuCardDisplayRow(row, text, measurement, title,
     (measurement.decode_outcome == null ||
       measurement.decode_outcome === "success"));
   strong.textContent = available ? text : "—";
-  if (unitEl) unitEl.textContent = available ? unit : "";
+  if (unitEl) {
+    unitEl.textContent = available ? normalizeUnit(unit) : "";
+    unitEl.classList.toggle("state-code-badge",
+      available && unitEl.textContent.startsWith("Code"));
+  }
   const info = measurementIndicator(available ? measurement : null, {valueText: strong.textContent});
   const rawTitle = available ?
     `${measurement.semantic_status || "measurement"}; ${pcuMeasurementTimestamp(measurement) || "timestamp unavailable"}; ${title}` :
@@ -1145,7 +1170,7 @@ function setPcuCalculatedRow(row, value, unit, title, timestamp, stale) {
   const available = value != null && Number.isFinite(Number(value));
   const valueText = available ? Number(value).toFixed(2) : "—";
   strong.textContent = valueText;
-  if (unitEl) unitEl.textContent = available ? unit : "";
+  if (unitEl) unitEl.textContent = available ? normalizeUnit(unit) : "";
   const calculation = available ? {
     name: row.dataset.channel, value: Number(value), unit,
     calculated: true, semantic_status: "calculated",
@@ -1201,6 +1226,7 @@ function setPcuDeltaRow(row, delta, title, calculation, stale) {
   const valueText = available ? `${value > 0 ? "+" : ""}${value.toFixed(1)}` : "—";
   strong.textContent = valueText;
   if (unitEl) unitEl.textContent = "°C";
+  if (unitEl) unitEl.title = "";
   const measurement = available ? calculation : null;
   const info = measurementIndicator(measurement, {valueText});
   strong.title = [title, info.description].filter(Boolean).join(" · ");
@@ -1383,7 +1409,7 @@ function renderPcuComparison(tablePack, prefix, moduleId, m, {
       (Array.isArray(m.serialWords?.value) ? m.serialWords.value.join(", ") :
         m.serialWords?.value || null);
     setPcuCardDisplayRow(provenance.idRow,
-      idValue != null ? `PCU ${moduleId} · ID ${idValue}` :
+      idValue != null ? `PCU ${moduleId}` :
         (pcuModuleHasData(m) ? `PCU ${moduleId}` : null),
       m.id ? {...m.id, value: idValue ?? m.id.value ?? 0} : null,
       `PCU ${moduleId} one-shot module identity 0x6010; firmware echoes the selected ordinal here, so serial and selector/population checks are required`,
@@ -1707,7 +1733,7 @@ function renderPcuPanel(snapshot, map, deviceId, status, stale) {
     selectorConsistent === false ?
       "Selected module: selector inconsistent" :
       selectorValue != null ? `Selected module: PCU ${selectorValue}` :
-        "Selected module: not acquired";
+        "Selected module: not in current snapshot";
   pcuPanel.selected.title = attributionWithheld ?
     `Selected-module attribution withheld: ${attributionReason}` :
     selectorConsistent === false ?
@@ -1720,7 +1746,7 @@ function renderPcuPanel(snapshot, map, deviceId, status, stale) {
   host.dataset.pcuAttribution = attributionWithheld ? "withheld" : "verified";
   if (attributionWithheld) host.dataset.pcuWithheldReason = attributionReason;
   else delete host.dataset.pcuWithheldReason;
-  let freshnessText = "Freshness: not acquired";
+  let freshnessText = "Freshness: not in current snapshot";
   if (attributionWithheld) {
     freshnessText = selectorConsistent === false ?
       "Freshness: selector inconsistent · attribution withheld" :
@@ -1733,7 +1759,7 @@ function renderPcuPanel(snapshot, map, deviceId, status, stale) {
       freshnessText = `Freshness: partial${timeText ? ` · ${timeText}` : ""}`;
     else freshnessText = `Freshness: stale${timeText ? ` · last ${timeText}` : ""}`;
   } else if (stale) {
-    freshnessText = "Freshness: stale · PCU telemetry not acquired";
+    freshnessText = "Freshness: stale · PCU telemetry not in current snapshot";
   }
   if (selectorConsistent === false)
     freshnessText = `Freshness: selector inconsistent${attributionWithheld ? " · attribution withheld" : ""}`;
@@ -1754,7 +1780,8 @@ function renderPcuPanel(snapshot, map, deviceId, status, stale) {
     (selectorConsistent === false ? "selector_inconsistent" : "attribution_withheld") :
     freshnessText.includes("selector inconsistent") ? "selector_inconsistent" :
     freshnessText.includes("partial") ? "partial" :
-    freshnessText.includes("not acquired") ? "not_acquired" :
+    freshnessText.includes("not acquired") ||
+    freshnessText.includes("not in current snapshot") ? "not_acquired" :
     freshnessText.includes("stale") ? "stale" : "fresh";
 
   const stateLabel = !attributionWithheld && state ? pcuStateLabel(state.value) : null;
@@ -1976,6 +2003,7 @@ function attachMeter(row, {group, phase = "total", config}) {
   row.append(meter);
   const item = {cell: row, channel: row.dataset.channel, phase,
                 meter: true, group, config, diagnosticChannel: null,
+                labelEl: row.querySelector(".label"),
                 row: row.dataset.channel};
   dcMeterCells.push(item);
   return item;
@@ -2029,7 +2057,7 @@ function setValue(element, m, channel, {stale = false} = {}) {
   number.title = m ? `${rawTitle}; ${info.description}` +
     `${directionNote ? `; ${directionNote}` : ""}${activeLoadNote ? `; ${activeLoadNote}` : ""}` : rawTitle;
   if (presentation.direction) {
-    number.setAttribute("aria-label", `${number.textContent} ${m?.unit === "1" ? "" : m?.unit || ""}` +
+    number.setAttribute("aria-label", `${number.textContent} ${m?.unit === "1" ? "" : normalizeUnit(m?.unit || "")}` +
       `${directionNote ? `; ${directionNote}` : ""}`);
   } else {
     number.removeAttribute("aria-label");
@@ -2054,7 +2082,7 @@ function setValue(element, m, channel, {stale = false} = {}) {
     m.semantic_status === "candidate" || m.semantic_status === "provisional" ||
     m.capability_status === "unknown")));
   const unit = element.querySelector(".unit");
-  if (unit) unit.textContent = m?.unit === "1" ? "" : m?.unit || "";
+  if (unit) unit.textContent = normalizeUnit(m?.unit === "1" ? "" : m?.unit || "");
   let indicator = [...element.children].find(child =>
     child.classList.contains("measurement-indicator"));
   if (!indicator) {
@@ -2087,7 +2115,7 @@ function setDerivedRow(row, value, unit, title, provisional = false, measurement
   const strong = row.querySelector("strong");
   strong.textContent = value == null ? "—" : value;
   strong.title = title || "";
-  row.querySelector(".unit").textContent = unit || "";
+  row.querySelector(".unit").textContent = normalizeUnit(unit || "");
   const name = channel || row.dataset.channel || "derived";
   const presentation = electricalPresentation(name, typeof value === "number" ? value : null,
     measurement, {valueText: strong.textContent, unit, stale});
@@ -2114,7 +2142,7 @@ function setDerivedRow(row, value, unit, title, provisional = false, measurement
   row.dataset.indicator = info.symbols;
 }
 const UNIT_SUFFIXES = new Set(["text", "raw", "bitmask", "count", "cycle"]);
-export const displayUnit = unit => !unit || unit === "1" || UNIT_SUFFIXES.has(unit) ? "" : unit;
+export const displayUnit = unit => !unit || unit === "1" || UNIT_SUFFIXES.has(unit) ? "" : normalizeUnit(unit);
 export const hexWord = (value, width = 4) => `0x${Number(value).toString(16)
   .toUpperCase().padStart(width, "0")}`;
 export function onlineGroups(value) {
@@ -2463,6 +2491,59 @@ let acBuilt = false;
 const acCells = [];
 const dcMeterCells = [];
 const acKeyCells = [];
+const acMatrixState = new Map();
+const acUnavailableExpanded = {};
+function applyAcUnavailableState(location) {
+  const state = acMatrixState.get(location);
+  if (!state) return;
+  const visible = acUnavailableExpanded[location] !== false;
+  const count = Number(state.article.dataset.unavailableCount || 0);
+  state.article.dataset.showUnavailable = String(visible);
+  if (state.toggle) {
+    state.toggle.hidden = count === 0;
+    state.toggle.setAttribute("aria-expanded", String(visible));
+    state.toggle.textContent = visible ?
+      `Hide unavailable rows (${count})` : `Show unavailable rows (${count})`;
+    state.toggle.title = visible ?
+      "Hide all-unavailable rows (Reactive power / Reported S when unavailable)" :
+      "Show dimmed all-unavailable rows";
+  }
+}
+function updateAcUnavailableRows() {
+  for (const [location, state] of acMatrixState) {
+    let count = 0;
+    for (const row of state.rows) {
+      const items = row.items || [];
+      const allUnavailable = items.length > 0 && items.every(item =>
+        item.cell.dataset.valueAvailable !== "true");
+      row.tr.dataset.allUnavailable = allUnavailable ? "true" : "false";
+      if (allUnavailable) count += 1;
+    }
+    state.article.dataset.unavailableCount = String(count);
+    applyAcUnavailableState(location);
+  }
+}
+function appendAlternateToMain(item) {
+  const alternate = item.alternateItem;
+  if (!alternate) return;
+  const strong = item.cell.querySelector("strong");
+  const alternateStrong = alternate.cell.querySelector("strong");
+  const alternateUnit = alternate.cell.querySelector(".unit")?.textContent || "";
+  const alternateIndicator = alternate.cell.querySelector(
+    ".measurement-indicator")?.textContent || "";
+  if (!strong || !alternateStrong) return;
+  const alternateText = alternateStrong.textContent === "—" ?
+    "unavailable" :
+    `${alternateStrong.textContent}${alternateUnit ? ` ${alternateUnit}` : ""}` +
+      `${alternateIndicator}`;
+  const note = `${item.alternateLabel || "Secondary"}: ${alternateText}`;
+  item.cell.dataset.alternate = note;
+  strong.dataset.alternate = note;
+  if (!strong.title.includes(note)) strong.title = `${strong.title}; ${note}`;
+  const label = item.labelEl;
+  if (label && !label.title.includes(item.alternateLabel || "Secondary"))
+    label.title = `${label.title ? `${label.title} · ` : ""}${item.alternateLabel || "Secondary"} shown in details and value tooltip`;
+}
 function buildAcWorkspace() {
   const keys = document.getElementById("ac-keys");
   keys.replaceChildren();
@@ -2491,14 +2572,27 @@ function buildAcWorkspace() {
   const host = document.getElementById("ac-matrices");
   host.replaceChildren();
   acCells.length = 0;
+  acMatrixState.clear();
   for (const spec of AC_MATRICES) {
     const article = document.createElement("article");
     article.className = "ac-matrix";
     article.dataset.location = spec.location;
+    article.dataset.showUnavailable = "false";
+    article.dataset.unavailableCount = "0";
     const header = document.createElement("header");
     const title = document.createElement("h2");
     title.textContent = spec.title;
-    header.append(title);
+    const unavailableToggle = document.createElement("button");
+    unavailableToggle.type = "button";
+    unavailableToggle.className = "ac-toggle ac-unavailable-toggle";
+    unavailableToggle.hidden = true;
+    unavailableToggle.setAttribute("aria-expanded", "true");
+    unavailableToggle.textContent = "Hide unavailable rows (0)";
+    unavailableToggle.addEventListener("click", () => {
+      acUnavailableExpanded[spec.location] = acUnavailableExpanded[spec.location] === false;
+      applyAcUnavailableState(spec.location);
+    });
+    header.append(title, unavailableToggle);
     const table = document.createElement("table");
     table.className = "ac-table";
     const thead = document.createElement("thead");
@@ -2516,6 +2610,8 @@ function buildAcWorkspace() {
     }
     thead.append(headRow);
     const tbody = document.createElement("tbody");
+    const matrixRows = [];
+    let alternateRow = null;
     for (const row of spec.rows) {
       const tr = document.createElement("tr");
       if (row.calc) tr.classList.add("calc");
@@ -2524,6 +2620,8 @@ function buildAcWorkspace() {
       label.textContent = row.label;
       label.title = row.title || row.label;
       tr.append(label);
+      const rowItems = [];
+      const mainItemsByPhase = new Map();
       for (const phase of AC_PHASES) {
         const cell = document.createElement("td");
         cell.dataset.phase = phase;
@@ -2558,13 +2656,18 @@ function buildAcWorkspace() {
             }
             cell.append(meter);
           }
-          acCells.push({cell, channel, phase,
+          const item = {cell, channel, phase,
                         diagnosticChannel: row.diagnosticChannel ?
                           row.diagnosticChannel(phase) : null,
                         meter: hasMeter,
                         group,
                         config: hasMeter ? meterConfig : null,
-                        row: `${spec.location}:${row.label}`});
+                        labelEl: label,
+                        alternateLabel: row.alternateLabel || "",
+                        row: `${spec.location}:${row.label}`};
+          acCells.push(item);
+          rowItems.push(item);
+          mainItemsByPhase.set(phase, item);
         } else {
           cell.dataset.unavailable = "not_applicable";
           strong.title = "Not available for this measurement point";
@@ -2572,11 +2675,68 @@ function buildAcWorkspace() {
         tr.append(cell);
       }
       tbody.append(tr);
+      matrixRows.push({tr, label, items: rowItems});
+      if (row.alternate) {
+        if (!alternateRow) {
+          alternateRow = document.createElement("tr");
+          alternateRow.className = "ac-alternate-row";
+          const container = document.createElement("td");
+          container.colSpan = AC_PHASES.length + 1;
+          const details = document.createElement("details");
+          details.className = "ac-alternate-details";
+          const summary = document.createElement("summary");
+          summary.textContent = `${row.alternateLabel || "Secondary"} — secondary row (also in tooltip)`;
+          const altTable = document.createElement("table");
+          altTable.className = "ac-alternate-table";
+          const altBody = document.createElement("tbody");
+          const altRow = document.createElement("tr");
+          for (const phase of AC_PHASES) {
+            const channel = row.alternate(phase);
+            if (!channel) continue;
+            const altCell = document.createElement("td");
+            altCell.dataset.phase = phase;
+            altCell.dataset.channel = channel;
+            altCell.dataset.secondary = "true";
+            const phaseLabel = document.createElement("span");
+            phaseLabel.className = "ac-alternate-phase";
+            phaseLabel.textContent = phase === "total" ? "Total" : phase.toUpperCase();
+            const strong = document.createElement("strong");
+            strong.textContent = "—";
+            const unit = document.createElement("span");
+            unit.className = "unit";
+            const indicator = document.createElement("span");
+            indicator.className = "measurement-indicator is-empty";
+            indicator.setAttribute("aria-hidden", "true");
+            altCell.append(phaseLabel, strong, unit, indicator);
+            const altItem = {
+              cell: altCell, channel, phase,
+              diagnosticChannel: row.alternateDiagnostic ?
+                row.alternateDiagnostic(phase) : null,
+              meter: false, group: phase, config: null, labelEl: null,
+              secondary: true,
+              row: `${spec.location}:${row.alternateLabel || "secondary"}`,
+            };
+            acCells.push(altItem);
+            const mainItem = mainItemsByPhase.get(phase);
+            if (mainItem) mainItem.alternateItem = altItem;
+            altRow.append(altCell);
+          }
+          altBody.append(altRow);
+          altTable.append(altBody);
+          details.append(summary, altTable);
+          container.append(details);
+          alternateRow.append(container);
+        }
+      }
     }
+    if (alternateRow) tbody.append(alternateRow);
     table.append(thead, tbody);
     article.append(header, table);
     host.append(article);
     attachPanel(article, `ac-${spec.location}`, {header});
+    acMatrixState.set(spec.location, {
+      article, toggle: unavailableToggle, rows: matrixRows,
+    });
   }
   acBuilt = true;
 }
@@ -2657,16 +2817,18 @@ function applyMeter(item, view) {
   const over = view.overRange ? "true" : "false";
   if (cell.dataset.overRange !== over) cell.dataset.overRange = over;
   const strong = item.strong || (item.strong = cell.querySelector("strong"));
-  const unit = item.config.unit;
-  if (view.scale != null && strong) {
+  const unit = normalizeUnit(item.config.unit);
+  if (view.scale != null) {
     const scaleText = item.config.pf ? view.scale.toFixed(2) :
       formatValue(view.scale, item.channel, unit).replace(/^[+-]/, "");
     const marker = "; graphical bar scale ";
     if (item.scaleText !== scaleText) item.scaleText = scaleText;
     const base = cell._titleBase ?? strong.title.split(marker)[0];
-    const desired = `${base}${marker}${
+    const scaleLabel = `${
       item.config.signed ? "±" : "0–"}${scaleText}${unit ? ` ${unit}` : ""}`;
+    const desired = `${base}${marker}${scaleLabel}`;
     if (strong.title !== desired) strong.title = desired;
+    if (item.labelEl) item.labelEl.dataset.meterScale = scaleLabel;
   }
 }
 function applyAcViews(views) {
@@ -2777,6 +2939,7 @@ function renderAcWorkspace(snapshot, map, deviceId, stale = false) {
       setValue(key, null, key.dataset.channel);
     section.dataset.stale = "false";
     if (badge) badge.hidden = true;
+    updateAcUnavailableRows();
     return;
   }
   const entries = [];
@@ -2816,6 +2979,9 @@ function renderAcWorkspace(snapshot, map, deviceId, stale = false) {
       });
     }
   }
+  for (const item of acCells)
+    if (item.alternateItem) appendAlternateToMain(item);
+  updateAcUnavailableRows();
   for (const key of acKeyCells)
     setValue(key, map.get(key.dataset.channel), key.dataset.channel, {stale});
   const now = performance.now();
@@ -2969,24 +3135,28 @@ function buildEnergyBalance(host) {
   }
   const note = document.createElement("details");
   note.className = "energy-balance-note";
+  note.open = false;
   const noteSummary = document.createElement("summary");
   noteSummary.textContent = "Apparent residuals only — not confirmed conversion losses, efficiency or excess energy · no additional Modbus requests.";
   const noteBody = document.createElement("p");
   noteBody.textContent = "Combined values are shown only when timestamps, freshness, coverage and module identity align. Residuals are apparent differences — not confirmed conversion losses, efficiency or excess energy. Uses existing snapshots and RAM-first summaries; no additional Modbus requests.";
   note.append(noteSummary, noteBody);
   host.append(controls, tables.power, tables.energy, note);
+  host.dataset.empty = "false";
   Object.assign(energyBalanceState, {host, rows, meta, windowSelect: select});
   energyBalanceBuilt = true;
 }
 function renderEnergyBalanceUnavailable(message) {
-  const {rows, meta} = energyBalanceState;
+  const {rows, meta, host} = energyBalanceState;
+  if (host) host.dataset.empty = "true";
   if (meta) {
-    meta.textContent = `Battery energy balance unavailable · ${message}`;
+    meta.textContent = `Battery Energy Balance — no aligned data available · ${message}`;
     meta.title = "Existing live battery/PCU panels remain displayed; no additional device request was made";
   }
   for (const entry of Object.values(rows || {})) {
     entry.strong.textContent = "—";
     entry.unit.textContent = "";
+    entry.unit.title = "";
     entry.cell.dataset.valueAvailable = "false";
     entry.cell.dataset.available = "false";
     entry.cell.dataset.reason = message;
@@ -2997,7 +3167,7 @@ function renderEnergyBalanceUnavailable(message) {
   }
 }
 function renderEnergyBalance(payload) {
-  const {rows, meta} = energyBalanceState;
+  const {rows, meta, host} = energyBalanceState;
   if (!rows) return;
   const window = payload?.window || {};
   const source = payload?.source || {};
@@ -3007,8 +3177,18 @@ function renderEnergyBalance(payload) {
     `${window.start} → ${window.end}${resolution}` : "Selected window unavailable";
   const sourceNote = source.snapshot_error || source.history_error ?
     ` · partial source gap: ${source.snapshot_error || source.history_error}` : "";
+  let anyAvailable = false;
+  for (const [key, entry] of Object.entries(rows)) {
+    const spec = entry.spec;
+    const valueRow = sections[spec.section]?.[key] || {};
+    if (valueRow.available === true && valueRow.value != null &&
+        Number.isFinite(Number(valueRow.value))) anyAvailable = true;
+  }
+  if (host) host.dataset.empty = anyAvailable ? "false" : "true";
   if (meta) {
-    meta.textContent = `Window ${windowText}${sourceNote}`;
+    meta.textContent = anyAvailable ?
+      `Window ${windowText}${sourceNote}` :
+      `Battery Energy Balance — no aligned data available in window ${windowText}${sourceNote}`;
     meta.title = "Common observation window; integrated energy uses aligned same-bucket RAM-first summary deltas, never cumulative counters from different periods.";
   }
   for (const [key, entry] of Object.entries(rows)) {
@@ -3021,6 +3201,7 @@ function renderEnergyBalance(payload) {
     if (!available) {
       entry.strong.textContent = "—";
       entry.unit.textContent = "";
+      entry.unit.title = "";
       entry.cell.dataset.valueAvailable = "false";
       entry.cell.dataset.available = "false";
       entry.cell.dataset.reason = valueRow.reason || "unavailable";
@@ -3036,7 +3217,8 @@ function renderEnergyBalance(payload) {
     const prefix = key === "soc_change_pp" && number > 0 ? "+" : "";
     const text = `${prefix}${number.toFixed(digits)}`;
     entry.strong.textContent = text;
-    entry.unit.textContent = unit;
+    entry.unit.textContent = normalizeUnit(unit);
+    entry.unit.title = entry.unit.textContent === "pp" ? "Percentage points" : "";
     entry.cell.dataset.valueAvailable = "true";
     entry.cell.dataset.available = "true";
     entry.cell.dataset.reason = "";
@@ -3291,15 +3473,29 @@ export function renderMeasurements(snapshot, device = null, status = null) {
     identification.dataset.derived = "identification";
     const direction = createRow("Direction", "battery_direction");
     direction.dataset.derived = "direction";
+    direction.classList.add("direction-row");
     electrical.append(capacity, identification, direction);
     const soc = document.createElement("div");
     soc.className = "soc-indicator";
     soc.dataset.derived = "soc";
-    const fill = document.createElement("div");
+    const socLabel = document.createElement("span");
+    socLabel.className = "soc-label";
+    socLabel.textContent = "SOC";
+    const socLow = document.createElement("span");
+    socLow.className = "soc-scale";
+    socLow.textContent = "0";
+    const socTrack = document.createElement("span");
+    socTrack.className = "soc-track";
+    const fill = document.createElement("span");
     fill.className = "soc-fill";
-    soc.append(fill);
+    socTrack.append(fill);
+    const socHigh = document.createElement("span");
+    socHigh.className = "soc-scale";
+    socHigh.textContent = "100%";
+    soc.append(socLabel, socLow, socTrack, socHigh);
     const details = document.createElement("details");
     details.className = "battery-details";
+    details.open = false;
     const summary = document.createElement("summary");
     summary.textContent = "Battery information";
     const info = document.createElement("div");
@@ -3382,7 +3578,8 @@ export function renderMeasurements(snapshot, device = null, status = null) {
     const strong = document.createElement("strong");
     const calculation = derived[name] ? {...derived[name], calculated: true,
       semantic_status: "calculated"} : null;
-    strong.textContent = derived[name] ? `${formatValue(derived[name].value, name, derived[name].unit)} ${derived[name].unit}` : "—";
+    const derivedUnit = normalizeUnit(derived[name]?.unit || "");
+    strong.textContent = derived[name] ? `${formatValue(derived[name].value, name, derived[name].unit)}${derivedUnit ? ` ${derivedUnit}` : ""}` : "—";
     const presentation = electricalPresentation(name, derived[name]?.value, calculation, {
       valueText: strong.textContent, stale,
     });

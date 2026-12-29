@@ -868,16 +868,16 @@ def test_browser_ac_matrices_and_responsive_rows(browser_service):
             ".ac-matrix[data-location=inverter] tbody tr th").all_inner_texts() == [
                 "Voltage", "Current", "Active power", "Reactive power",
                 "Power factor", "Reported S", "Apparent S",
-                "Nonactive N", "Estimated |Q|", "Calculated PF"]
+                "Nonactive N", "Calculated PF"]
         assert page.locator(
             ".ac-matrix[data-location=pcc] tbody tr th").all_inner_texts() == [
                 "Voltage (est.)", "Current", "Active power", "Reactive power",
-                "Estimated |Q|", "Power factor", "Calculated PF", "Reported S",
+                "Power factor", "Calculated PF", "Reported S",
                 "Apparent S (est.)", "Nonactive N (est.)"]
         assert page.locator(
             ".ac-matrix[data-location=load] tbody tr th").all_inner_texts() == [
                 "Active power"]
-        assert page.locator(".ac-matrix[data-location=inverter] tr.calc").count() == 4
+        assert page.locator(".ac-matrix[data-location=inverter] tr.calc").count() == 3
         for channel in ("inverter_active_power_l1", "pcc_active_power_total",
                         "inverter_apparent_power_total_reported",
                         "pcc_power_factor_l1", "ac_voltage_l1"):

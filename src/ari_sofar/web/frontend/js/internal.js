@@ -4,6 +4,7 @@ import {showInternalHistory} from "./history.js";
 import {closeDrawers} from "./drawers.js";
 import {revealPanel} from "./workspace.js";
 import {electricalPresentation, applyElectricalValue} from "./color-semantics.js";
+import {normalizeUnit} from "./formatting.js";
 
 const text = (id, value) => {
   const node = document.getElementById(id);
@@ -29,7 +30,7 @@ function statusClass(status) {
 
 const STATUS_TEXT = {
   acquired_latest_cycle: "Latest observation",
-  fresh_previous_observation: "Previous observation",
+  fresh_previous_observation: "Latest observation — not in current snapshot",
   last_successful_observation: "Previous observation",
   stale_observation: "Stale observation",
   communication_failure: "Communication failure",
@@ -58,7 +59,7 @@ function renderItem(prefix, item, unitFallback) {
         unavailable,
       }));
   }
-  text(`${prefix}-unit`, measurement ? (measurement.unit === "1" ? "" :
+  text(`${prefix}-unit`, measurement ? normalizeUnit(measurement.unit === "1" ? "" :
     measurement.unit || unitFallback || "") : "");
   text(`${prefix}-status`, STATUS_TEXT[item?.status] ||
     (measurement ? "Observation" : "Not observed"));
@@ -72,9 +73,18 @@ function renderItem(prefix, item, unitFallback) {
   }
   const capability = document.getElementById(`${prefix}-capability`);
   if (capability) {
-    const label = item?.capability ||
-      (prefix === "internal-state" ? "code" : "—");
-    capability.textContent = label.replaceAll("_", " ");
+    let label;
+    if (prefix === "internal-bus" && item?.capability === "not_acquired" && measurement) {
+      label = "latest observation — not in current snapshot";
+    } else if (prefix === "internal-state") {
+      label = item?.capability ? String(item.capability).replaceAll("_", " ") : "Code";
+      if (label.toLowerCase() === "code") label = "Code";
+    } else {
+      label = item?.capability || "—";
+      label = label.replaceAll("_", " ");
+      if (label === "not acquired") label = "not in current snapshot";
+    }
+    capability.textContent = label;
     capability.title = item?.note || "";
   }
   text(`${prefix}-technical`, measurement ?
