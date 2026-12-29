@@ -1,5 +1,6 @@
 """Shared, bounded evidence serialization for CLI and HTTP; never changes stored data."""
 import csv
+from datetime import datetime, timezone
 import io
 import json
 
@@ -23,19 +24,348 @@ CALCULATED_COLUMNS = ("device_id", "cycle_id", "block_id", "response_received_at
                       "source_location", "assumption", "source_qualified",
                       "calculation_eligibility", "calculation_version",
                       "sources_json", "source_qualifications_json", "derivation_json")
+# Appended only for shared_snapshot exports; existing SQLite exports keep the
+# exact historical column contract above.
+PROVENANCE_COLUMNS = ("source", "resolution")
+SHARED_DECODED_COLUMNS = DECODED_COLUMNS + PROVENANCE_COLUMNS
+SHARED_RAW_COLUMNS = RAW_COLUMNS + PROVENANCE_COLUMNS
 
 
-def export_lines(db, device_id, layer="decoded", format_="csv", start=None, end=None):
+def _export_ts(value):
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def _shared_sample_time(sample):
+    return (_export_ts(sample.get("recorded_at")) or
+            _export_ts(sample.get("response_received_at")) or
+            _export_ts(sample.get("request_started_at")))
+
+
+def _within_export_window(sample, start, end):
+    if start is None and end is None:
+        return True
+    stamp = _shared_sample_time(sample)
+    if stamp is None:
+        return False
+    start_dt = _export_ts(start)
+    end_dt = _export_ts(end)
+    if start_dt is not None and stamp < start_dt:
+        return False
+    if end_dt is not None and stamp > end_dt:
+        return False
+    return True
+
+
+def _shared_decoded_tuple(device_id, sample):
+    source = sample.get("source") or "omarchy_summary"
+    resolution = sample.get("resolution") or "raw_ram"
+    recorded = sample.get("recorded_at") or sample.get("response_received_at")
+    response_ts = sample.get("response_received_at") or recorded
+    request_ts = sample.get("request_started_at")
+    if resolution in ("minute", "hour", "day"):
+        cycle_id = f"summary:{resolution}:{recorded}"
+    else:
+        sequence = sample.get("sequence")
+        if sequence is None:
+            sequence = sample.get("observed_sequence")
+        cycle_id = (f"omarchy:{device_id}:{sequence}"
+                    if sequence is not None else f"omarchy:{device_id}:ring")
+    raw_words = sample.get("raw_words")
+    original_words = json.dumps(raw_words) if isinstance(raw_words, list) else None
+    outcome = sample.get("outcome")
+    decoding = sample.get("quality")
+    if decoding == "fresh_success":
+        decoding = "success"
+    return (
+        sample.get("device_id") or device_id,
+        cycle_id,
+        sample.get("block_id"),
+        sample.get("measurement_id"),
+        sample.get("name"),
+        sample.get("raw_address"),
+        original_words,
+        recorded,
+        request_ts,
+        response_ts,
+        sample.get("communication_latency_ms"),
+        sample.get("catalogue_id"),
+        sample.get("catalogue_version"),
+        sample.get("catalogue_compatibility_status"),
+        sample.get("decoder_version"),
+        sample.get("semantic_status"),
+        sample.get("validation_status"),
+        sample.get("sign_status"),
+        outcome,
+        outcome,
+        decoding,
+        sample.get("storage_outcome") or "not_persisted",
+        sample.get("value"),
+        sample.get("unit"),
+        source,
+        resolution,
+    )
+
+
+def _shared_decoded_lines(device_id, start, end, shared_history):
+    samples = []
+    for sample in shared_history.get("summaries") or []:
+        if isinstance(sample, dict) and _within_export_window(sample, start, end):
+            samples.append(sample)
+    for sample in shared_history.get("ram_ring") or []:
+        if isinstance(sample, dict) and _within_export_window(sample, start, end):
+            samples.append(sample)
+    samples.sort(key=lambda sample: (
+        _shared_sample_time(sample) or datetime.min.replace(tzinfo=timezone.utc),
+        str(sample.get("source") or ""),
+        str(sample.get("resolution") or ""),
+        str(sample.get("name") or ""),
+        str(sample.get("measurement_id") or ""),
+    ))
+    writer_buffer = io.StringIO()
+    writer = csv.writer(writer_buffer)
+    writer.writerow(SHARED_DECODED_COLUMNS)
+    yield writer_buffer.getvalue()
+    writer_buffer.seek(0)
+    writer_buffer.truncate()
+    for sample in samples:
+        writer.writerow(_shared_decoded_tuple(device_id, sample))
+        yield writer_buffer.getvalue()
+        writer_buffer.seek(0)
+        writer_buffer.truncate()
+
+
+def _ring_raw_block_records(device_id, samples, start, end):
+    from .local_acquisition.plan import SPEC_BY_NAME
+    groups = {}
+    for sample in samples or []:
+        if not isinstance(sample, dict):
+            continue
+        if sample.get("resolution") in ("minute", "hour", "day") or \
+                sample.get("source") == "omarchy_summary":
+            continue
+        if not _within_export_window(sample, start, end):
+            continue
+        name = sample.get("block_name")
+        if not name or name == "summary":
+            continue
+        sequence = sample.get("sequence")
+        if sequence is None:
+            sequence = sample.get("observed_sequence")
+        key = (sequence, name)
+        if key not in groups:
+            groups[key] = sample
+    records = []
+    for (sequence, name), sample in groups.items():
+        raw_words = sample.get("raw_words")
+        if isinstance(raw_words, list):
+            raw_words = list(raw_words)
+        else:
+            raw_words = None
+        spec = SPEC_BY_NAME.get(name)
+        register_address = spec.address if spec is not None else None
+        register_count = (len(raw_words) if raw_words is not None else
+                          (spec.count if spec is not None else 0))
+        quality = sample.get("quality")
+        decoding = "success" if quality == "fresh_success" else (quality or "not_run")
+        error = sample.get("error")
+        records.append({
+            "device_id": sample.get("device_id") or device_id,
+            "cycle_id": (f"omarchy:{device_id}:{sequence}"
+                         if sequence is not None else f"omarchy:{device_id}:ring"),
+            "block_id": None,
+            "block_name": name,
+            "register_address": register_address,
+            "register_count": register_count,
+            "raw_words": raw_words,
+            "cycle_started_at": (sample.get("recorded_at") or
+                                 sample.get("response_received_at")),
+            "request_timestamp": sample.get("request_started_at"),
+            "response_timestamp": sample.get("response_received_at"),
+            "communication_latency_ms": sample.get("communication_latency_ms"),
+            "catalogue_id": sample.get("catalogue_id"),
+            "catalogue_version": sample.get("catalogue_version"),
+            "catalogue_compatibility_status": sample.get(
+                "catalogue_compatibility_status"),
+            "decoder_version": sample.get("decoder_version"),
+            "communication_outcome": sample.get("outcome"),
+            "decoding_outcome": decoding,
+            "storage_outcome": "not_persisted",
+            "communication_error": error,
+            "decoding_error": error if quality == "decode_error" else None,
+            "storage_error": None,
+            "source": sample.get("source") or "local_acquisition",
+            "resolution": "raw_ram",
+        })
+    return records
+
+
+def _persisted_raw_block_records(db, device_id, start, end):
+    sql = """SELECT b.device_id,b.cycle_id,b.block_id,b.name,b.start_address,
+      b.register_count,b.request_started_at,b.response_received_at,b.latency_ms,
+      b.raw_words_json,b.catalogue_id,b.catalogue_version,b.decoder_version,
+      b.outcome,b.decode_outcome,b.storage_outcome,b.error,b.decode_error,
+      b.storage_error,c.catalogue_compatibility_status,c.started_at
+      FROM blocks b JOIN cycles c ON c.cycle_id=b.cycle_id
+      WHERE b.device_id=?"""
+    params = [device_id]
+    if start is not None:
+        sql += " AND b.request_started_at>=? AND b.request_started_at<=?"
+        params.extend((start, end))
+    sql += " ORDER BY b.request_started_at,b.block_id"
+    records = []
+    for row in db.execute(sql, params):
+        words = json.loads(row[9]) if row[9] is not None else None
+        records.append({
+            "device_id": row[0], "cycle_id": row[1], "block_id": row[2],
+            "block_name": row[3], "register_address": row[4],
+            "register_count": row[5], "raw_words": words,
+            "cycle_started_at": row[20], "request_timestamp": row[6],
+            "response_timestamp": row[7], "communication_latency_ms": row[8],
+            "catalogue_id": row[10], "catalogue_version": row[11],
+            "catalogue_compatibility_status": row[19],
+            "decoder_version": row[12], "communication_outcome": row[13],
+            "decoding_outcome": row[14], "storage_outcome": row[15],
+            "communication_error": row[16], "decoding_error": row[17],
+            "storage_error": row[18], "source": "viewer_sqlite",
+            "resolution": "persisted_sqlite",
+        })
+    return records
+
+
+def _intervals_overlap(first_start, first_end, second_start, second_end):
+    if first_start is None or second_start is None:
+        return False
+    first_end = first_end or first_start
+    second_end = second_end or second_start
+    return first_start <= second_end and second_start <= first_end
+
+
+def _merge_shared_raw_records(db, device_id, start, end, shared_history):
+    ring = _ring_raw_block_records(
+        device_id, shared_history.get("raw_ring") or [], start, end)
+    persisted = _persisted_raw_block_records(db, device_id, start, end)
+    ring_by_name = {}
+    for record in ring:
+        ring_by_name.setdefault(record["block_name"], []).append(record)
+    kept_persisted = []
+    for record in persisted:
+        persisted_start = _export_ts(record.get("request_timestamp"))
+        persisted_end = (_export_ts(record.get("response_timestamp")) or
+                         persisted_start)
+        overlapped = any(
+            _intervals_overlap(
+                persisted_start, persisted_end,
+                _export_ts(ring_record.get("request_timestamp")),
+                _export_ts(ring_record.get("response_timestamp")))
+            for ring_record in ring_by_name.get(record["block_name"], ()))
+        if not overlapped:
+            kept_persisted.append(record)
+    records = ring + kept_persisted
+    records.sort(key=lambda record: (
+        _export_ts(record.get("request_timestamp")) or
+        datetime.min.replace(tzinfo=timezone.utc),
+        str(record.get("block_name") or ""),
+        str(record.get("cycle_id") or ""),
+    ))
+    return records
+
+
+def _shared_raw_lines(db, device_id, format_, start, end, shared_history):
+    records = _merge_shared_raw_records(
+        db, device_id, start, end, shared_history)
+    if format_ == "csv":
+        writer_buffer = io.StringIO()
+        writer = csv.writer(writer_buffer)
+        writer.writerow(SHARED_RAW_COLUMNS)
+        yield writer_buffer.getvalue()
+        writer_buffer.seek(0)
+        writer_buffer.truncate()
+        for record in records:
+            words = record["raw_words"]
+            register_count = record["register_count"] or 0
+            offsets = (range(max(register_count,
+                                 len(words) if words is not None else 0))
+                       if register_count or words else (None,))
+            for offset in offsets:
+                writer.writerow((
+                    record["device_id"], record["cycle_id"], record["block_id"],
+                    record["block_name"],
+                    (record["register_address"] + offset
+                     if record["register_address"] is not None and
+                     offset is not None else record["register_address"]),
+                    register_count, offset,
+                    (words[offset] if words is not None and offset is not None
+                     and offset < len(words) else None),
+                    record["request_timestamp"], record["response_timestamp"],
+                    record["communication_latency_ms"], record["catalogue_id"],
+                    record["catalogue_version"],
+                    record["catalogue_compatibility_status"],
+                    record["decoder_version"],
+                    record["communication_outcome"],
+                    record["decoding_outcome"], record["storage_outcome"],
+                    record["communication_error"], record["decoding_error"],
+                    record["storage_error"], record["source"],
+                    record["resolution"]))
+                yield writer_buffer.getvalue()
+                writer_buffer.seek(0)
+                writer_buffer.truncate()
+        return
+    for record in records:
+        yield json.dumps({
+            "device_id": record["device_id"], "cycle_id": record["cycle_id"],
+            "block_id": record["block_id"], "block_name": record["block_name"],
+            "register_address": record["register_address"],
+            "register_count": record["register_count"],
+            "raw_words": record["raw_words"],
+            "cycle_started_at": record["cycle_started_at"],
+            "request_timestamp": record["request_timestamp"],
+            "response_timestamp": record["response_timestamp"],
+            "communication_latency_ms": record["communication_latency_ms"],
+            "catalogue_id": record["catalogue_id"],
+            "catalogue_version": record["catalogue_version"],
+            "catalogue_compatibility_status":
+                record["catalogue_compatibility_status"],
+            "decoder_version": record["decoder_version"],
+            "communication_outcome": record["communication_outcome"],
+            "decoding_outcome": record["decoding_outcome"],
+            "storage_outcome": record["storage_outcome"],
+            "communication_error": record["communication_error"],
+            "decoding_error": record["decoding_error"],
+            "storage_error": record["storage_error"],
+            "source": record["source"], "resolution": record["resolution"],
+        }) + "\n"
+
+
+def export_lines(db, device_id, layer="decoded", format_="csv", start=None, end=None,
+                 *, shared_history=None):
     """Yield complete CSV lines or one raw block per JSONL line; timestamps inclusive.
 
     Decoded filters use the measurement's response timestamp; raw filters use the
     block's request timestamp, so failed requests with no response remain visible.
+    shared_history is supplied only by the Viewer export route for explicitly
+    discovered shared_snapshot devices.
     """
     if layer not in ("raw", "decoded", "calculated") or format_ not in ("csv", "jsonl") or (
             format_ == "jsonl" and layer == "decoded"):
         raise ValueError("Unsupported evidence export")
     if (start is None) != (end is None):
         raise ValueError("Both timestamps must be specified")
+    if shared_history is not None and layer == "decoded":
+        yield from _shared_decoded_lines(
+            device_id, start, end, shared_history)
+        return
+    if shared_history is not None and layer == "raw":
+        yield from _shared_raw_lines(
+            db, device_id, format_, start, end, shared_history)
+        return
     writer_buffer = io.StringIO()
     writer = csv.writer(writer_buffer)
     if format_ == "csv":

@@ -2264,6 +2264,179 @@ def _export_too_many_message():
             "Wait for an export to finish or use the CLI export command.")
 
 
+SHARED_EXPORT_MAX_SAMPLES = 250_000
+
+
+def _export_parse_ts(value):
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def _export_sample_ts(sample):
+    for key in ("recorded_at", "response_received_at", "request_started_at"):
+        stamp = _export_parse_ts(sample.get(key))
+        if stamp is not None:
+            return stamp
+    return None
+
+
+async def _fetch_shared_history_pages(device, *, start, end, include_raw=False):
+    """Fetch all pages through the existing authenticated snapshot client."""
+    samples = []
+    after = None
+    seen = set()
+    pages = 0
+    resolution = None
+    history_source = None
+    retention = None
+    page_limit = 1000 if include_raw else LOCAL_HISTORY_PAGE_LIMIT
+    while True:
+        if pages >= LOCAL_HISTORY_MAX_PAGES:
+            raise web.HTTPServiceUnavailable(
+                text="Shared-snapshot history unavailable: maximum page count exceeded")
+        try:
+            page = await _fetch_local_history(
+                device, start=start, end=end, channels=None,
+                limit=page_limit, after=after,
+                include_raw=include_raw)
+        except Exception as exc:
+            raise web.HTTPServiceUnavailable(
+                text=f"Shared-snapshot history unavailable: {exc}") from exc
+        if not isinstance(page, Mapping):
+            raise web.HTTPServiceUnavailable(
+                text="Shared-snapshot history unavailable: invalid history response")
+        if page.get("query_error"):
+            raise web.HTTPServiceUnavailable(
+                text=f"Shared-snapshot history unavailable: {page['query_error']}")
+        resolution = resolution or page.get("resolution")
+        history_source = history_source or page.get("history_source")
+        retention = retention or page.get("retention")
+        page_samples = list(page.get("samples") or [])
+        if len(samples) + len(page_samples) > SHARED_EXPORT_MAX_SAMPLES:
+            raise web.HTTPServiceUnavailable(
+                text=("Shared-snapshot history export incomplete: exceeds "
+                      f"{SHARED_EXPORT_MAX_SAMPLES} samples"))
+        samples.extend(page_samples)
+        pages += 1
+        if not page.get("has_more"):
+            break
+        next_after = page.get("next_after")
+        if isinstance(next_after, bool) or not isinstance(next_after, int) \
+                or next_after in seen:
+            raise web.HTTPServiceUnavailable(
+                text="Shared-snapshot history export incomplete: pagination cursor missing or repeated")
+        seen.add(next_after)
+        after = next_after
+    return {
+        "samples": samples, "resolution": resolution,
+        "history_source": history_source, "retention": retention,
+        "pages": pages,
+    }
+
+
+def _shared_history_samples_for_window(samples, start_dt, end_dt,
+                                       *, summary=None):
+    selected = []
+    for sample in samples:
+        if not isinstance(sample, Mapping):
+            continue
+        resolution = sample.get("resolution")
+        source = sample.get("source")
+        if summary is True and resolution not in ("minute", "hour", "day"):
+            continue
+        if summary is False and (resolution in ("minute", "hour", "day") or
+                                 source == "omarchy_summary"):
+            continue
+        stamp = _export_sample_ts(sample)
+        if stamp is None or stamp < start_dt or stamp > end_dt:
+            continue
+        selected.append(dict(sample))
+    return selected
+
+
+async def _shared_export_decoded_history(device, start, end):
+    start_dt = _export_parse_ts(start)
+    end_dt = _export_parse_ts(end)
+    if start_dt is None or end_dt is None:
+        raise web.HTTPServiceUnavailable(
+            text="Shared-snapshot history unavailable: invalid time range")
+    summary_end = end_dt + timedelta(seconds=1)
+    summary_start = start_dt
+    if summary_end - summary_start <= timedelta(seconds=900):
+        # The owner chooses summaries only above the 900 s RAM window; request
+        # a slightly wider span and filter back to the exact export window.
+        summary_start = summary_end - timedelta(seconds=902)
+    summary_page = await _fetch_shared_history_pages(
+        device, start=summary_start.isoformat(), end=summary_end.isoformat())
+    summaries = _shared_history_samples_for_window(
+        summary_page["samples"], start_dt, end_dt, summary=True)
+    retention = summary_page.get("retention") or {}
+    if not summaries:
+        minute_days = retention.get("summary_retention_days", 7)
+        hour_days = retention.get("hour_retention_days", 730)
+        day_days = retention.get("day_retention_days", 3650)
+        now = datetime.now(timezone.utc)
+        try:
+            minute_days = int(minute_days)
+            hour_days = int(hour_days)
+            day_days = int(day_days)
+        except (TypeError, ValueError):
+            minute_days, hour_days, day_days = 7, 730, 3650
+        if end_dt < now - timedelta(days=minute_days) and \
+                end_dt >= now - timedelta(days=hour_days):
+            # Force the owner's hourly summary resolution for older windows.
+            hour_end = max(end_dt + timedelta(seconds=1),
+                           start_dt + timedelta(days=2, seconds=2))
+            hour_end = min(hour_end, start_dt + timedelta(days=89))
+            if hour_end > start_dt:
+                hour_page = await _fetch_shared_history_pages(
+                    device, start=start_dt.isoformat(), end=hour_end.isoformat())
+                summaries = [
+                    sample for sample in _shared_history_samples_for_window(
+                        hour_page["samples"], start_dt, end_dt, summary=True)
+                    if sample.get("resolution") == "hour"]
+        if not summaries and \
+                end_dt < now - timedelta(days=hour_days) and \
+                end_dt >= now - timedelta(days=day_days):
+            # Force the owner's daily summary resolution for long-retention windows.
+            day_end = max(end_dt + timedelta(seconds=1),
+                          start_dt + timedelta(days=91))
+            day_page = await _fetch_shared_history_pages(
+                device, start=start_dt.isoformat(), end=day_end.isoformat())
+            summaries = [
+                sample for sample in _shared_history_samples_for_window(
+                    day_page["samples"], start_dt, end_dt, summary=True)
+                if sample.get("resolution") == "day"]
+    ring_start = max(start_dt, end_dt - timedelta(seconds=900))
+    ring_page = await _fetch_shared_history_pages(
+        device, start=ring_start.isoformat(), end=end_dt.isoformat())
+    ring = _shared_history_samples_for_window(
+        ring_page["samples"], start_dt, end_dt, summary=False)
+    return {"summaries": summaries, "ram_ring": ring}
+
+
+async def _shared_export_raw_history(device, start, end):
+    start_dt = _export_parse_ts(start)
+    end_dt = _export_parse_ts(end)
+    if start_dt is None or end_dt is None:
+        raise web.HTTPServiceUnavailable(
+            text="Shared-snapshot history unavailable: invalid time range")
+    ring_start = max(start_dt, end_dt - timedelta(seconds=900))
+    ring_page = await _fetch_shared_history_pages(
+        device, start=ring_start.isoformat(), end=end_dt.isoformat(),
+        include_raw=True)
+    ring = _shared_history_samples_for_window(
+        ring_page["samples"], start_dt, end_dt, summary=False)
+    return {"raw_ring": ring}
+
+
 async def export(request):
     device = _device(request)
     format_ = request.query.get("format", "csv")
@@ -2283,6 +2456,15 @@ async def export(request):
     if request.method == "HEAD":
         # Lightweight validation preflight for the browser; performs no DB read.
         return web.Response(status=204, headers=headers)
+    shared_history = None
+    if getattr(device, "transport", None) == "shared_snapshot" and \
+            layer in ("decoded", "raw"):
+        if layer == "decoded":
+            shared_history = await _shared_export_decoded_history(
+                device, start, end)
+        else:
+            shared_history = await _shared_export_raw_history(
+                device, start, end)
     from ari_sofar.evidence_export import export_lines
     queries = runtime.queries
     response = web.StreamResponse(headers=headers)
@@ -2310,7 +2492,14 @@ async def export(request):
             with queries.connect() as db:
                 buffer = []
                 size = 0
-                for line in export_lines(db, device.id, layer, format_, start, end):
+                if shared_history is None:
+                    lines = export_lines(
+                        db, device.id, layer, format_, start, end)
+                else:
+                    lines = export_lines(
+                        db, device.id, layer, format_, start, end,
+                        shared_history=shared_history)
+                for line in lines:
                     if stop.is_set():
                         break
                     data = line.encode("utf-8")
