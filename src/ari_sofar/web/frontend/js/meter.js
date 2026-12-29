@@ -69,6 +69,11 @@ function meterDeviceSelected(deviceId) {
   return !select || !select.value || select.value === deviceId;
 }
 
+function applyMeterMenuVisibility(configured) {
+  const button = document.querySelector('#console-monitoring [data-open="meter"]');
+  if (button) button.hidden = !configured;
+}
+
 export async function refreshMeterSummary(deviceId) {
   const element = summary();
   if (!element) return;
@@ -87,6 +92,8 @@ export async function refreshMeterSummary(deviceId) {
   try {
     const listing = await meters();
     if (!meterDeviceSelected(deviceId)) return;
+    applyMeterMenuVisibility(Boolean(listing.configured) ||
+      (Array.isArray(listing.meters) && listing.meters.length > 0));
     const meter = listing.meters.find(item => item.installation_id === deviceId);
     let textValue, titleValue;
     if (!listing.configured) {

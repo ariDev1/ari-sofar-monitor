@@ -211,11 +211,12 @@ def test_compact_console_navigation_all_controls_and_no_recording(tmp_path):
                 for name in ("monitoring", "tools", "filters", "more", "export"):
                     assert page.locator(f'[popovertarget="console-{name}"]').count() == 1
 
-                # All grouped navigation drawers open and close through the native popovers.
+                # All grouped navigation drawers open and close through the native
+                # popovers. The CHINT meter entry stays hidden when no meter is
+                # configured for any device.
                 for menu_name, button_selector, drawer_name in (
                         ("monitoring", '#console-monitoring [data-open="diagnostics"]', "diagnostics"),
                         ("monitoring", '#console-monitoring [data-open="energy-counters"]', "energy-counters"),
-                        ("monitoring", '#console-monitoring [data-open="meter"]', "meter"),
                         ("tools", '#console-tools [data-open="raw"]', "raw"),
                         ("tools", '#console-tools [data-open="export"]', "export")):
                     menu = _open_popover(page, menu_name)
@@ -223,6 +224,10 @@ def test_compact_console_navigation_all_controls_and_no_recording(tmp_path):
                     _close_drawer(page, drawer_name)
                     assert page.evaluate("document.activeElement?.getAttribute('popovertarget')") == (
                         f"console-{menu_name}")
+                monitoring = _open_popover(page, "monitoring")
+                assert monitoring.locator('[data-open="meter"]').is_hidden()
+                page.keyboard.press("Escape")
+                monitoring.wait_for(state="hidden", timeout=5000)
 
                 # Direct header controls and Activity Log inside the Log header remain available.
                 page.locator('button[data-open="settings"]').click()

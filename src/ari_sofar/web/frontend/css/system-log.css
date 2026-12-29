@@ -539,6 +539,7 @@
   font-size: .56rem;
   line-height: 1.25;
 }
+.console-options button[hidden] { display: none !important; }
 .console-options .utility-button { min-width: 190px; max-width: 260px; }
 .syslog-head #activity-open { display: block; flex: 0 0 auto; min-width: 0; }
 #activity-summary,
