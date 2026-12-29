@@ -17,6 +17,7 @@ import {interactiveControlSummary, clearConditionalCache} from "./api.js";
 import {
   mountUnifiedControl, refreshUnifiedControl, setUnifiedControlActive,
   pauseUnifiedControl, setUnifiedRefreshTrigger, updateUnifiedManualState,
+  emsManualTransferAvailability,
 } from "./ems-controller.js";
 import {ELECTRICAL_CLASSES, electricalPresentation, applyElectricalValue}
   from "./color-semantics.js";
@@ -2479,21 +2480,56 @@ function updateAuthorizationButtons() {
   const handoverReason = emsHandoverReason(manual);
   const limits = setup.limits || {};
   const formValidation = authorizationInputValidation(e, limits);
-  e.authorizeStart.disabled = Boolean(!allowed || !writeAvailable || state.busy || session || auth.granted ||
-    !setup.configured || !confirmed || compatibility.incompatible ||
-    Boolean(handoverReason) || !formValidation.valid);
-  e.authorizeStart.title = handoverReason
-    ? `${handoverReason} Take over manual control first.`
-    : "Create short-lived owner-only authorization and start the manual session";
-  e.authorizeRestore.disabled = Boolean(!allowed || state.busy ||
-    !manual.restoration_renewal_available || !confirmed || !setup.configured ||
-    compatibility.incompatible);
-  e.startSession.disabled = Boolean(!allowed || state.busy || session || !auth.granted ||
-    Boolean(handoverReason));
-  e.startSession.title = handoverReason
-    ? `${handoverReason} Take over manual control first.`
-    : "Start the authorized manual session";
-  e.cancelAuth.disabled = Boolean(!allowed || state.busy || session || !auth.granted);
+  const disabledReason = (parts) => parts.find(Boolean) || "";
+  const allowedReason = allowed ? "" :
+    (payload?.control_forbidden_reason || "Physical control unavailable for this device.");
+  const busyReason = state.busy ? "Command in progress." : "";
+  const setupReason = setup.configured ? "" :
+    (setup.error || "Authorization setup is not configured.");
+  const compatibilityReason = compatibility.incompatible
+    ? compatibility.note : "";
+  const writeReason = writeAvailable ? "" :
+    (controlCapabilityNote(payload) || "Physical write path is unavailable.");
+  const handoverBlock = handoverReason
+    ? `${handoverReason} Take over manual control first.` : "";
+  const authorizeStartReason = disabledReason([
+    allowedReason, busyReason,
+    session ? "A manual session is already active." : "",
+    auth.granted ? "Authorization is already active." : "",
+    handoverBlock, setupReason, compatibilityReason, writeReason,
+    !confirmed ? "Confirm the on-site authorization acknowledgement." : "",
+    !formValidation.valid ? formValidation.message : "",
+  ]);
+  e.authorizeStart.disabled = Boolean(authorizeStartReason);
+  e.authorizeStart.title = authorizeStartReason ||
+    "Create short-lived owner-only authorization and start the manual session";
+  const authorizeRestoreReason = disabledReason([
+    allowedReason, busyReason,
+    !manual.restoration_renewal_available
+      ? "Restoration-only authorization is not available in the current state." : "",
+    setupReason, compatibilityReason, writeReason,
+    !confirmed ? "Confirm the on-site authorization acknowledgement." : "",
+  ]);
+  e.authorizeRestore.disabled = Boolean(authorizeRestoreReason);
+  e.authorizeRestore.title = authorizeRestoreReason ||
+    "Create restoration-only authorization for the exact captured original settings.";
+  const startSessionReason = disabledReason([
+    allowedReason, busyReason,
+    session ? "A manual session is already active." : "",
+    !auth.granted ? "No authorization is active." : "",
+    handoverBlock,
+  ]);
+  e.startSession.disabled = Boolean(startSessionReason);
+  e.startSession.title = startSessionReason ||
+    "Start the authorized manual session";
+  const cancelAuthReason = disabledReason([
+    allowedReason, busyReason,
+    session ? "Cancel authorization is unavailable while a manual session is active." : "",
+    !auth.granted ? "No prepared authorization to cancel." : "",
+  ]);
+  e.cancelAuth.disabled = Boolean(cancelAuthReason);
+  e.cancelAuth.title = cancelAuthReason ||
+    "Cancel the prepared authorization without starting a manual session.";
   e.authorizeStart.hidden = Boolean(auth.granted || session || !setup.configured);
   e.authorizeRestore.hidden = !manual.restoration_renewal_available;
   e.startSession.hidden = Boolean(!auth.granted || session);
@@ -3354,6 +3390,14 @@ function renderStatus(payload, manual, session) {
     : `${modeLabel(verifiedMode)} (${verifiedMode})`);
   e.verifiedMode.dataset.mode = verifiedMode === null ? "" : String(verifiedMode);
   if (capabilityNote) e.statusText.title = capabilityNote;
+  const transferAvailability = emsManualTransferAvailability();
+  if (e.emsTransferOpen) {
+    e.emsTransferOpen.disabled = Boolean(!transferAvailability.available);
+    e.emsTransferOpen.title = transferAvailability.available
+      ? "Transfer fresh verified manual Passive settings to the EMS shadow " +
+        "reference (no inverter command or restoration change)"
+      : transferAvailability.reason;
+  }
 
   const sessionActive = Boolean(session);
   const sessionSeconds = auth.session_remaining_s === null ||
@@ -3488,13 +3532,30 @@ function renderStatus(payload, manual, session) {
     (restoration.verified_original && session ? "good" :
       (latestCommand.action === "restore" && latestCommand.outcome === "verified" ? "good" : "neutral"));
 
+  const restoreHandoverReason = emsHandoverReason(manual);
+  let restoreFinishReason = "";
+  if (!allowed) {
+    restoreFinishReason = payload.control_forbidden_reason ||
+      "Control restricted for this device.";
+  } else if (state.busy) {
+    restoreFinishReason = "Command in progress.";
+  } else if (!session) {
+    restoreFinishReason = restorePermission.blocked && restorePermission.reason
+      ? restorePermission.reason
+      : "Start an authorized session to enable Restore & finish";
+  } else if (restoreHandoverReason) {
+    restoreFinishReason = `${restoreHandoverReason} Take over manual control first.`;
+  } else if (restorePermission.blocked) {
+    restoreFinishReason = restorePermission.reason ||
+      "Restore & finish is blocked by the backend.";
+  }
   e.restoreFinish.hidden = false;
-  e.restoreFinish.disabled = Boolean(!allowed || !session || state.busy);
+  e.restoreFinish.disabled = Boolean(restoreFinishReason);
   const restoreRetainsPeak = Boolean(
     restoration.persistent_thresholds_retained ||
     restoration.peak_restoration_classification &&
     String(restoration.peak_restoration_classification).startsWith("B_"));
-  e.restoreFinish.title = session
+  const restoreFinishActionTitle = session
     ? (restoration.required
       ? (manual.restoration_renewal_available
         ? (restoreRetainsPeak
@@ -3507,6 +3568,7 @@ function renderStatus(payload, manual, session) {
         ? "Verify original mode, retain persistent Peak Shaving thresholds, end session and remove authorization"
         : "Verify original configuration, end session and remove authorization"))
     : "Start an authorized session to enable Restore & finish";
+  e.restoreFinish.title = restoreFinishReason || restoreFinishActionTitle;
 
   const latestAvailable = latestCommand.available === true ||
     Boolean(latestCommand.outcome || latestCommand.status);
@@ -4400,7 +4462,12 @@ function renderPendingChanges(payload, manual, session, pending) {
   e.applyChanges.title = reason || (pending.steps.length
     ? stepText : "Apply pending changes with verified preflight and readback");
   e.applyChanges.textContent = "Apply changes";
-  e.discardChanges.disabled = Boolean(!pending.hasChanges || state.busy);
+  const discardReason = state.busy
+    ? "Command in progress."
+    : (!pending.hasChanges ? "No pending changes to discard." : "");
+  e.discardChanges.disabled = Boolean(discardReason);
+  e.discardChanges.title = discardReason ||
+    "Discard pending draft edits without sending any command.";
   // Highlight modified parameters without inventing a value or transmitting.
   for (const spec of SCHEDULE_FIELDS) {
     const row = e.scheduleRows?.[spec.key]?.row;
@@ -6078,11 +6145,16 @@ function render() {
       ? "Inverter control state temporarily unavailable — showing last valid state."
       : "Loading inverter control…");
     sameText(e.message, state.message || "");
-    for (const key of ["authorizeStart", "startSession", "cancelAuth", "modeSelect",
-                       "modeApply", "bupApply", "restoreFinish", "remoteApply",
-                       "feedInApply", "remoteMinus", "remotePlus", "criteriaSave",
-                       "baselineRecapture", "applyChanges", "discardChanges"]) {
-      if (e[key]) e[key].disabled = true;
+    for (const key of ["authorizeStart", "authorizeRestore", "startSession",
+                       "cancelAuth", "modeSelect", "modeApply", "bupApply",
+                       "restoreFinish", "remoteApply", "feedInApply",
+                       "remoteMinus", "remotePlus", "criteriaSave",
+                       "baselineRecapture", "applyChanges", "discardChanges",
+                       "emsTransferOpen"]) {
+      if (e[key]) {
+        e[key].disabled = true;
+        e[key].title = "Control state unavailable — wait for a fresh control response.";
+      }
     }
     for (const segment of Object.values(e.modeSegments || {})) segment.disabled = true;
     if (e.remoteValue) e.remoteValue.disabled = true;
@@ -7625,7 +7697,7 @@ function renderEmsTransferModal() {
     !preview.ems?.online
       ? "EMS Controller offline."
       : identical
-        ? "Matches stored EMS profile; confirm to verify."
+        ? "Already matches the stored EMS profile — no transfer is needed."
         : "Confirm to update EMS shadow reference."));
   const table = el("div", {className: "control-transfer-table", role: "table",
     "aria-label": "Existing EMS profile versus proposed verified manual settings"});
@@ -7677,12 +7749,19 @@ function renderEmsTransferModal() {
     {defaultOpen: false});
   host.append(evidenceDetails);
   const actions = el("div", {className: "control-button-row"});
+  const confirmReason = preview.ready && !identical
+    ? "Confirm transfer to EMS shadow reference"
+    : (identical
+      ? "Already matches the stored EMS profile — no transfer is needed."
+      : (blockers.length
+        ? `Blocked: ${blockers.join(" ")}`
+        : "Blocked until fresh verified compatible settings and an online EMS controller are available"));
   const confirm = el("button", {type: "button", className: "control-primary",
     id: "control-ems-transfer-confirm",
-    title: preview.ready ? "Confirm transfer to EMS shadow reference" :
-      "Blocked until fresh verified compatible settings and an online EMS controller are available"},
+    title: confirmReason},
     transfer.busy ? "Confirming…" : "Confirm transfer to EMS");
-  confirm.disabled = Boolean(!preview.ready || transfer.busy || !candidate.digest);
+  confirm.disabled = Boolean(
+    !preview.ready || transfer.busy || !candidate.digest || identical);
   confirm.addEventListener("click", () => confirmEmsTransfer().catch(console.error));
   const recapture = el("button", {type: "button",
     id: "control-ems-transfer-recapture"}, "Refresh preview");

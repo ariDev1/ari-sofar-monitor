@@ -1,4 +1,4 @@
-"""Focused Viewer browser regression for the Return to automatic EMS guard."""
+"""Focused Viewer browser regression for truthful Return to automatic EMS gating."""
 from __future__ import annotations
 
 import json
@@ -11,11 +11,11 @@ from test_interactive_control_browser import (
 from test_phase9c_operator_workflow_browser import _FakeEmsProxy
 
 
-class _ReturnGuardEmsProxy(_FakeEmsProxy):
-    """Fake controller that mirrors the real already-active Start result."""
+class _CountingReturnEmsProxy(_FakeEmsProxy):
+    """Fake controller that records any Start attempt from the Viewer."""
 
     def execution_action(self, action, payload=None):
-        if action == "start" and self.execution.state == "active_regulation":
+        if action == "start":
             self.execution.calls.append((action, dict(payload or {})))
             return {
                 "request_status": "success",
@@ -25,11 +25,11 @@ class _ReturnGuardEmsProxy(_FakeEmsProxy):
         return super().execution_action(action, payload)
 
 
-def test_labor_return_to_ems_guard_and_green_line_distinguish_monitoring_from_active(
+def test_labor_return_to_ems_hidden_without_manual_ownership_despite_history(
         tmp_path):
     playwright = pytest.importorskip("playwright.sync_api")
     service = _start_control_service(tmp_path, with_template=True)
-    proxy = _ReturnGuardEmsProxy()
+    proxy = _CountingReturnEmsProxy()
     proxy.execution.state = "monitoring"
     service["runtime"].ems_controller_proxy = proxy
 
@@ -70,47 +70,27 @@ def test_labor_return_to_ems_guard_and_green_line_distinguish_monitoring_from_ac
                     timeout=15000)
                 ownership = page.locator("#unified-ownership").inner_text()
                 assert "monitoring, not regulating" in ownership
-                return_button = page.locator("#control-ems-return")
-                assert return_button.is_visible() and return_button.is_enabled()
-
-                # Monitoring is not treated as active: no Start action is sent
-                # and the green success line is replaced by a clear warning.
+                # Historical manual operator status is not current manual
+                # ownership: never render an enabled Return to automatic EMS.
+                assert page.locator("#control-ems-return").count() == 0
                 calls_before = len(proxy.execution.calls)
-                return_button.click()
-                feedback = page.locator("#unified-feedback")
-                feedback.wait_for(state="visible", timeout=10000)
-                page.wait_for_function(
-                    """() => (document.getElementById('unified-feedback')
-                        ?.textContent || '').includes(
-                        'EMS controller is running in monitoring')""",
-                    timeout=10000)
-                assert "start it from the EMS Controller panel" in (
-                    feedback.inner_text())
-                assert feedback.get_attribute("data-tone") == "warning"
-                assert len(proxy.execution.calls) == calls_before
 
-                # Active regulation keeps the existing return action and the
-                # green-line wording reflects real active regulation.
+                # Active regulation likewise has no manual ownership/session.
                 proxy.execution.state = "active_regulation"
                 page.evaluate("""() => window.dispatchEvent(
-                    new CustomEvent('ari:ems-controller-updated'))""")
+                    new CustomEvent('ari-ems-controller-updated'))""")
                 page.wait_for_function(
                     """() => (document.getElementById('unified-ownership')
                         ?.textContent || '').includes('EMS regulation active')""",
                     timeout=15000)
                 ownership = page.locator("#unified-ownership").inner_text()
                 assert "EMS regulation active" in ownership
-                assert page.locator("#control-ems-return").is_visible()
-                page.once("dialog", lambda dialog: dialog.accept())
-                page.locator("#control-ems-return").click()
-                page.wait_for_function(
-                    """() => (document.getElementById('unified-feedback')
-                        ?.textContent || '').includes(
-                        'EMS is already active; no change needed')""",
-                    timeout=15000)
-                assert proxy.execution.calls[-1][0] == "start"
-                assert page.locator(
-                    "#unified-feedback").get_attribute("data-tone") == "good"
+                assert "Manual operation" not in page.locator(
+                    "#unified-operation").inner_text()
+                assert page.locator("#control-ems-return").count() == 0
+                takeover = page.locator("#ems-manual-control-open")
+                assert takeover.is_visible() and takeover.is_enabled()
+                assert len(proxy.execution.calls) == calls_before
                 assert not errors, errors
             finally:
                 try:
