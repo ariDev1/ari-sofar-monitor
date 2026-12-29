@@ -56,6 +56,64 @@ def _device(tmp_path, *, device_id="inverter_home", name="ARI", **overrides):
     return replace(device, **overrides)
 
 
+def test_config_supports_control_restoration_destination_and_rejects_unknown(tmp_path):
+    config = tmp_path / "restoration-destination.toml"
+    config.write_text('''
+database = "db.sqlite"
+catalogue = "registers/sofar_hyd_g3.toml"
+
+[[devices]]
+id = "inverter_home"
+name = "ARI"
+transport = "solarman_v5"
+address = "SET_LOCALLY"
+enabled = false
+firmware = "V120005"
+protocol_version = "01.36"
+control_enabled = true
+control_restoration_destination = "mode_only_self_use"
+
+[[devices]]
+id = "inverter_lab"
+name = "Labor"
+transport = "solarman_v5"
+address = "SET_LOCALLY"
+enabled = false
+firmware = "V112351"
+protocol_version = "01.08"
+
+[devices.control]
+enabled = true
+restoration_destination = "mode_only_self_use"
+''')
+    settings = load_settings(config)
+    assert settings.invalid_devices == ()
+    home = next(d for d in settings.devices if d.id == "inverter_home")
+    lab = next(d for d in settings.devices if d.id == "inverter_lab")
+    assert home.control_restoration_destination == "mode_only_self_use"
+    assert lab.control_restoration_destination == "mode_only_self_use"
+
+    default_config = tmp_path / "restoration-default.toml"
+    default_config.write_text(config.read_text().replace(
+        'control_restoration_destination = "mode_only_self_use"\n', "").replace(
+        'restoration_destination = "mode_only_self_use"\n',
+        'restoration_destination = "captured_original"\n'))
+    default_settings = load_settings(default_config)
+    assert default_settings.invalid_devices == ()
+    assert all(device.control_restoration_destination == "captured_original"
+               for device in default_settings.devices)
+
+    invalid = tmp_path / "restoration-invalid.toml"
+    invalid.write_text(config.read_text().replace(
+        'restoration_destination = "mode_only_self_use"',
+        'restoration_destination = "unknown_destination"'))
+    invalid_settings = load_settings(invalid)
+    assert invalid_settings.devices == ()
+    assert invalid_settings.invalid_devices
+    assert any("control_restoration_destination" in reason
+               for _, reason in invalid_settings.invalid_devices)
+
+
 def test_config_supports_per_device_control_fields_and_nested_control(tmp_path):
     config = tmp_path / "config.toml"
     config.write_text('''

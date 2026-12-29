@@ -379,6 +379,32 @@ def test_phase6_snapshot_integrity_and_restoration_plan():
             device_id="", firmware="V120005", protocol_version="01.36")
 
 
+def test_phase6_mode_only_self_use_restoration_plan_writes_only_mode_register():
+    snapshot = make_snapshot(
+        energy_storage_mode=3, timeout_s=300, timeout_action=0,
+        gdes_w=0, blo_w=100, bup_w=200,
+        raw_words={0x1110: [3], 0x1184: [300, 0],
+                   0x1187: [0, 0, 0, 100, 0, 200]})
+    plan = build_physical_restoration_plan(
+        snapshot, restoration_destination="mode_only_self_use")
+    assert plan["restoration_destination"] == "mode_only_self_use"
+    assert plan["mode_only_self_use"] is True
+    assert plan["expected_readback"] == {"energy_storage_mode": 0}
+    assert "gdes_w" not in plan["expected_readback"]
+    assert "timeout_s" not in plan["expected_readback"]
+    steps = plan["required_restoration_order"]
+    assert len(steps) == 1
+    assert steps[0]["registers"] == "0x1110 length 1"
+    assert steps[0]["address"] == 0x1110
+    assert steps[0]["register_address"] == 0x1110
+    assert steps[0]["width"] == 1
+    assert steps[0]["expected_readback"] == {"energy_storage_mode": 0}
+    assert plan["physical_transmission"] is False
+    with pytest.raises(PhysicalCommissioningError):
+        build_physical_restoration_plan(
+            snapshot, restoration_destination="not_a_destination")
+
+
 def test_phase6_persisted_snapshot_extractor_is_read_only_and_raw_preserving(tmp_path):
     db_path = tmp_path / "snapshot.sqlite"
     db = sqlite3.connect(db_path)

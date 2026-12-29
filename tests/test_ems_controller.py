@@ -228,7 +228,21 @@ def test_config_rejects_non_fixed_profile_bad_targets_and_write_credentials(tmp_
     with pytest.raises(ControllerConfigError):
         load_controller_config(bad)
     bad.write_text(path.read_text().replace('device_id = "inverter_home"',
-                                            'device_id = "inverter_lab"'))
+                                            'device_id = "inverter_unknown"'))
+    with pytest.raises(ControllerConfigError):
+        load_controller_config(bad)
+    lab = tmp_path / "labor.toml"
+    lab.write_text(path.read_text().replace(
+        'device_id = "inverter_home"', 'device_id = "inverter_lab"') +
+        '\n[execution]\nrestoration_write_reserve = 1\n')
+    lab_config = load_controller_config(lab)
+    assert lab_config.device_id == "inverter_lab"
+    assert lab_config.execution.max_writes_per_boot == 8
+    assert lab_config.execution.restoration_write_reserve == 1
+    assert lab_config.public_dict()["execution"][
+        "restoration_write_reserve"] == 1
+    bad.write_text(path.read_text() +
+                   "\n[execution]\nrestoration_write_reserve = 0\n")
     with pytest.raises(ControllerConfigError):
         load_controller_config(bad)
     bad.write_text(path.read_text().replace('bind_address = "127.0.0.1"',

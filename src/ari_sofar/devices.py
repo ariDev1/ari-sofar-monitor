@@ -23,6 +23,14 @@ UNLIMITED_RETENTION_VALUES = (None, 0, "unlimited", "off", "disabled")
 SUPPORTED_TRANSPORTS = ALL_TRANSPORT_IDS
 LEGACY_INTERFACE_ID = "legacy"
 NO_ACTIVE_INTERFACE = "none"
+CONTROL_RESTORATION_DESTINATION_CAPTURED_ORIGINAL = "captured_original"
+CONTROL_RESTORATION_DESTINATION_MODE_ONLY_SELF_USE = "mode_only_self_use"
+CONTROL_RESTORATION_DESTINATIONS = (
+    CONTROL_RESTORATION_DESTINATION_CAPTURED_ORIGINAL,
+    CONTROL_RESTORATION_DESTINATION_MODE_ONLY_SELF_USE,
+)
+DEFAULT_CONTROL_RESTORATION_DESTINATION = (
+    CONTROL_RESTORATION_DESTINATION_CAPTURED_ORIGINAL)
 
 # Transport-specific keys accepted in one [[devices.interfaces]] table.
 INTERFACE_COMMON_FIELDS = frozenset({"id", "name", "transport", "enabled"})
@@ -202,6 +210,8 @@ class Device:
     control_peak_shaving_persistent_configuration_accepted: bool = False
     control_peak_shaving_decision_reference: str = ""
     control_disabled_reason: str = ""
+    control_restoration_destination: str = (
+        DEFAULT_CONTROL_RESTORATION_DESTINATION)
     inverter_serial: str = ""
     logger_firmware: str = ""
     experimental_configuration: str = ""
@@ -361,6 +371,12 @@ def _validate_device(device: Device) -> None:
             raise ValueError(
                 "persistent Peak Shaving configuration acceptance requires "
                 "'peak_shaving_thresholds' in control_commissioned_commands")
+    restoration_destination = device.control_restoration_destination
+    if not isinstance(restoration_destination, str) or \
+            restoration_destination not in CONTROL_RESTORATION_DESTINATIONS:
+        raise ValueError(
+            "control_restoration_destination must be one of: " +
+            ", ".join(CONTROL_RESTORATION_DESTINATIONS))
     if device.identity_policy not in ("provisional", "strict"):
         raise ValueError("identity_policy must be provisional or strict")
     if device.battery_capacity_kwh is not None:
@@ -743,7 +759,8 @@ def load_settings(path: str | Path) -> Settings:
                 unknown_control = sorted(set(raw_control) - {
                     "enabled", "commissioned_commands", "disabled_reason",
                     "peak_shaving_persistent_configuration_accepted",
-                    "peak_shaving_decision_reference"})
+                    "peak_shaving_decision_reference",
+                    "restoration_destination"})
                 if unknown_control:
                     raise ValueError(
                         "Unsupported control field(s): " +
@@ -751,7 +768,8 @@ def load_settings(path: str | Path) -> Settings:
                 for key in ("enabled", "commissioned_commands",
                             "disabled_reason",
                             "peak_shaving_persistent_configuration_accepted",
-                            "peak_shaving_decision_reference"):
+                            "peak_shaving_decision_reference",
+                            "restoration_destination"):
                     if key in raw_control:
                         flat = "control_" + key
                         if flat in raw:

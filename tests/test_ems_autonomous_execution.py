@@ -173,7 +173,8 @@ class FakeOwnership:
 
 def _authorization_payload(*, gates: dict | None = None,
                            device_id: str = "inverter_home",
-                           firmware: str = "V120005") -> dict:
+                           firmware: str = "V120005",
+                           protocol_version: str = "01.36") -> dict:
     gate_values = {name: True for name in REQUIRED_COMMISSIONING_GATES}
     if gates:
         gate_values.update(gates)
@@ -181,7 +182,7 @@ def _authorization_payload(*, gates: dict | None = None,
         "schema": AUTONOMOUS_AUTHORIZATION_SCHEMA,
         "device_id": device_id,
         "firmware": firmware,
-        "protocol_version": "01.36",
+        "protocol_version": protocol_version,
         "gateway_channel": "inverter_1",
         "slave_id": 1,
         "profile": "fixed_passive",
@@ -207,7 +208,12 @@ def _authorization_payload(*, gates: dict | None = None,
 
 
 def _write_controller_config(tmp_path: Path, *, gates: dict | None = None,
-                             api_enabled: bool = False) -> Path:
+                             api_enabled: bool = False,
+                             device_id: str = "inverter_home",
+                             firmware: str = "V120005",
+                             protocol_version: str = "01.36",
+                             max_writes_per_boot: int = 10,
+                             restoration_write_reserve: int | None = None) -> Path:
     tmp_path.mkdir(parents=True, exist_ok=True)
     read_token = tmp_path / "gateway.token"
     read_token.write_text("read-token")
@@ -219,7 +225,9 @@ def _write_controller_config(tmp_path: Path, *, gates: dict | None = None,
     ownership_token.write_text("ownership-token")
     ownership_token.chmod(0o600)
     auth = tmp_path / "autonomous-authorization.json"
-    auth.write_text(json.dumps(_authorization_payload(gates=gates)))
+    auth.write_text(json.dumps(_authorization_payload(
+        gates=gates, device_id=device_id, firmware=firmware,
+        protocol_version=protocol_version)))
     auth.chmod(0o600)
     api_token = tmp_path / "api.token"
     api_token.write_text("api-token")
@@ -229,7 +237,7 @@ def _write_controller_config(tmp_path: Path, *, gates: dict | None = None,
     config_token.chmod(0o600)
     path = tmp_path / "controller.toml"
     path.write_text(f'''enabled = true
-device_id = "inverter_home"
+device_id = "{device_id}"
 profile = "fixed_passive"
 source = "gateway"
 poll_interval_s = 1.0
@@ -266,7 +274,8 @@ ownership_port = 18082
 ownership_token_file = "{ownership_token}"
 ownership_ttl_s = 30.0
 write_cooldown_s = 0.0
-max_writes_per_boot = 10
+max_writes_per_boot = {max_writes_per_boot}
+{"" if restoration_write_reserve is None else f"restoration_write_reserve = {restoration_write_reserve}"}
 verify_interval_s = 1.0
 startup_preflight_timeout_s = 10.0
 communication_loss_limit = 3
@@ -288,11 +297,21 @@ fsync = false
 
 def _controller(tmp_path: Path, *, gateway: FakeAutonomousGateway | None = None,
                 ownership: FakeOwnership | None = None,
-                gates: dict | None = None, api_enabled: bool = False):
+                gates: dict | None = None, api_enabled: bool = False,
+                device_id: str = "inverter_home",
+                firmware: str = "V120005",
+                protocol_version: str = "01.36",
+                max_writes_per_boot: int = 10,
+                restoration_write_reserve: int | None = None):
     gateway = gateway or FakeAutonomousGateway()
     ownership = ownership or FakeOwnership()
     config = load_controller_config(
-        _write_controller_config(tmp_path, gates=gates, api_enabled=api_enabled))
+        _write_controller_config(
+            tmp_path, gates=gates, api_enabled=api_enabled,
+            device_id=device_id, firmware=firmware,
+            protocol_version=protocol_version,
+            max_writes_per_boot=max_writes_per_boot,
+            restoration_write_reserve=restoration_write_reserve))
     if config.api.enabled:
         config = replace(config, api=replace(config.api, port=0))
     clock = FakeClock()
@@ -379,6 +398,88 @@ def test_execution_authorization_and_commissioning_gates_fail_closed(tmp_path):
         assert ownership4.history == []
     finally:
         controller4.close()
+
+
+def test_inverter_lab_identity_authorization_budget_and_restoration_obligation(
+        tmp_path):
+    controller, gateway, ownership, _ = _controller(
+        tmp_path / "labor", device_id="inverter_lab",
+        firmware="V112351", protocol_version="01.08",
+        max_writes_per_boot=4, restoration_write_reserve=1)
+    try:
+        assert controller.config.device_id == "inverter_lab"
+        assert controller.config.execution.restoration_write_reserve == 1
+        started = controller.start_ems()
+        assert started["request_status"] == "success", started
+        execution = controller.execution_status()
+        assert execution["state"] == STATE_ACTIVE
+        assert execution["restoration_required"] is True
+        assert execution["write_count_boot"] == 2
+        assert execution["max_writes_per_boot"] == 4
+        assert execution["restoration_write_reserve"] == 2
+        assert [(addr, words) for addr, words in gateway.writes] == [
+            (0x1110, [3]),
+            (0x1187, encode_schedule(FIXED_PASSIVE)),
+        ]
+        original_doc = json.loads(
+            (tmp_path / "labor" / "state" / "original-snapshot.json").read_text())
+        assert original_doc["device_id"] == "inverter_lab"
+        assert original_doc["original"]["mode"] == 0
+        assert len(original_doc["capture_sha256"]) == 64
+
+        # Reapplying Fixed Passive after a RAM-only schedule loss would need
+        # one normal write, but the remaining two boot slots are reserved for
+        # the captured restoration obligation; refuse without writing.
+        gateway.set_schedule(0, 0, 0)
+        gateway.blocks[0x0404] = [1]
+        transition = controller.execution.supervise()
+        assert transition["state"] == STATE_RECOVERING
+        gateway.blocks[0x0404] = [2]
+        blocked = controller.execution.supervise()
+        assert blocked["state"] == STATE_FAULT, blocked
+        assert blocked["reason"] == "write_budget_reserved_for_restoration"
+        assert blocked["write_count_boot"] == 2
+        assert len(gateway.write_attempts) == 2
+
+        # Explicit restoration still succeeds using the reserved slot.
+        restored = controller.stop_and_restore_ems()
+        assert restored["request_status"] == "success", restored
+        assert gateway.mode() == 0
+        assert controller.execution_status()["restoration_required"] is False
+        assert controller.execution_status()["restoration_verified"] is True
+        assert controller.execution_status()["write_count_boot"] <= 4
+    finally:
+        controller.close()
+
+    # Labor identity is exact: ARI firmware/protocol in the authorization is
+    # rejected before any ownership acquisition or write.
+    wrong_dir = tmp_path / "labor-wrong-identity"
+    _write_controller_config(
+        wrong_dir, device_id="inverter_lab", firmware="V112351",
+        protocol_version="01.08")
+    auth = wrong_dir / "autonomous-authorization.json"
+    payload = json.loads(auth.read_text())
+    payload["firmware"] = "V120005"
+    payload["protocol_version"] = "01.36"
+    auth.write_text(json.dumps(payload))
+    auth.chmod(0o600)
+    config = load_controller_config(wrong_dir / "controller.toml")
+    gateway2 = FakeAutonomousGateway()
+    ownership2 = FakeOwnership()
+    clock2 = FakeClock()
+    controller2 = ShadowController(
+        config, transport=ReadOnlyFakeTransport(),
+        execution_reader=gateway2, execution_writer=gateway2,
+        execution_ownership=ownership2, clock=clock2.monotonic,
+        wall_clock=clock2.wall)
+    try:
+        refused = controller2.start_ems()
+        assert refused["request_status"] == "failure"
+        assert refused["error_category"] == "authorization_identity_mismatch"
+        assert gateway2.write_attempts == []
+        assert ownership2.history == []
+    finally:
+        controller2.close()
 
 
 def test_start_ems_change_only_original_snapshot_and_unchanged_supervision(tmp_path):

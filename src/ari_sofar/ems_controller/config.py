@@ -30,8 +30,28 @@ EXECUTION_MODE_PERMANENT = "permanent_autonomous"
 EXECUTION_MODE_SUPERVISED = "supervised_commissioning"
 EXECUTION_MODES = (EXECUTION_MODE_PERMANENT, EXECUTION_MODE_SUPERVISED)
 DEFAULT_CONTROLLER_ID = "inverter_home"
+SUPPORTED_CONTROLLER_DEVICES = {
+    "inverter_home": {
+        "firmware": "V120005",
+        "protocol_version": "01.36",
+    },
+    "inverter_lab": {
+        "firmware": "V112351",
+        "protocol_version": "01.08",
+    },
+}
 DEFAULT_GATEWAY_CHANNEL = "inverter_1"
 DEFAULT_SLAVE_ID = 1
+
+
+def controller_device_identity(device_id: str) -> dict[str, str]:
+    """Return the reviewed firmware/protocol identity for a supported device."""
+    identity = SUPPORTED_CONTROLLER_DEVICES.get(device_id)
+    if identity is None:
+        raise ControllerConfigError(
+            "Unsupported EMS controller device_id " + repr(device_id) +
+            "; supported: " + ", ".join(sorted(SUPPORTED_CONTROLLER_DEVICES)))
+    return dict(identity)
 
 
 class ControllerConfigError(ValueError):
@@ -179,6 +199,7 @@ class ExecutionConfig:
     ownership_ttl_s: float = 30.0
     write_cooldown_s: float = 30.0
     max_writes_per_boot: int = 8
+    restoration_write_reserve: int | None = None
     write_management_mode: str = "per_boot_legacy"
     write_window_s: float = 3600.0
     max_normal_writes_per_window: int = 60
@@ -210,6 +231,7 @@ class ExecutionConfig:
             "ownership_ttl_s": self.ownership_ttl_s,
             "write_cooldown_s": self.write_cooldown_s,
             "max_writes_per_boot": self.max_writes_per_boot,
+            "restoration_write_reserve": self.restoration_write_reserve,
             "write_management_mode": self.write_management_mode,
             "write_window_s": self.write_window_s,
             "max_normal_writes_per_window":
@@ -468,6 +490,7 @@ def _load_execution(data: Mapping[str, Any], config_path: Path) -> ExecutionConf
         "enabled", "mode", "authorization_file", "write_token_file",
         "ownership_address", "ownership_port", "ownership_token_file",
         "ownership_ttl_s", "write_cooldown_s", "max_writes_per_boot",
+        "restoration_write_reserve",
         "write_management_mode", "write_window_s",
         "max_normal_writes_per_window",
         "verify_interval_s", "startup_preflight_timeout_s",
@@ -511,6 +534,11 @@ def _load_execution(data: Mapping[str, Any], config_path: Path) -> ExecutionConf
     max_writes = _integer(
         raw.get("max_writes_per_boot", 8), "execution.max_writes_per_boot",
         minimum=1, maximum=256)
+    restoration_reserve = (
+        _integer(raw.get("restoration_write_reserve"),
+                 "execution.restoration_write_reserve", minimum=1,
+                 maximum=max_writes)
+        if "restoration_write_reserve" in raw else None)
     if "write_management_mode" in raw:
         write_management_mode = _string(
             raw.get("write_management_mode"),
@@ -551,6 +579,7 @@ def _load_execution(data: Mapping[str, Any], config_path: Path) -> ExecutionConf
         ownership_token_file=ownership_token_file,
         ownership_ttl_s=ownership_ttl, write_cooldown_s=cooldown,
         max_writes_per_boot=max_writes,
+        restoration_write_reserve=restoration_reserve,
         write_management_mode=write_management_mode,
         write_window_s=write_window,
         max_normal_writes_per_window=max_normal_window,
@@ -588,10 +617,10 @@ def load_controller_config(path: str | Path) -> EmsControllerConfig:
             "(local acquisition shared snapshot)")
     device_id = _string(data.get("device_id", DEFAULT_CONTROLLER_ID),
                         "device_id")
-    if device_id != DEFAULT_CONTROLLER_ID:
+    if device_id not in SUPPORTED_CONTROLLER_DEVICES:
         raise ControllerConfigError(
-            "Phase 2 controller is fixed to the ARI device_id "
-            f"{DEFAULT_CONTROLLER_ID!r}; Labor and other devices are read-only")
+            "Unsupported EMS controller device_id " + repr(device_id) +
+            "; supported: " + ", ".join(sorted(SUPPORTED_CONTROLLER_DEVICES)))
     profile = _string(data.get("profile", FIXED_PASSIVE_PROFILE), "profile")
     if profile != FIXED_PASSIVE_PROFILE:
         raise ControllerConfigError(

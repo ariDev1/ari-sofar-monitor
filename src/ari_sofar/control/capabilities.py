@@ -974,6 +974,8 @@ def resolve_control_capabilities(device, evidence: Mapping[str, Any] | None = No
                              profile.protocol_version or None),
         "control_enabled": control_enabled,
         "control_allowed": control_enabled,
+        "control_restoration_destination": getattr(
+            device, "control_restoration_destination", "captured_original"),
         "control_disabled_reason": (
             disabled_reason or
             ("Control is disabled for this inverter in configuration"

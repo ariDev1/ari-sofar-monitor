@@ -4,8 +4,32 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Mapping
 
+from ari_sofar.devices import (
+    CONTROL_RESTORATION_DESTINATION_CAPTURED_ORIGINAL,
+    CONTROL_RESTORATION_DESTINATION_MODE_ONLY_SELF_USE,
+    CONTROL_RESTORATION_DESTINATIONS,
+    DEFAULT_CONTROL_RESTORATION_DESTINATION,
+)
 from ari_sofar.ems.models import I32_MAX, I32_MIN, iso_now
 from ari_sofar.control.simulated_transport import SimulatedReadError
+
+
+def validate_restoration_destination(value: Any) -> str:
+    if not isinstance(value, str) or value not in CONTROL_RESTORATION_DESTINATIONS:
+        raise ValueError(
+            "restoration_destination must be one of: " +
+            ", ".join(CONTROL_RESTORATION_DESTINATIONS))
+    return value
+
+
+def _resolve_restoration_destination(
+        snapshot: "ControlConfigurationSnapshot",
+        restoration_destination: str | None) -> str:
+    if restoration_destination is not None:
+        return validate_restoration_destination(restoration_destination)
+    return validate_restoration_destination(
+        getattr(snapshot, "restoration_destination",
+                DEFAULT_CONTROL_RESTORATION_DESTINATION))
 
 
 @dataclass
@@ -27,6 +51,8 @@ class ControlConfigurationSnapshot:
     inverter_operating_state: int | None
     raw_register_evidence: dict[str, Any] = field(default_factory=dict)
     provenance: dict[str, Any] = field(default_factory=dict)
+    restoration_destination: str = (
+        DEFAULT_CONTROL_RESTORATION_DESTINATION)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -45,6 +71,7 @@ class ControlConfigurationSnapshot:
             "inverter_operating_state": self.inverter_operating_state,
             "raw_register_evidence": dict(self.raw_register_evidence),
             "provenance": dict(self.provenance),
+            "restoration_destination": self.restoration_destination,
             "physical_transmission": False,
             "simulated_only": True,
         }
@@ -53,7 +80,9 @@ class ControlConfigurationSnapshot:
 def capture_original_configuration(readback: Mapping[str, Any], *,
                                    device_id: str, firmware: str | None,
                                    captured_at: str | None = None,
-                                   provenance: Mapping[str, Any] | None = None
+                                   provenance: Mapping[str, Any] | None = None,
+                                   restoration_destination: str = (
+                                       DEFAULT_CONTROL_RESTORATION_DESTINATION)
                                    ) -> ControlConfigurationSnapshot:
     required = ("energy_storage_mode", "timeout_s", "timeout_action",
                 "gdes_w", "blo_w", "bup_w")
@@ -98,13 +127,19 @@ def capture_original_configuration(readback: Mapping[str, Any], *,
             "timeout_registers": ["0x1184", "0x1185"],
             "raw_word_evidence_preserved": True,
             **dict(provenance or {}),
-        })
+        },
+        restoration_destination=validate_restoration_destination(
+            restoration_destination))
 
 
 def build_restoration_plan(snapshot: ControlConfigurationSnapshot,
-                           planned_changes: list[Mapping[str, Any]] | None = None
+                           planned_changes: list[Mapping[str, Any]] | None = None,
+                           *,
+                           restoration_destination: str | None = None
                            ) -> dict[str, Any]:
     changes = [dict(item) for item in (planned_changes or [])]
+    destination = _resolve_restoration_destination(
+        snapshot, restoration_destination)
     parameters = {
         "energy_storage_mode": {
             "original": snapshot.energy_storage_mode, "register": "0x1110",
@@ -120,14 +155,64 @@ def build_restoration_plan(snapshot: ControlConfigurationSnapshot,
         "passive_manual_bup_w": {
             "original": snapshot.passive_manual_bup_w, "register": "0x118B"},
     }
-    return {
+    common = {
         "snapshot_id": snapshot.snapshot_id,
         "device_id": snapshot.device_id,
         "firmware": snapshot.firmware,
         "captured_at": snapshot.captured_at,
+        "restoration_destination": destination,
         "original_values": {key: item["original"] for key, item in parameters.items()},
         "original_parameters": parameters,
         "planned_changes": changes,
+        "expected_restored_operating_state": (
+            snapshot.inverter_operating_state
+            if snapshot.inverter_operating_state is not None else 2),
+        "communication_loss_procedure": [
+            "do not retry writes blindly after timeout/unknown execution outcome",
+            "rely on independent electrical shutdown / operator procedure",
+            "record unknown execution outcome and inspect readback after communication returns",
+            "manufacturer timeout fallback behavior remains physically unverified",
+        ],
+        "operator_intervention_procedure": [
+            "stop controller and preserve raw evidence/audit trail",
+            "compare readback against snapshot; do not guess missing values",
+            "restore autonomous/self-use configuration only under explicit authorization",
+            "use independent electrical shutdown if unexpected power flow occurs",
+        ],
+        "restoration_order_physically_unverified": True,
+        "physical_transmission": False,
+        "simulated_only": True,
+        "software_rollback_disclaimer": (
+            "Software restoration is not a substitute for independent electrical "
+            "shutdown or manufacturer-approved recovery procedures"),
+        "source_snapshot": snapshot.to_dict(),
+    }
+    if destination == CONTROL_RESTORATION_DESTINATION_MODE_ONLY_SELF_USE:
+        return {
+            **common,
+            "original_parameters": parameters,
+            "mode_only_self_use": True,
+            "mode_restoration_only": True,
+            "schedule_restoration_performed": False,
+            "timeout_restoration_performed": False,
+            "destination_values": {"energy_storage_mode": 0},
+            "parameters_to_change": ["energy_storage_mode"],
+            "required_restoration_order": [
+                {"order": 1, "registers": "0x1110 length 1",
+                 "address": 0x1110, "width": 1,
+                 "register_address": 0x1110, "register_width": 1,
+                 "action": "restore Self-use operating mode 0 only",
+                 "expected_readback": {"energy_storage_mode": 0}},
+            ],
+            "expected_readback": {"energy_storage_mode": 0},
+            "note": (
+                "Destination mode_only_self_use: write only 0x1110=0 and "
+                "verify the mode readback. Gdes/Blo/Bup and timeout/action "
+                "registers are intentionally not written."),
+        }
+    return {
+        **common,
+        "mode_only_self_use": False,
         "parameters_to_change": sorted({
             key for change in changes for key in change
             if key in parameters and change[key] != parameters[key]["original"]}),
@@ -154,45 +239,46 @@ def build_restoration_plan(snapshot: ControlConfigurationSnapshot,
             "blo_w": snapshot.passive_manual_blo_w,
             "bup_w": snapshot.passive_manual_bup_w,
         },
-        "expected_restored_operating_state": (
-            snapshot.inverter_operating_state
-            if snapshot.inverter_operating_state is not None else 2),
-        "communication_loss_procedure": [
-            "do not retry writes blindly after timeout/unknown execution outcome",
-            "rely on independent electrical shutdown / operator procedure",
-            "record unknown execution outcome and inspect readback after communication returns",
-            "manufacturer timeout fallback behavior remains physically unverified",
-        ],
-        "operator_intervention_procedure": [
-            "stop controller and preserve raw evidence/audit trail",
-            "compare readback against snapshot; do not guess missing values",
-            "restore autonomous/self-use configuration only under explicit authorization",
-            "use independent electrical shutdown if unexpected power flow occurs",
-        ],
-        "restoration_order_physically_unverified": True,
-        "physical_transmission": False,
-        "simulated_only": True,
-        "software_rollback_disclaimer": (
-            "Software restoration is not a substitute for independent electrical "
-            "shutdown or manufacturer-approved recovery procedures"),
-        "source_snapshot": snapshot.to_dict(),
     }
 
 
 def simulate_restoration(snapshot: ControlConfigurationSnapshot, device, *,
-                         independent_autonomous_probe=None) -> dict[str, Any]:
+                         independent_autonomous_probe=None,
+                         restoration_destination: str | None = None
+                         ) -> dict[str, Any]:
     steps = []
+    destination = _resolve_restoration_destination(
+        snapshot, restoration_destination)
+    mode_only = destination == CONTROL_RESTORATION_DESTINATION_MODE_ONLY_SELF_USE
     from ari_sofar.ems.simulator import encode_i32, encode_passive_setpoints
-    writes = [
-        ("restore_timeout_and_fallback_group", 0x1184,
-         [snapshot.passive_timeout_s, snapshot.passive_timeout_action]),
-        ("restore_passive_setpoint_block", 0x1187,
-         encode_passive_setpoints(snapshot.passive_manual_gdes_w,
-                                  snapshot.passive_manual_blo_w,
-                                  snapshot.passive_manual_bup_w)),
-        ("restore_energy_storage_mode", 0x1110,
-         [snapshot.energy_storage_mode]),
-    ]
+    if mode_only:
+        writes = [
+            ("restore_mode_only_self_use", 0x1110, [0]),
+        ]
+        readback_specs = ((0x1110, 1),)
+        expected = {"energy_storage_mode": 0}
+        expected_mode = 0
+    else:
+        writes = [
+            ("restore_timeout_and_fallback_group", 0x1184,
+             [snapshot.passive_timeout_s, snapshot.passive_timeout_action]),
+            ("restore_passive_setpoint_block", 0x1187,
+             encode_passive_setpoints(snapshot.passive_manual_gdes_w,
+                                      snapshot.passive_manual_blo_w,
+                                      snapshot.passive_manual_bup_w)),
+            ("restore_energy_storage_mode", 0x1110,
+             [snapshot.energy_storage_mode]),
+        ]
+        readback_specs = ((0x1184, 2), (0x1187, 6), (0x1110, 1))
+        expected = {
+            "timeout_s": snapshot.passive_timeout_s,
+            "timeout_action": snapshot.passive_timeout_action,
+            "gdes_w": snapshot.passive_manual_gdes_w,
+            "blo_w": snapshot.passive_manual_blo_w,
+            "bup_w": snapshot.passive_manual_bup_w,
+            "energy_storage_mode": snapshot.energy_storage_mode,
+        }
+        expected_mode = snapshot.energy_storage_mode
     for action, address, words in writes:
         result = device.apply_simulated_write(
             address=address, words=words, function_code=16, plan=None)
@@ -202,13 +288,14 @@ def simulate_restoration(snapshot: ControlConfigurationSnapshot, device, *,
             return {
                 "status": "restoration_failed", "verified": False,
                 "failed_step": action, "steps": steps,
+                "restoration_destination": destination,
                 "physical_transmission": False, "simulated_only": True,
                 "reason": result.get("outcome"),
             }
     # Verify readback after scheduled delayed-register updates settle.
     readback = {}
     try:
-        for address, count in ((0x1184, 2), (0x1187, 6), (0x1110, 1)):
+        for address, count in readback_specs:
             words = device.read_words(address, count)
             if address == 0x1184:
                 readback["timeout_s"], readback["timeout_action"] = words
@@ -220,15 +307,8 @@ def simulate_restoration(snapshot: ControlConfigurationSnapshot, device, *,
     except SimulatedReadError as exc:
         return {"status": "restoration_failed", "verified": False,
                 "steps": steps, "error": str(exc), "readback": readback,
+                "restoration_destination": destination,
                 "physical_transmission": False, "simulated_only": True}
-    expected = {
-        "timeout_s": snapshot.passive_timeout_s,
-        "timeout_action": snapshot.passive_timeout_action,
-        "gdes_w": snapshot.passive_manual_gdes_w,
-        "blo_w": snapshot.passive_manual_blo_w,
-        "bup_w": snapshot.passive_manual_bup_w,
-        "energy_storage_mode": snapshot.energy_storage_mode,
-    }
     matched = all(readback.get(key) == value for key, value in expected.items())
     if independent_autonomous_probe is not None:
         probe = independent_autonomous_probe()
@@ -239,7 +319,7 @@ def simulate_restoration(snapshot: ControlConfigurationSnapshot, device, *,
             autonomous_confirmed = bool(probe)
     else:
         autonomous_confirmed = (
-            device.physical_state.get("energy_storage_mode") == snapshot.energy_storage_mode
+            device.physical_state.get("energy_storage_mode") == expected_mode
             and device.physical_state.get("operating_state") == 2)
     verified = bool(matched and autonomous_confirmed)
     return {
@@ -248,6 +328,8 @@ def simulate_restoration(snapshot: ControlConfigurationSnapshot, device, *,
         "verified": verified, "steps": steps, "readback": readback,
         "expected": expected, "readback_matched": matched,
         "autonomous_state_confirmed": autonomous_confirmed,
+        "restoration_destination": destination,
+        "mode_only_self_use": mode_only,
         "physical_transmission": False, "simulated_only": True,
         "software_rollback_disclaimer": (
             "Simulated restoration only; not a substitute for independent "

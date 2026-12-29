@@ -3583,6 +3583,8 @@ function renderStatus(payload, manual, session) {
     ["Requested", latestCommand.requested_at || "—"],
   ] : [["Status", "No physical command recorded"]]));
   sections.push(detailSection("Restoration", [
+    ["Destination", restoration.destination_label ||
+      String(restoration.destination || "captured_original").replaceAll("_", " ")],
     ["Obligation", restoration.required ? "Required" : "None"],
     ["Original verified", restoration.verified_original ? "Yes" : "No"],
     ["Restore available", restoration.restore_available ? "Yes" : "No"],

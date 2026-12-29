@@ -41,7 +41,7 @@ from ..gateway.security import load_owner_only_token
 from ..local_acquisition.client import SnapshotClient, SnapshotClientError
 from .config import (
     EXECUTION_MODE_PERMANENT, EXECUTION_MODE_SUPERVISED, FIXED_PASSIVE,
-    ExecutionConfig, EmsControllerConfig,
+    ExecutionConfig, EmsControllerConfig, controller_device_identity,
 )
 from .desired import DesiredConfigError, validate_desired_payload
 from .plan import (
@@ -498,17 +498,18 @@ def load_autonomous_authorization(config: EmsControllerConfig, *,
         raise AutonomousAuthorizationError(
             "unsupported autonomous authorization schema",
             category="authorization_invalid")
+    device_identity = controller_device_identity(config.device_id)
     expected_identity = {
         "device_id": config.device_id,
-        "firmware": "V120005",
-        "protocol_version": "01.36",
+        "firmware": device_identity["firmware"],
+        "protocol_version": device_identity["protocol_version"],
         "gateway_channel": config.gateway.channel,
         "slave_id": config.gateway.slave_id,
     }
     for key, expected in expected_identity.items():
         if data.get(key) != expected:
             raise AutonomousAuthorizationError(
-                f"autonomous authorization {key} does not match ARI "
+                f"autonomous authorization {key} does not match device "
                 "identity/binding",
                 category="authorization_identity_mismatch")
     if data.get("profile") != "fixed_passive":
@@ -743,17 +744,18 @@ def load_supervised_commissioning_authorization(
         raise AutonomousAuthorizationError(
             "supervised operator_id is required",
             category="authorization_invalid")
+    device_identity = controller_device_identity(config.device_id)
     expected_identity = {
         "device_id": config.device_id,
-        "firmware": "V120005",
-        "protocol_version": "01.36",
+        "firmware": device_identity["firmware"],
+        "protocol_version": device_identity["protocol_version"],
         "gateway_channel": config.gateway.channel,
         "slave_id": config.gateway.slave_id,
     }
     for key, expected in expected_identity.items():
         if data.get(key) != expected:
             raise AutonomousAuthorizationError(
-                f"supervised authorization {key} does not match ARI "
+                f"supervised authorization {key} does not match device "
                 "identity/binding",
                 category="authorization_identity_mismatch")
     if data.get("profile") != "fixed_passive":
@@ -963,6 +965,7 @@ class AutonomousGatewayWriteClient:
     def __init__(self, config: EmsControllerConfig, authorization: Mapping[str, Any],
                  *, token_file: str | None = None, network_timeout_s: float = 4.0):
         self.config = config
+        self.device_identity = controller_device_identity(config.device_id)
         self.scopes = {scope["kind"]: scope
                        for scope in authorization["scopes"]}
         self.address = config.gateway.address
@@ -1004,8 +1007,10 @@ class AutonomousGatewayWriteClient:
         try:
             self._ownership_client = CommandOwnershipClient(
                 address=self.address, port=self.port,
-                device_id=self.config.device_id, firmware="V120005",
-                protocol_version="01.36", gateway_channel=self.channel,
+                device_id=self.config.device_id,
+                firmware=self.device_identity["firmware"],
+                protocol_version=self.device_identity["protocol_version"],
+                gateway_channel=self.channel,
                 slave_id=self.slave_id, token=self._token,
                 use_tls=self.use_tls, ca_file=self.ca_file,
                 network_timeout_s=self.network_timeout_s)
@@ -1109,8 +1114,8 @@ class AutonomousGatewayWriteClient:
             "request_id": request_id,
             "nonce": nonce,
             "device_id": self.config.device_id,
-            "firmware": "V120005",
-            "protocol_version": "01.36",
+            "firmware": self.device_identity["firmware"],
+            "protocol_version": self.device_identity["protocol_version"],
             "channel": self.channel,
             "slave_id": self.slave_id,
             "register_address": register_address,
@@ -3521,13 +3526,22 @@ class AutonomousExecutionManager:
             desired: Mapping[str, Any] | None, *,
             restoration_required: bool,
             active_profile: Mapping[str, Any] | None) -> int:
+        configured_min = getattr(
+            self.execution_config, "restoration_write_reserve", None)
+        if isinstance(configured_min, bool) or not isinstance(configured_min, int) \
+                or configured_min < 1:
+            configured_min = None
+
+        def reserve_at_least(value: int) -> int:
+            return max(value, configured_min) if configured_min is not None else value
+
         original_doc = (original_record
                         if isinstance(original_record, Mapping) else None)
         original = (original_doc.get("original")
                     if isinstance(original_doc, Mapping) else None)
         if not isinstance(original, Mapping) or \
                 not self._validate_original_snapshot_dict(original):
-            return MAX_RESTORATION_WRITE_STEPS
+            return reserve_at_least(MAX_RESTORATION_WRITE_STEPS)
         try:
             # A draft cannot free a live restoration slot. Protect both
             # the existing obligation and the proposed post-write state.
@@ -3536,13 +3550,14 @@ class AutonomousExecutionManager:
                 if active_profile is not None:
                     targets.append(active_profile)
                 elif not targets:
-                    return MAX_RESTORATION_WRITE_STEPS
-            return max(len(self._restoration_steps(target, original))
-                       for target in targets)
+                    return reserve_at_least(MAX_RESTORATION_WRITE_STEPS)
+            computed = max(len(self._restoration_steps(target, original))
+                           for target in targets)
+            return reserve_at_least(computed)
         except Exception:
             # Restoration planning must remain fail-closed without breaking
             # status publication when synthetic/planner errors occur.
-            return MAX_RESTORATION_WRITE_STEPS
+            return reserve_at_least(MAX_RESTORATION_WRITE_STEPS)
 
     def _restoration_write_reserve(
             self, desired: Mapping[str, Any] | None = None) -> int:
@@ -8035,11 +8050,14 @@ class AutonomousExecutionManager:
                     self.config.execution.enabled and \
                     self.config.resolved_write_token_file:
                 token_file = self.config.resolved_write_token_file
+                device_identity = controller_device_identity(
+                    self.config.device_id)
                 client = CommandOwnershipClient(
                     address=self.config.gateway.address,
                     port=self.config.gateway.port,
                     device_id=self.config.device_id,
-                    firmware="V120005", protocol_version="01.36",
+                    firmware=device_identity["firmware"],
+                    protocol_version=device_identity["protocol_version"],
                     gateway_channel=self.config.gateway.channel,
                     slave_id=self.config.gateway.slave_id,
                     token_file=token_file,

@@ -741,6 +741,66 @@ def test_command_reconciliation_delayed_updates_mismatch_timeout_and_no_blind_re
     assert rejected["status"] == "invalid_plan"
 
 
+def test_mode_only_self_use_restoration_plan_and_verification():
+    bank = SimulatedRegisterBank(registers={0x1110: 3, 0x1184: 0, 0x1185: 0})
+    bank.set_i32(0x1187, 0)
+    bank.set_i32(0x1189, 100)
+    bank.set_i32(0x118B, 400)
+    snapshot = capture_original_configuration(
+        bank.read_configuration(), device_id="inverter_lab",
+        firmware="V112351", restoration_destination="mode_only_self_use")
+    plan = build_restoration_plan(snapshot, planned_changes=[
+        {"energy_storage_mode": 0}, {"bup_w": 300}])
+    assert plan["restoration_destination"] == "mode_only_self_use"
+    assert plan["mode_only_self_use"] is True
+    assert plan["expected_readback"] == {"energy_storage_mode": 0}
+    assert "timeout_s" not in plan["expected_readback"]
+    assert "gdes_w" not in plan["expected_readback"]
+    assert [step["registers"] for step in plan["required_restoration_order"]] == [
+        "0x1110 length 1"]
+    assert plan["required_restoration_order"][0]["expected_readback"] == {
+        "energy_storage_mode": 0}
+    assert plan["required_restoration_order"][0]["address"] == 0x1110
+
+    with pytest.raises(ValueError):
+        build_restoration_plan(snapshot, restoration_destination="bogus")
+
+    # Change the Passive schedule and timeout-independent state; mode-only
+    # restoration writes ONLY 0x1110=0 and leaves schedule untouched.
+    bank.set_i32(0x1187, 25)
+    bank.set_i32(0x1189, 0)
+    bank.set_i32(0x118B, 200)
+    bank.exchanges.clear()
+    restored = simulate_restoration(snapshot, bank)
+    assert restored["verified"] is True
+    assert restored["status"] == "restored_verified"
+    assert restored["restoration_destination"] == "mode_only_self_use"
+    assert restored["physical_transmission"] is False
+    accepted = [item for item in bank.exchanges
+                if item.get("function_code") == 16 and
+                item.get("outcome") == "accepted"]
+    assert [(item["address"], item["words"]) for item in accepted] == [
+        (0x1110, [0])]
+    configuration = bank.read_configuration()
+    assert configuration["energy_storage_mode"] == 0
+    assert (configuration["gdes_w"], configuration["blo_w"],
+            configuration["bup_w"]) == (25, 0, 200)
+    assert configuration["timeout_s"] == 0
+    assert configuration["timeout_action"] == 0
+
+    # Captured-original default behaviour remains unchanged (all three blocks).
+    default_snapshot = capture_original_configuration(
+        bank.read_configuration(), device_id="inverter_lab",
+        firmware="V112351")
+    default_plan = build_restoration_plan(default_snapshot)
+    assert default_plan["restoration_destination"] == "captured_original"
+    assert [step["registers"] for step in
+            default_plan["required_restoration_order"]] == [
+        "0x1184 length 2", "0x1187 length 6", "0x1110 length 1"]
+    assert "timeout_s" in default_plan["expected_readback"]
+    assert "gdes_w" in default_plan["expected_readback"]
+
+
 def test_restoration_snapshot_plan_and_simulated_restore_success_and_failure():
     bank = SimulatedRegisterBank()
     snapshot = capture_original_configuration(

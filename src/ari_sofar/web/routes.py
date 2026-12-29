@@ -491,6 +491,8 @@ def _metadata(device, discovery=None, capacity_evidence=None, pack_evidence=None
             "control_commissioned_commands": (
                 None if getattr(device, "control_commissioned_commands", None) is None
                 else list(device.control_commissioned_commands)),
+            "control_restoration_destination": getattr(
+                device, "control_restoration_destination", "captured_original"),
             "transport": active.transport if active is not None else None,
             "address": active.address if active is not None else None,
             "port": (None if active is None or active.transport == "modbus_rtu"

@@ -47,6 +47,12 @@ from ari_sofar.control.parameter_specs import (
 )
 
 from ari_sofar.device_ids import ARI_DEVICE_ID, LABOR_DEVICE_ID
+from ari_sofar.devices import (
+    CONTROL_RESTORATION_DESTINATION_CAPTURED_ORIGINAL,
+    CONTROL_RESTORATION_DESTINATION_MODE_ONLY_SELF_USE,
+    CONTROL_RESTORATION_DESTINATIONS,
+    DEFAULT_CONTROL_RESTORATION_DESTINATION,
+)
 from ari_sofar.command.physical import (
     ARI_FIRMWARE, ARI_PROTOCOL_VERSION,
     PhysicalCommissioningError, build_physical_restoration_plan,
@@ -1931,6 +1937,28 @@ def _session_peak_shaving_class_b(session: Mapping[str, Any] | None) -> bool:
             "B_"))
 
 
+def _device_restoration_destination(device: Any) -> str:
+    value = getattr(device, "control_restoration_destination",
+                    DEFAULT_CONTROL_RESTORATION_DESTINATION)
+    if value not in CONTROL_RESTORATION_DESTINATIONS:
+        return DEFAULT_CONTROL_RESTORATION_DESTINATION
+    return value
+
+
+def _session_restoration_destination(
+        session: Mapping[str, Any] | None) -> str:
+    if isinstance(session, Mapping):
+        value = session.get("restoration_destination")
+        if value in CONTROL_RESTORATION_DESTINATIONS:
+            return value
+    return DEFAULT_CONTROL_RESTORATION_DESTINATION
+
+
+def _session_mode_only_self_use(session: Mapping[str, Any] | None) -> bool:
+    return _session_restoration_destination(session) == \
+        CONTROL_RESTORATION_DESTINATION_MODE_ONLY_SELF_USE
+
+
 def _session_peak_shaving_retention_selected(
         session: Mapping[str, Any] | None) -> bool:
     if not isinstance(session, Mapping):
@@ -2046,6 +2074,11 @@ def _session_restoration_exact(session: Mapping[str, Any]) -> dict[str, int]:
     exact = {
         key: original.get(key)
         for key in ("energy_storage_mode", *fields)}
+    if _session_mode_only_self_use(session):
+        # The destination is Self-use (0) mode-only. The captured schedule
+        # values remain bound as immutable session evidence; the restore-only
+        # authorization binds target mode 0.
+        exact["energy_storage_mode"] = 0
     if _session_uses_unbalanced(session):
         exact["unbalanced_support"] = original.get("unbalanced_support")
     remote = _session_original_remote_power(session)
@@ -2065,13 +2098,18 @@ def _session_restoration_exact(session: Mapping[str, Any]) -> dict[str, int]:
 
 def _restoration_step_kinds(original: Mapping[str, Any],
                             current: Mapping[str, Any], *,
-                            peak_class_b_restore: bool = False) -> list[str]:
+                            peak_class_b_restore: bool = False,
+                            restoration_destination: str = (
+                                CONTROL_RESTORATION_DESTINATION_CAPTURED_ORIGINAL)
+                            ) -> list[str]:
     """Ordered restoration step kinds including a required temporary Passive step.
 
     A schedule write requires verified Passive mode. If a session was switched
     back to Self-use while the non-original schedule remained, restoration
     therefore needs an explicit temporary Passive write before restoring the
-    schedule block and finally the captured original mode.
+    schedule block and finally the captured original mode. For
+    mode_only_self_use the core destination is only mode 0: no schedule or
+    timeout step is planned.
     """
     kinds: list[str] = []
     if any(original.get(field) != current.get(field)
@@ -2082,29 +2120,34 @@ def _restoration_step_kinds(original: Mapping[str, Any],
         kinds.append("feed_in_limit")
     if original.get(REMOTE_ON_OFF_FIELD) != current.get(REMOTE_ON_OFF_FIELD):
         kinds.append("remote_on_off")
-    schedule_changed = any(
-        original.get(field) != current.get(field)
-        for field in PASSIVE_EXTENDED_FIELDS)
-    original_mode = original.get("energy_storage_mode")
-    current_mode = current.get("energy_storage_mode")
-    mode_changed = original_mode != current_mode
-    if schedule_changed:
-        if current_mode != 3:
-            if original_mode == 3:
-                # Restoring the original Passive mode itself satisfies the
-                # schedule prerequisite; the schedule then needs no further mode step.
-                kinds.append("operating_mode")
-                kinds.append("passive_schedule")
+    if restoration_destination == \
+            CONTROL_RESTORATION_DESTINATION_MODE_ONLY_SELF_USE:
+        if current.get("energy_storage_mode") != 0:
+            kinds.append("operating_mode")
+    else:
+        schedule_changed = any(
+            original.get(field) != current.get(field)
+            for field in PASSIVE_EXTENDED_FIELDS)
+        original_mode = original.get("energy_storage_mode")
+        current_mode = current.get("energy_storage_mode")
+        mode_changed = original_mode != current_mode
+        if schedule_changed:
+            if current_mode != 3:
+                if original_mode == 3:
+                    # Restoring the original Passive mode itself satisfies the
+                    # schedule prerequisite; the schedule then needs no further mode step.
+                    kinds.append("operating_mode")
+                    kinds.append("passive_schedule")
+                else:
+                    kinds.append("operating_mode_temporary_passive")
+                    kinds.append("passive_schedule")
+                    kinds.append("operating_mode")
             else:
-                kinds.append("operating_mode_temporary_passive")
                 kinds.append("passive_schedule")
-                kinds.append("operating_mode")
-        else:
-            kinds.append("passive_schedule")
-            if mode_changed:
-                kinds.append("operating_mode")
-    elif mode_changed:
-        kinds.append("operating_mode")
+                if mode_changed:
+                    kinds.append("operating_mode")
+        elif mode_changed:
+            kinds.append("operating_mode")
     if (not peak_class_b_restore and
             any(original.get(field) != current.get(field)
                 for field in PEAK_SHAVING_KEYS)):
@@ -3498,6 +3541,11 @@ class InteractiveControlManager:
                     "restoration_obligations": sorted(obligated_families),
                     "restoration_obligation_evidence_at": dict(
                         obligations.get("family_evidence_at") or {}),
+                    "restoration_destination": (
+                        capture.get("restoration_destination")
+                        if capture.get("restoration_destination") in
+                        CONTROL_RESTORATION_DESTINATIONS else
+                        CONTROL_RESTORATION_DESTINATION_CAPTURED_ORIGINAL),
                     "peak_shaving_persistent_configuration_accepted": bool(
                         capture.get("peak_shaving_persistent_configuration_accepted")),
                     "peak_shaving_persistent_retention_selected": bool(
@@ -4049,6 +4097,14 @@ class InteractiveControlManager:
         state_payload = {
             "contract": INTERACTIVE_CONTRACT,
             "research_only": True,
+            "restoration_destination": (
+                _session_restoration_destination(session)
+                if isinstance(session, Mapping) else
+                _device_restoration_destination(device)),
+            "control_restoration_destination": (
+                _session_restoration_destination(session)
+                if isinstance(session, Mapping) else
+                _device_restoration_destination(device)),
             "passive_charging_windows": {
                 "gdes_w": 0,
                 "blo_w": 0,
@@ -4222,13 +4278,27 @@ class InteractiveControlManager:
     def _restoration_differences(self, session: Mapping[str, Any]) -> dict[str, Any]:
         original = session.get("original") or {}
         current = session.get("current_verified") or original
+        mode_only = _session_mode_only_self_use(session)
         retained = set(PEAK_SHAVING_KEYS) if _session_peak_shaving_class_b(
             session) else set()
-        return {key: {"original": original.get(key),
-                      "current_verified": current.get(key)}
-                for key in RESEARCH_RESTORATION_TRACKED_KEYS
-                if key not in retained and
-                original.get(key) != current.get(key)}
+        if mode_only:
+            # Mode-only destination restores Self-use (0) and never writes
+            # Gdes/Blo/Bup or timeout/action; those values remain intentionally
+            # unrestored and must not block session end.
+            retained.update({
+                "timeout_s", "timeout_action", "gdes_w", "blo_w", "bup_w",
+                "allowed_feed_in_w", "allowed_grid_import_w",
+            })
+        differences = {}
+        for key in RESEARCH_RESTORATION_TRACKED_KEYS:
+            if key in retained:
+                continue
+            target = 0 if mode_only and key == "energy_storage_mode" \
+                else original.get(key)
+            if target != current.get(key):
+                differences[key] = {"original": target,
+                                    "current_verified": current.get(key)}
+        return differences
 
     @staticmethod
     def _uncertain_writes(session: Mapping[str, Any] | None) -> list[dict[str, Any]]:
@@ -4342,7 +4412,8 @@ class InteractiveControlManager:
         current = session.get("current_verified") or original
         return len(_restoration_step_kinds(
             original, current,
-            peak_class_b_restore=_session_peak_shaving_class_b(session)))
+            peak_class_b_restore=_session_peak_shaving_class_b(session),
+            restoration_destination=_session_restoration_destination(session)))
 
     def _command_budget_breakdown(self, session: Mapping[str, Any] | None,
                                   authorization) -> dict[str, Any]:
@@ -5845,6 +5916,8 @@ class InteractiveControlManager:
                 original_restore = {
                     key: session["original"].get(key)
                     for key in ("energy_storage_mode", *restore_schedule_fields)}
+                if _session_mode_only_self_use(session):
+                    original_restore["energy_storage_mode"] = 0
                 if _session_uses_unbalanced(session):
                     original_restore["unbalanced_support"] = session["original"].get(
                         "unbalanced_support")
@@ -6393,6 +6466,15 @@ class InteractiveControlManager:
             "restoration_plan": None, "current_verified_values": None,
             "original_values": None, "renewal_available": False,
             "renewal_reason": None,
+            "destination": (
+                _session_restoration_destination(session) if session is not None
+                else _device_restoration_destination(device)),
+            "destination_label": (
+                "Self-use (0), mode only"
+                if (session is not None and _session_mode_only_self_use(session))
+                or (session is None and _device_restoration_destination(device) ==
+                    CONTROL_RESTORATION_DESTINATION_MODE_ONLY_SELF_USE)
+                else "Captured original"),
         }
         renewal_available = False
         renewal_reason = None
@@ -6427,6 +6509,11 @@ class InteractiveControlManager:
                 "verified_original": not bool(differences or uncertain_writes),
                 "restore_available": self._authorization_can_complete_restoration(
                     session, authorization, now),
+                "destination": _session_restoration_destination(session),
+                "destination_label": (
+                    "Self-use (0), mode only"
+                    if _session_mode_only_self_use(session)
+                    else "Captured original"),
                 "authorization_error_category": auth_error_category,
                 "gateway_unavailable": gateway_status_unavailable,
                 "differences": differences,
@@ -6492,6 +6579,16 @@ class InteractiveControlManager:
             "contract": "manual_research_control_v1",
             "ems_guard": guard,
             "device_id": device.id,
+            "restoration_destination": (
+                _session_restoration_destination(session)
+                if session is not None else
+                _device_restoration_destination(device)),
+            "restoration_destination_label": (
+                "Self-use (0), mode only"
+                if (session is not None and _session_mode_only_self_use(session))
+                or (session is None and _device_restoration_destination(device) ==
+                    CONTROL_RESTORATION_DESTINATION_MODE_ONLY_SELF_USE)
+                else "Captured original"),
             "session_active": session is not None,
             "session_id": session.get("session_id") if session else None,
             "experimental_policy": active_policy,
@@ -6636,6 +6733,11 @@ class InteractiveControlManager:
             "experimental_policy": _session_experimental_policy(session),
             "experimental_policy_info": _experimental_policy_info(
                 _session_experimental_policy(session)),
+            "restoration_destination": _session_restoration_destination(session),
+            "restoration_destination_label": (
+                "Self-use (0), mode only"
+                if _session_mode_only_self_use(session)
+                else "Captured original"),
             "note": session.get("note", ""),
             "status": session["status"],
             "started_at": session["started_at"],
@@ -6748,6 +6850,9 @@ class InteractiveControlManager:
             experimental_policy = (requested_policy or
                                    DEFAULT_EXPERIMENTAL_POLICY)
         policy_info = _experimental_policy_info(experimental_policy)
+        restoration_destination = _device_restoration_destination(device)
+        mode_only_destination = restoration_destination == \
+            CONTROL_RESTORATION_DESTINATION_MODE_ONLY_SELF_USE
         with self._control_operation(device.id) as admitted:
             if not admitted:
                 return self._shutdown_command_refusal("request_session")
@@ -6916,9 +7021,12 @@ class InteractiveControlManager:
                             "read_only_snapshot": True,
                             "physical_transmission": False,
                         })
-                    restoration_plan = build_physical_restoration_plan(physical_snapshot)
-                    if extended_original["allowed_feed_in_w"] is not None and \
-                            extended_original["allowed_grid_import_w"] is not None:
+                    restoration_plan = build_physical_restoration_plan(
+                        physical_snapshot,
+                        restoration_destination=restoration_destination)
+                    if (not mode_only_destination and
+                            extended_original["allowed_feed_in_w"] is not None and
+                            extended_original["allowed_grid_import_w"] is not None):
                         restoration_plan["extended_schedule_candidate"] = {
                             "register_address": 0x1187, "register_width": 10,
                             "register_hex": "0x1187",
@@ -7132,6 +7240,7 @@ class InteractiveControlManager:
                         "snapshot_integrity_sha256": (physical_snapshot or {}).get(
                             "integrity_sha256"),
                         "snapshot_error": snapshot_error,
+                        "restoration_destination": restoration_destination,
                         "restriction_codes": [item["code"] for item in restrictions],
                         "summary": "Control session requested (preparation/review only; no physical writes)",
                         "display_label": "Session requested",
@@ -7157,6 +7266,7 @@ class InteractiveControlManager:
                 "experimental_policy": experimental_policy,
                 "status": "active_preparation_only",
                 "started_at": started_at,
+                "restoration_destination": restoration_destination,
                 "peak_shaving_persistent_configuration_accepted": bool(
                     peak_persistent_decision[
                         "persistent_configuration_accepted"]),
@@ -7229,6 +7339,7 @@ class InteractiveControlManager:
                     "protocol_version": protocol,
                     "started_at": started_at,
                     "experimental_policy": experimental_policy,
+                    "restoration_destination": restoration_destination,
                     "extended_schedule_used": False,
                     "feed_in_limit_used": False,
                     "remote_on_off_used": False,
@@ -7276,6 +7387,7 @@ class InteractiveControlManager:
                          peak_persistent_decision["decision_reference"]),
                      "peak_restoration_classification": (
                          peak_restoration_classification),
+                     "restoration_destination": restoration_destination,
                      "physical_transmission": False})
             self._ensure_session_continuous_hold(device, session)
             with self._lock:
@@ -10491,7 +10603,9 @@ class InteractiveControlManager:
             original_snapshot = session["original"]
             reserve = len(_restoration_step_kinds(
                 original_snapshot, projected,
-                peak_class_b_restore=_session_peak_shaving_class_b(session)))
+                peak_class_b_restore=_session_peak_shaving_class_b(session),
+                restoration_destination=_session_restoration_destination(
+                    session)))
             if count + 1 + reserve > limit_commands:
                 return refused(
                     "REFUSED_RESTORATION_BUDGET_RESERVED",
@@ -11422,6 +11536,8 @@ class InteractiveControlManager:
                                 reserve = len(_restoration_step_kinds(
                                     original_snapshot_now, projected,
                                     peak_class_b_restore=_session_peak_shaving_class_b(
+                                        session),
+                                    restoration_destination=_session_restoration_destination(
                                         session)))
                                 if fresh_count + 1 + reserve > limit_commands:
                                     dispatch_refusal = (
@@ -13057,11 +13173,12 @@ class InteractiveControlManager:
                 steps_plan = []
                 missing_scopes = []
                 invalid_original = []
+                mode_only_destination = _session_mode_only_self_use(session)
                 schedule_changed = any(
                     current_verified.get(field) != original.get(field)
                     for field in PASSIVE_EXTENDED_FIELDS)
                 schedule_step = None
-                if schedule_changed:
+                if schedule_changed and not mode_only_destination:
                     extended_scope = authorization.scope_for(
                         PASSIVE_EXTENDED_REGISTER_ADDRESS,
                         PASSIVE_EXTENDED_REGISTER_WIDTH)
@@ -13130,11 +13247,15 @@ class InteractiveControlManager:
                                  if temporary else "") +
                                 (f": {scope_reason}" if scope_reason else ""))
                             mode_scope_missing = True
+                    validation_mode = 0 if mode_only_destination else original_mode
                     if not temporary and (
-                            isinstance(original_mode, bool) or
-                            original_mode not in device_mode_values):
+                            isinstance(validation_mode, bool) or
+                            validation_mode not in device_mode_values):
                         message = ("captured original 0x1110 mode is "
-                                   f"missing/outside {set(device_mode_values)}")
+                                   f"missing/outside {set(device_mode_values)}"
+                                   if not mode_only_destination else
+                                   "restoration destination 0x1110 mode 0 is "
+                                   f"outside {set(device_mode_values)}")
                         if message not in invalid_original:
                             invalid_original.append(message)
                     steps_plan.append({
@@ -13147,7 +13268,12 @@ class InteractiveControlManager:
                         "temporary_restoration_prerequisite": temporary,
                     })
 
-                if schedule_changed:
+                if mode_only_destination:
+                    # Destination Self-use (0) mode-only: only 0x1110=0 is
+                    # written; Gdes/Blo/Bup and timeout/action are not written.
+                    if current_mode != 0:
+                        append_mode_step(0)
+                elif schedule_changed:
                     if current_mode != 3:
                         if original_mode == 3:
                             # Restore the captured Passive mode first; it is
@@ -13352,6 +13478,8 @@ class InteractiveControlManager:
                             "command_category": "configuration_restoration",
                             "restoration_plan": plan,
                             "restoration_verified": True,
+                            "restoration_destination": (
+                                _session_restoration_destination(session)),
                             "result_classification": (
                                 "persistent_configuration_retained_mode_already_original"),
                             "restoration_scope": (
@@ -13416,6 +13544,11 @@ class InteractiveControlManager:
                         "command_category": "configuration_restoration",
                         "restoration_plan": plan,
                         "restoration_verified": True,
+                        "restoration_destination": (
+                            _session_restoration_destination(session)),
+                        "restoration_scope": (
+                            "self_use_mode_only" if mode_only_destination
+                            else "captured_original"),
                         "result_classification": "already_original_no_write",
                         "steps": [],
                         "current_verified_values": dict(current_verified),
@@ -13426,7 +13559,10 @@ class InteractiveControlManager:
                             "Fresh readback reconciled the uncertain physical write; "
                             "configuration matches captured original. No write needed."
                             if reconciliation.get("attempted") else
-                            "Current verified configuration already equals captured original."),
+                            ("Current verified operating mode already equals "
+                             "destination Self-use (0) mode-only. No write needed."
+                             if mode_only_destination else
+                             "Current verified configuration already equals captured original.")),
                         "no_automatic_retry": True,
                     }
                     with self._lock:
@@ -13689,6 +13825,14 @@ class InteractiveControlManager:
                 outcome["restoration_verified"] = True
                 outcome["restored_original_values"] = dict(original)
                 outcome["original_values"] = dict(original)
+                outcome["restoration_destination"] = (
+                    _session_restoration_destination(session))
+                if mode_only_destination:
+                    outcome["restoration_scope"] = "self_use_mode_only"
+                    outcome["destination_values"] = {
+                        "energy_storage_mode": 0}
+                    outcome["schedule_restoration_performed"] = False
+                    outcome["timeout_restoration_performed"] = False
                 persistent_payload = None
                 if peak_retained_class_b:
                     persistent_payload = {
@@ -13738,7 +13882,11 @@ class InteractiveControlManager:
                     outcome["result_classification"] = "already_original_no_write"
                 outcome["message"] = (
                     f"Ordered restoration sequence verified ({len(step_outcomes)} step(s)): " +
-                    ("original operating mode restored with readback verification; "
+                    ("Self-use (0) mode-only destination restored with mode "
+                     "readback verification; Gdes/Blo/Bup and timeout/action "
+                     "were not written."
+                     if mode_only_destination else
+                     "original operating mode restored with readback verification; "
                      "configured persistent Peak Shaving thresholds retained under "
                      "accepted classification B with original values preserved in audit history."
                      if peak_retained_class_b else
@@ -13772,6 +13920,9 @@ class InteractiveControlManager:
                     "summary": (f"Physical restore {outcome.get('status')}; "
                                 f"physical_transmission={bool(outcome.get('physical_transmission'))}"),
                     "display_label": (
+                        "Self-use (0) mode-only verified"
+                        if outcome.get("restoration_scope") ==
+                        "self_use_mode_only" else
                         "Original mode restored · thresholds retained"
                         if outcome.get("persistent_thresholds_retained") else
                         "Physical restore verified"
@@ -13809,9 +13960,18 @@ class InteractiveControlManager:
                         "uncertain_write_reconciliation":
                             reconciliation if reconciliation.get(
                                 "attempted") else None,
-                        "summary": ("Exact captured original configuration "
-                                    "restored and verified"),
-                        "display_label": "Physical restoration verified",
+                        "summary": (
+                            "Self-use (0) mode-only destination restored and "
+                            "verified with mode readback"
+                            if mode_only_destination else
+                            "Exact captured original configuration "
+                            "restored and verified"),
+                        "display_label": (
+                            "Self-use (0) mode-only verified"
+                            if mode_only_destination else
+                            "Physical restoration verified"),
+                        "restoration_destination": (
+                            _session_restoration_destination(session)),
                         "physical_transmission": bool(
                             outcome.get("physical_transmission")),
                         "execution_classification":
@@ -14441,6 +14601,7 @@ class InteractiveControlManager:
                 }
                 return None
 
+            mode_only_reconcile = _session_mode_only_self_use(session)
             schedule_fields = (
                 PASSIVE_EXTENDED_FIELDS if
                 _session_uses_extended_schedule(session)
@@ -14448,18 +14609,29 @@ class InteractiveControlManager:
             extended_schedule = _session_uses_extended_schedule(session)
             schedule_family = ("passive_schedule_extended"
                                if extended_schedule else "passive_schedule")
-            core_names = ("energy_storage_mode", "timeout_s", "timeout_action",
-                          *schedule_fields)
+            if mode_only_reconcile:
+                core_names = ("energy_storage_mode",)
+            else:
+                core_names = ("energy_storage_mode", "timeout_s",
+                              "timeout_action", *schedule_fields)
             for name in core_names:
                 family = ("operating_mode" if name == "energy_storage_mode"
                           else schedule_family)
-                error = check_record(
-                    family, name, records.get(name), original.get(name),
+                expected_value = (
+                    0 if mode_only_reconcile and
+                    name == "energy_storage_mode" else original.get(name))
+                expected_raw = (
+                    [0] if mode_only_reconcile and
+                    name == "energy_storage_mode" else
                     session["original_raw_words"].get(name))
+                error = check_record(
+                    family, name, records.get(name), expected_value,
+                    expected_raw)
                 if error is not None:
                     return error
             verified_families.append("operating_mode")
-            verified_families.append(schedule_family)
+            if not mode_only_reconcile:
+                verified_families.append(schedule_family)
 
             remote_expected = _session_original_remote_power(session)
             remote_obligated = bool(
@@ -14565,7 +14737,11 @@ class InteractiveControlManager:
                             "captured originals for all applicable register families"),
             })
             with self._lock:
-                updated = dict(original)
+                if mode_only_reconcile:
+                    updated = dict(session.get("current_verified") or original)
+                    updated["energy_storage_mode"] = 0
+                else:
+                    updated = dict(original)
                 updated.update(retained_peak)
                 session["current_verified"] = updated
                 session["current_verified_at"] = iso_now()
@@ -14573,9 +14749,14 @@ class InteractiveControlManager:
                 session["recovery_requires_reconciliation"] = False
                 session["status"] = (
                     "recovered_original_mode_persistent_thresholds_retained"
-                    if retained_peak else "recovered_original_verified")
+                    if retained_peak else
+                    "recovered_self_use_mode_only"
+                    if mode_only_reconcile else
+                    "recovered_original_verified")
             return {"request_status": "success",
                     "restoration_verified": True,
+                    "restoration_destination": (
+                        _session_restoration_destination(session)),
                     "verified_families": sorted(set(verified_families)),
                     "persistent_thresholds_retained": bool(retained_peak),
                     "retained_threshold_values": retained_peak or None,

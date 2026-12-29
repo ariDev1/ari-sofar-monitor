@@ -601,7 +601,7 @@ class LoadSyntheticTransport(SyntheticBlockTransport):
         return super().read_holding_registers(address, count)
 
 
-def _make_physical_service(tmp_path):
+def _make_physical_service(tmp_path, *, restoration_destination="captured_original"):
     home = get_device(load_settings(ROOT / "config.example.toml"), "inverter_home")
     home = replace(home, id="inverter_home", name="ARI synthetic",
                    model="HYD 10KTL-3PH", firmware="V120005",
@@ -611,6 +611,7 @@ def _make_physical_service(tmp_path):
                        "operating_mode", "passive_schedule",
                        "remote_power_block", "feed_in_limit",
                        "remote_on_off", "peak_shaving_thresholds"),
+                   control_restoration_destination=restoration_destination,
                    address="127.0.0.1", port=18080, use_tls=False,
                    gateway_channel="inverter_1", slave_id=1,
                    token_file=str(tmp_path / "read.token"),
@@ -2205,6 +2206,129 @@ def test_viewer_six_word_schedule_apply_observe_restore_preserves_original(tmp_p
                 assert [item["payload"]["raw_encoded_words"]
                         for item in physical_commands] == [
                     [3], [0, 0, 0, 0, 0, 100], [0] * 6, [0]]
+            finally:
+                audit.close()
+        finally:
+            await client.close()
+    asyncio.run(run())
+
+
+def test_viewer_mode_only_self_use_destination_restores_only_mode_and_closes(tmp_path):
+    app, home, lab, production = _make_physical_service(
+        tmp_path, restoration_destination="mode_only_self_use")
+    _seed_zero_schedule(production, home.id)
+    auth_path = _write_authorization(
+        tmp_path, authorization_id="mode-only-destination-auth",
+        allowed_commands=[
+            {"kind": "passive_schedule", "register_address": 0x1187,
+             "width": 6, "function_code": 16,
+             "gdes_min_w": 0, "gdes_max_w": 0,
+             "blo_min_w": 0, "blo_max_w": 0,
+             "bup_min_w": 0, "bup_max_w": 100,
+             "require_blo_le_bup": True},
+            {"kind": "operating_mode", "register_address": 0x1110,
+             "width": 1, "function_code": 16, "allowed_values": [0, 3]},
+        ])
+    data = json.loads(auth_path.read_text())
+    data["max_commands"] = 8
+    data["max_session_duration_s"] = 600
+    auth_path.write_text(json.dumps(data))
+    auth_path.chmod(0o600)
+    runtime = app[RUNTIME]
+    manager = runtime.interactive_control
+    manager.physical_authorization_path = auth_path
+    fake_client = FakeSchedulePhysicalClient()
+    manager.physical_client_factory = lambda auth: fake_client
+    manager.physical_post_write_wait_s = 0.0
+    runtime.ownership = DummyOwnership()
+    acquisition_control = RecordingAcquisitionControl()
+    runtime.controls[home.id] = acquisition_control
+
+    async def run():
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            state = await (await client.get(
+                f"/api/v1/ems/devices/{home.id}/control")).json()
+            assert state["restoration_destination"] == "mode_only_self_use"
+            assert state["control_restoration_destination"] == "mode_only_self_use"
+            assert state["manual_research"]["restoration_destination"] == \
+                "mode_only_self_use"
+            assert state["manual_research"]["restoration"]["destination"] == \
+                "mode_only_self_use"
+            session = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/session",
+                json={"operator": "test-op",
+                      "experiment_id": "mode-only-destination"})).json()
+            assert session["request_status"] == "success", session
+            assert session["session"]["restoration_destination"] == \
+                "mode_only_self_use"
+            preview = session["session"]["restoration_plan_preview"]
+            assert preview["restoration_destination"] == "mode_only_self_use"
+            assert preview["expected_readback"]["energy_storage_mode"] == 0
+            for key in ("gdes_w", "blo_w", "bup_w", "timeout_s",
+                        "timeout_action"):
+                assert key not in preview["expected_readback"]
+            assert [step["register_address"]
+                    for step in preview["required_restoration_order"]] == [0x1110]
+            audit_id = session["session"]["audit_session_id"]
+
+            # Apply mode 3 and a schedule change so ordinary captured-original
+            # restoration would have written schedule + mode.
+            proposed = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/propose",
+                json={"values": {"energy_storage_mode": 3}})).json()
+            assert proposed["request_status"] == "success"
+            review = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/review", json={})).json()
+            assert review["review"]["executable"] is True
+            apply_mode = await (await _phase2c_bound_apply_post(
+                client, home.id, {})).json()
+            assert apply_mode["request_status"] == "success", apply_mode
+            assert fake_client.writes == [(0x1110, [3])]
+
+            proposed = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/propose",
+                json={"values": {"gdes_w": 0, "blo_w": 0, "bup_w": 100}})).json()
+            assert proposed["request_status"] == "success"
+            review = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/review", json={})).json()
+            assert review["review"]["executable"] is True
+            apply_schedule = await (await _phase2c_bound_apply_post(
+                client, home.id, {})).json()
+            assert apply_schedule["request_status"] == "success", apply_schedule
+            assert fake_client.writes == [
+                (0x1110, [3]), (0x1187, [0, 0, 0, 0, 0, 100])]
+
+            # Mode-only destination: restore writes ONLY 0x1110=0. The changed
+            # Passive schedule is intentionally retained (no schedule write).
+            restore = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/restore", json={})).json()
+            assert restore["request_status"] == "success", restore
+            assert restore["restoration_verified"] is True
+            assert restore["restoration_destination"] == "mode_only_self_use"
+            assert restore["restoration_scope"] == "self_use_mode_only"
+            assert [step["kind"] for step in restore["restoration_steps"]] == [
+                "operating_mode"]
+            assert restore["schedule_restoration_performed"] is False
+            assert restore["timeout_restoration_performed"] is False
+            assert restore["current_verified_values"]["energy_storage_mode"] == 0
+            assert fake_client.writes == [
+                (0x1110, [3]), (0x1187, [0, 0, 0, 0, 0, 100]),
+                (0x1110, [0])]
+            assert fake_client.registers[0x1187] == [0, 0, 0, 0, 0, 100]
+
+            ended = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/session/end",
+                json={})).json()
+            assert ended["request_status"] == "success", ended
+            assert ended["state"]["session_active"] is False
+            audit = ControlAuditStore(tmp_path / "ari-sofar-control-audit.sqlite")
+            try:
+                assert audit.verify_chain(audit_id) is True
+                assert [item["payload"]["register_address"]
+                        for item in audit.physical_commands(audit_id)] == [
+                    0x1110, 0x1187, 0x1110]
             finally:
                 audit.close()
         finally:

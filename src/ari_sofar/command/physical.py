@@ -22,7 +22,7 @@ from ari_sofar.device_ids import ARI_DEVICE_ID
 from ari_sofar.control.models import CommandType
 from ari_sofar.control.restoration import (
     ControlConfigurationSnapshot, build_restoration_plan,
-    capture_original_configuration,
+    capture_original_configuration, validate_restoration_destination,
 )
 from ari_sofar.ems.models import I32_MAX, I32_MIN, parse_timestamp
 from ari_sofar.ems.simulator import decode_i32, decode_passive_setpoints
@@ -579,8 +579,15 @@ def verify_physical_snapshot(snapshot: Mapping[str, Any]) -> dict[str, Any]:
     return dict(snapshot)
 
 
-def build_physical_restoration_plan(snapshot: Mapping[str, Any]) -> dict[str, Any]:
+def build_physical_restoration_plan(
+        snapshot: Mapping[str, Any],
+        restoration_destination: str = "captured_original"
+) -> dict[str, Any]:
     snapshot = verify_physical_snapshot(snapshot)
+    try:
+        destination = validate_restoration_destination(restoration_destination)
+    except ValueError as exc:
+        raise PhysicalCommissioningError(str(exc)) from exc
     original = ControlConfigurationSnapshot(
         snapshot_id=snapshot.get("snapshot_id", "physical-snapshot"),
         device_id=snapshot["device_id"], firmware=snapshot["firmware"],
@@ -599,13 +606,23 @@ def build_physical_restoration_plan(snapshot: Mapping[str, Any]) -> dict[str, An
             "source": "physical_commissioning_read_only_snapshot",
             "integrity_sha256": snapshot["integrity_sha256"],
             "physical_transmission": False,
-        })
-    plan = build_restoration_plan(original)
-    expected_steps = (
-        ("0x1184 length 2", 0x1184, 2),
-        ("0x1187 length 6", 0x1187, 6),
-        ("0x1110 length 1", 0x1110, 1),
-    )
+        },
+        restoration_destination=destination)
+    try:
+        plan = build_restoration_plan(
+            original, restoration_destination=destination)
+    except ValueError as exc:
+        raise PhysicalCommissioningError(str(exc)) from exc
+    if destination == "mode_only_self_use":
+        expected_steps = (
+            ("0x1110 length 1", 0x1110, 1),
+        )
+    else:
+        expected_steps = (
+            ("0x1184 length 2", 0x1184, 2),
+            ("0x1187 length 6", 0x1187, 6),
+            ("0x1110 length 1", 0x1110, 1),
+        )
     steps = plan.get("required_restoration_order", [])
     if len(steps) != len(expected_steps):
         raise PhysicalCommissioningError("Restoration plan step count mismatch")
@@ -613,7 +630,9 @@ def build_physical_restoration_plan(snapshot: Mapping[str, Any]) -> dict[str, An
     for step, (register_label, address, width) in zip(steps, expected_steps):
         if step.get("registers") != register_label:
             raise PhysicalCommissioningError(
-                "Restoration plan order is not timeout -> setpoints -> mode")
+                "Restoration plan order is not timeout -> setpoints -> mode"
+                if destination != "mode_only_self_use" else
+                "Mode-only restoration plan must contain only 0x1110 mode step")
         enriched_steps.append({
             **dict(step),
             "address": address, "width": width,
@@ -622,6 +641,7 @@ def build_physical_restoration_plan(snapshot: Mapping[str, Any]) -> dict[str, An
     plan["required_restoration_order"] = enriched_steps
     plan.update({
         "snapshot_integrity_sha256": snapshot["integrity_sha256"],
+        "restoration_destination": destination,
         "prepared_only": True,
         "executable": False,
         "physical_execution_available": False,
