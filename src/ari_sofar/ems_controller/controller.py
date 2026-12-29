@@ -104,7 +104,8 @@ class ShadowController:
             if config.snapshot is None:
                 raise ValueError("source='snapshot' requires snapshot settings")
             self.client = SnapshotReadClient(
-                config.snapshot, clock=self.clock, wall_clock=self.wall_clock)
+                config.snapshot, clock=self.clock, wall_clock=self.wall_clock,
+                expected_device_id=config.device_id)
         else:
             self.client = GatewayReadClient(config.gateway, transport=transport)
         self.state_store = StateStore(config.state_path, wall_clock=self.wall_clock)

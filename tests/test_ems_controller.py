@@ -25,11 +25,13 @@ import pytest
 
 from ari_sofar.ems_controller.api import StatusApi
 from ari_sofar.ems_controller.config import (
-    ApiConfig, ControllerConfigError, FIXED_PASSIVE,
+    ApiConfig, ControllerConfigError, FIXED_PASSIVE, SnapshotSourceConfig,
     load_controller_config,
 )
 from ari_sofar.ems_controller.controller import ShadowController
 from ari_sofar.ems_controller.events import EventLog
+from ari_sofar.ems_controller.snapshot_client import SnapshotReadClient
+from ari_sofar.local_acquisition.client import SnapshotClientError
 
 ROOT = Path(__file__).parents[1]
 PACKAGE = ROOT / "src/ari_sofar/ems_controller"
@@ -253,6 +255,41 @@ def test_config_rejects_non_fixed_profile_bad_targets_and_write_credentials(tmp_
                                             'address = "192.0.2.10"'))
     with pytest.raises(ControllerConfigError):
         load_controller_config(bad)
+
+
+def test_snapshot_read_client_binds_expected_device_id(tmp_path):
+    token = tmp_path / "snapshot.token"
+    token.write_text("snapshot-token")
+    token.chmod(0o600)
+    source = SnapshotSourceConfig(
+        address="127.0.0.1", port=18082, token_file=str(token),
+        use_tls=False, network_timeout_s=0.5)
+
+    class FakeSnapshotClient:
+        expected_device_id = "inverter_home"
+
+        def __init__(self, device_id):
+            self.device_id = device_id
+
+        def fetch_snapshot(self):
+            return {
+                "sequence": 1,
+                "device_id": self.device_id,
+                "generated_at": datetime.now(timezone.utc).isoformat(),
+                "blocks": {},
+            }
+
+    adapter = SnapshotReadClient(
+        source, client=FakeSnapshotClient("inverter_lab"),
+        expected_device_id="inverter_lab")
+    assert adapter._load()["device_id"] == "inverter_lab"
+
+    mismatch = SnapshotReadClient(
+        source, client=FakeSnapshotClient("inverter_home"),
+        expected_device_id="inverter_lab")
+    with pytest.raises(SnapshotClientError) as exc_info:
+        mismatch._load()
+    assert exc_info.value.category == "snapshot_identity_mismatch"
 
 
 def test_fixed_passive_matches_continuous_compare_reads_required_evidence(tmp_path):

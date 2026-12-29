@@ -79,14 +79,24 @@ class SnapshotReadClient:
     def __init__(self, config: SnapshotSourceConfig, *,
                  client: Any | None = None,
                  clock: Callable[[], float] = time.monotonic,
-                 wall_clock: Callable[[], datetime] | None = None):
+                 wall_clock: Callable[[], datetime] | None = None,
+                 expected_device_id: str | None = None):
         self.config = config
         self.clock = clock
         self.wall_clock = wall_clock or (lambda: datetime.now(timezone.utc))
+        self.expected_device_id = (
+            expected_device_id.strip()
+            if isinstance(expected_device_id, str) and
+            expected_device_id.strip() else None)
         self.client = client if client is not None else SnapshotClient(
             config.address, port=config.port, token_file=config.token_file,
             use_tls=config.use_tls, ca_file=config.ca_file,
-            network_timeout_s=config.network_timeout_s)
+            network_timeout_s=config.network_timeout_s,
+            expected_device_id=self.expected_device_id or "inverter_home")
+        if self.expected_device_id is None:
+            expected = getattr(self.client, "expected_device_id", None)
+            if isinstance(expected, str) and expected.strip():
+                self.expected_device_id = expected.strip()
         self._snapshot: dict[str, Any] | None = None
         self._fetched_mono: float | None = None
         self._pinned_snapshot: dict[str, Any] | None = None
@@ -170,6 +180,16 @@ class SnapshotReadClient:
         if not isinstance(snapshot, dict):
             raise SnapshotClientError("snapshot must be an object",
                                       category="snapshot_invalid_response")
+        if self.expected_device_id is not None and \
+                snapshot.get("device_id") != self.expected_device_id:
+            self._snapshot = None
+            self._fetched_mono = None
+            if self._pin_depth > 0:
+                self._pinned_snapshot = None
+            self.last_error = "snapshot device identity mismatch"
+            raise SnapshotClientError(
+                "snapshot device identity mismatch",
+                category="snapshot_identity_mismatch")
         if self._snapshot_generation(snapshot) is None:
             self._snapshot = None
             self._fetched_mono = None
@@ -550,7 +570,11 @@ class LocalAcquisitionReadClient:
         self.client = client if client is not None else SnapshotClient(
             config.address, port=config.port, token_file=config.token_file,
             use_tls=config.use_tls, ca_file=config.ca_file,
-            network_timeout_s=config.network_timeout_s)
+            network_timeout_s=config.network_timeout_s,
+            expected_device_id=(
+                expected_device_id.strip()
+                if isinstance(expected_device_id, str) and
+                expected_device_id.strip() else "inverter_home"))
         if expected_device_id is None:
             expected_device_id = getattr(
                 self.client, "expected_device_id", None)

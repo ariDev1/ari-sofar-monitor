@@ -2363,7 +2363,8 @@ class AutonomousExecutionManager:
             from .snapshot_client import SnapshotReadClient
             self._readiness_read_client_instance = SnapshotReadClient(
                 self.config.snapshot, clock=self.clock,
-                wall_clock=self.wall_clock)
+                wall_clock=self.wall_clock,
+                expected_device_id=self.config.device_id)
         else:
             if self._read_client is None:
                 self._read_client = self._default_read_client()
