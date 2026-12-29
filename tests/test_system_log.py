@@ -993,6 +993,53 @@ def test_system_log_filtered_queries_count_beyond_scan_bound(tmp_path, monkeypat
     asyncio.run(run())
 
 
+def test_system_log_aux_derived_cache_invalidates_only_on_aux_evidence(
+        tmp_path, monkeypatch):
+    app, home, lab, production = _service(tmp_path)
+    runtime = app[RUNTIME]
+    devices = [{"id": home.id, "name": home.name},
+               {"id": lab.id, "name": lab.name}]
+    counts = {"fault": 0}
+    original_fault = system_log._derive_fault_events
+
+    def counted_fault(*args, **kwargs):
+        counts["fault"] += 1
+        return original_fault(*args, **kwargs)
+
+    monkeypatch.setattr(system_log, "_derive_fault_events", counted_fault)
+    system_log._AUX_DERIVED_EVENT_CACHE.clear()
+    system_log._AUX_SOURCE_VERSION_STATE.clear()
+    system_log.derive_observed_events_with_status(runtime, devices, None, None)
+    assert counts["fault"] == 1
+    # Measurement acquisition writes change the DB/WAL signature continuously
+    # but must not invalidate auxiliary-evidence derived event caches.
+    store = Store(production)
+    try:
+        at = datetime.now(timezone.utc)
+        store.db.execute(
+            """INSERT INTO cycles(cycle_id,device_id,started_at,completed_at,
+               catalogue_id,catalogue_version,decoder_version,communication_outcome)
+               VALUES(?,?,?,?,?,?,?,?)""",
+            ("aux-cache-measurement", home.id, at.isoformat(), at.isoformat(),
+             "test", "1", "test", "success"))
+        store.db.commit()
+    finally:
+        store.close()
+    system_log.derive_observed_events_with_status(runtime, devices, None, None)
+    assert counts["fault"] == 1
+    # New auxiliary evidence invalidates the cache.
+    store = Store(production)
+    try:
+        _add_aux(store, home.id, at + timedelta(seconds=1),
+                 "diagnostics_fault_status", [
+                     ("fault_words_1_18_0405", 0x0405, 12, (0,) * 12,
+                      _fault_payload([]), "success")])
+    finally:
+        store.close()
+    system_log.derive_observed_events_with_status(runtime, devices, None, None)
+    assert counts["fault"] == 2
+
+
 def test_system_log_derived_event_cache_invalidates_on_new_measurement(tmp_path):
     app, home, lab, production = _service(tmp_path)
     runtime = app[RUNTIME]

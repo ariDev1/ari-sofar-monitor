@@ -3086,52 +3086,166 @@ def _meter_session_events(runtime, devices, start, end) -> list[dict[str, Any]]:
 _DERIVED_EVENT_CACHE: OrderedDict[
     tuple[Any, ...], tuple[list[dict[str, Any]], bool]] = OrderedDict()
 _DERIVED_EVENT_CACHE_LIMIT = 8
+_AUX_DERIVED_EVENT_CACHE: OrderedDict[
+    tuple[Any, ...], tuple[list[dict[str, Any]], bool]] = OrderedDict()
+_AUX_DERIVED_EVENT_CACHE_LIMIT = 24
+_AUX_DERIVED_EVENT_CACHE_LOCK = threading.Lock()
+_AUX_SOURCE_VERSION_STATE: OrderedDict[str, dict[str, Any]] = OrderedDict()
+_AUX_SOURCE_VERSION_LIMIT = 16
+
+
+def _aux_source_versions(path: Path) -> dict[str, int] | None:
+    """Per-source version tokens updated incrementally from new aux rows.
+
+    Measurement acquisition writes continuously, so whole-file signatures
+    cannot cache derived diagnostic events.  Instead, only rows with ids above
+    the last seen watermark are inspected and increment the affected source
+    version when they match that source's evidence predicate.  Retention
+    deletion or database replacement invalidates all source versions.
+    """
+    try:
+        db = open_sqlite_readonly(
+            path, timeout=5, check_same_thread=False, busy_timeout_ms=5000)
+    except (OSError, sqlite3.Error):
+        return None
+    try:
+        row = db.execute(
+            """SELECT
+                 (SELECT COALESCE(MAX(block_id),0) FROM auxiliary_blocks),
+                 (SELECT COUNT(*) FROM auxiliary_blocks),
+                 (SELECT COALESCE(MAX(value_id),0) FROM auxiliary_values),
+                 (SELECT COUNT(*) FROM auxiliary_values),
+                 (SELECT COALESCE(MAX(rowid),0) FROM auxiliary_snapshots),
+                 (SELECT COUNT(*) FROM auxiliary_snapshots)""").fetchone()
+        if not row:
+            return None
+        block_max, block_count, value_max, value_count, snap_max, snap_count = \
+            tuple(int(value or 0) for value in row)
+        key = str(path.resolve())
+        with _AUX_DERIVED_EVENT_CACHE_LOCK:
+            state = _AUX_SOURCE_VERSION_STATE.get(key)
+            if state is None or block_count < state["block_count"] or \
+                    value_count < state["value_count"] or \
+                    snap_count < state["snapshot_count"] or \
+                    block_max < state["block_max"] or \
+                    value_max < state["value_max"]:
+                versions = {"fault": 0, "config": 0, "bms": 0}
+                if state is not None:
+                    for name in versions:
+                        versions[name] = int(state["versions"][name]) + 1
+                else:
+                    versions = {name: 1 for name in versions}
+                state = {
+                    "versions": versions,
+                    "block_max": block_max,
+                    "block_count": block_count,
+                    "value_max": value_max,
+                    "value_count": value_count,
+                    "snap_max": snap_max,
+                    "snapshot_count": snap_count,
+                }
+                _AUX_SOURCE_VERSION_STATE[key] = state
+                _AUX_SOURCE_VERSION_STATE.move_to_end(key)
+                while len(_AUX_SOURCE_VERSION_STATE) > \
+                        _AUX_SOURCE_VERSION_LIMIT:
+                    _AUX_SOURCE_VERSION_STATE.popitem(last=False)
+                return dict(versions)
+            versions = dict(state["versions"])
+            new_blocks = db.execute(
+                """SELECT b.parameter_id,b.outcome,s.kind,s.device_id
+                   FROM auxiliary_blocks b CROSS JOIN auxiliary_snapshots s
+                   WHERE s.snapshot_id=b.snapshot_id AND b.block_id>?""",
+                (state["block_max"],)).fetchall()
+            new_values = db.execute(
+                """SELECT b.parameter_id,b.outcome,s.kind,s.device_id
+                   FROM auxiliary_values v CROSS JOIN auxiliary_blocks b
+                   CROSS JOIN auxiliary_snapshots s
+                   WHERE b.block_id=v.block_id
+                     AND s.snapshot_id=b.snapshot_id AND v.value_id>?""",
+                (state["value_max"],)).fetchall()
+            for parameter_id, outcome, kind, _device_id in (
+                    [*new_blocks, *new_values]):
+                if kind == "diagnostics_fault_status" and \
+                        str(parameter_id).startswith("fault_words") and \
+                        outcome == "success":
+                    versions["fault"] += 1
+                if parameter_id in CONFIG_PARAMETER_SPECS and \
+                        outcome == "success":
+                    versions["config"] += 1
+                if parameter_id in BMS_BLOCK_PARAMETERS or kind in (
+                        "diagnostics_bms", "diagnostics_battery_limits"):
+                    versions["bms"] += 1
+            state.update({
+                "versions": versions,
+                "block_max": max(block_max, int(state["block_max"])),
+                "block_count": block_count,
+                "value_max": max(value_max, int(state["value_max"])),
+                "value_count": value_count,
+                "snap_max": max(snap_max, int(state["snap_max"])),
+                "snapshot_count": snap_count,
+            })
+            _AUX_SOURCE_VERSION_STATE.move_to_end(key)
+            return dict(versions)
+    except (sqlite3.Error, TypeError, ValueError):
+        return None
+    finally:
+        db.close()
 
 
 def derive_observed_events_with_status(
         runtime, devices: list[dict[str, str]],
         start: str | None, end: str | None) -> tuple[list[dict[str, Any]], bool]:
     queries_path = getattr(getattr(runtime, "queries", None), "path", None)
-    cache_key = None
-    if queries_path and Path(queries_path).is_file() and \
+    events: list[dict[str, Any]] = []
+    truncated = False
+    state_items, state_truncated = _derive_state_events(
+        queries_path, devices, start, end, with_status=True)
+    events.extend(state_items)
+    truncated = truncated or state_truncated
+
+    path = Path(queries_path) if queries_path else None
+    versions = None
+    cache_prefix = None
+    if path is not None and path.is_file() and \
             getattr(runtime, "meter_queries", None) is None and \
             not getattr(runtime, "meters", ()):
         try:
-            from ari_sofar.control.activity import _state_path_signature
-            path = Path(queries_path)
-            cache_key = (
-                str(path.resolve()), start, end,
-                tuple((item.get("id"), item.get("name")) for item in devices),
-                _state_path_signature(path))
-            cached = _DERIVED_EVENT_CACHE.get(cache_key)
-            if cached is not None:
-                _DERIVED_EVENT_CACHE.move_to_end(cache_key)
-                return list(cached[0]), cached[1]
+            versions = _aux_source_versions(path)
+            if versions is not None:
+                cache_prefix = (
+                    str(path.resolve()), start, end,
+                    tuple((item.get("id"), item.get("name"))
+                          for item in devices))
         except OSError:
-            cache_key = None
-    events: list[dict[str, Any]] = []
-    truncated = False
-    for derive, kwargs in (
-            (_derive_state_events, {}),
-            (_derive_fault_events, {}),
-            (_derive_config_events, {}),
-            (_derive_bms_events, {})):
+            versions = None
+            cache_prefix = None
+    for source, derive in (
+            ("fault", _derive_fault_events),
+            ("config", _derive_config_events),
+            ("bms", _derive_bms_events)):
+        cache_key = None
+        if cache_prefix is not None and versions is not None:
+            cache_key = (*cache_prefix, source, versions[source])
+            with _AUX_DERIVED_EVENT_CACHE_LOCK:
+                cached = _AUX_DERIVED_EVENT_CACHE.get(cache_key)
+                if cached is not None:
+                    _AUX_DERIVED_EVENT_CACHE.move_to_end(cache_key)
+                    events.extend(cached[0])
+                    truncated = truncated or cached[1]
+                    continue
         items, was_truncated = derive(
-            queries_path, devices, start, end, with_status=True, **kwargs)
+            queries_path, devices, start, end, with_status=True)
         events.extend(items)
         truncated = truncated or was_truncated
+        if cache_key is not None:
+            with _AUX_DERIVED_EVENT_CACHE_LOCK:
+                _AUX_DERIVED_EVENT_CACHE[cache_key] = (
+                    list(items), was_truncated)
+                _AUX_DERIVED_EVENT_CACHE.move_to_end(cache_key)
+                while len(_AUX_DERIVED_EVENT_CACHE) > \
+                        _AUX_DERIVED_EVENT_CACHE_LIMIT:
+                    _AUX_DERIVED_EVENT_CACHE.popitem(last=False)
     events.extend(_meter_session_events(runtime, devices, start, end))
-    if cache_key is not None:
-        try:
-            from ari_sofar.control.activity import _state_path_signature
-            after_signature = _state_path_signature(Path(queries_path))
-            if after_signature == cache_key[-1]:
-                _DERIVED_EVENT_CACHE[cache_key] = (events, truncated)
-                _DERIVED_EVENT_CACHE.move_to_end(cache_key)
-                while len(_DERIVED_EVENT_CACHE) > _DERIVED_EVENT_CACHE_LIMIT:
-                    _DERIVED_EVENT_CACHE.popitem(last=False)
-        except OSError:
-            pass
     return events, truncated
 
 
