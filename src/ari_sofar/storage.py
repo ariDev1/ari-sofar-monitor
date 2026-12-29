@@ -114,6 +114,9 @@ _CONTROL_EVIDENCE_INDEXES = (
         ON measurements(device_id,response_received_at,measurement_id,
             value,cycle_id)
         WHERE name='inverter_operating_state'"""),
+    ("auxiliary_values_plan_block_name", """CREATE INDEX IF NOT EXISTS
+        auxiliary_values_plan_block_name
+        ON auxiliary_values(json_extract(value_json,'$.plan_block_name'))"""),
 )
 
 SCHEMA_INDEXES = (

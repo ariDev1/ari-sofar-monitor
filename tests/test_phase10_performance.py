@@ -121,6 +121,127 @@ def test_control_summary_gzip_transfer_bounded(tmp_path):
     asyncio.run(run())
 
 
+def test_diagnostic_plan_identity_lookups_stay_indexed(tmp_path, monkeypatch):
+    from datetime import datetime, timedelta, timezone
+    import sqlite3
+
+    from ari_sofar.storage import Store
+    from ari_sofar.web import queries as queries_module
+    from ari_sofar.web.queries import EvidenceQueries
+
+    path = tmp_path / "diagnostics.sqlite"
+    Store(path).close()
+    device_id = "inverter_perf"
+    base = datetime.now(timezone.utc) + timedelta(seconds=60)
+    stamp = lambda offset: (base - timedelta(seconds=offset)).isoformat()
+    db = sqlite3.connect(path)
+    with db:
+        for index in range(400):
+            snapshot_id = f"old-{index:04d}"
+            db.execute(
+                """INSERT INTO auxiliary_snapshots(snapshot_id,device_id,kind,
+                   started_at,completed_at,catalogue_id,catalogue_version,
+                   decoder_version,compatibility_status,discovery_status)
+                   VALUES(?,?,?,?,?,?,?,?,?,?)""",
+                (snapshot_id, device_id, "diagnostics_fault_status",
+                 stamp(1000 + index), stamp(1000 + index),
+                 "sofar_g3_aux_122_research", "0.5.0-candidate6",
+                 "ari-sofar-diagnostics/0.1.0", "documented_unverified",
+                 "completed"))
+            cursor = db.execute(
+                """INSERT INTO auxiliary_blocks(snapshot_id,parameter_id,
+                   start_address,register_count,request_started_at,
+                   response_received_at,latency_ms,outcome,raw_words_json,
+                   decode_outcome)
+                   VALUES(?,?,?,?,?,?,?,?,?,?)""",
+                (snapshot_id, f"unrelated_{index:04d}", 0, 4, stamp(1000 + index),
+                 stamp(1000 + index), 1.0, "success", "[0,0,0,0]", "success"))
+            db.execute(
+                """INSERT INTO auxiliary_values(block_id,value_json,unit,
+                   semantic_status,definition_source,decoder_version)
+                   VALUES(?,?,?,?,?,?)""",
+                (cursor.lastrowid,
+                 json.dumps({"plan_block_name": f"other_{index:04d}",
+                             "fields": {"x": {"value": index}},
+                             "pad": "x" * 2048}),
+                 "diagnostic_block", "documented_unverified", "synthetic",
+                 "ari-sofar-diagnostics/0.1.0"))
+
+        for snapshot_id, kind, parameter_id, address, count, raw_words, value in (
+                ("latest-fault", "diagnostics_fault_status",
+                 "fault_words_1_18_0405", 0x0405, 12, [0] * 12,
+                 {"plan_block_name": "fault_words_1_18",
+                  "fields": {"fault_word_1": {"value": 1, "raw_words": [0]}}}),
+                ("latest-fault", "diagnostics_fault_status",
+                 "legacy_alias", 0, 1, [0],
+                 {"plan_block_name": "fault_words_19_30",
+                  "fields": {"fault_word_19": {"value": 2, "raw_words": [0]}}}),
+                ("latest-bms", "diagnostics_bms",
+                 "legacy_bms_alias", 0, 2, [0, 0],
+                 {"plan_block_name": "bms_alarms",
+                  "fields": {"bms_alarms": {"value": 0, "raw_words": [0, 0]}}})):
+            if snapshot_id.startswith("latest-"):
+                exists = db.execute(
+                    "SELECT 1 FROM auxiliary_snapshots WHERE snapshot_id=?",
+                    (snapshot_id,)).fetchone()
+                if not exists:
+                    db.execute(
+                        """INSERT INTO auxiliary_snapshots(snapshot_id,device_id,
+                           kind,started_at,completed_at,catalogue_id,
+                           catalogue_version,decoder_version,
+                           compatibility_status,discovery_status)
+                           VALUES(?,?,?,?,?,?,?,?,?,?)""",
+                        (snapshot_id, device_id, kind, stamp(10), stamp(10),
+                         "sofar_g3_aux_122_research", "0.5.0-candidate6",
+                         "ari-sofar-diagnostics/0.1.0", "documented_unverified",
+                         "completed"))
+            cursor = db.execute(
+                """INSERT INTO auxiliary_blocks(snapshot_id,parameter_id,
+                   start_address,register_count,request_started_at,
+                   response_received_at,latency_ms,outcome,raw_words_json,
+                   decode_outcome)
+                   VALUES(?,?,?,?,?,?,?,?,?,?)""",
+                (snapshot_id, parameter_id, address, count, stamp(10), stamp(10),
+                 1.0, "success", json.dumps(raw_words), "success"))
+            db.execute(
+                """INSERT INTO auxiliary_values(block_id,value_json,unit,
+                   semantic_status,definition_source,decoder_version)
+                   VALUES(?,?,?,?,?,?)""",
+                (cursor.lastrowid, json.dumps(value), "diagnostic_block",
+                 "documented_unverified", "synthetic",
+                 "ari-sofar-diagnostics/0.1.0"))
+    db.close()
+
+    progress = {"calls": 0}
+    original_open = queries_module.open_sqlite_readonly
+
+    def measured_open(*args, **kwargs):
+        connection = original_open(*args, **kwargs)
+
+        def tick():
+            progress["calls"] += 1
+            return 0
+
+        connection.set_progress_handler(tick, 1000)
+        return connection
+
+    monkeypatch.setattr(queries_module, "open_sqlite_readonly", measured_open)
+    result = EvidenceQueries(path).extended_diagnostics(device_id)
+    observations = result["plans"]["fault_status"]["latest_field_observations"]
+    assert observations["fault_words_1_18"]["parameter_id"] == \
+        "fault_words_1_18_0405"
+    assert observations["fault_words_1_18"]["plan_block_name"] == \
+        "fault_words_1_18"
+    assert observations["fault_words_19_30"]["parameter_id"] == "legacy_alias"
+    assert observations["fault_words_19_30"]["plan_block_name"] == \
+        "fault_words_19_30"
+    assert result["bms_status"]["sources_available"]["bms_alarms"] is True
+    assert result["bms_status"]["alarm_observed_at"] == stamp(10)
+    # 400 unrelated multi-KB values exist only in history; a full JSON scan per
+    # parameter/device request would execute many thousands of VM steps.
+    assert progress["calls"] < 150, progress["calls"]
+
+
 def test_firmware_semantics_cache_is_bounded_and_copy_safe():
     from ari_sofar.control import firmware_semantics as module
     device = NS(firmware="V120005", protocol_version="01.36")

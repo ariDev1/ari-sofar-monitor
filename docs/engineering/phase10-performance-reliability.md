@@ -205,6 +205,18 @@ Measured facts (read-only production process, not modified):
   The lifecycle-rendered Viewer unit now sets `Environment=MALLOC_ARENA_MAX=2`
   and standalone launches default the same variable while preserving an
   explicit operator override.
+- **Production follow-up (2026-12-29):** `MALLOC_ARENA_MAX=2` alone did not
+  lower the ~860–920 MB Viewer RSS after a Viewer-only restart. Read-only
+  profiling found a concrete high-CPU/IO cause: the extended-diagnostics and
+  BMS-status lookups matched `plan_block_name` with per-parameter
+  `json_extract` predicates over all historical `auxiliary_values`, so one
+  `GET /api/v1/devices/inverter_home/extended-diagnostics` read ~1.08 GB in
+  ~1.1 s (265k SQLite reads) and `/api/v1/devices` invokes BMS-status lookups
+  for every device. The lookups now split exact parameter-id, bounded
+  parent-prefix/address, and JSON `plan_block_name` matches into indexed
+  branches, backed by the additive `auxiliary_values_plan_block_name`
+  expression index; semantics (including legacy JSON-only and partial-mask
+  sub-block plan identity) are preserved.
   Database maintenance/compaction remains a separate authorized operation with
   backup; no production DB maintenance was performed in this phase.
 

@@ -688,6 +688,90 @@ class EvidenceQueries:
                              "battery_current_limits",
                              "battery_configured_limits")
 
+    def _latest_auxiliary_block(
+            self, db, *, device_id, parameter_id, kind=None, plan_block=None,
+            require_decoded=False, require_value=False):
+        """Newest successful block matching reviewed diagnostic identity.
+
+        Plan identity matching remains exact parameter id, bounded parent
+        prefix/address range, or stored JSON ``plan_block_name``.  Each match
+        is an indexed lookup (including the additive expression index on
+        ``plan_block_name``) so unrelated historical values are not scanned on
+        each diagnostic/device request.
+        """
+        filters = ["s.device_id=?"]
+        filter_params = [device_id]
+        if kind is not None:
+            filters.append("s.kind=?")
+            filter_params.append(kind)
+        if require_decoded:
+            filters.append("b.decode_outcome='success'")
+        filter_sql = " AND ".join(filters)
+        branches = []
+        params = []
+
+        branches.append(f"""SELECT b.block_id AS block_id,
+                    b.response_received_at AS response_received_at
+            FROM auxiliary_blocks b CROSS JOIN auxiliary_snapshots s
+            WHERE s.snapshot_id=b.snapshot_id AND b.parameter_id=?
+              AND b.outcome='success' AND {filter_sql}""")
+        params.extend([parameter_id, *filter_params])
+
+        prefix = f"{parameter_id}_"
+        prefix_upper = parameter_id + chr(ord("_") + 1)
+        if plan_block is not None:
+            branches.append(f"""SELECT b.block_id AS block_id,
+                        b.response_received_at AS response_received_at
+                FROM auxiliary_blocks b CROSS JOIN auxiliary_snapshots s
+                WHERE s.snapshot_id=b.snapshot_id
+                  AND b.parameter_id>=? AND b.parameter_id<?
+                  AND b.outcome='success'
+                  AND b.start_address>=?
+                  AND b.start_address+b.register_count<=?
+                  AND {filter_sql}""")
+            params.extend([prefix, prefix_upper, plan_block.address,
+                           plan_block.address + plan_block.count,
+                           *filter_params])
+        else:
+            branches.append(f"""SELECT b.block_id AS block_id,
+                        b.response_received_at AS response_received_at
+                FROM auxiliary_blocks b CROSS JOIN auxiliary_snapshots s
+                WHERE s.snapshot_id=b.snapshot_id
+                  AND b.parameter_id>=? AND b.parameter_id<?
+                  AND b.outcome='success' AND {filter_sql}""")
+            params.extend([prefix, prefix_upper, *filter_params])
+
+        branches.append(f"""SELECT b.block_id AS block_id,
+                    b.response_received_at AS response_received_at
+            FROM auxiliary_values v CROSS JOIN auxiliary_blocks b
+            CROSS JOIN auxiliary_snapshots s
+            WHERE s.snapshot_id=b.snapshot_id AND b.block_id=v.block_id
+              AND json_extract(v.value_json,'$.plan_block_name')=?
+              AND b.outcome='success' AND {filter_sql}""")
+        params.extend([parameter_id, *filter_params])
+
+        candidate = db.execute(
+            "SELECT block_id,response_received_at FROM ("
+            + " UNION ALL ".join(branches) +
+            ") ORDER BY response_received_at DESC,block_id DESC LIMIT 1",
+            params).fetchone()
+        if candidate is None:
+            return None
+        value_join = ("JOIN" if require_value else "LEFT JOIN")
+        return db.execute(
+            f"""SELECT b.*,v.value_json,v.unit AS value_unit,
+                   v.semantic_status,
+                   v.decoder_version AS value_decoder_version,
+                   s.snapshot_id AS origin_snapshot,
+                   s.started_at AS snapshot_started_at,
+                   s.completed_at AS snapshot_completed_at,
+                   s.discovery_status AS snapshot_status
+                FROM auxiliary_blocks b
+                JOIN auxiliary_snapshots s ON s.snapshot_id=b.snapshot_id
+                {value_join} auxiliary_values v ON v.block_id=b.block_id
+                WHERE b.block_id=?""",
+            (candidate["block_id"],)).fetchone()
+
     def bms_status_evidence(self, device_id):
         """Operator-facing BMS temperature-flag and dynamic-limit evidence.
 
@@ -700,25 +784,9 @@ class EvidenceQueries:
         metadata_values = metadata.get("values") or {}
 
         def latest_aux(db, parameter_id):
-            prefix = f"{parameter_id}_"
-            row = db.execute(
-                """SELECT b.parameter_id,b.start_address,b.response_received_at,
-                          b.raw_words_json,v.value_json,s.snapshot_id
-                   FROM auxiliary_blocks b
-                   JOIN auxiliary_snapshots s ON s.snapshot_id=b.snapshot_id
-                   JOIN auxiliary_values v ON v.block_id=b.block_id
-                   WHERE s.device_id=?
-                     AND b.outcome='success' AND b.decode_outcome='success'
-                     AND (
-                       b.parameter_id=?
-                       OR json_extract(COALESCE(v.value_json,'{}'),
-                                       '$.plan_block_name')=?
-                       OR substr(b.parameter_id,1,?)=?
-                     )
-                   ORDER BY b.response_received_at DESC,b.block_id DESC
-                   LIMIT 1""",
-                (device_id, parameter_id, parameter_id,
-                 len(prefix), prefix)).fetchone()
+            row = self._latest_auxiliary_block(
+                db, device_id=device_id, parameter_id=parameter_id,
+                require_decoded=True, require_value=True)
             if row is None:
                 return None
             try:
@@ -1179,68 +1247,9 @@ class EvidenceQueries:
                 plan_blocks = ({item.name: item for item in plan.blocks}
                                if plan is not None else {})
                 for parameter_id in parameter_names:
-                    plan_block = plan_blocks.get(parameter_id)
-                    prefix = f"{parameter_id}_"
-                    if plan_block is not None:
-                        block = db.execute(
-                            """SELECT b.*,v.value_json,v.unit AS value_unit,
-                               v.semantic_status,
-                               v.decoder_version AS value_decoder_version,
-                               s.snapshot_id AS origin_snapshot,
-                               s.started_at AS snapshot_started_at,
-                               s.completed_at AS snapshot_completed_at,
-                               s.discovery_status AS snapshot_status
-                               FROM auxiliary_blocks b
-                               JOIN auxiliary_snapshots s
-                                 ON s.snapshot_id=b.snapshot_id
-                               LEFT JOIN auxiliary_values v
-                                 ON v.block_id=b.block_id
-                               WHERE (
-                                   b.parameter_id=?
-                                   OR json_extract(
-                                       COALESCE(v.value_json,'{}'),
-                                       '$.plan_block_name')=?
-                                   OR (
-                                     substr(b.parameter_id,1,?)=?
-                                     AND b.start_address>=?
-                                     AND b.start_address+b.register_count<=?
-                                   )
-                                 )
-                                 AND b.outcome='success'
-                                 AND s.device_id=? AND s.kind=?
-                               ORDER BY b.response_received_at DESC,
-                                        b.block_id DESC LIMIT 1""",
-                            (parameter_id, parameter_id, len(prefix), prefix,
-                             plan_block.address,
-                             plan_block.address + plan_block.count,
-                             device_id, kind)).fetchone()
-                    else:
-                        block = db.execute(
-                            """SELECT b.*,v.value_json,v.unit AS value_unit,
-                               v.semantic_status,
-                               v.decoder_version AS value_decoder_version,
-                               s.snapshot_id AS origin_snapshot,
-                               s.started_at AS snapshot_started_at,
-                               s.completed_at AS snapshot_completed_at,
-                               s.discovery_status AS snapshot_status
-                               FROM auxiliary_blocks b
-                               JOIN auxiliary_snapshots s
-                                 ON s.snapshot_id=b.snapshot_id
-                               LEFT JOIN auxiliary_values v
-                                 ON v.block_id=b.block_id
-                               WHERE (
-                                   b.parameter_id=?
-                                   OR json_extract(
-                                       COALESCE(v.value_json,'{}'),
-                                       '$.plan_block_name')=?
-                                   OR substr(b.parameter_id,1,?)=?
-                                 )
-                                 AND b.outcome='success'
-                                 AND s.device_id=? AND s.kind=?
-                               ORDER BY b.response_received_at DESC,
-                                        b.block_id DESC LIMIT 1""",
-                            (parameter_id, parameter_id, len(prefix), prefix,
-                             device_id, kind)).fetchone()
+                    block = self._latest_auxiliary_block(
+                        db, device_id=device_id, parameter_id=parameter_id,
+                        kind=kind, plan_block=plan_blocks.get(parameter_id))
                     if block is not None:
                         entry = self._diagnostic_block_entry(block)
                         entry.setdefault("plan_block_name", parameter_id)
