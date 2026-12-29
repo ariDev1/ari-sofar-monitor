@@ -891,12 +891,44 @@ function modeDisplayName(mode) {
   return "Mode";
 }
 
+function emsRegulationStatus(controller) {
+  const status = state.status || {};
+  const execution = controller?.execution || {};
+  const currentStatus = execution.current_status || {};
+  const ownership = execution.ownership || {};
+  const rawState = currentStatus.state || execution.state || "";
+  const online = state.online === true && Boolean(controller);
+  const holdingOwnership = Boolean(
+    online && ownership.held === true &&
+    ownership.mode === "autonomous_control");
+  const activeRegulation = Boolean(
+    online && (rawState === "active_regulation" ||
+      execution.active_regulation === true || holdingOwnership));
+  const monitoring = Boolean(
+    online && !activeRegulation && !holdingOwnership &&
+    (rawState === "monitoring" || rawState === "ready" ||
+      rawState === ""));
+  const startAction = execution.actions?.start || {};
+  const startBlockers = Array.isArray(startAction.blockers)
+    ? startAction.blockers
+    : (Array.isArray(execution.start_readiness?.blockers)
+      ? execution.start_readiness.blockers : []);
+  return {
+    online, rawState, holdingOwnership, activeRegulation, monitoring,
+    notRunning: !online,
+    startAvailable: Boolean(online && startAction.available === true),
+    startReason: startAction.reason || "",
+    startBlockers,
+  };
+}
+
 function overviewOwnership(controller, ownershipOverride = null) {
   const {manual, session, operator, guard, auth} = manualRuntime();
   const execution = controller?.execution || {};
   const own = execution.ownership || {};
   const local = controller?.acquisition?.snapshot?.ownership || {};
   const lease = local.lease || {};
+  const ems = emsRegulationStatus(controller);
   const manualLease = Boolean(
     local.local_acquisition_paused_for_manual ||
     lease.mode === "manual_control" ||
@@ -905,12 +937,34 @@ function overviewOwnership(controller, ownershipOverride = null) {
     "active_available", "active_blocked", "restoration_only",
     "restoration_required", "restoration_verified", "failed_or_uncertain",
   ]);
-  const manualActive = Boolean(
+  const actualManual = Boolean(
     session || manualLease || guard.state === "manual_ownership" ||
     operator.state === "manual_ownership" ||
     execution.state === "manual_ownership" ||
-    manualStates.has(operator.state) || ownershipOverride === "manual");
+    ownershipOverride === "manual");
+  const manualHistorical = manualStates.has(operator.state);
+  const manualActive = Boolean(actualManual || manualHistorical);
   if (manualActive) {
+    if (!actualManual && ems.online) {
+      const controllerLabel = ems.activeRegulation
+        ? "EMS regulation active"
+        : ems.monitoring
+          ? "EMS controller running (monitoring, not regulating)"
+          : "EMS controller not running";
+      const controllerDetail = ems.rawState
+        ? `Controller state: ${ems.rawState.replaceAll("_", " ")}`
+        : "Controller state unavailable";
+      return {
+        state: "manual", label: controllerLabel,
+        detail: controllerDetail, title: controllerDetail,
+      };
+    }
+    if (!actualManual && !ems.online) {
+      return {
+        state: "manual", label: "EMS controller not running",
+        detail: "Controller status unavailable", title: "Controller status unavailable",
+      };
+    }
     const sessionId = session?.session_id ? String(session.session_id) : "";
     const label = session
       ? `Manual control · Manual ownership (session ${sessionId ? sessionId.slice(0, 8) : "active"})`
@@ -927,7 +981,7 @@ function overviewOwnership(controller, ownershipOverride = null) {
       title: parts.join(" · ") || label,
     };
   }
-  if (state.online !== false && own.held && own.mode === "autonomous_control") {
+  if (ems.activeRegulation || ems.holdingOwnership) {
     const executionAuth = execution.authorization || {};
     const details = [
       `Automatic authority: ${executionAuth.valid ? "authorization valid" : "authorization invalid"}`,
@@ -940,12 +994,25 @@ function overviewOwnership(controller, ownershipOverride = null) {
       details.push(`write policy ${execution.write_management.mode}`);
     return {
       state: "automatic",
-      label: `Automatic EMS regulation (holder ${own.owner_id || "controller"})`,
+      label: `Automatic EMS regulation active (EMS regulation active · holder ${own.owner_id || "controller"})`,
       detail: details.join(" · "), title: details.join(" · "),
     };
   }
-  if (state.online === false) {
-    return {state: "offline", label: "Offline", detail: "Controller status unavailable", title: "Controller status unavailable"};
+  if (ems.monitoring) {
+    const blockers = ems.startBlockers.length
+      ? ` · start blockers: ${ems.startBlockers.join(", ")}`
+      : "";
+    return {
+      state: "locked",
+      label: "EMS controller running (monitoring, not regulating) · Locked",
+      detail: `No active regulation or autonomous ownership · Locked` + blockers,
+      title: `Controller state: ${ems.rawState || "monitoring"} · start ` +
+        `${ems.startAvailable ? "available" : (ems.startReason || "unavailable")}` + blockers,
+    };
+  }
+  if (ems.notRunning) {
+    return {state: "offline", label: "EMS controller not running",
+      detail: "Controller status unavailable", title: "Controller status unavailable"};
   }
   if (execution.state === "paused") {
     return {state: "locked", label: "Paused", detail: "Automatic regulation paused; settings unchanged", title: "Automatic regulation paused"};
@@ -2578,8 +2645,27 @@ function renderPanel() {
   returnButton.title = returnTitle;
   returnButton.disabled = Boolean(!manualMode || manualSessionActive || staleControls || state.actionBusy);
   returnButton.setAttribute("aria-disabled", String(returnButton.disabled));
+  const returnGuardMessage = (text, tone) => {
+    state.error = "";
+    state.message = "";
+    state.feedback = {tone, text};
+    render();
+  };
   returnButton.addEventListener("click", () => {
     if (!manualMode || manualSessionActive || staleControls || state.actionBusy) return;
+    const ems = emsRegulationStatus(mergedController());
+    if (!ems.online) {
+      returnGuardMessage(
+        "EMS controller is not running — start it from the EMS Controller panel",
+        "danger");
+      return;
+    }
+    if (ems.monitoring) {
+      returnGuardMessage(
+        "EMS controller is running in monitoring — start it from the EMS Controller panel",
+        "warning");
+      return;
+    }
     runExecutionAction("start", "Return to automatic EMS", {
       confirmText: "Return control to automatic EMS? The controller acquires ownership, " +
         "runs fresh preflight, and resumes the previously active Fixed Passive " +
