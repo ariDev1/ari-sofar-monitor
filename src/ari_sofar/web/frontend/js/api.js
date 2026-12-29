@@ -147,18 +147,28 @@ export const emsSupervisedRegulation = (id, signal) => get(
   `/api/v1/ems/devices/${encodeURIComponent(id)}/supervised-regulation`, signal);
 export const emsSupervisedRegulationTransfer = id => postJson(
   `/api/v1/ems/devices/${encodeURIComponent(id)}/supervised-regulation/transfer`, {});
-export const emsControllerStatus = (signal, limit = 20) => get(
-  `/api/v1/ems-controller/status?${new URLSearchParams({limit})}`, signal);
-export const emsControllerEvents = (limit = 50) => get(
-  `/api/v1/ems-controller/events?${new URLSearchParams({limit})}`);
-export const emsControllerConfiguration = (signal, headers) => get(
-  "/api/v1/ems-controller/configuration", signal, headers);
-export const emsControllerControl = (signal) => get(
-  "/api/v1/ems-controller/control", signal);
-export const emsControllerProfiles = (signal) => get(
-  "/api/v1/ems-controller/profiles", signal);
-async function emsControllerProfileRequest(path, {method, body} = {}) {
-  const response = await fetch(path, {
+function emsControllerUrl(path, deviceId = null, params = null) {
+  const query = new URLSearchParams(params || {});
+  if (deviceId) query.set("device_id", String(deviceId));
+  const suffix = query.toString();
+  return suffix ? `${path}?${suffix}` : path;
+}
+export const emsControllerStatus = (signal, limit = 20, deviceId = null) => get(
+  emsControllerUrl("/api/v1/ems-controller/status", deviceId, {limit}), signal);
+export const emsControllerEvents = (limit = 50, deviceId = null) => get(
+  emsControllerUrl("/api/v1/ems-controller/events", deviceId, {limit}));
+export const emsControllerConfiguration = (
+  signal, headers, deviceId = null) => get(
+  emsControllerUrl("/api/v1/ems-controller/configuration", deviceId),
+  signal, headers);
+export const emsControllerControl = (signal, deviceId = null) => get(
+  emsControllerUrl("/api/v1/ems-controller/control", deviceId), signal);
+export const emsControllerProfiles = (signal, deviceId = null) => get(
+  emsControllerUrl("/api/v1/ems-controller/profiles", deviceId), signal);
+async function emsControllerProfileRequest(path, {
+  method, body, deviceId = null,
+} = {}) {
+  const response = await fetch(emsControllerUrl(path, deviceId), {
     method, credentials: "same-origin",
     headers: body !== undefined ? {"Content-Type": "application/json"} : undefined,
     body: body !== undefined ? JSON.stringify(body) : undefined,
@@ -180,20 +190,22 @@ async function emsControllerProfileRequest(path, {method, body} = {}) {
   }
   return data;
 }
-export const emsControllerProfileSave = payload =>
+export const emsControllerProfileSave = (payload, deviceId = null) =>
   emsControllerProfileRequest("/api/v1/ems-controller/profiles", {
-    method: "PUT", body: payload,
+    method: "PUT", body: payload, deviceId,
   });
-export const emsControllerProfileDelete = name =>
+export const emsControllerProfileDelete = (name, deviceId = null) =>
   emsControllerProfileRequest(
     `/api/v1/ems-controller/profiles/${encodeURIComponent(name)}`,
-    {method: "DELETE"});
-export async function emsControllerSaveConfiguration(payload) {
-  const response = await fetch("/api/v1/ems-controller/configuration", {
-    method: "PUT", credentials: "same-origin",
-    headers: {"Content-Type": "application/json"},
-    body: JSON.stringify(payload),
-  });
+    {method: "DELETE", deviceId});
+export async function emsControllerSaveConfiguration(
+  payload, deviceId = null) {
+  const response = await fetch(
+    emsControllerUrl("/api/v1/ems-controller/configuration", deviceId), {
+      method: "PUT", credentials: "same-origin",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify(payload),
+    });
   const text = await response.text();
   let data = null;
   try { data = JSON.parse(text); } catch { data = null; }
@@ -204,9 +216,12 @@ export async function emsControllerSaveConfiguration(payload) {
   }
   return data;
 }
-export async function emsControllerAction(action, payload = {}) {
+export async function emsControllerAction(
+  action, payload = {}, deviceId = null) {
   const response = await fetch(
-    `/api/v1/ems-controller/actions/${encodeURIComponent(action)}`, {
+    emsControllerUrl(
+      `/api/v1/ems-controller/actions/${encodeURIComponent(action)}`,
+      deviceId), {
       method: "POST", credentials: "same-origin",
       headers: {"Content-Type": "application/json"},
       body: JSON.stringify(payload || {}),

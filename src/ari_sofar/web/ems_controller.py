@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import http.client
 import json
@@ -69,72 +69,121 @@ class EmsControllerViewConfig:
         }
 
 
-def load_ems_controller_view_config(config_path: str | Path | None
-                                    ) -> EmsControllerViewConfig:
-    if config_path is None:
-        return EmsControllerViewConfig()
-    path = Path(config_path).expanduser()
-    try:
-        data = tomllib.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return EmsControllerViewConfig()
-    raw = data.get("ems_controller")
-    if raw is None:
-        return EmsControllerViewConfig()
-    if not isinstance(raw, Mapping):
-        raise ValueError("[ems_controller] must be a TOML table")
+@dataclass(frozen=True)
+class EmsControllerViewConfigSet:
+    default: EmsControllerViewConfig = field(
+        default_factory=EmsControllerViewConfig)
+    devices: Mapping[str, EmsControllerViewConfig] = field(
+        default_factory=dict)
+
+
+def _parse_ems_controller_view_config(
+        raw: Mapping[str, Any], *, path: Path, label: str
+) -> EmsControllerViewConfig:
     allowed = {
         "enabled", "address", "port", "status_token_file",
         "config_token_file", "use_tls", "ca_file", "network_timeout_s",
     }
     unknown = sorted(set(raw) - allowed)
     if unknown:
-        raise ValueError("[ems_controller] unsupported field(s): " +
+        raise ValueError(f"{label} unsupported field(s): " +
                          ", ".join(unknown))
     enabled = raw.get("enabled", False)
     if not isinstance(enabled, bool):
-        raise ValueError("ems_controller.enabled must be a boolean")
+        raise ValueError(f"{label}.enabled must be a boolean")
     address = raw.get("address", "127.0.0.1")
     if not isinstance(address, str) or not address.strip():
-        raise ValueError("ems_controller.address must be a non-empty string")
+        raise ValueError(f"{label}.address must be a non-empty string")
     address = address.strip()
     port = raw.get("port", 18090)
     if isinstance(port, bool) or not isinstance(port, int) or \
             not 1 <= port <= 65535:
-        raise ValueError("ems_controller.port must be 1..65535")
+        raise ValueError(f"{label}.port must be 1..65535")
     use_tls = raw.get("use_tls", False)
     if not isinstance(use_tls, bool):
-        raise ValueError("ems_controller.use_tls must be a boolean")
+        raise ValueError(f"{label}.use_tls must be a boolean")
     if not use_tls and not is_loopback_host(address):
         raise ValueError(
-            "Plaintext ems_controller endpoint is loopback-only; use the "
+            f"Plaintext {label} endpoint is loopback-only; use the "
             "dedicated SSH tunnel or TLS")
     ca_file = raw.get("ca_file")
-    if ca_file is not None and (not isinstance(ca_file, str) or not ca_file.strip()):
-        raise ValueError("ems_controller.ca_file must be a non-empty path")
+    if ca_file is not None and (
+            not isinstance(ca_file, str) or not ca_file.strip()):
+        raise ValueError(f"{label}.ca_file must be a non-empty path")
     if use_tls and not ca_file:
-        raise ValueError("ems_controller.ca_file is required with use_tls")
+        raise ValueError(f"{label}.ca_file is required with use_tls")
     timeout = raw.get("network_timeout_s", 4.0)
     if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or \
             not math.isfinite(timeout) or timeout <= 0 or timeout > 60:
-        raise ValueError("ems_controller.network_timeout_s must be 0..60")
+        raise ValueError(f"{label}.network_timeout_s must be 0..60")
 
     def optional_path(name: str) -> str | None:
         value = raw.get(name)
         if value is None:
             return None
         if not isinstance(value, str) or not value.strip():
-            raise ValueError(f"ems_controller.{name} must be a path")
+            raise ValueError(f"{label}.{name} must be a path")
         return str(resolve_config_path(path, value))
 
     status_token = optional_path("status_token_file")
     config_token = optional_path("config_token_file")
     if enabled and not status_token:
-        raise ValueError("ems_controller.status_token_file is required when enabled")
+        raise ValueError(
+            f"{label}.status_token_file is required when enabled")
     return EmsControllerViewConfig(
         enabled=enabled, address=address, port=port,
         status_token_file=status_token, config_token_file=config_token,
         use_tls=use_tls, ca_file=ca_file, network_timeout_s=float(timeout))
+
+
+def load_ems_controller_view_config_set(
+        config_path: str | Path | None) -> EmsControllerViewConfigSet:
+    if config_path is None:
+        return EmsControllerViewConfigSet()
+    path = Path(config_path).expanduser()
+    try:
+        data = tomllib.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return EmsControllerViewConfigSet()
+    raw = data.get("ems_controller")
+    if raw is None:
+        return EmsControllerViewConfigSet()
+    if not isinstance(raw, Mapping):
+        raise ValueError("[ems_controller] must be a TOML table")
+    devices_raw = raw.get("devices")
+    if devices_raw is not None and not isinstance(devices_raw, Mapping):
+        raise ValueError(
+            "ems_controller.devices must be a TOML table keyed by device_id")
+    base_raw = {key: value for key, value in raw.items() if key != "devices"}
+    default = _parse_ems_controller_view_config(
+        base_raw, path=path, label="ems_controller")
+    devices: dict[str, EmsControllerViewConfig] = {}
+    if isinstance(devices_raw, Mapping):
+        for device_id, override_raw in devices_raw.items():
+            if not isinstance(device_id, str) or not device_id.strip() or \
+                    any(char in device_id for char in "/ \t\r\n"):
+                raise ValueError(
+                    "ems_controller.devices keys must be non-empty device IDs")
+            if not isinstance(override_raw, Mapping):
+                raise ValueError(
+                    f"ems_controller.devices.{device_id} must be a TOML table")
+            merged = dict(base_raw)
+            merged.update(override_raw)
+            devices[device_id] = _parse_ems_controller_view_config(
+                merged, path=path,
+                label=f"ems_controller.devices.{device_id}")
+    return EmsControllerViewConfigSet(default=default, devices=devices)
+
+
+def load_ems_controller_view_config(config_path: str | Path | None
+                                    ) -> EmsControllerViewConfig:
+    return load_ems_controller_view_config_set(config_path).default
+
+
+def load_ems_controller_device_view_configs(
+        config_path: str | Path | None
+) -> dict[str, EmsControllerViewConfig]:
+    return dict(load_ems_controller_view_config_set(config_path).devices)
 
 
 class EmsControllerHttpClient:
@@ -321,6 +370,20 @@ class EmsControllerProxy:
         except (OSError, ValueError):
             config = EmsControllerViewConfig()
         return cls(config)
+
+    @classmethod
+    def proxies_from_config_path(cls, config_path: str | Path | None
+                                 ) -> tuple["EmsControllerProxy",
+                                            dict[str, "EmsControllerProxy"]]:
+        try:
+            configs = load_ems_controller_view_config_set(config_path)
+        except (OSError, ValueError):
+            configs = EmsControllerViewConfigSet()
+        return (
+            cls(configs.default),
+            {device_id: cls(config)
+             for device_id, config in configs.devices.items()},
+        )
 
     def _offline_payload(self, exc: EmsControllerProxyError,
                          *, include_error: bool = True) -> dict[str, Any]:
@@ -726,14 +789,40 @@ class EmsControllerProxy:
             raise
 
 
-def register_ems_controller_routes(app: web.Application) -> None:
-    def proxy(request) -> EmsControllerProxy:
-        runtime = request.app[RUNTIME]
-        value = getattr(runtime, "ems_controller_proxy", None)
-        if value is None:
-            value = EmsControllerProxy(EmsControllerViewConfig())
+def ems_controller_proxy_for_device(
+        runtime, device_id: str | None = None) -> EmsControllerProxy:
+    proxies = getattr(runtime, "ems_controller_proxies", None)
+    if device_id and isinstance(proxies, Mapping):
+        override = proxies.get(device_id)
+        if override is not None:
+            return override
+    value = getattr(runtime, "ems_controller_proxy", None)
+    if value is None:
+        value = EmsControllerProxy(EmsControllerViewConfig())
+        try:
             runtime.ems_controller_proxy = value
-        return value
+        except Exception:
+            pass
+    return value
+
+
+def _request_device_id(request) -> str | None:
+    from urllib.parse import parse_qs, urlparse
+    values = parse_qs(urlparse(request.path_qs).query).get("device_id")
+    if not values:
+        return None
+    value = values[0].strip()
+    if not value or len(value) > 128:
+        raise web.HTTPBadRequest(
+            text="device_id must be a non-empty string")
+    return value
+
+
+def register_ems_controller_routes(app: web.Application) -> None:
+    def proxy(request, device_id: str | None = None) -> EmsControllerProxy:
+        runtime = request.app[RUNTIME]
+        selected = _request_device_id(request) if device_id is None else device_id
+        return ems_controller_proxy_for_device(runtime, selected)
 
     async def status(request):
         from urllib.parse import parse_qs, urlparse
@@ -742,8 +831,9 @@ def register_ems_controller_routes(app: web.Application) -> None:
             limit = max(1, min(100, int((query.get("limit") or ["20"])[0])))
         except (TypeError, ValueError):
             raise web.HTTPBadRequest(text="limit must be an integer 1..100")
+        device_id = _request_device_id(request)
         result = await asyncio.to_thread(
-            proxy(request).status_payload, events_limit=limit)
+            proxy(request, device_id).status_payload, events_limit=limit)
         return web.json_response(result)
 
     async def events(request):
@@ -772,8 +862,9 @@ def register_ems_controller_routes(app: web.Application) -> None:
         order = (query.get("order") or ["asc"])[0].strip().lower()
         if order not in ("asc", "desc"):
             raise web.HTTPBadRequest(text="order must be asc or desc")
+        device_id = _request_device_id(request)
         result = await asyncio.to_thread(
-            proxy(request).events_payload, limit=limit,
+            proxy(request, device_id).events_payload, limit=limit,
             after_sequence=after_sequence,
             before_sequence=before_sequence,
             newest_first=order == "desc")
@@ -821,15 +912,17 @@ def register_ems_controller_routes(app: web.Application) -> None:
         if not isinstance(payload, dict):
             raise web.HTTPBadRequest(text="JSON object required")
         runtime = request.app[RUNTIME]
+        device_id = _request_device_id(request)
         if action == "transfer-activate":
             try:
                 from ari_sofar.control.ems_transfer import (
                     capture_candidate_from_runtime)
                 devices = getattr(getattr(runtime, "settings", None),
                                   "devices", ()) or ()
+                selected_device_id = device_id or "inverter_home"
                 device = next((item for item in devices
-                               if getattr(item, "id", None) == "inverter_home"),
-                              None)
+                               if getattr(item, "id", None) ==
+                               selected_device_id), None)
                 if device is not None:
                     candidate = await asyncio.to_thread(
                         capture_candidate_from_runtime, runtime, device)
@@ -855,7 +948,7 @@ def register_ems_controller_routes(app: web.Application) -> None:
                 pass
         try:
             result = await asyncio.to_thread(
-                proxy(request).execution_action, action, payload)
+                proxy(request, device_id).execution_action, action, payload)
         except EmsControllerProxyError as exc:
             status_code = 400 if exc.category in (
                 "invalid_action", "configuration_rejected") else (

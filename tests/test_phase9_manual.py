@@ -113,6 +113,77 @@ def test_lease_guard():
     assert manual_guard(runtime,device)["blocked"]
 
 
+def test_labor_lease_guard_routes_to_labor_controller_and_home_to_home():
+    from ari_sofar.control.shared_frame import manual_guard
+
+    calls = []
+
+    def proxy(tag, status_box):
+        def request(method, path, **kwargs):
+            calls.append((tag, method, path, kwargs.get("token_file")))
+            return status_box["status"]
+        return NS(config=NS(enabled=True, status_token_file=f"{tag}.token"),
+                  client=NS(request=request))
+
+    home_status = {
+        "device_id": "inverter_home",
+        "status_publication": {
+            "fresh": True, "execution_status_fresh": True},
+        "state": "active_regulation", "active_regulation": True,
+        "ownership": {"held": True}, "write_count_boot": 7,
+        "max_writes_per_boot": 8, "restoration_required": True,
+    }
+    lab_status = {
+        "device_id": "inverter_lab",
+        "status_publication": {
+            "fresh": True, "execution_status_fresh": True},
+        "state": "active_regulation", "active_regulation": True,
+        "ownership": {"held": True}, "write_count_boot": 2,
+        "max_writes_per_boot": 8, "restoration_write_reserve": 1,
+        "restoration_required": True,
+    }
+    home_box = {"status": home_status}
+    lab_box = {"status": lab_status}
+    runtime = NS(
+        ems_controller_proxy=proxy("home", home_box),
+        ems_controller_proxies={"inverter_lab": proxy("lab", lab_box)},
+    )
+    home = NS(id="inverter_home", transport="shared_snapshot")
+    lab = NS(id="inverter_lab", transport="shared_snapshot")
+    other = NS(id="inverter_other", transport="shared_snapshot")
+
+    lab_blocked = manual_guard(runtime, lab)
+    assert lab_blocked["blocked"] is True
+    assert lab_blocked["state"] == "active_regulation"
+    assert lab_blocked["held"] is True
+    assert lab_blocked["used"] == 2
+    assert lab_blocked["reserve"] == 1
+    assert calls == [("lab", "GET", "/v1/execution", "lab.token")]
+
+    assert manual_guard(runtime, home)["blocked"] is True
+    assert calls[-1] == ("home", "GET", "/v1/execution", "home.token")
+    assert manual_guard(runtime, other) == {}
+
+    lab_box["status"] = {
+        **lab_status,
+        "state": "manual_ownership",
+        "active_regulation": False,
+        "ownership": {"held": False},
+        "unresolved_write": None,
+        "restoration_failed": False,
+        "state_persistence_failed": False,
+        "execution_state_corrupt": False,
+        "recovery_required": False,
+    }
+    released = manual_guard(runtime, lab)
+    assert released["blocked"] is False
+    assert released["state"] == "manual_ownership"
+    assert released["held"] is False
+    # A mismatched controller device identity fails closed.
+    lab_box["status"]["device_id"] = "inverter_home"
+    assert manual_guard(runtime, lab)["blocked"] is True
+
+
 @pytest.mark.parametrize("problem", [None, "expired", "mode", "session", "handover"])
 def test_shared_apply(shared, tmp_path, monkeypatch, problem):
     import asyncio
@@ -1109,4 +1180,162 @@ def test_physical_command_audit_exception_releases_gate_and_channel_lock(
             lock.release()
         finally:
             await client.close()
+    asyncio.run(run())
+
+
+def test_labor_manual_apply_blocked_before_local_handover_until_controller_release(
+        shared, tmp_path, monkeypatch):
+    import asyncio
+    import copy
+    import json
+    from dataclasses import replace
+    from aiohttp.test_utils import TestClient, TestServer
+    from ari_sofar.devices import CommunicationInterface
+    from ari_sofar.local_acquisition.client import SnapshotClientError
+    from ari_sofar.web import snapshot_views
+    from test_commissioning_baseline import (
+        _control_service, _phase2c_bound_apply_post, _seed_zero_schedule)
+    from test_unbalanced_support_physical import RecordingAcquisitionControl
+
+    _manager, _device, snap, _owner_client = shared
+    app, home, production, manager, gateway, auth_path = _control_service(
+        tmp_path)
+    _seed_zero_schedule(production, "inverter_lab")
+    runtime = manager.runtime
+    lab = next(device for device in runtime.settings.devices
+               if device.id == "inverter_lab")
+    remote = CommunicationInterface(
+        "direct", transport="remote_rtu", address="127.0.0.1",
+        port=18080, gateway_channel="inverter_1", use_tls=False)
+    local = CommunicationInterface(
+        "owner", transport="shared_snapshot", address="127.0.0.1",
+        port=18082, use_tls=False)
+    lab_device = replace(
+        lab, name="Labor synthetic", model="HYD 10KTL-3PH",
+        firmware="V112351", protocol_version="01.08",
+        transport="shared_snapshot", interfaces=(remote, local),
+        active_interface="owner", address="127.0.0.1", port=18082,
+        control_enabled=True,
+        control_commissioned_commands=(
+            "operating_mode", "passive_schedule", "remote_power_block",
+            "feed_in_limit", "remote_on_off"))
+    runtime.settings = replace(
+        runtime.settings, devices=(home, lab_device))
+    runtime.controls[lab_device.id] = RecordingAcquisitionControl()
+    lab_snapshot = copy.deepcopy(snap)
+    lab_snapshot["device_id"] = "inverter_lab"
+    for block in (lab_snapshot.get("blocks") or {}).values():
+        provenance = block.get("provenance")
+        if isinstance(provenance, dict) and "device_id" in provenance:
+            provenance["device_id"] = "inverter_lab"
+    client_snapshot = NS(
+        fetch_snapshot=lambda: lab_snapshot, close=lambda: None)
+    monkeypatch.setattr(
+        snapshot_views, "snapshot_client_for_device",
+        lambda _device: client_snapshot)
+
+    authorization = json.loads(auth_path.read_text())
+    authorization.update(
+        device_id="inverter_lab", firmware="V112351",
+        protocol_version="01.08")
+    lab_auth_path = auth_path.with_name(
+        f"{auth_path.stem}-inverter_lab{auth_path.suffix}")
+    lab_auth_path.write_text(json.dumps(authorization))
+    lab_auth_path.chmod(0o600)
+    gateway.registers.update({
+        0x1110: [3], 0x1187: [0, 0, 0, 100, 0, 400],
+    })
+    lab_status_box = {"status": {
+        "device_id": "inverter_lab",
+        "status_publication": {
+            "fresh": True, "execution_status_fresh": True},
+        "state": "active_regulation", "active_regulation": True,
+        "ownership": {"held": True}, "write_count_boot": 2,
+        "max_writes_per_boot": 8, "restoration_write_reserve": 1,
+        "restoration_required": True, "unresolved_write": None,
+        "restoration_failed": False,
+        "state_persistence_failed": False,
+        "execution_state_corrupt": False, "recovery_required": False,
+    }}
+    lab_proxy = NS(
+        config=NS(enabled=True, status_token_file="toshi-status.token"),
+        client=NS(request=lambda *args, **kwargs: lab_status_box["status"]))
+    runtime.ems_controller_proxies = {"inverter_lab": lab_proxy}
+
+    handover_calls = []
+
+    class LocalOwnershipClient:
+        def acquire_ownership(self, *args, **kwargs):
+            handover_calls.append((args, kwargs))
+            raise SnapshotClientError(
+                "synthetic local acquisition ownership conflict",
+                category="ownership_conflict")
+
+        def release_ownership(self, *args, **kwargs):
+            return {}
+
+        def close(self):
+            return None
+
+    monkeypatch.setattr(
+        manager, "_local_ownership_client",
+        lambda _device: LocalOwnershipClient())
+
+    original_preflight = manager._physical_preflight
+
+    def ready_preflight(*args, **kwargs):
+        preflight, frame = original_preflight(*args, **kwargs)
+        ready = dict(preflight)
+        ready.update(ready=True, status="READY",
+                     blockers=[], blocker_codes=[])
+        return ready, frame
+
+    monkeypatch.setattr(manager, "_physical_preflight", ready_preflight)
+    monkeypatch.setattr(
+        interactive, "_dispatch_required_measurements",
+        lambda *args, **kwargs: ())
+    url = f"/api/v1/ems/devices/{lab_device.id}/control/"
+
+    async def run():
+        async with TestClient(TestServer(app)) as client:
+            async def post(path, body):
+                return await (await client.post(
+                    url + path, json=body)).json()
+
+            started = await post("session", {
+                "operator": "test", "experiment_id": "labor-handover"})
+            assert started["request_status"] == "success", str(started)[:500]
+            assert started["state"]["manual_research"]["ems_guard"][
+                "blocked"] is True
+            await post("propose", {"values": {"blo_w": 197}})
+            review = await post("review", {})
+            assert review["review"]["executable"], str(review)[:1200]
+            blocked = await (await _phase2c_bound_apply_post(
+                client, lab_device.id, {"recovery_wait_s": 0})).json()
+            assert blocked["request_status"] == "failure"
+            assert blocked["status"] == "REFUSED_LOCAL_ACQUISITION_HANDOVER"
+            assert blocked["error_category"] == "manual_handover_required"
+            assert blocked["physical_transmission"] is False
+            assert handover_calls == []
+            assert not gateway.writes
+
+            # Simulate verified release by Toshi's controller. Only now may
+            # the apply proceed to the local-acquisition lease handover.
+            lab_status_box["status"].update(
+                state="manual_ownership", active_regulation=False,
+                ownership={"held": False})
+            await post("review", {})
+            after_release = await (await _phase2c_bound_apply_post(
+                client, lab_device.id, {"recovery_wait_s": 0})).json()
+            assert after_release["request_status"] == "failure"
+            assert handover_calls, (
+                after_release.get("status"),
+                after_release.get("error_category"),
+                after_release.get("message"),
+                [item.get("code") for item in
+                 (after_release.get("blockers") or [])])
+            assert after_release["error_category"] == (
+                "local_acquisition_ownership_handover_failed")
+            assert not gateway.writes
+
     asyncio.run(run())

@@ -41,6 +41,18 @@ shared_snapshot_persist_history = false
 # config_token_file = "~/.config/ari-sofar-monitor/controller-config.token"
 # use_tls = false
 # network_timeout_s = 4.0
+#
+# Optional per-device endpoint/token override (falls back to the global block
+# for any device without an override). Use a dedicated tunnel and owner-only
+# token files for each controller; never place tokens in this file or repository.
+# [ems_controller.devices.inverter_lab]
+# enabled = true
+# address = "127.0.0.1"
+# port = 18091
+# status_token_file = "~/.config/ari-sofar-monitor/controller-api-labor.token"
+# config_token_file = "~/.config/ari-sofar-monitor/controller-config-labor.token"
+# use_tls = false
+# network_timeout_s = 4.0
 
 [service]
 host = "127.0.0.1"

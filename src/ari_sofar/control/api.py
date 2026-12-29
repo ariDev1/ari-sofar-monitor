@@ -183,7 +183,15 @@ def _record_authorization_outcome(runtime, device, result, *, kind):
         pass
 
 
-def _ems_controller_proxy(runtime):
+def _ems_controller_proxy(runtime, device_id=None):
+    try:
+        from ari_sofar.web.ems_controller import (
+            ems_controller_proxy_for_device)
+        proxy = ems_controller_proxy_for_device(runtime, device_id)
+        if proxy is not None:
+            return proxy
+    except Exception:
+        pass
     proxy = getattr(runtime, "ems_controller_proxy", None)
     if proxy is not None:
         return proxy
@@ -208,7 +216,7 @@ def _ems_transfer_preview(runtime, device) -> dict:
         "rollback_available": False,
         "error": None,
     }
-    proxy = _ems_controller_proxy(runtime)
+    proxy = _ems_controller_proxy(runtime, getattr(device, "id", None))
     if proxy is None:
         ems["error"] = {
             "category": "controller_proxy_unavailable",
@@ -347,7 +355,7 @@ async def control_ems_transfer_confirm(request):
     before = (manager.session_transfer_state(device.id)
               if manager is not None and
               hasattr(manager, "session_transfer_state") else None)
-    proxy = _ems_controller_proxy(runtime)
+    proxy = _ems_controller_proxy(runtime, getattr(device, "id", None))
     try:
         if proxy is None:
             raise RuntimeError("EMS controller proxy is not available")

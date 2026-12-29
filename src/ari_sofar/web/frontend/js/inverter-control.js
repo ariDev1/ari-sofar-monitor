@@ -16,8 +16,8 @@ import {bindExpandable, setExpandableDevice} from "./expandable-state.js";
 import {interactiveControlSummary, clearConditionalCache} from "./api.js";
 import {
   mountUnifiedControl, refreshUnifiedControl, setUnifiedControlActive,
-  pauseUnifiedControl, setUnifiedRefreshTrigger, updateUnifiedManualState,
-  emsManualTransferAvailability,
+  setUnifiedControlDevice, pauseUnifiedControl, setUnifiedRefreshTrigger,
+  updateUnifiedManualState, emsManualTransferAvailability,
 } from "./ems-controller.js";
 import {ELECTRICAL_CLASSES, electricalPresentation, applyElectricalValue}
   from "./color-semantics.js";
@@ -2322,6 +2322,7 @@ function resetWorkspaceForDevice(deviceId) {
   }
   state.deviceId = deviceId;
   setExpandableDevice(deviceId);
+  setUnifiedControlDevice(deviceId);
   state.control = null;
   state.controlDeviceId = null;
   state.error = false;
@@ -2603,7 +2604,7 @@ async function runEmsWorkflowAction(action, label, confirmText) {
   state.message = `${label}…`;
   render();
   try {
-    const result = await emsControllerAction(action, {});
+    const result = await emsControllerAction(action, {}, state.deviceId);
     if (result?.request_status !== "success") {
       throw new Error(result?.message || `${label} was refused`);
     }
@@ -7839,6 +7840,7 @@ export async function loadControlWorkspace(deviceId) {
   }
   const changed = state.deviceId !== deviceId;
   if (changed) resetWorkspaceForDevice(deviceId);
+  setUnifiedControlDevice(deviceId);
   if (!state.mounted) mountSkeleton();
   state.active = true;
   setUnifiedControlActive(true);

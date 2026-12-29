@@ -9,6 +9,7 @@ from ..ems_controller.plan import BLOCK_SPECS, MASK_SPECS, mask_self_bits_set, s
 from ..ems_controller.snapshot_client import SnapshotReadClient
 from ..ems_controller.timestamp_integrity import check_evidence_timestamps
 from ..faults import decode_fault_words
+from ..device_ids import ARI_DEVICE_ID, LABOR_DEVICE_ID
 
 OWNER_CONFIG_KEYS = (
     "energy_management_mode", "passive_manual_gdes", "passive_battery_min",
@@ -326,11 +327,13 @@ def overlay(evidence, frame):
 
 def manual_guard(runtime, device):
     """Status only. Never invoke a handover action from a readiness check."""
-    if not shared(device) or device.id != "inverter_home":
+    if not shared(device) or device.id not in (
+            ARI_DEVICE_ID, LABOR_DEVICE_ID):
         return {}
     unavailable = dict(blocked=True, state="unknown",
                        reason="Fresh EMS ownership status required before manual control.")
-    proxy = getattr(runtime, "ems_controller_proxy", None)
+    from ..web.ems_controller import ems_controller_proxy_for_device
+    proxy = ems_controller_proxy_for_device(runtime, device.id)
     if not proxy:
         return unavailable
     try:
@@ -339,6 +342,10 @@ def manual_guard(runtime, device):
         execution = proxy.client.request("GET", "/v1/execution",
                                          token_file=proxy.config.status_token_file)
         if not isinstance(execution, Mapping):
+            return unavailable
+        reported_device_id = execution.get("device_id")
+        if isinstance(reported_device_id, str) and reported_device_id and \
+                reported_device_id != device.id:
             return unavailable
         publication = execution.get("status_publication")
         if not isinstance(publication, Mapping):

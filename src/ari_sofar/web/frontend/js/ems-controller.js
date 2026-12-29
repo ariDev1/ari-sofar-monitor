@@ -23,6 +23,7 @@ const PROFILE_LABELS = {
 };
 const state = {
   open: false,
+  deviceId: null,
   loaded: false,
   online: null,
   status: null,
@@ -291,7 +292,7 @@ async function runExecutionAction(action, label, {
   render();
   let succeeded = false;
   try {
-    const result = await emsControllerAction(action, payload);
+    const result = await emsControllerAction(action, payload, state.deviceId);
     if (result?.request_status !== "success") {
       throw new Error(result?.message || `${label} was refused`);
     }
@@ -892,7 +893,7 @@ async function saveConfiguration(inputs) {
   state.message = "Saving and confirming configuration readback…";
   render();
   try {
-    const result = await emsControllerSaveConfiguration(payload);
+    const result = await emsControllerSaveConfiguration(payload, state.deviceId);
     if (!result?.readback?.verified) {
       throw new Error("Configuration readback verification failed");
     }
@@ -1936,7 +1937,7 @@ async function reviewProfileApply() {
     const preview = await emsControllerAction("preview-profile", {
       profile: {...validation.values},
       expected_active: {...active},
-    });
+    }, state.deviceId);
     if (!preview || typeof preview !== "object") {
       throw new Error("Profile preview response was invalid");
     }
@@ -1984,7 +1985,8 @@ async function confirmProfileApply() {
     if (state.loadedProfileName &&
         sameProfile(preview.target_profile, state.profileDraft || {}))
       body.profile_name = state.loadedProfileName;
-    const result = await emsControllerAction("apply-profile", body);
+    const result = await emsControllerAction(
+      "apply-profile", body, state.deviceId);
     if (result?.request_status !== "success") {
       const blockers = Array.isArray(result?.blockers) && result.blockers.length
         ? ` (${result.blockers.join(", ")})` : "";
@@ -2044,7 +2046,7 @@ async function saveNamedProfile() {
       desired: validation.values,
     };
     if (state.elements.profileOverwrite?.checked) body.overwrite = true;
-    const result = await emsControllerProfileSave(body);
+    const result = await emsControllerProfileSave(body, state.deviceId);
     if (result?.saved === false) {
       throw new Error(result?.error?.message || "Named profile was not saved");
     }
@@ -2077,7 +2079,7 @@ async function deleteSelectedProfile() {
   renderProfileEditor();
   renderOverview();
   try {
-    const result = await emsControllerProfileDelete(name);
+    const result = await emsControllerProfileDelete(name, state.deviceId);
     if (Array.isArray(result.profiles)) state.profiles = result.profiles;
     if (state.loadedProfileName === name) state.loadedProfileName = null;
     state.profileSelectValue = "";
@@ -3352,22 +3354,25 @@ async function refreshStatus({signal = undefined, force = false} = {}) {
   let succeeded = false;
   try {
     const wantProfiles = Boolean(state.open && state.needsProfiles);
-    const controlPromise = emsControllerControl(activeSignal).catch(error => {
+    const requestDeviceId = state.deviceId;
+    const controlPromise = emsControllerControl(
+      activeSignal, requestDeviceId).catch(error => {
       if (error?.name === "AbortError") throw error;
       return null;
     });
     const profilesPromise = wantProfiles
-      ? emsControllerProfiles(activeSignal).catch(error => {
+      ? emsControllerProfiles(activeSignal, requestDeviceId).catch(error => {
         if (error?.name === "AbortError") throw error;
         return null;
       })
       : Promise.resolve(null);
     const [result, controlResult, profilesResult] = await Promise.all([
-      emsControllerStatus(activeSignal, 50),
+      emsControllerStatus(activeSignal, 50, requestDeviceId),
       controlPromise,
       profilesPromise,
     ]);
-    if (seq !== state.statusSeq || activeSignal.aborted) return false;
+    if (seq !== state.statusSeq || activeSignal.aborted ||
+        requestDeviceId !== state.deviceId) return false;
     state.status = result;
     state.online = Boolean(result.online);
     state.events = result.events || [];
@@ -3391,8 +3396,10 @@ async function refreshStatus({signal = undefined, force = false} = {}) {
        configSignature !== state.configurationSignature));
     if (needConfiguration) {
       try {
-        const config = await emsControllerConfiguration(activeSignal);
-        if (seq !== state.statusSeq || activeSignal.aborted) return false;
+        const config = await emsControllerConfiguration(
+          activeSignal, undefined, requestDeviceId);
+        if (seq !== state.statusSeq || activeSignal.aborted ||
+            requestDeviceId !== state.deviceId) return false;
         if (config.online && config.configuration) {
           state.configuration = {configuration: config.configuration};
           state.configurationSignature = configSignature;
@@ -3502,6 +3509,48 @@ export function mountUnifiedControl({detailsHost = null} = {}) {
   renderProfileEditor();
   renderPanel();
   return {overview, emsSection, profileModal, restoreModal};
+}
+
+export function setUnifiedControlDevice(deviceId) {
+  const next = deviceId ? String(deviceId) : null;
+  if (state.deviceId === next) return;
+  state.deviceId = next;
+  state.statusSeq++;
+  if (state.statusController) {
+    state.statusController.abort();
+    state.statusController = null;
+  }
+  state.statusInFlight = false;
+  state.status = null;
+  state.controlEnvelope = null;
+  state.unified = null;
+  state.events = [];
+  state.profiles = [];
+  state.profilesLoaded = false;
+  state.needsProfiles = true;
+  state.configuration = null;
+  state.configurationSignature = null;
+  state.needsConfiguration = true;
+  state.manual = null;
+  state.drafts = {};
+  state.dirty = false;
+  state.editing = false;
+  state.profileDraft = null;
+  state.profileDraftDirty = false;
+  state.loadedProfileName = null;
+  state.profilePreview = null;
+  state.profileModal = {open: false, busy: false, preview: null, error: ""};
+  state.restoreModal = {open: false, busy: false, error: ""};
+  state.profileEditorOpen = false;
+  state.panelStatusSignature = null;
+  state.reconciling = false;
+  state.loaded = false;
+  state.online = null;
+  state.error = "";
+  state.message = "";
+  state.feedback = {tone: "", text: ""};
+  if (state.elements.profileModal) state.elements.profileModal.hidden = true;
+  if (state.elements.restoreModal) state.elements.restoreModal.hidden = true;
 }
 
 export function setUnifiedControlActive(active) {

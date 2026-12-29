@@ -84,11 +84,28 @@ status_token_file = "~/.config/ari-sofar-monitor/controller-api.token"
 config_token_file = "~/.config/ari-sofar-monitor/controller-config.token"
 use_tls = false
 network_timeout_s = 4.0
+
+# Optional per-device override; devices without an override use the global endpoint.
+[ems_controller.devices.inverter_lab]
+enabled = true
+address = "127.0.0.1"
+port = 18091
+status_token_file = "~/.config/ari-sofar-monitor/controller-api-labor.token"
+config_token_file = "~/.config/ari-sofar-monitor/controller-config-labor.token"
+use_tls = false
+network_timeout_s = 4.0
 ```
+
+The Viewer selects the per-device proxy from the selected device ID passed as
+`device_id` on the `/api/v1/ems-controller/*` routes; the global endpoint
+remains the default for ARI/legacy calls without a device ID. Manual control
+uses the same per-device controller for its EMS handover guard on both ARI and
+Labor shared-snapshot devices. Each controller tunnel and owner-only token pair
+is provisioned separately; never copy controller tokens into the repository.
 
 Viewer backend routes (same-origin, existing local security middleware):
 
-* `GET /api/v1/ems-controller/status?limit=20` — proxy status + recent events,
+* `GET /api/v1/ems-controller/status?limit=20&device_id=inverter_lab` — proxy status + recent events,
   always returns explicit offline/disabled state on failure;
 * `GET /api/v1/ems-controller/control` — Phase 11 unified control payload
   (controller `/v1/control`, status token) combining execution/ownership,

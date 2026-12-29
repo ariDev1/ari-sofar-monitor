@@ -999,8 +999,9 @@ if __name__ == "__main__":
                     "overwritten.") from exc
         try:
             from ari_sofar.web.ems_controller import (
-                load_ems_controller_view_config)
-            view_config = load_ems_controller_view_config(self.config_path)
+                load_ems_controller_view_config_set)
+            view_configs = load_ems_controller_view_config_set(self.config_path)
+            view_config = view_configs.default
         except (OSError, ValueError) as exc:
             raise LifecycleError(
                 f"Invalid [ems_controller] configuration in {self.config_path}: "
@@ -1008,17 +1009,26 @@ if __name__ == "__main__":
         if require_ready:
             from ari_sofar.gateway.security import (TokenFileError,
                                                     load_owner_only_token)
-            if view_config.enabled:
+            controller_configs = [("ems_controller", view_config)]
+            controller_configs.extend(
+                (f"ems_controller.devices.{device_id}", config)
+                for device_id, config in sorted(
+                    view_configs.devices.items()))
+            for scope, controller_config in controller_configs:
+                if not controller_config.enabled:
+                    continue
                 for label, token_file in (
-                        ("status_token_file", view_config.status_token_file),
-                        ("config_token_file", view_config.config_token_file)):
+                        ("status_token_file",
+                         controller_config.status_token_file),
+                        ("config_token_file",
+                         controller_config.config_token_file)):
                     if not token_file:
                         continue
                     try:
                         load_owner_only_token(token_file)
                     except TokenFileError as exc:
                         raise LifecycleError(
-                            f"Invalid [ems_controller].{label}: {exc}. Provision "
+                            f"Invalid [{scope}].{label}: {exc}. Provision "
                             "an owner-only token file with .venv/bin/python -m "
                             "ari_sofar.lifecycle provision-token --output "
                             f"{token_file}, or copy the controller token over an "
@@ -1047,6 +1057,7 @@ if __name__ == "__main__":
             "devices": [device.id for device, _interface in configured],
             "ems_config": options.ems_config,
             "ems_controller_enabled": bool(view_config.enabled),
+            "ems_controller_devices": sorted(view_configs.devices),
             "validated": True,
         }
 

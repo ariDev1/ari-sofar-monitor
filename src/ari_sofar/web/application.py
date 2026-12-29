@@ -215,7 +215,10 @@ class MonitorRuntime:
         from ari_sofar.control.interactive import InteractiveControlManager
         self.interactive_control = InteractiveControlManager(self)
         self.supervised_regulation = SupervisedRegulationService(self)
-        self.ems_controller_proxy = EmsControllerProxy.from_config_path(config_path)
+        (
+            self.ems_controller_proxy,
+            self.ems_controller_proxies,
+        ) = EmsControllerProxy.proxies_from_config_path(config_path)
 
     def begin_shutdown(self):
         """Stop new acquisition/EMS/retention work at the first shutdown stage."""

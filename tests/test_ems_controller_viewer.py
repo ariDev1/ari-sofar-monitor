@@ -1336,3 +1336,153 @@ for (const mutation of [
     assert "ems-regulation-unconfirmed" in source
     assert "regulation_confirmed" in source
     assert "ems_optional_operation_readiness_v1" in source
+
+
+def test_viewer_per_device_ems_controller_config_and_routing(tmp_path):
+    from ari_sofar.web.ems_controller import (
+        load_ems_controller_view_config_set)
+
+    def token(name: str) -> Path:
+        path = tmp_path / name
+        path.write_text("owner-only-synthetic-token")
+        path.chmod(0o600)
+        return path
+
+    home_status = token("home-status.token")
+    home_config = token("home-config.token")
+    lab_status = token("lab-status.token")
+    lab_config = token("lab-config.token")
+    config_path = tmp_path / "monitor.toml"
+    config_path.write_text(f'''[ems_controller]
+enabled = true
+address = "127.0.0.1"
+port = 18090
+status_token_file = "{home_status}"
+config_token_file = "{home_config}"
+use_tls = false
+network_timeout_s = 4.0
+
+[ems_controller.devices.inverter_lab]
+enabled = true
+address = "127.0.0.1"
+port = 18091
+status_token_file = "{lab_status}"
+config_token_file = "{lab_config}"
+use_tls = false
+network_timeout_s = 4.0
+''')
+    configs = load_ems_controller_view_config_set(config_path)
+    assert configs.default.enabled is True
+    assert configs.default.port == 18090
+    assert configs.default.status_token_file == str(home_status)
+    assert configs.default.config_token_file == str(home_config)
+    assert set(configs.devices) == {"inverter_lab"}
+    lab = configs.devices["inverter_lab"]
+    assert lab.enabled is True
+    assert lab.port == 18091
+    assert lab.status_token_file == str(lab_status)
+    assert lab.config_token_file == str(lab_config)
+
+    bad = tmp_path / "bad-device.toml"
+    bad.write_text(config_path.read_text().replace(
+        'port = 18091', 'port = 18091\nunsupported = true'))
+    with pytest.raises(ValueError, match="unsupported field"):
+        load_ems_controller_view_config_set(bad)
+
+    class RecordingProxy:
+        def __init__(self, tag):
+            self.tag = tag
+            self.calls = []
+
+        def status_payload(self, *, events_limit=20):
+            self.calls.append(("status", events_limit))
+            return {
+                "contract": "ems_controller_viewer_v1",
+                "configured": True, "online": True,
+                "service_status": "online", "tag": self.tag,
+                "controller": {"tag": self.tag}, "events": [],
+                "error": None, "physical_write_capability": False,
+            }
+
+        def control_payload(self):
+            self.calls.append(("control",))
+            return {
+                "contract": "ems_controller_viewer_v1",
+                "configured": True, "online": True, "tag": self.tag,
+                "control": {"tag": self.tag}, "error": None,
+                "physical_write_capability": False,
+            }
+
+        def configuration_payload(self):
+            self.calls.append(("configuration",))
+            return {"contract": "ems_controller_viewer_v1",
+                    "online": True, "tag": self.tag, "configuration": {}}
+
+        def profiles_payload(self):
+            self.calls.append(("profiles",))
+            return {"contract": "ems_controller_viewer_v1",
+                    "online": True, "tag": self.tag, "profiles": []}
+
+        def execution_action(self, action, payload=None):
+            self.calls.append(("action", action, dict(payload or {})))
+            return {"request_status": "success", "action": action,
+                    "tag": self.tag}
+
+    home_proxy = RecordingProxy("ari")
+    lab_proxy = RecordingProxy("toshi")
+    runtime = type("Runtime", (), {
+        "ems_controller_proxy": home_proxy,
+        "ems_controller_proxies": {"inverter_lab": lab_proxy},
+    })()
+    app = web.Application()
+    app[RUNTIME] = runtime
+    register_ems_controller_routes(app)
+
+    import asyncio
+
+    async def scenario():
+        async with TestClient(TestServer(app)) as client:
+            response = await client.get(
+                "/api/v1/ems-controller/status?device_id=inverter_lab")
+            assert response.status == 200
+            assert (await response.json())["tag"] == "toshi"
+            response = await client.get(
+                "/api/v1/ems-controller/control?device_id=inverter_lab")
+            assert response.status == 200
+            assert (await response.json())["tag"] == "toshi"
+            response = await client.post(
+                "/api/v1/ems-controller/actions/manual-control"
+                "?device_id=inverter_lab", json={})
+            assert response.status == 200
+            assert (await response.json())["tag"] == "toshi"
+            response = await client.get(
+                "/api/v1/ems-controller/configuration?device_id=inverter_lab")
+            assert response.status == 200
+            assert (await response.json())["tag"] == "toshi"
+            response = await client.get(
+                "/api/v1/ems-controller/profiles?device_id=inverter_lab")
+            assert response.status == 200
+            assert (await response.json())["tag"] == "toshi"
+            assert lab_proxy.calls == [
+                ("status", 20), ("control",), ("action", "manual-control", {}),
+                ("configuration",), ("profiles",),
+            ]
+            assert home_proxy.calls == []
+
+            response = await client.get(
+                "/api/v1/ems-controller/status?device_id=inverter_home")
+            assert response.status == 200
+            assert (await response.json())["tag"] == "ari"
+            response = await client.get("/api/v1/ems-controller/control")
+            assert response.status == 200
+            assert (await response.json())["tag"] == "ari"
+            response = await client.post(
+                "/api/v1/ems-controller/actions/manual-control", json={})
+            assert response.status == 200
+            assert (await response.json())["tag"] == "ari"
+            assert home_proxy.calls == [
+                ("status", 20), ("control",),
+                ("action", "manual-control", {}),
+            ]
+
+    asyncio.run(scenario())
