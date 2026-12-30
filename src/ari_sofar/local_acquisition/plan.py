@@ -16,6 +16,7 @@ from ..acquisition import (BLOCKS, LOAD_MASK_BLOCK, LOAD_REGISTERS,
                             STATE_BLOCK)
 from ..ems_controller.plan import BLOCK_SPECS as EMS_BLOCK_SPECS
 from ..ems_controller.plan import MASK_SPECS as EMS_MASK_SPECS
+from ..ems_controller.plan import PARTIAL_FAULT_1_18_SPEC
 from ..scheduling import (DC_BUS_MEASUREMENT, FALLBACK_LATENCY_S,
                           LATENCY_HISTORY, LATENCY_WINDOW_S)
 
@@ -132,6 +133,18 @@ CONTROL_SPECS_ORDER = tuple(
     for spec in (EMS_BLOCK_SPECS[name] for name in CONTROL_NAMES)
 )
 
+# Dynamic extra read plan: the supported 12-word prefix is scheduled and
+# published only when the parent 0x0405/18 block is partial exactly
+# 0x0405..0x0410.  It is intentionally not part of ALL_SPECS so full-mask
+# devices never perform a duplicate read.
+PARTIAL_FAULT_BLOCK = LocalBlockSpec(
+    PARTIAL_FAULT_1_18_SPEC.name,
+    PARTIAL_FAULT_1_18_SPEC.address,
+    PARTIAL_FAULT_1_18_SPEC.count,
+    "control", "bms_protection",
+    PARTIAL_FAULT_1_18_SPEC.description)
+EXTRA_SPECS_BY_NAME = {PARTIAL_FAULT_BLOCK.name: PARTIAL_FAULT_BLOCK}
+
 # Reviewed mask gating for every non-essential gated block: (mask name, mask
 # base address).  A gated address is requested only when its fresh mask is a
 # valid four-word mask whose own self-bits are set and whose target bit is set.
@@ -149,6 +162,10 @@ for _name in CONTROL_NAMES:
     if _ems_spec.mask_name is not None:
         _mask = EMS_MASK_SPECS[_ems_spec.mask_name]
         GATED_BLOCK_MASKS[_name] = (_mask.name, _mask.address)
+_partial_fault_mask = EMS_MASK_SPECS[
+    PARTIAL_FAULT_1_18_SPEC.mask_name]
+GATED_BLOCK_MASKS[PARTIAL_FAULT_BLOCK.name] = (
+    _partial_fault_mask.name, _partial_fault_mask.address)
 PARTIAL_MASK_BLOCK_NAMES = frozenset(
     name for name in CONTROL_NAMES if EMS_BLOCK_SPECS[name].allow_partial_mask)
 
@@ -175,6 +192,7 @@ ALL_SPECS = ESSENTIAL_SPECS + (STATE_SPEC, DC_BUS_SPEC) + \
     OPTIONAL_MASK_SPECS + CONTROL_SPECS_ORDER + PCU_SPECS_ORDER
 SPEC_BY_NAME = {spec.name: spec for spec in ALL_SPECS}
 SPEC_BY_RANGE = {(spec.address, spec.count): spec for spec in ALL_SPECS}
+SPEC_ORDER = {spec.name: index for index, spec in enumerate(ALL_SPECS)}
 
 
 def default_latency_s(spec: LocalBlockSpec) -> float:

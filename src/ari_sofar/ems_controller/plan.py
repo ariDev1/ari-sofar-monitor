@@ -125,6 +125,17 @@ BLOCK_SPECS: dict[str, BlockSpec] = {
         "Inverter-held battery charge/discharge current limits 0x0644/2"),
 }
 
+# Reviewed supported prefix of the 18-word fault block when the capability
+# mask declares only 0x0405..0x0410 supported (0x0411..0x0416 absent).  This
+# is published in the shared acquisition snapshot so fault-word coverage does
+# not depend on an on-demand read (which is unavailable while local
+# acquisition is paused for a manual physical command).
+PARTIAL_FAULT_1_18_SPEC = BlockSpec(
+    "fault_words_1_18_0405", 0x0405, 12, "fault",
+    "realtime_sysinfo_mask",
+    "Supported 12-word prefix of inverter fault words 1-18 0x0405/12",
+    allow_partial_mask=True)
+
 CONFIG_BLOCKS = tuple(name for name in BLOCK_ORDER
                       if BLOCK_SPECS[name].required_for_configuration)
 SAFETY_BLOCKS = tuple(name for name in BLOCK_ORDER

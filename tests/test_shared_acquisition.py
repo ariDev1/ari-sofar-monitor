@@ -1622,3 +1622,83 @@ def test_local_owner_cycle_yields_when_manual_lease_races_after_read(
     assert snapshot["communication_outcome"] == "paused_for_ownership"
     assert len(transport.calls) == calls_before
     owner.close()
+
+
+def test_local_owner_partial_fault_mask_publishes_supported_prefix(tmp_path):
+    clock = FakeClock()
+    transport = FakeReadTransport()
+    transport.words[0x0400] = 16383
+    transport.words[0x0401] = 65473
+    transport.words[0x0402] = 1409
+    transport.words[0x0403] = 65535
+    owner, _ = _owner(
+        tmp_path, transport, clock, pcu_enabled=False,
+        max_control_blocks_per_cycle=8)
+    try:
+        owner.run_cycle()
+        clock.advance(1.0)
+        snapshot = owner.run_cycle()
+        parent = snapshot["blocks"]["fault_words_1_18"]
+        assert parent["outcome"] == "unsupported_by_mask"
+        assert parent["raw_words"] is None
+        child = snapshot["blocks"]["fault_words_1_18_0405"]
+        assert child["address"] == 0x0405
+        assert child["count"] == 12
+        assert child["outcome"] == "success"
+        assert child["fresh"] is True
+        assert child["raw_words"] == [0] * 12
+        assert not any(
+            address in range(0x0411, 0x0417)
+            for address, _count in transport.calls)
+        assert (0x0405, 12) in transport.calls
+    finally:
+        owner.close()
+
+
+def test_local_owner_prioritises_state_and_dc_bus_before_control_backlog(
+        tmp_path):
+    from ari_sofar.local_acquisition.plan import spec_for_range
+
+    clock = FakeClock()
+    transport = FakeReadTransport()
+
+    def on_read(address, quantity):
+        spec = spec_for_range(address, quantity)
+        name = spec.name if spec is not None else ""
+        if name in ("state", "dc_bus_voltage"):
+            clock.advance(0.01)
+        elif name in ("ac", "pv", "battery", "load_mask", "load_total",
+                      "load_l1", "load_l2", "load_l3"):
+            clock.advance(PHASE3A_MEASURED_LATENCY_S.get(name, 0.05))
+        else:
+            clock.advance(0.01)
+
+    transport.on_read = on_read
+    owner, _ = _owner(
+        tmp_path, transport, clock, pcu_enabled=False,
+        state_interval_s=1.0, dc_bus_interval_s=1.0,
+        mode_interval_s=5.0, battery_limits_interval_s=5.0,
+        passive_fault_bms_interval_s=5.0,
+        max_control_blocks_per_cycle=3)
+    try:
+        snapshots = []
+        for _ in range(18):
+            started = clock.now
+            snapshots.append(owner.run_cycle())
+            remaining = owner.config.poll_interval_s - (clock.now - started)
+            if remaining > 0:
+                clock.advance(remaining)
+        # Initial mask/mask-cache warmup may defer the first state/DC reads;
+        # thereafter mandatory freshness reads must not be starved by overdue
+        # control blocks.
+        for snapshot in snapshots[4:]:
+            for name in ("state", "dc_bus_voltage"):
+                block = snapshot["blocks"][name]
+                assert block["outcome"] == "success", (name, block)
+                assert block["fresh"] is True, (name, block)
+        state_spec = owner._public_block(
+            ALL_SPECS[[spec.name for spec in ALL_SPECS].index("state")],
+            clock.monotonic())
+        assert state_spec["max_age_s"] >= 3.0
+    finally:
+        owner.close()

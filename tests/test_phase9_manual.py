@@ -733,13 +733,15 @@ def test_real_owner_partial_fault_mask_on_demand_and_no_state_serial(
         assert fault.value["mask_evidence"]["unsupported_fault_words"] == [
             f"0x{address:04X}" for address in range(0x0411, 0x0417)]
         assert fault.provenance["gateway_session_id"] == "owner-session-partial"
-        # Read-only state frames do not trigger an extra on-demand serial read;
-        # the skipped 12/18 block remains explicitly incomplete (12 words only).
+        # Once the owner publishes the supported prefix in its snapshot,
+        # read-only state frames use that evidence without an on-demand read.
         before = list(calls)
         state_frame = interactive._viewer_frame(runtime, device)
         assert calls == before
         state_fault = state_frame.measurements["fault_indicators"]
-        assert state_fault.value["read_word_count"] < 24
+        assert state_fault.value["read_word_count"] == 24
+        # Mask-declared absent words remain an explicit mask/semantics caveat;
+        # the supported words are complete and available to physical preflight.
         assert state_fault.value["coverage_complete"] is False
         assert state_fault.value["mask_evidence"][
             "supported_fault_words"] == 24
@@ -1339,3 +1341,88 @@ def test_labor_manual_apply_blocked_before_local_handover_until_controller_relea
             assert not gateway.writes
 
     asyncio.run(run())
+
+
+def test_published_partial_fault_snapshot_serves_viewer_while_paused(
+        tmp_path, monkeypatch):
+    from ari_sofar.local_acquisition.ownership import MANUAL_CONTROL
+    from ari_sofar.web import snapshot_views
+    from test_shared_acquisition import FakeReadTransport
+
+    clock = FakeClock(datetime.now(timezone.utc) - timedelta(seconds=2))
+    transport = FakeReadTransport()
+    transport.diagnostics = lambda: {
+        "last_gateway_session_id": "owner-session-partial"}
+    transport.words[0x0400] = 16383
+    transport.words[0x0401] = 65473
+    transport.words[0x0402] = 1409
+    transport.words[0x0403] = 65535
+    (tmp_path / "owner").mkdir()
+    owner, _ = _owner(tmp_path / "owner", transport, clock, pcu_enabled=False)
+    calls = []
+    box = {}
+
+    class Client:
+        def fetch_snapshot(self):
+            return box["snapshot"]
+
+        def request_read(self, address, quantity, **_kwargs):
+            calls.append((address, quantity))
+            return {
+                "request_status": "failure",
+                "error_category": "ownership_paused",
+                "error": "local acquisition yielded to manual ownership",
+                "raw_words": None,
+                "source": "local_acquisition",
+            }
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(snapshot_views, "snapshot_client_for_device",
+                        lambda _: Client())
+    cat = load_catalogue(ROOT / "registers/sofar_hyd_g3_v06.toml")
+    device = NS(id="inverter_home", name="ARI", transport="shared_snapshot",
+                model="HYD 10KTL-3PH", firmware="V120005", catalogue=cat.id)
+    runtime = NS(catalogues={device.id: cat}, queries=None)
+    try:
+        owner.run_cycle()
+        clock.advance(1.0)
+        owner.run_cycle()
+        owner.ownership.acquire(
+            MANUAL_CONTROL, "operator", ttl_s=30.0,
+            reason="synthetic manual control")
+        clock.advance(1.0)
+        paused = owner.run_cycle()
+        assert paused["paused_for_ownership"] is True
+        assert paused["blocks"]["fault_words_1_18"]["outcome"] == (
+            "unsupported_by_mask")
+        child = paused["blocks"]["fault_words_1_18_0405"]
+        assert child["outcome"] == "success"
+        assert child["fresh"] is True
+        box["snapshot"] = paused
+        for partial in (False, True):
+            frame = interactive._viewer_frame(
+                runtime, device, partial=partial)
+            assert calls == []
+            fault = frame.measurements["fault_indicators"]
+            assert fault.quality == "valid"
+            assert fault.value["read_word_count"] == 24
+            assert fault.value["coverage_complete"] is False
+            assert fault.value["source_blocks"] == [
+                "fault_words_19_30", "fault_words_1_18_0405"]
+            assert fault.value["mask_evidence"][
+                "supported_fault_words"] == 24
+        # Absent partial evidence remains explicitly incomplete/fail-closed.
+        missing = dict(paused)
+        missing["blocks"] = dict(paused["blocks"])
+        missing["blocks"].pop("fault_words_1_18_0405")
+        box["snapshot"] = missing
+        frame_missing = interactive._viewer_frame(
+            runtime, device, partial=True)
+        missing_fault = frame_missing.measurements["fault_indicators"]
+        assert missing_fault.value["read_word_count"] < 24
+        assert missing_fault.value["coverage_complete"] is False
+        assert calls == [(0x0405, 12)]
+    finally:
+        owner.close()

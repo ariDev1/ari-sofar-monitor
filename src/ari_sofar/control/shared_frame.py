@@ -5,7 +5,10 @@ from datetime import datetime, timezone
 from ..ems.adapter import ProductionMeasurementAdapter
 from ..ems.models import iso_now, parse_timestamp
 from ..ems_controller.config import SnapshotSourceConfig
-from ..ems_controller.plan import BLOCK_SPECS, MASK_SPECS, mask_self_bits_set, supported_runs
+from ..ems_controller.plan import (
+    BLOCK_SPECS, MASK_SPECS, PARTIAL_FAULT_1_18_SPEC,
+    mask_self_bits_set, supported_runs,
+)
 from ..ems_controller.snapshot_client import SnapshotReadClient
 from ..ems_controller.timestamp_integrity import check_evidence_timestamps
 from ..faults import decode_fault_words
@@ -135,6 +138,21 @@ class OwnerFrame(ProductionMeasurementAdapter):
                     b["raw_words"], spec.address):
                 masks[key] = b["raw_words"]
                 self.records[key] = _record(b, b["raw_words"], b["raw_words"])
+        partial_fault_present = False
+        partial_spec = PARTIAL_FAULT_1_18_SPEC
+        partial_block = blocks.get(partial_spec.name, {})
+        partial_mask = masks.get(partial_spec.mask_name)
+        if isinstance(partial_block, Mapping) and partial_mask and \
+                partial_block.get("address") == partial_spec.address and \
+                partial_block.get("count") == partial_spec.count and \
+                supported_runs(
+                    partial_spec, partial_mask,
+                    MASK_SPECS[partial_spec.mask_name].address) == (
+                        (partial_spec.address, partial_spec.count),) and \
+                self._valid(partial_block, partial_spec, now, generated, 15):
+            self._add(partial_spec.name, partial_block,
+                      partial_block["raw_words"])
+            partial_fault_present = True
         for key in ("energy_storage_mode", "passive_schedule", "passive_timeout_action",
                     "battery_current_limits", "bms_realtime", "bms_alarms", "bms_version",
                     "fault_words_19_30", "fault_words_1_18"):
@@ -148,7 +166,8 @@ class OwnerFrame(ProductionMeasurementAdapter):
                 if not self._valid(block, spec, now, generated, 360 if key == "bms_version" else 15):
                     continue
                 words = block["raw_words"]
-            elif (partial and key == "fault_words_1_18" and runs == ((0x0405, 12),)
+            elif (partial and key == "fault_words_1_18" and
+                  not partial_fault_present and runs == ((0x0405, 12),)
                   and block.get("outcome") == "unsupported_by_mask"
                   and reader._partial_supported(block, 0x0405, 12)):
                 response = reader.read(0x0405, 12)

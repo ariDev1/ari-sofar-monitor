@@ -39,10 +39,11 @@ from .recorder import (
 from .ram_first import RamFirstRuntime
 from .plan import (
     ALL_SPECS, DC_BUS_SPEC, ESSENTIAL_NAMES, ESSENTIAL_SPECS,
-    GATED_BLOCK_MASKS, LOAD_REGISTER_NAMES, MASK_NAMES, MASK_SPECS_ORDER,
-    OPTIONAL_MASK_SPECS, PARTIAL_MASK_BLOCK_NAMES, CONTROL_SPECS_ORDER,
+    EXTRA_SPECS_BY_NAME, GATED_BLOCK_MASKS, LOAD_REGISTER_NAMES, MASK_NAMES,
+    MASK_SPECS_ORDER, OPTIONAL_MASK_SPECS, PARTIAL_FAULT_BLOCK,
+    PARTIAL_MASK_BLOCK_NAMES, CONTROL_SPECS_ORDER,
     PCU_POPULATION_SPEC, PCU_IDENTITY_SPEC, PCU_SPECS_ORDER, SPEC_BY_NAME,
-    STATE_SPEC, LocalBlockSpec, TimingEstimator, spec_for_range,
+    SPEC_ORDER, STATE_SPEC, LocalBlockSpec, TimingEstimator, spec_for_range,
 )
 from .pcu_investigation import (
     PcuInvestigationError, PcuInvestigationTransaction, decode_pcu_identity,
@@ -790,6 +791,33 @@ class LocalAcquisitionOwner:
             "supported_addresses": supported,
             "unsupported_addresses": unsupported,
         }
+
+    def _partial_fault_block_spec(
+            self, now_mono: float, *,
+            blocks: Mapping[str, Mapping[str, Any]] | None = None,
+            invalidated: frozenset[str] | set[str] | None = None
+    ) -> LocalBlockSpec | None:
+        """Return the reviewed 12-word partial fault read when supported.
+
+        Only the exact 0x0405..0x0410 supported prefix of 0x0405/18 is
+        scheduled.  All other partial/missing mask patterns retain the
+        existing fail-closed unsupported/on-demand behavior.
+        """
+        parent = SPEC_BY_NAME["fault_words_1_18"]
+        gate = self._evaluate_block_gate(
+            parent, now_mono, blocks=blocks, invalidated=invalidated)
+        if not (gate.get("gated") and not gate.get("allowed") and
+                gate.get("skip_outcome") == "unsupported_by_mask"):
+            return None
+        expected = list(range(0x0405, 0x0411))
+        if list(gate.get("supported_addresses") or []) != expected:
+            return None
+        child_gate = self._evaluate_block_gate(
+            PARTIAL_FAULT_BLOCK, now_mono, blocks=blocks,
+            invalidated=invalidated)
+        if not (child_gate.get("gated") and child_gate.get("allowed")):
+            return None
+        return PARTIAL_FAULT_BLOCK
 
     def _record_skip_result(self, spec: LocalBlockSpec, outcome: str,
                             detail: str, sequence: int, now_mono: float,
@@ -2150,9 +2178,14 @@ class LocalAcquisitionOwner:
     def _compose_snapshot_from_state(
             self, state: _PublishedSnapshotState) -> dict[str, Any]:
         now_mono = self.clock()
-        specs = (ALL_SPECS if self.config.pcu_enabled else
-                 tuple(spec for spec in ALL_SPECS
-                       if spec.interval_group != "pcu"))
+        specs = list(ALL_SPECS if self.config.pcu_enabled else
+                     tuple(spec for spec in ALL_SPECS
+                           if spec.interval_group != "pcu"))
+        spec_names = {spec.name for spec in specs}
+        for name, extra in EXTRA_SPECS_BY_NAME.items():
+            if name in state.blocks and name not in spec_names:
+                specs.append(extra)
+                spec_names.add(name)
         blocks = {
             spec.name: self._public_block(spec, now_mono, state=state)
             for spec in specs
@@ -2542,8 +2575,14 @@ class LocalAcquisitionOwner:
             now = self.clock()
             candidates: list[tuple[float, int, int, LocalBlockSpec | None]] = []
             if not yielded:
-                for spec in (STATE_SPEC, DC_BUS_SPEC) + OPTIONAL_MASK_SPECS + \
-                        CONTROL_SPECS_ORDER:
+                partial_fault = self._partial_fault_block_spec(now)
+                control_specs = CONTROL_SPECS_ORDER + (
+                    (partial_fault,) if partial_fault is not None else ())
+                mandatory_fresh = {
+                    STATE_SPEC.name, DC_BUS_SPEC.name,
+                    PARTIAL_FAULT_BLOCK.name}
+                for spec in ((STATE_SPEC, DC_BUS_SPEC) + OPTIONAL_MASK_SPECS +
+                             control_specs):
                     last = self._last_attempt_mono.get(spec.name)
                     interval = self._interval_for(spec)
                     due_at = (last + interval) if last is not None else 0.0
@@ -2553,9 +2592,17 @@ class LocalAcquisitionOwner:
                         # again after communication recovery.
                         due_at = -1.0
                     if now >= due_at:
+                        if spec.name in MASK_NAMES:
+                            priority = 0
+                        elif spec.name in mandatory_fresh:
+                            # State/DC-bus/partial-fault evidence must never be
+                            # starved by overdue control blocks.
+                            priority = 1
+                        else:
+                            priority = 2
                         candidates.append((
-                            due_at, 0 if spec.name in MASK_NAMES else 1,
-                            ALL_SPECS.index(spec), spec))
+                            due_at, priority,
+                            SPEC_ORDER.get(spec.name, len(ALL_SPECS)), spec))
                 if self.config.pcu_enabled:
                     pcu_attempts = [self._last_attempt_mono[spec.name]
                                     for spec in PCU_SPECS_ORDER
