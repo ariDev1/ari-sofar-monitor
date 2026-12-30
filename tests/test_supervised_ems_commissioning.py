@@ -2158,6 +2158,36 @@ def test_supervised_frontend_javascript_module_loading_and_mode_contract():
     assert "Omarchy shadow" not in index_html
 
 
+def test_supervised_operating_mode_scope_allows_optional_mode_4(tmp_path):
+    now = datetime(2026, 12, 30, tzinfo=timezone.utc)
+    base_scopes = list(_supervised_authorization_payload()["scopes"])
+
+    def config_with_mode_values(name: str, values: list[int]) -> Path:
+        _write_supervised_config(tmp_path / name)
+        auth_path = tmp_path / name / "supervised-authorization.json"
+        payload = json.loads(auth_path.read_text())
+        payload["scopes"] = [
+            dict(base_scopes[0], allowed_values=values), *base_scopes[1:]]
+        auth_path.write_text(json.dumps(payload))
+        auth_path.chmod(0o600)
+        return load_controller_config(tmp_path / name / "controller.toml")
+
+    for name, values, expected in (
+            ("mode-0-3", [0, 3], [0, 3]),
+            ("mode-0-3-4", [0, 3, 4], [0, 3, 4])):
+        auth = load_execution_authorization(
+            config_with_mode_values(name, values), now=now)
+        assert auth["scopes"][0]["kind"] == "operating_mode"
+        assert auth["scopes"][0]["allowed_values"] == expected
+
+    for index, values in enumerate((
+            [0, 4], [3, 4], [0, 3, 4, 5], [0, 3, True], "not-a-list")):
+        config = config_with_mode_values(f"invalid-{index}", values)
+        with pytest.raises(AutonomousAuthorizationError) as exc_info:
+            load_execution_authorization(config, now=now)
+        assert exc_info.value.category == "authorization_scope_mismatch"
+
+
 def test_supervised_feed_in_limit_scope_parses_and_validates(tmp_path):
     now = datetime(2026, 12, 30, tzinfo=timezone.utc)
     base_scopes = _supervised_authorization_payload()["scopes"]

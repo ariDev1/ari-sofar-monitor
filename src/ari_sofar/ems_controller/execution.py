@@ -682,17 +682,22 @@ def load_autonomous_authorization(config: EmsControllerConfig, *,
                     category="authorization_scope_mismatch")
             seen_scope_kinds.add(kind)
         if kind == "operating_mode":
+            values = scope.get("allowed_values")
             if (scope.get("register_address") != 0x1110 or
                     scope.get("width") != 1 or
                     scope.get("function_code") != 16 or
-                    sorted(scope.get("allowed_values") or []) != [0, 3]):
+                    not isinstance(values, (list, tuple)) or
+                    any(isinstance(value, bool) or not isinstance(value, int)
+                        for value in values) or
+                    sorted(values) not in ([0, 3], [0, 3, 4])):
                 raise AutonomousAuthorizationError(
-                    "operating_mode scope must be exact 0x1110/1 FC16 {0,3}",
+                    "operating_mode scope must be exact 0x1110/1 FC16 "
+                    "{0,3} or {0,3,4}",
                     category="authorization_scope_mismatch")
             normalized_scopes.append({
                 "kind": "operating_mode", "register_address": 0x1110,
                 "width": 1, "function_code": 16,
-                "allowed_values": [0, 3],
+                "allowed_values": sorted(values),
             })
         elif kind == "passive_schedule":
             bounds = scope.get("bounds")
@@ -995,16 +1000,23 @@ def load_supervised_commissioning_authorization(
                     category="authorization_scope_mismatch")
             seen_scope_kinds.add(kind)
         if kind == "operating_mode":
+            values = scope.get("allowed_values")
             if (scope.get("register_address") != 0x1110 or
                     scope.get("width") != 1 or
                     scope.get("function_code") != 16 or
-                    sorted(scope.get("allowed_values") or []) != [0, 3]):
+                    not isinstance(values, (list, tuple)) or
+                    any(isinstance(value, bool) or not isinstance(value, int)
+                        for value in values) or
+                    sorted(values) not in ([0, 3], [0, 3, 4])):
                 raise AutonomousAuthorizationError(
-                    "operating_mode scope must be exact 0x1110/1 FC16 {0,3}",
+                    "operating_mode scope must be exact 0x1110/1 FC16 "
+                    "{0,3} or {0,3,4}",
                     category="authorization_scope_mismatch")
             normalized_scopes.append({
                 "kind": "operating_mode", "register_address": 0x1110,
-                "width": 1, "function_code": 16, "allowed_values": [0, 3]})
+                "width": 1, "function_code": 16,
+                "allowed_values": sorted(values),
+            })
         elif kind == "passive_schedule":
             bounds = scope.get("bounds")
             if (scope.get("register_address") != 0x1187 or

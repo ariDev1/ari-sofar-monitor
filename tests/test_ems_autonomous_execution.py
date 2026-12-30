@@ -1332,6 +1332,39 @@ def test_authorization_rejects_unknown_scope_shape_and_duplicates(tmp_path):
         assert exc_info.value.category == category, name
 
 
+def test_operating_mode_scope_allows_optional_mode_4(tmp_path):
+    now = datetime(2026, 12, 30, tzinfo=timezone.utc)
+    base_scopes = list(_authorization_payload()["scopes"])
+
+    def config_with_mode_values(name: str, values: list[int]):
+        scopes = [dict(base_scopes[0], allowed_values=values)] + \
+            list(base_scopes[1:])
+        return load_controller_config(_write_auth_with_scopes(
+            tmp_path / name, scopes))
+
+    for name, values, expected in (
+            ("mode-0-3", [0, 3], [0, 3]),
+            ("mode-0-3-4", [0, 3, 4], [0, 3, 4]),
+            ("mode-unsorted", [4, 3, 0], [0, 3, 4])):
+        auth = load_autonomous_authorization(
+            config_with_mode_values(name, values), now=now)
+        mode_scope = auth["scopes"][0]
+        assert mode_scope["kind"] == "operating_mode"
+        assert mode_scope["allowed_values"] == expected
+        assert _scope_words_valid(mode_scope, [3]) is True
+        assert _scope_words_valid(mode_scope, [4]) is \
+            (4 in expected)
+        assert _scope_words_valid(mode_scope, [5]) is False
+
+    for index, values in enumerate((
+            [0, 4], [3, 4], [0, 3, 4, 5], [0, 3, 4, 0], [0],
+            [0, 3, True], "not-a-list")):
+        config = config_with_mode_values(f"invalid-{index}", values)
+        with pytest.raises(AutonomousAuthorizationError) as exc_info:
+            load_autonomous_authorization(config, now=now)
+        assert exc_info.value.category == "authorization_scope_mismatch"
+
+
 def test_scope_words_valid_feed_in_limit_bounds_and_existing_scopes():
     scope = _feed_in_limit_scope()
     for words in ([0, 0], [0, 5], [1, 0], [1, 1], [1, 5]):

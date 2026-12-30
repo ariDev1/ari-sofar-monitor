@@ -86,7 +86,8 @@ def test_autonomous_credential_config_is_narrow_and_distinct(tmp_path):
     config = load_gateway_config(config_path)
     assert config.command is not None
     assert Path(config.command.autonomous_token_file) == auto_token
-    assert config.command.autonomous_rule_for(0x1110, 1).allowed_values == (0, 3)
+    assert config.command.autonomous_rule_for(0x1110, 1).allowed_values == (
+        0, 3, 4)
     schedule = config.command.autonomous_rule_for(0x1187, 6)
     assert schedule is not None
     assert schedule.schedule_bounds_dict == {
@@ -267,13 +268,17 @@ def test_autonomous_credential_scope_rejections_and_ownership_binding(tmp_path):
         assert status == 403 and envelope["error_category"] == "register_not_allowed"
         assert _fc16_requests(serial) == []
 
-        # Autonomous mode 4 is rejected even though the manual rule allows it.
+        # Autonomous mode 4 is allowed when the manual rule permits it.
         status, envelope = _http(
             port, "POST", WRITE_ENDPOINT, token=auto_token,
             body=_write_body(request_id="auto-mode-4", nonce="auto-mode-4-n",
                              words=[4], ownership=auto_lease))
+        assert status == 200 and envelope["readback_raw_words"] == [4]
+        status, envelope = _http(
+            port, "POST", WRITE_ENDPOINT, token=auto_token,
+            body=_write_body(request_id="auto-mode-5", nonce="auto-mode-5-n",
+                             words=[5], ownership=auto_lease))
         assert status == 403 and envelope["error_category"] == "value_not_allowed"
-        assert _fc16_requests(serial) == []
 
         status, envelope = _http(
             port, "POST", WRITE_ENDPOINT, token=auto_token,
@@ -468,7 +473,7 @@ def test_autonomous_credential_scope_rejections_and_ownership_binding(tmp_path):
         auto_rules = autonomous.get("rules") or []
         assert [(rule["register_address"], rule["width"],
                  rule["allowed_values"]) for rule in auto_rules] == [
-            (0x1110, 1, [0, 3]), (0x1187, 6, []), (0x1023, 2, []),
+            (0x1110, 1, [0, 3, 4]), (0x1187, 6, []), (0x1023, 2, []),
             (0x1105, 5, []), (0x1130, 4, [])]
         manual_mode_rule = next(
             rule for rule in envelope["command"]["rules"]

@@ -388,7 +388,10 @@ class GatewayCommandConfig:
                 return None
             if not {0, 3}.issubset(set(base.allowed_values)):
                 return None
-            return GatewayCommandRule(0x1110, 1, 16, allowed_values=(0, 3))
+            allowed_values = (
+                (0, 3, 4) if 4 in base.allowed_values else (0, 3))
+            return GatewayCommandRule(
+                0x1110, 1, 16, allowed_values=allowed_values)
         if register_address == 0x1187 and width == 6:
             base = self.rule_for(0x1187, 6)
             if base is None or base.function_code != 16 or \
