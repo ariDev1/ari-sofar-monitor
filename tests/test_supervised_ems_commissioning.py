@@ -24,6 +24,7 @@ from ari_sofar.ems_controller.config import (
 )
 from ari_sofar.ems_controller.controller import ShadowController
 from ari_sofar.ems_controller.execution import (
+    AutonomousAuthorizationError,
     PERMANENT_UNATTENDED_COMMISSIONING_GATES,
     PERMANENT_UNATTENDED_REQUIREMENTS_REMAINING,
     STATE_ACTIVE, STATE_COMMUNICATION_LOST, STATE_FAULT,
@@ -2155,3 +2156,80 @@ def test_supervised_frontend_javascript_module_loading_and_mode_contract():
     assert "ems-controller-title" in index_html
     assert "ems-controller-subtitle" in index_html
     assert "Omarchy shadow" not in index_html
+
+
+def test_supervised_feed_in_limit_scope_parses_and_validates(tmp_path):
+    now = datetime(2026, 12, 30, tzinfo=timezone.utc)
+    base_scopes = _supervised_authorization_payload()["scopes"]
+    feed_scope = {
+        "kind": "feed_in_limit",
+        "register_address": 0x1023,
+        "width": 2,
+        "function_code": 16,
+        "bounds": {
+            "feed_in_limitation_mode": [0, 1],
+            "feed_in_power_limit_w": [0, 500],
+        },
+    }
+
+    def config_with_scopes(path: Path, scopes: list[dict]) -> Path:
+        _write_supervised_config(path)
+        auth_path = path / "supervised-authorization.json"
+        payload = json.loads(auth_path.read_text())
+        payload["scopes"] = scopes
+        auth_path.write_text(json.dumps(payload))
+        auth_path.chmod(0o600)
+        return load_controller_config(path / "controller.toml")
+
+    base_config = config_with_scopes(tmp_path / "base", list(base_scopes))
+    base_auth = load_execution_authorization(base_config, now=now)
+    assert [scope["kind"] for scope in base_auth["scopes"]] == [
+        "operating_mode", "passive_schedule"]
+    assert base_auth["scopes"] == base_scopes
+
+    extended_config = config_with_scopes(
+        tmp_path / "extended", list(base_scopes) + [feed_scope])
+    extended_auth = load_execution_authorization(extended_config, now=now)
+    assert [scope["kind"] for scope in extended_auth["scopes"]] == [
+        "operating_mode", "passive_schedule", "feed_in_limit"]
+    assert extended_auth["scopes"][2] == feed_scope
+
+    invalid_bounds = [
+        {"feed_in_limitation_mode": [0, 2],
+         "feed_in_power_limit_w": [0, 500]},
+        {"feed_in_limitation_mode": [0, 3],
+         "feed_in_power_limit_w": [0, 500]},
+        {"feed_in_limitation_mode": [0, 1],
+         "feed_in_power_limit_w": [-100, 500]},
+        {"feed_in_limitation_mode": [0, 1],
+         "feed_in_power_limit_w": [0, 600]},
+        {"feed_in_limitation_mode": [0, 1],
+         "feed_in_power_limit_w": [0, 150]},
+        {"feed_in_limitation_mode": [0, 1]},
+        {"feed_in_limitation_mode": [0, 1],
+         "feed_in_power_limit_w": [0, 500], "extra": [0, 1]},
+        None,
+    ]
+    for index, bounds in enumerate(invalid_bounds):
+        scope = dict(feed_scope, bounds=bounds)
+        config = config_with_scopes(
+            tmp_path / f"bounds-{index}",
+            list(base_scopes) + [scope])
+        with pytest.raises(AutonomousAuthorizationError) as exc_info:
+            load_execution_authorization(config, now=now)
+        assert exc_info.value.category == "authorization_scope_mismatch"
+
+    invalid_shapes = [
+        ("one", [base_scopes[0]], "authorization_invalid"),
+        ("missing-schedule", [base_scopes[0], feed_scope],
+         "authorization_invalid"),
+        ("duplicate", list(base_scopes) + [base_scopes[1]],
+         "authorization_scope_mismatch"),
+        ("unknown", list(base_scopes) + [{"kind": "unknown_scope"}],
+         "authorization_scope_mismatch"),
+    ]
+    for name, scopes, category in invalid_shapes:
+        config = config_with_scopes(tmp_path / name, scopes)
+        with pytest.raises(AutonomousAuthorizationError) as exc_info:
+            load_execution_authorization(config, now=now)
+        assert exc_info.value.category == category, name

@@ -29,9 +29,10 @@ from ari_sofar.ems_controller.execution import (
     STATE_ACTIVE, STATE_COMMUNICATION_LOST, STATE_FAULT,
     STATE_MANUAL_OWNERSHIP, STATE_MONITORING, STATE_PAUSED,
     STATE_RECOVERING, STATE_RECOVERY_REQUIRED,
-    AutonomousAuthorizationError, AutonomousGatewayWriteClient,
+    AutonomousAuthorizationError, AutonomousExecutionManager,
+    AutonomousGatewayWriteClient,
     bms_safety_blockers, decode_schedule, encode_schedule,
-    load_autonomous_authorization,
+    load_autonomous_authorization, _scope_words_valid,
 )
 from ari_sofar.gateway.security import load_owner_only_token
 from ari_sofar.local_acquisition.client import SnapshotClientError
@@ -205,6 +206,30 @@ def _authorization_payload(*, gates: dict | None = None,
         "commissioning_gate": gate_values,
         "max_commands": 32,
     }
+
+
+def _feed_in_limit_scope(*, bounds: dict | None = None) -> dict:
+    return {
+        "kind": "feed_in_limit",
+        "register_address": 0x1023,
+        "width": 2,
+        "function_code": 16,
+        "bounds": (
+            {"feed_in_limitation_mode": [0, 1],
+             "feed_in_power_limit_w": [0, 500]}
+            if bounds is None else bounds
+        ),
+    }
+
+
+def _write_auth_with_scopes(tmp_path: Path, scopes: list[dict]) -> Path:
+    _write_controller_config(tmp_path)
+    auth_path = tmp_path / "autonomous-authorization.json"
+    payload = json.loads(auth_path.read_text())
+    payload["scopes"] = scopes
+    auth_path.write_text(json.dumps(payload))
+    auth_path.chmod(0o600)
+    return tmp_path / "controller.toml"
 
 
 def _write_controller_config(tmp_path: Path, *, gates: dict | None = None,
@@ -1145,3 +1170,178 @@ def test_manual_control_action_availability_reflects_preconditions(tmp_path):
         assert ownership.holder is None
     finally:
         controller.close()
+
+
+def test_feed_in_limit_scope_parses_and_two_scope_grants_remain_unchanged(
+        tmp_path):
+    now = datetime(2026, 12, 30, tzinfo=timezone.utc)
+    base_scopes = _authorization_payload()["scopes"]
+    base_config = load_controller_config(
+        _write_auth_with_scopes(tmp_path / "base", list(base_scopes)))
+    base_auth = load_autonomous_authorization(base_config, now=now)
+    assert base_auth["scopes"] == base_scopes
+    assert [scope["kind"] for scope in base_auth["scopes"]] == [
+        "operating_mode", "passive_schedule"]
+
+    extended_scopes = list(base_scopes) + [_feed_in_limit_scope()]
+    extended_config = load_controller_config(
+        _write_auth_with_scopes(tmp_path / "extended", extended_scopes))
+    extended_auth = load_autonomous_authorization(extended_config, now=now)
+    assert [scope["kind"] for scope in extended_auth["scopes"]] == [
+        "operating_mode", "passive_schedule", "feed_in_limit"]
+    assert extended_auth["scopes"][2] == {
+        "kind": "feed_in_limit",
+        "register_address": 0x1023,
+        "width": 2,
+        "function_code": 16,
+        "bounds": {
+            "feed_in_limitation_mode": [0, 1],
+            "feed_in_power_limit_w": [0, 500],
+        },
+    }
+    manager = object.__new__(AutonomousExecutionManager)
+    assert manager._authorization_scope(
+        extended_auth, 0x1023) == extended_auth["scopes"][2]
+
+
+@pytest.mark.parametrize("bounds", [
+    {"feed_in_limitation_mode": [0, 2],
+     "feed_in_power_limit_w": [0, 500]},
+    {"feed_in_limitation_mode": [0, 3],
+     "feed_in_power_limit_w": [0, 500]},
+    {"feed_in_limitation_mode": [2, 3],
+     "feed_in_power_limit_w": [0, 500]},
+    {"feed_in_limitation_mode": [0, 1],
+     "feed_in_power_limit_w": [-100, 500]},
+    {"feed_in_limitation_mode": [0, 1],
+     "feed_in_power_limit_w": [0, 600]},
+    {"feed_in_limitation_mode": [0, 1],
+     "feed_in_power_limit_w": [0, 150]},
+    {"feed_in_limitation_mode": [0, 1],
+     "feed_in_power_limit_w": [50, 500]},
+    {"feed_in_limitation_mode": [0, 1]},
+    {"feed_in_limitation_mode": [0, 1],
+     "feed_in_power_limit_w": [0, 500], "extra": [0, 1]},
+    {"feed_in_limitation_mode": [0, 1],
+     "feed_in_power_limit_w": [0, 500.0]},
+    {"feed_in_limitation_mode": [0, 1],
+     "feed_in_power_limit_w": [False, 500]},
+    {"feed_in_limitation_mode": [0, 1],
+     "feed_in_power_limit_w": [0]},
+    None,
+    "not-a-mapping",
+])
+def test_feed_in_limit_scope_rejects_invalid_bounds(tmp_path, bounds):
+    scope = _feed_in_limit_scope()
+    scope["bounds"] = bounds
+    config = load_controller_config(_write_auth_with_scopes(
+        tmp_path, list(_authorization_payload()["scopes"]) + [scope]))
+    with pytest.raises(AutonomousAuthorizationError) as exc_info:
+        load_autonomous_authorization(
+            config, now=datetime(2026, 12, 30, tzinfo=timezone.utc))
+    assert exc_info.value.category == "authorization_scope_mismatch"
+
+
+@pytest.mark.parametrize("override", [
+    {"register_address": 0x1024},
+    {"width": 1},
+    {"function_code": 6},
+])
+def test_feed_in_limit_scope_rejects_wrong_register_shape(
+        tmp_path, override):
+    scope = _feed_in_limit_scope()
+    scope.update(override)
+    config = load_controller_config(_write_auth_with_scopes(
+        tmp_path, list(_authorization_payload()["scopes"]) + [scope]))
+    with pytest.raises(AutonomousAuthorizationError) as exc_info:
+        load_autonomous_authorization(
+            config, now=datetime(2026, 12, 30, tzinfo=timezone.utc))
+    assert exc_info.value.category == "authorization_scope_mismatch"
+
+
+def test_authorization_rejects_unknown_scope_shape_and_duplicates(tmp_path):
+    base = _authorization_payload()["scopes"]
+    mode, schedule = base
+    unknown = {"kind": "unknown_scope", "register_address": 0x1023,
+               "width": 2, "function_code": 16}
+    cases = [
+        ("empty", [], "authorization_invalid"),
+        ("one", [mode], "authorization_invalid"),
+        ("four", base + [_feed_in_limit_scope(), _feed_in_limit_scope()],
+         "authorization_invalid"),
+        ("missing-schedule", [mode, _feed_in_limit_scope()],
+         "authorization_invalid"),
+        ("unknown-2", [mode, unknown], "authorization_scope_mismatch"),
+        ("unknown-3", base + [unknown],
+         "authorization_scope_mismatch"),
+        ("duplicate-mode", [mode, mode],
+         "authorization_scope_mismatch"),
+        ("duplicate-schedule-3", base + [schedule],
+         "authorization_scope_mismatch"),
+        ("duplicate-feed-3", [mode, _feed_in_limit_scope(),
+                              _feed_in_limit_scope()],
+         "authorization_scope_mismatch"),
+    ]
+    for name, scopes, category in cases:
+        config = load_controller_config(
+            _write_auth_with_scopes(tmp_path / name, scopes))
+        with pytest.raises(AutonomousAuthorizationError) as exc_info:
+            load_autonomous_authorization(
+                config, now=datetime(2026, 12, 30, tzinfo=timezone.utc))
+        assert exc_info.value.category == category, name
+
+
+def test_scope_words_valid_feed_in_limit_bounds_and_existing_scopes():
+    scope = _feed_in_limit_scope()
+    for words in ([0, 0], [0, 5], [1, 0], [1, 1], [1, 5]):
+        assert _scope_words_valid(scope, words) is True, words
+    for words in ([2, 0], [3, 0], [1, -100], [1, 150], [1, 600],
+                  [1, 6], [0, 65535], [0], [0, 0, 0], [True, 0]):
+        assert _scope_words_valid(scope, words) is False, words
+    narrow = _feed_in_limit_scope(bounds={
+        "feed_in_limitation_mode": [0, 1],
+        "feed_in_power_limit_w": [0, 100],
+    })
+    assert _scope_words_valid(narrow, [1, 1]) is True
+    assert _scope_words_valid(narrow, [1, 2]) is False
+    mode_scope, schedule_scope = _authorization_payload()["scopes"]
+    assert _scope_words_valid(mode_scope, [3]) is True
+    assert _scope_words_valid(mode_scope, [4]) is False
+    schedule_words = encode_schedule(
+        {"gdes_w": 0, "blo_w": 100, "bup_w": 400})
+    assert _scope_words_valid(schedule_scope, schedule_words) is True
+    assert _scope_words_valid(schedule_scope, [0, 0, 0, 500, 0, 400]) is False
+
+
+def test_write_words_feed_in_limit_mapping_and_scope_checks(tmp_path):
+    now = datetime(2026, 12, 30, tzinfo=timezone.utc)
+    base_scopes = list(_authorization_payload()["scopes"])
+    base_config = load_controller_config(
+        _write_auth_with_scopes(tmp_path / "base", base_scopes))
+    base_auth = load_autonomous_authorization(base_config, now=now)
+    base_writer = AutonomousGatewayWriteClient(base_config, base_auth)
+    assert base_writer.write_words(
+        0x1023, [1, 1])["error_category"] == "scope_not_allowed"
+    assert base_writer.write_words(
+        0x1105, [0, 0, 0, 0, 0])["error_category"] == "scope_not_allowed"
+    assert base_writer.write_words(
+        0x1110, [3])["error_category"] == "command_ownership_required"
+    assert base_writer.write_words(
+        0x1187, encode_schedule(
+            {"gdes_w": 0, "blo_w": 100, "bup_w": 400})
+    )["error_category"] == "command_ownership_required"
+
+    extended_config = load_controller_config(_write_auth_with_scopes(
+        tmp_path / "extended",
+        base_scopes + [_feed_in_limit_scope()]))
+    extended_auth = load_autonomous_authorization(extended_config, now=now)
+    extended_writer = AutonomousGatewayWriteClient(
+        extended_config, extended_auth)
+    for words in ([0, 0], [1, 0], [1, 1], [1, 5]):
+        assert extended_writer.write_words(
+            0x1023, words)["error_category"] == "command_ownership_required"
+    for words in ([2, 0], [3, 0], [1, 6], [1, 150], [1, 600]):
+        assert extended_writer.write_words(
+            0x1023, words)["error_category"] == "value_not_allowed"
+    assert extended_writer.write_words(
+        0x1023, [1])["error_category"] == "scope_not_allowed"

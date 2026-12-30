@@ -4,8 +4,9 @@ Safety boundary:
 * execution is disabled by default and additionally requires an owner-only
   autonomous authorization file whose commissioning gates explicitly resolve
   the outstanding BMS/watchdog/restart/failure-mode questions;
-* only Fixed Passive mode 3 and the six-word 0x1187/6 block are writeable via
-  exact gateway rules; timeout/action 0x1184/2 is never written;
+* only Fixed Passive mode 3, the six-word 0x1187/6 block, and the optional
+  authorized 0x1023/2 feed-in limitation block are writeable via exact
+  gateway rules; timeout/action 0x1184/2 is never written;
 * writes are change-only, fresh-readback verified after every command, never
   automatically retried after an uncertain outcome, and bounded by a per-boot
   budget/cooldown;
@@ -540,18 +541,25 @@ def load_autonomous_authorization(config: EmsControllerConfig, *,
             "restoration_allowed_modes must be a non-empty subset of [0, 3]",
             category="authorization_invalid")
     scopes = data.get("scopes")
-    if not isinstance(scopes, list) or len(scopes) != 2:
+    if not isinstance(scopes, list) or len(scopes) not in (2, 3):
         raise AutonomousAuthorizationError(
-            "autonomous authorization must define exactly mode and six-word "
-            "schedule scopes",
+            "autonomous authorization must define two or three scopes "
+            "(operating_mode, passive_schedule, optional feed_in_limit)",
             category="authorization_invalid")
     normalized_scopes: list[dict[str, Any]] = []
+    seen_scope_kinds: set[str] = set()
     for scope in scopes:
         if not isinstance(scope, Mapping):
             raise AutonomousAuthorizationError(
                 "authorization scope must be an object",
                 category="authorization_invalid")
         kind = scope.get("kind")
+        if isinstance(kind, str):
+            if kind in seen_scope_kinds:
+                raise AutonomousAuthorizationError(
+                    f"duplicate authorization scope kind: {kind!r}",
+                    category="authorization_scope_mismatch")
+            seen_scope_kinds.add(kind)
         if kind == "operating_mode":
             if (scope.get("register_address") != 0x1110 or
                     scope.get("width") != 1 or
@@ -604,10 +612,62 @@ def load_autonomous_authorization(config: EmsControllerConfig, *,
                 "width": 6, "function_code": 16,
                 "bounds": normalized_bounds, "require_blo_le_bup": True,
             })
+        elif kind == "feed_in_limit":
+            bounds = scope.get("bounds")
+            if (scope.get("register_address") != 0x1023 or
+                    scope.get("width") != 2 or
+                    scope.get("function_code") != 16 or
+                    not isinstance(bounds, Mapping)):
+                raise AutonomousAuthorizationError(
+                    "feed_in_limit scope must be exact 0x1023/2 FC16 with "
+                    "explicit bounds",
+                    category="authorization_scope_mismatch")
+            allowed_bounds = {
+                "feed_in_limitation_mode": (0, 1),
+                "feed_in_power_limit_w": (0, 500),
+            }
+            if set(bounds) != set(allowed_bounds):
+                raise AutonomousAuthorizationError(
+                    "feed_in_limit scope bounds must define exactly "
+                    "feed_in_limitation_mode and feed_in_power_limit_w",
+                    category="authorization_scope_mismatch")
+            normalized_bounds = {}
+            for key, (review_low, review_high) in allowed_bounds.items():
+                pair = bounds.get(key)
+                if not isinstance(pair, (list, tuple)) or len(pair) != 2:
+                    raise AutonomousAuthorizationError(
+                        f"feed_in_limit bound {key} must be [min,max]",
+                        category="authorization_scope_mismatch")
+                low, high = pair
+                if isinstance(low, bool) or isinstance(high, bool) or \
+                        not isinstance(low, int) or not isinstance(high, int):
+                    raise AutonomousAuthorizationError(
+                        f"feed_in_limit bound {key} must be integers",
+                        category="authorization_scope_mismatch")
+                if low < review_low or high > review_high or low > high:
+                    raise AutonomousAuthorizationError(
+                        f"feed_in_limit bound {key} outside reviewed envelope",
+                        category="authorization_scope_mismatch")
+                if key == "feed_in_power_limit_w" and (
+                        low % 100 != 0 or high % 100 != 0):
+                    raise AutonomousAuthorizationError(
+                        "feed_in_limit power bounds must be multiples of 100 W",
+                        category="authorization_scope_mismatch")
+                normalized_bounds[key] = [low, high]
+            normalized_scopes.append({
+                "kind": "feed_in_limit", "register_address": 0x1023,
+                "width": 2, "function_code": 16,
+                "bounds": normalized_bounds,
+            })
         else:
             raise AutonomousAuthorizationError(
                 f"unsupported autonomous command scope: {kind!r}",
                 category="authorization_scope_mismatch")
+    if not {"operating_mode", "passive_schedule"} <= seen_scope_kinds:
+        raise AutonomousAuthorizationError(
+            "autonomous authorization must include operating_mode and "
+            "passive_schedule scopes",
+            category="authorization_invalid")
     limits = data.get("limits")
     if not isinstance(limits, Mapping):
         raise AutonomousAuthorizationError(
@@ -786,17 +846,25 @@ def load_supervised_commissioning_authorization(
             "restoration_allowed_modes must be a non-empty subset of [0, 3]",
             category="authorization_invalid")
     scopes = data.get("scopes")
-    if not isinstance(scopes, list) or len(scopes) != 2:
+    if not isinstance(scopes, list) or len(scopes) not in (2, 3):
         raise AutonomousAuthorizationError(
-            "supervised authorization must define exactly mode and six-word "
-            "schedule scopes", category="authorization_invalid")
+            "supervised authorization must define two or three scopes "
+            "(operating_mode, passive_schedule, optional feed_in_limit)",
+            category="authorization_invalid")
     normalized_scopes: list[dict[str, Any]] = []
+    seen_scope_kinds: set[str] = set()
     for scope in scopes:
         if not isinstance(scope, Mapping):
             raise AutonomousAuthorizationError(
                 "supervised authorization scope must be an object",
                 category="authorization_invalid")
         kind = scope.get("kind")
+        if isinstance(kind, str):
+            if kind in seen_scope_kinds:
+                raise AutonomousAuthorizationError(
+                    f"duplicate supervised authorization scope kind: {kind!r}",
+                    category="authorization_scope_mismatch")
+            seen_scope_kinds.add(kind)
         if kind == "operating_mode":
             if (scope.get("register_address") != 0x1110 or
                     scope.get("width") != 1 or
@@ -844,10 +912,62 @@ def load_supervised_commissioning_authorization(
                 "kind": "passive_schedule", "register_address": 0x1187,
                 "width": 6, "function_code": 16,
                 "bounds": normalized_bounds, "require_blo_le_bup": True})
+        elif kind == "feed_in_limit":
+            bounds = scope.get("bounds")
+            if (scope.get("register_address") != 0x1023 or
+                    scope.get("width") != 2 or
+                    scope.get("function_code") != 16 or
+                    not isinstance(bounds, Mapping)):
+                raise AutonomousAuthorizationError(
+                    "feed_in_limit scope must be exact 0x1023/2 FC16 with "
+                    "explicit bounds",
+                    category="authorization_scope_mismatch")
+            allowed_bounds = {
+                "feed_in_limitation_mode": (0, 1),
+                "feed_in_power_limit_w": (0, 500),
+            }
+            if set(bounds) != set(allowed_bounds):
+                raise AutonomousAuthorizationError(
+                    "feed_in_limit scope bounds must define exactly "
+                    "feed_in_limitation_mode and feed_in_power_limit_w",
+                    category="authorization_scope_mismatch")
+            normalized_bounds = {}
+            for key, (review_low, review_high) in allowed_bounds.items():
+                pair = bounds.get(key)
+                if not isinstance(pair, (list, tuple)) or len(pair) != 2:
+                    raise AutonomousAuthorizationError(
+                        f"feed_in_limit bound {key} must be [min,max]",
+                        category="authorization_scope_mismatch")
+                low, high = pair
+                if isinstance(low, bool) or isinstance(high, bool) or \
+                        not isinstance(low, int) or not isinstance(high, int):
+                    raise AutonomousAuthorizationError(
+                        f"feed_in_limit bound {key} must be integers",
+                        category="authorization_scope_mismatch")
+                if low < review_low or high > review_high or low > high:
+                    raise AutonomousAuthorizationError(
+                        f"feed_in_limit bound {key} outside reviewed envelope",
+                        category="authorization_scope_mismatch")
+                if key == "feed_in_power_limit_w" and (
+                        low % 100 != 0 or high % 100 != 0):
+                    raise AutonomousAuthorizationError(
+                        "feed_in_limit power bounds must be multiples of 100 W",
+                        category="authorization_scope_mismatch")
+                normalized_bounds[key] = [low, high]
+            normalized_scopes.append({
+                "kind": "feed_in_limit", "register_address": 0x1023,
+                "width": 2, "function_code": 16,
+                "bounds": normalized_bounds,
+            })
         else:
             raise AutonomousAuthorizationError(
                 f"unsupported supervised command scope: {kind!r}",
                 category="authorization_scope_mismatch")
+    if not {"operating_mode", "passive_schedule"} <= seen_scope_kinds:
+        raise AutonomousAuthorizationError(
+            "supervised authorization must include operating_mode and "
+            "passive_schedule scopes",
+            category="authorization_invalid")
     limits = data.get("limits")
     if not isinstance(limits, Mapping):
         raise AutonomousAuthorizationError(
@@ -951,15 +1071,40 @@ def _scope_words_valid(scope: Mapping[str, Any], words: list[int]) -> bool:
             if not low <= values[key] <= high:
                 return False
         return values["blo_w"] <= values["bup_w"]
+    if scope["kind"] == "feed_in_limit":
+        if scope.get("width") != 2 or len(words) != 2:
+            return False
+        mode_raw, power_raw = words
+        bounds = scope.get("bounds") or {}
+        mode_bounds = bounds.get("feed_in_limitation_mode")
+        power_bounds = bounds.get("feed_in_power_limit_w")
+        if (not isinstance(mode_bounds, (list, tuple)) or
+                len(mode_bounds) != 2 or
+                not isinstance(power_bounds, (list, tuple)) or
+                len(power_bounds) != 2):
+            return False
+        mode_low, mode_high = mode_bounds
+        power_low, power_high = power_bounds
+        if any(isinstance(value, bool) or not isinstance(value, int)
+               for value in (mode_low, mode_high, power_low, power_high)):
+            return False
+        if mode_raw not in (0, 1):
+            return False
+        power_w = power_raw * 100
+        if power_w % 100 != 0 or not 0 <= power_w <= 500:
+            return False
+        return (mode_low <= mode_raw <= mode_high and
+                power_low <= power_w <= power_high)
     return False
 
 
 class AutonomousGatewayWriteClient:
     """Narrow exact-scope HTTP writer for the local ARI gateway.
 
-    Only the mode 3 FC16 and six-word Passive schedule FC16 command rules can
-    be represented.  One request is attempted per call; there is no retry and
-    no generic endpoint or serial access.
+    Only the mode 3 FC16, six-word Passive schedule FC16, and optional
+    two-word feed-in limit FC16 command rules can be represented.  One request
+    is attempted per call; there is no retry and no generic endpoint or serial
+    access.
     """
 
     def __init__(self, config: EmsControllerConfig, authorization: Mapping[str, Any],
@@ -1085,6 +1230,8 @@ class AutonomousGatewayWriteClient:
             scope = self.scopes.get("operating_mode")
         elif register_address == 0x1187 and len(words) == 6:
             scope = self.scopes.get("passive_schedule")
+        elif register_address == 0x1023 and len(words) == 2:
+            scope = self.scopes.get("feed_in_limit")
         else:
             return {
                 "request_status": "failure", "error_category": "scope_not_allowed",
@@ -1092,7 +1239,14 @@ class AutonomousGatewayWriteClient:
                 "physical_transmission": False, "outcome_unknown": False,
                 "write_acknowledged": False,
             }
-        if scope is None or not _scope_words_valid(scope, list(words)):
+        if scope is None:
+            return {
+                "request_status": "failure", "error_category": "scope_not_allowed",
+                "error_message": "autonomous command scope not allowed",
+                "physical_transmission": False, "outcome_unknown": False,
+                "write_acknowledged": False,
+            }
+        if not _scope_words_valid(scope, list(words)):
             return {
                 "request_status": "failure", "error_category": "value_not_allowed",
                 "error_message": "autonomous command outside reviewed scope/bounds",
