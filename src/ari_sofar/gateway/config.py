@@ -318,7 +318,8 @@ class GatewayCommandConfig:
     {0,3} (plus exact reviewed device identity {0,3,4} only when explicitly configured),
     and the six-word 0x1187/6 Gdes/Blo/Bup schedule within explicit per-field
     bounds.  An optional separate owner-only autonomous token is restricted to
-    the existing 0x1110 {0,3} mode values and six-word 0x1187/6 schedule bounds.
+    the existing 0x1110 {0,3} mode values, six-word 0x1187/6 schedule bounds,
+    and the reviewed 0x1023/2 feed-in limitation rule when configured.
     """
     token_file: str
     channel: str
@@ -392,11 +393,17 @@ class GatewayCommandConfig:
                     base.kind != "passive_schedule":
                 return None
             return base
+        if register_address == 0x1023 and width == 2:
+            base = self.rule_for(0x1023, 2)
+            if base is None or base.function_code != 16 or \
+                    base.kind != "feed_in_limit":
+                return None
+            return base
         return None
 
     def autonomous_rules(self) -> tuple[GatewayCommandRule, ...]:
         rules = []
-        for address, width in ((0x1110, 1), (0x1187, 6)):
+        for address, width in ((0x1110, 1), (0x1187, 6), (0x1023, 2)):
             rule = self.autonomous_rule_for(address, width)
             if rule is not None:
                 rules.append(rule)

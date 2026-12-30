@@ -92,12 +92,19 @@ def test_autonomous_credential_config_is_narrow_and_distinct(tmp_path):
     assert schedule.schedule_bounds_dict == {
         "gdes_w": (-500, 400), "blo_w": (-200, 400),
         "bup_w": (0, 400)}
+    feed_in = config.command.autonomous_rule_for(0x1023, 2)
+    assert feed_in is not None
+    assert feed_in.kind == "feed_in_limit"
+    assert feed_in.function_code == 16
+    assert feed_in.feed_in_bounds_dict == {
+        "feed_in_limitation_mode": (0, 1),
+        "feed_in_power_limit_w": (0, 500)}
     for address, width in ((0x1038, 1), (0x1104, 1), (0x1105, 5),
-                           (0x1023, 2), (0x1130, 4), (0x1187, 10),
+                           (0x1130, 4), (0x1187, 10),
                            (0x1110, 2)):
         assert config.command.autonomous_rule_for(address, width) is None
     assert [rule.range_key for rule in config.command.autonomous_rules()] == [
-        (0x1110, 1), (0x1187, 6)]
+        (0x1110, 1), (0x1187, 6), (0x1023, 2)]
     # Manual credential rules remain unchanged (including mode 4 and all families).
     assert config.command.rule_for(0x1110, 1).allowed_values == (0, 3, 4)
     for address, width in ((0x1038, 1), (0x1104, 1), (0x1105, 5),
@@ -189,7 +196,7 @@ def test_autonomous_credential_scope_rejections_and_ownership_binding(tmp_path):
         assert envelope["error_category"] == "command_credential_scope_mismatch"
 
         # Autonomous credential acquires autonomous ownership and can only use
-        # the narrowed 0x1110 and 0x1187/6 scopes.
+        # the narrowed 0x1110, 0x1187/6 and 0x1023/2 scopes.
         status, envelope = _acquire(
             port, mode="autonomous_control", owner_id="ems-auto",
             token=auto_token)
@@ -215,6 +222,12 @@ def test_autonomous_credential_scope_rejections_and_ownership_binding(tmp_path):
                                 register_address=0x1187, quantity=6,
                                 ownership=auto_lease))
         assert status == 200 and envelope["raw_words"] == [0] * 6
+        status, envelope = _http(
+            port, "POST", READBACK_ENDPOINT, token=auto_token,
+            body=_readback_body(request_id="auto-rb-feed-in",
+                                register_address=0x1023, quantity=2,
+                                ownership=auto_lease))
+        assert status == 200 and envelope["raw_words"] == [0, 0]
         status, envelope = _http(
             port, "POST", READBACK_ENDPOINT, token=auto_token,
             body=_readback_body(request_id="auto-rb-1038",
@@ -262,6 +275,26 @@ def test_autonomous_credential_scope_rejections_and_ownership_binding(tmp_path):
                     ownership=auto_lease))
             assert status == 403
             assert envelope["error_category"] == "value_not_allowed"
+        feed_in_words = [1, 1]
+        status, envelope = _http(
+            port, "POST", WRITE_ENDPOINT, token=auto_token,
+            body=_write_body(
+                request_id="auto-feed-in", nonce="auto-feed-in-n",
+                register_address=0x1023, quantity=2, words=feed_in_words,
+                ownership=auto_lease))
+        assert status == 200
+        assert envelope["readback_raw_words"] == feed_in_words
+        for request_id, words in (
+                ("auto-feed-oob-mode", [2, 0]),
+                ("auto-feed-oob-power", [1, 6])):
+            status, envelope = _http(
+                port, "POST", WRITE_ENDPOINT, token=auto_token,
+                body=_write_body(
+                    request_id=request_id, nonce=request_id + "-n",
+                    register_address=0x1023, quantity=2, words=words,
+                    ownership=auto_lease))
+            assert status == 403
+            assert envelope["error_category"] == "value_not_allowed"
         writes_before = len(_fc16_requests(serial))
 
         # All other manual command families are rejected at gateway level.
@@ -269,7 +302,6 @@ def test_autonomous_credential_scope_rejections_and_ownership_binding(tmp_path):
             ("auto-1038", 0x1038, 1, [0]),
             ("auto-1104", 0x1104, 1, [0]),
             ("auto-1105", 0x1105, 5, [2, 1000, 1000, 0, 100]),
-            ("auto-1023", 0x1023, 2, [1, 1]),
             ("auto-1130", 0x1130, 4, [0, 300, 0, 400]),
             ("auto-1187-10", 0x1187, 10,
              [0, 0, 0, 100, 0, 100, 0, 100, 0, 200]),
@@ -366,7 +398,7 @@ def test_autonomous_credential_scope_rejections_and_ownership_binding(tmp_path):
         auto_rules = autonomous.get("rules") or []
         assert [(rule["register_address"], rule["width"],
                  rule["allowed_values"]) for rule in auto_rules] == [
-            (0x1110, 1, [0, 3]), (0x1187, 6, [])]
+            (0x1110, 1, [0, 3]), (0x1187, 6, []), (0x1023, 2, [])]
         manual_mode_rule = next(
             rule for rule in envelope["command"]["rules"]
             if rule["register_address"] == 0x1110 and rule["width"] == 1)
