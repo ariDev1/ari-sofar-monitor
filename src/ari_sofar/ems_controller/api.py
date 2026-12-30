@@ -151,6 +151,8 @@ class _StatusHandler(BaseHTTPRequestHandler):
                 "apply-peak-shaving-thresholds",
             "restore-peak-shaving-thresholds":
                 "restore-peak-shaving-thresholds",
+            "set-operating-mode": "set-operating-mode",
+            "restore-operating-mode": "restore-operating-mode",
             "stop-restore": "stop-restore", "reconcile": "reconcile",
         }
         if parsed.path.startswith("/v1/actions/"):

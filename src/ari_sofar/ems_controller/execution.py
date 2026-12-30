@@ -2179,6 +2179,9 @@ class AutonomousExecutionManager:
             "peak_shaving_restoration": None,
             "peak_shaving_restoration_required": False,
             "peak_shaving_restoration_verified": False,
+            "operating_mode_restoration": None,
+            "operating_mode_restoration_required": False,
+            "operating_mode_restoration_verified": False,
             "unresolved_write": None,
             "inflight_write": None,
             "last_verified_actual": None,
@@ -2920,6 +2923,14 @@ class AutonomousExecutionManager:
         if callable(reset_connection):
             reset_connection()
         return self._read_single(0x1130, 4, read_client=direct_client)
+
+    def _read_operating_mode_direct(self) -> Any:
+        """Fresh direct-gateway FC03 read of 0x1110/1; never snapshot fallback."""
+        direct_client = self._default_transaction_read_client()
+        reset_connection = getattr(direct_client, "reset_connection", None)
+        if callable(reset_connection):
+            reset_connection()
+        return self._read_single(0x1110, 1, read_client=direct_client)
 
     @staticmethod
     def _timestamp_failure_blocker(outcome: Any, name: str) -> str | None:
@@ -8140,6 +8151,527 @@ class AutonomousExecutionManager:
                     f"{type(exc).__name__}: {exc}"[:300],
                     ["peak_shaving_thresholds_restoration_exception"])
 
+    @staticmethod
+    def _operating_mode_target(payload: Any
+                               ) -> tuple[dict[str, int], list[int]]:
+        if not isinstance(payload, Mapping):
+            raise ValueError("operating mode payload must be an object")
+        unknown = sorted(set(payload) - {"mode"})
+        if unknown:
+            raise ValueError(
+                "Unsupported operating mode field(s): " + ", ".join(unknown))
+        mode = payload.get("mode")
+        if isinstance(mode, bool) or not isinstance(mode, int):
+            raise ValueError("mode must be an integer in {0, 3, 4}")
+        if mode not in (0, 3, 4):
+            raise ValueError("mode must be one of 0, 3, or 4")
+        return {"mode": mode}, [mode]
+
+    @staticmethod
+    def _operating_mode_words_valid(raw_words: Any) -> bool:
+        return bool(
+            isinstance(raw_words, (list, tuple)) and len(raw_words) == 1 and
+            not isinstance(raw_words[0], bool) and
+            isinstance(raw_words[0], int) and
+            0 <= raw_words[0] <= 0xFFFF)
+
+    def _operating_mode_restoration_record(
+            self) -> tuple[dict[str, Any] | None, list[int] | None]:
+        record = self._state.get("operating_mode_restoration")
+        if not isinstance(record, Mapping):
+            return None, None
+        if record.get("register_address") not in (None, 0x1110):
+            return None, None
+        if record.get("width") not in (None, 1):
+            return None, None
+        words = record.get("raw_words")
+        if not self._operating_mode_words_valid(words):
+            return None, None
+        return dict(record), [int(words[0])]
+
+    def _capture_operating_mode_restoration(
+            self, pre_write_words: list[int], written_words: list[int]
+    ) -> dict[str, Any]:
+        record = {
+            "register_address": 0x1110,
+            "register_hex": "0x1110",
+            "width": 1,
+            "raw_words": list(pre_write_words),
+            "pre_write_words": list(pre_write_words),
+            "written_words": list(written_words),
+            "captured_at": _utc_iso(self.wall_clock),
+            "source": (
+                "fresh_direct_gateway_readback_before_operating_mode_write"),
+            "no_automatic_retry": True,
+        }
+        self._state["operating_mode_restoration"] = record
+        self._state["operating_mode_restoration_required"] = True
+        self._state["operating_mode_restoration_verified"] = False
+        return record
+
+    def _operating_mode_restore_profile(self) -> dict[str, int]:
+        active = self._stored_active_profile()
+        if active is not None:
+            return active
+        return self._current_desired()
+
+    def set_operating_mode(
+            self, payload: Mapping[str, Any] | None = None
+    ) -> dict[str, Any]:
+        """Set one guarded 0x1110/1 operating mode register value."""
+        with self._lock:
+            try:
+                desired, words = self._operating_mode_target(
+                    dict(payload or {}) if isinstance(payload, Mapping)
+                    else payload)
+            except (TypeError, ValueError) as exc:
+                return self._blocked_result(
+                    "operating_mode_value_not_allowed", str(exc),
+                    ["operating_mode_value_not_allowed"])
+            authorization, blocked = self._validate_ready()
+            if blocked is not None:
+                return blocked
+            if self._is_supervised_session():
+                return self._blocked_result(
+                    "supervised_commissioning_only_supports_start",
+                    "Supervised commissioning supports only Start EMS and "
+                    "Stop & Restore; operating mode apply requires permanent "
+                    "autonomous regulation",
+                    ["supervised_commissioning_only_supports_start"])
+            scope = self._authorization_scope(authorization, 0x1110)
+            if scope is None or scope.get("kind") != "operating_mode":
+                return self._blocked_result(
+                    "operating_mode_scope_missing",
+                    "Authorization does not include the operating_mode scope",
+                    ["operating_mode_scope_missing"])
+            if not _scope_words_valid(scope, list(words)):
+                return self._blocked_result(
+                    "operating_mode_value_not_allowed",
+                    "Operating mode is outside the authorized scope "
+                    "allowed_values",
+                    ["operating_mode_value_not_allowed"])
+            state = self._state.get("state")
+            if state != STATE_ACTIVE:
+                return self._blocked_result(
+                    "execution_state_invalid",
+                    "Operating mode apply requires verified active autonomous "
+                    f"regulation (current state {state!r})",
+                    [f"state_{state}"])
+            if self._state.get("operating_mode_restoration_required"):
+                return self._blocked_result(
+                    "operating_mode_restoration_required",
+                    "Restore the existing captured operating mode before "
+                    "applying another write",
+                    ["operating_mode_restoration_required"])
+            lease_ok, lease_reason = self._ownership_lease_valid_for_active()
+            if not lease_ok:
+                return self._blocked_result(
+                    "ownership_conflict",
+                    "Autonomous ownership lease is not valid for operating "
+                    f"mode apply: {lease_reason or 'ownership_not_held'}; no "
+                    "write was sent",
+                    [lease_reason or "ownership_not_held"])
+            try:
+                active = self._required_active_profile()
+            except DesiredConfigError as exc:
+                return self._blocked_result(
+                    "active_profile_unavailable", str(exc),
+                    ["active_profile_unavailable"])
+            snapshot, read_blockers, comm_failure = self._read_fresh_snapshot(
+                read_client=self._readiness_read_client())
+            if comm_failure:
+                self._mark_communication_failure()
+            if not self._profile_matches(snapshot, active):
+                return self._blocked_result(
+                    "external_operator_change_detected",
+                    "Current inverter settings differ from the active applied "
+                    "reference; use Manual Control to reconcile and never "
+                    "overwrite an external change automatically",
+                    ["external_operator_change_detected"])
+            blockers = self._preflight(
+                snapshot, read_blockers, authorization, active)
+            if blockers:
+                self._emit("autonomous_operating_mode_blocked", "warning", {
+                    "error_category": "preflight_blocked",
+                    "blockers": list(blockers),
+                    "desired": desired,
+                    "physical_transmission": False,
+                    "no_automatic_retry": True,
+                })
+                return self._blocked_result(
+                    "preflight_blocked",
+                    "Operating mode apply blocked by fresh preflight/safety "
+                    "requirements; no write was sent", blockers)
+            pre = self._read_operating_mode_direct()
+            if not pre.ok or not self._operating_mode_words_valid(
+                    pre.raw_words):
+                return self._blocked_result(
+                    "operating_mode_readback_unavailable",
+                    "Fresh pre-write FC03 readback of 0x1110/1 was not "
+                    "available; no write was sent",
+                    ["operating_mode_readback_unavailable"])
+            pre_words = [int(pre.raw_words[0])]
+            if pre_words == list(words):
+                return self._result(
+                    "success",
+                    message="Operating mode already matches; no write sent",
+                    no_change=True, changed=False,
+                    physical_transmission=False,
+                    desired=desired, raw_words=list(words),
+                    written_words=list(words),
+                    operating_mode_restoration_required=bool(
+                        self._state.get(
+                            "operating_mode_restoration_required")))
+            previous_mode_state = {
+                key: copy.deepcopy(self._state.get(key))
+                for key in (
+                    "operating_mode_restoration",
+                    "operating_mode_restoration_required",
+                    "operating_mode_restoration_verified")
+            }
+            record = self._capture_operating_mode_restoration(
+                pre_words, words)
+            if not self._persist():
+                for key, value in previous_mode_state.items():
+                    self._state[key] = value
+                return self._blocked_result(
+                    "state_persistence_failed",
+                    "Operating mode restoration target could not be durably "
+                    "persisted; no write was sent",
+                    ["state_persistence_failed"])
+            result = self._write_words(
+                authorization, 0x1110, list(words),
+                pre_write_words=pre_words, desired=active,
+                restoration_target=None, enforce_cooldown=False)
+            if result.get("request_status") != "success":
+                category = str(
+                    result.get("error_category") or
+                    "operating_mode_apply_failed")
+                message = str(result.get("message") or category)
+                if self._unresolved_write is None and \
+                        result.get("physical_transmission") is not True:
+                    for key, value in previous_mode_state.items():
+                        self._state[key] = value
+                if self._unresolved_write is not None and \
+                        self._state.get("ownership_held"):
+                    self._ownership_release(
+                        "operating_mode_apply_failed", best_effort=True)
+                self._persist()
+                self._emit("autonomous_operating_mode_blocked", "warning", {
+                    "error_category": category,
+                    "message": message,
+                    "blockers": [category],
+                    "desired": desired,
+                    "raw_words": list(words),
+                    "physical_transmission": bool(
+                        result.get("physical_transmission")),
+                    "no_automatic_retry": True,
+                })
+                return self._result(
+                    "failure", error_category=category, message=message,
+                    blockers=[category],
+                    physical_transmission=bool(
+                        result.get("physical_transmission")))
+            self._state["last_preflight_blockers"] = []
+            self._persist()
+            self._emit("autonomous_operating_mode_applied", "info", {
+                "register_address": 0x1110,
+                "register_hex": "0x1110",
+                "desired": desired,
+                "raw_words": list(words),
+                "previous_words": pre_words,
+                "operating_mode_restoration": dict(record),
+                "writes_sent": 1,
+                "write_count_boot": self._write_count_boot,
+                "no_automatic_retry": True,
+                "physical_transmission": True,
+                "message": "Operating mode applied and readback verified",
+            })
+            return self._result(
+                "success",
+                message="Operating mode applied and readback verified",
+                desired=desired, raw_words=list(words),
+                written_words=list(words), previous_words=pre_words,
+                readback_raw_words=result.get("readback_raw_words"),
+                operating_mode_restoration=dict(record),
+                operating_mode_restoration_required=True,
+                physical_transmission=bool(
+                    result.get("physical_transmission")))
+
+    def restore_operating_mode(
+            self, payload: Mapping[str, Any] | None = None
+    ) -> dict[str, Any]:
+        """Restore the captured pre-write 0x1110/1 operating mode value."""
+        with self._lock:
+            authorization, blocked = self._restoration_authorization()
+            if blocked is not None:
+                return blocked
+            if self._unresolved_write:
+                return self._blocked_result(
+                    "recovery_required",
+                    "Operating mode restoration refused while an unresolved "
+                    "write requires operator reconciliation; no automatic "
+                    "retry",
+                    ["recovery_required"])
+            if not self._state.get("operating_mode_restoration_required"):
+                return self._blocked_result(
+                    "operating_mode_restoration_not_required",
+                    "No captured operating mode restoration obligation is "
+                    "present",
+                    ["operating_mode_restoration_not_required"])
+            record, target_words = self._operating_mode_restoration_record()
+            if record is None or target_words is None:
+                return self._blocked_result(
+                    "operating_mode_restoration_snapshot_invalid",
+                    "Captured operating mode restoration snapshot is missing "
+                    "or invalid",
+                    ["operating_mode_restoration_snapshot_invalid"])
+            scope = self._authorization_scope(authorization, 0x1110)
+            if scope is None or scope.get("kind") != "operating_mode":
+                return self._blocked_result(
+                    "operating_mode_scope_missing",
+                    "Authorization does not include the operating_mode scope",
+                    ["operating_mode_scope_missing"])
+            if not _scope_words_valid(scope, list(target_words)):
+                return self._blocked_result(
+                    "operating_mode_value_not_allowed",
+                    "Captured operating mode restoration value is outside the "
+                    "authorized scope allowed_values",
+                    ["operating_mode_value_not_allowed"])
+            state = self._state.get("state")
+            allowed_states = (
+                STATE_ACTIVE, STATE_PAUSED, STATE_MANUAL_OWNERSHIP,
+                STATE_COMMUNICATION_LOST, STATE_FAULT)
+            if state not in allowed_states:
+                return self._blocked_result(
+                    "restoration_state_invalid",
+                    "Operating mode restore is not available from state "
+                    f"{state!r}",
+                    ["restoration_state_invalid"])
+            acquired_here = False
+            if not self._state.get("ownership_held"):
+                generation = int(self._state.get("generation", 0)) + 1
+                self._state["generation"] = generation
+                try:
+                    self._ensure_clients(authorization)
+                    self._ownership_acquire(
+                        generation=generation,
+                        reason="Operating mode restoration ownership")
+                    acquired_here = True
+                except Exception as exc:
+                    category = (
+                        getattr(exc, "category", None) or
+                        "ownership_conflict")
+                    if isinstance(exc, SnapshotClientError):
+                        category = exc.category
+                    self._persist()
+                    self._emit("autonomous_operating_mode_restore_blocked",
+                               "warning", {
+                        "category": category, "message": str(exc),
+                        "existing_ownership_preserved": True,
+                        "physical_transmission": False,
+                    })
+                    return self._blocked_result(
+                        category,
+                        "Operating mode restore could not acquire exclusive "
+                        "ownership; existing ownership was left intact and no "
+                        "write was sent",
+                        [category])
+            else:
+                try:
+                    self._ownership_renew(
+                        "Operating mode restoration ownership renewal")
+                except Exception as exc:
+                    category = (
+                        getattr(exc, "category", None) or
+                        "ownership_conflict")
+                    if isinstance(exc, SnapshotClientError):
+                        category = exc.category
+                    self._state["last_preflight_blockers"] = [category]
+                    self._persist()
+                    return self._blocked_result(
+                        category,
+                        "Operating mode restore could not renew exclusive "
+                        "ownership; existing ownership was left intact and no "
+                        "write was sent",
+                        [category])
+            try:
+                try:
+                    profile = self._operating_mode_restore_profile()
+                except DesiredConfigError as exc:
+                    if acquired_here:
+                        self._ownership_release(
+                            "operating_mode_restoration_profile_invalid",
+                            best_effort=True)
+                    return self._blocked_result(
+                        "desired_profile_invalid", str(exc),
+                        ["desired_profile_invalid"])
+                snapshot, read_blockers, comm_failure = \
+                    self._read_fresh_snapshot(
+                        read_client=self._readiness_read_client())
+                if comm_failure:
+                    self._mark_communication_failure()
+                blockers = self._preflight(
+                    snapshot, read_blockers, authorization, profile)
+                if blockers:
+                    self._state["last_preflight_blockers"] = blockers
+                    self._state["reason"] = \
+                        "operating_mode_restoration_preflight_blocked"
+                    if acquired_here:
+                        self._ownership_release(
+                            "operating_mode_restoration_preflight_blocked",
+                            best_effort=True)
+                    self._persist()
+                    return self._blocked_result(
+                        "preflight_blocked",
+                        "Operating mode restore blocked by fresh preflight/"
+                        "safety requirements; no write was sent", blockers)
+                pre = self._read_operating_mode_direct()
+                if not pre.ok or not self._operating_mode_words_valid(
+                        pre.raw_words):
+                    if acquired_here:
+                        self._ownership_release(
+                            "operating_mode_restoration_readback_unavailable",
+                            best_effort=True)
+                    return self._blocked_result(
+                        "operating_mode_readback_unavailable",
+                        "Fresh pre-restore FC03 readback of 0x1110/1 was not "
+                        "available; no write was sent",
+                        ["operating_mode_readback_unavailable"])
+                pre_words = [int(pre.raw_words[0])]
+                result = None
+                if pre_words != list(target_words):
+                    result = self._write_words(
+                        authorization, 0x1110, list(target_words),
+                        pre_write_words=pre_words, desired=profile,
+                        restoration_target=None, restoration_write=True)
+                    if result.get("request_status") != "success":
+                        category = str(
+                            result.get("error_category") or
+                            "operating_mode_restoration_failed")
+                        message = str(result.get("message") or category)
+                        self._state["last_preflight_blockers"] = [category]
+                        self._state["reason"] = category
+                        if acquired_here or self._unresolved_write is not None:
+                            self._ownership_release(
+                                "operating_mode_restoration_failed",
+                                best_effort=True)
+                        self._persist()
+                        self._emit(
+                            "autonomous_operating_mode_restore_blocked",
+                            "warning", {
+                                "error_category": category,
+                                "message": message,
+                                "blockers": [category],
+                                "target_words": list(target_words),
+                                "physical_transmission": bool(
+                                    result.get("physical_transmission")),
+                                "no_automatic_retry": True,
+                            })
+                        return self._result(
+                            "failure", error_category=category,
+                            message=message, blockers=[category],
+                            physical_transmission=bool(
+                                result.get("physical_transmission")))
+                    final = self._read_operating_mode_direct()
+                    if not final.ok or \
+                            not self._operating_mode_words_valid(
+                                final.raw_words) or \
+                            [int(final.raw_words[0])] != \
+                            list(target_words):
+                        self._register_unresolved_write(
+                            0x1110, list(target_words), pre_words,
+                            str(uuid.uuid4()),
+                            "restoration_fresh_readback_failed",
+                            "Fresh operating mode restoration readback "
+                            "failed after command")
+                        if acquired_here or self._state.get("ownership_held"):
+                            self._ownership_release(
+                                "operating_mode_restoration_readback_failed",
+                                best_effort=True)
+                        return self._blocked_result(
+                            "restoration_readback_failed",
+                            "Fresh readback after operating mode restoration "
+                            "command failed; no retry",
+                            ["restoration_readback_failed"])
+                now_iso = _utc_iso(self.wall_clock)
+                updated_record = dict(record)
+                updated_record["verified"] = True
+                updated_record["restored_at"] = now_iso
+                self._state["operating_mode_restoration"] = updated_record
+                self._state["operating_mode_restoration_required"] = False
+                self._state["operating_mode_restoration_verified"] = True
+                self._state["last_preflight_blockers"] = []
+                self._mark_execution_verified()
+                if acquired_here:
+                    self._ownership_release(
+                        "operating_mode_restoration_complete",
+                        best_effort=True)
+                if not self._persist():
+                    self._state["state"] = STATE_RECOVERY_REQUIRED
+                    self._state["reason"] = "state_persistence_failed"
+                    self._state["last_preflight_blockers"] = [
+                        "state_persistence_failed"]
+                    return self._blocked_result(
+                        "state_persistence_failed",
+                        "Operating mode restoration was verified but its "
+                        "state could not be durably persisted; fail-closed "
+                        "blocking applied",
+                        ["state_persistence_failed"],
+                        physical_transmission=bool(
+                            result.get("physical_transmission")
+                            if isinstance(result, Mapping) else False))
+                self._emit("autonomous_operating_mode_restored", "info", {
+                    "register_address": 0x1110,
+                    "register_hex": "0x1110",
+                    "restored_words": list(target_words),
+                    "previous_words": pre_words,
+                    "operating_mode_restoration": updated_record,
+                    "physical_transmission": bool(
+                        result.get("physical_transmission")
+                        if isinstance(result, Mapping) else False),
+                    "no_automatic_retry": True,
+                    "message": "Operating mode restored and verified",
+                })
+                return self._result(
+                    "success",
+                    message="Operating mode restored and verified",
+                    restored_words=list(target_words),
+                    previous_words=pre_words,
+                    readback_raw_words=(
+                        (result or {}).get("readback_raw_words")
+                        if isinstance(result, Mapping) else
+                        list(target_words)),
+                    operating_mode_restoration=updated_record,
+                    operating_mode_restoration_required=False,
+                    operating_mode_restoration_verified=True,
+                    physical_transmission=bool(
+                        result.get("physical_transmission")
+                        if isinstance(result, Mapping) else False))
+            except Exception as exc:
+                if acquired_here or self._state.get("ownership_held"):
+                    self._ownership_release(
+                        "operating_mode_restoration_exception",
+                        best_effort=True)
+                self._state["last_preflight_blockers"] = [
+                    "operating_mode_restoration_exception"]
+                self._state["reason"] = "operating_mode_restoration_exception"
+                self._persist()
+                self._emit(
+                    "autonomous_operating_mode_restore_blocked", "warning", {
+                        "error_category": (
+                            "operating_mode_restoration_exception"),
+                        "message": f"{type(exc).__name__}: {exc}"[:300],
+                        "existing_restoration_obligation_preserved": True,
+                        "no_automatic_retry": True,
+                        "physical_transmission": False,
+                    })
+                return self._blocked_result(
+                    "operating_mode_restoration_exception",
+                    f"Operating mode restore failed: "
+                    f"{type(exc).__name__}: {exc}"[:300],
+                    ["operating_mode_restoration_exception"])
+
     def _restoration_steps(self, current: Mapping[str, Any],
                            original: Mapping[str, Any]) -> list[dict[str, Any]]:
         """Plan restoration against the simulated intermediate inverter state.
@@ -8210,10 +8742,13 @@ class AutonomousExecutionManager:
                 self._state.get("power_factor_restoration_required"))
             peak_shaving_restore_required = bool(
                 self._state.get("peak_shaving_restoration_required"))
+            operating_mode_restore_required = bool(
+                self._state.get("operating_mode_restoration_required"))
             if self._original is None or not (
                     passive_restore_required or feed_in_restore_required or
                     power_factor_restore_required or
-                    peak_shaving_restore_required):
+                    peak_shaving_restore_required or
+                    operating_mode_restore_required):
                 return self._blocked_result(
                     "restoration_snapshot_unavailable",
                     "No captured original restoration obligation is available",
@@ -8224,6 +8759,35 @@ class AutonomousExecutionManager:
                     "restoration_snapshot_invalid",
                     "Captured original restoration snapshot is invalid",
                     ["restoration_snapshot_invalid"])
+            operating_mode_record: dict[str, Any] | None = None
+            operating_mode_target_words: list[int] | None = None
+            if operating_mode_restore_required:
+                operating_mode_record, operating_mode_target_words = \
+                    self._operating_mode_restoration_record()
+                if operating_mode_record is None or \
+                        operating_mode_target_words is None:
+                    return self._blocked_result(
+                        "operating_mode_restoration_snapshot_invalid",
+                        "Captured operating mode restoration snapshot is "
+                        "missing or invalid",
+                        ["operating_mode_restoration_snapshot_invalid"])
+                operating_mode_scope = self._authorization_scope(
+                    authorization, 0x1110)
+                if operating_mode_scope is None or \
+                        operating_mode_scope.get("kind") != "operating_mode":
+                    return self._blocked_result(
+                        "operating_mode_scope_missing",
+                        "Authorization does not include the operating_mode "
+                        "scope required to restore the captured mode",
+                        ["operating_mode_scope_missing"])
+                if not _scope_words_valid(
+                        operating_mode_scope,
+                        list(operating_mode_target_words)):
+                    return self._blocked_result(
+                        "operating_mode_value_not_allowed",
+                        "Captured operating mode restoration value is outside "
+                        "the authorized scope allowed_values",
+                        ["operating_mode_value_not_allowed"])
             power_factor_record: dict[str, Any] | None = None
             power_factor_target_words: list[int] | None = None
             if power_factor_restore_required:
@@ -8481,7 +9045,39 @@ class AutonomousExecutionManager:
                         "requirements; no write was sent",
                         blockers)
                 current = dict(snapshot)
-                steps = (self._restoration_steps(current, original)
+                operating_mode_write_needed = False
+                current_operating_mode_words: list[int] | None = None
+                if operating_mode_restore_required:
+                    mode_read = self._read_operating_mode_direct()
+                    if not mode_read.ok or not \
+                            self._operating_mode_words_valid(
+                                mode_read.raw_words):
+                        self._state["last_preflight_blockers"] = [
+                            "operating_mode_readback_unavailable"]
+                        self._state["reason"] = (
+                            "operating_mode_restoration_preflight_blocked")
+                        if acquired_here:
+                            self._ownership_release(
+                                "operating_mode_restoration_readback_"
+                                "unavailable", best_effort=True)
+                        self._persist()
+                        return self._blocked_result(
+                            "operating_mode_readback_unavailable",
+                            "Fresh pre-restore FC03 readback of 0x1110/1 was "
+                            "not available; no write was sent",
+                            ["operating_mode_readback_unavailable"])
+                    current_operating_mode_words = [
+                        int(mode_read.raw_words[0])]
+                    operating_mode_write_needed = (
+                        current_operating_mode_words !=
+                        list(operating_mode_target_words))
+                planning_current = dict(current)
+                if operating_mode_restore_required:
+                    planning_current["mode"] = int(
+                        operating_mode_target_words[0])
+                    planning_current["mode_raw"] = list(
+                        operating_mode_target_words)
+                steps = (self._restoration_steps(planning_current, original)
                          if passive_restore_required else [])
                 power_factor_write_needed = False
                 current_power_factor_words: list[int] | None = None
@@ -8563,6 +9159,7 @@ class AutonomousExecutionManager:
                         current_feed_in_words !=
                         list(feed_in_target_words))
                 required_writes = len(steps) + (
+                    1 if operating_mode_write_needed else 0) + (
                     1 if feed_in_write_needed else 0) + (
                     1 if power_factor_write_needed else 0) + (
                     1 if peak_shaving_write_needed else 0)
@@ -8617,6 +9214,81 @@ class AutonomousExecutionManager:
                         "no write was sent",
                         ["state_persistence_failed"])
                 completed_steps: list[dict[str, Any]] = []
+                if operating_mode_restore_required:
+                    if operating_mode_write_needed:
+                        operating_mode_result = self._write_words(
+                            authorization, 0x1110,
+                            list(operating_mode_target_words),
+                            pre_write_words=current_operating_mode_words,
+                            desired=(
+                                restoration_desired
+                                if passive_restore_required
+                                else preflight_desired),
+                            restoration_target=(
+                                original if passive_restore_required
+                                else None),
+                            restoration_write=True)
+                        if operating_mode_result.get("request_status") != \
+                                "success":
+                            mode_category = str(
+                                operating_mode_result.get("error_category") or
+                                "operating_mode_restoration_failed")
+                            self._state["state"] = (
+                                STATE_RECOVERY_REQUIRED
+                                if self._unresolved_write else STATE_FAULT)
+                            self._state["reason"] = mode_category
+                            self._state["last_preflight_blockers"] = [
+                                mode_category]
+                            if acquired_here or self._state.get(
+                                    "ownership_held"):
+                                self._ownership_release(
+                                    "operating_mode_restoration_failed",
+                                    best_effort=True)
+                            self._persist()
+                            self._emit(
+                                "autonomous_operating_mode_restore_blocked",
+                                "error", {
+                                    "error_category": mode_category,
+                                    "message": str(
+                                        operating_mode_result.get("message")
+                                        or mode_category),
+                                    "blockers": [mode_category],
+                                    "target_words": list(
+                                        operating_mode_target_words),
+                                    "physical_transmission": bool(
+                                        operating_mode_result.get(
+                                            "physical_transmission")),
+                                    "no_automatic_retry": True,
+                                })
+                            return self._blocked_result(
+                                mode_category,
+                                "Operating mode restoration failed; no "
+                                "automatic retry; operator reconciliation "
+                                "required",
+                                [mode_category],
+                                completed_steps=completed_steps)
+                        current["mode"] = int(
+                            operating_mode_target_words[0])
+                        current["mode_raw"] = list(
+                            operating_mode_target_words)
+                        completed_steps.append({
+                            "kind": "operating_mode",
+                            "address": 0x1110,
+                            "words": list(operating_mode_target_words),
+                            "target": "restore_operating_mode",
+                        })
+                    updated_operating_mode_record = dict(
+                        operating_mode_record)
+                    updated_operating_mode_record["verified"] = True
+                    updated_operating_mode_record["restored_at"] = \
+                        _utc_iso(self.wall_clock)
+                    self._state["operating_mode_restoration"] = \
+                        updated_operating_mode_record
+                    self._state["operating_mode_restoration_required"] = \
+                        False
+                    self._state["operating_mode_restoration_verified"] = \
+                        True
+                    operating_mode_record = updated_operating_mode_record
                 if peak_shaving_restore_required:
                     if peak_shaving_write_needed:
                         peak_shaving_result = self._write_words(
@@ -8983,6 +9655,10 @@ class AutonomousExecutionManager:
                             "timeout_action")},
                     "original_snapshot_digest": (
                         self._original or {}).get("capture_sha256"),
+                    "operating_mode_restoration": operating_mode_record,
+                    "operating_mode_restoration_verified": bool(
+                        self._state.get(
+                            "operating_mode_restoration_verified")),
                     "feed_in_limit_restoration": feed_in_record,
                     "feed_in_limit_restoration_verified": bool(
                         self._state.get(
@@ -9002,6 +9678,13 @@ class AutonomousExecutionManager:
                     "success",
                     message="Original configuration restored and freshly verified; EMS stopped",
                     restored_verified=True,
+                    operating_mode_restoration=operating_mode_record,
+                    operating_mode_restoration_required=bool(
+                        self._state.get(
+                            "operating_mode_restoration_required")),
+                    operating_mode_restoration_verified=bool(
+                        self._state.get(
+                            "operating_mode_restoration_verified")),
                     feed_in_limit_restoration=feed_in_record,
                     feed_in_limit_restoration_required=bool(
                         self._state.get(
@@ -10524,6 +11207,10 @@ class AutonomousExecutionManager:
             return self.apply_peak_shaving_thresholds(payload)
         if action == "restore-peak-shaving-thresholds":
             return self.restore_peak_shaving_thresholds(payload)
+        if action == "set-operating-mode":
+            return self.set_operating_mode(payload)
+        if action == "restore-operating-mode":
+            return self.restore_operating_mode(payload)
         if action == "stop-restore":
             return self.stop_and_restore(payload)
         if action == "reconcile":
@@ -11221,6 +11908,91 @@ class AutonomousExecutionManager:
         peak_shaving_apply_action["warnings"] = (
             [] if peak_current_mode == 4
             else ["peak_shaving_mode_not_4_informational"])
+        operating_mode_scope_present = "operating_mode" in summary_scopes
+        operating_mode_restore_required = bool(
+            self._state.get("operating_mode_restoration_required"))
+        operating_mode_apply_reason: str | None = None
+        operating_mode_apply_blockers: list[str] = []
+        if not configured:
+            operating_mode_apply_reason = reason or "execution_disabled"
+            operating_mode_apply_blockers = list(
+                base_blockers or [operating_mode_apply_reason])
+        elif supervised:
+            operating_mode_apply_reason = \
+                "supervised_commissioning_only_supports_start"
+            operating_mode_apply_blockers = [operating_mode_apply_reason]
+        elif persistence_blocked:
+            operating_mode_apply_reason = reason or "state_persistence_failed"
+            operating_mode_apply_blockers = [operating_mode_apply_reason]
+        elif self._unresolved_write:
+            operating_mode_apply_reason = "recovery_required"
+            operating_mode_apply_blockers = ["recovery_required"]
+        elif restoration_failed:
+            operating_mode_apply_reason = "recovery_required"
+            operating_mode_apply_blockers = [
+                "recovery_required", "restoration_failed"]
+        elif state != STATE_ACTIVE:
+            operating_mode_apply_reason = reason or "not_active"
+            operating_mode_apply_blockers = [operating_mode_apply_reason]
+        elif not operating_mode_scope_present:
+            operating_mode_apply_reason = "operating_mode_scope_missing"
+            operating_mode_apply_blockers = [operating_mode_apply_reason]
+        elif operating_mode_restore_required:
+            operating_mode_apply_reason = \
+                "operating_mode_restoration_required"
+            operating_mode_apply_blockers = [operating_mode_apply_reason]
+        else:
+            try:
+                mode_active_target = self._required_active_profile()
+            except Exception:
+                mode_active_target = None
+            if mode_active_target is not None:
+                budget_blocker = self._normal_write_budget_blocker(
+                    1, mode_active_target)
+                if budget_blocker is not None:
+                    operating_mode_apply_reason = str(
+                        budget_blocker.get("error_category") or
+                        "preflight_blocked")
+                    operating_mode_apply_blockers = [
+                        operating_mode_apply_reason]
+        operating_mode_apply_available = operating_mode_apply_reason is None
+        operating_mode_restore_reason: str | None = None
+        operating_mode_restore_blockers: list[str] = []
+        if not configured:
+            operating_mode_restore_reason = reason or "execution_disabled"
+            operating_mode_restore_blockers = list(
+                base_blockers or [operating_mode_restore_reason])
+        elif persistence_blocked:
+            operating_mode_restore_reason = (
+                reason or "state_persistence_failed")
+            operating_mode_restore_blockers = [
+                operating_mode_restore_reason]
+        elif self._unresolved_write:
+            operating_mode_restore_reason = "recovery_required"
+            operating_mode_restore_blockers = ["recovery_required"]
+        elif not operating_mode_restore_required:
+            operating_mode_restore_reason = \
+                "operating_mode_restoration_not_required"
+            operating_mode_restore_blockers = [
+                operating_mode_restore_reason]
+        elif not operating_mode_scope_present:
+            operating_mode_restore_reason = "operating_mode_scope_missing"
+            operating_mode_restore_blockers = [
+                operating_mode_restore_reason]
+        else:
+            mode_record, mode_target_words = \
+                self._operating_mode_restoration_record()
+            if mode_record is None or mode_target_words is None:
+                operating_mode_restore_reason = \
+                    "operating_mode_restoration_snapshot_invalid"
+                operating_mode_restore_blockers = [
+                    operating_mode_restore_reason]
+            elif state not in feed_restore_states:
+                operating_mode_restore_reason = "restoration_state_invalid"
+                operating_mode_restore_blockers = [
+                    operating_mode_restore_reason]
+        operating_mode_restore_available = (
+            operating_mode_restore_reason is None)
         return {
             "start": action(
                 start_available, start_reason, start_blockers or None),
@@ -11271,12 +12043,20 @@ class AutonomousExecutionManager:
             "restore-peak-shaving-thresholds": action(
                 peak_shaving_restore_available, peak_shaving_restore_reason,
                 peak_shaving_restore_blockers),
+            "set-operating-mode": action(
+                operating_mode_apply_available, operating_mode_apply_reason,
+                operating_mode_apply_blockers),
+            "restore-operating-mode": action(
+                operating_mode_restore_available,
+                operating_mode_restore_reason,
+                operating_mode_restore_blockers),
             "stop-restore": action(
                 configured and bool(self._original) and
                 (self._state.get("restoration_required") or
                  self._state.get("feed_in_limit_restoration_required") or
                  self._state.get("power_factor_restoration_required") or
-                 self._state.get("peak_shaving_restoration_required")) and
+                 self._state.get("peak_shaving_restoration_required") or
+                 self._state.get("operating_mode_restoration_required")) and
                 not self._unresolved_write and
                 not persistence_blocked and
                 state in stop_restore_states,
@@ -11535,6 +12315,15 @@ class AutonomousExecutionManager:
                 self._state.get("peak_shaving_restoration_required")),
             "peak_shaving_restoration_verified": bool(
                 self._state.get("peak_shaving_restoration_verified")),
+            "operating_mode_restoration": (
+                dict(self._state.get("operating_mode_restoration"))
+                if isinstance(
+                    self._state.get("operating_mode_restoration"), Mapping)
+                else None),
+            "operating_mode_restoration_required": bool(
+                self._state.get("operating_mode_restoration_required")),
+            "operating_mode_restoration_verified": bool(
+                self._state.get("operating_mode_restoration_verified")),
             "unresolved_write": dict(self._unresolved_write)
             if self._unresolved_write else None,
             "last_verified_actual": self._last_verified_actual,

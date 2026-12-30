@@ -2365,6 +2365,312 @@ def test_peak_shaving_stop_and_restore_restores_obligations(tmp_path):
         controller.close()
 
 
+def _operating_mode_controller(
+        tmp_path: Path, *, mode_values: tuple[int, ...] = (0, 3, 4),
+        include_feed_scope: bool = False,
+        include_remote_scope: bool = False,
+        include_peak_scope: bool = False):
+    gateway = FakeAutonomousGateway()
+    gateway.blocks[0x1023] = [0, 0]
+    gateway.blocks[0x1105] = [0, 1000, 1000, 0, 100]
+    gateway.blocks[0x1130] = [0, 100, 0, 100]
+    ownership = FakeOwnership()
+    base_scopes = list(_authorization_payload()["scopes"])
+    scopes = [
+        dict(base_scopes[0], allowed_values=list(mode_values)),
+        base_scopes[1],
+    ]
+    if include_feed_scope:
+        scopes.append(_feed_in_limit_scope())
+    if include_remote_scope:
+        scopes.append(_remote_power_block_scope())
+    if include_peak_scope:
+        scopes.append(_peak_shaving_thresholds_scope())
+    config = load_controller_config(
+        _write_auth_with_scopes(tmp_path, scopes))
+    clock = FakeClock()
+    controller = ShadowController(
+        config, transport=ReadOnlyFakeTransport(),
+        execution_reader=gateway, execution_writer=gateway,
+        execution_ownership=ownership, clock=clock.monotonic,
+        wall_clock=clock.wall)
+    return controller, gateway, ownership, clock
+
+
+def test_operating_mode_validation_gating_and_explicit_restore(tmp_path):
+    controller, gateway, _ownership, _ = _operating_mode_controller(
+        tmp_path / "scope-0-3", mode_values=(0, 3))
+    try:
+        assert controller.start_ems()["request_status"] == "success"
+        attempts_before = len(gateway.write_attempts)
+        blocked = controller.set_operating_mode_ems({"mode": 4})
+        assert blocked["request_status"] == "failure"
+        assert blocked["error_category"] == "operating_mode_value_not_allowed"
+        assert len(gateway.write_attempts) == attempts_before
+        assert gateway.mode() == 3
+    finally:
+        controller.close()
+
+    controller, gateway, _ownership, _ = _operating_mode_controller(
+        tmp_path / "main")
+    try:
+        attempts_before = len(gateway.write_attempts)
+        blocked = controller.set_operating_mode_ems({"mode": 4})
+        assert blocked["error_category"] == "execution_state_invalid"
+        assert len(gateway.write_attempts) == attempts_before
+        assert controller.start_ems()["request_status"] == "success"
+        schedule_before = list(gateway.blocks[0x1187])
+        snapshot_path = tmp_path / "main" / "state" / "original-snapshot.json"
+        original_bytes = snapshot_path.read_bytes()
+        original_digest = controller.execution_status()[
+            "original_snapshot"]["digest"]
+        attempts_before = len(gateway.write_attempts)
+        for payload in (
+                {"mode": 5}, {"mode": 2}, {"mode": True}, {},
+                {"mode": 4, "extra": 1}):
+            invalid = controller.set_operating_mode_ems(payload)
+            assert invalid["request_status"] == "failure"
+            assert invalid["error_category"] == \
+                "operating_mode_value_not_allowed"
+        assert len(gateway.write_attempts) == attempts_before
+        status = controller.execution_status()
+        assert "set-operating-mode" in status["actions"]
+        assert "restore-operating-mode" in status["actions"]
+        assert status["actions"]["set-operating-mode"]["available"] is True
+        assert status["actions"]["set-operating-mode"]["blockers"] == []
+        restore_action = status["actions"]["restore-operating-mode"]
+        assert restore_action["available"] is False
+        assert restore_action["reason"] == (
+            "operating_mode_restoration_not_required")
+
+        original_scope = controller.execution._authorization_scope
+        controller.execution._authorization_scope = lambda auth, address: (
+            None if address == 0x1110 else original_scope(auth, address))
+        missing = controller.set_operating_mode_ems({"mode": 4})
+        assert missing["error_category"] == "operating_mode_scope_missing"
+        assert len(gateway.write_attempts) == attempts_before
+        del controller.execution._authorization_scope
+        controller.execution._authorization_scope = original_scope
+
+        controller.execution._ownership_lease_valid_for_active = \
+            lambda: (False, "lease_lost")
+        blocked = controller.set_operating_mode_ems({"mode": 4})
+        assert blocked["error_category"] == "ownership_conflict"
+        assert "lease_lost" in blocked["blockers"]
+        assert len(gateway.write_attempts) == attempts_before
+        del controller.execution._ownership_lease_valid_for_active
+
+        original_read = controller.execution._read_operating_mode_direct
+        controller.execution._read_operating_mode_direct = lambda: \
+            ReadOutcome(
+                False, None, "timeout", "synthetic direct read failure",
+                retryable_communication_error=True)
+        blocked = controller.set_operating_mode_ems({"mode": 4})
+        assert blocked["error_category"] == \
+            "operating_mode_readback_unavailable"
+        assert blocked["physical_transmission"] is False
+        assert len(gateway.write_attempts) == attempts_before
+        controller.execution._read_operating_mode_direct = original_read
+
+        applied = controller.set_operating_mode_ems({"mode": 4})
+        assert applied["request_status"] == "success", applied
+        assert applied["raw_words"] == [4]
+        assert applied["previous_words"] == [3]
+        assert gateway.writes[-1] == (0x1110, [4])
+        assert gateway.write_attempts[-1] == (0x1110, [4])
+        assert applied["readback_raw_words"] == [4]
+        assert gateway.blocks[0x1187] == schedule_before
+        status = controller.execution_status()
+        assert status["operating_mode_restoration_required"] is True
+        assert status["operating_mode_restoration_verified"] is False
+        assert status["operating_mode_restoration"]["raw_words"] == [3]
+        assert status["operating_mode_restoration"]["written_words"] == [4]
+        assert status["power_factor_restoration_required"] is False
+        assert status["feed_in_limit_restoration_required"] is False
+        assert status["peak_shaving_restoration_required"] is False
+        assert status["restoration_required"] is True
+        assert status["original_snapshot"]["digest"] == original_digest
+        assert snapshot_path.read_bytes() == original_bytes
+        assert status["actions"]["set-operating-mode"]["available"] is False
+        assert status["actions"]["set-operating-mode"]["reason"] == (
+            "operating_mode_restoration_required")
+        assert status["actions"]["restore-operating-mode"]["available"] is True
+
+        attempts_before = len(gateway.write_attempts)
+        second = controller.set_operating_mode_ems({"mode": 0})
+        assert second["error_category"] == \
+            "operating_mode_restoration_required"
+        assert len(gateway.write_attempts) == attempts_before
+
+        restored = controller.restore_operating_mode_ems()
+        assert restored["request_status"] == "success", restored
+        assert gateway.writes[-1] == (0x1110, [3])
+        assert gateway.blocks[0x1110] == [3]
+        assert gateway.blocks[0x1187] == schedule_before
+        status = controller.execution_status()
+        assert status["operating_mode_restoration_required"] is False
+        assert status["operating_mode_restoration_verified"] is True
+        assert status["operating_mode_restoration"]["raw_words"] == [3]
+        assert status["restoration_required"] is True
+        assert status["restoration_verified"] is False
+        assert status["feed_in_limit_restoration_required"] is False
+        assert status["power_factor_restoration_required"] is False
+        assert status["peak_shaving_restoration_required"] is False
+        assert snapshot_path.read_bytes() == original_bytes
+    finally:
+        controller.close()
+
+
+def test_operating_mode_readback_mismatch_unresolved_no_retry(tmp_path):
+    controller, gateway, _ownership, _ = _operating_mode_controller(tmp_path)
+    try:
+        assert controller.start_ems()["request_status"] == "success"
+        snapshot_path = tmp_path / "state" / "original-snapshot.json"
+        original_bytes = snapshot_path.read_bytes()
+        schedule_before = list(gateway.blocks[0x1187])
+        gateway.write_mode = "readback_mismatch"
+        attempts_before = len(gateway.write_attempts)
+        failed = controller.set_operating_mode_ems({"mode": 4})
+        assert failed["request_status"] == "failure"
+        assert failed["error_category"] == "readback_mismatch"
+        assert len(gateway.write_attempts) == attempts_before + 1
+        status = controller.execution_status()
+        assert status["state"] == STATE_RECOVERY_REQUIRED
+        assert status["ownership"]["held"] is False
+        assert status["unresolved_write"]["register_address"] == 0x1110
+        assert status["unresolved_write"]["expected_words"] == [4]
+        assert status["unresolved_write"]["pre_write_words"] == [3]
+        assert status["operating_mode_restoration_required"] is True
+        assert status["power_factor_restoration_required"] is False
+        assert status["feed_in_limit_restoration_required"] is False
+        assert status["peak_shaving_restoration_required"] is False
+        assert status["restoration_required"] is True
+        assert gateway.blocks[0x1187] == schedule_before
+        assert snapshot_path.read_bytes() == original_bytes
+
+        controller.execution.supervise()
+        assert controller.set_operating_mode_ems(
+            {"mode": 4})["error_category"] == "recovery_required"
+        assert controller.restore_operating_mode_ems()[
+            "error_category"] == "recovery_required"
+        assert len(gateway.write_attempts) == attempts_before + 1
+
+        reconciled = controller.reconcile_ems({"confirm": True})
+        assert reconciled["request_status"] == "success"
+        assert controller.execution_status()["unresolved_write"] is None
+        assert len(gateway.write_attempts) == attempts_before + 1
+        gateway.write_mode = None
+        restored = controller.restore_operating_mode_ems()
+        assert restored["request_status"] == "success", restored
+        assert gateway.blocks[0x1110] == [3]
+        assert gateway.blocks[0x1187] == schedule_before
+        status = controller.execution_status()
+        assert status["restoration_required"] is True
+        assert status["operating_mode_restoration_required"] is False
+        assert status["operating_mode_restoration_verified"] is True
+        assert snapshot_path.read_bytes() == original_bytes
+    finally:
+        controller.close()
+
+
+def test_operating_mode_restore_preserves_other_restoration_flags(tmp_path):
+    controller, gateway, _ownership, _ = _operating_mode_controller(
+        tmp_path / "independent", include_feed_scope=True,
+        include_remote_scope=True, include_peak_scope=True)
+    try:
+        assert controller.start_ems()["request_status"] == "success"
+        snapshot_path = (
+            tmp_path / "independent" / "state" / "original-snapshot.json")
+        original_bytes = snapshot_path.read_bytes()
+        schedule_before = list(gateway.blocks[0x1187])
+        assert controller.apply_feed_in_limit_ems(
+            {"mode": 1, "power_w": 100})["request_status"] == "success"
+        assert controller.apply_power_factor_ems(
+            {"power_factor": 0.95})["request_status"] == "success"
+        assert controller.apply_peak_shaving_thresholds_ems(
+            {"threshold_1_w": 150, "threshold_2_w": 250}
+        )["request_status"] == "success"
+        assert controller.set_operating_mode_ems(
+            {"mode": 4})["request_status"] == "success"
+        status = controller.execution_status()
+        assert status["operating_mode_restoration_required"] is True
+        assert status["feed_in_limit_restoration_required"] is True
+        assert status["power_factor_restoration_required"] is True
+        assert status["peak_shaving_restoration_required"] is True
+        assert status["restoration_required"] is True
+
+        restored = controller.restore_operating_mode_ems()
+        assert restored["request_status"] == "success", restored
+        assert gateway.blocks[0x1110] == [3]
+        assert gateway.blocks[0x1187] == schedule_before
+        status = controller.execution_status()
+        assert status["operating_mode_restoration_required"] is False
+        assert status["operating_mode_restoration_verified"] is True
+        assert status["feed_in_limit_restoration_required"] is True
+        assert status["feed_in_limit_restoration_verified"] is False
+        assert status["power_factor_restoration_required"] is True
+        assert status["power_factor_restoration_verified"] is False
+        assert status["peak_shaving_restoration_required"] is True
+        assert status["peak_shaving_restoration_verified"] is False
+        assert status["restoration_required"] is True
+        assert status["restoration_verified"] is False
+        assert snapshot_path.read_bytes() == original_bytes
+    finally:
+        controller.close()
+
+
+def test_operating_mode_stop_and_restore_restores_independent_obligations(
+        tmp_path):
+    controller, gateway, _ownership, _ = _operating_mode_controller(
+        tmp_path / "stop-restore", include_feed_scope=True,
+        include_peak_scope=True)
+    try:
+        assert controller.start_ems()["request_status"] == "success"
+        snapshot_path = (
+            tmp_path / "stop-restore" / "state" / "original-snapshot.json")
+        original_bytes = snapshot_path.read_bytes()
+        assert controller.apply_peak_shaving_thresholds_ems(
+            {"threshold_1_w": 150, "threshold_2_w": 250}
+        )["request_status"] == "success"
+        assert controller.apply_feed_in_limit_ems(
+            {"mode": 1, "power_w": 100})["request_status"] == "success"
+        assert controller.set_operating_mode_ems(
+            {"mode": 4})["request_status"] == "success"
+        status = controller.execution_status()
+        assert status["actions"]["stop-restore"]["available"] is True
+        writes_before = len(gateway.write_attempts)
+        restored = controller.stop_and_restore_ems()
+        assert restored["request_status"] == "success", restored
+        restore_attempts = gateway.write_attempts[writes_before:]
+        assert (0x1110, [3]) in restore_attempts
+        assert (0x1130, [0, 100, 0, 100]) in restore_attempts
+        assert (0x1023, [0, 0]) in restore_attempts
+        assert any(address == 0x1187 for address, _ in restore_attempts)
+        assert any(step.get("kind") == "operating_mode"
+                   for step in restored["completed_steps"])
+        assert any(step.get("kind") == "peak_shaving_thresholds"
+                   for step in restored["completed_steps"])
+        assert any(step.get("kind") == "feed_in_limit"
+                   for step in restored["completed_steps"])
+        assert gateway.mode() == 0
+        assert gateway.schedule() == {"gdes_w": 0, "blo_w": 0, "bup_w": 0}
+        assert gateway.blocks[0x1130] == [0, 100, 0, 100]
+        assert gateway.blocks[0x1023] == [0, 0]
+        status = controller.execution_status()
+        assert status["state"] == STATE_MONITORING
+        assert status["operating_mode_restoration_required"] is False
+        assert status["operating_mode_restoration_verified"] is True
+        assert status["peak_shaving_restoration_required"] is False
+        assert status["peak_shaving_restoration_verified"] is True
+        assert status["feed_in_limit_restoration_required"] is False
+        assert status["feed_in_limit_restoration_verified"] is True
+        assert status["restoration_required"] is False
+        assert status["restoration_verified"] is True
+        assert snapshot_path.read_bytes() == original_bytes
+    finally:
+        controller.close()
+
+
 def _power_factor_controller(
         tmp_path: Path, *, include_scopes: bool = True,
         include_feed_scope: bool = False):

@@ -698,6 +698,7 @@ class EmsControllerProxy:
                    "restore-power-factor",
                    "apply-peak-shaving-thresholds",
                    "restore-peak-shaving-thresholds",
+                   "set-operating-mode", "restore-operating-mode",
                    "stop-restore", "reconcile"}
         if action not in allowed:
             raise EmsControllerProxyError(
