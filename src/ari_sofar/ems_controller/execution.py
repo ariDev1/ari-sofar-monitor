@@ -46,6 +46,10 @@ from .config import (
     EXECUTION_MODE_PERMANENT, EXECUTION_MODE_SUPERVISED, FIXED_PASSIVE,
     ExecutionConfig, EmsControllerConfig, controller_device_identity,
 )
+from .client import (
+    READ_RETRY_ATTEMPTS, READ_RETRY_BACKOFF_S, READ_RETRYABLE_CATEGORIES,
+    ReadOutcome, read_outcome_with_retry,
+)
 from .desired import DesiredConfigError, validate_desired_payload
 from .plan import (
     BLOCK_SPECS, MASK_SPECS, decode_block, full_block_supported,
@@ -2840,7 +2844,6 @@ class AutonomousExecutionManager:
     def _read_single(self, address: int, quantity: int, *,
                      read_client: Any | None = None,
                      max_age_s: float | None = None):
-        from .client import ReadOutcome
         if read_client is not None:
             active_client = read_client
         else:
@@ -2849,30 +2852,41 @@ class AutonomousExecutionManager:
             active_client = (self._default_transaction_read_client()
                              if self._command_transaction_active
                              else self._read_client)
-        try:
-            outcome = active_client.read(address, quantity)
-        except Exception as exc:
-            return ReadOutcome(
-                False, None, "communication_error",
-                f"{type(exc).__name__}: {exc}",
-                retryable_communication_error=True)
-        if isinstance(outcome, Mapping):
-            outcome = ReadOutcome(
-                bool(outcome.get("ok")), outcome.get("raw_words"),
-                outcome.get("category"), outcome.get("message"),
-                exception_code=outcome.get("exception_code"),
-                retryable_communication_error=bool(
-                    outcome.get("retryable_communication_error")),
-                source=outcome.get("source"),
-                request_started_at=outcome.get("request_started_at"),
-                response_received_at=outcome.get("response_received_at"),
-                latency_ms=outcome.get("latency_ms"),
-                snapshot_sequence=outcome.get("snapshot_sequence"),
-                age_s=outcome.get("age_s"),
-                provenance=(dict(outcome["provenance"])
-                            if isinstance(outcome.get("provenance"), Mapping)
-                            else None),
-                snapshot_generation=outcome.get("snapshot_generation"))
+
+        def read_attempt() -> ReadOutcome:
+            try:
+                outcome = active_client.read(address, quantity)
+            except Exception as exc:
+                return ReadOutcome(
+                    False, None, "communication_error",
+                    f"{type(exc).__name__}: {exc}",
+                    retryable_communication_error=True)
+            if isinstance(outcome, Mapping):
+                outcome = ReadOutcome(
+                    bool(outcome.get("ok")), outcome.get("raw_words"),
+                    outcome.get("category"), outcome.get("message"),
+                    exception_code=outcome.get("exception_code"),
+                    retryable_communication_error=bool(
+                        outcome.get("retryable_communication_error")),
+                    source=outcome.get("source"),
+                    request_started_at=outcome.get("request_started_at"),
+                    response_received_at=outcome.get("response_received_at"),
+                    latency_ms=outcome.get("latency_ms"),
+                    snapshot_sequence=outcome.get("snapshot_sequence"),
+                    age_s=outcome.get("age_s"),
+                    provenance=(dict(outcome["provenance"])
+                                if isinstance(outcome.get("provenance"), Mapping)
+                                else None),
+                    snapshot_generation=outcome.get("snapshot_generation"))
+            return outcome
+
+        if getattr(active_client, "handles_transient_read_retry", False):
+            outcome = read_attempt()
+        else:
+            discard = getattr(active_client, "discard_cached_snapshot", None)
+            outcome = read_outcome_with_retry(
+                read_attempt,
+                on_retry=discard if callable(discard) else None)
         if outcome.ok:
             check = outcome_timestamp_check(
                 outcome, now=self.wall_clock(),
@@ -3088,16 +3102,57 @@ class AutonomousExecutionManager:
         return bool(non_transient) and set(non_transient) <= {
             "inverter_not_on_grid_operating_state_2"}
 
+    @staticmethod
+    def _snapshot_read_retryable(
+            snapshot: Mapping[str, Any], blockers: list[str],
+            comm_failure: bool) -> bool:
+        """Retry whole snapshot reads only for transient missing evidence."""
+        if not blockers:
+            return False
+        failures = snapshot.get("read_failure_categories")
+        if not isinstance(failures, Mapping) or not failures:
+            return False
+        categories: list[str] = []
+        for value in failures.values():
+            if isinstance(value, str):
+                categories.append(value)
+            elif isinstance(value, (list, tuple, set)):
+                categories.extend(str(item) for item in value)
+        if not categories:
+            return False
+        return all(category in READ_RETRYABLE_CATEGORIES
+                   for category in categories)
+
     def _read_fresh_snapshot(
             self, *, read_client: Any | None = None
     ) -> tuple[dict[str, Any], list[str], bool]:
-        if read_client is not None:
-            session = getattr(read_client, "stable_snapshot", None)
-            if callable(session):
-                with session():
-                    return self._read_fresh_snapshot_inner(
+        result: tuple[dict[str, Any], list[str], bool] | None = None
+        for attempt in range(READ_RETRY_ATTEMPTS):
+            if read_client is not None:
+                session = getattr(read_client, "stable_snapshot", None)
+                if callable(session):
+                    with session():
+                        result = self._read_fresh_snapshot_inner(
+                            read_client=read_client)
+                else:
+                    result = self._read_fresh_snapshot_inner(
                         read_client=read_client)
-        return self._read_fresh_snapshot_inner(read_client=read_client)
+            else:
+                result = self._read_fresh_snapshot_inner(read_client=None)
+            snapshot, blockers, comm_failure = result
+            if attempt >= READ_RETRY_ATTEMPTS - 1 or \
+                    not self._snapshot_read_retryable(
+                        snapshot, blockers, comm_failure):
+                return result
+            discard = getattr(read_client, "discard_cached_snapshot", None)
+            if callable(discard):
+                discard()
+            delay = READ_RETRY_BACKOFF_S[min(
+                attempt, len(READ_RETRY_BACKOFF_S) - 1)
+            ] if READ_RETRY_BACKOFF_S else 0.0
+            if delay > 0:
+                time.sleep(delay)
+        return result  # pragma: no cover - loop always returns
 
     def _read_fresh_snapshot_inner(
             self, *, read_client: Any | None = None

@@ -196,11 +196,37 @@ class _GenerationReadClient:
         pass
 
 
-def _incident_controller(tmp_path, name: str):
+class _RestartBlipSnapshotSource(_IncidentSnapshotSource):
+    """Fail selected snapshot blocks with gateway_unavailable once on demand."""
+
+    def __init__(self, clock, gateway):
+        super().__init__(clock, gateway)
+        self.blip_next_fetch = False
+
+    def fetch_snapshot(self) -> dict:
+        snapshot = super().fetch_snapshot()
+        if self.blip_next_fetch:
+            self.blip_next_fetch = False
+            for name in ("fault_words_1_18", "bms_alarms"):
+                snapshot["blocks"][name].update({
+                    "outcome": "gateway_unavailable",
+                    "fresh": False,
+                    "raw_words": None,
+                    "error": "Gateway unavailable during restart",
+                    "error_category": "gateway_unavailable",
+                    "request_started_at": None,
+                    "response_received_at": None,
+                    "latency_ms": None,
+                })
+        return snapshot
+
+
+def _incident_controller(tmp_path, name: str, *,
+                         source_class=_IncidentSnapshotSource):
     config = _snapshot_config(tmp_path, name)
     clock = FakeClock()
     gateway = FakeAutonomousGateway()
-    source = _IncidentSnapshotSource(clock, gateway)
+    source = source_class(clock, gateway)
     adapter = SnapshotReadClient(
         config.snapshot, client=source, clock=clock.monotonic,
         wall_clock=clock.wall)
@@ -221,6 +247,60 @@ def _incident_controller(tmp_path, name: str):
 
 def _original_snapshot_bytes(tmp_path, name: str) -> bytes:
     return (tmp_path / name / "state" / "original-snapshot.json").read_bytes()
+
+
+def test_transient_gateway_restart_blip_retry_keeps_active_without_writes(
+        tmp_path, monkeypatch):
+    monkeypatch.setattr("time.sleep", lambda _seconds: None)
+    name = "gateway-restart-blip"
+    controller, gateway, source, ownership, clock = _incident_controller(
+        tmp_path, name, source_class=_RestartBlipSnapshotSource)
+    original_path = tmp_path / name / "state" / "original-snapshot.json"
+    original_bytes = original_path.read_bytes()
+    try:
+        writes_before = len(gateway.write_attempts)
+        owner_before = ownership.holder
+        fetches_before = source.fetch_count
+        source.blip_next_fetch = True
+        clock.advance(1.0)
+        status = controller.execution.supervise()
+        assert status["state"] == STATE_ACTIVE, status
+        assert status["reason"] == "active_fixed_passive_verified_unchanged"
+        assert status["ownership"]["held"] is True
+        assert ownership.holder == owner_before
+        assert status["last_preflight_blockers"] == []
+        assert status["restoration_required"] is True
+        assert status["unresolved_write"] is None
+        assert len(gateway.write_attempts) == writes_before
+        assert source.fetch_count == fetches_before + 2
+        assert original_path.read_bytes() == original_bytes
+        events = [event["event"] for event in controller.events(
+            limit=200)["events"]]
+        assert "autonomous_supervision_blocked" not in events
+    finally:
+        controller.close()
+
+
+def test_snapshot_preflight_does_not_retry_nontransient_refusal(
+        tmp_path, monkeypatch):
+    monkeypatch.setattr("time.sleep", lambda _seconds: None)
+    controller, gateway, source, _ownership, clock = _incident_controller(
+        tmp_path, "snapshot-refusal")
+    try:
+        fetches_before = source.fetch_count
+        writes_before = len(gateway.write_attempts)
+        source.block_failures = {
+            "fault_words_1_18": "register_not_allowed",
+        }
+        clock.advance(1.0)
+        status = controller.execution.supervise()
+        assert source.fetch_count == fetches_before + 1
+        assert status["state"] == STATE_FAULT
+        assert "evidence_read_failed:fault_words_1_18" in \
+            status["last_preflight_blockers"]
+        assert len(gateway.write_attempts) == writes_before
+    finally:
+        controller.close()
 
 
 def test_transient_mask_reacquisition_degrades_and_auto_recovers_without_writes(

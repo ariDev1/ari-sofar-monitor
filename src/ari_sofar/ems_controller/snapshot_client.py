@@ -7,7 +7,7 @@ import time
 from typing import Any, Callable, Mapping
 import uuid
 
-from .client import ReadOutcome
+from .client import ReadOutcome, read_outcome_with_retry
 from .config import SnapshotSourceConfig
 from .timestamp_integrity import (
     check_evidence_timestamps, check_snapshot_generated_at, parse_timestamp,
@@ -69,6 +69,7 @@ class SnapshotReadClient:
     """
 
     CACHE_TTL_S = 0.5
+    handles_transient_read_retry = True
     RETRYABLE_ON_DEMAND = frozenset({
         "communication_error", "timeout", "connection_lost",
         "connection_error", "gateway_unavailable", "gateway_timeout",
@@ -429,7 +430,25 @@ class SnapshotReadClient:
                 return block, address - b_address
         return None, 0
 
+    def discard_cached_snapshot(self) -> None:
+        """Drop an unpinned cached snapshot so a retry refetches fresh data."""
+        with self._lock:
+            if self._pin_depth > 0:
+                return
+            self._snapshot = None
+            self._fetched_mono = None
+            self._pinned_snapshot = None
+
     def read(self, address: int, count: int) -> ReadOutcome:
+        if self._pin_depth > 0:
+            # Inside stable_snapshot a pinned generation must stay coherent;
+            # `_read_fresh_snapshot` retries the whole snapshot instead.
+            return self._read_once(address, count)
+        return read_outcome_with_retry(
+            lambda: self._read_once(address, count),
+            on_retry=self.discard_cached_snapshot)
+
+    def _read_once(self, address: int, count: int) -> ReadOutcome:
         if self._closed:
             return ReadOutcome(False, None, "snapshot_unavailable",
                                "snapshot read client is closed",
@@ -546,6 +565,7 @@ class LocalAcquisitionReadClient:
     timestamps and provenance.  No register-write methods exist here.
     """
 
+    handles_transient_read_retry = True
     RETRYABLE_CATEGORIES = frozenset({
         "communication_error", "timeout", "connection_lost",
         "connection_error", "gateway_unavailable", "gateway_timeout",
@@ -612,6 +632,10 @@ class LocalAcquisitionReadClient:
         }
 
     def read(self, address: int, count: int) -> ReadOutcome:
+        return read_outcome_with_retry(
+            lambda: self._read_once(address, count))
+
+    def _read_once(self, address: int, count: int) -> ReadOutcome:
         if self._closed:
             return ReadOutcome(
                 False, None, "connection_lost",

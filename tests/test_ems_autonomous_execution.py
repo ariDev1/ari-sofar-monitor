@@ -2671,6 +2671,135 @@ def test_operating_mode_stop_and_restore_restores_independent_obligations(
         controller.close()
 
 
+def test_transient_readback_collision_is_retried_without_write_retry(
+        tmp_path, monkeypatch):
+    monkeypatch.setattr(execution_module.time, "sleep",
+                        lambda _seconds: None)
+    controller, gateway, _ownership, _ = _operating_mode_controller(tmp_path)
+    try:
+        assert controller.start_ems()["request_status"] == "success"
+        original_read = gateway.read
+        original_write = gateway.write_words
+        busy = {"remaining": 0, "reads": [], "writes": 0}
+
+        def read(address, count):
+            busy["reads"].append((address, count))
+            if address == 0x1110 and busy["remaining"] > 0:
+                busy["remaining"] -= 1
+                return ReadOutcome(
+                    False, None, "gateway_busy",
+                    "Serial channel has an active transaction",
+                    retryable_communication_error=True)
+            return original_read(address, count)
+
+        def write_words(register_address, words, **kwargs):
+            busy["writes"] += 1
+            result = original_write(register_address, words, **kwargs)
+            if register_address == 0x1110 and \
+                    result.get("request_status") == "success":
+                busy["remaining"] = 1
+            return result
+
+        gateway.read = read
+        gateway.write_words = write_words
+        attempts_before = len(gateway.write_attempts)
+        result = controller.set_operating_mode_ems({"mode": 4})
+        assert result["request_status"] == "success", result
+        assert result["readback_raw_words"] == [4]
+        assert busy["writes"] == 1
+        assert len(gateway.write_attempts) == attempts_before + 1
+        assert gateway.writes[-1] == (0x1110, [4])
+        status = controller.execution_status()
+        assert status["unresolved_write"] is None
+        assert status["state"] == STATE_ACTIVE
+    finally:
+        controller.close()
+
+
+def test_persistent_transient_readback_failure_keeps_fail_safe(
+        tmp_path, monkeypatch):
+    monkeypatch.setattr(execution_module.time, "sleep",
+                        lambda _seconds: None)
+    controller, gateway, _ownership, _ = _operating_mode_controller(tmp_path)
+    try:
+        assert controller.start_ems()["request_status"] == "success"
+        original_read = gateway.read
+        original_write = gateway.write_words
+        busy = {"remaining": 0, "reads": 0, "writes": 0}
+
+        def read(address, count):
+            if address == 0x1110 and busy["remaining"] > 0:
+                busy["remaining"] -= 1
+                busy["reads"] += 1
+                return ReadOutcome(
+                    False, None, "gateway_busy",
+                    "Serial channel has an active transaction",
+                    retryable_communication_error=True)
+            return original_read(address, count)
+
+        def write_words(register_address, words, **kwargs):
+            busy["writes"] += 1
+            result = original_write(register_address, words, **kwargs)
+            if register_address == 0x1110 and \
+                    result.get("request_status") == "success":
+                busy["remaining"] = 99
+            return result
+
+        gateway.read = read
+        gateway.write_words = write_words
+        attempts_before = len(gateway.write_attempts)
+        failed = controller.set_operating_mode_ems({"mode": 4})
+        assert failed["request_status"] == "failure"
+        assert failed["error_category"] == "fresh_readback_failed"
+        assert busy["writes"] == 1
+        assert len(gateway.write_attempts) == attempts_before + 1
+        assert busy["reads"] >= 3
+        status = controller.execution_status()
+        assert status["state"] == STATE_RECOVERY_REQUIRED
+        assert status["unresolved_write"]["register_address"] == 0x1110
+        assert status["unresolved_write"]["expected_words"] == [4]
+    finally:
+        controller.close()
+
+
+def test_nontransient_read_refusal_is_not_retried(tmp_path, monkeypatch):
+    monkeypatch.setattr(execution_module.time, "sleep",
+                        lambda _seconds: None)
+    controller, gateway, _ownership, _ = _operating_mode_controller(tmp_path)
+    try:
+        assert controller.start_ems()["request_status"] == "success"
+
+        class RefusalReader:
+            def __init__(self):
+                self.calls = 0
+
+            def read(self, address, count):
+                self.calls += 1
+                return ReadOutcome(
+                    False, None, "register_not_allowed",
+                    "register is not allowed",
+                    retryable_communication_error=False)
+
+        reader = RefusalReader()
+        outcome = controller.execution._read_single(
+            0x1110, 1, read_client=reader)
+        assert outcome.ok is False
+        assert outcome.category == "register_not_allowed"
+        assert reader.calls == 1
+
+        controller.execution._read_operating_mode_direct = lambda: ReadOutcome(
+            False, None, "register_not_allowed", "register is not allowed",
+            retryable_communication_error=False)
+        attempts_before = len(gateway.write_attempts)
+        blocked = controller.set_operating_mode_ems({"mode": 4})
+        assert blocked["request_status"] == "failure"
+        assert blocked["error_category"] == \
+            "operating_mode_readback_unavailable"
+        assert len(gateway.write_attempts) == attempts_before
+    finally:
+        controller.close()
+
+
 def _power_factor_controller(
         tmp_path: Path, *, include_scopes: bool = True,
         include_feed_scope: bool = False):

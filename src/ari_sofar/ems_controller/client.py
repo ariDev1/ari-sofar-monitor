@@ -6,6 +6,7 @@ no write method, no command credential loader and no raw serial access.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import time
 from typing import Any, Callable
 
 from ..transport.errors import (TransportError, classify_transport_exception)
@@ -23,6 +24,76 @@ REFUSAL_ERROR_CATEGORIES = frozenset({
     "slave_not_allowed", "request_not_allowed", "rate_limited",
     "gateway_protocol_error", "unsupported_protocol",
 })
+
+# Bounded read-only retries for transient serial-path collisions and the
+# gateway restart window.  Writes never use this helper and are never retried.
+READ_RETRY_ATTEMPTS = 3
+READ_RETRY_BACKOFF_S = (0.15, 0.25)
+READ_RETRYABLE_CATEGORIES = frozenset({
+    "gateway_busy",
+    "gateway_unavailable",
+    "communication_error",
+    "connection_error",
+    "connection_lost",
+    "network_timeout",
+    "gateway_timeout",
+    "timeout",
+    "on_demand_failed",
+    "on_demand_timeout",
+})
+_TRANSIENT_READ_MESSAGE_TERMS = (
+    "serial channel has an active transaction",
+    "gateway_busy",
+    "http 503",
+    "status 503",
+    "gateway unavailable",
+    "gateway session missing or inconsistent",
+    "gateway session missing",
+    "gateway session inconsistent",
+    "gateway session mismatch",
+    "read gateway session mismatch",
+)
+
+
+def is_transient_read_failure(outcome: ReadOutcome) -> bool:
+    """True only for bounded-retryable read failures (never refusals)."""
+    if getattr(outcome, "ok", False) is True:
+        return False
+    category = str(getattr(outcome, "category", "") or "").strip().lower()
+    message = str(getattr(outcome, "message", "") or "").lower()
+    if category in REFUSAL_ERROR_CATEGORIES:
+        return False
+    if category in READ_RETRYABLE_CATEGORIES:
+        return True
+    if category in ("invalid_response", "protocol_error"):
+        if any(term in message for term in _TRANSIENT_READ_MESSAGE_TERMS):
+            return True
+        return bool(
+            "gateway session" in message and
+            any(term in message for term in ("missing", "inconsistent", "mismatch")))
+    return False
+
+
+def read_outcome_with_retry(
+        read_once: Callable[[], ReadOutcome], *,
+        attempts: int = READ_RETRY_ATTEMPTS,
+        backoff_s: tuple[float, ...] = READ_RETRY_BACKOFF_S,
+        on_retry: Callable[[], Any] | None = None,
+) -> ReadOutcome:
+    """Retry only a transient read outcome a small bounded number of times."""
+    outcome = read_once()
+    for index in range(max(0, attempts - 1)):
+        if not isinstance(outcome, ReadOutcome) or \
+                not is_transient_read_failure(outcome):
+            return outcome
+        if on_retry is not None:
+            on_retry()
+        delay = backoff_s[min(index, len(backoff_s) - 1)] \
+            if backoff_s else 0.0
+        if delay > 0:
+            time.sleep(delay)
+        outcome = read_once()
+    return outcome
 
 
 @dataclass(frozen=True)
@@ -78,6 +149,8 @@ class ReadOutcome:
 class GatewayReadClient:
     """Thin wrapper around the existing read-only RemoteRtuTransport."""
 
+    handles_transient_read_retry = True
+
     def __init__(self, config: GatewayEndpointConfig, *,
                  transport: Any | None = None):
         self.config = config
@@ -88,7 +161,7 @@ class GatewayReadClient:
             ca_file=config.ca_file, network_timeout_s=config.network_timeout_s)
         self._closed = False
 
-    def read(self, address: int, count: int) -> ReadOutcome:
+    def _read_once(self, address: int, count: int) -> ReadOutcome:
         if self._closed:
             return ReadOutcome(False, None, "connection_lost",
                                "gateway read client is closed", retryable_communication_error=True)
@@ -116,6 +189,11 @@ class GatewayReadClient:
                                "read returned invalid register words",
                                retryable_communication_error=True)
         return ReadOutcome(True, list(raw))
+
+    def read(self, address: int, count: int) -> ReadOutcome:
+        return read_outcome_with_retry(
+            lambda: self._read_once(address, count),
+            on_retry=self.reset_connection)
 
     def reset_connection(self) -> None:
         """Drop an idle gateway keep-alive socket before fresh read-only work."""
