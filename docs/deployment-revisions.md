@@ -1,99 +1,58 @@
-# ARI Omarchy deployed component revisions
+# ARI deployed component revisions
 
-Status: **verified read-only deployment record for the workstation Viewer,
-Omarchy components and Toshiba/Labor components**, originally recorded
-2026-12-27 UTC and re-verified by read-only process/unit/snapshot inspection on
-2026-12-28 (approx. 18:40 CET) on branch `feature/autonomous-ems-controller`.
-This is a read-only operational record; no credentials, tokens, private device
-addresses, backup contents or hardware serial details are included.
+Status: **verified deployment record for the Workstation Viewer, Omarchy/home
+components and Toshiba/Labor components**, updated 2026-12-30 UTC on branch
+`feature/autonomous-ems-controller`. This is an operational record; no
+credentials, tokens, private device addresses, backup contents or hardware
+serial details are included.
 
-The 2026-12-28 inspection corrected the Omarchy EMS controller revision record:
-the live unit/process runs commit `4b1f801`, not the previously documented
-`3b1f6cf`. Application version alone (`0.11.0`) does not identify a build.
+This record supersedes the 2026-12-28 inspection table for current-state
+reporting; earlier deployments and verification notes remain in Git history.
 
-## Deployed components (verified 2026-12-28)
+## Current deployed state (2026-12-30)
 
-All inspected components report application version `0.11.0`. The workstation
-Viewer runs from a managed immutable deployment snapshot; Omarchy components
-run from owner-only snapshots/venvs under the service user's home directory.
-Toshiba/Labor runs a mix of one editable clean repository (gateway) and one
-snapshot/venv (local acquisition).
+| Component / host | User service | Executable / runtime snapshot | Verified Git revision | Deployment / process identity | Verification status |
+|---|---|---|---|---|---|
+| Workstation Viewer | `ari-sofar-monitor.service` (workstation) | Managed immutable snapshot `.ari-sofar-runtime/deployments/20261230T220045Z-fd827cc234ec-debab7276898-2d7702` via `.ari-sofar-runtime/launcher.py` and `.venv/bin/python` | `fd827cc234ecb04396e8c5b593431d1c0e725b3b` (`feature/autonomous-ems-controller`, clean) | `deployment_id=20261230T220045Z-fd827cc234ec-debab7276898-2d7702`; running PID `222328`; listens `127.0.0.1:8788`; previous deployment `20261230T125011Z-c4e7856e1162-8ad237b69d30-a9f76e` preserved | **Verified live** through `/api/v1/application`, launcher environment and active manifest; immutable snapshot deployment |
+| Omarchy/home EMS controller | `ari-sofar-ems-controller.service` (Omarchy) | `/home/rene/Projects/ari-sofar-ems-controller-d676173` / `/home/rene/.local/venvs/ari-sofar-ems-d676173/bin/python` | `d67617308e0bf46bdd76ffdcc44c7bc52bba7306` (snapshot `ari-sofar-ems-d676173`) | Tarball snapshot + per-revision venv; no immutable deployment manifest | **Verified live** at the `d676173` deployment; includes bounded read-only retry (`client.py`, `snapshot_client.py`, `execution.py`) |
+| Omarchy/home RS-485 gateway | `ari-sofar-gateway.service` (Omarchy) | `/home/rene/Projects/ari-sofar-gateway-73dc63c` / `/home/rene/.local/venvs/ari-sofar-gateway-73dc63c/bin/ari-sofar-gateway` | Snapshot `73dc63c134b4ca2d55f0007731affda1a27fb490` | Tarball snapshot + per-revision venv; `config.py` updated to the current autonomous-rule implementation (including mode 4 and `0x1130/4` capability support) | **Verified live**; gateway `73dc63c` snapshot with updated `config.py`; contract `ari-rtu-gateway/1` |
+| Omarchy/home local acquisition owner | `ari-sofar-local-acquisition.service` (Omarchy) | `/home/rene/Projects/ari-sofar-ram-first-local-20261228` / `/home/rene/.local/venvs/ari-sofar-ram-first-local-20261228/bin/python` | Unchanged from prior deployment (`f66170e`-compatible snapshot) | Tarball snapshot + per-revision venv; not changed in the 2026-12-30 deployments | **Unchanged**; read-only acquisition |
+| Toshiba/Labor local acquisition owner | `ari-sofar-local-acquisition.service` (Toshiba/Labor) | Editable `/home/rene/ari-sofar-monitor/.venv`-independent venv `/home/rene/.local/venvs/ari-sofar-local-acquisition-local-20261228/bin/python`; `.pth` resolves to `/home/rene/ari-sofar-monitor/src` | `fd827cc234ecb04396e8c5b593431d1c0e725b3b` (`feature/autonomous-ems-controller`, clean editable repo) | Running PID `139704`; despite the snapshot-style venv name, it is an **editable install** from `/home/rene/ari-sofar-monitor`; no deployment manifest | **Verified live**; device-refused `0x9000/4` handled as stable degraded limitation with 60 s cooldown |
+| Toshiba/Labor EMS controller | `ari-sofar-ems-controller.service` (Toshiba/Labor) | Editable `/home/rene/ari-sofar-monitor/.venv/bin/python` pointing at `/home/rene/ari-sofar-monitor/src` | `fd827cc234ecb04396e8c5b593431d1c0e725b3b` | Running PID `139816`; editable repo deployment; no deployment manifest; authorization grant extended to five scopes | **Verified live**; state `monitoring`, communication stable `degraded`, `consecutive_failures=0`, `write_count_boot=9`, start blocked by BMS preflight |
+| Toshiba/Labor RS-485 gateway | `ari-sofar-gateway.service` (Toshiba/Labor) | Editable `/home/rene/ari-sofar-monitor/.venv/bin/ari-sofar-gateway` pointing at `/home/rene/ari-sofar-monitor/src` | `fd827cc234ecb04396e8c5b593431d1c0e725b3b` | Running PID `140561` (restarted on `fd827cc`); editable repo deployment; `gateway.toml` includes the `0x1130/4` command rule and all five autonomous rules | **Verified live**; `/v1/status` advertises `0x1110/1 [0,3,4]`, `0x1187/6`, `0x1023/2`, `0x1105/5`, `0x1130/4` |
 
-| Component / host | User service | Executable / runtime snapshot | Verified Git revision | Source fingerprint (runtime paths) | Deployment / process identity | Verification status |
-|---|---|---|---|---|---|---|
-| Workstation Viewer | `ari-sofar-monitor.service` (workstation) | `~/ari-sofar-monitor/.ari-sofar-runtime/deployments/20261228T155858Z-08c3f8a904eb-64e3cd933ab0-ea4628` (`launcher.py`, `.venv/bin/python`) | `08c3f8a904eb5ddf1134ab6938504b191838a645` (`feature/autonomous-ems-controller`, clean) | `64e3cd933ab0f2fefd52cf9455ad5c71f1bd45a1c5436329cfcb081c045235cf` | `deployment_id=20261228T155858Z-08c3f8a904eb-64e3cd933ab0-ea4628`; binding fingerprint `b415c0b9febce5942519c53571c2c5e3686fe973717b69bd0dea52823c49c77d`; start `2026-12-28 16:59:02 CET` | **Verified live** from active manifest, recomputed fingerprint, process and APIs; schema v9 |
-| Omarchy RS-485 gateway | `ari-sofar-gateway.service` (Omarchy) | `~/Projects/ari-sofar-gateway-73dc63c` / `~/.local/venvs/ari-sofar-gateway-73dc63c/bin/ari-sofar-gateway` | `73dc63c134b4ca2d55f0007731affda1a27fb490` | `68715df52a6148bdbc20ad54100da022a26fd30ce4f20b580389593f8e8d8ac1` (runtime subset shipped in snapshot; committed runtime+requirements fingerprint differs because requirements.lock is absent from snapshot) | Snapshot directory `73dc63c`; no deployment manifest; start `2026-12-27 09:46:24 CET` | **Verified live**; contract `ari-rtu-gateway/1`; venv tree matches snapshot |
-| Omarchy local acquisition owner | `ari-sofar-local-acquisition.service` (Omarchy) | `~/Projects/ari-sofar-ram-first-local-20261228` / `~/.local/venvs/ari-sofar-ram-first-local-20261228/bin/python` | Runtime source matches `f66170e23ae8fe51e209411d7d24c2a62ae02a24`; snapshot has no `.git`, so full-tree commit identity is inferred | `4117221289c4a6d10d5d3895156e2fe98060984487dc76ac53c23f79883cec1b` | Snapshot directory `ram-first-local-20261228`; no deployment manifest; start `2026-12-28 13:25:14 CET` | **Verified live with limitation:** runtime paths exact, venv matches snapshot; non-runtime snapshot files differ from commit tree, full-tree dirty state unproven; read-only state, schema v1 |
-| Omarchy EMS controller | `ari-sofar-ems-controller.service` (Omarchy) | `~/Projects/ari-sofar-ems-controller-4b1f801` / `~/.local/venvs/ari-sofar-ems-4b1f801/bin/python` | `4b1f801d48b2d28e16b78d4c1e6d36aab33daf93` (`fix(control): preserve restored state on budget-limited start`; Phase 9C branch, not ancestor of workstation `08c3f8a`) | `54771f2d16b0feb3309dcdc9378792b0bcf4b318d1f9be94b1f2323349635781` | Full 767-file snapshot byte-identical to commit `4b1f801`; venv `ari_sofar` tree matches snapshot; no deployment manifest; stale venv `direct_url.json` still names older `0f1a66d`; start `2026-12-27 22:08:09 CET` | **Verified live**; state v1, execution v2, report contract `ari_sofar_ems_controller_shadow_v1`, live Phase 9C fields present |
-| Toshiba/Labor RS-485 gateway | `ari-sofar-gateway.service` (Toshiba/Labor) | Editable `~/ari-sofar-monitor/.venv/bin/ari-sofar-gateway` pointing at clean repository `~/ari-sofar-monitor/src` | `e378cf80e120b2239f317323e249df3704741929` (`feature/autonomous-ems-controller`, clean) | `3c5c73119939517f4423326d6a8f75f4495a3000c8832243fa9a648eba45f7e3` | No deployment manifest; runs from mutable clean repository HEAD; start `2026-12-28 11:46:28 CET` | **Verified live**; contract `ari-rtu-gateway/1`; mutable-repo deployment risk noted |
-| Toshiba/Labor local acquisition owner | `ari-sofar-local-acquisition.service` (Toshiba/Labor) | Snapshot `~/Projects/ari-sofar-local-acquisition-local-20261228` / `~/.local/venvs/ari-sofar-local-acquisition-local-20261228/bin/python` | Runtime source matches `f66170e23ae8fe51e209411d7d24c2a62ae02a24`; snapshot has no `.git` | `4117221289c4a6d10d5d3895156e2fe98060984487dc76ac53c23f79883cec1b` | Snapshot directory `local-acquisition-local-20261228`; no deployment manifest; start `2026-12-28 13:32:24 CET` | **Verified live with limitation:** same runtime-path/no-`.git` limitation as Omarchy local acquisition; read-only, `write_authority=false` |
+## Deployment mechanism differences
 
-No Toshiba-named local workstation or Omarchy units were present; the
-applicable Toshiba components are the Toshiba/Labor host services above.
+- **Omarchy/home:** tarball snapshot extracted under `/home/rene/Projects/...`
+  with a per-revision venv under `/home/rene/.local/venvs/...`; services run
+  from the snapshot/venv paths without an immutable deployment manifest.
+- **Toshiba/Labor:** editable installs from the clean
+  `/home/rene/ari-sofar-monitor` repository via `.venv`/editable `.pth`; code
+  changes take effect on service restart without a separate snapshot copy.
+  The local acquisition venv path retains the historical
+  `ari-sofar-local-acquisition-local-20261228` name but its editable `.pth`
+  resolves `ari_sofar` to `/home/rene/ari-sofar-monitor/src`.
+- **Workstation Viewer:** immutable snapshot deployment under
+  `.ari-sofar-runtime/deployments/`, selected by `active.json`, validated and
+  launched by `.ari-sofar-runtime/launcher.py`, which sets `PYTHONPATH` to the
+  snapshot `src` only and never imports the mutable repository tree.
 
-### Resolved controller revision discrepancy
+## Toshi authorization symmetry
 
-Previous records named controller revision `3b1f6cf8b73e5e152ca1bfd038e70fb02a45e043`
-and runtime snapshot `~/Projects/ari-sofar-ems-controller-3b1f6cf`. That
-snapshot still exists on Omarchy (runtime fingerprint
-`e096a6a8797642f3b5960391d69df77fa737794c918814a6031805443330bd48`) but is
-**not** referenced by the active unit or process. The active unit, cwd,
-venv and full snapshot are `4b1f801`. This explains the live Phase 9C fields
-(`active_profile`, `execution_mode`, pending reference/reserve fields and
-`actions["activate-reference"]`) that were absent from `3b1f6cf` source. The
-controller documentation/record is therefore corrected here; the older
-snapshot is retained as inactive historical material only.
-
-The historical `3b1f6cf` change was a compatibility hotfix on top of `73dc63c`
-for partially mask-supported multiword control blocks, using the existing
-authenticated local-acquisition on-demand endpoint without adding direct
-serial/gateway access. That behavior remains documented in
-[EMS controller contracts](ems-controller.md) and
-`tests/test_ems_phase8_2a.py`.
+The Labor autonomous authorization grant now contains five scopes:
+`operating_mode` (`[0,3,4]`), `passive_schedule`, `feed_in_limit`,
+`remote_power_block`, and `peak_shaving_thresholds`. The gateway config and
+code expose the corresponding autonomous rules. See
+[Passive/Peak Shaving control and reliability work](research/passive-peak-shaving-control-20261230.md).
 
 ## Verified deployment invariants
 
-- Fixed Passive desired/actual profile `3 / 0 / 100 / 400 W` with stored
-  Passive timeout/action `0/0`; automatic dual-PCU switching and PCU selector
-  commissioning remain disabled.
-- Original restoration snapshot and authorization remain preserved; ownership
-  is held under the autonomous controller lease with renewed local and gateway
-  leases.
-- Execution state and energy checkpoint are checksummed v2 formats. The
-  energy v2 migration preserved counters and reset only live continuity as
-  designed; legacy measurement history remains untouched.
-- No physical inverter write was transmitted during deployment or recovery.
-- Pre-deployment rollback archives preserve previous units/config/state and
-  consistent SQLite copies for the prior deployed stack.
-
-## Source synchronization
-
-Verified runtime source synchronization is mixed and explicit:
-
-- Omarchy gateway runtime paths match `73dc63c`.
-- Omarchy EMS controller snapshot matches `4b1f801` byte-for-byte across all
-  767 files; the venv package copy matches the snapshot.
-- Omarchy and Toshiba/Labor local-acquisition runtime paths match `f66170e`
-  (snapshot has no `.git`; full-tree cleanliness cannot be directly verified).
-- Toshiba/Labor gateway runs editable from clean repository HEAD `e378cf8`.
-- Workstation Viewer runs managed snapshot `08c3f8a` (clean manifest).
-
-None of the remote components expose the Viewer deployment manifest contract,
-and only application version `0.11.0` plus component contracts are reported by
-APIs. The proposed permanent runtime identity surface should close that gap
-(application version, Git revision, deployment identifier, source fingerprint,
-API contract version, supported capabilities, process start time and component
-compatibility status) without exposing credentials or private paths.
-
-## Phase 10B live verification note and Phase 10C resolution
-
-During read-only Phase 10B verification the running EMS controller `/api/v1/status`
-exposed `execution.active_profile`, `execution.pending_reference_change`,
-`execution.pending_reference_change_fields`, `execution.restoration_write_reserve`,
-`execution.normal_write_headroom`, `execution.restart_recovery_writes_note` and
-`actions["activate-reference"]`, which were absent from documented `3b1f6cf`
-source. Phase 10C read-only inspection verified the live unit/process/snapshot
-is `4b1f801` and resolved the discrepancy as recorded above. The Phase 10B
-Viewer compatibility assessment therefore applies to the actual live
-controller `4b1f801`, not to the stale `3b1f6cf` record. See
-[Phase 10B independent verification](engineering/phase10b-readiness-verification.md).
+- Labor remains in `monitoring` with `authorization.valid=true`, no blockers,
+  `restoration_required=false`, `unresolved_write=null`, `write_count_boot=9`
+  and stable `communication.state=degraded`; start is blocked by the
+  device-refused BMS preflight until the inverter BMS reply is restored.
+- Home remains on the verified `d676173` controller snapshot and `73dc63c`
+  gateway snapshot; no Omarchy/home service or configuration was changed by
+  the 2026-12-30 Viewer/Toshi deployment.
+- Workstation Viewer is running snapshot revision `fd827cc` with the previous
+  `c4e7856` deployment preserved for rollback.

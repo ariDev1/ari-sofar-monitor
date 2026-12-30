@@ -6,6 +6,8 @@ import {loadMeterDrawer} from "./meter.js";
 import {loadControlTechnicalDiagnostics} from "./inverter-control.js";
 import {loadActivityDrawer} from "./activity.js";
 import {electricalPresentation} from "./color-semantics.js";
+import {isFreshWithLimitations, limitationSummary, limitationLabels}
+  from "./freshness.js";
 let currentDevice = null, currentCycle = null, lastRaw = null;
 // A drawer render is superseded only by another drawer render or by a device
 // change. Background measurement refreshes advance their own context counter
@@ -43,6 +45,17 @@ function communicationSummaryValues(communication, device) {
     "Historical transport provenance": comm.historical_provenance ||
       "Current configuration only; schema v9 does not persist per-interface per-cycle provenance",
   };
+  if (isFreshWithLimitations(comm)) {
+    values["Freshness state"] = "fresh_with_limitations (telemetry degraded)";
+    const summary = limitationSummary(comm);
+    if (summary) values["Limitations"] = summary;
+    if (Array.isArray(comm.degraded_blocks) && comm.degraded_blocks.length)
+      values["Refused blocks"] = comm.degraded_blocks.join(", ");
+  } else if (comm.freshness_state) {
+    values["Freshness state"] = String(comm.freshness_state).replaceAll("_", " ");
+    const labels = limitationLabels(comm);
+    if (labels.length) values["Limitations"] = labels.join("; ");
+  }
   const diagnostics = comm.transport_diagnostics || {};
   const reported = diagnostics.gateway_serial_parameters;
   for (const iface of comm.interfaces || []) {
@@ -1573,6 +1586,8 @@ async function loadDrawer(name, deviceId, cycleId) {
       last_failure_outcome: payload.last_communication_failure?.outcome,
       last_failure_detail: payload.last_communication_failure?.error,
       latest_cycle: payload.latest_cycle?.cycle_id, cycle_outcome: payload.latest_cycle?.communication_outcome,
+      acquisition_cycle_outcome: payload.latest_cycle?.cycle_outcome,
+      freshness_state: payload.freshness_state,
       cycle_duration_seconds: payload.cycle_duration_seconds,
       actual_cycle_interval_seconds: payload.actual_cycle_interval_seconds,
       recent_window_blocks: payload.recent_window_blocks,
@@ -1584,6 +1599,14 @@ async function loadDrawer(name, deviceId, cycleId) {
       overrun: payload.latest_cycle?.overrun, catalogue: payload.catalogue,
       ...transportFields,
     }));
+    if (limitationLabels(payload).length) {
+      body(name).append(card("Telemetry limitations", {
+        freshness_state: payload.freshness_state,
+        limitations: limitationLabels(payload).join("; "),
+        refused_blocks: (payload.degraded_blocks || []).join(", ") || "—",
+        note: "Known device-side limitation; other fresh blocks remain usable. Controller safety preflight stays fail-closed.",
+      }));
+    }
     if (payload.communication || payload.transport_parameters) {
       body(name).append(communicationCard(payload.communication, currentDevice));
     }

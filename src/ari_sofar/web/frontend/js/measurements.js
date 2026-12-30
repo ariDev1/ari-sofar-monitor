@@ -11,6 +11,7 @@ import {AcPersistence} from "./ac-persistence.js";
 import {applyMeasurementIndicator, measurementIndicator}
   from "./measurement-presentation.js";
 import {pageHidden} from "./refresh-scheduler.js";
+import {telemetryIsStale} from "./freshness.js";
 
 const acPersistence = new AcPersistence();
 let acAnimationFrame = null;
@@ -3256,9 +3257,7 @@ function energyBalanceKey(deviceId, windowS, snapshotKey) {
 function energyBalanceSnapshotKey(snapshot, status) {
   if (!snapshot) return "";
   const cycle = snapshot.cycle || {};
-  const stale = Boolean(status && status.fresh === false) ||
-    Boolean(cycle.communication_outcome &&
-            cycle.communication_outcome !== "success");
+  const stale = telemetryIsStale(status, snapshot);
   return [
     stale ? "stale" : "fresh",
     cycle.cycle_id || cycle.completed_at || snapshot.generated_at || "",
@@ -3426,9 +3425,7 @@ export function renderMeasurements(snapshot, device = null, status = null) {
     }
   }
   const deviceId = device?.id || snapshot?.device_id || null;
-  const stale = Boolean(status && status.fresh === false) ||
-    Boolean(snapshot?.cycle?.communication_outcome &&
-            snapshot.cycle.communication_outcome !== "success");
+  const stale = telemetryIsStale(status, snapshot);
   renderAcWorkspace(snapshot, map, deviceId, stale);
   const pv = document.getElementById("pv-measurements");
   if (!pv.childElementCount) {

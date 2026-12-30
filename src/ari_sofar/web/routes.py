@@ -377,6 +377,9 @@ def _communication_state(device, acquisition, diagnostics_payload,
     active = active_communication_interface(device)
     if active is None:
         return "no_active_interface"
+    if diagnostics_payload and \
+            diagnostics_payload.get("freshness_state") == "fresh_with_limitations":
+        return "degraded"
     if acquisition is None:
         return "configured"
     actual = acquisition.get("actual")
@@ -438,13 +441,25 @@ def _communication_payload(device, acquisition=None, diagnostics_payload=None, *
             "parameters": _interface_parameters(interface),
         })
     acquisition = acquisition or {}
+    diagnostics_payload = diagnostics_payload or {}
     communication = {
         "active_interface": active_id,
         "selected_interface": active_id,
         "transport": active.transport if active is not None else None,
         "state": state,
-        "last_success_at": (diagnostics_payload or {}).get("last_success_at"),
-        "last_communication_failure": (diagnostics_payload or {}).get(
+        "fresh": diagnostics_payload.get("fresh"),
+        "freshness_state": diagnostics_payload.get("freshness_state"),
+        "fresh_with_limitations": bool(
+            diagnostics_payload.get("fresh_with_limitations")),
+        "degraded": bool(diagnostics_payload.get("degraded")),
+        "limitations": list(diagnostics_payload.get("limitations") or []),
+        "limitation_labels": list(
+            diagnostics_payload.get("limitation_labels") or []),
+        "limitation_label": diagnostics_payload.get("limitation_label"),
+        "degraded_blocks": list(
+            diagnostics_payload.get("degraded_blocks") or []),
+        "last_success_at": diagnostics_payload.get("last_success_at"),
+        "last_communication_failure": diagnostics_payload.get(
             "last_communication_failure"),
         "identity_verification": acquisition.get("identity_verification", {
             "state": "unverified", "verified": False, "blocked": False,
@@ -544,7 +559,7 @@ async def compatibility(request):
 async def _ari_snapshot_diagnostics(request, device):
     from .snapshot_views import (
         fetch_snapshot_for_device, snapshot_diagnostics_unavailable,
-        snapshot_to_diagnostics,
+        snapshot_freshness_context_for_device, snapshot_to_diagnostics,
     )
     catalogue = _runtime(request).catalogues.get(device.id)
     try:
@@ -552,8 +567,10 @@ async def _ari_snapshot_diagnostics(request, device):
     except Exception as exc:
         return await asyncio.to_thread(
             snapshot_diagnostics_unavailable, device, exc)
+    context = snapshot_freshness_context_for_device(device)
     return await asyncio.to_thread(
-        snapshot_to_diagnostics, snapshot, device, catalogue)
+        snapshot_to_diagnostics, snapshot, device, catalogue,
+        freshness_context=context)
 
 
 async def devices(request):

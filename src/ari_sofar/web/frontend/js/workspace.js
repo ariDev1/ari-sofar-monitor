@@ -5,6 +5,7 @@
 // and is keyed by stable panel identifiers, never by device.
 import {formatValue, normalizeUnit} from "./formatting.js";
 import {electricalPresentation} from "./color-semantics.js";
+import {isFreshWithLimitations, telemetryIsStale} from "./freshness.js";
 
 export const PANEL_IDS = Object.freeze([
   "ac-inverter", "ac-pcc", "ac-load", "dc-input", "battery", "battery-pcu",
@@ -448,6 +449,7 @@ export function setupWorkspace() {
 const statusText = (measurement, status) => {
   const marks = [];
   if (status && status.fresh === false) marks.push("stale");
+  else if (isFreshWithLimitations(status)) marks.push("degraded");
   if (measurement?.semantic_status &&
       !["validated", "confirmed", "not_applicable"].includes(measurement.semantic_status))
     marks.push("provisional");
@@ -510,7 +512,7 @@ function setPanelSummaryParts(id, parts) {
   target.title = target.textContent || "—";
 }
 export function updateSummaries({snapshot, status, quadrant} = {}) {
-  const stale = Boolean(status && status.fresh === false);
+  const stale = telemetryIsStale(status, snapshot);
   const inverterPower = find(snapshot, "inverter_active_power_total");
   const frequency = find(snapshot, "ac_frequency");
   if (!isPanelHiddenByFocus("ac-inverter"))

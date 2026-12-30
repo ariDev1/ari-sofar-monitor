@@ -168,6 +168,8 @@ class _DeviceSnapshotCache:
         self._consecutive_failures = 0
         self._last_error: str | None = None
         self._last_error_category: str | None = None
+        self._last_sequence: int | None = None
+        self._sequence_advanced: bool | None = None
         self._fetch_in_progress = False
         self._sync_fetch_lock = threading.Lock()
         self._snapshot_client = None
@@ -265,6 +267,8 @@ class _DeviceSnapshotCache:
             self._snapshot_token = None
             self._latest_key = None
             self._latest_payload = None
+            self._last_sequence = None
+            self._sequence_advanced = None
 
     def close(self) -> None:
         with self._lock:
@@ -277,6 +281,8 @@ class _DeviceSnapshotCache:
             self._snapshot_token = None
             self._latest_key = None
             self._latest_payload = None
+            self._last_sequence = None
+            self._sequence_advanced = None
         for client in clients:
             if client is not None:
                 try:
@@ -385,6 +391,25 @@ def snapshot_cache_stats(device=None) -> list[dict[str, Any]]:
     return _DEFAULT_SNAPSHOT_CACHE.stats(device_id)
 
 
+def snapshot_freshness_context_for_device(device) -> dict[str, Any] | None:
+    """Return cache freshness context for the device without creating an entry."""
+    key = _device_cache_key(device)
+    with _DEFAULT_SNAPSHOT_CACHE._lock:
+        entry = _DEFAULT_SNAPSHOT_CACHE._entries.get(key)
+    if entry is None:
+        return None
+    with entry._lock:
+        if entry._snapshot is None:
+            return None
+        return {
+            "consecutive_failures": entry._consecutive_failures,
+            "snapshot_sequence": entry._snapshot.get("sequence")
+            if isinstance(entry._snapshot, Mapping) else None,
+            "last_sequence": entry._last_sequence,
+            "sequence_advanced": entry._sequence_advanced,
+        }
+
+
 def reset_snapshot_cache() -> int:
     """Close and remove all entries (test/shutdown helper; no device I/O)."""
     return _DEFAULT_SNAPSHOT_CACHE.close_all()
@@ -473,6 +498,16 @@ async def fetch_snapshot_for_device(device) -> dict[str, Any]:
             if entry._snapshot_token != token:
                 entry._latest_key = None
                 entry._latest_payload = None
+            try:
+                sequence = int(snapshot.get("sequence"))
+            except (TypeError, ValueError):
+                sequence = None
+            if sequence is not None:
+                if entry._last_sequence is None:
+                    entry._sequence_advanced = True
+                else:
+                    entry._sequence_advanced = sequence > entry._last_sequence
+                entry._last_sequence = sequence
             entry._snapshot = snapshot
             entry._snapshot_at = completed
             entry._snapshot_wall_at = wall_completed
@@ -522,6 +557,8 @@ def _latest_projection_key(snapshot: Mapping[str, Any], device,
         snapshot.get("cycle_started_at"), snapshot.get("cycle_completed_at"),
         snapshot.get("catalogue_id"), snapshot.get("catalogue_version"),
         snapshot.get("config_digest"), snapshot.get("communication_outcome"),
+        snapshot.get("cycle_outcome"), snapshot.get("limitations"),
+        snapshot.get("degraded_blocks"),
         block_signature, _pcu_projection_signature(snapshot),
         getattr(device, "id", None), getattr(device, "model", None),
         getattr(device, "firmware", None),
@@ -2155,6 +2192,11 @@ def snapshot_to_latest(snapshot: Mapping[str, Any], device, catalogue) -> dict[s
         calculated = derived(measurements, reference_time=reference)
     except Exception:
         calculated = {}
+    refusal = _classify_snapshot_device_refusal(snapshot)
+    communication_outcome = snapshot.get("communication_outcome")
+    structural_freshness = (
+        "fresh_with_limitations" if refusal["is_device_refused_only"] else
+        "fresh" if communication_outcome == "success" else "stale")
     cycle = {
         "cycle_id": cycle_id,
         "device_id": device.id,
@@ -2168,7 +2210,12 @@ def snapshot_to_latest(snapshot: Mapping[str, Any], device, catalogue) -> dict[s
         "gateway_session_id": snapshot_gateway_session,
         "decoder_version": DECODER_VERSION,
         "overrun": bool(snapshot.get("overrun")),
-        "communication_outcome": snapshot.get("communication_outcome"),
+        "communication_outcome": communication_outcome,
+        "cycle_outcome": snapshot.get("cycle_outcome"),
+        "freshness_state": structural_freshness,
+        "limitations": list(refusal["limitations"]),
+        "limitation_labels": list(refusal["limitation_labels"]),
+        "degraded_blocks": list(refusal["degraded_blocks"]),
         "catalogue_compatibility_status": compatibility,
     }
     snapshot_projection = {
@@ -2191,6 +2238,10 @@ def snapshot_to_latest(snapshot: Mapping[str, Any], device, catalogue) -> dict[s
         "catalogue_identity_valid": not validation_errors,
         "decode_withheld": bool(validation_errors),
         "validation_errors": list(validation_errors),
+        "freshness_state": structural_freshness,
+        "limitations": list(refusal["limitations"]),
+        "limitation_labels": list(refusal["limitation_labels"]),
+        "degraded_blocks": list(refusal["degraded_blocks"]),
     }
     result = {
         "device_id": device.id,
@@ -2199,6 +2250,13 @@ def snapshot_to_latest(snapshot: Mapping[str, Any], device, catalogue) -> dict[s
         "blocks": blocks,
         "derived": calculated,
         "snapshot": snapshot_projection,
+        "freshness_state": structural_freshness,
+        "fresh_with_limitations": bool(refusal["is_device_refused_only"]),
+        "degraded": bool(refusal["is_device_refused_only"]),
+        "limitations": list(refusal["limitations"]),
+        "limitation_labels": list(refusal["limitation_labels"]),
+        "limitation_label": refusal["limitation_label"],
+        "degraded_blocks": list(refusal["degraded_blocks"]),
         "provenance": dict(snapshot_provenance),
         "projection_validation": {
             "assigned_catalogue_id": assigned_catalogue_id,
@@ -2233,15 +2291,167 @@ def _diagnostic_ts(value: Any) -> datetime | None:
     return parsed.astimezone(timezone.utc)
 
 
+_IGNORED_STALE_BLOCK_OUTCOMES = frozenset({
+    "capability_unknown", "unsupported_by_mask", "mask_not_acquired",
+    "not_acquired", "attribution_withheld",
+})
+_TRANSIENT_FAILURE_CATEGORIES = frozenset({
+    "timeout", "gateway_timeout", "network_timeout", "connection_error",
+    "connection_lost", "gateway_unavailable", "gateway_busy",
+    "device_unavailable", "protocol_error", "invalid_response",
+    "modbus_exception", "snapshot_unavailable", "snapshot_timeout",
+    "snapshot_stale", "snapshot_block_failed", "snapshot_invalid_response",
+    "crc_error", "decode_error", "storage_error",
+})
+
+
+def _device_refused_limitation_label(limitation: str,
+                                     block_name: str | None = None) -> str:
+    """Stable human-readable limitation label for a refused device block."""
+    text = str(limitation or "")
+    block = str(block_name or text.split("_device_refused", 1)[0] or "block")
+    code = None
+    marker = "_device_refused_0x"
+    if marker in text:
+        suffix = text.split(marker, 1)[1].split("_", 1)[0]
+        if suffix:
+            code = f"0x{suffix.lower()}"
+    code_text = f", Modbus exception {code}" if code else ""
+    if block == "bms_system_mask" or "bms_system_mask" in text:
+        return (f"BMS interface refused by inverter — telemetry degraded "
+                f"({block}{code_text})")
+    display = block.replace("_", " ")
+    return (f"{display} refused by inverter — telemetry degraded "
+            f"({block}{code_text})")
+
+
+def _device_refused_limitation_for_block(name: str,
+                                         block: Mapping[str, Any]) -> str:
+    raw = block.get("limitation")
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip()
+    error_text = str(block.get("error") or "")
+    for part in error_text.replace(":", " ").split():
+        token = part.strip(".,;()")
+        if "_device_refused" in token:
+            return token
+    code = block.get("modbus_exception_code")
+    if isinstance(code, int) and not isinstance(code, bool):
+        return f"{name}_device_refused_0x{code:02x}"
+    return f"{name}_device_refused"
+
+
+def _classify_snapshot_device_refusal(snapshot: Mapping[str, Any]) -> dict[str, Any]:
+    """Classify whether a snapshot is degraded ONLY by device-refused blocks.
+
+    Communication failures, timeouts, malformed responses and any other
+    non-ignored block failure disqualify the snapshot from fresh-with-limitation
+    freshness.  Capability blocks intentionally withheld because a mask was
+    refused (capability_unknown, attribution_withheld, not_acquired) do not
+    count as separate communication failures.
+    """
+    block_map = snapshot.get("blocks")
+    block_map = block_map if isinstance(block_map, Mapping) else {}
+    refused_blocks: list[str] = []
+    block_limitations: dict[str, str] = {}
+    failure_blocks: list[str] = []
+    transient_failures: list[str] = []
+    for raw_name, raw_block in block_map.items():
+        if not isinstance(raw_block, Mapping):
+            continue
+        name = str(raw_name)
+        outcome = raw_block.get("outcome")
+        category = raw_block.get("error_category")
+        is_refused = bool(
+            outcome == "device_refused" or
+            (outcome != "success" and category == "device_refused"))
+        if is_refused:
+            refused_blocks.append(name)
+            block_limitations[name] = _device_refused_limitation_for_block(
+                name, raw_block)
+            continue
+        if outcome == "success":
+            continue
+        if outcome in ("communication_error", "connection_error") or \
+                category in _TRANSIENT_FAILURE_CATEGORIES:
+            failure_blocks.append(name)
+            transient_failures.append(name)
+            continue
+        if outcome in _IGNORED_STALE_BLOCK_OUTCOMES:
+            continue
+        failure_blocks.append(name)
+    raw_degraded_blocks = snapshot.get("degraded_blocks")
+    degraded_blocks: list[str] = []
+    if isinstance(raw_degraded_blocks, (list, tuple)):
+        degraded_blocks = sorted({str(item) for item in raw_degraded_blocks
+                                  if str(item).strip()})
+    if not degraded_blocks:
+        degraded_blocks = sorted(set(refused_blocks))
+    raw_limitations = snapshot.get("limitations")
+    limitations: list[str] = []
+    if isinstance(raw_limitations, (list, tuple)):
+        limitations = sorted({str(item) for item in raw_limitations
+                              if str(item).strip()})
+    if not limitations:
+        limitations = sorted(set(block_limitations.values()))
+    if not degraded_blocks and limitations:
+        degraded_blocks = sorted({
+            limitation.split("_device_refused", 1)[0]
+            for limitation in limitations
+            if "_device_refused" in limitation and
+            limitation.split("_device_refused", 1)[0]
+        })
+    for name in degraded_blocks:
+        if name in block_limitations and block_limitations[name] not in limitations:
+            limitations.append(block_limitations[name])
+    limitations = sorted(set(limitations))
+    limitation_labels: list[str] = []
+    for limitation in limitations:
+        block_name = next((name for name in degraded_blocks
+                           if block_limitations.get(name) == limitation), None)
+        if block_name is None:
+            block_name = next((name for name, value in block_limitations.items()
+                               if value == limitation), None)
+        if block_name is None:
+            block_name = limitation.split("_device_refused", 1)[0] or None
+        label = _device_refused_limitation_label(limitation, block_name)
+        if label not in limitation_labels:
+            limitation_labels.append(label)
+    has_refusal_metadata = bool(refused_blocks or degraded_blocks)
+    only_refused_limitations = bool(limitations) and all(
+        "_device_refused" in limitation for limitation in limitations)
+    communication_outcome = snapshot.get("communication_outcome")
+    cycle_outcome = snapshot.get("cycle_outcome")
+    is_device_refused_only = bool(
+        has_refusal_metadata and only_refused_limitations and
+        not failure_blocks and not transient_failures and
+        communication_outcome == "degraded" and
+        cycle_outcome in (None, "degraded"))
+    return {
+        "is_device_refused_only": is_device_refused_only,
+        "limitations": limitations,
+        "limitation_labels": limitation_labels,
+        "limitation_label": limitation_labels[0] if limitation_labels else None,
+        "degraded_blocks": degraded_blocks,
+        "failure_blocks": failure_blocks,
+        "transient_failures": transient_failures,
+    }
+
+
 def snapshot_to_diagnostics(snapshot: Mapping[str, Any], device,
                             catalogue=None, *, max_age_seconds: float = 10.0,
-                            now: datetime | None = None) -> dict[str, Any]:
+                            now: datetime | None = None,
+                            freshness_context: Mapping[str, Any] | None = None
+                            ) -> dict[str, Any]:
     """Project diagnostics/freshness from the authoritative Omarchy RAM snapshot.
 
     Live ARI freshness must not depend on legacy SQLite cycles/blocks, which
     intentionally stop receiving continuous rows after the RAM-first migration.
     Snapshot age, cycle outcome and block outcomes remain authoritative, so a
-    genuinely old or failed snapshot is still reported stale.
+    genuinely old or failed snapshot is still reported stale.  A degraded
+    snapshot whose only failed blocks are explicit device-refused blocks is
+    fresh with limitations: its freshness timestamp advances and the limitation
+    is surfaced instead of emitting stale telemetry.
     """
     now = now or datetime.now(timezone.utc)
     if now.tzinfo is None:
@@ -2253,6 +2463,7 @@ def snapshot_to_diagnostics(snapshot: Mapping[str, Any], device,
     completed = snapshot.get("cycle_completed_at") or generated_text
     generated = _diagnostic_ts(generated_text or completed or started)
     cycle_id = f"omarchy:{device.id}:{sequence}"
+    refusal = _classify_snapshot_device_refusal(snapshot)
     blocks_out = []
     success_times = []
     failures = []
@@ -2261,6 +2472,7 @@ def snapshot_to_diagnostics(snapshot: Mapping[str, Any], device,
     failed_count = 0
     timeout_count = 0
     crc_count = 0
+    device_refused_count = 0
     block_map = snapshot.get("blocks") or {}
     for name, block in block_map.items():
         if not isinstance(block, Mapping):
@@ -2271,6 +2483,10 @@ def snapshot_to_diagnostics(snapshot: Mapping[str, Any], device,
         request_at = block.get("request_started_at")
         response_at = block.get("response_received_at")
         latency = block.get("latency_ms")
+        is_device_refused = bool(
+            outcome == "device_refused" or
+            (outcome != "success" and
+             block.get("error_category") == "device_refused"))
         if isinstance(latency, (int, float)) and not isinstance(latency, bool):
             latencies.append(float(latency))
         if outcome == "success":
@@ -2278,7 +2494,9 @@ def snapshot_to_diagnostics(snapshot: Mapping[str, Any], device,
             timestamp = _diagnostic_ts(response_at)
             if timestamp is not None:
                 success_times.append(timestamp)
-        if outcome in ("communication_error", "connection_error"):
+        elif is_device_refused:
+            device_refused_count += 1
+        elif outcome in ("communication_error", "connection_error"):
             failed_count += 1
             if "timeout" in error_text:
                 timeout_count += 1
@@ -2303,6 +2521,10 @@ def snapshot_to_diagnostics(snapshot: Mapping[str, Any], device,
             "request_started_at": request_at,
             "response_received_at": response_at,
             "fresh": bool(block.get("fresh")),
+            "device_refused": is_device_refused,
+            "limitation": (
+                _device_refused_limitation_for_block(str(name), block)
+                if is_device_refused else None),
         })
     last_success_at = (max(success_times).isoformat()
                        if success_times else None)
@@ -2313,11 +2535,44 @@ def snapshot_to_diagnostics(snapshot: Mapping[str, Any], device,
                         if key != "_sort"}
     age = max(0.0, (now - generated).total_seconds()) if generated else None
     communication_outcome = snapshot.get("communication_outcome")
-    fresh = bool(
+    cycle_outcome = snapshot.get("cycle_outcome")
+    age_ok = bool(
         generated is not None and age is not None and
-        age <= max_age_seconds and
-        communication_outcome == "success" and
-        success_count > 0)
+        age <= max_age_seconds)
+    context = freshness_context if isinstance(freshness_context, Mapping) else {}
+    consecutive_failures = context.get("consecutive_failures")
+    if consecutive_failures is None:
+        snapshot_consecutive = snapshot.get("consecutive_failures")
+        if isinstance(snapshot_consecutive, int) and \
+                not isinstance(snapshot_consecutive, bool):
+            consecutive_failures = snapshot_consecutive
+    sequence_advanced = context.get("sequence_advanced")
+    context_sequence = context.get("snapshot_sequence")
+    context_ok = bool(
+        (consecutive_failures is None or consecutive_failures == 0) and
+        sequence_advanced is not False and
+        (context_sequence is None or
+         (isinstance(context_sequence, int) and
+          not isinstance(context_sequence, bool) and
+          context_sequence == sequence)))
+    normal_fresh = bool(
+        age_ok and communication_outcome == "success" and
+        success_count > 0 and not refusal["is_device_refused_only"])
+    fresh_with_limitations = bool(
+        age_ok and communication_outcome == "degraded" and
+        cycle_outcome in (None, "degraded") and
+        success_count > 0 and failed_count == 0 and not failures and
+        refusal["is_device_refused_only"] and context_ok)
+    fresh = bool(normal_fresh or fresh_with_limitations)
+    if fresh_with_limitations:
+        freshness_dt = generated or _diagnostic_ts(completed or started)
+        candidates = list(success_times)
+        if freshness_dt is not None:
+            candidates.append(freshness_dt)
+        last_success_at = max(candidates).isoformat() if candidates else None
+    freshness_state = (
+        "fresh_with_limitations" if fresh_with_limitations else
+        "fresh" if fresh else "stale")
     compatibility = (catalogue.compatibility(device.model, device.firmware)[1]
                      if catalogue is not None else "unverified")
     duration = None
@@ -2337,6 +2592,8 @@ def snapshot_to_diagnostics(snapshot: Mapping[str, Any], device,
             "decoder_version": "ari-sofar-decoder/0.1.1",
             "overrun": bool(snapshot.get("overrun")),
             "communication_outcome": communication_outcome,
+            "cycle_outcome": cycle_outcome,
+            "freshness_state": freshness_state,
             "catalogue_compatibility_status": compatibility,
         }
     return {
@@ -2347,12 +2604,20 @@ def snapshot_to_diagnostics(snapshot: Mapping[str, Any], device,
         "last_communication_failure": last_failure,
         "age_seconds": round(age, 3) if age is not None else None,
         "fresh": fresh,
+        "freshness_state": freshness_state,
+        "fresh_with_limitations": bool(fresh_with_limitations),
+        "degraded": bool(fresh_with_limitations),
+        "limitations": list(refusal["limitations"]),
+        "limitation_labels": list(refusal["limitation_labels"]),
+        "limitation_label": refusal["limitation_label"],
+        "degraded_blocks": list(refusal["degraded_blocks"]),
         "previous_cycle_started_at": None,
         "actual_cycle_interval_seconds": None,
         "cycle_duration_seconds": duration,
         "recent_window_blocks": len(blocks_out),
         "recent_successful_requests": success_count,
         "recent_failed_requests": failed_count,
+        "recent_device_refused_requests": device_refused_count,
         "recent_decoder_failures": 0,
         "recent_storage_failures": 0,
         "recent_timeout_failures": timeout_count,
@@ -2362,6 +2627,10 @@ def snapshot_to_diagnostics(snapshot: Mapping[str, Any], device,
         "freshness_source": "omarchy_ram_snapshot",
         "snapshot_sequence": sequence,
         "snapshot_generated_at": generated_text,
+        "consecutive_failures": (
+            int(consecutive_failures)
+            if isinstance(consecutive_failures, int) and
+            not isinstance(consecutive_failures, bool) else 0),
         "blocks": blocks_out,
     }
 
@@ -2383,12 +2652,20 @@ def snapshot_diagnostics_unavailable(device, error: Exception, *,
         },
         "age_seconds": None,
         "fresh": False,
+        "freshness_state": "stale",
+        "fresh_with_limitations": False,
+        "degraded": False,
+        "limitations": [],
+        "limitation_labels": [],
+        "limitation_label": None,
+        "degraded_blocks": [],
         "previous_cycle_started_at": None,
         "actual_cycle_interval_seconds": None,
         "cycle_duration_seconds": None,
         "recent_window_blocks": 0,
         "recent_successful_requests": 0,
         "recent_failed_requests": 1,
+        "recent_device_refused_requests": 0,
         "recent_decoder_failures": 0,
         "recent_storage_failures": 0,
         "recent_timeout_failures": 0,

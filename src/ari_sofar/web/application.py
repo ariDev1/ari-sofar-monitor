@@ -531,14 +531,16 @@ class MonitorRuntime:
                     limitation or f"{name}_device_refused")
             limitations = sorted(set(limitations))
             was_status = state.get("status", "unknown")
+            was_stale = bool(self._system_log_stale_reported.get(device.id))
             with self._system_log_state_lock:
                 self._system_log_comm_state[device.id] = {
                     "status": "degraded",
-                    "failure_count": int(state.get("failure_count", 0)),
+                    "failure_count": 0,
                     "last_error": ", ".join(limitations),
                     "last_success_monotonic": now,
                     "last_degraded_monotonic": now,
                 }
+                self._system_log_stale_reported[device.id] = False
             if was_status != "degraded":
                 self.record_system_event(
                     event_type="acquisition_device_refused_degraded",
@@ -558,6 +560,22 @@ class MonitorRuntime:
                             for block in device_refused_blocks],
                         "cycle_id": cycle,
                         "overrun": bool(overrun),
+                    })
+            if was_stale:
+                self.record_system_event(
+                    event_type="communication_stale_recovered",
+                    message=(f"{source} fresh-with-limitations telemetry "
+                             f"restored for {device.name}: "
+                             f"{', '.join(limitations)}"),
+                    category="communication", severity="WARNING",
+                    source=source, provenance="transport",
+                    device_id=device.id,
+                    verification_status="fresh_with_limitations",
+                    evidence_reference=f"cycle:{cycle}",
+                    metadata={
+                        "transport": transport,
+                        "cycle_id": cycle,
+                        "limitations": limitations,
                     })
             self._record_report_errors(device, errors)
             return

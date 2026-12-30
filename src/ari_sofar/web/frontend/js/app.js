@@ -1,5 +1,6 @@
 import {version, application, registry, latest, diagnostic, catalogue,
   acquisitionState, setAcquisition} from "./api.js";
+import {isFreshWithLimitations, limitationSummary} from "./freshness.js";
 import {renderMeasurements, setAcBarsPaused, setAcWorkspaceSuppressed} from "./measurements.js";
 import {renderQuadrant, quadrantSummary, setupQuadrantResize} from "./quadrant.js";
 import {renderPlot, refreshHistory, resetHistory, setupHistory, focusHistoryAt, state as historyState} from "./history.js";
@@ -53,14 +54,17 @@ function workerLabel(device, status) {
   if (actual === "offline") return "Offline";
   if (status.last_communication_failure?.request_started_at > (status.last_success_at || ""))
     return "Communication error";
+  if (isFreshWithLimitations(status)) return "Fresh with limitations";
   return status.fresh ? "Online" : status.has_history ? "Stale" : "Waiting";
 }
 function setChip(id, status) {
   const chip = [...document.querySelectorAll(".device-chips button")].find(b => b.dataset.id === id);
   if (!chip) return;
   const device = devices.get(id);
+  const limitation = isFreshWithLimitations(status) ?
+    ` · degraded: ${limitationSummary(status)}` : "";
   chip.textContent = `${device.name} · ${workerLabel(device, status)}`;
-  chip.title = `${device.name} · ${workerLabel(device, status)} · ` +
+  chip.title = `${device.name} · ${workerLabel(device, status)}${limitation} · ` +
     `last success ${status?.last_success_at || "never"} · ` +
     `last failure ${status?.last_communication_failure?.error || "none"}`;
 }
@@ -102,8 +106,15 @@ function renderAcquisition(value) {
   if (workerState) workerState.title =
     "Actual local acquisition worker state. Requested vs actual state and transition errors are shown in Diagnostics.";
   const deviceState = document.getElementById("device-state");
-  if (deviceState) deviceState.title =
-    "Communication/freshness state of completed cycles; distinct from inverter operating-state code and browser stream connection.";
+  if (deviceState) {
+    const limitation = lastStatus &&
+      isFreshWithLimitations(lastStatus) && lastStatus.fresh !== false ?
+      ` · degraded limitation: ${limitationSummary(lastStatus)}` : "";
+    deviceState.title =
+      "Communication/freshness state of completed cycles; distinct from " +
+      "inverter operating-state code and browser stream connection." +
+      limitation;
+  }
   if (lastStatus && lastStatus.worker_running === false) {
     // No local worker exists to perform a transition. Do not start a
     // transition poll and do not offer a control that cannot take effect.
@@ -315,13 +326,18 @@ async function refresh(id = selected, token = generation, options = {}) {
     const sampleAge = cycleAt != null
       ? Math.max(0, (Date.now() - cycleAt) / 1000) : status.age_seconds;
     const freshNow = sampleAge != null && sampleAge <= 10;
+    const freshWithLimitations = isFreshWithLimitations(status) &&
+      status.fresh !== false;
+    const limitation = freshWithLimitations ? limitationSummary(status) : "";
     text("device-state", !status.worker_running ? "Not acquiring" :
       status.last_communication_failure?.request_started_at > (status.last_success_at || "")
-        ? "Communication error" : freshNow ? "Online" :
+        ? "Communication error" : freshNow ?
+        (freshWithLimitations ? "Fresh with limitations" : "Online") :
         status.has_history ? "No fresh response" : "No history");
     document.getElementById("device-state").title =
       "Completed-cycle communication/freshness state (not inverter operating-state code): " +
       workerLabel(device, status) +
+      (limitation ? ` · degraded limitation: ${limitation}` : "") +
       ` · ${status.last_communication_failure?.error || "no recorded failure"}`;
     if (!acquisitionPending)
       renderAcquisition(status.acquisition || {
@@ -359,7 +375,8 @@ async function refresh(id = selected, token = generation, options = {}) {
     document.getElementById("latency").title =
       "Sum of communication latencies for the latest stored cycle; not wall-clock cycle duration";
     text("diag-summary", acquisition?.actual === "paused" ? "Paused" :
-      freshNow ? "Fresh" : status.has_history ? "Outdated" : "No data");
+      freshNow ? (freshWithLimitations ? "Fresh with limitations" : "Fresh") :
+      status.has_history ? "Outdated" : "No data");
     text("raw-summary", `${data.blocks.reduce((n, b) =>
       n + (b.raw_word_count ?? b.raw_words?.length ?? 0), 0)} words`);
     text("footer-cycle", cycle ? `${device?.name || id} · ${

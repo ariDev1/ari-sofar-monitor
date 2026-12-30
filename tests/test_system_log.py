@@ -824,6 +824,74 @@ def test_system_log_runtime_communication_transitions_aggregation_and_errors(tmp
     asyncio.run(run())
 
 
+def test_system_log_device_refused_only_is_fresh_with_limitations_not_stale(
+        tmp_path):
+    app, home, _lab, _production = _service(tmp_path)
+    runtime = app[RUNTIME]
+    started = datetime.now(timezone.utc)
+    refused = BlockResult(
+        "bms_system_mask", 0x9000, 4, started, started, 5.0, None,
+        "device_refused", "bms_system_mask_device_refused_0x03",
+        error_category="modbus_exception", exception_code=3)
+    success = BlockResult("ac", 0x0480, 62, started, started, 5.0,
+                          tuple([0] * 62), "success")
+    timeout = BlockResult(
+        "battery", 0x0604, 6, started, started, 5.0, None,
+        "communication_error", "Response timeout after 1.0 s",
+        error_category="timeout")
+    with runtime._system_log_state_lock:
+        runtime._system_log_comm_state[home.id] = {
+            "status": "offline", "failure_count": 4,
+            "last_error": "old failure",
+            "last_success_monotonic": 0.0,
+        }
+        runtime._system_log_stale_reported[home.id] = False
+    runtime._record_cycle_system_events(
+        home, "cycle-degraded", [success, refused], False, {})
+    with runtime._system_log_state_lock:
+        state = dict(runtime._system_log_comm_state[home.id])
+    assert state["status"] == "degraded"
+    assert state["failure_count"] == 0
+    assert state["last_success_monotonic"] > time.monotonic() - 5.0
+    assert state["last_error"] == "bms_system_mask_device_refused_0x03"
+    runtime._check_system_log_stale()
+    assert runtime._system_log_stale_reported[home.id] is False
+    assert runtime.system_log.flush(5.0)
+    events, _truncated = SystemLogStore(
+        runtime.system_log.path, read_only=True).list_events(limit=200)
+    assert not any(
+        event["event_type"] == "communication_stale_telemetry"
+        for event in events)
+    assert any(
+        event["event_type"] == "acquisition_device_refused_degraded"
+        and event["metadata"]["limitations"] == [
+            "bms_system_mask_device_refused_0x03"]
+        for event in events)
+
+    # Mixed device-refused plus timeout is not fresh and does not advance the
+    # successful-cycle timestamp.
+    with runtime._system_log_state_lock:
+        runtime._system_log_comm_state[home.id] = {
+            "status": "degraded", "failure_count": 0,
+            "last_error": "bms_system_mask_device_refused_0x03",
+            "last_success_monotonic": time.monotonic() - 20.0,
+        }
+        runtime._system_log_stale_reported[home.id] = False
+    runtime._record_cycle_system_events(
+        home, "cycle-mixed", [refused, timeout], False, {})
+    with runtime._system_log_state_lock:
+        mixed_state = dict(runtime._system_log_comm_state[home.id])
+    assert mixed_state["last_success_monotonic"] < time.monotonic() - 10.0
+    runtime._check_system_log_stale()
+    assert runtime._system_log_stale_reported[home.id] is True
+    assert runtime.system_log.flush(5.0)
+    events, _truncated = SystemLogStore(
+        runtime.system_log.path, read_only=True).list_events(limit=200)
+    assert any(
+        event["event_type"] == "communication_stale_telemetry"
+        for event in events)
+
+
 def test_system_log_queue_overflow_storage_failure_and_read_only_retention(tmp_path):
     # Overflow is bounded and visible.
     slot = {"delay": 0.02}

@@ -19,7 +19,8 @@ from ari_sofar.transport.shared_snapshot import SharedSnapshotTransport
 
 # Reuse the deterministic offline fixtures from the shared acquisition suite.
 from test_shared_acquisition import (
-    FakeClock, FakeReadTransport, ROOT, _owner, _write_local_config,
+    FakeClock, FakeReadTransport, ROOT, _DeviceRefusedTransport, _owner,
+    _write_local_config,
 )
 
 ROOT_PATH = Path(__file__).parents[1]
@@ -497,6 +498,227 @@ def test_snapshot_diagnostics_fresh_and_genuine_stale_detection(tmp_path):
         assert offline["last_communication_failure"]["error"] == "offline"
     finally:
         owner.close()
+
+
+def test_snapshot_diagnostics_device_refused_degraded_is_fresh_with_limitations(
+        tmp_path):
+    from copy import deepcopy
+    from ari_sofar.web.snapshot_views import (
+        snapshot_diagnostics_unavailable, snapshot_to_diagnostics,
+    )
+
+    clock = FakeClock()
+    transport = _DeviceRefusedTransport()
+    owner, _ = _owner(tmp_path, transport, clock, mask_refresh_s=300.0)
+    try:
+        snapshot = owner.run_cycle()
+        assert snapshot["cycle_outcome"] == "degraded"
+        assert snapshot["communication_outcome"] == "degraded"
+        assert snapshot["limitations"] == [
+            "bms_system_mask_device_refused_0x03"]
+        assert snapshot["degraded_blocks"] == ["bms_system_mask"]
+        catalogue = load_catalogue(ROOT_PATH / "registers/sofar_hyd_g3_v06.toml")
+        device = Device(
+            id="inverter_home", name="ARI", transport="shared_snapshot",
+            address="127.0.0.1", port=18082,
+            token_file=str(tmp_path / "api.token"), use_tls=False,
+            enabled=True, catalogue="sofar_hyd_g3_v06",
+            model="HYD 10KTL-3PH", firmware="V120005",
+            protocol_version="01.36", poll_interval=1.0)
+        generated = datetime.fromisoformat(snapshot["generated_at"])
+        limited = snapshot_to_diagnostics(
+            snapshot, device, catalogue, max_age_seconds=10.0, now=generated)
+        assert limited["fresh"] is True
+        assert limited["freshness_state"] == "fresh_with_limitations"
+        assert limited["fresh_with_limitations"] is True
+        assert limited["degraded"] is True
+        assert limited["limitations"] == [
+            "bms_system_mask_device_refused_0x03"]
+        assert limited["degraded_blocks"] == ["bms_system_mask"]
+        assert limited["limitation_label"] == (
+            "BMS interface refused by inverter — telemetry degraded "
+            "(bms_system_mask, Modbus exception 0x03)")
+        assert "BMS interface refused by inverter" in limited["limitation_labels"][0]
+        assert "bms_system_mask" in limited["limitation_labels"][0]
+        assert "telemetry degraded" in limited["limitation_labels"][0]
+        assert limited["last_success_at"] == generated.isoformat()
+        assert limited["last_communication_failure"] is None
+        assert limited["recent_failed_requests"] == 0
+        assert limited["recent_device_refused_requests"] == 1
+        assert limited["consecutive_failures"] == 0
+        # Freshness expiry still turns old telemetry stale.
+        stale_age = snapshot_to_diagnostics(
+            snapshot, device, catalogue, max_age_seconds=10.0,
+            now=generated + timedelta(seconds=30))
+        assert stale_age["fresh"] is False
+        assert stale_age["freshness_state"] == "stale"
+        # A stalled snapshot sequence or cache failures disqualify freshness.
+        stalled = snapshot_to_diagnostics(
+            snapshot, device, catalogue, max_age_seconds=10.0, now=generated,
+            freshness_context={
+                "consecutive_failures": 0,
+                "sequence_advanced": False,
+                "snapshot_sequence": snapshot["sequence"],
+            })
+        assert stalled["fresh"] is False
+        assert stalled["freshness_state"] == "stale"
+        cache_failed = snapshot_to_diagnostics(
+            snapshot, device, catalogue, max_age_seconds=10.0, now=generated,
+            freshness_context={
+                "consecutive_failures": 2,
+                "sequence_advanced": True,
+                "snapshot_sequence": snapshot["sequence"],
+            })
+        assert cache_failed["fresh"] is False
+
+        # Mixed device-refused plus timeout remains stale even if the degraded
+        # labels are present.
+        mixed = deepcopy(snapshot)
+        mixed["blocks"]["ac"]["outcome"] = "communication_error"
+        mixed["blocks"]["ac"]["fresh"] = False
+        mixed["blocks"]["ac"]["error"] = "synthetic timeout"
+        mixed["blocks"]["ac"]["error_category"] = "timeout"
+        mixed_result = snapshot_to_diagnostics(
+            mixed, device, catalogue, max_age_seconds=10.0, now=generated)
+        assert mixed_result["fresh"] is False
+        assert mixed_result["freshness_state"] == "stale"
+        assert mixed_result["fresh_with_limitations"] is False
+        assert mixed_result["last_communication_failure"]["outcome"] == \
+            "communication_error"
+        assert mixed_result["last_communication_failure"]["error"] == \
+            "synthetic timeout"
+        assert mixed_result["recent_timeout_failures"] == 1
+
+        # A genuine communication_failure cycle remains stale, never fresh.
+        failure_clock = FakeClock()
+        failure_dir = tmp_path / "failure"
+        failure_dir.mkdir()
+        failure_owner, _ = _owner(
+            failure_dir, FakeReadTransport(fail=True), failure_clock)
+        try:
+            failed_snapshot = failure_owner.run_cycle()
+            assert failed_snapshot["cycle_outcome"] == "communication_failure"
+            failed_generated = datetime.fromisoformat(
+                failed_snapshot["generated_at"])
+            failed = snapshot_to_diagnostics(
+                failed_snapshot, device, catalogue, max_age_seconds=10.0,
+                now=failed_generated)
+            assert failed["fresh"] is False
+            assert failed["freshness_state"] == "stale"
+            assert failed["fresh_with_limitations"] is False
+            assert failed["last_communication_failure"] is not None
+        finally:
+            failure_owner.close()
+        offline = snapshot_diagnostics_unavailable(
+            device, RuntimeError("offline"))
+        assert offline["fresh"] is False
+        assert offline["freshness_state"] == "stale"
+        assert offline["limitation_labels"] == []
+    finally:
+        owner.close()
+
+
+def _degraded_refused_snapshot_for_viewer(tmp_path, now):
+    from copy import deepcopy
+    clock = FakeClock()
+    owner, _ = _owner(
+        tmp_path, _DeviceRefusedTransport(), clock, mask_refresh_s=300.0)
+    try:
+        snapshot = deepcopy(owner.run_cycle())
+    finally:
+        owner.close()
+    snapshot["generated_at"] = (now - timedelta(seconds=1)).isoformat()
+    snapshot["cycle_started_at"] = (now - timedelta(seconds=2)).isoformat()
+    snapshot["cycle_completed_at"] = snapshot["generated_at"]
+    for block in snapshot["blocks"].values():
+        if isinstance(block, dict) and block.get("outcome") == "success":
+            block["request_started_at"] = (
+                now - timedelta(seconds=2)).isoformat()
+            block["response_received_at"] = snapshot["generated_at"]
+            block["fresh"] = True
+    return snapshot
+
+
+def test_viewer_reports_device_refused_degraded_as_fresh_with_limitations(
+        tmp_path, monkeypatch):
+    import asyncio
+    from aiohttp.test_utils import TestClient, TestServer
+    from ari_sofar.devices import CommunicationInterface, Device, Settings
+    from ari_sofar.web import snapshot_views
+    from ari_sofar.web.application import create_app
+
+    now = datetime.now(timezone.utc)
+    snapshot = _degraded_refused_snapshot_for_viewer(tmp_path, now)
+    device = Device(
+        id="inverter_home", name="ARI", transport="shared_snapshot",
+        address="127.0.0.1", port=18082,
+        token_file=str(tmp_path / "api.token"), use_tls=False,
+        enabled=True, catalogue="sofar_hyd_g3_v06",
+        model="HYD 10KTL-3PH", firmware="V120005",
+        protocol_version="01.36", active_interface="local_snapshot",
+        interfaces=(CommunicationInterface(
+            id="local_snapshot", name="Omarchy local snapshot",
+            transport="shared_snapshot", enabled=True,
+            address="127.0.0.1", port=18082,
+            token_file=str(tmp_path / "api.token"), use_tls=False,
+            network_timeout_s=4.0),))
+    catalogue = load_catalogue(ROOT_PATH / "registers/sofar_hyd_g3_v06.toml")
+    database = tmp_path / "viewer-degraded.sqlite"
+    Store(database).close()
+    settings = Settings(
+        database=str(database),
+        catalogue_path=str(ROOT_PATH / "registers/sofar_hyd_g3.toml"),
+        devices=(device,), retention_hours=6)
+
+    async def fake_fetch(_device):
+        return snapshot
+
+    monkeypatch.setattr(snapshot_views, "fetch_snapshot_for_device", fake_fetch)
+
+    async def check():
+        app = create_app(
+            settings, {"inverter_home": catalogue}, str(database),
+            start_workers=False)
+        async with TestClient(TestServer(app)) as client:
+            diagnostics = await (
+                await client.get("/api/v1/devices/inverter_home/diagnostics")
+            ).json()
+            assert diagnostics["fresh"] is True
+            assert diagnostics["freshness_state"] == "fresh_with_limitations"
+            assert diagnostics["degraded"] is True
+            assert diagnostics["limitations"] == [
+                "bms_system_mask_device_refused_0x03"]
+            assert diagnostics["limitation_label"] == (
+                "BMS interface refused by inverter — telemetry degraded "
+                "(bms_system_mask, Modbus exception 0x03)")
+            assert diagnostics["degraded_blocks"] == ["bms_system_mask"]
+            assert diagnostics["last_communication_failure"] is None
+            communication = diagnostics["communication"]
+            assert communication["state"] == "degraded"
+            assert communication["freshness_state"] == "fresh_with_limitations"
+            assert communication["limitation_label"] == (
+                diagnostics["limitation_label"])
+            assert communication["degraded_blocks"] == ["bms_system_mask"]
+            registry = await (await client.get("/api/v1/devices")).json()
+            home = next(item for item in registry["devices"]
+                        if item["id"] == "inverter_home")
+            assert home["communication"]["state"] == "degraded"
+            assert home["communication"]["freshness_state"] == \
+                "fresh_with_limitations"
+            assert home["communication"]["limitation_labels"] == \
+                diagnostics["limitation_labels"]
+            latest = await (
+                await client.get("/api/v1/devices/inverter_home/latest")
+            ).json()
+            assert latest["freshness_state"] == "fresh_with_limitations"
+            assert latest["degraded"] is True
+            assert latest["limitations"] == diagnostics["limitations"]
+            assert latest["limitation_label"] == diagnostics["limitation_label"]
+            assert latest["cycle"]["communication_outcome"] == "degraded"
+            assert latest["cycle"]["freshness_state"] == \
+                "fresh_with_limitations"
+
+    asyncio.run(check())
 
 
 def test_viewer_diagnostics_and_registry_freshness_use_ram_snapshot_not_legacy_db(
