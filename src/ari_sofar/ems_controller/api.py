@@ -143,6 +143,8 @@ class _StatusHandler(BaseHTTPRequestHandler):
             "apply-profile": "apply-profile",
             "transfer-activate": "transfer-activate",
             "pause": "pause", "manual-control": "manual-control",
+            "apply-feed-in-limit": "apply-feed-in-limit",
+            "restore-feed-in-limit": "restore-feed-in-limit",
             "stop-restore": "stop-restore", "reconcile": "reconcile",
         }
         if parsed.path.startswith("/v1/actions/"):

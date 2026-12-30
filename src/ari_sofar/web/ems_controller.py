@@ -693,7 +693,8 @@ class EmsControllerProxy:
                          ) -> dict[str, Any]:
         allowed = {"start", "activate-reference", "preview-profile",
                    "apply-profile", "transfer-activate",
-                   "pause", "manual-control", "stop-restore", "reconcile"}
+                   "pause", "manual-control", "apply-feed-in-limit",
+                   "restore-feed-in-limit", "stop-restore", "reconcile"}
         if action not in allowed:
             raise EmsControllerProxyError(
                 "Unsupported EMS action", category="invalid_action", status=400)

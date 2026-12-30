@@ -1345,3 +1345,207 @@ def test_write_words_feed_in_limit_mapping_and_scope_checks(tmp_path):
             0x1023, words)["error_category"] == "value_not_allowed"
     assert extended_writer.write_words(
         0x1023, [1])["error_category"] == "scope_not_allowed"
+
+
+def _feed_in_controller(tmp_path: Path, *, include_scope: bool = True):
+    gateway = FakeAutonomousGateway()
+    gateway.blocks[0x1023] = [0, 0]
+    ownership = FakeOwnership()
+    scopes = list(_authorization_payload()["scopes"])
+    if include_scope:
+        scopes.append(_feed_in_limit_scope())
+    config = load_controller_config(
+        _write_auth_with_scopes(tmp_path, scopes))
+    clock = FakeClock()
+    controller = ShadowController(
+        config, transport=ReadOnlyFakeTransport(),
+        execution_reader=gateway, execution_writer=gateway,
+        execution_ownership=ownership, clock=clock.monotonic,
+        wall_clock=clock.wall)
+    return controller, gateway, ownership, clock
+
+
+def test_feed_in_limit_validation_scope_gating_and_explicit_restore(tmp_path):
+    controller, gateway, _ownership, _ = _feed_in_controller(
+        tmp_path / "missing-scope", include_scope=False)
+    try:
+        assert controller.start_ems()["request_status"] == "success"
+        status = controller.execution_status()
+        assert "apply-feed-in-limit" in status["actions"]
+        assert "restore-feed-in-limit" in status["actions"]
+        assert status["actions"]["apply-feed-in-limit"]["available"] is False
+        assert status["actions"]["apply-feed-in-limit"]["reason"] == \
+            "feed_in_limit_scope_missing"
+        assert "feed_in_limit_scope_missing" in \
+            status["actions"]["apply-feed-in-limit"]["blockers"]
+        attempts_before = len(gateway.write_attempts)
+        blocked = controller.apply_feed_in_limit_ems(
+            {"mode": 1, "power_w": 100})
+        assert blocked["request_status"] == "failure"
+        assert blocked["error_category"] == "feed_in_limit_scope_missing"
+        assert len(gateway.write_attempts) == attempts_before
+    finally:
+        controller.close()
+
+    controller, gateway, _ownership, _ = _feed_in_controller(
+        tmp_path / "main")
+    try:
+        assert controller.start_ems()["request_status"] == "success"
+        snapshot_path = tmp_path / "main" / "state" / "original-snapshot.json"
+        original_bytes = snapshot_path.read_bytes()
+        original_digest = controller.execution_status()[
+            "original_snapshot"]["digest"]
+        attempts_before = len(gateway.write_attempts)
+        for payload in (
+                {"mode": 1, "power_w": 150},
+                {"mode": 1, "power_w": 600},
+                {"mode": 2, "power_w": 100}):
+            invalid = controller.apply_feed_in_limit_ems(payload)
+            assert invalid["request_status"] == "failure"
+            assert invalid["error_category"] == \
+                "feed_in_limit_value_not_allowed"
+        assert len(gateway.write_attempts) == attempts_before
+        status = controller.execution_status()
+        assert status["actions"]["apply-feed-in-limit"]["available"] is True
+
+        gateway.blocks[0x0404] = [1]
+        blocked = controller.apply_feed_in_limit_ems(
+            {"mode": 1, "power_w": 100})
+        assert blocked["error_category"] == "preflight_blocked"
+        assert "inverter_not_on_grid_operating_state_2" in blocked["blockers"]
+        assert len(gateway.write_attempts) == attempts_before
+        gateway.blocks[0x0404] = [2]
+
+        controller.execution._ownership_lease_valid_for_active = \
+            lambda: (False, "lease_lost")
+        blocked = controller.apply_feed_in_limit_ems(
+            {"mode": 1, "power_w": 100})
+        assert blocked["error_category"] == "ownership_conflict"
+        assert "lease_lost" in blocked["blockers"]
+        assert len(gateway.write_attempts) == attempts_before
+        del controller.execution._ownership_lease_valid_for_active
+
+        applied = controller.apply_feed_in_limit_ems(
+            {"mode": 1, "power_w": 100})
+        assert applied["request_status"] == "success", applied
+        assert applied["raw_words"] == [1, 1]
+        assert gateway.writes[-1] == (0x1023, [1, 1])
+        status = controller.execution_status()
+        assert status["feed_in_limit_restoration_required"] is True
+        assert status["feed_in_limit_restoration_verified"] is False
+        assert status["feed_in_limit_restoration"]["raw_words"] == [0, 0]
+        assert status["restoration_required"] is True
+        assert status["restoration_verified"] is False
+        assert status["original_snapshot"]["digest"] == original_digest
+        assert snapshot_path.read_bytes() == original_bytes
+        assert status["actions"]["apply-feed-in-limit"]["available"] is False
+        assert status["actions"]["apply-feed-in-limit"]["reason"] == \
+            "feed_in_limit_restoration_required"
+        assert status["actions"]["restore-feed-in-limit"]["available"] is True
+
+        attempts_before = len(gateway.write_attempts)
+        second = controller.apply_feed_in_limit_ems(
+            {"mode": 1, "power_w": 200})
+        assert second["error_category"] == \
+            "feed_in_limit_restoration_required"
+        assert len(gateway.write_attempts) == attempts_before
+
+        restored = controller.restore_feed_in_limit_ems()
+        assert restored["request_status"] == "success", restored
+        assert gateway.blocks[0x1023] == [0, 0]
+        assert gateway.writes[-1] == (0x1023, [0, 0])
+        status = controller.execution_status()
+        assert status["feed_in_limit_restoration_required"] is False
+        assert status["feed_in_limit_restoration_verified"] is True
+        assert status["restoration_required"] is True
+        assert status["restoration_verified"] is False
+        assert status["original_snapshot"]["digest"] == original_digest
+        assert snapshot_path.read_bytes() == original_bytes
+    finally:
+        controller.close()
+
+
+def test_feed_in_limit_readback_mismatch_unresolved_no_retry(tmp_path):
+    controller, gateway, _ownership, _ = _feed_in_controller(tmp_path)
+    try:
+        assert controller.start_ems()["request_status"] == "success"
+        snapshot_path = tmp_path / "state" / "original-snapshot.json"
+        original_bytes = snapshot_path.read_bytes()
+        gateway.write_mode = "readback_mismatch"
+        attempts_before = len(gateway.write_attempts)
+        failed = controller.apply_feed_in_limit_ems(
+            {"mode": 1, "power_w": 100})
+        assert failed["request_status"] == "failure"
+        assert failed["error_category"] == "readback_mismatch"
+        assert len(gateway.write_attempts) == attempts_before + 1
+        status = controller.execution_status()
+        assert status["state"] == STATE_RECOVERY_REQUIRED
+        assert status["unresolved_write"]["register_address"] == 0x1023
+        assert status["unresolved_write"]["expected_words"] == [1, 1]
+        assert status["unresolved_write"]["pre_write_words"] == [0, 0]
+        assert status["feed_in_limit_restoration_required"] is True
+        assert status["restoration_required"] is True
+        assert snapshot_path.read_bytes() == original_bytes
+
+        controller.execution.supervise()
+        assert controller.apply_feed_in_limit_ems(
+            {"mode": 1, "power_w": 100})["error_category"] == \
+            "recovery_required"
+        assert controller.restore_feed_in_limit_ems()["error_category"] == \
+            "recovery_required"
+        assert len(gateway.write_attempts) == attempts_before + 1
+
+        reconciled = controller.reconcile_ems({"confirm": True})
+        assert reconciled["request_status"] == "success"
+        assert controller.execution_status()["unresolved_write"] is None
+        assert len(gateway.write_attempts) == attempts_before + 1
+        gateway.write_mode = None
+        restored = controller.restore_feed_in_limit_ems()
+        assert restored["request_status"] == "success", restored
+        assert gateway.blocks[0x1023] == [0, 0]
+        status = controller.execution_status()
+        assert status["restoration_required"] is True
+        assert status["feed_in_limit_restoration_required"] is False
+        assert status["feed_in_limit_restoration_verified"] is True
+        assert snapshot_path.read_bytes() == original_bytes
+    finally:
+        controller.close()
+
+
+def test_feed_in_limit_stop_and_restore_restores_both_obligations(tmp_path):
+    controller, gateway, _ownership, _ = _feed_in_controller(
+        tmp_path / "stop-restore")
+    try:
+        assert controller.start_ems()["request_status"] == "success"
+        snapshot_path = (
+            tmp_path / "stop-restore" / "state" / "original-snapshot.json")
+        original_bytes = snapshot_path.read_bytes()
+        applied = controller.apply_feed_in_limit_ems(
+            {"mode": 1, "power_w": 100})
+        assert applied["request_status"] == "success", applied
+        status = controller.execution_status()
+        assert status["actions"]["stop-restore"]["available"] is True
+        assert status["actions"]["restore-feed-in-limit"]["available"] is True
+        writes_before = len(gateway.write_attempts)
+        restored = controller.stop_and_restore_ems()
+        assert restored["request_status"] == "success", restored
+        restore_attempts = gateway.write_attempts[writes_before:]
+        assert (0x1023, [0, 0]) in restore_attempts
+        assert any(address == 0x1110 for address, _ in restore_attempts)
+        assert any(step.get("kind") == "feed_in_limit"
+                   for step in restored["completed_steps"])
+        assert gateway.blocks[0x1023] == [0, 0]
+        assert gateway.mode() == 0
+        assert gateway.schedule() == {
+            "gdes_w": 0, "blo_w": 0, "bup_w": 0}
+        status = controller.execution_status()
+        assert status["state"] == STATE_MONITORING
+        assert status["feed_in_limit_restoration_required"] is False
+        assert status["feed_in_limit_restoration_verified"] is True
+        assert status["restoration_required"] is False
+        assert status["restoration_verified"] is True
+        assert status["original_snapshot"]["digest"] == \
+            json.loads(original_bytes)["capture_sha256"]
+        assert snapshot_path.read_bytes() == original_bytes
+    finally:
+        controller.close()

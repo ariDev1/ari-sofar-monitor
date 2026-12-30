@@ -1318,6 +1318,14 @@ class ShadowController:
     def manual_control_ems(self) -> dict[str, Any]:
         return self.execution_action("manual-control")
 
+    def apply_feed_in_limit_ems(self, payload: Mapping[str, Any] | None = None
+                                ) -> dict[str, Any]:
+        return self.execution_action("apply-feed-in-limit", payload)
+
+    def restore_feed_in_limit_ems(
+            self, payload: Mapping[str, Any] | None = None) -> dict[str, Any]:
+        return self.execution_action("restore-feed-in-limit", payload)
+
     def stop_and_restore_ems(self, payload: Mapping[str, Any] | None = None
                              ) -> dict[str, Any]:
         return self.execution_action("stop-restore", payload)

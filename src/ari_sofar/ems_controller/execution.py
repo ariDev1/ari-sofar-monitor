@@ -1907,6 +1907,9 @@ class AutonomousExecutionManager:
             "restoration_failed": False,
             "restoration_failure": None,
             "last_restoration_verified_at": None,
+            "feed_in_limit_restoration": None,
+            "feed_in_limit_restoration_required": False,
+            "feed_in_limit_restoration_verified": False,
             "unresolved_write": None,
             "inflight_write": None,
             "last_verified_actual": None,
@@ -3480,7 +3483,8 @@ class AutonomousExecutionManager:
             self, authorization: Mapping[str, Any], *,
             register_address: int, words: list[int],
             desired: Mapping[str, Any] | None,
-            restoration_target: Mapping[str, Any] | None
+            restoration_target: Mapping[str, Any] | None,
+            restoration_write: bool = False
     ) -> dict[str, Any]:
         if self._state_corrupt:
             raise CommandTransactionError(
@@ -3584,7 +3588,9 @@ class AutonomousExecutionManager:
                     self._gateway_lease_summary(lease)
                 self._mark_ownership_renewal()
             effective_authorization = self._revalidate_command_authorization(
-                authorization, restoration=restoration_target is not None)
+                authorization,
+                restoration=(restoration_target is not None or
+                             restoration_write))
             scope = self._authorization_scope(
                 effective_authorization, register_address)
             if scope is None or not _scope_words_valid(scope, list(words)):
@@ -3949,7 +3955,8 @@ class AutonomousExecutionManager:
                      desired: Mapping[str, Any] | None = None,
                      restoration_target: Mapping[str, Any] | None = None,
                      request_id: str | None = None,
-                     enforce_cooldown: bool = False) -> dict[str, Any]:
+                     enforce_cooldown: bool = False,
+                     restoration_write: bool = False) -> dict[str, Any]:
         if self._state_corrupt:
             return {
                 "request_status": "failure",
@@ -3984,7 +3991,7 @@ class AutonomousExecutionManager:
             }
         max_writes = int(self.execution_config.max_writes_per_boot)
         restore_reserve: int | None = None
-        if restoration_target is None:
+        if restoration_target is None and not restoration_write:
             budget_blocker = self._normal_write_budget_blocker(1, desired)
             if budget_blocker is not None:
                 return {
@@ -4016,7 +4023,7 @@ class AutonomousExecutionManager:
                                 "no further write is permitted"),
                     "physical_transmission": False,
                 }
-            if restoration_target is None:
+            if restoration_target is None and not restoration_write:
                 if restore_reserve is None:
                     restore_reserve = self._restoration_write_reserve(desired)
                 if authorization_used + 1 + restore_reserve > \
@@ -4051,7 +4058,8 @@ class AutonomousExecutionManager:
             transaction = self._begin_command_transaction(
                 authorization, register_address=register_address,
                 words=list(words), desired=desired,
-                restoration_target=restoration_target)
+                restoration_target=restoration_target,
+                restoration_write=restoration_write)
         except CommandTransactionError as exc:
             self._emit("autonomous_command_transaction_blocked", "warning", {
                 "register_address": register_address,
@@ -4074,7 +4082,8 @@ class AutonomousExecutionManager:
                 transaction["authorization"], register_address, words,
                 pre_write_words=pre_write_words, request_id=request_id,
                 nonce=nonce,
-                track_normal_window=restoration_target is None)
+                track_normal_window=(
+                    restoration_target is None and not restoration_write))
         finally:
             self._end_command_transaction(
                 transaction,
@@ -6219,6 +6228,532 @@ class AutonomousExecutionManager:
                 manual_handover_ready=True,
                 physical_transmission=False)
 
+    @staticmethod
+    def _feed_in_limit_target(payload: Any) -> tuple[dict[str, int], list[int]]:
+        if not isinstance(payload, Mapping):
+            raise ValueError("feed-in limit payload must be an object")
+        unknown = sorted(set(payload) - {"mode", "power_w"})
+        if unknown:
+            raise ValueError(
+                "Unsupported feed-in limit field(s): " + ", ".join(unknown))
+        mode = payload.get("mode")
+        power_w = payload.get("power_w")
+        if isinstance(mode, bool) or not isinstance(mode, int):
+            raise ValueError("mode must be an integer 0 or 1")
+        if isinstance(power_w, bool) or not isinstance(power_w, int):
+            raise ValueError("power_w must be an integer")
+        if mode not in (0, 1):
+            raise ValueError("mode must be 0 or 1")
+        if power_w < 0 or power_w > 500 or power_w % 100 != 0:
+            raise ValueError("power_w must be 0..500 W in 100 W steps")
+        return {"mode": mode, "power_w": power_w}, [
+            mode, power_w // 100]
+
+    @staticmethod
+    def _feed_in_limit_words_valid(raw_words: Any) -> bool:
+        return bool(
+            isinstance(raw_words, (list, tuple)) and len(raw_words) == 2 and
+            all(not isinstance(word, bool) and isinstance(word, int) and
+                0 <= word <= 0xFFFF for word in raw_words))
+
+    def _feed_in_limit_restoration_record(
+            self) -> tuple[dict[str, Any] | None, list[int] | None]:
+        record = self._state.get("feed_in_limit_restoration")
+        if not isinstance(record, Mapping):
+            return None, None
+        if record.get("register_address") not in (None, 0x1023):
+            return None, None
+        if record.get("width") not in (None, 2):
+            return None, None
+        words = record.get("raw_words")
+        if not self._feed_in_limit_words_valid(words):
+            return None, None
+        return dict(record), [int(word) for word in words]
+
+    def _capture_feed_in_limit_restoration(
+            self, pre_write_words: list[int], written_words: list[int]
+    ) -> dict[str, Any]:
+        record = {
+            "register_address": 0x1023,
+            "register_hex": "0x1023",
+            "width": 2,
+            "raw_words": list(pre_write_words),
+            "pre_write_words": list(pre_write_words),
+            "written_words": list(written_words),
+            "captured_at": _utc_iso(self.wall_clock),
+            "source": "fresh_direct_gateway_readback_before_feed_in_limit_write",
+            "no_automatic_retry": True,
+        }
+        self._state["feed_in_limit_restoration"] = record
+        self._state["feed_in_limit_restoration_required"] = True
+        self._state["feed_in_limit_restoration_verified"] = False
+        return record
+
+    def _feed_in_limit_restore_profile(self) -> dict[str, int]:
+        active = self._stored_active_profile()
+        if active is not None:
+            return active
+        return self._current_desired()
+
+    def apply_feed_in_limit(self, payload: Mapping[str, Any] | None = None
+                            ) -> dict[str, Any]:
+        """Apply one guarded 0x1023/2 feed-in limitation block."""
+        with self._lock:
+            try:
+                desired, words = self._feed_in_limit_target(
+                    dict(payload or {}) if isinstance(payload, Mapping)
+                    else payload)
+            except (TypeError, ValueError) as exc:
+                return self._blocked_result(
+                    "feed_in_limit_value_not_allowed", str(exc),
+                    ["feed_in_limit_value_not_allowed"])
+            authorization, blocked = self._validate_ready()
+            if blocked is not None:
+                return blocked
+            if self._is_supervised_session():
+                return self._blocked_result(
+                    "supervised_commissioning_only_supports_start",
+                    "Supervised commissioning supports only Start EMS and "
+                    "Stop & Restore; feed-in limitation apply requires "
+                    "permanent autonomous regulation",
+                    ["supervised_commissioning_only_supports_start"])
+            scope = self._authorization_scope(authorization, 0x1023)
+            if scope is None or scope.get("kind") != "feed_in_limit":
+                return self._blocked_result(
+                    "feed_in_limit_scope_missing",
+                    "Authorization does not include the feed_in_limit scope",
+                    ["feed_in_limit_scope_missing"])
+            if not _scope_words_valid(scope, list(words)):
+                return self._blocked_result(
+                    "feed_in_limit_value_not_allowed",
+                    "Feed-in limitation value is outside the authorized "
+                    "scope bounds",
+                    ["feed_in_limit_value_not_allowed"])
+            state = self._state.get("state")
+            if state != STATE_ACTIVE:
+                return self._blocked_result(
+                    "execution_state_invalid",
+                    "Feed-in limitation apply requires verified active "
+                    f"autonomous regulation (current state {state!r})",
+                    [f"state_{state}"])
+            if self._state.get("feed_in_limit_restoration_required"):
+                return self._blocked_result(
+                    "feed_in_limit_restoration_required",
+                    "Restore the existing captured feed-in limitation value "
+                    "before applying another write",
+                    ["feed_in_limit_restoration_required"])
+            lease_ok, lease_reason = self._ownership_lease_valid_for_active()
+            if not lease_ok:
+                return self._blocked_result(
+                    "ownership_conflict",
+                    "Autonomous ownership lease is not valid for feed-in "
+                    f"limitation apply: {lease_reason or 'ownership_not_held'}; "
+                    "no write was sent",
+                    [lease_reason or "ownership_not_held"])
+            try:
+                active = self._required_active_profile()
+            except DesiredConfigError as exc:
+                return self._blocked_result(
+                    "active_profile_unavailable", str(exc),
+                    ["active_profile_unavailable"])
+            snapshot, read_blockers, comm_failure = self._read_fresh_snapshot(
+                read_client=self._readiness_read_client())
+            if comm_failure:
+                self._mark_communication_failure()
+            if not self._profile_matches(snapshot, active):
+                return self._blocked_result(
+                    "external_operator_change_detected",
+                    "Current inverter settings differ from the active applied "
+                    "reference; use Manual Control to reconcile and never "
+                    "overwrite an external change automatically",
+                    ["external_operator_change_detected"])
+            blockers = self._preflight(
+                snapshot, read_blockers, authorization, active)
+            if blockers:
+                self._emit("autonomous_feed_in_limit_blocked", "warning", {
+                    "error_category": "preflight_blocked",
+                    "blockers": list(blockers),
+                    "desired": desired,
+                    "physical_transmission": False,
+                    "no_automatic_retry": True,
+                })
+                return self._blocked_result(
+                    "preflight_blocked",
+                    "Feed-in limitation apply blocked by fresh preflight/"
+                    "safety requirements; no write was sent", blockers)
+            pre = self._read_single(
+                0x1023, 2, read_client=self._readiness_read_client())
+            if not pre.ok or not self._feed_in_limit_words_valid(
+                    pre.raw_words):
+                return self._blocked_result(
+                    "feed_in_limit_readback_unavailable",
+                    "Fresh pre-write FC03 readback of 0x1023/2 was not "
+                    "available; no write was sent",
+                    ["feed_in_limit_readback_unavailable"])
+            pre_words = [int(word) for word in pre.raw_words]
+            if not _scope_words_valid(scope, list(pre_words)):
+                return self._blocked_result(
+                    "feed_in_limit_restoration_target_invalid",
+                    "Current 0x1023/2 value is outside the authorized scope; "
+                    "cannot capture a valid restoration target",
+                    ["feed_in_limit_restoration_target_invalid"])
+            if pre_words == list(words):
+                return self._result(
+                    "success",
+                    message="Feed-in limitation already matches; no write sent",
+                    no_change=True, changed=False,
+                    physical_transmission=False,
+                    desired=desired, raw_words=list(words),
+                    written_words=list(words),
+                    feed_in_limit_restoration_required=bool(
+                        self._state.get("feed_in_limit_restoration_required")))
+            previous_feed_state = {
+                key: copy.deepcopy(self._state.get(key))
+                for key in (
+                    "feed_in_limit_restoration",
+                    "feed_in_limit_restoration_required",
+                    "feed_in_limit_restoration_verified")
+            }
+            record = self._capture_feed_in_limit_restoration(pre_words, words)
+            if not self._persist():
+                for key, value in previous_feed_state.items():
+                    self._state[key] = value
+                return self._blocked_result(
+                    "state_persistence_failed",
+                    "Feed-in limitation restoration target could not be "
+                    "durably persisted; no write was sent",
+                    ["state_persistence_failed"])
+            result = self._write_words(
+                authorization, 0x1023, list(words),
+                pre_write_words=pre_words, desired=active,
+                restoration_target=None, enforce_cooldown=False)
+            if result.get("request_status") != "success":
+                category = str(
+                    result.get("error_category") or
+                    "feed_in_limit_apply_failed")
+                message = str(result.get("message") or category)
+                if self._unresolved_write is None and \
+                        result.get("physical_transmission") is not True:
+                    for key, value in previous_feed_state.items():
+                        self._state[key] = value
+                if self._unresolved_write is not None and \
+                        self._state.get("ownership_held"):
+                    self._ownership_release(
+                        "feed_in_limit_apply_failed", best_effort=True)
+                self._persist()
+                self._emit("autonomous_feed_in_limit_blocked", "warning", {
+                    "error_category": category,
+                    "message": message,
+                    "blockers": [category],
+                    "desired": desired,
+                    "raw_words": list(words),
+                    "physical_transmission": bool(
+                        result.get("physical_transmission")),
+                    "no_automatic_retry": True,
+                })
+                return self._result(
+                    "failure", error_category=category, message=message,
+                    blockers=[category],
+                    physical_transmission=bool(
+                        result.get("physical_transmission")))
+            self._state["last_preflight_blockers"] = []
+            self._persist()
+            self._emit("autonomous_feed_in_limit_applied", "info", {
+                "register_address": 0x1023,
+                "register_hex": "0x1023",
+                "desired": desired,
+                "raw_words": list(words),
+                "previous_words": pre_words,
+                "feed_in_limit_restoration": dict(record),
+                "writes_sent": 1,
+                "write_count_boot": self._write_count_boot,
+                "no_automatic_retry": True,
+                "physical_transmission": True,
+                "message": "Feed-in limitation applied and readback verified",
+            })
+            return self._result(
+                "success",
+                message="Feed-in limitation applied and readback verified",
+                desired=desired, raw_words=list(words),
+                written_words=list(words), previous_words=pre_words,
+                readback_raw_words=result.get("readback_raw_words"),
+                feed_in_limit_restoration=dict(record),
+                feed_in_limit_restoration_required=True,
+                physical_transmission=bool(
+                    result.get("physical_transmission")))
+
+    def restore_feed_in_limit(self, payload: Mapping[str, Any] | None = None
+                              ) -> dict[str, Any]:
+        """Restore the captured pre-write 0x1023/2 feed-in block explicitly."""
+        with self._lock:
+            authorization, blocked = self._restoration_authorization()
+            if blocked is not None:
+                return blocked
+            if self._unresolved_write:
+                return self._blocked_result(
+                    "recovery_required",
+                    "Feed-in restoration refused while an unresolved write "
+                    "requires operator reconciliation; no automatic retry",
+                    ["recovery_required"])
+            if not self._state.get("feed_in_limit_restoration_required"):
+                return self._blocked_result(
+                    "feed_in_limit_restoration_not_required",
+                    "No captured feed-in limitation restoration obligation "
+                    "is present",
+                    ["feed_in_limit_restoration_not_required"])
+            record, target_words = self._feed_in_limit_restoration_record()
+            if record is None or target_words is None:
+                return self._blocked_result(
+                    "feed_in_limit_restoration_snapshot_invalid",
+                    "Captured feed-in limitation restoration snapshot is "
+                    "missing or invalid",
+                    ["feed_in_limit_restoration_snapshot_invalid"])
+            scope = self._authorization_scope(authorization, 0x1023)
+            if scope is None or scope.get("kind") != "feed_in_limit":
+                return self._blocked_result(
+                    "feed_in_limit_scope_missing",
+                    "Authorization does not include the feed_in_limit scope",
+                    ["feed_in_limit_scope_missing"])
+            if not _scope_words_valid(scope, list(target_words)):
+                return self._blocked_result(
+                    "feed_in_limit_value_not_allowed",
+                    "Captured feed-in limitation restoration value is outside "
+                    "the authorized scope bounds",
+                    ["feed_in_limit_value_not_allowed"])
+            state = self._state.get("state")
+            allowed_states = (
+                STATE_ACTIVE, STATE_PAUSED, STATE_MANUAL_OWNERSHIP,
+                STATE_COMMUNICATION_LOST, STATE_FAULT)
+            if state not in allowed_states:
+                return self._blocked_result(
+                    "restoration_state_invalid",
+                    "Feed-in limitation restore is not available from state "
+                    f"{state!r}",
+                    ["restoration_state_invalid"])
+            acquired_here = False
+            if not self._state.get("ownership_held"):
+                generation = int(self._state.get("generation", 0)) + 1
+                self._state["generation"] = generation
+                try:
+                    self._ensure_clients(authorization)
+                    self._ownership_acquire(
+                        generation=generation,
+                        reason="Feed-in limitation restoration ownership")
+                    acquired_here = True
+                except Exception as exc:
+                    category = (
+                        getattr(exc, "category", None) or
+                        "ownership_conflict")
+                    if isinstance(exc, SnapshotClientError):
+                        category = exc.category
+                    self._persist()
+                    self._emit("autonomous_feed_in_limit_restore_blocked",
+                               "warning", {
+                        "category": category, "message": str(exc),
+                        "existing_ownership_preserved": True,
+                        "physical_transmission": False,
+                    })
+                    return self._blocked_result(
+                        category,
+                        "Feed-in limitation restore could not acquire "
+                        "exclusive ownership; existing ownership was left "
+                        "intact and no write was sent",
+                        [category])
+            else:
+                try:
+                    self._ownership_renew(
+                        "Feed-in limitation restoration ownership renewal")
+                except Exception as exc:
+                    category = (
+                        getattr(exc, "category", None) or
+                        "ownership_conflict")
+                    if isinstance(exc, SnapshotClientError):
+                        category = exc.category
+                    self._state["last_preflight_blockers"] = [category]
+                    self._persist()
+                    return self._blocked_result(
+                        category,
+                        "Feed-in limitation restore could not renew exclusive "
+                        "ownership; existing ownership was left intact and no "
+                        "write was sent",
+                        [category])
+            try:
+                try:
+                    profile = self._feed_in_limit_restore_profile()
+                except DesiredConfigError as exc:
+                    if acquired_here:
+                        self._ownership_release(
+                            "feed_in_limit_restoration_profile_invalid",
+                            best_effort=True)
+                    return self._blocked_result(
+                        "desired_profile_invalid", str(exc),
+                        ["desired_profile_invalid"])
+                snapshot, read_blockers, comm_failure = \
+                    self._read_fresh_snapshot(
+                        read_client=self._readiness_read_client())
+                if comm_failure:
+                    self._mark_communication_failure()
+                blockers = self._preflight(
+                    snapshot, read_blockers, authorization, profile)
+                if blockers:
+                    self._state["last_preflight_blockers"] = blockers
+                    self._state["reason"] = \
+                        "feed_in_limit_restoration_preflight_blocked"
+                    if acquired_here:
+                        self._ownership_release(
+                            "feed_in_limit_restoration_preflight_blocked",
+                            best_effort=True)
+                    self._persist()
+                    return self._blocked_result(
+                        "preflight_blocked",
+                        "Feed-in limitation restore blocked by fresh "
+                        "preflight/safety requirements; no write was sent",
+                        blockers)
+                pre = self._read_single(
+                    0x1023, 2, read_client=self._readiness_read_client())
+                if not pre.ok or not self._feed_in_limit_words_valid(
+                        pre.raw_words):
+                    if acquired_here:
+                        self._ownership_release(
+                            "feed_in_limit_restoration_readback_unavailable",
+                            best_effort=True)
+                    return self._blocked_result(
+                        "feed_in_limit_readback_unavailable",
+                        "Fresh pre-restore FC03 readback of 0x1023/2 was not "
+                        "available; no write was sent",
+                        ["feed_in_limit_readback_unavailable"])
+                pre_words = [int(word) for word in pre.raw_words]
+                result = None
+                if pre_words != list(target_words):
+                    result = self._write_words(
+                        authorization, 0x1023, list(target_words),
+                        pre_write_words=pre_words, desired=profile,
+                        restoration_target=None, restoration_write=True)
+                    if result.get("request_status") != "success":
+                        category = str(
+                            result.get("error_category") or
+                            "feed_in_limit_restoration_failed")
+                        message = str(result.get("message") or category)
+                        self._state["last_preflight_blockers"] = [category]
+                        self._state["reason"] = category
+                        if acquired_here or self._unresolved_write is not None:
+                            self._ownership_release(
+                                "feed_in_limit_restoration_failed",
+                                best_effort=True)
+                        self._persist()
+                        self._emit(
+                            "autonomous_feed_in_limit_restore_blocked",
+                            "warning", {
+                                "error_category": category,
+                                "message": message,
+                                "blockers": [category],
+                                "target_words": list(target_words),
+                                "physical_transmission": bool(
+                                    result.get("physical_transmission")),
+                                "no_automatic_retry": True,
+                            })
+                        return self._result(
+                            "failure", error_category=category,
+                            message=message, blockers=[category],
+                            physical_transmission=bool(
+                                result.get("physical_transmission")))
+                    final = self._read_single(0x1023, 2)
+                    if not final.ok or \
+                            [int(w) for w in (final.raw_words or [])] != \
+                            list(target_words):
+                        self._register_unresolved_write(
+                            0x1023, list(target_words), pre_words,
+                            str(uuid.uuid4()),
+                            "restoration_fresh_readback_failed",
+                            "Fresh feed-in restoration readback failed "
+                            "after command")
+                        if acquired_here or self._state.get("ownership_held"):
+                            self._ownership_release(
+                                "feed_in_limit_restoration_readback_failed",
+                                best_effort=True)
+                        return self._blocked_result(
+                            "restoration_readback_failed",
+                            "Fresh readback after feed-in restoration "
+                            "command failed; no retry",
+                            ["restoration_readback_failed"])
+                now_iso = _utc_iso(self.wall_clock)
+                updated_record = dict(record)
+                updated_record["verified"] = True
+                updated_record["restored_at"] = now_iso
+                self._state["feed_in_limit_restoration"] = updated_record
+                self._state["feed_in_limit_restoration_required"] = False
+                self._state["feed_in_limit_restoration_verified"] = True
+                self._state["last_preflight_blockers"] = []
+                self._mark_execution_verified()
+                if acquired_here:
+                    self._ownership_release(
+                        "feed_in_limit_restoration_complete",
+                        best_effort=True)
+                if not self._persist():
+                    self._state["state"] = STATE_RECOVERY_REQUIRED
+                    self._state["reason"] = "state_persistence_failed"
+                    self._state["last_preflight_blockers"] = [
+                        "state_persistence_failed"]
+                    return self._blocked_result(
+                        "state_persistence_failed",
+                        "Feed-in restoration was verified but its state could "
+                        "not be durably persisted; fail-closed blocking "
+                        "applied",
+                        ["state_persistence_failed"],
+                        physical_transmission=bool(
+                            result.get("physical_transmission")
+                            if isinstance(result, Mapping) else False))
+                self._emit("autonomous_feed_in_limit_restored", "info", {
+                    "register_address": 0x1023,
+                    "register_hex": "0x1023",
+                    "restored_words": list(target_words),
+                    "previous_words": pre_words,
+                    "feed_in_limit_restoration": updated_record,
+                    "physical_transmission": bool(
+                        result.get("physical_transmission")
+                        if isinstance(result, Mapping) else False),
+                    "no_automatic_retry": True,
+                    "message": "Feed-in limitation restored and verified",
+                })
+                return self._result(
+                    "success",
+                    message="Feed-in limitation restored and verified",
+                    restored_words=list(target_words),
+                    previous_words=pre_words,
+                    readback_raw_words=(
+                        (result or {}).get("readback_raw_words")
+                        if isinstance(result, Mapping) else
+                        list(target_words)),
+                    feed_in_limit_restoration=updated_record,
+                    feed_in_limit_restoration_required=False,
+                    feed_in_limit_restoration_verified=True,
+                    physical_transmission=bool(
+                        result.get("physical_transmission")
+                        if isinstance(result, Mapping) else False))
+            except Exception as exc:
+                if acquired_here or self._state.get("ownership_held"):
+                    self._ownership_release(
+                        "feed_in_limit_restoration_exception",
+                        best_effort=True)
+                self._state["last_preflight_blockers"] = [
+                    "feed_in_limit_restoration_exception"]
+                self._state["reason"] = "feed_in_limit_restoration_exception"
+                self._persist()
+                self._emit(
+                    "autonomous_feed_in_limit_restore_blocked", "warning", {
+                        "error_category":
+                            "feed_in_limit_restoration_exception",
+                        "message": f"{type(exc).__name__}: {exc}"[:300],
+                        "existing_restoration_obligation_preserved": True,
+                        "no_automatic_retry": True,
+                        "physical_transmission": False,
+                    })
+                return self._blocked_result(
+                    "feed_in_limit_restoration_exception",
+                    f"Feed-in limitation restore failed: "
+                    f"{type(exc).__name__}: {exc}"[:300],
+                    ["feed_in_limit_restoration_exception"])
+
     def _restoration_steps(self, current: Mapping[str, Any],
                            original: Mapping[str, Any]) -> list[dict[str, Any]]:
         """Plan restoration against the simulated intermediate inverter state.
@@ -6281,7 +6816,12 @@ class AutonomousExecutionManager:
                     "Stop & Restore refused while recovery requires operator "
                     "reconciliation",
                     ["recovery_required"])
-            if self._original is None or not self._state.get("restoration_required"):
+            passive_restore_required = bool(
+                self._state.get("restoration_required"))
+            feed_in_restore_required = bool(
+                self._state.get("feed_in_limit_restoration_required"))
+            if self._original is None or not (
+                    passive_restore_required or feed_in_restore_required):
                 return self._blocked_result(
                     "restoration_snapshot_unavailable",
                     "No captured original restoration obligation is available",
@@ -6292,6 +6832,32 @@ class AutonomousExecutionManager:
                     "restoration_snapshot_invalid",
                     "Captured original restoration snapshot is invalid",
                     ["restoration_snapshot_invalid"])
+            feed_in_record: dict[str, Any] | None = None
+            feed_in_target_words: list[int] | None = None
+            if feed_in_restore_required:
+                feed_in_record, feed_in_target_words = \
+                    self._feed_in_limit_restoration_record()
+                if feed_in_record is None or feed_in_target_words is None:
+                    return self._blocked_result(
+                        "feed_in_limit_restoration_snapshot_invalid",
+                        "Captured feed-in limitation restoration snapshot is "
+                        "missing or invalid",
+                        ["feed_in_limit_restoration_snapshot_invalid"])
+                feed_scope = self._authorization_scope(authorization, 0x1023)
+                if feed_scope is None or \
+                        feed_scope.get("kind") != "feed_in_limit":
+                    return self._blocked_result(
+                        "feed_in_limit_scope_missing",
+                        "Authorization does not include the feed_in_limit "
+                        "scope required to restore the captured value",
+                        ["feed_in_limit_scope_missing"])
+                if not _scope_words_valid(
+                        feed_scope, list(feed_in_target_words)):
+                    return self._blocked_result(
+                        "feed_in_limit_value_not_allowed",
+                        "Captured feed-in limitation restoration value is "
+                        "outside the authorized scope bounds",
+                        ["feed_in_limit_value_not_allowed"])
             allowed_states = (
                 STATE_ACTIVE, STATE_PAUSED, STATE_MANUAL_OWNERSHIP,
                 STATE_COMMUNICATION_LOST, STATE_FAULT)
@@ -6353,12 +6919,30 @@ class AutonomousExecutionManager:
                         read_client=self._readiness_read_client())
                 if comm_failure:
                     self._mark_communication_failure()
+                restoration_desired = {
+                    "mode": 3, "gdes_w": original["gdes_w"],
+                    "blo_w": original["blo_w"], "bup_w": original["bup_w"],
+                    "timeout_s": 0, "timeout_action": 0,
+                }
+                if passive_restore_required:
+                    preflight_desired = restoration_desired
+                    preflight_target = original
+                else:
+                    try:
+                        preflight_desired = \
+                            self._feed_in_limit_restore_profile()
+                    except DesiredConfigError as exc:
+                        if acquired_here:
+                            self._ownership_release(
+                                "restoration_profile_invalid",
+                                best_effort=True)
+                        return self._blocked_result(
+                            "desired_profile_invalid", str(exc),
+                            ["desired_profile_invalid"])
+                    preflight_target = None
                 blockers = self._preflight(
                     snapshot, read_blockers, authorization,
-                    {"mode": 3, "gdes_w": original["gdes_w"],
-                     "blo_w": original["blo_w"], "bup_w": original["bup_w"],
-                     "timeout_s": 0, "timeout_action": 0},
-                    restoration_target=original)
+                    preflight_desired, restoration_target=preflight_target)
                 read_failure = bool(
                     comm_failure or
                     snapshot.get("evidence_coherent") is False or
@@ -6374,11 +6958,14 @@ class AutonomousExecutionManager:
                     isinstance(snapshot.get("timeout_action"), int) and
                     not isinstance(snapshot.get("timeout_action"), bool))
                 timeout_action_mismatch = bool(
+                    passive_restore_required and
                     not read_failure and timeout_values_present and
                     (snapshot.get("timeout_s") != original["timeout_s"] or
                      snapshot.get("timeout_action") !=
                      original["timeout_action"]))
-                if read_failure or not timeout_values_present:
+                if read_failure or (
+                        passive_restore_required and
+                        not timeout_values_present):
                     # Transient communication/read failure is not a stored
                     # timeout/action mismatch.  Do not create a durable
                     # restoration_failed record; report preflight/read block.
@@ -6443,8 +7030,38 @@ class AutonomousExecutionManager:
                         "requirements; no write was sent",
                         blockers)
                 current = dict(snapshot)
-                steps = self._restoration_steps(current, original)
-                required_writes = len(steps)
+                steps = (self._restoration_steps(current, original)
+                         if passive_restore_required else [])
+                feed_in_write_needed = False
+                current_feed_in_words: list[int] | None = None
+                if feed_in_restore_required:
+                    feed_read = self._read_single(
+                        0x1023, 2,
+                        read_client=self._readiness_read_client())
+                    if not feed_read.ok or not \
+                            self._feed_in_limit_words_valid(
+                                feed_read.raw_words):
+                        self._state["last_preflight_blockers"] = [
+                            "feed_in_limit_readback_unavailable"]
+                        self._state["reason"] = \
+                            "feed_in_limit_restoration_preflight_blocked"
+                        if acquired_here:
+                            self._ownership_release(
+                                "feed_in_limit_restoration_readback_unavailable",
+                                best_effort=True)
+                        self._persist()
+                        return self._blocked_result(
+                            "feed_in_limit_readback_unavailable",
+                            "Fresh pre-restore FC03 readback of 0x1023/2 was "
+                            "not available; no write was sent",
+                            ["feed_in_limit_readback_unavailable"])
+                    current_feed_in_words = [
+                        int(word) for word in feed_read.raw_words]
+                    feed_in_write_needed = (
+                        current_feed_in_words !=
+                        list(feed_in_target_words))
+                required_writes = len(steps) + (
+                    1 if feed_in_write_needed else 0)
                 max_writes = int(self.execution_config.max_writes_per_boot)
                 boot_remaining = max(0, max_writes - self._write_count_boot)
                 authorization_limit = self._authorization_max_commands(
@@ -6495,12 +7112,74 @@ class AutonomousExecutionManager:
                         "Restoring state could not be durably persisted; "
                         "no write was sent",
                         ["state_persistence_failed"])
-                restoration_desired = {
-                    "mode": 3, "gdes_w": original["gdes_w"],
-                    "blo_w": original["blo_w"], "bup_w": original["bup_w"],
-                    "timeout_s": 0, "timeout_action": 0,
-                }
                 completed_steps: list[dict[str, Any]] = []
+                if feed_in_restore_required:
+                    if feed_in_write_needed:
+                        feed_in_result = self._write_words(
+                            authorization, 0x1023,
+                            list(feed_in_target_words),
+                            pre_write_words=current_feed_in_words,
+                            desired=(
+                                restoration_desired
+                                if passive_restore_required
+                                else preflight_desired),
+                            restoration_target=(
+                                original if passive_restore_required
+                                else None),
+                            restoration_write=True)
+                        if feed_in_result.get("request_status") != "success":
+                            feed_category = str(
+                                feed_in_result.get("error_category") or
+                                "feed_in_limit_restoration_failed")
+                            self._state["state"] = (
+                                STATE_RECOVERY_REQUIRED
+                                if self._unresolved_write else STATE_FAULT)
+                            self._state["reason"] = feed_category
+                            self._state["last_preflight_blockers"] = [
+                                feed_category]
+                            if acquired_here or self._state.get(
+                                    "ownership_held"):
+                                self._ownership_release(
+                                    "feed_in_limit_restoration_failed",
+                                    best_effort=True)
+                            self._persist()
+                            self._emit(
+                                "autonomous_feed_in_limit_restore_blocked",
+                                "error", {
+                                    "error_category": feed_category,
+                                    "message": str(
+                                        feed_in_result.get("message") or
+                                        feed_category),
+                                    "blockers": [feed_category],
+                                    "target_words": list(
+                                        feed_in_target_words),
+                                    "physical_transmission": bool(
+                                        feed_in_result.get(
+                                            "physical_transmission")),
+                                    "no_automatic_retry": True,
+                                })
+                            return self._blocked_result(
+                                feed_category,
+                                "Feed-in limitation restoration failed; no "
+                                "automatic retry; operator reconciliation "
+                                "required",
+                                [feed_category],
+                                completed_steps=completed_steps)
+                        completed_steps.append({
+                            "kind": "feed_in_limit",
+                            "address": 0x1023,
+                            "words": list(feed_in_target_words),
+                            "target": "restore_feed_in_limit",
+                        })
+                    updated_feed_record = dict(feed_in_record)
+                    updated_feed_record["verified"] = True
+                    updated_feed_record["restored_at"] = \
+                        _utc_iso(self.wall_clock)
+                    self._state["feed_in_limit_restoration"] = \
+                        updated_feed_record
+                    self._state["feed_in_limit_restoration_required"] = False
+                    self._state["feed_in_limit_restoration_verified"] = True
+                    feed_in_record = updated_feed_record
                 for step in steps:
                     result = self._write_words(
                         authorization, step["address"], step["words"],
@@ -6561,70 +7240,76 @@ class AutonomousExecutionManager:
                             ["restoration_readback_failed"],
                             completed_steps=completed_steps)
                     completed_steps.append(dict(step))
-                final = self._read_single(0x1110, 1)
-                final_schedule = self._read_single(0x1187, 6)
-                final_timeout = self._read_single(0x1184, 2)
-                final_ok = (
-                    final.ok and final.raw_words == [original["mode"]] and
-                    final_schedule.ok and
-                    final_schedule.raw_words == encode_schedule(original) and
-                    final_timeout.ok and
-                    final_timeout.raw_words == [original["timeout_s"],
-                                                original["timeout_action"]])
-                if not final_ok:
-                    self._record_restoration_failure_state(
-                        "restoration_final_readback_failed",
-                        "Final restoration verification failed after writes",
-                        completed_steps=list(completed_steps),
-                        final_mode_verified=bool(
-                            final.ok and final.raw_words == [original["mode"]]),
-                        final_schedule_verified=bool(
-                            final_schedule.ok and
-                            final_schedule.raw_words ==
-                            encode_schedule(original)),
-                        final_timeout_verified=bool(
-                            final_timeout.ok and
-                            final_timeout.raw_words == [
-                                original["timeout_s"],
-                                original["timeout_action"]]))
-                    self._state["state"] = STATE_RECOVERY_REQUIRED
-                    self._state["reason"] = "restoration_final_readback_failed"
-                    self._state["last_preflight_blockers"] = [
-                        "restoration_final_readback_failed",
-                        "restoration_failed"]
-                    if self._state.get("ownership_held"):
-                        self._ownership_release(
+                if passive_restore_required:
+                    final = self._read_single(0x1110, 1)
+                    final_schedule = self._read_single(0x1187, 6)
+                    final_timeout = self._read_single(0x1184, 2)
+                    final_ok = (
+                        final.ok and final.raw_words == [original["mode"]] and
+                        final_schedule.ok and
+                        final_schedule.raw_words == encode_schedule(original) and
+                        final_timeout.ok and
+                        final_timeout.raw_words == [original["timeout_s"],
+                                                    original["timeout_action"]])
+                    if not final_ok:
+                        self._record_restoration_failure_state(
                             "restoration_final_readback_failed",
-                            best_effort=True)
-                    self._persist()
-                    self._emit("autonomous_restoration_failed", "error", {
-                        "error_category": "restoration_final_readback_failed",
-                        "restoration_failure": dict(
-                            self._state.get("restoration_failure") or {}),
-                        "completed_steps": completed_steps,
-                        "no_automatic_retry": True,
-                    })
-                    return self._blocked_result(
-                        "restoration_final_readback_failed",
-                        "Final restoration verification failed; no retry",
-                        ["restoration_final_readback_failed"],
-                        completed_steps=completed_steps)
+                            "Final restoration verification failed after writes",
+                            completed_steps=list(completed_steps),
+                            final_mode_verified=bool(
+                                final.ok and
+                                final.raw_words == [original["mode"]]),
+                            final_schedule_verified=bool(
+                                final_schedule.ok and
+                                final_schedule.raw_words ==
+                                encode_schedule(original)),
+                            final_timeout_verified=bool(
+                                final_timeout.ok and
+                                final_timeout.raw_words == [
+                                    original["timeout_s"],
+                                    original["timeout_action"]]))
+                        self._state["state"] = STATE_RECOVERY_REQUIRED
+                        self._state["reason"] = \
+                            "restoration_final_readback_failed"
+                        self._state["last_preflight_blockers"] = [
+                            "restoration_final_readback_failed",
+                            "restoration_failed"]
+                        if self._state.get("ownership_held"):
+                            self._ownership_release(
+                                "restoration_final_readback_failed",
+                                best_effort=True)
+                        self._persist()
+                        self._emit("autonomous_restoration_failed", "error", {
+                            "error_category":
+                                "restoration_final_readback_failed",
+                            "restoration_failure": dict(
+                                self._state.get("restoration_failure") or {}),
+                            "completed_steps": completed_steps,
+                            "no_automatic_retry": True,
+                        })
+                        return self._blocked_result(
+                            "restoration_final_readback_failed",
+                            "Final restoration verification failed; no retry",
+                            ["restoration_final_readback_failed"],
+                            completed_steps=completed_steps)
                 self._state["state"] = STATE_MONITORING
                 self._state["reason"] = "restored_and_stopped"
                 self._state["active_profile"] = None
-                self._state["restoration_required"] = False
-                self._state["restoration_verified"] = True
-                self._state["restoration_failed"] = False
-                self._state["restoration_failure"] = None
-                self._state["last_restoration_verified_at"] = \
-                    _utc_iso(self.wall_clock)
+                if passive_restore_required:
+                    self._state["restoration_required"] = False
+                    self._state["restoration_verified"] = True
+                    self._state["restoration_failed"] = False
+                    self._state["restoration_failure"] = None
+                    self._state["last_restoration_verified_at"] = \
+                        _utc_iso(self.wall_clock)
                 self._state["last_preflight_blockers"] = []
                 self._last_verified_actual = self._public_actual(current)
                 self._last_verified_at = _utc_iso(self.wall_clock)
                 self._last_verified_operating_state = current.get(
                     "operating_state")
                 self._mark_execution_verified()
-                if isinstance(self._state.get("supervised_attempt"), Mapping):
+                if passive_restore_required and isinstance(
+                        self._state.get("supervised_attempt"), Mapping):
                     self._update_supervised_attempt(
                         state="restored",
                         restored_at=_utc_iso(self.wall_clock),
@@ -6658,6 +7343,10 @@ class AutonomousExecutionManager:
                             "timeout_action")},
                     "original_snapshot_digest": (
                         self._original or {}).get("capture_sha256"),
+                    "feed_in_limit_restoration": feed_in_record,
+                    "feed_in_limit_restoration_verified": bool(
+                        self._state.get(
+                            "feed_in_limit_restoration_verified")),
                     "physical_transmission": bool(completed_steps),
                     "no_automatic_retry": True,
                 })
@@ -6665,18 +7354,28 @@ class AutonomousExecutionManager:
                     "success",
                     message="Original configuration restored and freshly verified; EMS stopped",
                     restored_verified=True,
+                    feed_in_limit_restoration=feed_in_record,
+                    feed_in_limit_restoration_required=bool(
+                        self._state.get(
+                            "feed_in_limit_restoration_required")),
+                    feed_in_limit_restoration_verified=bool(
+                        self._state.get(
+                            "feed_in_limit_restoration_verified")),
                     completed_steps=completed_steps,
                     no_automatic_retry=True,
                     physical_transmission=bool(completed_steps))
             except Exception as exc:
-                self._record_restoration_failure_state(
-                    "restoration_exception",
-                    f"{type(exc).__name__}: {exc}"[:300],
-                    exception_class=type(exc).__name__)
+                if passive_restore_required:
+                    self._record_restoration_failure_state(
+                        "restoration_exception",
+                        f"{type(exc).__name__}: {exc}"[:300],
+                        exception_class=type(exc).__name__)
                 if self._state.get("ownership_held"):
                     self._ownership_release("restoration_exception",
                                             best_effort=True)
-                self._state["state"] = STATE_RECOVERY_REQUIRED
+                self._state["state"] = (
+                    STATE_RECOVERY_REQUIRED if passive_restore_required
+                    else STATE_FAULT)
                 self._state["reason"] = "restoration_exception"
                 self._state["last_preflight_blockers"] = [
                     "restoration_exception", f"{type(exc).__name__}"]
@@ -8151,6 +8850,10 @@ class AutonomousExecutionManager:
             return self.pause_ems()
         if action == "manual-control":
             return self.manual_control()
+        if action == "apply-feed-in-limit":
+            return self.apply_feed_in_limit(payload)
+        if action == "restore-feed-in-limit":
+            return self.restore_feed_in_limit(payload)
         if action == "stop-restore":
             return self.stop_and_restore(payload)
         if action == "reconcile":
@@ -8599,6 +9302,85 @@ class AutonomousExecutionManager:
                     else monitoring_ownership_blockers[0])
                 manual_control_blockers = list(
                     monitoring_ownership_blockers)
+        summary_scopes = summary.get("scopes")
+        if not isinstance(summary_scopes, (list, tuple, set)):
+            summary_scopes = []
+        feed_scope_present = "feed_in_limit" in summary_scopes
+        feed_restore_required = bool(
+            self._state.get("feed_in_limit_restoration_required"))
+        feed_apply_reason: str | None = None
+        feed_apply_blockers: list[str] = []
+        if not configured:
+            feed_apply_reason = reason or "execution_disabled"
+            feed_apply_blockers = list(
+                base_blockers or [feed_apply_reason])
+        elif supervised:
+            feed_apply_reason = "supervised_commissioning_only_supports_start"
+            feed_apply_blockers = [feed_apply_reason]
+        elif persistence_blocked:
+            feed_apply_reason = reason or "state_persistence_failed"
+            feed_apply_blockers = [feed_apply_reason]
+        elif self._unresolved_write:
+            feed_apply_reason = "recovery_required"
+            feed_apply_blockers = ["recovery_required"]
+        elif restoration_failed:
+            feed_apply_reason = "recovery_required"
+            feed_apply_blockers = ["recovery_required", "restoration_failed"]
+        elif state != STATE_ACTIVE:
+            feed_apply_reason = reason or "not_active"
+            feed_apply_blockers = [feed_apply_reason]
+        elif not feed_scope_present:
+            feed_apply_reason = "feed_in_limit_scope_missing"
+            feed_apply_blockers = [feed_apply_reason]
+        elif feed_restore_required:
+            feed_apply_reason = "feed_in_limit_restoration_required"
+            feed_apply_blockers = [feed_apply_reason]
+        else:
+            try:
+                feed_active_target = self._required_active_profile()
+            except Exception:
+                feed_active_target = None
+            if feed_active_target is not None:
+                budget_blocker = self._normal_write_budget_blocker(
+                    1, feed_active_target)
+                if budget_blocker is not None:
+                    feed_apply_reason = str(
+                        budget_blocker.get("error_category") or
+                        "preflight_blocked")
+                    feed_apply_blockers = [feed_apply_reason]
+        feed_apply_available = feed_apply_reason is None
+        feed_restore_states = (
+            STATE_ACTIVE, STATE_PAUSED, STATE_MANUAL_OWNERSHIP,
+            STATE_COMMUNICATION_LOST, STATE_FAULT)
+        feed_restore_reason: str | None = None
+        feed_restore_blockers: list[str] = []
+        if not configured:
+            feed_restore_reason = reason or "execution_disabled"
+            feed_restore_blockers = list(
+                base_blockers or [feed_restore_reason])
+        elif persistence_blocked:
+            feed_restore_reason = reason or "state_persistence_failed"
+            feed_restore_blockers = [feed_restore_reason]
+        elif self._unresolved_write:
+            feed_restore_reason = "recovery_required"
+            feed_restore_blockers = ["recovery_required"]
+        elif not feed_restore_required:
+            feed_restore_reason = "feed_in_limit_restoration_not_required"
+            feed_restore_blockers = [feed_restore_reason]
+        elif not feed_scope_present:
+            feed_restore_reason = "feed_in_limit_scope_missing"
+            feed_restore_blockers = [feed_restore_reason]
+        else:
+            feed_record, feed_target_words = \
+                self._feed_in_limit_restoration_record()
+            if feed_record is None or feed_target_words is None:
+                feed_restore_reason = \
+                    "feed_in_limit_restoration_snapshot_invalid"
+                feed_restore_blockers = [feed_restore_reason]
+            elif state not in feed_restore_states:
+                feed_restore_reason = "restoration_state_invalid"
+                feed_restore_blockers = [feed_restore_reason]
+        feed_restore_available = feed_restore_reason is None
         return {
             "start": action(
                 start_available, start_reason, start_blockers or None),
@@ -8633,9 +9415,16 @@ class AutonomousExecutionManager:
             "manual-control": action(
                 manual_control_available, manual_control_reason,
                 manual_control_blockers),
+            "apply-feed-in-limit": action(
+                feed_apply_available, feed_apply_reason,
+                feed_apply_blockers),
+            "restore-feed-in-limit": action(
+                feed_restore_available, feed_restore_reason,
+                feed_restore_blockers),
             "stop-restore": action(
                 configured and bool(self._original) and
-                self._state.get("restoration_required") and
+                (self._state.get("restoration_required") or
+                 self._state.get("feed_in_limit_restoration_required")) and
                 not self._unresolved_write and
                 not persistence_blocked and
                 state in stop_restore_states,
@@ -8867,6 +9656,15 @@ class AutonomousExecutionManager:
                 self._state.get("restoration_verified")),
             "last_restoration_verified_at": self._state.get(
                 "last_restoration_verified_at"),
+            "feed_in_limit_restoration": (
+                dict(self._state.get("feed_in_limit_restoration"))
+                if isinstance(
+                    self._state.get("feed_in_limit_restoration"), Mapping)
+                else None),
+            "feed_in_limit_restoration_required": bool(
+                self._state.get("feed_in_limit_restoration_required")),
+            "feed_in_limit_restoration_verified": bool(
+                self._state.get("feed_in_limit_restoration_verified")),
             "unresolved_write": dict(self._unresolved_write)
             if self._unresolved_write else None,
             "last_verified_actual": self._last_verified_actual,
