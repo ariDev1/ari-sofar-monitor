@@ -1334,6 +1334,14 @@ class ShadowController:
             self, payload: Mapping[str, Any] | None = None) -> dict[str, Any]:
         return self.execution_action("restore-power-factor", payload)
 
+    def apply_peak_shaving_thresholds_ems(
+            self, payload: Mapping[str, Any] | None = None) -> dict[str, Any]:
+        return self.execution_action("apply-peak-shaving-thresholds", payload)
+
+    def restore_peak_shaving_thresholds_ems(
+            self, payload: Mapping[str, Any] | None = None) -> dict[str, Any]:
+        return self.execution_action("restore-peak-shaving-thresholds", payload)
+
     def stop_and_restore_ems(self, payload: Mapping[str, Any] | None = None
                              ) -> dict[str, Any]:
         return self.execution_action("stop-restore", payload)

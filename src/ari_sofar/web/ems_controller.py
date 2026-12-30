@@ -695,7 +695,10 @@ class EmsControllerProxy:
                    "apply-profile", "transfer-activate",
                    "pause", "manual-control", "apply-feed-in-limit",
                    "restore-feed-in-limit", "apply-power-factor",
-                   "restore-power-factor", "stop-restore", "reconcile"}
+                   "restore-power-factor",
+                   "apply-peak-shaving-thresholds",
+                   "restore-peak-shaving-thresholds",
+                   "stop-restore", "reconcile"}
         if action not in allowed:
             raise EmsControllerProxyError(
                 "Unsupported EMS action", category="invalid_action", status=400)

@@ -147,6 +147,10 @@ class _StatusHandler(BaseHTTPRequestHandler):
             "restore-feed-in-limit": "restore-feed-in-limit",
             "apply-power-factor": "apply-power-factor",
             "restore-power-factor": "restore-power-factor",
+            "apply-peak-shaving-thresholds":
+                "apply-peak-shaving-thresholds",
+            "restore-peak-shaving-thresholds":
+                "restore-peak-shaving-thresholds",
             "stop-restore": "stop-restore", "reconcile": "reconcile",
         }
         if parsed.path.startswith("/v1/actions/"):

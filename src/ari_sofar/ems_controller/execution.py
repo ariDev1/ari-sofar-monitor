@@ -469,10 +469,62 @@ _REMOTE_POWER_BLOCK_OPTIONAL_BOUNDS = {
     "power_control_flags": (0, 7),
 }
 _REMOTE_POWER_BLOCK_MIN_PF_MAGNITUDE = 80
+_PEAK_SHAVING_THRESHOLDS_REVIEWED_BOUNDS = {
+    "threshold_1_w": (100, 65535),
+    "threshold_2_w": (100, 65535),
+}
 
 
 def _signed_i16_value(word: int) -> int:
     return word - 0x10000 if word >= 0x8000 else word
+
+
+def _normalize_peak_shaving_thresholds_scope(
+        scope: Mapping[str, Any], *, label: str) -> dict[str, Any]:
+    bounds = scope.get("bounds")
+    if (scope.get("register_address") != 0x1130 or
+            scope.get("width") != 4 or
+            scope.get("function_code") != 16 or
+            not isinstance(bounds, Mapping)):
+        raise AutonomousAuthorizationError(
+            f"{label} peak_shaving_thresholds scope must be exact 0x1130/4 "
+            "FC16 with explicit bounds",
+            category="authorization_scope_mismatch")
+    required = set(_PEAK_SHAVING_THRESHOLDS_REVIEWED_BOUNDS)
+    if set(bounds) != required:
+        raise AutonomousAuthorizationError(
+            f"{label} peak_shaving_thresholds scope bounds must define exactly "
+            + ", ".join(sorted(required)),
+            category="authorization_scope_mismatch")
+    normalized_bounds: dict[str, list[int]] = {}
+    for key, (review_low, review_high) in \
+            _PEAK_SHAVING_THRESHOLDS_REVIEWED_BOUNDS.items():
+        pair = bounds.get(key)
+        if not isinstance(pair, (list, tuple)) or len(pair) != 2:
+            raise AutonomousAuthorizationError(
+                f"{label} peak_shaving_thresholds bound {key} must be "
+                "[min,max]",
+                category="authorization_scope_mismatch")
+        low, high = pair
+        if isinstance(low, bool) or isinstance(high, bool) or \
+                not isinstance(low, int) or not isinstance(high, int):
+            raise AutonomousAuthorizationError(
+                f"{label} peak_shaving_thresholds bound {key} must be "
+                "integers",
+                category="authorization_scope_mismatch")
+        if low < review_low or high > review_high or low > high:
+            raise AutonomousAuthorizationError(
+                f"{label} peak_shaving_thresholds bound {key} outside "
+                "reviewed envelope",
+                category="authorization_scope_mismatch")
+        normalized_bounds[key] = [low, high]
+    return {
+        "kind": "peak_shaving_thresholds",
+        "register_address": 0x1130,
+        "width": 4,
+        "function_code": 16,
+        "bounds": normalized_bounds,
+    }
 
 
 def _normalize_remote_power_block_scope(
@@ -609,11 +661,11 @@ def load_autonomous_authorization(config: EmsControllerConfig, *,
             "restoration_allowed_modes must be a non-empty subset of [0, 3]",
             category="authorization_invalid")
     scopes = data.get("scopes")
-    if not isinstance(scopes, list) or len(scopes) not in (2, 3, 4):
+    if not isinstance(scopes, list) or len(scopes) not in (2, 3, 4, 5):
         raise AutonomousAuthorizationError(
-            "autonomous authorization must define two to four scopes "
+            "autonomous authorization must define two to five scopes "
             "(operating_mode, passive_schedule, optional feed_in_limit, "
-            "optional remote_power_block)",
+            "optional remote_power_block, optional peak_shaving_thresholds)",
             category="authorization_invalid")
     normalized_scopes: list[dict[str, Any]] = []
     seen_scope_kinds: set[str] = set()
@@ -731,6 +783,10 @@ def load_autonomous_authorization(config: EmsControllerConfig, *,
         elif kind == "remote_power_block":
             normalized_scopes.append(
                 _normalize_remote_power_block_scope(scope, label="autonomous"))
+        elif kind == "peak_shaving_thresholds":
+            normalized_scopes.append(
+                _normalize_peak_shaving_thresholds_scope(
+                    scope, label="autonomous"))
         else:
             raise AutonomousAuthorizationError(
                 f"unsupported autonomous command scope: {kind!r}",
@@ -918,11 +974,11 @@ def load_supervised_commissioning_authorization(
             "restoration_allowed_modes must be a non-empty subset of [0, 3]",
             category="authorization_invalid")
     scopes = data.get("scopes")
-    if not isinstance(scopes, list) or len(scopes) not in (2, 3, 4):
+    if not isinstance(scopes, list) or len(scopes) not in (2, 3, 4, 5):
         raise AutonomousAuthorizationError(
-            "supervised authorization must define two to four scopes "
+            "supervised authorization must define two to five scopes "
             "(operating_mode, passive_schedule, optional feed_in_limit, "
-            "optional remote_power_block)",
+            "optional remote_power_block, optional peak_shaving_thresholds)",
             category="authorization_invalid")
     normalized_scopes: list[dict[str, Any]] = []
     seen_scope_kinds: set[str] = set()
@@ -1035,6 +1091,10 @@ def load_supervised_commissioning_authorization(
         elif kind == "remote_power_block":
             normalized_scopes.append(
                 _normalize_remote_power_block_scope(scope, label="supervised"))
+        elif kind == "peak_shaving_thresholds":
+            normalized_scopes.append(
+                _normalize_peak_shaving_thresholds_scope(
+                    scope, label="supervised"))
         else:
             raise AutonomousAuthorizationError(
                 f"unsupported supervised command scope: {kind!r}",
@@ -1231,6 +1291,32 @@ def _scope_words_valid(scope: Mapping[str, Any], words: list[int]) -> bool:
         if abs(pf_value) < _REMOTE_POWER_BLOCK_MIN_PF_MAGNITUDE:
             return False
         return True
+    if scope["kind"] == "peak_shaving_thresholds":
+        if scope.get("width") != 4 or len(words) != 4:
+            return False
+        threshold_1 = (words[0] << 16) | words[1]
+        threshold_2 = (words[2] << 16) | words[3]
+        bounds = scope.get("bounds")
+        required = set(_PEAK_SHAVING_THRESHOLDS_REVIEWED_BOUNDS)
+        if not isinstance(bounds, Mapping) or set(bounds) != required:
+            return False
+        parsed_bounds: dict[str, tuple[int, int]] = {}
+        for key, pair in bounds.items():
+            if not isinstance(pair, (list, tuple)) or len(pair) != 2:
+                return False
+            low, high = pair
+            if isinstance(low, bool) or isinstance(high, bool) or \
+                    not isinstance(low, int) or not isinstance(high, int):
+                return False
+            parsed_bounds[key] = (low, high)
+        for key, value in (("threshold_1_w", threshold_1),
+                           ("threshold_2_w", threshold_2)):
+            if not 100 <= value <= 65535:
+                return False
+            low, high = parsed_bounds[key]
+            if not low <= value <= high:
+                return False
+        return True
     return False
 
 
@@ -1238,9 +1324,10 @@ class AutonomousGatewayWriteClient:
     """Narrow exact-scope HTTP writer for the local ARI gateway.
 
     Only the mode 3 FC16, six-word Passive schedule FC16, optional two-word
-    feed-in limit FC16, and optional five-word remote power block FC16 command
-    rules can be represented.  One request is attempted per call; there is no
-    retry and no generic endpoint or serial access.
+    feed-in limit FC16, optional five-word remote power block FC16, and
+    optional four-word Peak Shaving threshold FC16 command rules can be
+    represented.  One request is attempted per call; there is no retry and no
+    generic endpoint or serial access.
     """
 
     def __init__(self, config: EmsControllerConfig, authorization: Mapping[str, Any],
@@ -1337,6 +1424,8 @@ class AutonomousGatewayWriteClient:
                 return self.scopes.get("feed_in_limit")
             if register_address == 0x1105 and len(words) == 5:
                 return self.scopes.get("remote_power_block")
+            if register_address == 0x1130 and len(words) == 4:
+                return self.scopes.get("peak_shaving_thresholds")
         return None
 
     def acquire_command_ownership(self, owner_id: str, *, ttl_s: float,
@@ -2075,6 +2164,9 @@ class AutonomousExecutionManager:
             "power_factor_restoration": None,
             "power_factor_restoration_required": False,
             "power_factor_restoration_verified": False,
+            "peak_shaving_restoration": None,
+            "peak_shaving_restoration_required": False,
+            "peak_shaving_restoration_verified": False,
             "unresolved_write": None,
             "inflight_write": None,
             "last_verified_actual": None,
@@ -2808,6 +2900,14 @@ class AutonomousExecutionManager:
         if callable(reset_connection):
             reset_connection()
         return self._read_single(0x1105, 5, read_client=direct_client)
+
+    def _read_peak_shaving_block_direct(self) -> Any:
+        """Fresh direct-gateway FC03 read of 0x1130/4; never snapshot fallback."""
+        direct_client = self._default_transaction_read_client()
+        reset_connection = getattr(direct_client, "reset_connection", None)
+        if callable(reset_connection):
+            reset_connection()
+        return self._read_single(0x1130, 4, read_client=direct_client)
 
     @staticmethod
     def _timestamp_failure_blocker(outcome: Any, name: str) -> str | None:
@@ -7486,6 +7586,548 @@ class AutonomousExecutionManager:
                     f"{type(exc).__name__}: {exc}"[:300],
                     ["power_factor_restoration_exception"])
 
+    @staticmethod
+    def _peak_shaving_thresholds_target(payload: Any
+                                        ) -> tuple[dict[str, int], list[int]]:
+        if not isinstance(payload, Mapping):
+            raise ValueError("peak shaving payload must be an object")
+        unknown = sorted(set(payload) - {"threshold_1_w", "threshold_2_w"})
+        if unknown:
+            raise ValueError(
+                "Unsupported peak shaving field(s): " + ", ".join(unknown))
+        threshold_1 = payload.get("threshold_1_w")
+        threshold_2 = payload.get("threshold_2_w")
+        for name, value in (("threshold_1_w", threshold_1),
+                            ("threshold_2_w", threshold_2)):
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise ValueError(f"{name} must be an integer W")
+            if value < 0 or value > 0xFFFFFFFF:
+                raise ValueError(
+                    f"{name} must be within 0..4294967295 W raw range")
+        desired = {
+            "threshold_1_w": threshold_1,
+            "threshold_2_w": threshold_2,
+        }
+        words = [
+            threshold_1 >> 16, threshold_1 & 0xFFFF,
+            threshold_2 >> 16, threshold_2 & 0xFFFF,
+        ]
+        return desired, words
+
+    @staticmethod
+    def _peak_shaving_words_valid(raw_words: Any) -> bool:
+        return bool(
+            isinstance(raw_words, (list, tuple)) and len(raw_words) == 4 and
+            all(not isinstance(word, bool) and isinstance(word, int) and
+                0 <= word <= 0xFFFF for word in raw_words))
+
+    def _peak_shaving_restoration_record(
+            self) -> tuple[dict[str, Any] | None, list[int] | None]:
+        record = self._state.get("peak_shaving_restoration")
+        if not isinstance(record, Mapping):
+            return None, None
+        if record.get("register_address") not in (None, 0x1130):
+            return None, None
+        if record.get("width") not in (None, 4):
+            return None, None
+        words = record.get("raw_words")
+        if not self._peak_shaving_words_valid(words):
+            return None, None
+        return dict(record), [int(word) for word in words]
+
+    def _capture_peak_shaving_restoration(
+            self, pre_write_words: list[int], written_words: list[int]
+    ) -> dict[str, Any]:
+        record = {
+            "register_address": 0x1130,
+            "register_hex": "0x1130",
+            "width": 4,
+            "raw_words": list(pre_write_words),
+            "pre_write_words": list(pre_write_words),
+            "written_words": list(written_words),
+            "captured_at": _utc_iso(self.wall_clock),
+            "source": (
+                "fresh_direct_gateway_readback_before_peak_shaving_write"),
+            "no_automatic_retry": True,
+        }
+        self._state["peak_shaving_restoration"] = record
+        self._state["peak_shaving_restoration_required"] = True
+        self._state["peak_shaving_restoration_verified"] = False
+        return record
+
+    def _peak_shaving_restore_profile(self) -> dict[str, int]:
+        active = self._stored_active_profile()
+        if active is not None:
+            return active
+        return self._current_desired()
+
+    def apply_peak_shaving_thresholds(
+            self, payload: Mapping[str, Any] | None = None
+    ) -> dict[str, Any]:
+        """Apply one guarded 0x1130/4 Peak Shaving threshold block."""
+        with self._lock:
+            try:
+                desired, words = self._peak_shaving_thresholds_target(
+                    dict(payload or {}) if isinstance(payload, Mapping)
+                    else payload)
+            except (TypeError, ValueError) as exc:
+                return self._blocked_result(
+                    "peak_shaving_thresholds_value_not_allowed", str(exc),
+                    ["peak_shaving_thresholds_value_not_allowed"])
+            authorization, blocked = self._validate_ready()
+            if blocked is not None:
+                return blocked
+            if self._is_supervised_session():
+                return self._blocked_result(
+                    "supervised_commissioning_only_supports_start",
+                    "Supervised commissioning supports only Start EMS and "
+                    "Stop & Restore; Peak Shaving apply requires permanent "
+                    "autonomous regulation",
+                    ["supervised_commissioning_only_supports_start"])
+            scope = self._authorization_scope(authorization, 0x1130)
+            if scope is None or scope.get("kind") != "peak_shaving_thresholds":
+                return self._blocked_result(
+                    "peak_shaving_thresholds_scope_missing",
+                    "Authorization does not include the "
+                    "peak_shaving_thresholds scope",
+                    ["peak_shaving_thresholds_scope_missing"])
+            if not _scope_words_valid(scope, list(words)):
+                return self._blocked_result(
+                    "peak_shaving_thresholds_value_not_allowed",
+                    "Peak Shaving thresholds are outside the authorized "
+                    "scope bounds",
+                    ["peak_shaving_thresholds_value_not_allowed"])
+            state = self._state.get("state")
+            if state != STATE_ACTIVE:
+                return self._blocked_result(
+                    "execution_state_invalid",
+                    "Peak Shaving apply requires verified active autonomous "
+                    f"regulation (current state {state!r})",
+                    [f"state_{state}"])
+            if self._state.get("peak_shaving_restoration_required"):
+                return self._blocked_result(
+                    "peak_shaving_thresholds_restoration_required",
+                    "Restore the existing captured Peak Shaving threshold "
+                    "block before applying another write",
+                    ["peak_shaving_thresholds_restoration_required"])
+            lease_ok, lease_reason = self._ownership_lease_valid_for_active()
+            if not lease_ok:
+                return self._blocked_result(
+                    "ownership_conflict",
+                    "Autonomous ownership lease is not valid for Peak Shaving "
+                    f"apply: {lease_reason or 'ownership_not_held'}; no write "
+                    "was sent",
+                    [lease_reason or "ownership_not_held"])
+            try:
+                active = self._required_active_profile()
+            except DesiredConfigError as exc:
+                return self._blocked_result(
+                    "active_profile_unavailable", str(exc),
+                    ["active_profile_unavailable"])
+            snapshot, read_blockers, comm_failure = self._read_fresh_snapshot(
+                read_client=self._readiness_read_client())
+            if comm_failure:
+                self._mark_communication_failure()
+            if not self._profile_matches(snapshot, active):
+                return self._blocked_result(
+                    "external_operator_change_detected",
+                    "Current inverter settings differ from the active applied "
+                    "reference; use Manual Control to reconcile and never "
+                    "overwrite an external change automatically",
+                    ["external_operator_change_detected"])
+            blockers = self._preflight(
+                snapshot, read_blockers, authorization, active)
+            if blockers:
+                self._emit("autonomous_peak_shaving_blocked", "warning", {
+                    "error_category": "preflight_blocked",
+                    "blockers": list(blockers),
+                    "desired": desired,
+                    "physical_transmission": False,
+                    "no_automatic_retry": True,
+                })
+                return self._blocked_result(
+                    "preflight_blocked",
+                    "Peak Shaving apply blocked by fresh preflight/safety "
+                    "requirements; no write was sent", blockers)
+            pre = self._read_peak_shaving_block_direct()
+            if not pre.ok or not self._peak_shaving_words_valid(
+                    pre.raw_words):
+                return self._blocked_result(
+                    "peak_shaving_thresholds_readback_unavailable",
+                    "Fresh pre-write FC03 readback of 0x1130/4 was not "
+                    "available; no write was sent",
+                    ["peak_shaving_thresholds_readback_unavailable"])
+            pre_words = [int(word) for word in pre.raw_words]
+            warnings = []
+            if active.get("mode") != 4:
+                warnings.append("peak_shaving_mode_not_4_informational")
+            if pre_words == list(words):
+                return self._result(
+                    "success",
+                    message="Peak Shaving thresholds already match; no write "
+                            "sent",
+                    no_change=True, changed=False,
+                    physical_transmission=False,
+                    desired=desired, raw_words=list(words),
+                    written_words=list(words), warnings=list(warnings),
+                    peak_shaving_restoration_required=bool(
+                        self._state.get(
+                            "peak_shaving_restoration_required")))
+            previous_peak_state = {
+                key: copy.deepcopy(self._state.get(key))
+                for key in (
+                    "peak_shaving_restoration",
+                    "peak_shaving_restoration_required",
+                    "peak_shaving_restoration_verified")
+            }
+            record = self._capture_peak_shaving_restoration(pre_words, words)
+            if not self._persist():
+                for key, value in previous_peak_state.items():
+                    self._state[key] = value
+                return self._blocked_result(
+                    "state_persistence_failed",
+                    "Peak Shaving restoration target could not be durably "
+                    "persisted; no write was sent",
+                    ["state_persistence_failed"])
+            result = self._write_words(
+                authorization, 0x1130, list(words),
+                pre_write_words=pre_words, desired=active,
+                restoration_target=None, enforce_cooldown=False)
+            if result.get("request_status") != "success":
+                category = str(
+                    result.get("error_category") or
+                    "peak_shaving_thresholds_apply_failed")
+                message = str(result.get("message") or category)
+                if self._unresolved_write is None and \
+                        result.get("physical_transmission") is not True:
+                    for key, value in previous_peak_state.items():
+                        self._state[key] = value
+                if self._unresolved_write is not None and \
+                        self._state.get("ownership_held"):
+                    self._ownership_release(
+                        "peak_shaving_thresholds_apply_failed",
+                        best_effort=True)
+                self._persist()
+                self._emit("autonomous_peak_shaving_blocked", "warning", {
+                    "error_category": category,
+                    "message": message,
+                    "blockers": [category],
+                    "desired": desired,
+                    "raw_words": list(words),
+                    "warnings": list(warnings),
+                    "physical_transmission": bool(
+                        result.get("physical_transmission")),
+                    "no_automatic_retry": True,
+                })
+                return self._result(
+                    "failure", error_category=category, message=message,
+                    blockers=[category], warnings=list(warnings),
+                    physical_transmission=bool(
+                        result.get("physical_transmission")))
+            self._state["last_preflight_blockers"] = []
+            self._persist()
+            self._emit("autonomous_peak_shaving_applied", "info", {
+                "register_address": 0x1130,
+                "register_hex": "0x1130",
+                "desired": desired,
+                "raw_words": list(words),
+                "previous_words": pre_words,
+                "peak_shaving_restoration": dict(record),
+                "warnings": list(warnings),
+                "writes_sent": 1,
+                "write_count_boot": self._write_count_boot,
+                "no_automatic_retry": True,
+                "physical_transmission": True,
+                "message": "Peak Shaving thresholds applied and readback "
+                           "verified",
+            })
+            return self._result(
+                "success",
+                message="Peak Shaving thresholds applied and readback "
+                        "verified",
+                desired=desired, raw_words=list(words),
+                written_words=list(words), previous_words=pre_words,
+                readback_raw_words=result.get("readback_raw_words"),
+                warnings=list(warnings),
+                peak_shaving_restoration=dict(record),
+                peak_shaving_restoration_required=True,
+                physical_transmission=bool(
+                    result.get("physical_transmission")))
+
+    def restore_peak_shaving_thresholds(
+            self, payload: Mapping[str, Any] | None = None
+    ) -> dict[str, Any]:
+        """Restore the captured pre-write 0x1130/4 threshold block."""
+        with self._lock:
+            authorization, blocked = self._restoration_authorization()
+            if blocked is not None:
+                return blocked
+            if self._unresolved_write:
+                return self._blocked_result(
+                    "recovery_required",
+                    "Peak Shaving restoration refused while an unresolved "
+                    "write requires operator reconciliation; no automatic "
+                    "retry",
+                    ["recovery_required"])
+            if not self._state.get("peak_shaving_restoration_required"):
+                return self._blocked_result(
+                    "peak_shaving_thresholds_restoration_not_required",
+                    "No captured Peak Shaving threshold restoration "
+                    "obligation is present",
+                    ["peak_shaving_thresholds_restoration_not_required"])
+            record, target_words = self._peak_shaving_restoration_record()
+            if record is None or target_words is None:
+                return self._blocked_result(
+                    "peak_shaving_thresholds_restoration_snapshot_invalid",
+                    "Captured Peak Shaving threshold restoration snapshot is "
+                    "missing or invalid",
+                    ["peak_shaving_thresholds_restoration_snapshot_invalid"])
+            scope = self._authorization_scope(authorization, 0x1130)
+            if scope is None or scope.get("kind") != "peak_shaving_thresholds":
+                return self._blocked_result(
+                    "peak_shaving_thresholds_scope_missing",
+                    "Authorization does not include the "
+                    "peak_shaving_thresholds scope",
+                    ["peak_shaving_thresholds_scope_missing"])
+            if not _scope_words_valid(scope, list(target_words)):
+                return self._blocked_result(
+                    "peak_shaving_thresholds_value_not_allowed",
+                    "Captured Peak Shaving threshold restoration value is "
+                    "outside the authorized scope bounds",
+                    ["peak_shaving_thresholds_value_not_allowed"])
+            state = self._state.get("state")
+            allowed_states = (
+                STATE_ACTIVE, STATE_PAUSED, STATE_MANUAL_OWNERSHIP,
+                STATE_COMMUNICATION_LOST, STATE_FAULT)
+            if state not in allowed_states:
+                return self._blocked_result(
+                    "restoration_state_invalid",
+                    "Peak Shaving restore is not available from state "
+                    f"{state!r}",
+                    ["restoration_state_invalid"])
+            acquired_here = False
+            if not self._state.get("ownership_held"):
+                generation = int(self._state.get("generation", 0)) + 1
+                self._state["generation"] = generation
+                try:
+                    self._ensure_clients(authorization)
+                    self._ownership_acquire(
+                        generation=generation,
+                        reason="Peak Shaving restoration ownership")
+                    acquired_here = True
+                except Exception as exc:
+                    category = (
+                        getattr(exc, "category", None) or
+                        "ownership_conflict")
+                    if isinstance(exc, SnapshotClientError):
+                        category = exc.category
+                    self._persist()
+                    self._emit("autonomous_peak_shaving_restore_blocked",
+                               "warning", {
+                        "category": category, "message": str(exc),
+                        "existing_ownership_preserved": True,
+                        "physical_transmission": False,
+                    })
+                    return self._blocked_result(
+                        category,
+                        "Peak Shaving restore could not acquire exclusive "
+                        "ownership; existing ownership was left intact and no "
+                        "write was sent",
+                        [category])
+            else:
+                try:
+                    self._ownership_renew(
+                        "Peak Shaving restoration ownership renewal")
+                except Exception as exc:
+                    category = (
+                        getattr(exc, "category", None) or
+                        "ownership_conflict")
+                    if isinstance(exc, SnapshotClientError):
+                        category = exc.category
+                    self._state["last_preflight_blockers"] = [category]
+                    self._persist()
+                    return self._blocked_result(
+                        category,
+                        "Peak Shaving restore could not renew exclusive "
+                        "ownership; existing ownership was left intact and no "
+                        "write was sent",
+                        [category])
+            try:
+                try:
+                    profile = self._peak_shaving_restore_profile()
+                except DesiredConfigError as exc:
+                    if acquired_here:
+                        self._ownership_release(
+                            "peak_shaving_restoration_profile_invalid",
+                            best_effort=True)
+                    return self._blocked_result(
+                        "desired_profile_invalid", str(exc),
+                        ["desired_profile_invalid"])
+                snapshot, read_blockers, comm_failure = \
+                    self._read_fresh_snapshot(
+                        read_client=self._readiness_read_client())
+                if comm_failure:
+                    self._mark_communication_failure()
+                blockers = self._preflight(
+                    snapshot, read_blockers, authorization, profile)
+                if blockers:
+                    self._state["last_preflight_blockers"] = blockers
+                    self._state["reason"] = \
+                        "peak_shaving_thresholds_restoration_preflight_blocked"
+                    if acquired_here:
+                        self._ownership_release(
+                            "peak_shaving_thresholds_restoration_preflight_blocked",
+                            best_effort=True)
+                    self._persist()
+                    return self._blocked_result(
+                        "preflight_blocked",
+                        "Peak Shaving restore blocked by fresh preflight/"
+                        "safety requirements; no write was sent", blockers)
+                pre = self._read_peak_shaving_block_direct()
+                if not pre.ok or not self._peak_shaving_words_valid(
+                        pre.raw_words):
+                    if acquired_here:
+                        self._ownership_release(
+                            "peak_shaving_thresholds_restoration_readback_unavailable",
+                            best_effort=True)
+                    return self._blocked_result(
+                        "peak_shaving_thresholds_readback_unavailable",
+                        "Fresh pre-restore FC03 readback of 0x1130/4 was not "
+                        "available; no write was sent",
+                        ["peak_shaving_thresholds_readback_unavailable"])
+                pre_words = [int(word) for word in pre.raw_words]
+                result = None
+                if pre_words != list(target_words):
+                    result = self._write_words(
+                        authorization, 0x1130, list(target_words),
+                        pre_write_words=pre_words, desired=profile,
+                        restoration_target=None, restoration_write=True)
+                    if result.get("request_status") != "success":
+                        category = str(
+                            result.get("error_category") or
+                            "peak_shaving_thresholds_restoration_failed")
+                        message = str(result.get("message") or category)
+                        self._state["last_preflight_blockers"] = [category]
+                        self._state["reason"] = category
+                        if acquired_here or self._unresolved_write is not None:
+                            self._ownership_release(
+                                "peak_shaving_thresholds_restoration_failed",
+                                best_effort=True)
+                        self._persist()
+                        self._emit(
+                            "autonomous_peak_shaving_restore_blocked",
+                            "warning", {
+                                "error_category": category,
+                                "message": message,
+                                "blockers": [category],
+                                "target_words": list(target_words),
+                                "physical_transmission": bool(
+                                    result.get("physical_transmission")),
+                                "no_automatic_retry": True,
+                            })
+                        return self._result(
+                            "failure", error_category=category,
+                            message=message, blockers=[category],
+                            physical_transmission=bool(
+                                result.get("physical_transmission")))
+                    final = self._read_peak_shaving_block_direct()
+                    if not final.ok or \
+                            [int(w) for w in (final.raw_words or [])] != \
+                            list(target_words):
+                        self._register_unresolved_write(
+                            0x1130, list(target_words), pre_words,
+                            str(uuid.uuid4()),
+                            "restoration_fresh_readback_failed",
+                            "Fresh Peak Shaving restoration readback failed "
+                            "after command")
+                        if acquired_here or self._state.get("ownership_held"):
+                            self._ownership_release(
+                                "peak_shaving_thresholds_restoration_readback_failed",
+                                best_effort=True)
+                        return self._blocked_result(
+                            "restoration_readback_failed",
+                            "Fresh readback after Peak Shaving restoration "
+                            "command failed; no retry",
+                            ["restoration_readback_failed"])
+                now_iso = _utc_iso(self.wall_clock)
+                updated_record = dict(record)
+                updated_record["verified"] = True
+                updated_record["restored_at"] = now_iso
+                self._state["peak_shaving_restoration"] = updated_record
+                self._state["peak_shaving_restoration_required"] = False
+                self._state["peak_shaving_restoration_verified"] = True
+                self._state["last_preflight_blockers"] = []
+                self._mark_execution_verified()
+                if acquired_here:
+                    self._ownership_release(
+                        "peak_shaving_restoration_complete",
+                        best_effort=True)
+                if not self._persist():
+                    self._state["state"] = STATE_RECOVERY_REQUIRED
+                    self._state["reason"] = "state_persistence_failed"
+                    self._state["last_preflight_blockers"] = [
+                        "state_persistence_failed"]
+                    return self._blocked_result(
+                        "state_persistence_failed",
+                        "Peak Shaving restoration was verified but its state "
+                        "could not be durably persisted; fail-closed blocking "
+                        "applied",
+                        ["state_persistence_failed"],
+                        physical_transmission=bool(
+                            result.get("physical_transmission")
+                            if isinstance(result, Mapping) else False))
+                self._emit("autonomous_peak_shaving_restored", "info", {
+                    "register_address": 0x1130,
+                    "register_hex": "0x1130",
+                    "restored_words": list(target_words),
+                    "previous_words": pre_words,
+                    "peak_shaving_restoration": updated_record,
+                    "physical_transmission": bool(
+                        result.get("physical_transmission")
+                        if isinstance(result, Mapping) else False),
+                    "no_automatic_retry": True,
+                    "message": "Peak Shaving thresholds restored and verified",
+                })
+                return self._result(
+                    "success",
+                    message="Peak Shaving thresholds restored and verified",
+                    restored_words=list(target_words),
+                    previous_words=pre_words,
+                    readback_raw_words=(
+                        (result or {}).get("readback_raw_words")
+                        if isinstance(result, Mapping) else
+                        list(target_words)),
+                    peak_shaving_restoration=updated_record,
+                    peak_shaving_restoration_required=False,
+                    peak_shaving_restoration_verified=True,
+                    physical_transmission=bool(
+                        result.get("physical_transmission")
+                        if isinstance(result, Mapping) else False))
+            except Exception as exc:
+                if acquired_here or self._state.get("ownership_held"):
+                    self._ownership_release(
+                        "peak_shaving_thresholds_restoration_exception",
+                        best_effort=True)
+                self._state["last_preflight_blockers"] = [
+                    "peak_shaving_thresholds_restoration_exception"]
+                self._state["reason"] = \
+                    "peak_shaving_thresholds_restoration_exception"
+                self._persist()
+                self._emit(
+                    "autonomous_peak_shaving_restore_blocked", "warning", {
+                        "error_category": (
+                            "peak_shaving_thresholds_restoration_exception"),
+                        "message": f"{type(exc).__name__}: {exc}"[:300],
+                        "existing_restoration_obligation_preserved": True,
+                        "no_automatic_retry": True,
+                        "physical_transmission": False,
+                    })
+                return self._blocked_result(
+                    "peak_shaving_thresholds_restoration_exception",
+                    f"Peak Shaving restore failed: "
+                    f"{type(exc).__name__}: {exc}"[:300],
+                    ["peak_shaving_thresholds_restoration_exception"])
+
     def _restoration_steps(self, current: Mapping[str, Any],
                            original: Mapping[str, Any]) -> list[dict[str, Any]]:
         """Plan restoration against the simulated intermediate inverter state.
@@ -7554,9 +8196,12 @@ class AutonomousExecutionManager:
                 self._state.get("feed_in_limit_restoration_required"))
             power_factor_restore_required = bool(
                 self._state.get("power_factor_restoration_required"))
+            peak_shaving_restore_required = bool(
+                self._state.get("peak_shaving_restoration_required"))
             if self._original is None or not (
                     passive_restore_required or feed_in_restore_required or
-                    power_factor_restore_required):
+                    power_factor_restore_required or
+                    peak_shaving_restore_required):
                 return self._blocked_result(
                     "restoration_snapshot_unavailable",
                     "No captured original restoration obligation is available",
@@ -7595,6 +8240,37 @@ class AutonomousExecutionManager:
                         "Captured remote power block restoration value is "
                         "outside the authorized scope bounds",
                         ["power_factor_value_not_allowed"])
+            peak_shaving_record: dict[str, Any] | None = None
+            peak_shaving_target_words: list[int] | None = None
+            if peak_shaving_restore_required:
+                peak_shaving_record, peak_shaving_target_words = \
+                    self._peak_shaving_restoration_record()
+                if peak_shaving_record is None or \
+                        peak_shaving_target_words is None:
+                    return self._blocked_result(
+                        "peak_shaving_thresholds_restoration_snapshot_invalid",
+                        "Captured Peak Shaving threshold restoration snapshot "
+                        "is missing or invalid",
+                        ["peak_shaving_thresholds_restoration_snapshot_invalid"])
+                peak_shaving_scope = self._authorization_scope(
+                    authorization, 0x1130)
+                if peak_shaving_scope is None or \
+                        peak_shaving_scope.get("kind") != \
+                        "peak_shaving_thresholds":
+                    return self._blocked_result(
+                        "peak_shaving_thresholds_scope_missing",
+                        "Authorization does not include the "
+                        "peak_shaving_thresholds scope required to restore "
+                        "the captured block",
+                        ["peak_shaving_thresholds_scope_missing"])
+                if not _scope_words_valid(
+                        peak_shaving_scope,
+                        list(peak_shaving_target_words)):
+                    return self._blocked_result(
+                        "peak_shaving_thresholds_value_not_allowed",
+                        "Captured Peak Shaving threshold restoration value is "
+                        "outside the authorized scope bounds",
+                        ["peak_shaving_thresholds_value_not_allowed"])
             feed_in_record: dict[str, Any] | None = None
             feed_in_target_words: list[int] | None = None
             if feed_in_restore_required:
@@ -7820,6 +8496,34 @@ class AutonomousExecutionManager:
                     power_factor_write_needed = (
                         current_power_factor_words !=
                         list(power_factor_target_words))
+                peak_shaving_write_needed = False
+                current_peak_shaving_words: list[int] | None = None
+                if peak_shaving_restore_required:
+                    peak_read = self._read_peak_shaving_block_direct()
+                    if not peak_read.ok or not \
+                            self._peak_shaving_words_valid(
+                                peak_read.raw_words):
+                        self._state["last_preflight_blockers"] = [
+                            "peak_shaving_thresholds_readback_unavailable"]
+                        self._state["reason"] = (
+                            "peak_shaving_thresholds_restoration_preflight_"
+                            "blocked")
+                        if acquired_here:
+                            self._ownership_release(
+                                "peak_shaving_thresholds_restoration_"
+                                "readback_unavailable",
+                                best_effort=True)
+                        self._persist()
+                        return self._blocked_result(
+                            "peak_shaving_thresholds_readback_unavailable",
+                            "Fresh pre-restore FC03 readback of 0x1130/4 was "
+                            "not available; no write was sent",
+                            ["peak_shaving_thresholds_readback_unavailable"])
+                    current_peak_shaving_words = [
+                        int(word) for word in peak_read.raw_words]
+                    peak_shaving_write_needed = (
+                        current_peak_shaving_words !=
+                        list(peak_shaving_target_words))
                 feed_in_write_needed = False
                 current_feed_in_words: list[int] | None = None
                 if feed_in_restore_required:
@@ -7848,7 +8552,8 @@ class AutonomousExecutionManager:
                         list(feed_in_target_words))
                 required_writes = len(steps) + (
                     1 if feed_in_write_needed else 0) + (
-                    1 if power_factor_write_needed else 0)
+                    1 if power_factor_write_needed else 0) + (
+                    1 if peak_shaving_write_needed else 0)
                 max_writes = int(self.execution_config.max_writes_per_boot)
                 boot_remaining = max(0, max_writes - self._write_count_boot)
                 authorization_limit = self._authorization_max_commands(
@@ -7900,6 +8605,75 @@ class AutonomousExecutionManager:
                         "no write was sent",
                         ["state_persistence_failed"])
                 completed_steps: list[dict[str, Any]] = []
+                if peak_shaving_restore_required:
+                    if peak_shaving_write_needed:
+                        peak_shaving_result = self._write_words(
+                            authorization, 0x1130,
+                            list(peak_shaving_target_words),
+                            pre_write_words=current_peak_shaving_words,
+                            desired=(
+                                restoration_desired
+                                if passive_restore_required
+                                else preflight_desired),
+                            restoration_target=(
+                                original if passive_restore_required
+                                else None),
+                            restoration_write=True)
+                        if peak_shaving_result.get("request_status") != \
+                                "success":
+                            peak_category = str(
+                                peak_shaving_result.get("error_category") or
+                                "peak_shaving_thresholds_restoration_failed")
+                            self._state["state"] = (
+                                STATE_RECOVERY_REQUIRED
+                                if self._unresolved_write else STATE_FAULT)
+                            self._state["reason"] = peak_category
+                            self._state["last_preflight_blockers"] = [
+                                peak_category]
+                            if acquired_here or self._state.get(
+                                    "ownership_held"):
+                                self._ownership_release(
+                                    "peak_shaving_thresholds_restoration_"
+                                    "failed",
+                                    best_effort=True)
+                            self._persist()
+                            self._emit(
+                                "autonomous_peak_shaving_restore_blocked",
+                                "error", {
+                                    "error_category": peak_category,
+                                    "message": str(
+                                        peak_shaving_result.get("message") or
+                                        peak_category),
+                                    "blockers": [peak_category],
+                                    "target_words": list(
+                                        peak_shaving_target_words),
+                                    "physical_transmission": bool(
+                                        peak_shaving_result.get(
+                                            "physical_transmission")),
+                                    "no_automatic_retry": True,
+                                })
+                            return self._blocked_result(
+                                peak_category,
+                                "Peak Shaving threshold restoration failed; no "
+                                "automatic retry; operator reconciliation "
+                                "required",
+                                [peak_category],
+                                completed_steps=completed_steps)
+                        completed_steps.append({
+                            "kind": "peak_shaving_thresholds",
+                            "address": 0x1130,
+                            "words": list(peak_shaving_target_words),
+                            "target": "restore_peak_shaving_thresholds",
+                        })
+                    updated_peak_shaving_record = dict(peak_shaving_record)
+                    updated_peak_shaving_record["verified"] = True
+                    updated_peak_shaving_record["restored_at"] = \
+                        _utc_iso(self.wall_clock)
+                    self._state["peak_shaving_restoration"] = \
+                        updated_peak_shaving_record
+                    self._state["peak_shaving_restoration_required"] = False
+                    self._state["peak_shaving_restoration_verified"] = True
+                    peak_shaving_record = updated_peak_shaving_record
                 if power_factor_restore_required:
                     if power_factor_write_needed:
                         power_factor_result = self._write_words(
@@ -8205,6 +8979,10 @@ class AutonomousExecutionManager:
                     "power_factor_restoration_verified": bool(
                         self._state.get(
                             "power_factor_restoration_verified")),
+                    "peak_shaving_restoration": peak_shaving_record,
+                    "peak_shaving_restoration_verified": bool(
+                        self._state.get(
+                            "peak_shaving_restoration_verified")),
                     "physical_transmission": bool(completed_steps),
                     "no_automatic_retry": True,
                 })
@@ -8226,6 +9004,13 @@ class AutonomousExecutionManager:
                     power_factor_restoration_verified=bool(
                         self._state.get(
                             "power_factor_restoration_verified")),
+                    peak_shaving_restoration=peak_shaving_record,
+                    peak_shaving_restoration_required=bool(
+                        self._state.get(
+                            "peak_shaving_restoration_required")),
+                    peak_shaving_restoration_verified=bool(
+                        self._state.get(
+                            "peak_shaving_restoration_verified")),
                     completed_steps=completed_steps,
                     no_automatic_retry=True,
                     physical_transmission=bool(completed_steps))
@@ -9723,6 +10508,10 @@ class AutonomousExecutionManager:
             return self.apply_power_factor(payload)
         if action == "restore-power-factor":
             return self.restore_power_factor(payload)
+        if action == "apply-peak-shaving-thresholds":
+            return self.apply_peak_shaving_thresholds(payload)
+        if action == "restore-peak-shaving-thresholds":
+            return self.restore_peak_shaving_thresholds(payload)
         if action == "stop-restore":
             return self.stop_and_restore(payload)
         if action == "reconcile":
@@ -10326,6 +11115,100 @@ class AutonomousExecutionManager:
                 power_factor_restore_reason = "restoration_state_invalid"
                 power_factor_restore_blockers = [power_factor_restore_reason]
         power_factor_restore_available = power_factor_restore_reason is None
+        peak_shaving_scope_present = \
+            "peak_shaving_thresholds" in summary_scopes
+        peak_shaving_restore_required = bool(
+            self._state.get("peak_shaving_restoration_required"))
+        peak_shaving_apply_reason: str | None = None
+        peak_shaving_apply_blockers: list[str] = []
+        if not configured:
+            peak_shaving_apply_reason = reason or "execution_disabled"
+            peak_shaving_apply_blockers = list(
+                base_blockers or [peak_shaving_apply_reason])
+        elif supervised:
+            peak_shaving_apply_reason = \
+                "supervised_commissioning_only_supports_start"
+            peak_shaving_apply_blockers = [peak_shaving_apply_reason]
+        elif persistence_blocked:
+            peak_shaving_apply_reason = reason or "state_persistence_failed"
+            peak_shaving_apply_blockers = [peak_shaving_apply_reason]
+        elif self._unresolved_write:
+            peak_shaving_apply_reason = "recovery_required"
+            peak_shaving_apply_blockers = ["recovery_required"]
+        elif restoration_failed:
+            peak_shaving_apply_reason = "recovery_required"
+            peak_shaving_apply_blockers = [
+                "recovery_required", "restoration_failed"]
+        elif state != STATE_ACTIVE:
+            peak_shaving_apply_reason = reason or "not_active"
+            peak_shaving_apply_blockers = [peak_shaving_apply_reason]
+        elif not peak_shaving_scope_present:
+            peak_shaving_apply_reason = \
+                "peak_shaving_thresholds_scope_missing"
+            peak_shaving_apply_blockers = [peak_shaving_apply_reason]
+        elif peak_shaving_restore_required:
+            peak_shaving_apply_reason = \
+                "peak_shaving_thresholds_restoration_required"
+            peak_shaving_apply_blockers = [peak_shaving_apply_reason]
+        else:
+            try:
+                peak_active_target = self._required_active_profile()
+            except Exception:
+                peak_active_target = None
+            if peak_active_target is not None:
+                budget_blocker = self._normal_write_budget_blocker(
+                    1, peak_active_target)
+                if budget_blocker is not None:
+                    peak_shaving_apply_reason = str(
+                        budget_blocker.get("error_category") or
+                        "preflight_blocked")
+                    peak_shaving_apply_blockers = [peak_shaving_apply_reason]
+        peak_shaving_apply_available = peak_shaving_apply_reason is None
+        peak_shaving_restore_reason: str | None = None
+        peak_shaving_restore_blockers: list[str] = []
+        if not configured:
+            peak_shaving_restore_reason = reason or "execution_disabled"
+            peak_shaving_restore_blockers = list(
+                base_blockers or [peak_shaving_restore_reason])
+        elif persistence_blocked:
+            peak_shaving_restore_reason = reason or "state_persistence_failed"
+            peak_shaving_restore_blockers = [peak_shaving_restore_reason]
+        elif self._unresolved_write:
+            peak_shaving_restore_reason = "recovery_required"
+            peak_shaving_restore_blockers = ["recovery_required"]
+        elif not peak_shaving_restore_required:
+            peak_shaving_restore_reason = \
+                "peak_shaving_thresholds_restoration_not_required"
+            peak_shaving_restore_blockers = [peak_shaving_restore_reason]
+        elif not peak_shaving_scope_present:
+            peak_shaving_restore_reason = \
+                "peak_shaving_thresholds_scope_missing"
+            peak_shaving_restore_blockers = [peak_shaving_restore_reason]
+        else:
+            peak_record, peak_target_words = \
+                self._peak_shaving_restoration_record()
+            if peak_record is None or peak_target_words is None:
+                peak_shaving_restore_reason = \
+                    "peak_shaving_thresholds_restoration_snapshot_invalid"
+                peak_shaving_restore_blockers = [
+                    peak_shaving_restore_reason]
+            elif state not in feed_restore_states:
+                peak_shaving_restore_reason = "restoration_state_invalid"
+                peak_shaving_restore_blockers = [
+                    peak_shaving_restore_reason]
+        peak_shaving_restore_available = peak_shaving_restore_reason is None
+        peak_shaving_apply_action = action(
+            peak_shaving_apply_available, peak_shaving_apply_reason,
+            peak_shaving_apply_blockers)
+        try:
+            peak_mode_profile = (
+                self._stored_active_profile() or self._current_desired())
+            peak_current_mode = peak_mode_profile.get("mode")
+        except Exception:
+            peak_current_mode = None
+        peak_shaving_apply_action["warnings"] = (
+            [] if peak_current_mode == 4
+            else ["peak_shaving_mode_not_4_informational"])
         return {
             "start": action(
                 start_available, start_reason, start_blockers or None),
@@ -10372,11 +11255,16 @@ class AutonomousExecutionManager:
             "restore-power-factor": action(
                 power_factor_restore_available, power_factor_restore_reason,
                 power_factor_restore_blockers),
+            "apply-peak-shaving-thresholds": peak_shaving_apply_action,
+            "restore-peak-shaving-thresholds": action(
+                peak_shaving_restore_available, peak_shaving_restore_reason,
+                peak_shaving_restore_blockers),
             "stop-restore": action(
                 configured and bool(self._original) and
                 (self._state.get("restoration_required") or
                  self._state.get("feed_in_limit_restoration_required") or
-                 self._state.get("power_factor_restoration_required")) and
+                 self._state.get("power_factor_restoration_required") or
+                 self._state.get("peak_shaving_restoration_required")) and
                 not self._unresolved_write and
                 not persistence_blocked and
                 state in stop_restore_states,
@@ -10626,6 +11514,15 @@ class AutonomousExecutionManager:
                 self._state.get("power_factor_restoration_required")),
             "power_factor_restoration_verified": bool(
                 self._state.get("power_factor_restoration_verified")),
+            "peak_shaving_restoration": (
+                dict(self._state.get("peak_shaving_restoration"))
+                if isinstance(
+                    self._state.get("peak_shaving_restoration"), Mapping)
+                else None),
+            "peak_shaving_restoration_required": bool(
+                self._state.get("peak_shaving_restoration_required")),
+            "peak_shaving_restoration_verified": bool(
+                self._state.get("peak_shaving_restoration_verified")),
             "unresolved_write": dict(self._unresolved_write)
             if self._unresolved_write else None,
             "last_verified_actual": self._last_verified_actual,

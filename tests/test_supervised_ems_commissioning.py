@@ -2301,3 +2301,52 @@ def test_supervised_remote_power_block_scope_parses_and_validates(tmp_path):
     with pytest.raises(AutonomousAuthorizationError) as exc_info:
         load_execution_authorization(config, now=now)
     assert exc_info.value.category == "authorization_scope_mismatch"
+
+
+def test_supervised_peak_shaving_thresholds_scope_parses_and_validates(
+        tmp_path):
+    now = datetime(2026, 12, 30, tzinfo=timezone.utc)
+    base_scopes = list(_supervised_authorization_payload()["scopes"])
+    peak_scope = {
+        "kind": "peak_shaving_thresholds",
+        "register_address": 0x1130,
+        "width": 4,
+        "function_code": 16,
+        "bounds": {
+            "threshold_1_w": [100, 65535],
+            "threshold_2_w": [100, 65535],
+        },
+    }
+
+    def config_with_scopes(path: Path, scopes: list[dict]) -> Path:
+        _write_supervised_config(path)
+        auth_path = path / "supervised-authorization.json"
+        payload = json.loads(auth_path.read_text())
+        payload["scopes"] = scopes
+        auth_path.write_text(json.dumps(payload))
+        auth_path.chmod(0o600)
+        return load_controller_config(path / "controller.toml")
+
+    config = config_with_scopes(
+        tmp_path / "peak-three", base_scopes + [peak_scope])
+    auth = load_execution_authorization(config, now=now)
+    assert [scope["kind"] for scope in auth["scopes"]] == [
+        "operating_mode", "passive_schedule", "peak_shaving_thresholds"]
+    assert auth["scopes"][2] == peak_scope
+
+    for index, bounds in enumerate((
+            {"threshold_1_w": [99, 65535],
+             "threshold_2_w": [100, 65535]},
+            {"threshold_1_w": [100, 65536],
+             "threshold_2_w": [100, 65535]},
+            {"threshold_1_w": [100, 65535]},
+            {"threshold_1_w": [100, 65535],
+             "threshold_2_w": [100, 65535], "extra": [100, 65535]},
+            None)):
+        scope = dict(peak_scope, bounds=bounds)
+        config = config_with_scopes(
+            tmp_path / f"peak-invalid-{index}",
+            base_scopes + [scope])
+        with pytest.raises(AutonomousAuthorizationError) as exc_info:
+            load_execution_authorization(config, now=now)
+        assert exc_info.value.category == "authorization_scope_mismatch"

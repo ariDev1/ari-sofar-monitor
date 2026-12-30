@@ -239,6 +239,20 @@ def _remote_power_block_scope(*, bounds: dict | None = None) -> dict:
     }
 
 
+def _peak_shaving_thresholds_scope(*, bounds: dict | None = None) -> dict:
+    return {
+        "kind": "peak_shaving_thresholds",
+        "register_address": 0x1130,
+        "width": 4,
+        "function_code": 16,
+        "bounds": (
+            {"threshold_1_w": [100, 65535],
+             "threshold_2_w": [100, 65535]}
+            if bounds is None else bounds
+        ),
+    }
+
+
 def _write_auth_with_scopes(tmp_path: Path, scopes: list[dict]) -> Path:
     _write_controller_config(tmp_path)
     auth_path = tmp_path / "autonomous-authorization.json"
@@ -1284,9 +1298,10 @@ def test_authorization_rejects_unknown_scope_shape_and_duplicates(tmp_path):
     cases = [
         ("empty", [], "authorization_invalid"),
         ("one", [mode], "authorization_invalid"),
-        ("five", base + [_feed_in_limit_scope(),
-                         _remote_power_block_scope(),
-                         _remote_power_block_scope()],
+        ("six", base + [_feed_in_limit_scope(),
+                        _remote_power_block_scope(),
+                        _peak_shaving_thresholds_scope(),
+                        _remote_power_block_scope()],
          "authorization_invalid"),
         ("missing-schedule", [mode, _feed_in_limit_scope()],
          "authorization_invalid"),
@@ -1302,6 +1317,10 @@ def test_authorization_rejects_unknown_scope_shape_and_duplicates(tmp_path):
          "authorization_scope_mismatch"),
         ("duplicate-remote-4", base + [_remote_power_block_scope(),
                                        _remote_power_block_scope()],
+         "authorization_scope_mismatch"),
+        ("duplicate-peak-5", base + [_feed_in_limit_scope(),
+                                     _peak_shaving_thresholds_scope(),
+                                     _peak_shaving_thresholds_scope()],
          "authorization_scope_mismatch"),
     ]
     for name, scopes, category in cases:
@@ -1919,6 +1938,396 @@ def test_feed_in_limit_direct_read_failure_blocks_no_write(tmp_path):
         assert gateway.blocks[0x1023] == [0, 0]
         assert controller.execution_status()[
             "feed_in_limit_restoration_verified"] is True
+    finally:
+        controller.close()
+
+
+def test_peak_shaving_thresholds_scope_parses_and_validates(tmp_path):
+    now = datetime(2026, 12, 30, tzinfo=timezone.utc)
+    base_scopes = list(_authorization_payload()["scopes"])
+    peak_scope = _peak_shaving_thresholds_scope()
+
+    for name, extra_scopes in (
+            ("peak-three", [peak_scope]),
+            ("peak-five", [_feed_in_limit_scope(),
+                           _remote_power_block_scope(), peak_scope])):
+        config = load_controller_config(_write_auth_with_scopes(
+            tmp_path / name, base_scopes + extra_scopes))
+        auth = load_autonomous_authorization(config, now=now)
+        assert [scope["kind"] for scope in auth["scopes"]] == [
+            "operating_mode", "passive_schedule"] + [
+                scope["kind"] for scope in extra_scopes]
+        parsed = [scope for scope in auth["scopes"]
+                  if scope["kind"] == "peak_shaving_thresholds"]
+        assert parsed == [peak_scope]
+        manager = object.__new__(AutonomousExecutionManager)
+        assert manager._authorization_scope(auth, 0x1130) == peak_scope
+
+    invalid_bounds = [
+        {"threshold_1_w": [99, 65535], "threshold_2_w": [100, 65535]},
+        {"threshold_1_w": [100, 65536], "threshold_2_w": [100, 65535]},
+        {"threshold_1_w": [100, 65535], "threshold_2_w": [99, 65535]},
+        {"threshold_1_w": [100, 65535], "threshold_2_w": [100, 65536]},
+        {"threshold_1_w": [65535, 100], "threshold_2_w": [100, 65535]},
+        {"threshold_1_w": [100, 65535]},
+        {"threshold_1_w": [100, 65535], "threshold_2_w": [100, 65535],
+         "extra": [100, 65535]},
+        {"threshold_1_w": [100, 65535.0], "threshold_2_w": [100, 65535]},
+        {"threshold_1_w": [False, 65535], "threshold_2_w": [100, 65535]},
+        None,
+        "not-a-mapping",
+    ]
+    for index, bounds in enumerate(invalid_bounds):
+        scope = dict(peak_scope, bounds=bounds)
+        config = load_controller_config(_write_auth_with_scopes(
+            tmp_path / f"peak-bounds-{index}", base_scopes + [scope]))
+        with pytest.raises(AutonomousAuthorizationError) as exc_info:
+            load_autonomous_authorization(config, now=now)
+        assert exc_info.value.category == "authorization_scope_mismatch"
+
+    for override in ({"register_address": 0x1131}, {"width": 3},
+                     {"function_code": 6}):
+        scope = dict(peak_scope, **override)
+        config = load_controller_config(_write_auth_with_scopes(
+            tmp_path / f"peak-shape-{next(iter(override))}",
+            base_scopes + [scope]))
+        with pytest.raises(AutonomousAuthorizationError) as exc_info:
+            load_autonomous_authorization(config, now=now)
+        assert exc_info.value.category == "authorization_scope_mismatch"
+
+
+def test_scope_words_valid_peak_shaving_thresholds():
+    scope = _peak_shaving_thresholds_scope()
+    assert _scope_words_valid(scope, [0, 100, 0, 100]) is True
+    assert _scope_words_valid(scope, [0, 100, 0, 65535]) is True
+    assert _scope_words_valid(scope, [0, 65535, 0, 65535]) is True
+    assert _scope_words_valid(scope, [1, 0, 0, 100]) is False
+    for words in (
+            [0, 99, 0, 100],
+            [0, 100, 0, 99],
+            [1, 0, 0, 100],
+            [0, 100, 1, 0],
+            [0, 100, 0],
+            [0, 100, 0, 100, 0],
+            [0, 100, True, 100],
+            [0, 100, 0, -1]):
+        assert _scope_words_valid(scope, words) is False, words
+    narrow = _peak_shaving_thresholds_scope(bounds={
+        "threshold_1_w": [150, 200], "threshold_2_w": [300, 400]})
+    assert _scope_words_valid(narrow, [0, 175, 0, 350]) is True
+    assert _scope_words_valid(narrow, [0, 149, 0, 350]) is False
+    assert _scope_words_valid(narrow, [0, 175, 0, 299]) is False
+
+
+def test_write_words_peak_shaving_thresholds_mapping_and_refresh(tmp_path):
+    now = datetime(2026, 12, 30, tzinfo=timezone.utc)
+    base_scopes = list(_authorization_payload()["scopes"])
+    auth_path = tmp_path / "autonomous-authorization.json"
+    config = load_controller_config(_write_auth_with_scopes(
+        tmp_path, base_scopes))
+    auth1 = load_autonomous_authorization(config, now=now)
+    writer = AutonomousGatewayWriteClient(config, auth1)
+    assert writer.write_words(
+        0x1130, [0, 100, 0, 100])["error_category"] == "scope_not_allowed"
+
+    data = json.loads(auth_path.read_text())
+    data["scopes"].append(_peak_shaving_thresholds_scope())
+    auth_path.write_text(json.dumps(data))
+    auth_path.chmod(0o600)
+    auth2 = load_autonomous_authorization(config, now=now)
+    assert writer.refresh_authorization(auth2) is True
+    assert writer.authorization_refresh_count == 2
+    assert writer.write_words(
+        0x1130, [0, 100, 0, 100])["error_category"] == \
+        "command_ownership_required"
+    for words in ([0, 99, 0, 100], [0, 100, 1, 0]):
+        assert writer.write_words(
+            0x1130, words)["error_category"] == "value_not_allowed"
+    assert writer.write_words(
+        0x1130, [0, 100, 0])["error_category"] == "scope_not_allowed"
+
+
+def _peak_shaving_controller(
+        tmp_path: Path, *, include_scope: bool = True,
+        include_feed_scope: bool = False,
+        include_remote_scope: bool = False):
+    gateway = FakeAutonomousGateway()
+    gateway.blocks[0x1130] = [0, 100, 0, 100]
+    gateway.blocks[0x1023] = [0, 0]
+    gateway.blocks[0x1105] = [0, 1000, 1000, 0, 100]
+    ownership = FakeOwnership()
+    scopes = list(_authorization_payload()["scopes"])
+    if include_scope:
+        scopes.append(_peak_shaving_thresholds_scope())
+    if include_feed_scope:
+        scopes.append(_feed_in_limit_scope())
+    if include_remote_scope:
+        scopes.append(_remote_power_block_scope())
+    config = load_controller_config(
+        _write_auth_with_scopes(tmp_path, scopes))
+    clock = FakeClock()
+    controller = ShadowController(
+        config, transport=ReadOnlyFakeTransport(),
+        execution_reader=gateway, execution_writer=gateway,
+        execution_ownership=ownership, clock=clock.monotonic,
+        wall_clock=clock.wall)
+    return controller, gateway, ownership, clock
+
+
+def test_peak_shaving_validation_gating_and_explicit_restore(tmp_path):
+    controller, gateway, _ownership, _ = _peak_shaving_controller(
+        tmp_path / "missing-scope", include_scope=False)
+    try:
+        assert controller.start_ems()["request_status"] == "success"
+        status = controller.execution_status()
+        assert "apply-peak-shaving-thresholds" in status["actions"]
+        assert "restore-peak-shaving-thresholds" in status["actions"]
+        assert status["actions"][
+            "apply-peak-shaving-thresholds"]["available"] is False
+        assert status["actions"][
+            "apply-peak-shaving-thresholds"]["reason"] == \
+            "peak_shaving_thresholds_scope_missing"
+        attempts_before = len(gateway.write_attempts)
+        blocked = controller.apply_peak_shaving_thresholds_ems(
+            {"threshold_1_w": 150, "threshold_2_w": 250})
+        assert blocked["request_status"] == "failure"
+        assert blocked["error_category"] == \
+            "peak_shaving_thresholds_scope_missing"
+        assert len(gateway.write_attempts) == attempts_before
+    finally:
+        controller.close()
+
+    controller, gateway, _ownership, _ = _peak_shaving_controller(
+        tmp_path / "main")
+    try:
+        attempts_before = len(gateway.write_attempts)
+        blocked = controller.apply_peak_shaving_thresholds_ems(
+            {"threshold_1_w": 150, "threshold_2_w": 250})
+        assert blocked["error_category"] == "execution_state_invalid"
+        assert len(gateway.write_attempts) == attempts_before
+
+        assert controller.start_ems()["request_status"] == "success"
+        snapshot_path = tmp_path / "main" / "state" / "original-snapshot.json"
+        original_bytes = snapshot_path.read_bytes()
+        original_digest = controller.execution_status()[
+            "original_snapshot"]["digest"]
+        attempts_before = len(gateway.write_attempts)
+        for payload in (
+                {"threshold_1_w": 99, "threshold_2_w": 100},
+                {"threshold_1_w": 100, "threshold_2_w": 65536},
+                {"threshold_1_w": 100},
+                {"threshold_1_w": True, "threshold_2_w": 100},
+                {"threshold_1_w": 100, "threshold_2_w": 100, "extra": 1}):
+            invalid = controller.apply_peak_shaving_thresholds_ems(payload)
+            assert invalid["request_status"] == "failure"
+            assert invalid["error_category"] == \
+                "peak_shaving_thresholds_value_not_allowed"
+        assert len(gateway.write_attempts) == attempts_before
+        status = controller.execution_status()
+        apply_action = status["actions"]["apply-peak-shaving-thresholds"]
+        assert apply_action["available"] is True
+        assert apply_action["blockers"] == []
+        assert "peak_shaving_mode_not_4_informational" in \
+            apply_action["warnings"]
+
+        controller.execution._ownership_lease_valid_for_active = \
+            lambda: (False, "lease_lost")
+        blocked = controller.apply_peak_shaving_thresholds_ems(
+            {"threshold_1_w": 150, "threshold_2_w": 250})
+        assert blocked["error_category"] == "ownership_conflict"
+        assert "lease_lost" in blocked["blockers"]
+        assert len(gateway.write_attempts) == attempts_before
+        del controller.execution._ownership_lease_valid_for_active
+
+        original_read = controller.execution._read_peak_shaving_block_direct
+        controller.execution._read_peak_shaving_block_direct = lambda: \
+            ReadOutcome(
+                False, None, "timeout", "synthetic direct read failure",
+                retryable_communication_error=True)
+        blocked = controller.apply_peak_shaving_thresholds_ems(
+            {"threshold_1_w": 150, "threshold_2_w": 250})
+        assert blocked["error_category"] == \
+            "peak_shaving_thresholds_readback_unavailable"
+        assert blocked["physical_transmission"] is False
+        assert len(gateway.write_attempts) == attempts_before
+        controller.execution._read_peak_shaving_block_direct = original_read
+
+        applied = controller.apply_peak_shaving_thresholds_ems(
+            {"threshold_1_w": 150, "threshold_2_w": 250})
+        assert applied["request_status"] == "success", applied
+        assert applied["raw_words"] == [0, 150, 0, 250]
+        assert gateway.writes[-1] == (0x1130, [0, 150, 0, 250])
+        assert applied["readback_raw_words"] == [0, 150, 0, 250]
+        assert "peak_shaving_mode_not_4_informational" in \
+            applied["warnings"]
+        status = controller.execution_status()
+        assert status["peak_shaving_restoration_required"] is True
+        assert status["peak_shaving_restoration_verified"] is False
+        assert status["peak_shaving_restoration"]["raw_words"] == [
+            0, 100, 0, 100]
+        assert status["power_factor_restoration_required"] is False
+        assert status["feed_in_limit_restoration_required"] is False
+        assert status["restoration_required"] is True
+        assert status["restoration_verified"] is False
+        assert status["original_snapshot"]["digest"] == original_digest
+        assert snapshot_path.read_bytes() == original_bytes
+        assert status["actions"][
+            "apply-peak-shaving-thresholds"]["available"] is False
+        assert status["actions"][
+            "apply-peak-shaving-thresholds"]["reason"] == \
+            "peak_shaving_thresholds_restoration_required"
+        assert status["actions"][
+            "restore-peak-shaving-thresholds"]["available"] is True
+
+        attempts_before = len(gateway.write_attempts)
+        second = controller.apply_peak_shaving_thresholds_ems(
+            {"threshold_1_w": 200, "threshold_2_w": 300})
+        assert second["error_category"] == \
+            "peak_shaving_thresholds_restoration_required"
+        assert len(gateway.write_attempts) == attempts_before
+
+        restored = controller.restore_peak_shaving_thresholds_ems()
+        assert restored["request_status"] == "success", restored
+        assert gateway.blocks[0x1130] == [0, 100, 0, 100]
+        assert gateway.writes[-1] == (0x1130, [0, 100, 0, 100])
+        status = controller.execution_status()
+        assert status["peak_shaving_restoration_required"] is False
+        assert status["peak_shaving_restoration_verified"] is True
+        assert status["restoration_required"] is True
+        assert status["restoration_verified"] is False
+        assert snapshot_path.read_bytes() == original_bytes
+    finally:
+        controller.close()
+
+
+def test_peak_shaving_readback_mismatch_unresolved_no_retry(tmp_path):
+    controller, gateway, _ownership, _ = _peak_shaving_controller(tmp_path)
+    try:
+        assert controller.start_ems()["request_status"] == "success"
+        snapshot_path = tmp_path / "state" / "original-snapshot.json"
+        original_bytes = snapshot_path.read_bytes()
+        gateway.write_mode = "readback_mismatch"
+        attempts_before = len(gateway.write_attempts)
+        failed = controller.apply_peak_shaving_thresholds_ems(
+            {"threshold_1_w": 150, "threshold_2_w": 250})
+        assert failed["request_status"] == "failure"
+        assert failed["error_category"] == "readback_mismatch"
+        assert len(gateway.write_attempts) == attempts_before + 1
+        status = controller.execution_status()
+        assert status["state"] == STATE_RECOVERY_REQUIRED
+        assert status["unresolved_write"]["register_address"] == 0x1130
+        assert status["unresolved_write"]["expected_words"] == [
+            0, 150, 0, 250]
+        assert status["unresolved_write"]["pre_write_words"] == [
+            0, 100, 0, 100]
+        assert status["peak_shaving_restoration_required"] is True
+        assert status["power_factor_restoration_required"] is False
+        assert status["feed_in_limit_restoration_required"] is False
+        assert status["restoration_required"] is True
+        assert snapshot_path.read_bytes() == original_bytes
+
+        controller.execution.supervise()
+        assert controller.apply_peak_shaving_thresholds_ems(
+            {"threshold_1_w": 150, "threshold_2_w": 250}
+        )["error_category"] == "recovery_required"
+        assert controller.restore_peak_shaving_thresholds_ems()[
+            "error_category"] == "recovery_required"
+        assert len(gateway.write_attempts) == attempts_before + 1
+
+        reconciled = controller.reconcile_ems({"confirm": True})
+        assert reconciled["request_status"] == "success"
+        assert controller.execution_status()["unresolved_write"] is None
+        assert len(gateway.write_attempts) == attempts_before + 1
+        gateway.write_mode = None
+        restored = controller.restore_peak_shaving_thresholds_ems()
+        assert restored["request_status"] == "success", restored
+        assert gateway.blocks[0x1130] == [0, 100, 0, 100]
+        status = controller.execution_status()
+        assert status["restoration_required"] is True
+        assert status["peak_shaving_restoration_required"] is False
+        assert status["peak_shaving_restoration_verified"] is True
+        assert snapshot_path.read_bytes() == original_bytes
+    finally:
+        controller.close()
+
+
+def test_peak_shaving_restore_preserves_feed_in_and_pf_flags(tmp_path):
+    controller, gateway, _ownership, _ = _peak_shaving_controller(
+        tmp_path / "independent", include_feed_scope=True,
+        include_remote_scope=True)
+    try:
+        assert controller.start_ems()["request_status"] == "success"
+        snapshot_path = (
+            tmp_path / "independent" / "state" / "original-snapshot.json")
+        original_bytes = snapshot_path.read_bytes()
+        assert controller.apply_peak_shaving_thresholds_ems(
+            {"threshold_1_w": 150, "threshold_2_w": 250}
+        )["request_status"] == "success"
+        assert controller.apply_feed_in_limit_ems(
+            {"mode": 1, "power_w": 100})["request_status"] == "success"
+        assert controller.apply_power_factor_ems(
+            {"power_factor": 0.95})["request_status"] == "success"
+        status = controller.execution_status()
+        assert status["peak_shaving_restoration_required"] is True
+        assert status["feed_in_limit_restoration_required"] is True
+        assert status["power_factor_restoration_required"] is True
+        assert status["restoration_required"] is True
+
+        restored = controller.restore_peak_shaving_thresholds_ems()
+        assert restored["request_status"] == "success", restored
+        assert gateway.blocks[0x1130] == [0, 100, 0, 100]
+        status = controller.execution_status()
+        assert status["peak_shaving_restoration_required"] is False
+        assert status["peak_shaving_restoration_verified"] is True
+        assert status["feed_in_limit_restoration_required"] is True
+        assert status["feed_in_limit_restoration_verified"] is False
+        assert status["power_factor_restoration_required"] is True
+        assert status["power_factor_restoration_verified"] is False
+        assert status["restoration_required"] is True
+        assert status["restoration_verified"] is False
+        assert snapshot_path.read_bytes() == original_bytes
+    finally:
+        controller.close()
+
+
+def test_peak_shaving_stop_and_restore_restores_obligations(tmp_path):
+    controller, gateway, _ownership, _ = _peak_shaving_controller(
+        tmp_path / "stop-restore", include_feed_scope=True)
+    try:
+        assert controller.start_ems()["request_status"] == "success"
+        snapshot_path = (
+            tmp_path / "stop-restore" / "state" / "original-snapshot.json")
+        original_bytes = snapshot_path.read_bytes()
+        assert controller.apply_peak_shaving_thresholds_ems(
+            {"threshold_1_w": 150, "threshold_2_w": 250}
+        )["request_status"] == "success"
+        assert controller.apply_feed_in_limit_ems(
+            {"mode": 1, "power_w": 100})["request_status"] == "success"
+        status = controller.execution_status()
+        assert status["actions"]["stop-restore"]["available"] is True
+        writes_before = len(gateway.write_attempts)
+        restored = controller.stop_and_restore_ems()
+        assert restored["request_status"] == "success", restored
+        restore_attempts = gateway.write_attempts[writes_before:]
+        assert (0x1130, [0, 100, 0, 100]) in restore_attempts
+        assert (0x1023, [0, 0]) in restore_attempts
+        assert any(address == 0x1110 for address, _ in restore_attempts)
+        assert any(step.get("kind") == "peak_shaving_thresholds"
+                   for step in restored["completed_steps"])
+        assert any(step.get("kind") == "feed_in_limit"
+                   for step in restored["completed_steps"])
+        assert gateway.blocks[0x1130] == [0, 100, 0, 100]
+        assert gateway.blocks[0x1023] == [0, 0]
+        assert gateway.mode() == 0
+        status = controller.execution_status()
+        assert status["state"] == STATE_MONITORING
+        assert status["peak_shaving_restoration_required"] is False
+        assert status["peak_shaving_restoration_verified"] is True
+        assert status["feed_in_limit_restoration_required"] is False
+        assert status["feed_in_limit_restoration_verified"] is True
+        assert status["restoration_required"] is False
+        assert status["restoration_verified"] is True
+        assert snapshot_path.read_bytes() == original_bytes
     finally:
         controller.close()
 
