@@ -2620,6 +2620,14 @@ class AutonomousExecutionManager:
                                 if outcome.provenance is not None else None))
         return outcome
 
+    def _read_feed_in_limit_direct(self) -> Any:
+        """Fresh direct-gateway FC03 read of 0x1023/2; never snapshot fallback."""
+        direct_client = self._default_transaction_read_client()
+        reset_connection = getattr(direct_client, "reset_connection", None)
+        if callable(reset_connection):
+            reset_connection()
+        return self._read_single(0x1023, 2, read_client=direct_client)
+
     @staticmethod
     def _timestamp_failure_blocker(outcome: Any, name: str) -> str | None:
         """Map timestamp-invalid read failures to explicit evidence blockers."""
@@ -6381,8 +6389,7 @@ class AutonomousExecutionManager:
                     "preflight_blocked",
                     "Feed-in limitation apply blocked by fresh preflight/"
                     "safety requirements; no write was sent", blockers)
-            pre = self._read_single(
-                0x1023, 2, read_client=self._readiness_read_client())
+            pre = self._read_feed_in_limit_direct()
             if not pre.ok or not self._feed_in_limit_words_valid(
                     pre.raw_words):
                 return self._blocked_result(
@@ -6609,8 +6616,7 @@ class AutonomousExecutionManager:
                         "Feed-in limitation restore blocked by fresh "
                         "preflight/safety requirements; no write was sent",
                         blockers)
-                pre = self._read_single(
-                    0x1023, 2, read_client=self._readiness_read_client())
+                pre = self._read_feed_in_limit_direct()
                 if not pre.ok or not self._feed_in_limit_words_valid(
                         pre.raw_words):
                     if acquired_here:
@@ -6657,7 +6663,7 @@ class AutonomousExecutionManager:
                             message=message, blockers=[category],
                             physical_transmission=bool(
                                 result.get("physical_transmission")))
-                    final = self._read_single(0x1023, 2)
+                    final = self._read_feed_in_limit_direct()
                     if not final.ok or \
                             [int(w) for w in (final.raw_words or [])] != \
                             list(target_words):
@@ -7035,9 +7041,7 @@ class AutonomousExecutionManager:
                 feed_in_write_needed = False
                 current_feed_in_words: list[int] | None = None
                 if feed_in_restore_required:
-                    feed_read = self._read_single(
-                        0x1023, 2,
-                        read_client=self._readiness_read_client())
+                    feed_read = self._read_feed_in_limit_direct()
                     if not feed_read.ok or not \
                             self._feed_in_limit_words_valid(
                                 feed_read.raw_words):

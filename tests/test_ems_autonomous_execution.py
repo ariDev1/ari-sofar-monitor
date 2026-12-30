@@ -1512,6 +1512,137 @@ def test_feed_in_limit_readback_mismatch_unresolved_no_retry(tmp_path):
         controller.close()
 
 
+class _FeedInReadWrapper:
+    """Synthetic reader that can hide/fail 0x1023 while delegating reads."""
+
+    def __init__(self, gateway: FakeAutonomousGateway, *,
+                 fail_feed_in: bool = False):
+        self.gateway = gateway
+        self.fail_feed_in = fail_feed_in
+        self.feed_in_reads: list[tuple[int, int]] = []
+        self.reset_count = 0
+
+    def read(self, address: int, count: int) -> ReadOutcome:
+        if address == 0x1023:
+            self.feed_in_reads.append((address, count))
+            if self.fail_feed_in:
+                return ReadOutcome(
+                    False, None, "read_not_available",
+                    "synthetic feed-in direct/readback failure",
+                    retryable_communication_error=True)
+        return self.gateway.read(address, count)
+
+    def reset_connection(self) -> None:
+        self.reset_count += 1
+
+
+def _feed_in_split_controller(
+        tmp_path: Path, *, direct_reader: _FeedInReadWrapper,
+        readiness_reader: _FeedInReadWrapper,
+        gateway: FakeAutonomousGateway | None = None):
+    gateway = gateway or FakeAutonomousGateway()
+    gateway.blocks[0x1023] = [0, 0]
+    ownership = FakeOwnership()
+    scopes = list(_authorization_payload()["scopes"]) + [
+        _feed_in_limit_scope()]
+    config = load_controller_config(
+        _write_auth_with_scopes(tmp_path, scopes))
+    clock = FakeClock()
+    controller = ShadowController(
+        config, transport=ReadOnlyFakeTransport(),
+        execution_reader=gateway, execution_writer=gateway,
+        execution_ownership=ownership,
+        execution_transaction_reader=direct_reader,
+        execution_readiness_reader=readiness_reader,
+        clock=clock.monotonic, wall_clock=clock.wall)
+    return controller, gateway, ownership, clock
+
+
+def test_feed_in_limit_uses_direct_gateway_not_snapshot_readback(tmp_path):
+    gateway_probe = FakeAutonomousGateway()
+    gateway_probe.blocks[0x1023] = [0, 0]
+    direct_reader = _FeedInReadWrapper(gateway_probe)
+    snapshot_reader = _FeedInReadWrapper(
+        gateway_probe, fail_feed_in=True)
+    controller, gateway, _ownership, _ = _feed_in_split_controller(
+        tmp_path, direct_reader=direct_reader,
+        readiness_reader=snapshot_reader, gateway=gateway_probe)
+    assert gateway is gateway_probe
+    try:
+        assert controller.start_ems()["request_status"] == "success"
+        assert snapshot_reader.feed_in_reads == []
+        applied = controller.apply_feed_in_limit_ems(
+            {"mode": 1, "power_w": 100})
+        assert applied["request_status"] == "success", applied
+        assert gateway.writes[-1] == (0x1023, [1, 1])
+        assert snapshot_reader.feed_in_reads == []
+        assert direct_reader.feed_in_reads
+
+        direct_reads_before_restore = len(direct_reader.feed_in_reads)
+        restored = controller.restore_feed_in_limit_ems()
+        assert restored["request_status"] == "success", restored
+        assert gateway.blocks[0x1023] == [0, 0]
+        assert snapshot_reader.feed_in_reads == []
+        assert len(direct_reader.feed_in_reads) > \
+            direct_reads_before_restore
+        status = controller.execution_status()
+        assert status["restoration_required"] is True
+        assert status["feed_in_limit_restoration_required"] is False
+        assert status["feed_in_limit_restoration_verified"] is True
+    finally:
+        controller.close()
+
+
+def test_feed_in_limit_direct_read_failure_blocks_no_write(tmp_path):
+    gateway_probe = FakeAutonomousGateway()
+    gateway_probe.blocks[0x1023] = [0, 0]
+    direct_reader = _FeedInReadWrapper(gateway_probe)
+    readiness_reader = _FeedInReadWrapper(gateway_probe)
+    controller, gateway, _ownership, _ = _feed_in_split_controller(
+        tmp_path, direct_reader=direct_reader,
+        readiness_reader=readiness_reader, gateway=gateway_probe)
+    try:
+        assert controller.start_ems()["request_status"] == "success"
+        direct_reader.fail_feed_in = True
+        attempts_before = len(gateway.write_attempts)
+        blocked = controller.apply_feed_in_limit_ems(
+            {"mode": 1, "power_w": 100})
+        assert blocked["request_status"] == "failure"
+        assert blocked["error_category"] == \
+            "feed_in_limit_readback_unavailable"
+        assert blocked["physical_transmission"] is False
+        assert len(gateway.write_attempts) == attempts_before
+        assert gateway.blocks[0x1023] == [0, 0]
+        assert controller.execution_status()[
+            "feed_in_limit_restoration_required"] is False
+
+        direct_reader.fail_feed_in = False
+        applied = controller.apply_feed_in_limit_ems(
+            {"mode": 1, "power_w": 100})
+        assert applied["request_status"] == "success", applied
+        assert gateway.blocks[0x1023] == [1, 1]
+        direct_reader.fail_feed_in = True
+        attempts_before_restore = len(gateway.write_attempts)
+        refused = controller.restore_feed_in_limit_ems()
+        assert refused["request_status"] == "failure"
+        assert refused["error_category"] == \
+            "feed_in_limit_readback_unavailable"
+        assert refused["physical_transmission"] is False
+        assert len(gateway.write_attempts) == attempts_before_restore
+        assert gateway.blocks[0x1023] == [1, 1]
+        assert controller.execution_status()[
+            "feed_in_limit_restoration_required"] is True
+
+        direct_reader.fail_feed_in = False
+        restored = controller.restore_feed_in_limit_ems()
+        assert restored["request_status"] == "success", restored
+        assert gateway.blocks[0x1023] == [0, 0]
+        assert controller.execution_status()[
+            "feed_in_limit_restoration_verified"] is True
+    finally:
+        controller.close()
+
+
 def test_feed_in_limit_stop_and_restore_restores_both_obligations(tmp_path):
     controller, gateway, _ownership, _ = _feed_in_controller(
         tmp_path / "stop-restore")
