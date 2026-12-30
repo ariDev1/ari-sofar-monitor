@@ -22,6 +22,19 @@ from ..scheduling import (DC_BUS_MEASUREMENT, FALLBACK_LATENCY_S,
 
 # Phase 3A measured block latencies (seconds) used as conservative defaults
 # until the local owner has its own recent samples.
+DEVICE_REFUSED_MODBUS_EXCEPTION_CODE = 0x03
+DEVICE_REFUSED_COOLDOWN_S = 60.0
+
+
+def is_device_refused_exception(
+        error_category: str | None,
+        exception_code: int | None) -> bool:
+    """True only for an allowlisted block explicitly refused with Modbus 0x03."""
+    return bool(
+        error_category == "modbus_exception" and
+        exception_code == DEVICE_REFUSED_MODBUS_EXCEPTION_CODE)
+
+
 PHASE3A_MEASURED_LATENCY_S = {
     "ac": 0.180, "pv": 0.065, "battery": 0.065,
     "load_mask": 0.064, "load_total": 0.063, "load_l1": 0.063,

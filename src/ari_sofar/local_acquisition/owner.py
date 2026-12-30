@@ -10,7 +10,7 @@ from __future__ import annotations
 from collections import deque
 import copy
 from dataclasses import dataclass, replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
 import threading
@@ -38,12 +38,14 @@ from .recorder import (
 )
 from .ram_first import RamFirstRuntime
 from .plan import (
-    ALL_SPECS, DC_BUS_SPEC, ESSENTIAL_NAMES, ESSENTIAL_SPECS,
+    ALL_SPECS, DC_BUS_SPEC, DEVICE_REFUSED_COOLDOWN_S,
+    DEVICE_REFUSED_MODBUS_EXCEPTION_CODE, ESSENTIAL_NAMES, ESSENTIAL_SPECS,
     EXTRA_SPECS_BY_NAME, GATED_BLOCK_MASKS, LOAD_REGISTER_NAMES, MASK_NAMES,
     MASK_SPECS_ORDER, OPTIONAL_MASK_SPECS, PARTIAL_FAULT_BLOCK,
     PARTIAL_MASK_BLOCK_NAMES, CONTROL_SPECS_ORDER,
     PCU_POPULATION_SPEC, PCU_IDENTITY_SPEC, PCU_SPECS_ORDER, SPEC_BY_NAME,
-    SPEC_ORDER, STATE_SPEC, LocalBlockSpec, TimingEstimator, spec_for_range,
+    SPEC_ORDER, STATE_SPEC, LocalBlockSpec, TimingEstimator,
+    is_device_refused_exception, spec_for_range,
 )
 from .pcu_investigation import (
     PcuInvestigationError, PcuInvestigationTransaction, decode_pcu_identity,
@@ -125,6 +127,9 @@ class _PublishedSnapshotState:
     cycle_completed_at: str | None
     generated_at: str
     communication_outcome: str
+    cycle_outcome: str
+    limitations: tuple[str, ...]
+    degraded_blocks: tuple[str, ...]
     overrun: bool
     last_cycle_duration_s: float | None
     last_cycle_est_s: float | None
@@ -261,10 +266,15 @@ class LocalAcquisitionOwner:
         self.cycle_count = int(previous.get("cycle_count", 0))
         self.successful_cycles = int(previous.get("successful_cycles", 0))
         self.failed_cycles = int(previous.get("failed_cycles", 0))
+        self.degraded_cycles = int(previous.get("degraded_cycles", 0))
         self.on_demand_count = int(previous.get("on_demand_count", 0))
         self._timing = TimingEstimator()
         self._blocks: dict[str, dict[str, Any]] = {}
         self._last_attempt_mono: dict[str, float] = {}
+        # Per-block cooldown for explicit device-side Modbus exception 0x03
+        # refusals.  These are not communication failures: other blocks keep
+        # their normal cadence and only the refused block waits for cooldown.
+        self._device_refused_until_mono: dict[str, float] = {}
         # Mask names whose cached capability support must be reacquired (for
         # example after a communication-loss recovery).  No gated read may use
         # a mask in this set.
@@ -273,6 +283,9 @@ class LocalAcquisitionOwner:
         self._cycle_completed_at: str | None = None
         self._cycle_started_mono: float | None = None
         self._communication_outcome = "not_acquired"
+        self._cycle_outcome = "not_acquired"
+        self._limitations: tuple[str, ...] = ()
+        self._degraded_blocks: tuple[str, ...] = ()
         self._overrun = False
         self._last_cycle_duration_s: float | None = None
         self._last_cycle_est_s: float | None = None
@@ -650,7 +663,13 @@ class LocalAcquisitionOwner:
             }
         if latest_outcome != "success" or raw_words is None:
             reason = "mask_not_acquired_fresh"
-            if latest_outcome not in (None, "success"):
+            if latest_outcome == "device_refused":
+                code = latest.get("modbus_exception_code")
+                suffix = (f"_0x{code:02x}"
+                          if isinstance(code, int) and
+                          not isinstance(code, bool) else "")
+                reason = f"mask_read_failed:device_refused{suffix}"
+            elif latest_outcome not in (None, "success"):
                 reason = f"mask_read_failed:{latest.get('error_category') or latest_outcome}"
             evidence["reason"] = reason
             return {
@@ -892,6 +911,13 @@ class LocalAcquisitionOwner:
             "_observed_mono": observed_mono,
         }
 
+    @staticmethod
+    def _is_device_refused_result(result: BlockResult) -> bool:
+        return bool(
+            result.outcome == "communication_error" and
+            is_device_refused_exception(
+                result.error_category, result.exception_code))
+
     def _record_result(self, spec: LocalBlockSpec, result: BlockResult,
                        sequence: int, now_mono: float) -> None:
         current = self._blocks.setdefault(spec.name, {
@@ -903,15 +929,21 @@ class LocalAcquisitionOwner:
             # future reads fit in cycle slack, otherwise one timeout can
             # starve that block until the latency-history window expires.
             self._timing.record(spec, result.latency_ms, now_mono)
+            self._device_refused_until_mono.pop(spec.name, None)
             entry = self._internal_success_entry(spec, result, sequence, now_mono)
             current["latest"] = entry
             current["last_success"] = entry
-        else:
-            current["latest"] = {
+            return
+        if self._is_device_refused_result(result):
+            until_mono = now_mono + DEVICE_REFUSED_COOLDOWN_S
+            code = result.exception_code
+            self._device_refused_until_mono[spec.name] = until_mono
+            until_wall = _utc(self.wall_clock) + timedelta(
+                seconds=DEVICE_REFUSED_COOLDOWN_S)
+            latest = {
                 "name": spec.name, "address": spec.address,
                 "count": spec.count,
-                "outcome": result.outcome
-                if result.outcome != "success" else "malformed_response",
+                "outcome": "device_refused",
                 "raw_words": None,
                 "request_started_at": _iso(result.request_started_at)
                 if result.request_started_at else None,
@@ -919,12 +951,60 @@ class LocalAcquisitionOwner:
                 if result.response_received_at else None,
                 "latency_ms": result.latency_ms,
                 "error": result.error,
-                "error_category": result.error_category,
+                "error_category": "modbus_exception",
+                "modbus_exception_code": code,
+                "raw_bytes_hex": result.raw_bytes_hex,
+                "device_refused": True,
+                "device_refused_cooldown_s": DEVICE_REFUSED_COOLDOWN_S,
+                "device_refused_until": _iso(until_wall),
+                "limitation": (
+                    f"{spec.name}_device_refused_0x{code:02x}"
+                    if isinstance(code, int) and not isinstance(code, bool)
+                    else f"{spec.name}_device_refused"),
                 "observed_sequence": sequence,
                 "source": "local_acquisition",
                 "provenance": self._provenance(sequence=sequence),
                 "_observed_mono": now_mono,
+                "_device_refused_until_mono": until_mono,
             }
+            current["latest"] = latest
+            return
+        self._device_refused_until_mono.pop(spec.name, None)
+        current["latest"] = {
+            "name": spec.name, "address": spec.address,
+            "count": spec.count,
+            "outcome": result.outcome
+            if result.outcome != "success" else "malformed_response",
+            "raw_words": None,
+            "request_started_at": _iso(result.request_started_at)
+            if result.request_started_at else None,
+            "response_received_at": _iso(result.response_received_at)
+            if result.response_received_at else None,
+            "latency_ms": result.latency_ms,
+            "error": result.error,
+            "error_category": result.error_category,
+            "modbus_exception_code": result.exception_code,
+            "raw_bytes_hex": result.raw_bytes_hex,
+            "observed_sequence": sequence,
+            "source": "local_acquisition",
+            "provenance": self._provenance(sequence=sequence),
+            "_observed_mono": now_mono,
+        }
+
+    def _device_refused_status(self) -> tuple[tuple[str, ...], tuple[str, ...]]:
+        names = tuple(sorted(self._device_refused_until_mono))
+        limitations: list[str] = []
+        for name in names:
+            latest = (self._blocks.get(name) or {}).get("latest") or {}
+            limitation = latest.get("limitation")
+            if not isinstance(limitation, str) or not limitation:
+                code = latest.get("modbus_exception_code")
+                limitation = (
+                    f"{name}_device_refused_0x{code:02x}"
+                    if isinstance(code, int) and not isinstance(code, bool)
+                    else f"{name}_device_refused")
+            limitations.append(limitation)
+        return names, tuple(limitations)
 
     @staticmethod
     def _selector_word(raw: Any) -> int | None:
@@ -1741,15 +1821,18 @@ class LocalAcquisitionOwner:
         result = self._read_raw_spec(spec, sequence, now_mono)
         self._record_result(spec, result, sequence, now_mono)
         self._last_attempt_mono[spec.name] = now_mono
+        device_refused = self._is_device_refused_result(result)
         if spec.name in MASK_NAMES and result.outcome == "success":
+            self._mask_invalidated.discard(spec.name)
+        elif device_refused and spec.name in MASK_NAMES:
+            # A single device-refused mask is explicit block evidence, not a
+            # serial/communication loss; do not invalidate unrelated masks.
             self._mask_invalidated.discard(spec.name)
         # Any communication failure invalidates cached capability support; the
         # next recovery cycle must reacquire reviewed masks before trusting
-        # their bits again.
-        if result.outcome != "success":
-            # Any failed read (timeout, Modbus exception, connection loss,
-            # protocol/transport error, etc.) invalidates cached capability
-            # support; recovery must reacquire reviewed masks first.
+        # their bits again.  A device-side Modbus 0x03 refusal is block-local
+        # and must not invalidate other capability masks.
+        if result.outcome != "success" and not device_refused:
             self._invalidate_masks()
         return result
 
@@ -1949,6 +2032,23 @@ class LocalAcquisitionOwner:
                 withheld_raw_words)
             block["attribution_withheld"] = True
             block["withheld_reason"] = error
+        if outcome == "device_refused":
+            code = latest.get("modbus_exception_code")
+            until_mono = latest.get("_device_refused_until_mono")
+            remaining_s = (round(max(0.0, float(until_mono) - now_mono), 3)
+                           if isinstance(until_mono, (int, float)) and
+                           not isinstance(until_mono, bool) else None)
+            block.update({
+                "device_refused": True,
+                "modbus_exception_code": code,
+                "raw_bytes_hex": latest.get("raw_bytes_hex"),
+                "device_refused_cooldown_s": latest.get(
+                    "device_refused_cooldown_s", DEVICE_REFUSED_COOLDOWN_S),
+                "device_refused_until": latest.get("device_refused_until"),
+                "device_refused_remaining_s": remaining_s,
+                "limitation": latest.get(
+                    "limitation") or f"{spec.name}_device_refused",
+            })
         if internal.get("selector_check") is not None:
             block["selector_check"] = copy.deepcopy(
                 internal["selector_check"])
@@ -2159,6 +2259,9 @@ class LocalAcquisitionOwner:
             cycle_completed_at=self._cycle_completed_at,
             generated_at=self._cycle_completed_at or now_dt,
             communication_outcome=self._communication_outcome,
+            cycle_outcome=self._cycle_outcome,
+            limitations=tuple(self._limitations),
+            degraded_blocks=tuple(self._degraded_blocks),
             overrun=bool(self._overrun),
             last_cycle_duration_s=self._last_cycle_duration_s,
             last_cycle_est_s=self._last_cycle_est_s,
@@ -2211,6 +2314,9 @@ class LocalAcquisitionOwner:
             "cycle_started_at": state.cycle_started_at,
             "cycle_completed_at": state.cycle_completed_at,
             "communication_outcome": state.communication_outcome,
+            "cycle_outcome": state.cycle_outcome,
+            "limitations": list(state.limitations),
+            "degraded_blocks": list(state.degraded_blocks),
             "overrun": state.overrun,
             "paused_for_ownership": paused,
             "ownership": ownership,
@@ -2435,6 +2541,9 @@ class LocalAcquisitionOwner:
             self._fail_pending("ownership_paused",
                                "Local acquisition yielded to another ownership lease")
             self._communication_outcome = "paused_for_ownership"
+            self._cycle_outcome = "paused_for_ownership"
+            self._degraded_blocks, self._limitations = \
+                self._device_refused_status()
             self._overrun = False
             self._last_cycle_duration_s = round(self.clock() - now_mono, 3)
             self._cycle_completed_at = _iso(_utc(self.wall_clock))
@@ -2461,6 +2570,9 @@ class LocalAcquisitionOwner:
                 if not self._cycle_allows_local_acquisition():
                     yielded = True
                     break
+                if self.clock() < self._device_refused_until_mono.get(
+                        spec.name, float("-inf")):
+                    continue
                 if spec.name in LOAD_REGISTER_NAMES:
                     gate = self._evaluate_block_gate(spec, self.clock())
                     if gate["gated"] and not gate["allowed"]:
@@ -2472,7 +2584,8 @@ class LocalAcquisitionOwner:
                 estimated_total += self._timing.estimate(spec, self.clock())
                 result = self._read_spec(spec, sequence, self.clock())
                 reads += 1
-                if result.outcome != "success":
+                if result.outcome != "success" and \
+                        not self._is_device_refused_result(result):
                     errors += 1
                 if result.error_category == "connection_lost":
                     connection_lost = True
@@ -2584,10 +2697,18 @@ class LocalAcquisitionOwner:
                 for spec in ((STATE_SPEC, DC_BUS_SPEC) + OPTIONAL_MASK_SPECS +
                              control_specs):
                     last = self._last_attempt_mono.get(spec.name)
-                    interval = self._interval_for(spec)
-                    due_at = (last + interval) if last is not None else 0.0
+                    refused_until = self._device_refused_until_mono.get(
+                        spec.name)
+                    if refused_until is not None:
+                        # Explicit device refusal: skip FC03 on every cycle
+                        # until the bounded cooldown expires.
+                        due_at = refused_until
+                    else:
+                        interval = self._interval_for(spec)
+                        due_at = (last + interval) if last is not None else 0.0
                     if spec.name in MASK_NAMES and \
-                            spec.name in self._mask_invalidated:
+                            spec.name in self._mask_invalidated and \
+                            refused_until is None:
                         # Reacquire masks before trusting capability support
                         # again after communication recovery.
                         due_at = -1.0
@@ -2692,7 +2813,8 @@ class LocalAcquisitionOwner:
                 result = self._read_spec(spec, sequence, self.clock())
                 reads += 1
                 control_reads += 1
-                if result.outcome != "success":
+                if result.outcome != "success" and \
+                        not self._is_device_refused_result(result):
                     errors += 1
                 if result.error_category == "connection_lost":
                     connection_lost = True
@@ -2750,13 +2872,30 @@ class LocalAcquisitionOwner:
             self._fail_pending("ownership_paused",
                                "Local acquisition yielded to another ownership lease")
             self._communication_outcome = "paused_for_ownership"
+            self._cycle_outcome = "paused_for_ownership"
+            self._degraded_blocks, self._limitations = \
+                self._device_refused_status()
             self._maybe_persist()
             return self._publish_snapshot_locked()
-        self._communication_outcome = (
-            "success" if reads > 0 and errors == 0
-            else "partial_failure" if reads > 0 else "no_reads")
+        self._degraded_blocks, self._limitations = \
+            self._device_refused_status()
+        if errors > 0:
+            self._communication_outcome = (
+                "partial_failure" if reads > 0 else "no_reads")
+            self._cycle_outcome = "communication_failure"
+        elif reads == 0:
+            self._communication_outcome = "no_reads"
+            self._cycle_outcome = "communication_failure"
+        elif self._degraded_blocks:
+            self._communication_outcome = "degraded"
+            self._cycle_outcome = "degraded"
+        else:
+            self._communication_outcome = "success"
+            self._cycle_outcome = "complete_success"
         if errors == 0:
             self.successful_cycles += 1
+            if self._cycle_outcome == "degraded":
+                self.degraded_cycles += 1
         else:
             self.failed_cycles += 1
         self._maybe_persist()
@@ -4142,10 +4281,14 @@ class LocalAcquisitionOwner:
             "cycle_count": self.cycle_count,
             "successful_cycles": self.successful_cycles,
             "failed_cycles": self.failed_cycles,
+            "degraded_cycles": self.degraded_cycles,
             "on_demand_count": self.on_demand_count,
             "cycle_started_at": self._cycle_started_at,
             "cycle_completed_at": self._cycle_completed_at,
             "communication_outcome": self._communication_outcome,
+            "cycle_outcome": self._cycle_outcome,
+            "limitations": list(self._limitations),
+            "degraded_blocks": list(self._degraded_blocks),
             "paused_for_ownership": self._paused_for_ownership,
             "last_cycle_duration_s": self._last_cycle_duration_s,
             "config_digest": self.config.config_digest,
@@ -4280,6 +4423,9 @@ class LocalAcquisitionOwner:
             "sequence": snap["sequence"],
             "generated_at": snap["generated_at"],
             "communication_outcome": snap["communication_outcome"],
+            "cycle_outcome": snap.get("cycle_outcome"),
+            "limitations": list(snap.get("limitations") or []),
+            "degraded_blocks": list(snap.get("degraded_blocks") or []),
             "paused_for_ownership": snap["paused_for_ownership"],
             "ownership": snap["ownership"],
             "read_only": True,
@@ -4289,6 +4435,7 @@ class LocalAcquisitionOwner:
             "cycle_count": self.cycle_count,
             "successful_cycles": self.successful_cycles,
             "failed_cycles": self.failed_cycles,
+            "degraded_cycles": self.degraded_cycles,
             "on_demand_count": self.on_demand_count,
             "last_cycle_duration_s": self._last_cycle_duration_s,
             "last_cycle_estimated_s": self._last_cycle_est_s,

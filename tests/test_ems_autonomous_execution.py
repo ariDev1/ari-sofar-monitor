@@ -2762,6 +2762,35 @@ def test_persistent_transient_readback_failure_keeps_fail_safe(
         controller.close()
 
 
+def test_start_preflight_still_blocks_device_refused_bms_mask(tmp_path):
+    controller, gateway, _ownership, _ = _operating_mode_controller(
+        tmp_path / "device-refused-bms")
+    try:
+        original_read = gateway.read
+
+        def read(address, count):
+            if address == 0x9000:
+                return ReadOutcome(
+                    False, None, "device_refused",
+                    "bms_system_mask_device_refused_0x03",
+                    exception_code=3,
+                    retryable_communication_error=False)
+            return original_read(address, count)
+
+        gateway.read = read
+        started = controller.start_ems()
+        assert started["request_status"] == "failure"
+        assert started["error_category"] == "preflight_blocked"
+        assert any("bms_system_mask" in blocker
+                   for blocker in started["blockers"])
+        assert gateway.write_attempts == []
+        status = controller.execution_status()
+        assert status["state"] == STATE_FAULT
+        assert status["ownership"]["held"] is False
+    finally:
+        controller.close()
+
+
 def test_nontransient_read_refusal_is_not_retried(tmp_path, monkeypatch):
     monkeypatch.setattr(execution_module.time, "sleep",
                         lambda _seconds: None)

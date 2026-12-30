@@ -501,8 +501,16 @@ class MonitorRuntime:
             return
         block_list = list(blocks or ())
         success_blocks = [b for b in block_list if getattr(b, "outcome", None) == "success"]
-        failure_blocks = [b for b in block_list
-                          if getattr(b, "outcome", None) != "success"]
+        device_refused_blocks = [
+            b for b in block_list if (
+                getattr(b, "outcome", None) == "device_refused" or
+                (getattr(b, "outcome", None) != "success" and
+                 getattr(b, "error_category", None) == "device_refused"))]
+        device_refused_ids = {id(block) for block in device_refused_blocks}
+        failure_blocks = [
+            b for b in block_list
+            if getattr(b, "outcome", None) != "success" and
+            id(b) not in device_refused_ids]
         now = time.monotonic()
         source = self._transport_source(device)
         transport = getattr(device, "transport", None)
@@ -510,6 +518,49 @@ class MonitorRuntime:
             state = dict(self._system_log_comm_state.get(device.id) or {
                 "status": "unknown", "failure_count": 0,
                 "last_error": None, "last_success_monotonic": None})
+        if device_refused_blocks and not failure_blocks:
+            limitations = []
+            for block in device_refused_blocks:
+                name = str(getattr(block, "block_name", None) or
+                           getattr(block, "name", None) or "block")
+                error_text = str(getattr(block, "error", None) or "")
+                limitation = next(
+                    (part for part in error_text.replace(":", " ").split()
+                     if "_device_refused" in part), None)
+                limitations.append(
+                    limitation or f"{name}_device_refused")
+            limitations = sorted(set(limitations))
+            was_status = state.get("status", "unknown")
+            with self._system_log_state_lock:
+                self._system_log_comm_state[device.id] = {
+                    "status": "degraded",
+                    "failure_count": int(state.get("failure_count", 0)),
+                    "last_error": ", ".join(limitations),
+                    "last_success_monotonic": now,
+                    "last_degraded_monotonic": now,
+                }
+            if was_status != "degraded":
+                self.record_system_event(
+                    event_type="acquisition_device_refused_degraded",
+                    message=(f"Acquisition degraded for {device.name}: "
+                             f"device-refused block(s) {', '.join(limitations)}"),
+                    category="acquisition", severity="WARNING",
+                    source="Acquisition", provenance="application",
+                    device_id=device.id,
+                    verification_status="observed_degraded",
+                    evidence_reference=f"cycle:{cycle}",
+                    aggregation_key=f"device_refused:{device.id}",
+                    metadata={
+                        "transport": transport,
+                        "limitations": limitations,
+                        "block_names": [
+                            getattr(block, "name", None)
+                            for block in device_refused_blocks],
+                        "cycle_id": cycle,
+                        "overrun": bool(overrun),
+                    })
+            self._record_report_errors(device, errors)
+            return
         if failure_blocks:
             block = failure_blocks[0]
             category_name = str(getattr(block, "error_category", None) or "")

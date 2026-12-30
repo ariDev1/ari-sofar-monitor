@@ -19,6 +19,8 @@ class BlockResult:
     decoding_error: str | None = None
     storage_error: str | None = None
     error_category: str | None = None
+    exception_code: int | None = None
+    raw_bytes_hex: str | None = None
 
 
 @dataclass(frozen=True)

@@ -227,6 +227,12 @@ class SharedSnapshotTransport(RegisterTransport):
                         raise SharedSnapshotTransportError(
                             "shared snapshot block is stale or not acquired yet",
                             category="snapshot_stale")
+                    if outcome == "device_refused":
+                        raise SharedSnapshotTransportError(
+                            str(block.get("limitation") or
+                                block.get("error") or
+                                "device refused block with Modbus exception 0x03"),
+                            category="device_refused")
                     raise SharedSnapshotTransportError(
                         str(block.get("error") or f"shared block outcome {outcome}"),
                         category=block.get("error_category") or "snapshot_block_failed")

@@ -250,6 +250,7 @@ class ShadowController:
             "outcome": "success" if outcome.ok else (outcome.category or "read_failed"),
             "category": outcome.category,
             "message": outcome.message,
+            "exception_code": outcome.exception_code,
             "observed_at": attempt_at,
             "observed_mono": attempt_mono,
             **self._outcome_metadata(outcome),
@@ -317,10 +318,12 @@ class ShadowController:
     def _record_block_failure(self, name: str, outcome: str, *,
                               category: str | None = None,
                               message: str | None = None,
+                              exception_code: int | None = None,
                               observed_at: str, observed_mono: float) -> None:
         rec = self._blocks.setdefault(name, {})
         rec["last_attempt"] = {
             "outcome": outcome, "category": category, "message": message,
+            "exception_code": exception_code,
             "observed_at": observed_at, "observed_mono": observed_mono,
         }
 
@@ -334,10 +337,16 @@ class ShadowController:
         if spec.mask_name is not None:
             mask_success, mask_problem = self._usable_mask(spec.mask_name, now_mono)
             if mask_success is None:
+                mask_attempt = (self._masks.get(spec.mask_name) or {}).get(
+                    "last_attempt") or {}
+                mask_exception_code = (
+                    mask_attempt.get("exception_code")
+                    if mask_problem == "device_refused" else None)
                 self._record_block_failure(
                     spec.name, mask_problem or "mask_unavailable",
                     category=mask_problem or "mask_unavailable",
                     message="Capability mask unavailable or invalid; block not requested",
+                    exception_code=mask_exception_code,
                     observed_at=now_dt, observed_mono=now_mono)
                 errors.append({
                     "block": spec.name, "category": mask_problem or "mask_unavailable",
@@ -409,6 +418,7 @@ class ShadowController:
             category = outcome.category or "read_failed"
             self._record_block_failure(
                 spec.name, category, category=category, message=outcome.message,
+                exception_code=outcome.exception_code,
                 observed_at=now_dt, observed_mono=now_mono)
             comm_error = outcome.retryable_communication_error
             errors.append({"block": spec.name, "category": category,
@@ -496,13 +506,16 @@ class ShadowController:
                     })
             else:
                 if previous_failures > 0:
-                    self.communication_state = "recovered"
-                    self.last_comm_recovery_at = now_dt
                     self.last_success_at = now_dt
-                    self._emit("communication_recovered", "info", {
-                        "previous_failures": previous_failures,
-                        "last_failure_at": self.last_comm_failure_at,
-                    })
+                    if read_error:
+                        self.communication_state = "degraded"
+                    else:
+                        self.communication_state = "recovered"
+                        self.last_comm_recovery_at = now_dt
+                        self._emit("communication_recovered", "info", {
+                            "previous_failures": previous_failures,
+                            "last_failure_at": self.last_comm_failure_at,
+                        })
                 elif read_error:
                     self.communication_state = "degraded"
                 else:
@@ -621,6 +634,7 @@ class ShadowController:
             "max_age_s": max_age,
             "error_category": attempt.get("category"),
             "error_message": attempt.get("message"),
+            "exception_code": attempt.get("exception_code"),
             "attempted_at": attempt.get("observed_at"),
             "supported_words": (success.get("supported_words")
                                 if success else None),
@@ -687,6 +701,7 @@ class ShadowController:
             "fresh": bool(age is not None and age <= max_age),
             "error_category": attempt.get("category"),
             "error_message": attempt.get("message"),
+            "exception_code": attempt.get("exception_code"),
             "source": success.get("source") if success else attempt.get("source"),
             "snapshot_sequence": (success.get("snapshot_sequence")
                                   if success else attempt.get("snapshot_sequence")),
@@ -967,8 +982,20 @@ class ShadowController:
                 if BLOCK_SPECS[name].required_for_configuration:
                     blockers.append(f"{name}_unsupported_by_mask")
                 continue
+            if state["outcome"] == "device_refused":
+                code = state.get("exception_code")
+                suffix = (f"_0x{code:02x}"
+                          if isinstance(code, int) and
+                          not isinstance(code, bool) else "")
+                limitations.append(f"{name}_device_refused{suffix}")
             blockers.append(f"{name}_{state['outcome']}")
         for name, state in mask_states.items():
+            if state["outcome"] == "device_refused":
+                code = state.get("exception_code")
+                suffix = (f"_0x{code:02x}"
+                          if isinstance(code, int) and
+                          not isinstance(code, bool) else "")
+                limitations.append(f"{name}_device_refused{suffix}")
             if state["outcome"] != "success":
                 blockers.append(f"{name}_{state['outcome']}")
             elif not state["fresh"]:

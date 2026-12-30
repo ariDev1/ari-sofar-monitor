@@ -477,12 +477,24 @@ class SnapshotReadClient:
                     return self._read_supported_partial(
                         block, address, count)
                 outcome = block.get("outcome") or "not_acquired"
+                if outcome == "device_refused":
+                    return ReadOutcome(
+                        False, None, "device_refused",
+                        block.get("limitation") or block.get("error") or
+                        "device refused block with Modbus exception 0x03",
+                        exception_code=block.get("modbus_exception_code"),
+                        retryable_communication_error=False,
+                        source="local_acquisition_snapshot",
+                        snapshot_sequence=block.get("observed_sequence"),
+                        snapshot_generation=snapshot_generation,
+                        provenance=block.get("provenance"))
                 category = ("snapshot_stale" if outcome == "stale"
                             else block.get("error_category")
                             or "snapshot_block_failed")
                 return ReadOutcome(
                     False, None, category,
                     block.get("error") or f"snapshot block outcome {outcome}",
+                    exception_code=block.get("modbus_exception_code"),
                     retryable_communication_error=(
                         category in ("snapshot_stale", "snapshot_unavailable")
                         or outcome == "communication_error"),

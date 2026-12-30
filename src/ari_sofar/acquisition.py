@@ -260,11 +260,19 @@ def _read_block(device, transport, name, address, count, *,
                 category = classify_transport_exception(exc)
                 observation_at = _now()
                 latency = (time.monotonic() - monotonic_start) * 1000
+                exception_code = getattr(exc, "exception_code", None)
+                raw_hex = getattr(exc, "raw_hex", None)
                 return BlockResult(
                     name, address, count, request_at, observation_at, latency,
                     None, "communication_error",
                     transport_error_detail(exc),
-                    error_category=category)
+                    error_category=category,
+                    exception_code=(exception_code
+                                    if isinstance(exception_code, int) and
+                                    not isinstance(exception_code, bool)
+                                    else None),
+                    raw_bytes_hex=(raw_hex if isinstance(raw_hex, str)
+                                   else None))
             else:
                 response_at = _now()
                 latency = (time.monotonic() - monotonic_start) * 1000

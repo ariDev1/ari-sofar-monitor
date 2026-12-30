@@ -38,6 +38,7 @@ from ari_sofar.local_acquisition.plan import (
     ALL_SPECS, ESSENTIAL_SPECS, MASK_NAMES, PHASE3A_MEASURED_LATENCY_S,
 )
 from ari_sofar.storage import Store
+from ari_sofar.transport.errors import TransportModbusExceptionError
 from ari_sofar.transport.factory import build_transport, supported_transport_ids
 from ari_sofar.transport.shared_snapshot import (
     SharedSnapshotTransport, SharedSnapshotTransportError,
@@ -202,6 +203,25 @@ def _owner(tmp_path, transport=None, clock=None, **overrides):
     clock = clock or FakeClock()
     return LocalAcquisitionOwner(config, transport=transport or FakeReadTransport(),
                                  clock=clock.monotonic, wall_clock=clock.wall), clock
+
+
+class _DeviceRefusedTransport(FakeReadTransport):
+    """Refuse one exact register range with Modbus exception 0x03."""
+
+    def __init__(self, address: int = 0x9000, quantity: int = 4):
+        super().__init__()
+        self.refused_range = (address, quantity)
+        self.refuse = True
+
+    def read_holding_registers(self, address, quantity):
+        if self.refuse and (address, quantity) == self.refused_range:
+            self.calls.append((address, quantity))
+            exc = TransportModbusExceptionError(
+                "Modbus exception response for FC03: code 0x03 "
+                "(illegal data value)", exception_code=3)
+            exc.raw_hex = "01 83 03 01 31"
+            raise exc
+        return super().read_holding_registers(address, quantity)
 
 
 def _write_controller_config(tmp_path: Path, *, snapshot_port: int,
@@ -572,6 +592,116 @@ def test_local_owner_snapshot_contract_provenance_and_no_write(tmp_path):
                for address, quantity in new_calls)  # essential 1s
     owner.close()
     assert transport.disconnected is True
+
+
+def test_device_refused_block_degrades_with_cooldown_and_blocks_bms(
+        tmp_path):
+    clock = FakeClock()
+    transport = _DeviceRefusedTransport()
+    owner, _ = _owner(
+        tmp_path, transport, clock, mask_refresh_s=300.0,
+        mode_interval_s=5.0)
+    try:
+        first = owner.run_cycle()
+        mask = first["blocks"]["bms_system_mask"]
+        assert mask["outcome"] == "device_refused"
+        assert mask["fresh"] is False
+        assert mask["raw_words"] is None
+        assert mask["error_category"] == "modbus_exception"
+        assert mask["modbus_exception_code"] == 3
+        assert mask["raw_bytes_hex"] == "01 83 03 01 31"
+        assert mask["device_refused"] is True
+        assert mask["limitation"] == "bms_system_mask_device_refused_0x03"
+        assert mask["device_refused_cooldown_s"] == 60.0
+        assert first["cycle_outcome"] == "degraded"
+        assert first["communication_outcome"] == "degraded"
+        assert first["limitations"] == [
+            "bms_system_mask_device_refused_0x03"]
+        assert first["degraded_blocks"] == ["bms_system_mask"]
+        assert first["blocks"]["ac"]["outcome"] == "success"
+        assert first["blocks"]["battery"]["outcome"] == "success"
+        for name in ("bms_realtime", "bms_alarms", "bms_version"):
+            assert first["blocks"][name]["outcome"] == "capability_unknown"
+        assert owner.status()["cycle_outcome"] == "degraded"
+        assert owner.status()["degraded_cycles"] == 1
+        assert owner.failed_cycles == 0
+        refused_refusals_after_first = transport.calls.count((0x9000, 4))
+
+        calls_before = len(transport.calls)
+        clock.advance(1.0)
+        second = owner.run_cycle()
+        assert transport.calls[calls_before:].count((0x9000, 4)) == 0
+        assert transport.calls.count((0x9000, 4)) == \
+            refused_refusals_after_first
+        assert second["cycle_outcome"] == "degraded"
+        assert second["blocks"]["bms_system_mask"]["outcome"] == \
+            "device_refused"
+        assert second["blocks"]["bms_system_mask"][
+            "device_refused_remaining_s"] > 0
+        assert second["blocks"]["ac"]["outcome"] == "success"
+        assert owner.failed_cycles == 0
+
+        # Controller consumes the stable device-refused snapshot as degraded,
+        # not communication lost, and exposes the limitation/blocker.
+        controller_dir = tmp_path / "controller"
+        controller_dir.mkdir()
+        controller_config = load_controller_config(
+            _write_controller_config(
+                controller_dir, snapshot_port=18082))
+        adapter = SnapshotReadClient(
+            controller_config.snapshot, client=_OwnerSnapshotClient(owner),
+            clock=clock.monotonic, wall_clock=clock.wall)
+        controller = ShadowController(
+            controller_config, client=adapter,
+            clock=clock.monotonic, wall_clock=clock.wall)
+        try:
+            report = controller.run_cycle()
+            assert report["communication"]["state"] == "degraded"
+            assert "bms_system_mask_device_refused_0x03" in \
+                report["limitations"]
+            assert "bms_system_mask_device_refused" in report["blockers"]
+            assert report["overall_status"] == "cannot_verify"
+            second_report = controller.run_cycle()
+            controller_events = [
+                event["event"] for event in controller.events(
+                    limit=100)["events"]]
+            assert second_report["communication"]["state"] == "degraded"
+            assert "communication_lost" not in controller_events
+            assert "communication_recovered" not in controller_events
+        finally:
+            controller.close()
+
+        # Cooldown expiry re-probes the refused interval exactly once per
+        # cycle; recovery clears the degraded limitation.
+        transport.refuse = False
+        clock.advance(60.0)
+        calls_before_retry = len(transport.calls)
+        third = owner.run_cycle()
+        assert transport.calls[calls_before_retry:].count((0x9000, 4)) == 1
+        assert third["blocks"]["bms_system_mask"]["outcome"] == "success"
+        assert third["cycle_outcome"] == "complete_success"
+        assert third["limitations"] == []
+        assert third["degraded_blocks"] == []
+    finally:
+        owner.close()
+
+
+def test_transient_timeout_remains_communication_failure(tmp_path):
+    clock = FakeClock()
+    transport = FakeReadTransport(fail=True)
+    owner, _ = _owner(tmp_path, transport, clock)
+    try:
+        snapshot = owner.run_cycle()
+        assert snapshot["cycle_outcome"] == "communication_failure"
+        assert snapshot["communication_outcome"] in (
+            "partial_failure", "no_reads")
+        assert snapshot["limitations"] == []
+        assert snapshot["blocks"]["ac"]["outcome"] == "communication_error"
+        assert snapshot["blocks"]["ac"]["error_category"] == "timeout"
+        assert owner.failed_cycles == 1
+        assert owner.degraded_cycles == 0
+    finally:
+        owner.close()
 
 
 def test_local_owner_stale_and_failed_blocks_never_substitute(tmp_path):
