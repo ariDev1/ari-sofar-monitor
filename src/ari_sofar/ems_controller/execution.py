@@ -5,8 +5,9 @@ Safety boundary:
   autonomous authorization file whose commissioning gates explicitly resolve
   the outstanding BMS/watchdog/restart/failure-mode questions;
 * only Fixed Passive mode 3, the six-word 0x1187/6 block, and the optional
-  authorized 0x1023/2 feed-in limitation block are writeable via exact
-  gateway rules; timeout/action 0x1184/2 is never written;
+  authorized 0x1023/2 feed-in limitation and five-word 0x1105/5 remote power
+  blocks are writeable via exact gateway rules; timeout/action 0x1184/2 is
+  never written;
 * writes are change-only, fresh-readback verified after every command, never
   automatically retried after an uncertain outcome, and bounded by a per-boot
   budget/cooldown;
@@ -25,6 +26,7 @@ import hashlib
 import hmac
 import http.client
 import json
+import math
 import os
 from pathlib import Path
 import socket
@@ -457,6 +459,72 @@ def _owner_only_file(path: Path) -> Path:
     return resolved
 
 
+_REMOTE_POWER_BLOCK_REVIEWED_BOUNDS = {
+    "active_export_limit_w": (0, 1000),
+    "active_import_limit_w": (0, 1000),
+    "reactive_power_setting": (-100, 100),
+    "power_factor_setting": (-100, 100),
+}
+_REMOTE_POWER_BLOCK_OPTIONAL_BOUNDS = {
+    "power_control_flags": (0, 7),
+}
+_REMOTE_POWER_BLOCK_MIN_PF_MAGNITUDE = 80
+
+
+def _signed_i16_value(word: int) -> int:
+    return word - 0x10000 if word >= 0x8000 else word
+
+
+def _normalize_remote_power_block_scope(
+        scope: Mapping[str, Any], *, label: str) -> dict[str, Any]:
+    bounds = scope.get("bounds")
+    if (scope.get("register_address") != 0x1105 or
+            scope.get("width") != 5 or
+            scope.get("function_code") != 16 or
+            not isinstance(bounds, Mapping)):
+        raise AutonomousAuthorizationError(
+            f"{label} remote_power_block scope must be exact 0x1105/5 FC16 "
+            "with explicit bounds",
+            category="authorization_scope_mismatch")
+    required = set(_REMOTE_POWER_BLOCK_REVIEWED_BOUNDS)
+    allowed = required | set(_REMOTE_POWER_BLOCK_OPTIONAL_BOUNDS)
+    if not required <= set(bounds) or not set(bounds) <= allowed:
+        raise AutonomousAuthorizationError(
+            f"{label} remote_power_block scope bounds must define exactly "
+            + ", ".join(sorted(required)),
+            category="authorization_scope_mismatch")
+    normalized_bounds: dict[str, list[int]] = {}
+    for key, (review_low, review_high) in {
+            **_REMOTE_POWER_BLOCK_REVIEWED_BOUNDS,
+            **_REMOTE_POWER_BLOCK_OPTIONAL_BOUNDS}.items():
+        if key not in bounds:
+            continue
+        pair = bounds.get(key)
+        if not isinstance(pair, (list, tuple)) or len(pair) != 2:
+            raise AutonomousAuthorizationError(
+                f"{label} remote_power_block bound {key} must be [min,max]",
+                category="authorization_scope_mismatch")
+        low, high = pair
+        if isinstance(low, bool) or isinstance(high, bool) or \
+                not isinstance(low, int) or not isinstance(high, int):
+            raise AutonomousAuthorizationError(
+                f"{label} remote_power_block bound {key} must be integers",
+                category="authorization_scope_mismatch")
+        if low < review_low or high > review_high or low > high:
+            raise AutonomousAuthorizationError(
+                f"{label} remote_power_block bound {key} outside reviewed "
+                "envelope",
+                category="authorization_scope_mismatch")
+        normalized_bounds[key] = [low, high]
+    return {
+        "kind": "remote_power_block",
+        "register_address": 0x1105,
+        "width": 5,
+        "function_code": 16,
+        "bounds": normalized_bounds,
+    }
+
+
 def load_autonomous_authorization(config: EmsControllerConfig, *,
                                   now: datetime | None = None
                                   ) -> dict[str, Any]:
@@ -541,10 +609,11 @@ def load_autonomous_authorization(config: EmsControllerConfig, *,
             "restoration_allowed_modes must be a non-empty subset of [0, 3]",
             category="authorization_invalid")
     scopes = data.get("scopes")
-    if not isinstance(scopes, list) or len(scopes) not in (2, 3):
+    if not isinstance(scopes, list) or len(scopes) not in (2, 3, 4):
         raise AutonomousAuthorizationError(
-            "autonomous authorization must define two or three scopes "
-            "(operating_mode, passive_schedule, optional feed_in_limit)",
+            "autonomous authorization must define two to four scopes "
+            "(operating_mode, passive_schedule, optional feed_in_limit, "
+            "optional remote_power_block)",
             category="authorization_invalid")
     normalized_scopes: list[dict[str, Any]] = []
     seen_scope_kinds: set[str] = set()
@@ -659,6 +728,9 @@ def load_autonomous_authorization(config: EmsControllerConfig, *,
                 "width": 2, "function_code": 16,
                 "bounds": normalized_bounds,
             })
+        elif kind == "remote_power_block":
+            normalized_scopes.append(
+                _normalize_remote_power_block_scope(scope, label="autonomous"))
         else:
             raise AutonomousAuthorizationError(
                 f"unsupported autonomous command scope: {kind!r}",
@@ -846,10 +918,11 @@ def load_supervised_commissioning_authorization(
             "restoration_allowed_modes must be a non-empty subset of [0, 3]",
             category="authorization_invalid")
     scopes = data.get("scopes")
-    if not isinstance(scopes, list) or len(scopes) not in (2, 3):
+    if not isinstance(scopes, list) or len(scopes) not in (2, 3, 4):
         raise AutonomousAuthorizationError(
-            "supervised authorization must define two or three scopes "
-            "(operating_mode, passive_schedule, optional feed_in_limit)",
+            "supervised authorization must define two to four scopes "
+            "(operating_mode, passive_schedule, optional feed_in_limit, "
+            "optional remote_power_block)",
             category="authorization_invalid")
     normalized_scopes: list[dict[str, Any]] = []
     seen_scope_kinds: set[str] = set()
@@ -959,6 +1032,9 @@ def load_supervised_commissioning_authorization(
                 "width": 2, "function_code": 16,
                 "bounds": normalized_bounds,
             })
+        elif kind == "remote_power_block":
+            normalized_scopes.append(
+                _normalize_remote_power_block_scope(scope, label="supervised"))
         else:
             raise AutonomousAuthorizationError(
                 f"unsupported supervised command scope: {kind!r}",
@@ -1095,16 +1171,76 @@ def _scope_words_valid(scope: Mapping[str, Any], words: list[int]) -> bool:
             return False
         return (mode_low <= mode_raw <= mode_high and
                 power_low <= power_w <= power_high)
+    if scope["kind"] == "remote_power_block":
+        if scope.get("width") != 5 or len(words) != 5:
+            return False
+        flags, export_raw, import_raw, q_word, pf_word = words
+        q_value = _signed_i16_value(q_word)
+        pf_value = _signed_i16_value(pf_word)
+        bounds = scope.get("bounds") or {}
+        required = set(_REMOTE_POWER_BLOCK_REVIEWED_BOUNDS)
+        allowed = required | set(_REMOTE_POWER_BLOCK_OPTIONAL_BOUNDS)
+        if not isinstance(bounds, Mapping) or not required <= set(bounds) \
+                or not set(bounds) <= allowed:
+            return False
+        parsed_bounds: dict[str, tuple[int, int]] = {}
+        for key, pair in bounds.items():
+            if not isinstance(pair, (list, tuple)) or len(pair) != 2:
+                return False
+            low, high = pair
+            if isinstance(low, bool) or isinstance(high, bool) or \
+                    not isinstance(low, int) or not isinstance(high, int):
+                return False
+            parsed_bounds[key] = (low, high)
+        if not (0 <= export_raw <= 1000 and
+                parsed_bounds["active_export_limit_w"][0] <= export_raw <=
+                parsed_bounds["active_export_limit_w"][1]):
+            return False
+        if not (0 <= import_raw <= 1000 and
+                parsed_bounds["active_import_limit_w"][0] <= import_raw <=
+                parsed_bounds["active_import_limit_w"][1]):
+            return False
+        if not (-100 <= q_value <= 100 and
+                parsed_bounds["reactive_power_setting"][0] <= q_value <=
+                parsed_bounds["reactive_power_setting"][1]):
+            return False
+        if not (-100 <= pf_value <= 100 and
+                parsed_bounds["power_factor_setting"][0] <= pf_value <=
+                parsed_bounds["power_factor_setting"][1]):
+            return False
+        if "power_control_flags" in parsed_bounds and not (
+                parsed_bounds["power_control_flags"][0] <= flags <=
+                parsed_bounds["power_control_flags"][1]):
+            return False
+        if flags & ~0x0007:
+            return False
+        pf_mode = bool(flags & 0x0004)
+        reactive_enabled = bool(flags & 0x0002)
+        q_mode = reactive_enabled and not pf_mode
+        if pf_mode and not reactive_enabled:
+            return False
+        if pf_mode:
+            if q_value != 0:
+                return False
+        elif q_mode:
+            if pf_value != 100:
+                return False
+        else:
+            if q_value != 0 or pf_value != 100:
+                return False
+        if abs(pf_value) < _REMOTE_POWER_BLOCK_MIN_PF_MAGNITUDE:
+            return False
+        return True
     return False
 
 
 class AutonomousGatewayWriteClient:
     """Narrow exact-scope HTTP writer for the local ARI gateway.
 
-    Only the mode 3 FC16, six-word Passive schedule FC16, and optional
-    two-word feed-in limit FC16 command rules can be represented.  One request
-    is attempted per call; there is no retry and no generic endpoint or serial
-    access.
+    Only the mode 3 FC16, six-word Passive schedule FC16, optional two-word
+    feed-in limit FC16, and optional five-word remote power block FC16 command
+    rules can be represented.  One request is attempted per call; there is no
+    retry and no generic endpoint or serial access.
     """
 
     def __init__(self, config: EmsControllerConfig, authorization: Mapping[str, Any],
@@ -1232,6 +1368,8 @@ class AutonomousGatewayWriteClient:
             scope = self.scopes.get("passive_schedule")
         elif register_address == 0x1023 and len(words) == 2:
             scope = self.scopes.get("feed_in_limit")
+        elif register_address == 0x1105 and len(words) == 5:
+            scope = self.scopes.get("remote_power_block")
         else:
             return {
                 "request_status": "failure", "error_category": "scope_not_allowed",
@@ -1910,6 +2048,9 @@ class AutonomousExecutionManager:
             "feed_in_limit_restoration": None,
             "feed_in_limit_restoration_required": False,
             "feed_in_limit_restoration_verified": False,
+            "power_factor_restoration": None,
+            "power_factor_restoration_required": False,
+            "power_factor_restoration_verified": False,
             "unresolved_write": None,
             "inflight_write": None,
             "last_verified_actual": None,
@@ -2627,6 +2768,14 @@ class AutonomousExecutionManager:
         if callable(reset_connection):
             reset_connection()
         return self._read_single(0x1023, 2, read_client=direct_client)
+
+    def _read_power_factor_block_direct(self) -> Any:
+        """Fresh direct-gateway FC03 read of 0x1105/5; never snapshot fallback."""
+        direct_client = self._default_transaction_read_client()
+        reset_connection = getattr(direct_client, "reset_connection", None)
+        if callable(reset_connection):
+            reset_connection()
+        return self._read_single(0x1105, 5, read_client=direct_client)
 
     @staticmethod
     def _timestamp_failure_blocker(outcome: Any, name: str) -> str | None:
@@ -6760,6 +6909,550 @@ class AutonomousExecutionManager:
                     f"{type(exc).__name__}: {exc}"[:300],
                     ["feed_in_limit_restoration_exception"])
 
+    @staticmethod
+    def _power_factor_target(payload: Any) -> tuple[dict[str, Any], int]:
+        if not isinstance(payload, Mapping):
+            raise ValueError("power factor payload must be an object")
+        unknown = sorted(set(payload) - {
+            "power_factor", "power_factor_pu", "reactive_mode"})
+        if unknown:
+            raise ValueError(
+                "Unsupported power factor field(s): " + ", ".join(unknown))
+        if "power_factor" in payload and "power_factor_pu" in payload:
+            raise ValueError(
+                "Specify only one of power_factor or power_factor_pu")
+        value = (payload.get("power_factor")
+                 if "power_factor" in payload
+                 else payload.get("power_factor_pu"))
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError("power_factor must be numeric p.u.")
+        power_factor = float(value)
+        if not math.isfinite(power_factor):
+            raise ValueError("power_factor must be finite")
+        reactive_mode = payload.get("reactive_mode", "pf")
+        if reactive_mode is not None:
+            if not isinstance(reactive_mode, str) or \
+                    reactive_mode.strip().lower() not in (
+                        "pf", "power_factor", "power-factor",
+                        "pf_mode", "pf-mode"):
+                raise ValueError(
+                    "reactive_mode must select PF mode for apply-power-factor")
+        raw = int(round(power_factor * 100.0))
+        if abs(raw) < _REMOTE_POWER_BLOCK_MIN_PF_MAGNITUDE or abs(raw) > 100:
+            raise ValueError(
+                "power_factor must be within 0.80..1.00 p.u. magnitude")
+        desired = {
+            "power_factor": power_factor,
+            "power_factor_raw": raw,
+            "reactive_mode": "pf",
+        }
+        return desired, raw
+
+    @staticmethod
+    def _power_factor_words_valid(raw_words: Any) -> bool:
+        return bool(
+            isinstance(raw_words, (list, tuple)) and len(raw_words) == 5 and
+            all(not isinstance(word, bool) and isinstance(word, int) and
+                0 <= word <= 0xFFFF for word in raw_words))
+
+    def _power_factor_restoration_record(
+            self) -> tuple[dict[str, Any] | None, list[int] | None]:
+        record = self._state.get("power_factor_restoration")
+        if not isinstance(record, Mapping):
+            return None, None
+        if record.get("register_address") not in (None, 0x1105):
+            return None, None
+        if record.get("width") not in (None, 5):
+            return None, None
+        words = record.get("raw_words")
+        if not self._power_factor_words_valid(words):
+            return None, None
+        return dict(record), [int(word) for word in words]
+
+    def _capture_power_factor_restoration(
+            self, pre_write_words: list[int], written_words: list[int]
+    ) -> dict[str, Any]:
+        record = {
+            "register_address": 0x1105,
+            "register_hex": "0x1105",
+            "width": 5,
+            "raw_words": list(pre_write_words),
+            "pre_write_words": list(pre_write_words),
+            "written_words": list(written_words),
+            "captured_at": _utc_iso(self.wall_clock),
+            "source": "fresh_direct_gateway_readback_before_power_factor_write",
+            "no_automatic_retry": True,
+        }
+        self._state["power_factor_restoration"] = record
+        self._state["power_factor_restoration_required"] = True
+        self._state["power_factor_restoration_verified"] = False
+        return record
+
+    def _power_factor_restore_profile(self) -> dict[str, int]:
+        active = self._stored_active_profile()
+        if active is not None:
+            return active
+        return self._current_desired()
+
+    def apply_power_factor(self, payload: Mapping[str, Any] | None = None
+                           ) -> dict[str, Any]:
+        """Apply one guarded 0x1105/5 PF-mode remote power block."""
+        with self._lock:
+            try:
+                desired, raw_pf = self._power_factor_target(
+                    dict(payload or {}) if isinstance(payload, Mapping)
+                    else payload)
+            except (TypeError, ValueError) as exc:
+                return self._blocked_result(
+                    "power_factor_value_not_allowed", str(exc),
+                    ["power_factor_value_not_allowed"])
+            authorization, blocked = self._validate_ready()
+            if blocked is not None:
+                return blocked
+            if self._is_supervised_session():
+                return self._blocked_result(
+                    "supervised_commissioning_only_supports_start",
+                    "Supervised commissioning supports only Start EMS and "
+                    "Stop & Restore; power factor apply requires permanent "
+                    "autonomous regulation",
+                    ["supervised_commissioning_only_supports_start"])
+            scope = self._authorization_scope(authorization, 0x1105)
+            if scope is None or scope.get("kind") != "remote_power_block":
+                return self._blocked_result(
+                    "power_factor_scope_missing",
+                    "Authorization does not include the remote_power_block "
+                    "scope",
+                    ["power_factor_scope_missing"])
+            state = self._state.get("state")
+            if state != STATE_ACTIVE:
+                return self._blocked_result(
+                    "execution_state_invalid",
+                    "Power factor apply requires verified active autonomous "
+                    f"regulation (current state {state!r})",
+                    [f"state_{state}"])
+            if self._state.get("power_factor_restoration_required"):
+                return self._blocked_result(
+                    "power_factor_restoration_required",
+                    "Restore the existing captured remote power block before "
+                    "applying another power factor write",
+                    ["power_factor_restoration_required"])
+            lease_ok, lease_reason = self._ownership_lease_valid_for_active()
+            if not lease_ok:
+                return self._blocked_result(
+                    "ownership_conflict",
+                    "Autonomous ownership lease is not valid for power factor "
+                    f"apply: {lease_reason or 'ownership_not_held'}; no write "
+                    "was sent",
+                    [lease_reason or "ownership_not_held"])
+            try:
+                active = self._required_active_profile()
+            except DesiredConfigError as exc:
+                return self._blocked_result(
+                    "active_profile_unavailable", str(exc),
+                    ["active_profile_unavailable"])
+            snapshot, read_blockers, comm_failure = self._read_fresh_snapshot(
+                read_client=self._readiness_read_client())
+            if comm_failure:
+                self._mark_communication_failure()
+            if not self._profile_matches(snapshot, active):
+                return self._blocked_result(
+                    "external_operator_change_detected",
+                    "Current inverter settings differ from the active applied "
+                    "reference; use Manual Control to reconcile and never "
+                    "overwrite an external change automatically",
+                    ["external_operator_change_detected"])
+            blockers = self._preflight(
+                snapshot, read_blockers, authorization, active)
+            if blockers:
+                self._emit("autonomous_power_factor_blocked", "warning", {
+                    "error_category": "preflight_blocked",
+                    "blockers": list(blockers),
+                    "desired": desired,
+                    "physical_transmission": False,
+                    "no_automatic_retry": True,
+                })
+                return self._blocked_result(
+                    "preflight_blocked",
+                    "Power factor apply blocked by fresh preflight/safety "
+                    "requirements; no write was sent", blockers)
+            pre = self._read_power_factor_block_direct()
+            if not pre.ok or not self._power_factor_words_valid(pre.raw_words):
+                return self._blocked_result(
+                    "power_factor_readback_unavailable",
+                    "Fresh pre-write FC03 readback of 0x1105/5 was not "
+                    "available; no write was sent",
+                    ["power_factor_readback_unavailable"])
+            pre_words = [int(word) for word in pre.raw_words]
+            if not _scope_words_valid(scope, list(pre_words)):
+                return self._blocked_result(
+                    "power_factor_restoration_target_invalid",
+                    "Current 0x1105/5 value is outside the authorized scope; "
+                    "cannot capture a valid restoration target",
+                    ["power_factor_restoration_target_invalid"])
+            words = [0x0006, pre_words[1], pre_words[2], pre_words[3],
+                     raw_pf & 0xFFFF]
+            if not _scope_words_valid(scope, list(words)):
+                return self._blocked_result(
+                    "power_factor_value_not_allowed",
+                    "Constructed PF-mode 0x1105/5 block is outside the "
+                    "authorized remote_power_block scope bounds/consistency",
+                    ["power_factor_value_not_allowed"])
+            if pre_words == list(words):
+                return self._result(
+                    "success",
+                    message="Power factor already matches; no write sent",
+                    no_change=True, changed=False,
+                    physical_transmission=False,
+                    desired=desired, raw_words=list(words),
+                    written_words=list(words),
+                    power_factor_restoration_required=bool(
+                        self._state.get("power_factor_restoration_required")))
+            previous_pf_state = {
+                key: copy.deepcopy(self._state.get(key))
+                for key in (
+                    "power_factor_restoration",
+                    "power_factor_restoration_required",
+                    "power_factor_restoration_verified")
+            }
+            record = self._capture_power_factor_restoration(pre_words, words)
+            if not self._persist():
+                for key, value in previous_pf_state.items():
+                    self._state[key] = value
+                return self._blocked_result(
+                    "state_persistence_failed",
+                    "Remote power block restoration target could not be "
+                    "durably persisted; no write was sent",
+                    ["state_persistence_failed"])
+            result = self._write_words(
+                authorization, 0x1105, list(words),
+                pre_write_words=pre_words, desired=active,
+                restoration_target=None, enforce_cooldown=False)
+            if result.get("request_status") != "success":
+                category = str(
+                    result.get("error_category") or
+                    "power_factor_apply_failed")
+                message = str(result.get("message") or category)
+                if self._unresolved_write is None and \
+                        result.get("physical_transmission") is not True:
+                    for key, value in previous_pf_state.items():
+                        self._state[key] = value
+                if self._unresolved_write is not None and \
+                        self._state.get("ownership_held"):
+                    self._ownership_release(
+                        "power_factor_apply_failed", best_effort=True)
+                self._persist()
+                self._emit("autonomous_power_factor_blocked", "warning", {
+                    "error_category": category,
+                    "message": message,
+                    "blockers": [category],
+                    "desired": desired,
+                    "raw_words": list(words),
+                    "physical_transmission": bool(
+                        result.get("physical_transmission")),
+                    "no_automatic_retry": True,
+                })
+                return self._result(
+                    "failure", error_category=category, message=message,
+                    blockers=[category],
+                    physical_transmission=bool(
+                        result.get("physical_transmission")))
+            self._state["last_preflight_blockers"] = []
+            self._persist()
+            self._emit("autonomous_power_factor_applied", "info", {
+                "register_address": 0x1105,
+                "register_hex": "0x1105",
+                "desired": desired,
+                "raw_words": list(words),
+                "previous_words": pre_words,
+                "power_factor_restoration": dict(record),
+                "writes_sent": 1,
+                "write_count_boot": self._write_count_boot,
+                "no_automatic_retry": True,
+                "physical_transmission": True,
+                "message": "Power factor applied and readback verified",
+            })
+            return self._result(
+                "success",
+                message="Power factor applied and readback verified",
+                desired=desired, raw_words=list(words),
+                written_words=list(words), previous_words=pre_words,
+                readback_raw_words=result.get("readback_raw_words"),
+                power_factor_restoration=dict(record),
+                power_factor_restoration_required=True,
+                physical_transmission=bool(
+                    result.get("physical_transmission")))
+
+    def restore_power_factor(self, payload: Mapping[str, Any] | None = None
+                             ) -> dict[str, Any]:
+        """Restore the captured pre-write 0x1105/5 remote power block."""
+        with self._lock:
+            authorization, blocked = self._restoration_authorization()
+            if blocked is not None:
+                return blocked
+            if self._unresolved_write:
+                return self._blocked_result(
+                    "recovery_required",
+                    "Power factor restoration refused while an unresolved "
+                    "write requires operator reconciliation; no automatic "
+                    "retry",
+                    ["recovery_required"])
+            if not self._state.get("power_factor_restoration_required"):
+                return self._blocked_result(
+                    "power_factor_restoration_not_required",
+                    "No captured remote power block restoration obligation "
+                    "is present",
+                    ["power_factor_restoration_not_required"])
+            record, target_words = self._power_factor_restoration_record()
+            if record is None or target_words is None:
+                return self._blocked_result(
+                    "power_factor_restoration_snapshot_invalid",
+                    "Captured remote power block restoration snapshot is "
+                    "missing or invalid",
+                    ["power_factor_restoration_snapshot_invalid"])
+            scope = self._authorization_scope(authorization, 0x1105)
+            if scope is None or scope.get("kind") != "remote_power_block":
+                return self._blocked_result(
+                    "power_factor_scope_missing",
+                    "Authorization does not include the remote_power_block "
+                    "scope",
+                    ["power_factor_scope_missing"])
+            if not _scope_words_valid(scope, list(target_words)):
+                return self._blocked_result(
+                    "power_factor_value_not_allowed",
+                    "Captured remote power block restoration value is "
+                    "outside the authorized scope bounds",
+                    ["power_factor_value_not_allowed"])
+            state = self._state.get("state")
+            allowed_states = (
+                STATE_ACTIVE, STATE_PAUSED, STATE_MANUAL_OWNERSHIP,
+                STATE_COMMUNICATION_LOST, STATE_FAULT)
+            if state not in allowed_states:
+                return self._blocked_result(
+                    "restoration_state_invalid",
+                    "Power factor restore is not available from state "
+                    f"{state!r}",
+                    ["restoration_state_invalid"])
+            acquired_here = False
+            if not self._state.get("ownership_held"):
+                generation = int(self._state.get("generation", 0)) + 1
+                self._state["generation"] = generation
+                try:
+                    self._ensure_clients(authorization)
+                    self._ownership_acquire(
+                        generation=generation,
+                        reason="Power factor restoration ownership")
+                    acquired_here = True
+                except Exception as exc:
+                    category = (
+                        getattr(exc, "category", None) or
+                        "ownership_conflict")
+                    if isinstance(exc, SnapshotClientError):
+                        category = exc.category
+                    self._persist()
+                    self._emit("autonomous_power_factor_restore_blocked",
+                               "warning", {
+                        "category": category, "message": str(exc),
+                        "existing_ownership_preserved": True,
+                        "physical_transmission": False,
+                    })
+                    return self._blocked_result(
+                        category,
+                        "Power factor restore could not acquire exclusive "
+                        "ownership; existing ownership was left intact and no "
+                        "write was sent",
+                        [category])
+            else:
+                try:
+                    self._ownership_renew(
+                        "Power factor restoration ownership renewal")
+                except Exception as exc:
+                    category = (
+                        getattr(exc, "category", None) or
+                        "ownership_conflict")
+                    if isinstance(exc, SnapshotClientError):
+                        category = exc.category
+                    self._state["last_preflight_blockers"] = [category]
+                    self._persist()
+                    return self._blocked_result(
+                        category,
+                        "Power factor restore could not renew exclusive "
+                        "ownership; existing ownership was left intact and no "
+                        "write was sent",
+                        [category])
+            try:
+                try:
+                    profile = self._power_factor_restore_profile()
+                except DesiredConfigError as exc:
+                    if acquired_here:
+                        self._ownership_release(
+                            "power_factor_restoration_profile_invalid",
+                            best_effort=True)
+                    return self._blocked_result(
+                        "desired_profile_invalid", str(exc),
+                        ["desired_profile_invalid"])
+                snapshot, read_blockers, comm_failure = \
+                    self._read_fresh_snapshot(
+                        read_client=self._readiness_read_client())
+                if comm_failure:
+                    self._mark_communication_failure()
+                blockers = self._preflight(
+                    snapshot, read_blockers, authorization, profile)
+                if blockers:
+                    self._state["last_preflight_blockers"] = blockers
+                    self._state["reason"] = \
+                        "power_factor_restoration_preflight_blocked"
+                    if acquired_here:
+                        self._ownership_release(
+                            "power_factor_restoration_preflight_blocked",
+                            best_effort=True)
+                    self._persist()
+                    return self._blocked_result(
+                        "preflight_blocked",
+                        "Power factor restore blocked by fresh preflight/"
+                        "safety requirements; no write was sent", blockers)
+                pre = self._read_power_factor_block_direct()
+                if not pre.ok or not self._power_factor_words_valid(
+                        pre.raw_words):
+                    if acquired_here:
+                        self._ownership_release(
+                            "power_factor_restoration_readback_unavailable",
+                            best_effort=True)
+                    return self._blocked_result(
+                        "power_factor_readback_unavailable",
+                        "Fresh pre-restore FC03 readback of 0x1105/5 was not "
+                        "available; no write was sent",
+                        ["power_factor_readback_unavailable"])
+                pre_words = [int(word) for word in pre.raw_words]
+                result = None
+                if pre_words != list(target_words):
+                    result = self._write_words(
+                        authorization, 0x1105, list(target_words),
+                        pre_write_words=pre_words, desired=profile,
+                        restoration_target=None, restoration_write=True)
+                    if result.get("request_status") != "success":
+                        category = str(
+                            result.get("error_category") or
+                            "power_factor_restoration_failed")
+                        message = str(result.get("message") or category)
+                        self._state["last_preflight_blockers"] = [category]
+                        self._state["reason"] = category
+                        if acquired_here or self._unresolved_write is not None:
+                            self._ownership_release(
+                                "power_factor_restoration_failed",
+                                best_effort=True)
+                        self._persist()
+                        self._emit(
+                            "autonomous_power_factor_restore_blocked",
+                            "warning", {
+                                "error_category": category,
+                                "message": message,
+                                "blockers": [category],
+                                "target_words": list(target_words),
+                                "physical_transmission": bool(
+                                    result.get("physical_transmission")),
+                                "no_automatic_retry": True,
+                            })
+                        return self._result(
+                            "failure", error_category=category,
+                            message=message, blockers=[category],
+                            physical_transmission=bool(
+                                result.get("physical_transmission")))
+                    final = self._read_power_factor_block_direct()
+                    if not final.ok or \
+                            [int(w) for w in (final.raw_words or [])] != \
+                            list(target_words):
+                        self._register_unresolved_write(
+                            0x1105, list(target_words), pre_words,
+                            str(uuid.uuid4()),
+                            "restoration_fresh_readback_failed",
+                            "Fresh power factor restoration readback failed "
+                            "after command")
+                        if acquired_here or self._state.get("ownership_held"):
+                            self._ownership_release(
+                                "power_factor_restoration_readback_failed",
+                                best_effort=True)
+                        return self._blocked_result(
+                            "restoration_readback_failed",
+                            "Fresh readback after power factor restoration "
+                            "command failed; no retry",
+                            ["restoration_readback_failed"])
+                now_iso = _utc_iso(self.wall_clock)
+                updated_record = dict(record)
+                updated_record["verified"] = True
+                updated_record["restored_at"] = now_iso
+                self._state["power_factor_restoration"] = updated_record
+                self._state["power_factor_restoration_required"] = False
+                self._state["power_factor_restoration_verified"] = True
+                self._state["last_preflight_blockers"] = []
+                self._mark_execution_verified()
+                if acquired_here:
+                    self._ownership_release(
+                        "power_factor_restoration_complete",
+                        best_effort=True)
+                if not self._persist():
+                    self._state["state"] = STATE_RECOVERY_REQUIRED
+                    self._state["reason"] = "state_persistence_failed"
+                    self._state["last_preflight_blockers"] = [
+                        "state_persistence_failed"]
+                    return self._blocked_result(
+                        "state_persistence_failed",
+                        "Power factor restoration was verified but its state "
+                        "could not be durably persisted; fail-closed blocking "
+                        "applied",
+                        ["state_persistence_failed"],
+                        physical_transmission=bool(
+                            result.get("physical_transmission")
+                            if isinstance(result, Mapping) else False))
+                self._emit("autonomous_power_factor_restored", "info", {
+                    "register_address": 0x1105,
+                    "register_hex": "0x1105",
+                    "restored_words": list(target_words),
+                    "previous_words": pre_words,
+                    "power_factor_restoration": updated_record,
+                    "physical_transmission": bool(
+                        result.get("physical_transmission")
+                        if isinstance(result, Mapping) else False),
+                    "no_automatic_retry": True,
+                    "message": "Power factor restored and verified",
+                })
+                return self._result(
+                    "success",
+                    message="Power factor restored and verified",
+                    restored_words=list(target_words),
+                    previous_words=pre_words,
+                    readback_raw_words=(
+                        (result or {}).get("readback_raw_words")
+                        if isinstance(result, Mapping) else
+                        list(target_words)),
+                    power_factor_restoration=updated_record,
+                    power_factor_restoration_required=False,
+                    power_factor_restoration_verified=True,
+                    physical_transmission=bool(
+                        result.get("physical_transmission")
+                        if isinstance(result, Mapping) else False))
+            except Exception as exc:
+                if acquired_here or self._state.get("ownership_held"):
+                    self._ownership_release(
+                        "power_factor_restoration_exception",
+                        best_effort=True)
+                self._state["last_preflight_blockers"] = [
+                    "power_factor_restoration_exception"]
+                self._state["reason"] = "power_factor_restoration_exception"
+                self._persist()
+                self._emit(
+                    "autonomous_power_factor_restore_blocked", "warning", {
+                        "error_category": "power_factor_restoration_exception",
+                        "message": f"{type(exc).__name__}: {exc}"[:300],
+                        "existing_restoration_obligation_preserved": True,
+                        "no_automatic_retry": True,
+                        "physical_transmission": False,
+                    })
+                return self._blocked_result(
+                    "power_factor_restoration_exception",
+                    f"Power factor restore failed: "
+                    f"{type(exc).__name__}: {exc}"[:300],
+                    ["power_factor_restoration_exception"])
+
     def _restoration_steps(self, current: Mapping[str, Any],
                            original: Mapping[str, Any]) -> list[dict[str, Any]]:
         """Plan restoration against the simulated intermediate inverter state.
@@ -6826,8 +7519,11 @@ class AutonomousExecutionManager:
                 self._state.get("restoration_required"))
             feed_in_restore_required = bool(
                 self._state.get("feed_in_limit_restoration_required"))
+            power_factor_restore_required = bool(
+                self._state.get("power_factor_restoration_required"))
             if self._original is None or not (
-                    passive_restore_required or feed_in_restore_required):
+                    passive_restore_required or feed_in_restore_required or
+                    power_factor_restore_required):
                 return self._blocked_result(
                     "restoration_snapshot_unavailable",
                     "No captured original restoration obligation is available",
@@ -6838,6 +7534,34 @@ class AutonomousExecutionManager:
                     "restoration_snapshot_invalid",
                     "Captured original restoration snapshot is invalid",
                     ["restoration_snapshot_invalid"])
+            power_factor_record: dict[str, Any] | None = None
+            power_factor_target_words: list[int] | None = None
+            if power_factor_restore_required:
+                power_factor_record, power_factor_target_words = \
+                    self._power_factor_restoration_record()
+                if power_factor_record is None or \
+                        power_factor_target_words is None:
+                    return self._blocked_result(
+                        "power_factor_restoration_snapshot_invalid",
+                        "Captured remote power block restoration snapshot is "
+                        "missing or invalid",
+                        ["power_factor_restoration_snapshot_invalid"])
+                power_factor_scope = self._authorization_scope(
+                    authorization, 0x1105)
+                if power_factor_scope is None or \
+                        power_factor_scope.get("kind") != "remote_power_block":
+                    return self._blocked_result(
+                        "power_factor_scope_missing",
+                        "Authorization does not include the remote_power_block "
+                        "scope required to restore the captured block",
+                        ["power_factor_scope_missing"])
+                if not _scope_words_valid(
+                        power_factor_scope, list(power_factor_target_words)):
+                    return self._blocked_result(
+                        "power_factor_value_not_allowed",
+                        "Captured remote power block restoration value is "
+                        "outside the authorized scope bounds",
+                        ["power_factor_value_not_allowed"])
             feed_in_record: dict[str, Any] | None = None
             feed_in_target_words: list[int] | None = None
             if feed_in_restore_required:
@@ -7038,6 +7762,31 @@ class AutonomousExecutionManager:
                 current = dict(snapshot)
                 steps = (self._restoration_steps(current, original)
                          if passive_restore_required else [])
+                power_factor_write_needed = False
+                current_power_factor_words: list[int] | None = None
+                if power_factor_restore_required:
+                    pf_read = self._read_power_factor_block_direct()
+                    if not pf_read.ok or not \
+                            self._power_factor_words_valid(pf_read.raw_words):
+                        self._state["last_preflight_blockers"] = [
+                            "power_factor_readback_unavailable"]
+                        self._state["reason"] = \
+                            "power_factor_restoration_preflight_blocked"
+                        if acquired_here:
+                            self._ownership_release(
+                                "power_factor_restoration_readback_unavailable",
+                                best_effort=True)
+                        self._persist()
+                        return self._blocked_result(
+                            "power_factor_readback_unavailable",
+                            "Fresh pre-restore FC03 readback of 0x1105/5 was "
+                            "not available; no write was sent",
+                            ["power_factor_readback_unavailable"])
+                    current_power_factor_words = [
+                        int(word) for word in pf_read.raw_words]
+                    power_factor_write_needed = (
+                        current_power_factor_words !=
+                        list(power_factor_target_words))
                 feed_in_write_needed = False
                 current_feed_in_words: list[int] | None = None
                 if feed_in_restore_required:
@@ -7065,7 +7814,8 @@ class AutonomousExecutionManager:
                         current_feed_in_words !=
                         list(feed_in_target_words))
                 required_writes = len(steps) + (
-                    1 if feed_in_write_needed else 0)
+                    1 if feed_in_write_needed else 0) + (
+                    1 if power_factor_write_needed else 0)
                 max_writes = int(self.execution_config.max_writes_per_boot)
                 boot_remaining = max(0, max_writes - self._write_count_boot)
                 authorization_limit = self._authorization_max_commands(
@@ -7117,6 +7867,73 @@ class AutonomousExecutionManager:
                         "no write was sent",
                         ["state_persistence_failed"])
                 completed_steps: list[dict[str, Any]] = []
+                if power_factor_restore_required:
+                    if power_factor_write_needed:
+                        power_factor_result = self._write_words(
+                            authorization, 0x1105,
+                            list(power_factor_target_words),
+                            pre_write_words=current_power_factor_words,
+                            desired=(
+                                restoration_desired
+                                if passive_restore_required
+                                else preflight_desired),
+                            restoration_target=(
+                                original if passive_restore_required
+                                else None),
+                            restoration_write=True)
+                        if power_factor_result.get("request_status") != \
+                                "success":
+                            pf_category = str(
+                                power_factor_result.get("error_category") or
+                                "power_factor_restoration_failed")
+                            self._state["state"] = (
+                                STATE_RECOVERY_REQUIRED
+                                if self._unresolved_write else STATE_FAULT)
+                            self._state["reason"] = pf_category
+                            self._state["last_preflight_blockers"] = [
+                                pf_category]
+                            if acquired_here or self._state.get(
+                                    "ownership_held"):
+                                self._ownership_release(
+                                    "power_factor_restoration_failed",
+                                    best_effort=True)
+                            self._persist()
+                            self._emit(
+                                "autonomous_power_factor_restore_blocked",
+                                "error", {
+                                    "error_category": pf_category,
+                                    "message": str(
+                                        power_factor_result.get("message") or
+                                        pf_category),
+                                    "blockers": [pf_category],
+                                    "target_words": list(
+                                        power_factor_target_words),
+                                    "physical_transmission": bool(
+                                        power_factor_result.get(
+                                            "physical_transmission")),
+                                    "no_automatic_retry": True,
+                                })
+                            return self._blocked_result(
+                                pf_category,
+                                "Power factor restoration failed; no automatic "
+                                "retry; operator reconciliation required",
+                                [pf_category],
+                                completed_steps=completed_steps)
+                        completed_steps.append({
+                            "kind": "power_factor",
+                            "address": 0x1105,
+                            "words": list(power_factor_target_words),
+                            "target": "restore_power_factor",
+                        })
+                    updated_power_factor_record = dict(power_factor_record)
+                    updated_power_factor_record["verified"] = True
+                    updated_power_factor_record["restored_at"] = \
+                        _utc_iso(self.wall_clock)
+                    self._state["power_factor_restoration"] = \
+                        updated_power_factor_record
+                    self._state["power_factor_restoration_required"] = False
+                    self._state["power_factor_restoration_verified"] = True
+                    power_factor_record = updated_power_factor_record
                 if feed_in_restore_required:
                     if feed_in_write_needed:
                         feed_in_result = self._write_words(
@@ -7351,6 +8168,10 @@ class AutonomousExecutionManager:
                     "feed_in_limit_restoration_verified": bool(
                         self._state.get(
                             "feed_in_limit_restoration_verified")),
+                    "power_factor_restoration": power_factor_record,
+                    "power_factor_restoration_verified": bool(
+                        self._state.get(
+                            "power_factor_restoration_verified")),
                     "physical_transmission": bool(completed_steps),
                     "no_automatic_retry": True,
                 })
@@ -7365,6 +8186,13 @@ class AutonomousExecutionManager:
                     feed_in_limit_restoration_verified=bool(
                         self._state.get(
                             "feed_in_limit_restoration_verified")),
+                    power_factor_restoration=power_factor_record,
+                    power_factor_restoration_required=bool(
+                        self._state.get(
+                            "power_factor_restoration_required")),
+                    power_factor_restoration_verified=bool(
+                        self._state.get(
+                            "power_factor_restoration_verified")),
                     completed_steps=completed_steps,
                     no_automatic_retry=True,
                     physical_transmission=bool(completed_steps))
@@ -8858,6 +9686,10 @@ class AutonomousExecutionManager:
             return self.apply_feed_in_limit(payload)
         if action == "restore-feed-in-limit":
             return self.restore_feed_in_limit(payload)
+        if action == "apply-power-factor":
+            return self.apply_power_factor(payload)
+        if action == "restore-power-factor":
+            return self.restore_power_factor(payload)
         if action == "stop-restore":
             return self.stop_and_restore(payload)
         if action == "reconcile":
@@ -9353,6 +10185,52 @@ class AutonomousExecutionManager:
                         "preflight_blocked")
                     feed_apply_blockers = [feed_apply_reason]
         feed_apply_available = feed_apply_reason is None
+        remote_power_scope_present = "remote_power_block" in summary_scopes
+        power_factor_restore_required = bool(
+            self._state.get("power_factor_restoration_required"))
+        power_factor_apply_reason: str | None = None
+        power_factor_apply_blockers: list[str] = []
+        if not configured:
+            power_factor_apply_reason = reason or "execution_disabled"
+            power_factor_apply_blockers = list(
+                base_blockers or [power_factor_apply_reason])
+        elif supervised:
+            power_factor_apply_reason = \
+                "supervised_commissioning_only_supports_start"
+            power_factor_apply_blockers = [power_factor_apply_reason]
+        elif persistence_blocked:
+            power_factor_apply_reason = reason or "state_persistence_failed"
+            power_factor_apply_blockers = [power_factor_apply_reason]
+        elif self._unresolved_write:
+            power_factor_apply_reason = "recovery_required"
+            power_factor_apply_blockers = ["recovery_required"]
+        elif restoration_failed:
+            power_factor_apply_reason = "recovery_required"
+            power_factor_apply_blockers = [
+                "recovery_required", "restoration_failed"]
+        elif state != STATE_ACTIVE:
+            power_factor_apply_reason = reason or "not_active"
+            power_factor_apply_blockers = [power_factor_apply_reason]
+        elif not remote_power_scope_present:
+            power_factor_apply_reason = "power_factor_scope_missing"
+            power_factor_apply_blockers = [power_factor_apply_reason]
+        elif power_factor_restore_required:
+            power_factor_apply_reason = "power_factor_restoration_required"
+            power_factor_apply_blockers = [power_factor_apply_reason]
+        else:
+            try:
+                pf_active_target = self._required_active_profile()
+            except Exception:
+                pf_active_target = None
+            if pf_active_target is not None:
+                budget_blocker = self._normal_write_budget_blocker(
+                    1, pf_active_target)
+                if budget_blocker is not None:
+                    power_factor_apply_reason = str(
+                        budget_blocker.get("error_category") or
+                        "preflight_blocked")
+                    power_factor_apply_blockers = [power_factor_apply_reason]
+        power_factor_apply_available = power_factor_apply_reason is None
         feed_restore_states = (
             STATE_ACTIVE, STATE_PAUSED, STATE_MANUAL_OWNERSHIP,
             STATE_COMMUNICATION_LOST, STATE_FAULT)
@@ -9385,6 +10263,36 @@ class AutonomousExecutionManager:
                 feed_restore_reason = "restoration_state_invalid"
                 feed_restore_blockers = [feed_restore_reason]
         feed_restore_available = feed_restore_reason is None
+        power_factor_restore_reason: str | None = None
+        power_factor_restore_blockers: list[str] = []
+        if not configured:
+            power_factor_restore_reason = reason or "execution_disabled"
+            power_factor_restore_blockers = list(
+                base_blockers or [power_factor_restore_reason])
+        elif persistence_blocked:
+            power_factor_restore_reason = reason or "state_persistence_failed"
+            power_factor_restore_blockers = [power_factor_restore_reason]
+        elif self._unresolved_write:
+            power_factor_restore_reason = "recovery_required"
+            power_factor_restore_blockers = ["recovery_required"]
+        elif not power_factor_restore_required:
+            power_factor_restore_reason = \
+                "power_factor_restoration_not_required"
+            power_factor_restore_blockers = [power_factor_restore_reason]
+        elif not remote_power_scope_present:
+            power_factor_restore_reason = "power_factor_scope_missing"
+            power_factor_restore_blockers = [power_factor_restore_reason]
+        else:
+            pf_record, pf_target_words = \
+                self._power_factor_restoration_record()
+            if pf_record is None or pf_target_words is None:
+                power_factor_restore_reason = \
+                    "power_factor_restoration_snapshot_invalid"
+                power_factor_restore_blockers = [power_factor_restore_reason]
+            elif state not in feed_restore_states:
+                power_factor_restore_reason = "restoration_state_invalid"
+                power_factor_restore_blockers = [power_factor_restore_reason]
+        power_factor_restore_available = power_factor_restore_reason is None
         return {
             "start": action(
                 start_available, start_reason, start_blockers or None),
@@ -9425,10 +10333,17 @@ class AutonomousExecutionManager:
             "restore-feed-in-limit": action(
                 feed_restore_available, feed_restore_reason,
                 feed_restore_blockers),
+            "apply-power-factor": action(
+                power_factor_apply_available, power_factor_apply_reason,
+                power_factor_apply_blockers),
+            "restore-power-factor": action(
+                power_factor_restore_available, power_factor_restore_reason,
+                power_factor_restore_blockers),
             "stop-restore": action(
                 configured and bool(self._original) and
                 (self._state.get("restoration_required") or
-                 self._state.get("feed_in_limit_restoration_required")) and
+                 self._state.get("feed_in_limit_restoration_required") or
+                 self._state.get("power_factor_restoration_required")) and
                 not self._unresolved_write and
                 not persistence_blocked and
                 state in stop_restore_states,
@@ -9669,6 +10584,15 @@ class AutonomousExecutionManager:
                 self._state.get("feed_in_limit_restoration_required")),
             "feed_in_limit_restoration_verified": bool(
                 self._state.get("feed_in_limit_restoration_verified")),
+            "power_factor_restoration": (
+                dict(self._state.get("power_factor_restoration"))
+                if isinstance(
+                    self._state.get("power_factor_restoration"), Mapping)
+                else None),
+            "power_factor_restoration_required": bool(
+                self._state.get("power_factor_restoration_required")),
+            "power_factor_restoration_verified": bool(
+                self._state.get("power_factor_restoration_verified")),
             "unresolved_write": dict(self._unresolved_write)
             if self._unresolved_write else None,
             "last_verified_actual": self._last_verified_actual,

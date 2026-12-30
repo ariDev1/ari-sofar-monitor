@@ -2233,3 +2233,71 @@ def test_supervised_feed_in_limit_scope_parses_and_validates(tmp_path):
         with pytest.raises(AutonomousAuthorizationError) as exc_info:
             load_execution_authorization(config, now=now)
         assert exc_info.value.category == category, name
+
+
+def test_supervised_remote_power_block_scope_parses_and_validates(tmp_path):
+    now = datetime(2026, 12, 30, tzinfo=timezone.utc)
+    base_scopes = list(_supervised_authorization_payload()["scopes"])
+    remote_scope = {
+        "kind": "remote_power_block",
+        "register_address": 0x1105,
+        "width": 5,
+        "function_code": 16,
+        "bounds": {
+            "active_export_limit_w": [0, 1000],
+            "active_import_limit_w": [0, 1000],
+            "reactive_power_setting": [-100, 100],
+            "power_factor_setting": [-100, 100],
+        },
+    }
+
+    def config_with_scopes(path: Path, scopes: list[dict]) -> Path:
+        _write_supervised_config(path)
+        auth_path = path / "supervised-authorization.json"
+        payload = json.loads(auth_path.read_text())
+        payload["scopes"] = scopes
+        auth_path.write_text(json.dumps(payload))
+        auth_path.chmod(0o600)
+        return load_controller_config(path / "controller.toml")
+
+    for name, scopes in (
+            ("remote-three", base_scopes + [remote_scope]),
+            ("remote-four", base_scopes + [remote_scope, {
+                "kind": "feed_in_limit",
+                "register_address": 0x1023,
+                "width": 2,
+                "function_code": 16,
+                "bounds": {
+                    "feed_in_limitation_mode": [0, 1],
+                    "feed_in_power_limit_w": [0, 500],
+                },
+            }])):
+        config = config_with_scopes(tmp_path / name, scopes)
+        auth = load_execution_authorization(config, now=now)
+        assert [scope["kind"] for scope in auth["scopes"]] == [
+            scope["kind"] for scope in scopes]
+        parsed = [scope for scope in auth["scopes"]
+                  if scope["kind"] == "remote_power_block"]
+        assert parsed == [remote_scope]
+
+    for index, bounds in enumerate((
+            {**remote_scope["bounds"], "active_export_limit_w": [0, 1001]},
+            {**remote_scope["bounds"], "reactive_power_setting": [-101, 100]},
+            {**remote_scope["bounds"], "power_factor_setting": [-100, 101]},
+            {**remote_scope["bounds"], "power_control_flags": [0, 8]},
+            {k: v for k, v in remote_scope["bounds"].items()
+             if k != "active_import_limit_w"},
+            {**remote_scope["bounds"], "extra": [0, 1]})):
+        scope = dict(remote_scope, bounds=bounds)
+        config = config_with_scopes(
+            tmp_path / f"remote-invalid-{index}", base_scopes + [scope])
+        with pytest.raises(AutonomousAuthorizationError) as exc_info:
+            load_execution_authorization(config, now=now)
+        assert exc_info.value.category == "authorization_scope_mismatch"
+
+    bad_shape = dict(remote_scope, width=4)
+    config = config_with_scopes(
+        tmp_path / "remote-bad-shape", base_scopes + [bad_shape])
+    with pytest.raises(AutonomousAuthorizationError) as exc_info:
+        load_execution_authorization(config, now=now)
+    assert exc_info.value.category == "authorization_scope_mismatch"

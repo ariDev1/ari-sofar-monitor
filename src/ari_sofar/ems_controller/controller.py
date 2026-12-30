@@ -1326,6 +1326,14 @@ class ShadowController:
             self, payload: Mapping[str, Any] | None = None) -> dict[str, Any]:
         return self.execution_action("restore-feed-in-limit", payload)
 
+    def apply_power_factor_ems(self, payload: Mapping[str, Any] | None = None
+                               ) -> dict[str, Any]:
+        return self.execution_action("apply-power-factor", payload)
+
+    def restore_power_factor_ems(
+            self, payload: Mapping[str, Any] | None = None) -> dict[str, Any]:
+        return self.execution_action("restore-power-factor", payload)
+
     def stop_and_restore_ems(self, payload: Mapping[str, Any] | None = None
                              ) -> dict[str, Any]:
         return self.execution_action("stop-restore", payload)

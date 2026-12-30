@@ -222,6 +222,22 @@ def _feed_in_limit_scope(*, bounds: dict | None = None) -> dict:
     }
 
 
+def _remote_power_block_scope(*, bounds: dict | None = None) -> dict:
+    return {
+        "kind": "remote_power_block",
+        "register_address": 0x1105,
+        "width": 5,
+        "function_code": 16,
+        "bounds": (
+            {"active_export_limit_w": [0, 1000],
+             "active_import_limit_w": [0, 1000],
+             "reactive_power_setting": [-100, 100],
+             "power_factor_setting": [-100, 100]}
+            if bounds is None else bounds
+        ),
+    }
+
+
 def _write_auth_with_scopes(tmp_path: Path, scopes: list[dict]) -> Path:
     _write_controller_config(tmp_path)
     auth_path = tmp_path / "autonomous-authorization.json"
@@ -1267,7 +1283,9 @@ def test_authorization_rejects_unknown_scope_shape_and_duplicates(tmp_path):
     cases = [
         ("empty", [], "authorization_invalid"),
         ("one", [mode], "authorization_invalid"),
-        ("four", base + [_feed_in_limit_scope(), _feed_in_limit_scope()],
+        ("five", base + [_feed_in_limit_scope(),
+                         _remote_power_block_scope(),
+                         _remote_power_block_scope()],
          "authorization_invalid"),
         ("missing-schedule", [mode, _feed_in_limit_scope()],
          "authorization_invalid"),
@@ -1280,6 +1298,9 @@ def test_authorization_rejects_unknown_scope_shape_and_duplicates(tmp_path):
          "authorization_scope_mismatch"),
         ("duplicate-feed-3", [mode, _feed_in_limit_scope(),
                               _feed_in_limit_scope()],
+         "authorization_scope_mismatch"),
+        ("duplicate-remote-4", base + [_remote_power_block_scope(),
+                                       _remote_power_block_scope()],
          "authorization_scope_mismatch"),
     ]
     for name, scopes, category in cases:
@@ -1558,6 +1579,149 @@ def _feed_in_split_controller(
     return controller, gateway, ownership, clock
 
 
+def test_remote_power_block_scope_parses_and_validates(tmp_path):
+    now = datetime(2026, 12, 30, tzinfo=timezone.utc)
+    base_scopes = list(_authorization_payload()["scopes"])
+    remote_scope = _remote_power_block_scope()
+
+    for name, extra_scopes in (
+            ("remote-three", [remote_scope]),
+            ("remote-four", [_feed_in_limit_scope(), remote_scope])):
+        config = load_controller_config(_write_auth_with_scopes(
+            tmp_path / name, base_scopes + extra_scopes))
+        auth = load_autonomous_authorization(config, now=now)
+        expected_kinds = ["operating_mode", "passive_schedule"] + [
+            scope["kind"] for scope in extra_scopes]
+        assert [scope["kind"] for scope in auth["scopes"]] == expected_kinds
+        parsed = [scope for scope in auth["scopes"]
+                  if scope["kind"] == "remote_power_block"]
+        assert parsed == [remote_scope]
+        manager = object.__new__(AutonomousExecutionManager)
+        assert manager._authorization_scope(auth, 0x1105) == remote_scope
+
+    with_flags = _remote_power_block_scope(bounds={
+        **remote_scope["bounds"], "power_control_flags": [0, 7]})
+    config = load_controller_config(_write_auth_with_scopes(
+        tmp_path / "remote-flags-bound", base_scopes + [with_flags]))
+    auth = load_autonomous_authorization(config, now=now)
+    assert auth["scopes"][2] == with_flags
+
+    invalid_bounds = [
+        {**remote_scope["bounds"], "active_export_limit_w": [0, 1001]},
+        {**remote_scope["bounds"], "active_export_limit_w": [-1, 1000]},
+        {**remote_scope["bounds"], "active_import_limit_w": [0, 1001]},
+        {**remote_scope["bounds"], "reactive_power_setting": [-101, 100]},
+        {**remote_scope["bounds"], "reactive_power_setting": [-100, 101]},
+        {**remote_scope["bounds"], "power_factor_setting": [-101, 100]},
+        {**remote_scope["bounds"], "power_factor_setting": [-100, 101]},
+        {**remote_scope["bounds"], "power_control_flags": [0, 8]},
+        {k: v for k, v in remote_scope["bounds"].items()
+         if k != "power_factor_setting"},
+        {**remote_scope["bounds"], "extra": [0, 1]},
+        {**remote_scope["bounds"], "active_export_limit_w": [1000, 0]},
+        {**remote_scope["bounds"], "active_export_limit_w": [0, 500.0]},
+        {**remote_scope["bounds"], "active_export_limit_w": [False, 500]},
+        {**remote_scope["bounds"], "active_export_limit_w": [0]},
+        None,
+        "not-a-mapping",
+    ]
+    for index, bounds in enumerate(invalid_bounds):
+        scope = dict(remote_scope, bounds=bounds)
+        config = load_controller_config(_write_auth_with_scopes(
+            tmp_path / f"remote-bounds-{index}",
+            base_scopes + [scope]))
+        with pytest.raises(AutonomousAuthorizationError) as exc_info:
+            load_autonomous_authorization(config, now=now)
+        assert exc_info.value.category == "authorization_scope_mismatch"
+
+    for override in ({"register_address": 0x1106}, {"width": 1},
+                     {"function_code": 6}):
+        scope = dict(remote_scope, **override)
+        config = load_controller_config(_write_auth_with_scopes(
+            tmp_path / f"shape-{next(iter(override))}",
+            base_scopes + [scope]))
+        with pytest.raises(AutonomousAuthorizationError) as exc_info:
+            load_autonomous_authorization(config, now=now)
+        assert exc_info.value.category == "authorization_scope_mismatch"
+
+
+def test_scope_words_valid_remote_power_block_bounds_and_modes():
+    scope = _remote_power_block_scope()
+    for words in (
+            [0, 1000, 1000, 0, 100],
+            [1, 900, 1000, 0, 100],
+            [2, 1000, 1000, 0xFFF6, 100],
+            [6, 1000, 1000, 0, 98],
+            [6, 1000, 1000, 0, 0xFF9C],
+            [2, 1000, 1000, 0x0000, 100]):
+        assert _scope_words_valid(scope, words) is True, words
+    for words in (
+            [8, 1000, 1000, 0, 100],
+            [4, 1000, 1000, 0, 100],
+            [16, 1000, 1000, 0, 100],
+            [6, 1000, 1000, 0xFFF6, 98],
+            [2, 1000, 1000, 0xFFF6, 98],
+            [1, 900, 1000, 0xFFF6, 100],
+            [6, 1000, 1000, 0, 79],
+            [6, 1000, 1000, 0, 0xFFB1],
+            [6, 1000, 1000, 0, 0],
+            [2, 1000, 1000, 101, 100],
+            [2, 1000, 1000, 0xFF9B, 100],
+            [2, 1001, 1000, 0, 100],
+            [2, 1000, 1000, 0, 101],
+            [2, 1000, 1000, 0, 0xFF9B],
+            [2, 1000, 1000, 0, 100, 0],
+            [2, 1000, 1000, True, 100],
+            [2, 1000, 1000, -1, 100]):
+        assert _scope_words_valid(scope, words) is False, words
+    narrow = _remote_power_block_scope(bounds={
+        "active_export_limit_w": [900, 950],
+        "active_import_limit_w": [900, 1000],
+        "reactive_power_setting": [-20, 20],
+        "power_factor_setting": [90, 100]})
+    assert _scope_words_valid(narrow, [1, 925, 950, 0, 100]) is True
+    assert _scope_words_valid(narrow, [1, 899, 950, 0, 100]) is False
+    assert _scope_words_valid(narrow, [1, 925, 899, 0, 100]) is False
+    assert _scope_words_valid(narrow, [2, 925, 950, 21, 100]) is False
+    assert _scope_words_valid(narrow, [6, 925, 950, 0, 89]) is False
+
+
+def test_write_words_remote_power_block_mapping_and_scope_checks(tmp_path):
+    now = datetime(2026, 12, 30, tzinfo=timezone.utc)
+    base_scopes = list(_authorization_payload()["scopes"])
+    base_config = load_controller_config(
+        _write_auth_with_scopes(tmp_path / "base", base_scopes))
+    base_auth = load_autonomous_authorization(base_config, now=now)
+    base_writer = AutonomousGatewayWriteClient(base_config, base_auth)
+    assert base_writer.write_words(
+        0x1105, [0, 1000, 1000, 0, 100]
+    )["error_category"] == "scope_not_allowed"
+
+    extended_config = load_controller_config(_write_auth_with_scopes(
+        tmp_path / "extended",
+        base_scopes + [_remote_power_block_scope()]))
+    extended_auth = load_autonomous_authorization(extended_config, now=now)
+    extended_writer = AutonomousGatewayWriteClient(
+        extended_config, extended_auth)
+    for words in (
+            [0, 1000, 1000, 0, 100],
+            [2, 1000, 1000, 0xFFF6, 100],
+            [6, 1000, 1000, 0, 98]):
+        assert extended_writer.write_words(
+            0x1105, words)["error_category"] == "command_ownership_required"
+    for words in (
+            [8, 1000, 1000, 0, 100],
+            [4, 1000, 1000, 0, 100],
+            [6, 1000, 1000, 0, 79],
+            [2, 1000, 1001, 0, 100],
+            [2, 1000, 1000, 0xFFF6, 98]):
+        assert extended_writer.write_words(
+            0x1105, words)["error_category"] == "value_not_allowed"
+    for words in ([0, 1000, 1000, 0], [0, 1000, 1000, 0, 100, 0]):
+        assert extended_writer.write_words(
+            0x1105, words)["error_category"] == "scope_not_allowed"
+
+
 def test_feed_in_limit_uses_direct_gateway_not_snapshot_readback(tmp_path):
     gateway_probe = FakeAutonomousGateway()
     gateway_probe.blocks[0x1023] = [0, 0]
@@ -1639,6 +1803,272 @@ def test_feed_in_limit_direct_read_failure_blocks_no_write(tmp_path):
         assert gateway.blocks[0x1023] == [0, 0]
         assert controller.execution_status()[
             "feed_in_limit_restoration_verified"] is True
+    finally:
+        controller.close()
+
+
+def _power_factor_controller(
+        tmp_path: Path, *, include_scopes: bool = True,
+        include_feed_scope: bool = False):
+    gateway = FakeAutonomousGateway()
+    gateway.blocks[0x1105] = [1, 900, 950, 0, 100]
+    gateway.blocks[0x1023] = [0, 0]
+    ownership = FakeOwnership()
+    scopes = list(_authorization_payload()["scopes"])
+    if include_scopes:
+        scopes.append(_remote_power_block_scope())
+    if include_feed_scope:
+        scopes.append(_feed_in_limit_scope())
+    config = load_controller_config(
+        _write_auth_with_scopes(tmp_path, scopes))
+    clock = FakeClock()
+    controller = ShadowController(
+        config, transport=ReadOnlyFakeTransport(),
+        execution_reader=gateway, execution_writer=gateway,
+        execution_ownership=ownership, clock=clock.monotonic,
+        wall_clock=clock.wall)
+    return controller, gateway, ownership, clock
+
+
+def test_power_factor_validation_gating_and_explicit_restore(tmp_path):
+    controller, gateway, _ownership, _ = _power_factor_controller(
+        tmp_path / "missing-scope", include_scopes=False)
+    try:
+        assert controller.start_ems()["request_status"] == "success"
+        status = controller.execution_status()
+        assert "apply-power-factor" in status["actions"]
+        assert "restore-power-factor" in status["actions"]
+        assert status["actions"]["apply-power-factor"]["available"] is False
+        assert status["actions"]["apply-power-factor"]["reason"] == \
+            "power_factor_scope_missing"
+        assert "power_factor_scope_missing" in \
+            status["actions"]["apply-power-factor"]["blockers"]
+        attempts_before = len(gateway.write_attempts)
+        blocked = controller.apply_power_factor_ems({"power_factor": 0.95})
+        assert blocked["request_status"] == "failure"
+        assert blocked["error_category"] == "power_factor_scope_missing"
+        assert len(gateway.write_attempts) == attempts_before
+    finally:
+        controller.close()
+
+    controller, gateway, _ownership, _ = _power_factor_controller(
+        tmp_path / "main")
+    try:
+        attempts_before = len(gateway.write_attempts)
+        blocked = controller.apply_power_factor_ems({"power_factor": 0.95})
+        assert blocked["request_status"] == "failure"
+        assert blocked["error_category"] == "execution_state_invalid"
+        assert len(gateway.write_attempts) == attempts_before
+
+        assert controller.start_ems()["request_status"] == "success"
+        snapshot_path = tmp_path / "main" / "state" / "original-snapshot.json"
+        original_bytes = snapshot_path.read_bytes()
+        original_digest = controller.execution_status()[
+            "original_snapshot"]["digest"]
+        attempts_before = len(gateway.write_attempts)
+        for payload in (
+                {"power_factor": 0.7},
+                {"power_factor": 1.1},
+                {"power_factor": 0.95, "reactive_mode": "q"},
+                {"power_factor": 0.95, "flags": 6}):
+            invalid = controller.apply_power_factor_ems(payload)
+            assert invalid["request_status"] == "failure"
+            assert invalid["error_category"] == "power_factor_value_not_allowed"
+        assert len(gateway.write_attempts) == attempts_before
+        status = controller.execution_status()
+        assert status["actions"]["apply-power-factor"]["available"] is True
+
+        controller.execution._ownership_lease_valid_for_active = \
+            lambda: (False, "lease_lost")
+        blocked = controller.apply_power_factor_ems({"power_factor": 0.95})
+        assert blocked["error_category"] == "ownership_conflict"
+        assert "lease_lost" in blocked["blockers"]
+        assert len(gateway.write_attempts) == attempts_before
+        del controller.execution._ownership_lease_valid_for_active
+
+        original_read = controller.execution._read_power_factor_block_direct
+        controller.execution._read_power_factor_block_direct = lambda: \
+            ReadOutcome(
+                False, None, "timeout", "synthetic direct read failure",
+                retryable_communication_error=True)
+        blocked = controller.apply_power_factor_ems({"power_factor": 0.95})
+        assert blocked["error_category"] == "power_factor_readback_unavailable"
+        assert blocked["physical_transmission"] is False
+        assert len(gateway.write_attempts) == attempts_before
+        controller.execution._read_power_factor_block_direct = original_read
+
+        applied = controller.apply_power_factor_ems(
+            {"power_factor": 0.95, "reactive_mode": "pf"})
+        assert applied["request_status"] == "success", applied
+        assert applied["raw_words"] == [6, 900, 950, 0, 95]
+        assert gateway.writes[-1] == (0x1105, [6, 900, 950, 0, 95])
+        assert applied["readback_raw_words"] == [6, 900, 950, 0, 95]
+        status = controller.execution_status()
+        assert status["power_factor_restoration_required"] is True
+        assert status["power_factor_restoration_verified"] is False
+        assert status["power_factor_restoration"]["raw_words"] == [
+            1, 900, 950, 0, 100]
+        assert status["feed_in_limit_restoration_required"] is False
+        assert status["restoration_required"] is True
+        assert status["restoration_verified"] is False
+        assert status["original_snapshot"]["digest"] == original_digest
+        assert snapshot_path.read_bytes() == original_bytes
+        assert status["actions"]["apply-power-factor"]["available"] is False
+        assert status["actions"]["apply-power-factor"]["reason"] == \
+            "power_factor_restoration_required"
+        assert status["actions"]["restore-power-factor"]["available"] is True
+
+        attempts_before = len(gateway.write_attempts)
+        second = controller.apply_power_factor_ems({"power_factor": 0.96})
+        assert second["error_category"] == "power_factor_restoration_required"
+        assert len(gateway.write_attempts) == attempts_before
+
+        restored = controller.restore_power_factor_ems()
+        assert restored["request_status"] == "success", restored
+        assert gateway.blocks[0x1105] == [1, 900, 950, 0, 100]
+        assert gateway.writes[-1] == (0x1105, [1, 900, 950, 0, 100])
+        status = controller.execution_status()
+        assert status["power_factor_restoration_required"] is False
+        assert status["power_factor_restoration_verified"] is True
+        assert status["feed_in_limit_restoration_required"] is False
+        assert status["restoration_required"] is True
+        assert status["restoration_verified"] is False
+        assert status["original_snapshot"]["digest"] == original_digest
+        assert snapshot_path.read_bytes() == original_bytes
+    finally:
+        controller.close()
+
+
+def test_power_factor_readback_mismatch_unresolved_no_retry(tmp_path):
+    controller, gateway, _ownership, _ = _power_factor_controller(tmp_path)
+    try:
+        assert controller.start_ems()["request_status"] == "success"
+        snapshot_path = tmp_path / "state" / "original-snapshot.json"
+        original_bytes = snapshot_path.read_bytes()
+        gateway.write_mode = "readback_mismatch"
+        attempts_before = len(gateway.write_attempts)
+        failed = controller.apply_power_factor_ems({"power_factor": 0.95})
+        assert failed["request_status"] == "failure"
+        assert failed["error_category"] == "readback_mismatch"
+        assert len(gateway.write_attempts) == attempts_before + 1
+        status = controller.execution_status()
+        assert status["state"] == STATE_RECOVERY_REQUIRED
+        assert status["unresolved_write"]["register_address"] == 0x1105
+        assert status["unresolved_write"]["expected_words"] == [
+            6, 900, 950, 0, 95]
+        assert status["unresolved_write"]["pre_write_words"] == [
+            1, 900, 950, 0, 100]
+        assert status["power_factor_restoration_required"] is True
+        assert status["feed_in_limit_restoration_required"] is False
+        assert status["restoration_required"] is True
+        assert snapshot_path.read_bytes() == original_bytes
+
+        controller.execution.supervise()
+        assert controller.apply_power_factor_ems(
+            {"power_factor": 0.95})["error_category"] == "recovery_required"
+        assert controller.restore_power_factor_ems()["error_category"] == \
+            "recovery_required"
+        assert len(gateway.write_attempts) == attempts_before + 1
+
+        reconciled = controller.reconcile_ems({"confirm": True})
+        assert reconciled["request_status"] == "success"
+        assert controller.execution_status()["unresolved_write"] is None
+        assert len(gateway.write_attempts) == attempts_before + 1
+        gateway.write_mode = None
+        restored = controller.restore_power_factor_ems()
+        assert restored["request_status"] == "success", restored
+        assert gateway.blocks[0x1105] == [1, 900, 950, 0, 100]
+        status = controller.execution_status()
+        assert status["restoration_required"] is True
+        assert status["power_factor_restoration_required"] is False
+        assert status["power_factor_restoration_verified"] is True
+        assert snapshot_path.read_bytes() == original_bytes
+    finally:
+        controller.close()
+
+
+def test_power_factor_restore_preserves_feed_in_and_passive_flags(tmp_path):
+    controller, gateway, _ownership, _ = _power_factor_controller(
+        tmp_path / "independent", include_feed_scope=True)
+    try:
+        assert controller.start_ems()["request_status"] == "success"
+        snapshot_path = (
+            tmp_path / "independent" / "state" / "original-snapshot.json")
+        original_bytes = snapshot_path.read_bytes()
+        assert controller.apply_power_factor_ems(
+            {"power_factor": 0.95})["request_status"] == "success"
+        assert controller.apply_feed_in_limit_ems(
+            {"mode": 1, "power_w": 100})["request_status"] == "success"
+        status = controller.execution_status()
+        assert status["power_factor_restoration_required"] is True
+        assert status["feed_in_limit_restoration_required"] is True
+        assert status["restoration_required"] is True
+
+        restored = controller.restore_power_factor_ems()
+        assert restored["request_status"] == "success", restored
+        assert gateway.blocks[0x1105] == [1, 900, 950, 0, 100]
+        status = controller.execution_status()
+        assert status["power_factor_restoration_required"] is False
+        assert status["power_factor_restoration_verified"] is True
+        assert status["feed_in_limit_restoration_required"] is True
+        assert status["feed_in_limit_restoration_verified"] is False
+        assert status["restoration_required"] is True
+        assert status["restoration_verified"] is False
+        assert snapshot_path.read_bytes() == original_bytes
+
+        stop_restore = controller.stop_and_restore_ems()
+        assert stop_restore["request_status"] == "success", stop_restore
+        assert gateway.blocks[0x1023] == [0, 0]
+        assert gateway.mode() == 0
+        status = controller.execution_status()
+        assert status["power_factor_restoration_required"] is False
+        assert status["power_factor_restoration_verified"] is True
+        assert status["feed_in_limit_restoration_required"] is False
+        assert status["feed_in_limit_restoration_verified"] is True
+        assert status["restoration_required"] is False
+        assert status["restoration_verified"] is True
+        assert snapshot_path.read_bytes() == original_bytes
+    finally:
+        controller.close()
+
+
+def test_power_factor_stop_and_restore_restores_all_obligations(tmp_path):
+    controller, gateway, _ownership, _ = _power_factor_controller(
+        tmp_path / "all-restore", include_feed_scope=True)
+    try:
+        assert controller.start_ems()["request_status"] == "success"
+        snapshot_path = (
+            tmp_path / "all-restore" / "state" / "original-snapshot.json")
+        original_bytes = snapshot_path.read_bytes()
+        assert controller.apply_power_factor_ems(
+            {"power_factor": 0.95})["request_status"] == "success"
+        assert controller.apply_feed_in_limit_ems(
+            {"mode": 1, "power_w": 100})["request_status"] == "success"
+        status = controller.execution_status()
+        assert status["actions"]["stop-restore"]["available"] is True
+        writes_before = len(gateway.write_attempts)
+        restored = controller.stop_and_restore_ems()
+        assert restored["request_status"] == "success", restored
+        restore_attempts = gateway.write_attempts[writes_before:]
+        assert (0x1105, [1, 900, 950, 0, 100]) in restore_attempts
+        assert (0x1023, [0, 0]) in restore_attempts
+        assert any(address == 0x1110 for address, _ in restore_attempts)
+        assert any(step.get("kind") == "power_factor"
+                   for step in restored["completed_steps"])
+        assert any(step.get("kind") == "feed_in_limit"
+                   for step in restored["completed_steps"])
+        assert gateway.blocks[0x1105] == [1, 900, 950, 0, 100]
+        assert gateway.blocks[0x1023] == [0, 0]
+        assert gateway.mode() == 0
+        status = controller.execution_status()
+        assert status["state"] == STATE_MONITORING
+        assert status["power_factor_restoration_required"] is False
+        assert status["power_factor_restoration_verified"] is True
+        assert status["feed_in_limit_restoration_required"] is False
+        assert status["feed_in_limit_restoration_verified"] is True
+        assert status["restoration_required"] is False
+        assert status["restoration_verified"] is True
+        assert snapshot_path.read_bytes() == original_bytes
     finally:
         controller.close()
 

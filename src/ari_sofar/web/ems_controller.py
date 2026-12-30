@@ -694,7 +694,8 @@ class EmsControllerProxy:
         allowed = {"start", "activate-reference", "preview-profile",
                    "apply-profile", "transfer-activate",
                    "pause", "manual-control", "apply-feed-in-limit",
-                   "restore-feed-in-limit", "stop-restore", "reconcile"}
+                   "restore-feed-in-limit", "apply-power-factor",
+                   "restore-power-factor", "stop-restore", "reconcile"}
         if action not in allowed:
             raise EmsControllerProxyError(
                 "Unsupported EMS action", category="invalid_action", status=400)

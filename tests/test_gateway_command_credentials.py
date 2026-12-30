@@ -99,12 +99,22 @@ def test_autonomous_credential_config_is_narrow_and_distinct(tmp_path):
     assert feed_in.feed_in_bounds_dict == {
         "feed_in_limitation_mode": (0, 1),
         "feed_in_power_limit_w": (0, 500)}
-    for address, width in ((0x1038, 1), (0x1104, 1), (0x1105, 5),
+    remote = config.command.autonomous_rule_for(0x1105, 5)
+    assert remote is not None
+    assert remote.kind == "remote_power_block"
+    assert remote.function_code == 16
+    assert remote.remote_bounds_dict == {
+        "power_control_flags": (0, 7),
+        "active_export_limit_raw": (0, 1000),
+        "active_import_limit_raw": (0, 1000),
+        "reactive_power_setpoint_raw": (-1000, 1000),
+        "power_factor_setpoint_raw": (-100, 100)}
+    for address, width in ((0x1038, 1), (0x1104, 1),
                            (0x1130, 4), (0x1187, 10),
                            (0x1110, 2)):
         assert config.command.autonomous_rule_for(address, width) is None
     assert [rule.range_key for rule in config.command.autonomous_rules()] == [
-        (0x1110, 1), (0x1187, 6), (0x1023, 2)]
+        (0x1110, 1), (0x1187, 6), (0x1023, 2), (0x1105, 5)]
     # Manual credential rules remain unchanged (including mode 4 and all families).
     assert config.command.rule_for(0x1110, 1).allowed_values == (0, 3, 4)
     for address, width in ((0x1038, 1), (0x1104, 1), (0x1105, 5),
@@ -230,6 +240,13 @@ def test_autonomous_credential_scope_rejections_and_ownership_binding(tmp_path):
         assert status == 200 and envelope["raw_words"] == [0, 0]
         status, envelope = _http(
             port, "POST", READBACK_ENDPOINT, token=auto_token,
+            body=_readback_body(request_id="auto-rb-remote-power",
+                                register_address=0x1105, quantity=5,
+                                ownership=auto_lease))
+        assert status == 200 and envelope["raw_words"] == [
+            0, 1000, 1000, 0, 100]
+        status, envelope = _http(
+            port, "POST", READBACK_ENDPOINT, token=auto_token,
             body=_readback_body(request_id="auto-rb-1038",
                                 register_address=0x1038,
                                 ownership=auto_lease))
@@ -295,13 +312,33 @@ def test_autonomous_credential_scope_rejections_and_ownership_binding(tmp_path):
                     ownership=auto_lease))
             assert status == 403
             assert envelope["error_category"] == "value_not_allowed"
+        remote_words = [6, 1000, 1000, 0, 98]
+        status, envelope = _http(
+            port, "POST", WRITE_ENDPOINT, token=auto_token,
+            body=_write_body(
+                request_id="auto-remote-power", nonce="auto-remote-power-n",
+                register_address=0x1105, quantity=5, words=remote_words,
+                ownership=auto_lease))
+        assert status == 200
+        assert envelope["readback_raw_words"] == remote_words
+        for request_id, words in (
+                ("auto-remote-flags-oob", [8, 1000, 1000, 0, 100]),
+                ("auto-remote-export-oob", [1, 1001, 1000, 0, 100]),
+                ("auto-remote-pf-oob", [6, 1000, 1000, 0, 101])):
+            status, envelope = _http(
+                port, "POST", WRITE_ENDPOINT, token=auto_token,
+                body=_write_body(
+                    request_id=request_id, nonce=request_id + "-n",
+                    register_address=0x1105, quantity=5, words=words,
+                    ownership=auto_lease))
+            assert status == 403
+            assert envelope["error_category"] == "value_not_allowed"
         writes_before = len(_fc16_requests(serial))
 
         # All other manual command families are rejected at gateway level.
         other_families = (
             ("auto-1038", 0x1038, 1, [0]),
             ("auto-1104", 0x1104, 1, [0]),
-            ("auto-1105", 0x1105, 5, [2, 1000, 1000, 0, 100]),
             ("auto-1130", 0x1130, 4, [0, 300, 0, 400]),
             ("auto-1187-10", 0x1187, 10,
              [0, 0, 0, 100, 0, 100, 0, 100, 0, 200]),
@@ -398,7 +435,8 @@ def test_autonomous_credential_scope_rejections_and_ownership_binding(tmp_path):
         auto_rules = autonomous.get("rules") or []
         assert [(rule["register_address"], rule["width"],
                  rule["allowed_values"]) for rule in auto_rules] == [
-            (0x1110, 1, [0, 3]), (0x1187, 6, []), (0x1023, 2, [])]
+            (0x1110, 1, [0, 3]), (0x1187, 6, []), (0x1023, 2, []),
+            (0x1105, 5, [])]
         manual_mode_rule = next(
             rule for rule in envelope["command"]["rules"]
             if rule["register_address"] == 0x1110 and rule["width"] == 1)

@@ -145,6 +145,8 @@ class _StatusHandler(BaseHTTPRequestHandler):
             "pause": "pause", "manual-control": "manual-control",
             "apply-feed-in-limit": "apply-feed-in-limit",
             "restore-feed-in-limit": "restore-feed-in-limit",
+            "apply-power-factor": "apply-power-factor",
+            "restore-power-factor": "restore-power-factor",
             "stop-restore": "stop-restore", "reconcile": "reconcile",
         }
         if parsed.path.startswith("/v1/actions/"):
