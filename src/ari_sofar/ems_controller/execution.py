@@ -1247,8 +1247,11 @@ class AutonomousGatewayWriteClient:
                  *, token_file: str | None = None, network_timeout_s: float = 4.0):
         self.config = config
         self.device_identity = controller_device_identity(config.device_id)
-        self.scopes = {scope["kind"]: scope
-                       for scope in authorization["scopes"]}
+        self._scope_lock = threading.RLock()
+        self._authorization_sha256: str | None = None
+        self.authorization_refresh_count = 0
+        self.scopes: dict[str, dict[str, Any]] = {}
+        self.refresh_authorization(authorization)
         self.address = config.gateway.address
         self.port = int(config.gateway.port)
         self.channel = config.gateway.channel
@@ -1300,6 +1303,41 @@ class AutonomousGatewayWriteClient:
                 f"autonomous command ownership client invalid: {exc}",
                 category="authorization_invalid") from exc
         self._ownership: dict[str, Any] | None = None
+
+    @staticmethod
+    def _authorization_digest(authorization: Mapping[str, Any]) -> str:
+        digest = authorization.get("authorization_sha256")
+        if isinstance(digest, str) and digest:
+            return digest
+        scopes = authorization.get("scopes") or []
+        return hashlib.sha256(json.dumps(
+            scopes, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
+
+    def refresh_authorization(self, authorization: Mapping[str, Any]) -> bool:
+        """Refresh exact command scopes only when the grant digest changes."""
+        digest = self._authorization_digest(authorization)
+        with self._scope_lock:
+            if digest == self._authorization_sha256:
+                return False
+            self.scopes = {
+                scope["kind"]: scope for scope in authorization["scopes"]}
+            self._authorization_sha256 = digest
+            self.authorization_refresh_count += 1
+            return True
+
+    def _scope_for_command(self, register_address: int, words: list[int]
+                           ) -> dict[str, Any] | None:
+        with self._scope_lock:
+            if register_address == 0x1110 and len(words) == 1:
+                return self.scopes.get("operating_mode")
+            if register_address == 0x1187 and len(words) == 6:
+                return self.scopes.get("passive_schedule")
+            if register_address == 0x1023 and len(words) == 2:
+                return self.scopes.get("feed_in_limit")
+            if register_address == 0x1105 and len(words) == 5:
+                return self.scopes.get("remote_power_block")
+        return None
 
     def acquire_command_ownership(self, owner_id: str, *, ttl_s: float,
                                   reason: str | None = None) -> dict[str, Any]:
@@ -1362,21 +1400,7 @@ class AutonomousGatewayWriteClient:
     def write_words(self, register_address: int, words: list[int], *,
                     request_id: str | None = None,
                     nonce: str | None = None) -> dict[str, Any]:
-        if register_address == 0x1110 and len(words) == 1:
-            scope = self.scopes.get("operating_mode")
-        elif register_address == 0x1187 and len(words) == 6:
-            scope = self.scopes.get("passive_schedule")
-        elif register_address == 0x1023 and len(words) == 2:
-            scope = self.scopes.get("feed_in_limit")
-        elif register_address == 0x1105 and len(words) == 5:
-            scope = self.scopes.get("remote_power_block")
-        else:
-            return {
-                "request_status": "failure", "error_category": "scope_not_allowed",
-                "error_message": "autonomous command scope not allowed",
-                "physical_transmission": False, "outcome_unknown": False,
-                "write_acknowledged": False,
-            }
+        scope = self._scope_for_command(register_address, words)
         if scope is None:
             return {
                 "request_status": "failure", "error_category": "scope_not_allowed",
@@ -2466,9 +2490,17 @@ class AutonomousExecutionManager:
                 ["state_persistence_failed"])
         return None
 
+    def _refresh_writer_authorization(
+            self, authorization: Mapping[str, Any]) -> None:
+        refresh = getattr(self._writer, "refresh_authorization", None)
+        if callable(refresh):
+            refresh(authorization)
+
     def _ensure_authorization(self) -> dict[str, Any]:
-        return load_execution_authorization(
+        authorization = load_execution_authorization(
             self.config, now=self.wall_clock())
+        self._refresh_writer_authorization(authorization)
+        return authorization
 
     def _mode_requirements(self) -> tuple[tuple[str, ...], tuple[str, ...]]:
         if self.execution_config.mode == EXECUTION_MODE_SUPERVISED:
@@ -4235,6 +4267,7 @@ class AutonomousExecutionManager:
                 "outcome_unknown": False,
             }
         try:
+            self._refresh_writer_authorization(transaction["authorization"])
             return self._dispatch_command_words(
                 transaction["authorization"], register_address, words,
                 pre_write_words=pre_write_words, request_id=request_id,

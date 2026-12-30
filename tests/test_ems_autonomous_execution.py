@@ -17,6 +17,7 @@ import urllib.request
 import pytest
 
 from ari_sofar.control.interactive import InteractiveControlManager
+from ari_sofar.ems_controller import execution as execution_module
 from ari_sofar.ems_controller.api import StatusApi
 from ari_sofar.ems_controller.client import ReadOutcome
 from ari_sofar.ems_controller.config import (
@@ -1366,6 +1367,121 @@ def test_write_words_feed_in_limit_mapping_and_scope_checks(tmp_path):
             0x1023, words)["error_category"] == "value_not_allowed"
     assert extended_writer.write_words(
         0x1023, [1])["error_category"] == "scope_not_allowed"
+
+
+def test_write_client_refreshes_scopes_when_authorization_digest_changes(
+        tmp_path, monkeypatch):
+    now = datetime(2026, 12, 30, tzinfo=timezone.utc)
+    base_scopes = list(_authorization_payload()["scopes"])
+    config = load_controller_config(
+        _write_auth_with_scopes(tmp_path, base_scopes))
+    auth1 = load_autonomous_authorization(config, now=now)
+    writer = AutonomousGatewayWriteClient(config, auth1)
+    assert writer.authorization_refresh_count == 1
+    assert writer.refresh_authorization(auth1) is False
+    assert writer.authorization_refresh_count == 1
+    assert writer.write_words(
+        0x1105, [6, 1000, 1000, 0, 95]
+    )["error_category"] == "scope_not_allowed"
+
+    auth_path = tmp_path / "autonomous-authorization.json"
+    data = json.loads(auth_path.read_text())
+    data["scopes"].append(_remote_power_block_scope())
+    auth_path.write_text(json.dumps(data))
+    auth_path.chmod(0o600)
+    auth2 = load_autonomous_authorization(config, now=now)
+    assert auth2["authorization_sha256"] != auth1["authorization_sha256"]
+    assert writer.refresh_authorization(auth2) is True
+    assert writer.authorization_refresh_count == 2
+    assert writer.refresh_authorization(auth2) is False
+    assert writer.authorization_refresh_count == 2
+
+    writer._ownership = {
+        "lease_id": "lease-1", "owner_id": "owner-1",
+        "mode": "autonomous_control"}
+    calls = []
+
+    class FakeResponse:
+        status = 200
+
+        def __init__(self, payload):
+            self._raw = json.dumps(payload).encode("utf-8")
+
+        def read(self, limit=-1):
+            return self._raw
+
+    class FakeConnection:
+        def __init__(self, host, port, *args, **kwargs):
+            self.payload = None
+
+        def request(self, method, path, body=None, headers=None):
+            self.payload = json.loads(body.decode("utf-8"))
+            calls.append((method, path, dict(self.payload), dict(headers or {})))
+
+        def getresponse(self):
+            payload = self.payload
+            return FakeResponse({
+                "request_status": "success",
+                "protocol": "ari-rtu-gateway/1",
+                "request_id": payload["request_id"],
+                "operation": "write",
+                "function_code": 16,
+                "register_address": payload["register_address"],
+                "quantity": payload["quantity"],
+                "words": payload["words"],
+                "write_acknowledged": True,
+                "physical_transmission": True,
+                "readback_raw_words": payload["words"],
+            })
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(
+        execution_module.http.client, "HTTPConnection", FakeConnection)
+    result = writer.write_words(
+        0x1105, [6, 1000, 1000, 0, 95], request_id="req-1", nonce="n-1")
+    assert result["request_status"] == "success", result
+    assert result["readback_raw_words"] == [6, 1000, 1000, 0, 95]
+    assert calls and calls[0][0] == "POST"
+    assert calls[0][2]["register_address"] == 0x1105
+    assert calls[0][2]["words"] == [6, 1000, 1000, 0, 95]
+    assert writer.write_words(
+        0x1105, [6, 1000, 1000, 0, 79]
+    )["error_category"] == "value_not_allowed"
+    assert writer.write_words(
+        0x1110, [3])["request_status"] == "success"
+
+    data["scopes"] = [
+        scope for scope in data["scopes"]
+        if scope["kind"] != "remote_power_block"]
+    auth_path.write_text(json.dumps(data))
+    auth_path.chmod(0o600)
+    auth3 = load_autonomous_authorization(config, now=now)
+    assert writer.refresh_authorization(auth3) is True
+    assert writer.authorization_refresh_count == 3
+    assert writer.write_words(
+        0x1105, [6, 1000, 1000, 0, 95]
+    )["error_category"] == "scope_not_allowed"
+    assert writer.write_words(
+        0x1110, [3])["request_status"] == "success"
+
+    class FakeWriter:
+        def __init__(self):
+            self.authorizations = []
+
+        def refresh_authorization(self, authorization):
+            self.authorizations.append(authorization["authorization_sha256"])
+            return True
+
+    manager = object.__new__(AutonomousExecutionManager)
+    manager.config = config
+    manager.wall_clock = lambda: now
+    fake_writer = FakeWriter()
+    manager._writer = fake_writer
+    fresh = manager._ensure_authorization()
+    assert fresh["authorization_sha256"] == auth3["authorization_sha256"]
+    assert fake_writer.authorizations == [auth3["authorization_sha256"]]
 
 
 def _feed_in_controller(tmp_path: Path, *, include_scope: bool = True):
