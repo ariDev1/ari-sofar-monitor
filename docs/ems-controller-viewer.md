@@ -208,10 +208,16 @@ bounds. It remains shadow-reference-only.
 
 Manual Inverter Control remains a separate workspace, now available while ARI
 uses `shared_snapshot` if the device has exactly one configured enabled
-`remote_rtu` interface. When EMS owns control, the operator status reports
-`manual_handover_required` and the workspace shows an explicit **Take over
-manual control** action (confirmation, ownership release, no physical write);
+`remote_rtu` interface. When EMS owns control or the controller is in clean `monitoring`,
+the operator status reports `manual_handover_required` and the workspace shows
+an explicit **Take over manual control** action (confirmation, ownership
+release/state transition to `manual_ownership`, no physical write);
 authorization/session start is disabled with that exact reason until released.
+The controller advertises `manual-control` only when handover preconditions
+hold (no unresolved write, no restoration failure, no persistence/corruption
+block, and for `monitoring` no ownership conflict); restoration obligations,
+write budget/reserve state and original snapshot are preserved, and
+`fault`/`recovery_required` remain fail-closed.
 When manual ownership is active and no manual session is running, **Return to
 autonomous regulation** provides an explicit return through the controller's
 fresh-preflight Start path. Restore & finish remains the required session

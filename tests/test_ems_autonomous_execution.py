@@ -978,3 +978,170 @@ def test_viewer_proxy_execution_action_contract(tmp_path):
     with pytest.raises(EmsControllerProxyError) as exc_info:
         proxy.execution_action("not-an-action", {})
     assert exc_info.value.category == "invalid_action"
+
+
+def test_monitoring_manual_handover_is_non_physical_and_preserves_restoration(
+        tmp_path):
+    controller, gateway, ownership, _ = _controller(
+        tmp_path / "monitor-handover")
+    try:
+        assert controller.start_ems()["request_status"] == "success"
+        assert controller.stop_and_restore_ems()["request_status"] == "success"
+        status = controller.execution_status()
+        assert status["state"] == STATE_MONITORING
+        assert status["restoration_required"] is False
+        assert status["restoration_verified"] is True
+        assert status["restoration_failed"] is False
+        assert status["ownership"]["held"] is False
+        assert ownership.holder is None
+        assert status["actions"]["manual-control"] == {
+            "available": True, "reason": None}
+        original_path = (tmp_path / "monitor-handover" / "state" /
+                         "original-snapshot.json")
+        original_bytes = original_path.read_bytes()
+        writes_before = list(gateway.write_attempts)
+        result = controller.manual_control_ems()
+        assert result["request_status"] == "success", result
+        assert result["manual_handover_ready"] is True
+        assert result["physical_transmission"] is False
+        assert gateway.write_attempts == writes_before
+        after = controller.execution_status()
+        assert after["state"] == STATE_MANUAL_OWNERSHIP
+        assert after["reason"] == "manual_control_handover_ready"
+        assert after["ownership"]["held"] is False
+        assert ownership.holder is None
+        assert after["restoration_required"] is False
+        assert after["restoration_verified"] is True
+        assert after["restoration_failed"] is False
+        assert original_path.read_bytes() == original_bytes
+        events = [event for event in controller.events(limit=100)["events"]
+                  if event["event"] == "autonomous_manual_handover_ready"]
+        assert events
+        assert events[-1]["details"]["physical_transmission"] is False
+        assert events[-1]["details"]["ownership_released"] is True
+    finally:
+        controller.close()
+
+
+def test_monitoring_manual_handover_blocked_by_recovery_and_conflict(
+        tmp_path):
+    controller, gateway, ownership, _ = _controller(
+        tmp_path / "monitor-unresolved")
+    try:
+        unresolved = {
+            "register_address": 0x1187,
+            "register_hex": "0x1187",
+            "register_width": 6,
+            "expected_words": [0, 0, 0, 0, 0, 0],
+            "pre_write_words": [0, 0, 0, 100, 0, 400],
+            "request_id": "synthetic-monitoring-unresolved",
+            "no_automatic_retry": True,
+        }
+        controller.execution._unresolved_write = dict(unresolved)
+        controller.execution._state["unresolved_write"] = dict(unresolved)
+        status = controller.execution_status()
+        assert status["state"] == STATE_MONITORING
+        assert status["actions"]["manual-control"]["available"] is False
+        assert status["actions"]["manual-control"]["reason"] == (
+            "recovery_required")
+        blocked = controller.manual_control_ems()
+        assert blocked["request_status"] == "failure"
+        assert blocked["error_category"] == "recovery_required"
+        assert "recovery_required" in blocked["blockers"]
+        assert controller.execution_status()["state"] == STATE_MONITORING
+        assert gateway.write_attempts == []
+        assert ownership.holder is None
+    finally:
+        controller.close()
+
+    controller2, gateway2, ownership2, _ = _controller(
+        tmp_path / "monitor-restoration-failed")
+    try:
+        controller2.execution._record_restoration_failure_state(
+            "synthetic_restoration_failure", "synthetic test")
+        status = controller2.execution_status()
+        assert status["state"] == STATE_MONITORING
+        assert status["restoration_failed"] is True
+        assert status["actions"]["manual-control"]["available"] is False
+        assert status["actions"]["manual-control"]["reason"] == (
+            "recovery_required")
+        blocked = controller2.manual_control_ems()
+        assert blocked["request_status"] == "failure"
+        assert blocked["error_category"] == "recovery_required"
+        assert "restoration_failed" in blocked["blockers"]
+        assert controller2.execution_status()["state"] == STATE_MONITORING
+        assert gateway2.write_attempts == []
+        assert ownership2.holder is None
+    finally:
+        controller2.close()
+
+    class OwnershipWithStatus(FakeOwnership):
+        def ownership_status(self) -> dict:
+            lease = None
+            if self.holder is not None:
+                lease = {
+                    "mode": self.mode,
+                    "owner_id": self.holder,
+                    "write_authority": False,
+                }
+            return {"ownership": {
+                "lease": lease,
+                "local_acquisition_allowed": (
+                    lease is None or self.mode == "local_acquisition"),
+                "local_acquisition_paused_for_manual": (
+                    self.mode == "manual_control"),
+                "control_reservation_active": (
+                    self.mode in (
+                        "manual_control", "diagnostics_reserved")),
+            }}
+
+    ownership3 = OwnershipWithStatus()
+    ownership3.holder = "operator-manual"
+    ownership3.mode = "manual_control"
+    controller3, gateway3, _, _ = _controller(
+        tmp_path / "monitor-ownership-conflict", ownership=ownership3)
+    try:
+        status = controller3.execution_status()
+        assert status["state"] == STATE_MONITORING
+        assert status["actions"]["manual-control"]["available"] is False
+        assert status["actions"]["manual-control"]["reason"] == (
+            "ownership_conflict")
+        blocked = controller3.manual_control_ems()
+        assert blocked["request_status"] == "failure"
+        assert blocked["error_category"] == "ownership_conflict"
+        assert "ownership_conflict" in blocked["blockers"]
+        assert controller3.execution_status()["state"] == STATE_MONITORING
+        assert ownership3.holder == "operator-manual"
+        assert ownership3.mode == "manual_control"
+        assert gateway3.write_attempts == []
+    finally:
+        controller3.close()
+
+
+def test_manual_control_action_availability_reflects_preconditions(tmp_path):
+    controller, gateway, ownership, _ = _controller(tmp_path / "advertise")
+    try:
+        for state in (
+                STATE_ACTIVE, STATE_PAUSED, STATE_RECOVERING,
+                STATE_COMMUNICATION_LOST, STATE_MONITORING):
+            controller.execution._state["state"] = state
+            controller.execution._state["restoration_failed"] = False
+            controller.execution._state["restoration_failure"] = None
+            controller.execution._state["unresolved_write"] = None
+            controller.execution._unresolved_write = None
+            status = controller.execution_status()
+            assert status["actions"]["manual-control"]["available"] is True, (
+                state, status["actions"]["manual-control"])
+            assert status["actions"]["manual-control"]["reason"] is None
+        controller.execution._state["state"] = STATE_FAULT
+        status = controller.execution_status()
+        assert status["actions"]["manual-control"]["available"] is False
+        blocked = controller.manual_control_ems()
+        assert blocked["request_status"] == "failure"
+        assert blocked["error_category"] == "recovery_required"
+        assert "state_fault" in blocked["blockers"]
+        assert controller.execution_status()["state"] == STATE_FAULT
+        assert gateway.write_attempts == []
+        assert ownership.holder is None
+    finally:
+        controller.close()

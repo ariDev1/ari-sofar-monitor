@@ -232,7 +232,18 @@ Preserve single ownership per inverter/channel:
    `PAUSED_MANUAL` and releases its control reservation; the Viewer's existing
    authorization/review/apply/restore workflow then owns the device. The
    controller may continue read-only status if permitted, but never writes
-   while a manual lease exists.
+   while a manual lease exists. The `manual-control` action is a non-physical
+   ownership/state transition advertised for `active_regulation`, `paused`,
+   `recovering`, `communication_lost`, and clean `monitoring` states (for
+   example after a verified Stop & Restore). It is refused while an unresolved
+   write, `restoration_failed`, corruption/persistence failure, `fault`, or
+   `recovery_required` exists, and `monitoring` handover additionally requires
+   no local/gateway ownership conflict and available ownership status. It never
+   writes inverter settings and preserves `restoration_required`,
+   `restoration_verified`, `restoration_failed`, write-count/budget/reserve
+   state and the captured original snapshot; if the controller still holds an
+   autonomous lease it persists handover intent before releasing it and fails
+   closed if release fails.
 3. **Return to controller:** release of the manual session triggers a fresh
    readback capture by the controller. It does not blindly resume from stale
    state: it verifies actual mode/schedule, preflight, then applies the
@@ -588,9 +599,20 @@ readback/restoration gates above.
 8. Service installation layout/packaging across Omarchy and small low-power
    Linux: user vs system unit, state/config paths, dedicated service user,
    deployment/versioning with existing lifecycle tooling.
-9. How manual handover coordinates when the Controller is in `FAULT` or
-   `RECOVERY_REQUIRED`, and whether the Viewer may use the existing manual
-   apply beyond restoration while controller state is unresolved.
+9. **Resolved — manual handover from non-active states:** `manual-control`
+   now provides a documented, non-physical handover from clean
+   `monitoring` to `manual_ownership` (in addition to the existing
+   `active_regulation`, `paused`, `recovering`, and `communication_lost`
+   states). The advertised action is available only when authorization is
+   configured, there is no unresolved write, no `restoration_failed`, no
+   state corruption/persistence failure, and (for `monitoring`) local/gateway
+   ownership status is available with no conflicting lease. Handover preserves
+   all restoration fields and the original snapshot, does not write inverter
+   settings, and releases any controller-held autonomous lease with explicit
+   fail-closed handling. `fault` and `recovery_required` remain intentionally
+   excluded until resolved by the controller's explicit recovery/reconciliation
+   or restoration path; the Viewer must not use manual apply while controller
+   state is unresolved.
 
 ## 18. Phase 1 verification
 

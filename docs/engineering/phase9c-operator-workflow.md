@@ -127,10 +127,16 @@ Observed running state on the deployed `65374f8` revision:
    - Viewer operator status/API now reports `manual_handover_required` with the
      exact EMS handover reason before generic authorization-lock text.
    - Inverter Control displays an EMS workflow bar with:
-     - **Take over manual control** when EMS is actively regulating and owns
-       the device; explicit confirmation, calls the existing
-       `manual-control` action, stops autonomous writes/releases ownership and
-       preserves restoration; no physical write is sent.
+     - **Take over manual control** when EMS is actively regulating/owns the
+       device or is in clean `monitoring` (for example after verified Stop &
+       Restore); explicit confirmation calls the existing `manual-control`
+       action, stops autonomous writes, releases any controller lease and
+       enters `manual_ownership` while preserving restoration; no physical
+       write is sent. The action is advertised only when configured, without
+       unresolved write/restoration failure/persistence failure, and for
+       `monitoring` without local/gateway ownership conflict; `fault` and
+       `recovery_required` remain blocked pending explicit recovery or
+       reconciliation.
      - **Return to autonomous regulation** when manual ownership is active and
        no manual session is running; explicit confirmation, calls the existing
        `start` action, which revalidates ownership/preflight/budget/reserve.
@@ -171,7 +177,7 @@ Observed running state on the deployed `65374f8` revision:
 | Operation | Status | Reason / legitimate next action |
 |---|---|---|
 | View actual settings and ownership | Working | Fresh owner/controller status shown; no write. |
-| Take over manual control | Corrected / working (synthetic) | Use Inverter Control **Take over manual control** or EMS Controller **Manual Control**; explicit action releases autonomous ownership with no physical write. Requires live EMS proxy. |
+| Take over manual control | Corrected / working (synthetic) | Use Inverter Control **Take over manual control** or EMS Controller **Manual Control**; explicit non-physical action releases autonomous ownership or transitions clean `monitoring` to `manual_ownership`, preserving restoration fields/budget. Requires live EMS proxy and no unresolved write, restoration failure, persistence/corruption block, fault/recovery state, or ownership conflict. |
 | Start authorized manual session | Corrected / working | After handover, open Session & authorization, confirm on-site/shutdown authorization and start. Blocked with exact reason while EMS still owns control, setup missing/invalid, or no acknowledgement. |
 | Fresh control telemetry | Working | Shared owner snapshot and dynamic `local_acquisition_snapshot` evidence; preflight fails closed when stale/invalid. |
 | Edit/change Passive Gdes/Blo/Bup | Corrected / working | Requires handover, active authorized session and verified Passive context; signed integer text entry fixed; review/apply remains atomic six-word 0x1187/6. |

@@ -5964,15 +5964,28 @@ class AutonomousExecutionManager:
                         "obligation preserved",
                 settings_changed=False, physical_transmission=False)
 
+    def _manual_handover_ownership_blockers(self) -> list[str]:
+        """Read-only ownership conflict/status blockers for monitoring handover."""
+        blockers: list[str] = []
+        local_blockers, _ = self._readiness_local_ownership_blockers()
+        gateway_blockers, _ = self._readiness_gateway_ownership_blockers()
+        for blocker in (*local_blockers, *gateway_blockers):
+            if blocker not in blockers:
+                blockers.append(blocker)
+        return blockers
+
     def manual_control(self) -> dict[str, Any]:
         with self._lock:
             persistence_blocked = self._persistence_blocked_result()
             if persistence_blocked is not None:
                 return persistence_blocked
             state = self._state.get("state")
-            if state == STATE_RECOVERY_REQUIRED or self._unresolved_write or \
+            if state in (STATE_RECOVERY_REQUIRED, STATE_FAULT) or \
+                    self._unresolved_write or \
                     self._state.get("restoration_failed"):
                 blockers = ["recovery_required"]
+                if state == STATE_FAULT:
+                    blockers.append("state_fault")
                 if self._state.get("restoration_failed"):
                     blockers.append("restoration_failed")
                 return self._blocked_result(
@@ -5986,6 +5999,21 @@ class AutonomousExecutionManager:
                     f"Manual handover refused during transitional state "
                     f"{state!r}",
                     [f"state_{state}"])
+            if state == STATE_MONITORING:
+                ownership_blockers = \
+                    self._manual_handover_ownership_blockers()
+                if ownership_blockers:
+                    conflict = any(
+                        blocker in (
+                            "ownership_conflict",
+                            "gateway_command_ownership_conflict")
+                        for blocker in ownership_blockers)
+                    return self._blocked_result(
+                        "ownership_conflict" if conflict
+                        else ownership_blockers[0],
+                        "Manual handover blocked by ownership conflict or "
+                        "unavailable ownership status; no write was sent",
+                        ownership_blockers)
             if self._state.get("ownership_held"):
                 # Persist the handover intent before releasing the lease so an
                 # interruption between release and final state persistence can
@@ -8376,6 +8404,47 @@ class AutonomousExecutionManager:
                     1, pending_target).get("error_category"))
         else:
             activate_reference_reason = None
+        manual_control_states = (
+            STATE_ACTIVE, STATE_PAUSED, STATE_RECOVERING,
+            STATE_COMMUNICATION_LOST, STATE_MONITORING)
+        if state == STATE_MONITORING:
+            if readiness is not None:
+                monitoring_ownership_blockers = list(
+                    readiness.get("ownership_blockers") or [])
+            else:
+                monitoring_ownership_blockers = \
+                    self._manual_handover_ownership_blockers()
+        else:
+            monitoring_ownership_blockers = []
+        manual_control_available = (
+            configured and state in manual_control_states and
+            not restoration_failed and not persistence_blocked and
+            not self._unresolved_write and
+            not (state == STATE_MONITORING and
+                 bool(monitoring_ownership_blockers)))
+        manual_control_reason = reason or "not_active"
+        manual_control_blockers: list[str] | None = None
+        if not manual_control_available and state == STATE_MONITORING:
+            if self._unresolved_write:
+                manual_control_reason = "recovery_required"
+                manual_control_blockers = ["recovery_required"]
+            elif restoration_failed:
+                manual_control_reason = "recovery_required"
+                manual_control_blockers = [
+                    "recovery_required", "restoration_failed"]
+            elif persistence_blocked or not configured:
+                pass
+            elif monitoring_ownership_blockers:
+                conflict = any(
+                    blocker in (
+                        "ownership_conflict",
+                        "gateway_command_ownership_conflict")
+                    for blocker in monitoring_ownership_blockers)
+                manual_control_reason = (
+                    "ownership_conflict" if conflict
+                    else monitoring_ownership_blockers[0])
+                manual_control_blockers = list(
+                    monitoring_ownership_blockers)
         return {
             "start": action(
                 start_available, start_reason, start_blockers or None),
@@ -8408,11 +8477,8 @@ class AutonomousExecutionManager:
                 not restoration_failed and not persistence_blocked,
                 reason or "not_active"),
             "manual-control": action(
-                configured and state in (
-                    STATE_ACTIVE, STATE_PAUSED, STATE_RECOVERING,
-                    STATE_COMMUNICATION_LOST) and
-                not restoration_failed and not persistence_blocked,
-                reason or "not_active"),
+                manual_control_available, manual_control_reason,
+                manual_control_blockers),
             "stop-restore": action(
                 configured and bool(self._original) and
                 self._state.get("restoration_required") and
