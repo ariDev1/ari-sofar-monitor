@@ -2426,10 +2426,14 @@ function buildOverview() {
       window.setTimeout(() => state.elements.profile_blo_w?.focus(), 0);
     }
   });
-  profileRow.append(
-    el("span", {className: "operator-label"}, "Verified current settings"),
-    applied, appliedDetail, editToggle);
-  overview.append(profileRow);
+  const settingsTable = el("div", {
+    className: "operator-settings-table", id: "unified-settings-table",
+    role: "table", "aria-label": "Applied and desired settings",
+  });
+  profileRow.setAttribute("role", "row");
+  const appliedRowLabel = el("span", {className: "operator-label",
+    role: "rowheader"}, "Verified current settings");
+  profileRow.append(appliedRowLabel, applied, appliedDetail, editToggle);
 
   const storedTargetRow = el("div", {
     className: "operator-profile-row operator-stored-target",
@@ -2437,14 +2441,16 @@ function buildOverview() {
   });
   const storedTarget = el("strong", {
     className: "operator-applied-value", id: "unified-stored-target",
+    role: "cell",
   }, "—");
   const storedTargetDetail = el("span", {
     className: "operator-mode-detail", id: "unified-stored-target-detail",
   }, "Stored EMS reference — not verified applied settings");
+  storedTargetRow.setAttribute("role", "row");
   storedTargetRow.append(
-    el("span", {className: "operator-label"}, "Stored EMS target"),
+    el("span", {className: "operator-label", role: "rowheader"},
+      "Stored EMS target"),
     storedTarget, storedTargetDetail);
-  overview.append(storedTargetRow);
 
   const pendingRow = el("div", {
     className: "operator-profile-row operator-pending-settings",
@@ -2452,15 +2458,18 @@ function buildOverview() {
   });
   const pending = el("strong", {
     className: "operator-pending operator-applied-value", id: "unified-pending",
-    dataset: {pending: "false"},
+    dataset: {pending: "false"}, role: "cell",
   }, "None");
   const pendingDetail = el("span", {
     className: "operator-mode-detail", id: "unified-pending-detail",
   }, "Pending settings are not applied until confirmed");
+  pendingRow.setAttribute("role", "row");
   pendingRow.append(
-    el("span", {className: "operator-label"}, "Pending settings"),
+    el("span", {className: "operator-label", role: "rowheader"},
+      "Pending settings"),
     pending, pendingDetail);
-  overview.append(pendingRow);
+  settingsTable.append(profileRow, storedTargetRow, pendingRow);
+  overview.append(settingsTable);
 
   const liveRow = el("div", {className: "unified-live-row operator-live-row",
     id: "unified-live-measurements", "aria-label": "Live measurements"});
@@ -3284,12 +3293,13 @@ function renderPrimaryOperatorControls({controller, configured, staleControls}) 
   restorationReason.textContent = reasonText;
   restorationReason.hidden = !reasonText;
   if (chosen) {
-    restorationButton.textContent = `${chosen.label} — ${chosen.destination}`;
+    restorationButton.textContent = chosen.label;
     restorationButton.title = chosen.available
-      ? `${chosen.actionLabel}. ${chosen.title || chosen.destination}`.trim()
+      ? `${chosen.actionLabel}. Destination: ${chosen.destination}. ${chosen.title || ""}`.trim()
       : reasonText;
     restorationButton.setAttribute("aria-label",
       `${chosen.label} — destination ${chosen.destination}`);
+    restorationButton.dataset.destination = chosen.destination;
   } else {
     restorationButton.textContent = restoration.ambiguous
       ? "Restore selected obligation" : "Restoration unavailable";

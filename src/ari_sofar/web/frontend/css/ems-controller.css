@@ -1122,3 +1122,586 @@
 @media (max-width: 760px) {
   .control-authority-segmented { grid-template-columns: minmax(0, 1fr); }
 }
+
+/* ============================================================
+   Control panel visual refinement (visual-only).
+   Scoped to the Control panel; preserves all workflow controls.
+   ============================================================ */
+.inverter-control-panel {
+  padding: 6px 8px 7px;
+  --control-gap: 5px;
+  --control-button-height: 22px;
+  --control-label-size: .46rem;
+  --control-body-size: .54rem;
+  --control-value-size: .62rem;
+}
+.inverter-control-panel .control-shell,
+.inverter-control-panel .control-inline { gap: var(--control-gap); }
+.inverter-control-panel .control-card { padding: 4px 6px; }
+.inverter-control-panel .control-card h4 {
+  font: 700 .58rem/1.25 var(--mono);
+  letter-spacing: .02em;
+}
+
+/* Shared compact button sizing inside the operator surface (dialogs excluded). */
+.inverter-control-panel .control-operator-actions button,
+.inverter-control-panel .control-operator-details > summary,
+.inverter-control-panel .operator-manual-context-actions button,
+.inverter-control-panel .operator-primary-actions .control-restore-button,
+.inverter-control-panel .operator-edit-button,
+.inverter-control-panel .control-change-actions button {
+  min-height: var(--control-button-height);
+  height: auto;
+  padding: 2px 8px;
+  border-radius: var(--radius-control);
+  font: 600 .52rem/1.2 var(--mono);
+  letter-spacing: .01em;
+  box-sizing: border-box;
+}
+.inverter-control-panel .control-operator-actions .control-close,
+.inverter-control-panel .operator-summary-tools .control-close {
+  min-height: var(--control-button-height);
+  padding: 2px 8px;
+  font: 600 .52rem/1.2 var(--mono);
+}
+
+/* Summary header and three equal operating/authority cards. */
+.inverter-control-panel .unified-overview.operator-summary-card {
+  gap: 3px;
+  padding: 0 8px 5px;
+}
+.inverter-control-panel .operator-summary-header {
+  min-height: 26px;
+  margin: 0 -8px;
+  padding: 3px 10px;
+}
+.inverter-control-panel .operator-device-name {
+  font: 800 .72rem/1.15 var(--mono);
+  letter-spacing: .06em;
+}
+.inverter-control-panel .operator-eyebrow,
+.inverter-control-panel .operator-label {
+  font: 600 0.46rem/1.2 var(--mono);
+  letter-spacing: .07em;
+}
+.inverter-control-panel .operator-status-pill {
+  font: 700 .48rem/1.25 var(--mono);
+  padding: 0 5px;
+}
+.inverter-control-panel .operator-mode-summary {
+  gap: 3px;
+  margin-top: 3px;
+}
+.inverter-control-panel .operator-mode-card {
+  min-height: 40px;
+  padding: 3px 6px 4px;
+  border-left-width: 2px;
+  background: var(--inset);
+  align-content: start;
+}
+.inverter-control-panel .operator-mode-card .operator-label {
+  font-size: 0.46rem;
+  color: var(--muted);
+}
+.inverter-control-panel .operator-mode-card .operator-mode-value {
+  font: 800 .58rem/1.2 var(--mono);
+}
+.inverter-control-panel .operator-mode-detail,
+.inverter-control-panel .operator-operation {
+  font: 500 0.46rem/1.2 var(--mono);
+  max-height: 2.5em;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+.inverter-control-panel .operator-selected-mode .operator-mode-detail[data-pending="false"] {
+  display: none;
+}
+.inverter-control-panel .operator-selected-mode .operator-mode-detail[data-pending="true"] {
+  color: var(--warning);
+  font-weight: 600;
+}
+
+/* Compact aligned applied / desired / pending settings table. */
+.inverter-control-panel .operator-settings-table {
+  display: grid;
+  margin-top: 3px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+  background: var(--surface);
+  overflow: hidden;
+  min-width: 0;
+}
+.inverter-control-panel .operator-profile-row {
+  display: grid;
+  grid-template-columns: 132px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 2px 8px;
+  padding: 3px 6px;
+  border-top: 1px solid var(--row-divider);
+  min-width: 0;
+  background: transparent;
+}
+.inverter-control-panel .operator-profile-row:first-child {
+  border-top: 0;
+  padding-top: 3px;
+}
+.inverter-control-panel .operator-profile-row > .operator-label {
+  color: var(--muted);
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.inverter-control-panel .operator-applied-value {
+  font: 600 .54rem/1.3 var(--mono);
+  min-width: 0;
+  flex: none;
+  overflow-wrap: anywhere;
+}
+.inverter-control-panel #unified-applied-detail { display: none !important; }
+.inverter-control-panel #unified-stored-target-detail,
+.inverter-control-panel #unified-pending-detail { display: none !important; }
+.inverter-control-panel .operator-stored-target .operator-applied-value {
+  color: var(--text);
+}
+.inverter-control-panel .operator-pending {
+  font: 700 .54rem/1.3 var(--mono);
+  color: var(--warning);
+}
+.inverter-control-panel .operator-pending[data-pending="false"] {
+  color: var(--muted);
+  font-weight: 600;
+}
+.inverter-control-panel .operator-edit-button {
+  justify-self: end;
+  margin-left: 0;
+  min-height: var(--control-button-height);
+  padding: 2px 7px;
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.inverter-control-panel .unified-live-row.operator-live-row {
+  gap: 2px 4px;
+  padding-top: 4px;
+}
+.inverter-control-panel .operator-live-row .unified-live-stamp { font-size: 0.46rem; }
+.inverter-control-panel .operator-live-row .unified-live-item {
+  padding: 0 4px;
+  border-color: var(--row-divider);
+  background: var(--surface);
+}
+.inverter-control-panel .operator-live-row .unified-live-label { font-size: 0.46rem; }
+.inverter-control-panel .operator-live-row .unified-live-value { font-size: .54rem; }
+.inverter-control-panel .operator-live-row .unified-live-unit { font-size: 0.46rem; }
+
+/* Control-mode choices: three equal targets with a clear active state. */
+.inverter-control-panel .operator-primary-controls { gap: 4px; padding-top: 4px; }
+.inverter-control-panel .operator-manual-context-actions {
+  gap: 5px;
+  padding: 4px 6px;
+  border-color: var(--row-divider);
+  background: var(--surface-2);
+}
+.inverter-control-panel #control-authorize-open {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.inverter-control-panel #ems-transfer-to-ems {
+  border-color: var(--border-strong);
+  background: var(--surface);
+  color: var(--text);
+}
+.inverter-control-panel .operator-authority-choice { gap: 4px; }
+.inverter-control-panel .operator-choice-title {
+  color: var(--muted);
+  font: 700 0.46rem/1.2 var(--mono);
+  letter-spacing: .08em;
+}
+.inverter-control-panel .control-authority-segmented {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 4px;
+  align-items: stretch;
+}
+.inverter-control-panel .control-authority-option {
+  min-height: 46px;
+  padding: 4px 7px;
+  gap: 2px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  align-content: start;
+  box-sizing: border-box;
+}
+.inverter-control-panel .control-authority-option:hover:not(:disabled) {
+  border-color: var(--accent);
+  background: var(--surface-2);
+}
+.inverter-control-panel .control-authority-option[data-selected="true"] {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--text);
+  box-shadow: inset 0 -2px 0 var(--accent), inset 0 0 0 1px var(--accent-soft);
+}
+.inverter-control-panel .control-authority-title {
+  font: 800 .6rem/1.15 var(--mono);
+}
+.inverter-control-panel .control-authority-option[data-selected="true"] .control-authority-title {
+  color: var(--accent);
+}
+.inverter-control-panel .control-authority-detail {
+  font: 500 0.46rem/1.25 var(--mono);
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+.inverter-control-panel .control-authority-option[data-selected="true"] .control-authority-detail {
+  color: var(--text);
+}
+.inverter-control-panel .operator-authority-note {
+  padding: 3px 6px;
+  border-left: 2px solid var(--warning);
+  background: var(--warn-soft);
+  color: var(--warning);
+  font: 600 .48rem/1.3 var(--mono);
+}
+
+/* Restoration destination and compact action. */
+.inverter-control-panel .operator-restoration-choice {
+  gap: 3px;
+  padding: 4px 6px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-panel);
+  background: var(--surface-2);
+}
+.inverter-control-panel .operator-restoration-choice .operator-choice-title {
+  color: var(--muted);
+}
+.inverter-control-panel .operator-restoration-destination {
+  padding: 3px 6px;
+  border: 1px solid var(--row-divider);
+  border-radius: var(--radius-control);
+  background: var(--inset);
+  color: var(--text);
+  font: 600 .5rem/1.3 var(--mono);
+}
+.inverter-control-panel .control-restoration-action {
+  justify-self: start;
+  width: auto;
+  min-height: var(--control-button-height);
+  max-width: 100%;
+  padding: 2px 8px;
+  white-space: normal;
+  font: 600 .5rem/1.2 var(--mono);
+}
+.inverter-control-panel .operator-restoration-reason {
+  color: var(--muted);
+  font: 500 0.46rem/1.3 var(--mono);
+}
+.inverter-control-panel #control-restoration-scope {
+  min-height: 22px;
+  padding: 1px 5px;
+  font: 600 .5rem/1.25 var(--mono);
+}
+
+/* Secondary operating-mode selector. */
+.inverter-control-panel .control-mode-choice-card {
+  gap: 2px;
+  padding: 4px 6px;
+  border-color: var(--row-divider);
+  background: var(--surface-2);
+}
+.inverter-control-panel .control-mode-choice-card .control-setting-heading {
+  align-items: center;
+  gap: 4px;
+}
+.inverter-control-panel .control-mode-choice-card .control-setting-heading h4 {
+  color: var(--muted);
+  font: 600 .48rem/1.25 var(--mono);
+  letter-spacing: .07em;
+  text-transform: uppercase;
+}
+.inverter-control-panel #control-mode-scope { display: none; }
+.inverter-control-panel #control-mode-actual {
+  margin-left: auto;
+  color: var(--text);
+  font: 700 .7rem/1.2 var(--mono);
+}
+.inverter-control-panel .control-mode-segmented {
+  gap: 3px;
+}
+.inverter-control-panel .control-mode-segment {
+  min-height: 28px;
+  padding: 2px 6px;
+  gap: 0;
+  border-color: var(--row-divider);
+  background: var(--surface);
+  color: var(--text);
+  align-content: center;
+}
+.inverter-control-panel .control-mode-segment-title {
+  font: 700 .52rem/1.2 var(--mono);
+  color: var(--text);
+}
+.inverter-control-panel .control-mode-segment-detail {
+  font: 500 0.46rem/1.15 var(--mono);
+  color: var(--muted);
+}
+.inverter-control-panel .control-mode-segment.is-selected {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  box-shadow: inset 0 -1px 0 var(--accent);
+}
+.inverter-control-panel .control-mode-segment.is-selected .control-mode-segment-title {
+  color: var(--accent);
+}
+.inverter-control-panel .control-mode-segment.is-verified:not(.is-selected)::after {
+  font-size: 0.46rem;
+  padding: 0 2px;
+}
+.inverter-control-panel #control-settings-card .control-mode-desc {
+  font: 500 0.46rem/1.25 var(--mono);
+  color: var(--muted);
+}
+.inverter-control-panel #control-mode-verified {
+  margin: 0;
+  font: 500 0.46rem/1.25 var(--mono);
+  color: var(--muted);
+}
+.inverter-control-panel #control-mode-verified[data-pending="true"] {
+  color: var(--warning);
+  font-weight: 600;
+}
+.inverter-control-panel #control-mode-availability {
+  font: 500 0.46rem/1.25 var(--mono);
+  color: var(--warning);
+}
+.inverter-control-panel #control-self-use-block h4 { display: none; }
+.inverter-control-panel #control-self-use-description,
+.inverter-control-panel #control-battery-description {
+  font: 500 0.46rem/1.25 var(--mono);
+  color: var(--muted);
+  margin: 0;
+}
+.inverter-control-panel #control-schedule-block .control-target-scope { display: none; }
+
+/* Compact aligned Passive settings table. */
+.inverter-control-panel #control-settings-card {
+  padding: 3px 0 0;
+  border: 0;
+  background: transparent;
+  gap: 2px;
+}
+.inverter-control-panel #control-settings-card .control-self-use-block,
+.inverter-control-panel #control-settings-card .control-peak-shaving-block,
+.inverter-control-panel #control-settings-card .control-passive-block {
+  margin-top: 2px;
+  padding: 3px 0 0;
+  border-top: 1px solid var(--row-divider);
+  gap: 2px;
+}
+.inverter-control-panel .control-passive-block .control-setting-heading {
+  margin: 0 0 2px;
+}
+.inverter-control-panel .control-passive-block .control-setting-heading h4 {
+  font: 700 .54rem/1.2 var(--mono);
+}
+.inverter-control-panel .control-schedule-head,
+.inverter-control-panel .control-passive-block .control-schedule-row {
+  grid-template-columns: minmax(110px, 1.4fr) 76px minmax(100px, 1fr);
+  grid-template-areas:
+    "title verified desired"
+    "slider slider slider";
+  column-gap: 8px;
+  align-items: center;
+}
+.inverter-control-panel .control-schedule-head {
+  padding: 0 4px 2px;
+  color: var(--muted);
+  font: 600 0.46rem/1.2 var(--mono);
+  letter-spacing: .05em;
+  text-transform: uppercase;
+}
+.inverter-control-panel .control-schedule-head span:nth-child(2) { text-align: right; }
+.inverter-control-panel .control-passive-block .control-schedule-row {
+  padding: 3px 4px;
+  border-top: 1px solid var(--row-divider);
+  gap: 1px 8px;
+}
+.inverter-control-panel .control-passive-block .control-schedule-title {
+  display: block;
+  min-width: 0;
+}
+.inverter-control-panel .control-passive-block .control-schedule-title strong {
+  display: block;
+  font: 700 .52rem/1.25 var(--mono);
+  color: var(--text);
+}
+.inverter-control-panel .control-passive-block .control-schedule-title > span {
+  display: none;
+}
+.inverter-control-panel .control-passive-block .control-schedule-verified {
+  grid-area: verified;
+  text-align: right;
+  font: 700 .53rem/1.2 var(--mono);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.inverter-control-panel .control-passive-block .control-schedule-controls {
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 1px 4px;
+}
+.inverter-control-panel .control-passive-block .control-schedule-proposed {
+  display: none;
+}
+.inverter-control-panel .control-passive-block .control-schedule-row input.control-schedule-number,
+.inverter-control-panel .control-passive-block .control-schedule-row input[type="number"] {
+  min-height: 20px;
+  padding: 1px 4px;
+  font: 700 .54rem/1.1 var(--mono);
+}
+.inverter-control-panel .control-passive-block .control-schedule-row input[type="range"] {
+  height: 14px;
+  margin: 0;
+}
+.inverter-control-panel .control-passive-block .control-schedule-row.is-modified,
+.inverter-control-panel .control-peak-row.is-modified {
+  background: var(--warn-soft);
+  box-shadow: inset 2px 0 0 var(--warning);
+}
+.inverter-control-panel .control-passive-block .control-schedule-row.is-modified input.control-schedule-number,
+.inverter-control-panel .control-peak-row.is-modified .control-peak-proposed input {
+  border-color: var(--warning);
+}
+.inverter-control-panel .control-passive-block .control-schedule-atomic-note {
+  margin: 2px 0 0;
+  padding-top: 2px;
+  font: 500 0.46rem/1.3 var(--mono);
+  color: var(--muted);
+}
+
+/* Peak Shaving table aligned with Passive table. */
+.inverter-control-panel .control-peak-table-head,
+.inverter-control-panel .control-peak-row {
+  grid-template-columns: minmax(108px, 1.35fr) 76px minmax(100px, 1fr);
+  gap: 1px 8px;
+  padding: 3px 4px;
+}
+.inverter-control-panel .control-peak-table-head {
+  padding-bottom: 2px;
+  font-size: 0.46rem;
+  letter-spacing: .05em;
+  text-transform: uppercase;
+}
+.inverter-control-panel .control-peak-table-head > :nth-child(2) { text-align: right; }
+.inverter-control-panel .control-peak-setting { font: 700 .52rem/1.25 var(--mono); }
+.inverter-control-panel .control-peak-current {
+  text-align: right;
+  font: 700 .53rem/1.2 var(--mono);
+}
+.inverter-control-panel .control-peak-proposed input[type="number"] {
+  min-height: 20px;
+  padding: 1px 4px;
+  font: 700 .54rem/1.1 var(--mono);
+}
+.inverter-control-panel .control-peak-warning,
+.inverter-control-panel .control-peak-validation,
+.inverter-control-panel .control-peak-status {
+  font-size: 0.46rem;
+  line-height: 1.3;
+}
+
+/* Unified pending-change bar: pending values use warning consistently. */
+.inverter-control-panel .control-change-bar {
+  padding: 4px 6px;
+  gap: 2px 8px;
+  border-color: var(--border);
+  background: var(--surface-2);
+}
+.inverter-control-panel .control-change-bar[data-has-changes="true"] {
+  border-color: var(--warning);
+  background: var(--warn-soft);
+}
+.inverter-control-panel .control-change-label {
+  color: var(--muted);
+  font: 700 0.46rem/1.2 var(--mono);
+  letter-spacing: .07em;
+}
+.inverter-control-panel .control-pending-summary {
+  font: 600 .51rem/1.3 var(--mono);
+}
+.inverter-control-panel .control-pending-summary[data-has-changes="true"] { color: var(--warning); }
+.inverter-control-panel .control-pending-summary[data-has-changes="false"] { color: var(--muted); }
+.inverter-control-panel .control-pending-steps,
+.inverter-control-panel .control-apply-reason {
+  font-size: 0.46rem;
+  line-height: 1.3;
+}
+.inverter-control-panel .control-pending-destination {
+  border-left-color: var(--warning);
+  background: var(--warn-soft);
+  color: var(--text);
+  font: 600 .47rem/1.3 var(--mono);
+}
+.inverter-control-panel .control-change-actions .control-apply-changes,
+.inverter-control-panel .control-change-actions .control-discard-changes {
+  min-width: 0;
+  min-height: var(--control-button-height);
+  padding: 2px 8px;
+  font: 600 .5rem/1.2 var(--mono);
+}
+.inverter-control-panel .control-change-bar[data-has-changes="true"] .control-apply-changes {
+  border-color: var(--warning);
+  background: var(--warn-soft);
+  color: var(--warning);
+}
+
+/* Compact disclosures and remaining secondary text. */
+.inverter-control-panel .operator-unavailable {
+  border-color: var(--row-divider);
+  background: transparent;
+}
+.inverter-control-panel .operator-unavailable > summary {
+  padding: 2px 5px;
+  color: var(--muted);
+  font: 600 .46rem/1.35 var(--mono);
+}
+.inverter-control-panel .operator-unavailable[open] > summary { color: var(--accent); }
+.inverter-control-panel .operator-details-card {
+  border-color: var(--row-divider);
+  background: var(--surface-2);
+}
+.inverter-control-panel .operator-details-card > summary {
+  padding: 3px 6px;
+  color: var(--muted);
+  font: 600 .48rem/1.35 var(--mono);
+}
+.inverter-control-panel .operator-details-card[open] > summary { color: var(--accent); }
+.inverter-control-panel .control-advanced-card,
+.inverter-control-panel .control-research-details {
+  padding: 3px 6px;
+  border-color: var(--row-divider);
+  background: var(--surface-2);
+}
+.inverter-control-panel .control-advanced-summary,
+.inverter-control-panel .control-research-details > summary {
+  font: 600 .48rem/1.4 var(--mono);
+  color: var(--muted);
+}
+.inverter-control-panel .control-advanced-card[open] > .control-advanced-summary,
+.inverter-control-panel .control-research-details[open] > summary { color: var(--accent); }
+.inverter-control-panel .control-settings-status,
+.inverter-control-panel #control-settings-status {
+  font-size: 0.46rem;
+  color: var(--muted);
+}
+@media (max-width: 640px) {
+  .inverter-control-panel .control-authority-segmented { grid-template-columns: minmax(0, 1fr); }
+  .inverter-control-panel .operator-profile-row { grid-template-columns: minmax(90px, .6fr) minmax(0, 1.4fr) auto; }
+}
+@media (max-width: 760px) {
+  .inverter-control-panel .control-passive-block .control-schedule-row,
+  .inverter-control-panel .control-schedule-head {
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-areas: "title verified" "desired desired" "slider slider";
+  }
+  .inverter-control-panel .control-schedule-head { grid-template-areas: none; }
+}

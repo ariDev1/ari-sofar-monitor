@@ -180,10 +180,14 @@ def test_external_ems_summary_stays_compact_and_shows_restoration_destination(
                 assert "Battery minimum 100 W" in stored
                 stop_restore = page.locator("#ems-stop-restore")
                 assert stop_restore.is_visible() and stop_restore.is_enabled()
-                assert "Max charging power 0 W" in stop_restore.inner_text()
-                assert "timeout 0 s / action 0" in stop_restore.inner_text()
-                assert "Destination:" in page.locator(
+                assert stop_restore.inner_text().strip() == "Stop & Restore"
+                restoration_destination = page.locator(
                     "#control-restoration-destination").inner_text()
+                assert "Destination:" in restoration_destination
+                assert "Max charging power 0 W" in restoration_destination
+                assert "timeout 0 s / action 0" in restoration_destination
+                assert "Max charging power 0 W" in (
+                    stop_restore.get_attribute("aria-label") or "")
                 assert page.locator("#operator-unavailable-actions button").count() == 0
                 assert page.locator("#operator-actions-heading").count() == 0
                 assert page.locator("#operator-primary-actions-heading").count() == 0
