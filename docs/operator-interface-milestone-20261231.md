@@ -1,41 +1,136 @@
-# Operator-interface milestone — 2026-12-31
+# Coordinated control and reliability milestone — 2026-12-31
 
-Status: **published operator-interface milestone for the verified deployed
-components**. This record documents the Local / Manual / EMS operator
-architecture, supported transitions and restoration behavior, the
-Save-current-settings-to-EMS workflow, operator terminology and confirmation
-dialogs, actual deployed revisions and rollback procedures, and the exact
-verification boundary. It is a presentation/operator-workflow milestone record;
-it does not claim full physical acceptance or a full release regression run.
+Status: **published coordinated control and reliability milestone for the
+verified deployed components**. This record documents the Local / Manual / EMS
+operator architecture, SQLite database lifecycle hardening, standardized
+operator message presentation, recovered control capabilities and the shared
+per-device/firmware applicability model, supported transitions and restoration
+behavior, Save-current-settings-to-EMS, actual deployed revisions and rollback
+procedures, and the exact verification boundary. It does not claim full
+physical acceptance or a full release regression run.
 
 ## Published revisions and milestone tags
 
 | Component | Host | Verified running revision | Milestone tag | Deployment / process identity |
 |---|---|---|---|---|
-| Workstation Viewer | Workstation / ARI | `09f65fb2fe71ee511360e10b4400d499c65a98c5` | **`operator-interface-milestone-20261231-viewer`** | Immutable snapshot `.ari-sofar-runtime/deployments/20261231T140320Z-09f65fb2fe71-b571fc63b302-5ce025`; `ari-sofar-monitor.service`; verified through `/api/v1/application` |
-| EMS controller | Omarchy/home (ARI) | `11fb23c85acc83dc3d6bac366391d6f5f589a985` | **`operator-interface-milestone-20261231-controller`** | Isolated snapshot `/home/rene/Projects/ari-sofar-ems-controller-11fb23c` and per-revision venv; active PID `2527093` at verification |
-| EMS controller | Toshi/Labor | `11fb23c85acc83dc3d6bac366391d6f5f589a985` | **`operator-interface-milestone-20261231-controller`** | Isolated snapshot `/home/rene/Projects/ari-sofar-ems-controller-11fb23c` and per-revision venv; active PID `21141` at verification |
+| Workstation Viewer | Workstation / ARI | `058fa806c0d1eaf95fc93f50116eb800be44152c` | **`coordinated-control-reliability-milestone-20261231`** | Immutable snapshot `.ari-sofar-runtime/deployments/20261231T170903Z-058fa806c0d1-96af4c79bcda-a8cdf6`; `ari-sofar-monitor.service`; verified through `/api/v1/application` |
+| EMS controller | Omarchy/home (ARI) | `058fa806c0d1eaf95fc93f50116eb800be44152c` | **`coordinated-control-reliability-milestone-20261231`** | Isolated snapshot `/home/rene/Projects/ari-sofar-ems-controller-058fa80` and per-revision venv; active PID `2638138` at deployment verification |
+| EMS controller | Toshi/Labor | `058fa806c0d1eaf95fc93f50116eb800be44152c` | **`coordinated-control-reliability-milestone-20261231`** | Isolated snapshot `/home/rene/Projects/ari-sofar-ems-controller-058fa80` and per-revision venv; active PID `52618` at deployment verification |
 
-The Workstation Viewer deployment is `20261231T140320Z-09f65fb2fe71-b571fc63b302-5ce025`.
-The previous Viewer snapshot `20261231T134845Z-4f447032d82e-2b2bcc7fd500-db3184`
-(`4f447032d82ed45def8e37f607ed5d779e35acc4`) is preserved for rollback.
+The Workstation Viewer deployment is `20261231T170903Z-058fa806c0d1-96af4c79bcda-a8cdf6`.
+The previous Viewer deployment `20261231T163817Z-fd7b82f605dc-512d3246f03f-aed98e`
+(`fd7b82f`) is preserved for rollback; the older `27649a6` deployment was
+pruned by the minimum-two deployment retention policy. Controller rollback
+targets are the preserved `11fb23c` isolated snapshot/venv on both hosts and
+unit backups `.bak-pre-058fa80` (pointing to `11fb23c`); older pre-11fb23c
+baseline bundles and `.bak-pre-11fb23c` remain preserved.
 
 Both controller services were verified active from the same isolated
-`11fb23c` snapshot/venv, and the snapshot's runtime paths (`pyproject.toml`,
-`requirements.lock`, `registers`, `src`) were compared byte-for-byte with
-commit `11fb23c` (`digest
-1fb758a4bbe55bdcdfa2169c99db1261aa4525e7b17f6d5f9c1f4d1f2a259bb8`).
-The Omarchy and Toshi gateways and local-acquisition owners were not changed
-or restarted by the operator-interface deployments; their revisions and
-preserved rollback state remain in [deployment-revisions](deployment-revisions.md)
-and [labor-operational-baseline-20261231](labor-operational-baseline-20261231.md).
+`058fa80` snapshot/venv; the snapshot runtime paths (`pyproject.toml`,
+`requirements.lock`, `registers`, `src`) matched commit `058fa80` exactly
+(LC_ALL=C file-manifest hash
+`abe376eb67a9a18c486944831aa8de684b786393704487c776adf0120bbecc20`; new venv
+package copies matched the snapshot with zero non-pycache differences). The
+Omarchy and Toshi gateways and local-acquisition owners were not changed or
+restarted by any deployment; their revisions and preserved rollback state
+remain in [deployment-revisions](deployment-revisions.md) and
+[labor-operational-baseline-20261231](labor-operational-baseline-20261231.md).
 
-Existing baseline/release tags and rollback references were preserved:
+Previous milestone and baseline tags were preserved unchanged:
+`operator-interface-milestone-20261231-viewer` (`09f65fb`),
+`operator-interface-milestone-20261231-controller` (`11fb23c`),
 `v0.11.0`, `labor-baseline-20261231-workstation`,
-`labor-baseline-20261231-toshi`, the 2026-12-31 `pre-11fb23c` baseline bundles,
-the `d676173` and `fd827cc` controller rollback targets, and the preserved
-Workstation Viewer snapshot above. No branch was deleted, no history was
-rewritten and `main` was not merged.
+`labor-baseline-20261231-toshi`, and the 2026-12-31 `pre-11fb23c` baseline
+bundles, along with `d676173`/`fd827cc` rollback targets and earlier research
+findings. No branch was deleted, no history was rewritten and `main` was not
+merged.
+
+## SQLite database lifecycle hardening
+
+The Viewer lifecycle was hardened in `fd7b82f` (documented in `1e212f0` and
+[application-lifecycle](application-lifecycle.md)) after a `SIGBUS` was observed
+in SQLite WAL/SHM handling while an older Viewer process was writing WAL:
+
+- `/api/v1/application` now reports initialized `database_schema_version=9`
+  and a matching `database_identity`, and the lifecycle validates running
+  deployment identity/schema against authoritative service metadata and the
+  active manifest.
+- While the Viewer is running, update/restart/rollback checks active control
+  sessions, authorization, unresolved restoration requirements and schema
+  compatibility through the authoritative live control/application APIs without
+  opening the live measurement/control-audit databases independently.
+- After verified graceful stop and ownership release, the final read-only
+  database schema check runs against the quiescent database. Failed post-stop
+  validation preserves the active deployment pointer and restarts the previous
+  compatible deployment; otherwise the service fails closed with explicit
+  reporting.
+- Legacy managed Viewers without the new metadata are supported only through
+  verified active-manifest fallback; partial or mismatched metadata fails
+  closed. SQLite journal/checkpoint, retention, storage architecture and control
+  logic were unchanged.
+- The SIGBUS investigation concluded that low disk/OOM were not the cause and
+  the independent live-database lifecycle connection was a plausible trigger,
+  not a conclusively proven root cause. Crash evidence
+  `/var/crash/_usr_bin_python3.14.1000.crash` was preserved untouched and no
+  large database backup was created during the fix or deployment.
+
+## Standardized operator message presentation
+
+The presentation-only revision `27649a6` (documented in `c7a0f39` and
+[operator-message-standard](operator-message-standard.md)) standardized Control
+and shared Viewer messages onto semantic tones: Information (neutral, no
+colored border), Success (green text + green left border after confirmed
+outcomes), Pending (orange text, no border), Warning (orange text + full orange
+border + subtle background), and Error/Blocked (red text + full red border +
+subtle background). Live operational warnings clear from authoritative state
+while historical System Log/audit history remains preserved; critical warnings
+remain visible and message classes no longer rely on component-specific colors.
+The follow-up was presentation-only and did not change controllers, gateways,
+acquisition or inverter settings.
+
+## Recovered control capabilities and per-device applicability model
+
+Revision `058fa80` reconciled the supervised 2026-12-30 ARI evidence and unified
+control applicability across Manual Viewer preflight and EMS controller apply
+actions:
+
+- **ARI Passive mode-3 power-factor** (`2026-12-30`): command/readback verified
+  `[6,1000,1000,0,95]`, `+20 var` observed on inverter AC, exact original
+  `[0,1000,1000,0,100]` restored. It is `applicable` and physically verified,
+  exposed through the existing Manual Inverter AC controls, and bound to exact
+  device `inverter_home` / firmware `V120005` / protocol `01.36` / mode 3.
+- **ARI Passive feed-in limitation** (`2026-12-30`): `[1,1]` accepted,
+  readback verified and `[0,0]` restored, but electrical effectiveness was not
+  observed. It is recorded as command/readback/restore verified with
+  `electrical_effectiveness_verified=false` and is exposed only as an explicitly
+  qualified experimental control — not proven curtailment. The effective
+  research/authorization bound is displayed directly (`0..500 W` in 100 W steps
+  in the current configuration), preserving — not silently expanding — the
+  existing authorized limit.
+- **ARI Peak Shaving mode transition** (`2026-12-30`): Passive mode 3 → Peak
+  Shaving mode 4 set/readback/on-site observation and restoration to mode 3 was
+  verified with thresholds and the Passive schedule unchanged; actual Peak
+  Shaving electrical response was untested. Outdated capability descriptions
+  and threshold information were corrected: ARI persists 100/100 W with an
+  accepted classification-B decision; Labor has 0/0 W, exact restoration is not
+  established and threshold writes remain unavailable pending a separate
+  operator decision.
+- **One authoritative per-device/firmware/protocol applicability model** is
+  shared by Manual preflight and EMS controller apply actions. Unlisted
+  combinations remain conservatively unverified/fail-closed and Labor inherits
+  no ARI evidence. New apply restrictions are not applied to restoration actions;
+  existing captured restoration paths remain available.
+- **Guarded EMS actions** (feed-in limit, power factor, Peak Shaving thresholds,
+  operating-mode set/restore) are exposed in the existing Viewer EMS control
+  interface using the existing confirmation dialog, action-availability reasons,
+  readback/status refresh and no-retry flow; no command implementation was
+  duplicated.
+- **Remaining classifications corrected:** extended ten-word Passive scheduling
+  is unsupported/withheld for the installed firmware profiles and remains
+  blocked (legacy recovery parsing preserved); Unbalanced Support remains
+  uncommissioned/blocked after exception `0x04`; authorization capability context
+  now resolves in the verified operating mode; Labor Peak Shaving blocker text
+  distinguishes unavailable threshold configuration from missing thresholds.
 
 ## Local / Manual / EMS control architecture
 
@@ -186,38 +281,80 @@ restored and verified`), rather than ambiguous text such as `EMS stopped`.
 
 ## Verification completed
 
-Completed for this milestone:
+Completed for this coordinated milestone:
 
-* Git working tree clean on `feature/operator-interface-simplification`,
-  synchronized with `origin/feature/operator-interface-simplification`; local
-  and remote annotated milestone tags verified.
-* Workstation Viewer running revision and deployment ID verified live through
-  `./status-sofar-monitor.sh` and `/api/v1/application`; deployed static assets
-  checked; previous deployment snapshot preserved.
-* Omarchy and Toshi controller services verified active from the isolated
-  `ari-sofar-ems-controller-11fb23c` snapshot/venv, with running process paths
-  and snapshot runtime-file digest matching commit `11fb23c` exactly.
-* Focused synthetic/browser verification completed through the day's milestone
-  work: Local/Manual/EMS authority and transitions; authoritative three-field
-  status summary and equal-width layout; pending operating-mode changes in
-  Pending settings; contextual manual authorization; routine service details
-  in advanced diagnostics; communication/critical warnings; styled modal
-  keyboard/cancel/focus/duplicate protections; terminology and table alignment;
-  Save-to-EMS ARI/Labor preview/confirm/no-change/rollback and cross-device
-  isolation; Phase 11 profile review/apply, named profiles, restoration preview
-  and ordered steps; extended/Peak Shaving/Passive synthetic workflows; and
-  targeted control-mode backend checks.
-* Documentation checks (`scripts/test.sh docs`) and whitespace checks passed.
+- Git working tree clean on `feature/operator-interface-simplification`,
+  synchronized with `origin/feature/operator-interface-simplification`; annotated
+  milestone tag `coordinated-control-reliability-milestone-20261231` published,
+  with all earlier tags preserved. Labor's workstation repository remote was
+  verified reachable and able to see the published development branch/tag
+  through Git without changing its working tree.
+- Viewer revision `058fa80` verified live through `/api/v1/application`
+  (`running_revision=058fa80`, deployment
+  `20261231T170903Z-058fa806c0d1-96af4c79bcda-a8cdf6`, `database_schema_version=9`,
+  matching `database_identity`); deployed static `ems-controller.js` includes
+  the guarded EMS functions interface; fresh online telemetry confirmed for
+  both `inverter_home` and `inverter_lab`.
+- Both EMS controllers verified active from isolated `058fa80` snapshots/venvs
+  on Omarchy and Toshi; process cwd/ExecStart paths matched the new isolated
+  paths, snapshot runtime-file manifest matched commit `058fa80`, venv package
+  copies matched the snapshot, and both controller processes reported
+  `ari-sofar-ems-controller 0.11.0` online. Viewer compatibility matrix reported
+  matching `0.11.0` contracts for Viewer, EMS controller, local acquisition and
+  gateway.
+- Pre-deployment gate verified both controllers `monitoring` with no active
+  regulation, ownership lease, active manual session/authorization, unresolved
+  write or restoration obligation. Deployment-time verification confirmed
+  unchanged actual settings (ARI Passive mode 3 / schedule `0/0/0` / timeout
+  `0/0`; Labor Self-use mode 0 / schedule `0/0/0` / timeout `0/0`), unchanged
+  desired reference `3/0/100/400`, unchanged `write_count_boot=14` during
+  deployment, and unchanged hashes of stored state/profile/config/authorization
+  files. Controller restarts were limited to `ari-sofar-ems-controller.service`;
+  gateways and local-acquisition services were neither restarted nor modified.
+  Subsequent operator-initiated EMS activity after the deployment window is
+  recorded in System Log and is outside the deployment verification boundary.
+- Post-deployment capability checks confirmed: ARI Passive power-factor
+  `applicable` and physically verified; ARI Passive feed-in `applicable` with
+  explicit experimental qualification and `electrical_effectiveness_verified=false`;
+  effective feed-in bounds `0..500 W`; reactive Q/active limits/remote on-off
+  and Unbalanced Support fail-closed; extended Passive `unsupported`; Labor
+  Self-use capabilities present without ARI Passive evidence inheritance;
+  authorization setup resolved in verified operating mode; no experimental
+  commands executed.
+- Focused implementation verification passed before deployment: operating-mode
+  matrix/evidence tests, commissioning baseline, EMS autonomous execution
+  (including no-inheritance, mode-4 threshold gate and restoration-path tests),
+  affected physical-preflight tests, interactive control, control recovery,
+  authorization integration, control profiles, supervision integration,
+  operator control modes, Peak Shaving control and EMS controller panel browser
+  verification; changed Python files and both changed JavaScript files passed
+  syntax/compile checks; documentation link checks and `git diff --check`
+  passed. No exhaustive full-release regression suite was run.
 
-Not completed at this milestone:
+## Rollback procedures
 
-* No exhaustive full-release regression suite was run for these final
-  presentation refinements; focused directly affected tests were used.
-* No new inverter write, controller restart, service restart, production
-  configuration change, ownership change or restoration action was performed
-  while publishing this milestone.
-* Physical acceptance of all transitions on both ARI and Labor under real
-  operating conditions remains outstanding as detailed below.
+- **Viewer:** run `./update-sofar-monitor.sh --rollback` (after the hardened
+  lifecycle checks and quiescent schema validation) to activate the preserved
+  `20261231T163817Z-fd7b82f605dc-512d3246f03f-aed98e` (`fd7b82f`) deployment.
+  The `27649a6` deployment was pruned by two-deployment retention; earlier
+  operator-interface tags remain in Git history.
+- **Omarchy/home EMS controller:** restore the unit from
+  `/home/rene/.config/systemd/user/ari-sofar-ems-controller.service.bak-pre-058fa80`
+  (which points back to `/home/rene/Projects/ari-sofar-ems-controller-11fb23c`
+  and `/home/rene/.local/venvs/ari-sofar-ems-11fb23c/bin/python`), then
+  `systemctl --user daemon-reload` and restart only
+  `ari-sofar-ems-controller.service`. The `11fb23c` snapshot/venv are preserved
+  and no state migration was introduced.
+- **Toshiba/Labor EMS controller:** perform the same unit restore from
+  `ari-sofar-ems-controller.service.bak-pre-058fa80` pointing to its preserved
+  `11fb23c` snapshot/venv and restart only the EMS controller service. The
+  shared gateway/local-acquisition installations, PIDs and pinned rollback
+  targets were never changed; older `.bak-pre-11fb23c` and baseline bundles
+  remain preserved for earlier rollback targets.
+- Rollback steps do not automatically stop/restore inverter regulation, change
+  stored EMS profiles or rewrite authorization/ownership/restoration state;
+  preserve and review live control state first, especially if regulation is
+  active.
 
 ## Remaining physical acceptance requirements
 
@@ -243,7 +380,17 @@ claimed by this milestone:
    are in verified Fixed Passive mode, including no-change, changed-profile
    rollback and cross-device isolation checks while confirming no inverter
    write or authority change occurs.
-5. Labor/ARI operator visual acceptance in the actual themes/viewports and
+5. Real-device end-to-end Viewer acceptance of the recovered controls: ARI
+   Passive power-factor apply/readback/restore through the Manual UI;
+   independent electrical verification of Passive feed-in effectiveness (still
+   unverified/experimental); Peak Shaving threshold-write/restoration and
+   electrical response on ARI; and the explicit operator decision for Labor
+   Peak Shaving threshold capability (currently unavailable/pending decision).
+6. Resolve the Unbalanced Support exception `0x04` cause and any separately
+   authorized Passive-mode commissioning for reactive-Q/active limits/remote
+   on-off; validate the guarded EMS actions UI end-to-end under explicit
+   operator authorization.
+7. Labor/ARI operator visual acceptance in the actual themes/viewports and
    acceptance of the final documentation and rollback rehearsal by the owner.
 
 ## Follow-up deployment — operator message presentation standard
