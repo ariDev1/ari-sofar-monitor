@@ -3,14 +3,17 @@
 Status: **verified deployment record for the Workstation Viewer, Omarchy/home
 components and Toshiba/Labor components**, updated 2026-12-31 UTC on branch
 `feature/operator-interface-simplification`. Controller services remain at
-`11fb23c85acc83dc3d6bac366391d6f5f589a985`; the Viewer has the authoritative
-Control status-summary and message refinement
-`09f65fb2fe71ee511360e10b4400d499c65a98c5` deployed with
-`4f447032d82ed45def8e37f607ed5d779e35acc4` preserved as the rollback target.
-Annotated milestone tags `operator-interface-milestone-20261231-viewer`
-(`09f65fb`) and `operator-interface-milestone-20261231-controller`
-(`11fb23c`) publish these deployed revisions; see
-[operator-interface-milestone-20261231](operator-interface-milestone-20261231.md).
+`11fb23c85acc83dc3d6bac366391d6f5f589a985`; the Viewer now has the shared
+semantic operator-message presentation
+`27649a6f22b384997383c4930faae264b1dcc325` deployed with the operator-interface
+milestone deployment `09f65fb2fe71ee511360e10b4400d499c65a98c5`
+(`20261231T140320Z-09f65fb2fe71-b571fc63b302-5ce025`) preserved as the rollback
+target. Annotated milestone tags
+`operator-interface-milestone-20261231-viewer` (`09f65fb`) and
+`operator-interface-milestone-20261231-controller` (`11fb23c`) preserve those
+published milestone revisions; see
+[operator-interface-milestone-20261231](operator-interface-milestone-20261231.md)
+and [operator-message-standard](operator-message-standard.md).
 The Labor operational baseline is recorded
 in [labor-operational-baseline-20261231](labor-operational-baseline-20261231.md).
 This is an operational record; no credentials, tokens, private device
@@ -23,7 +26,7 @@ earlier deployments and verification notes remain in Git history.
 
 | Component / host | User service | Executable / runtime snapshot | Verified Git revision | Deployment / process identity | Verification status |
 |---|---|---|---|---|---|
-| Workstation Viewer | `ari-sofar-monitor.service` (workstation) | Managed immutable snapshot `.ari-sofar-runtime/deployments/20261231T140320Z-09f65fb2fe71-b571fc63b302-5ce025` via `.ari-sofar-runtime/launcher.py` and `.venv/bin/python` | `09f65fb2fe71ee511360e10b4400d499c65a98c5` (`feature/operator-interface-simplification`, clean, pushed; authoritative status summary and verified action messages; tag `operator-interface-milestone-20261231-viewer`) | `deployment_id=20261231T140320Z-09f65fb2fe71-b571fc63b302-5ce025`; listens `127.0.0.1:8788`; previous deployment `20261231T134845Z-4f447032d82e-2b2bcc7fd500-db3184` (`4f44703`) preserved | **Verified live** through `./status-sofar-monitor.sh`, `/api/v1/application` (`running_revision=09f65fb`) and deployed static JS/CSS assets containing the three-field status summary and verified message handling; no controller, gateway or acquisition service was restarted |
+| Workstation Viewer | `ari-sofar-monitor.service` (workstation) | Managed immutable snapshot `.ari-sofar-runtime/deployments/20261231T161634Z-27649a6f22b3-7c918632c0b9-dd92c0` via `.ari-sofar-runtime/launcher.py` and `.venv/bin/python` | `27649a6f22b384997383c4930faae264b1dcc325` (`feature/operator-interface-simplification`, clean, pushed; shared semantic message presentation; tag `operator-interface-milestone-20261231-viewer` remains at `09f65fb`) | `deployment_id=20261231T161634Z-27649a6f22b3-7c918632c0b9-dd92c0`; listens `127.0.0.1:8788`; previous deployment `20261231T140320Z-09f65fb2fe71-b571fc63b302-5ce025` (`09f65fb`) preserved for rollback | **Verified live** through `./status-sofar-monitor.sh`, `/api/v1/application` (`running_revision=27649a6`) and deployed static CSS/JS assets containing the shared severity rules/helpers; focused Control/redesign browser and docs checks passed; no controller, gateway or acquisition service was restarted |
 | Omarchy/home EMS controller | `ari-sofar-ems-controller.service` (Omarchy) | Isolated snapshot `/home/rene/Projects/ari-sofar-ems-controller-11fb23c` / per-revision venv `/home/rene/.local/venvs/ari-sofar-ems-11fb23c/bin/python` | `11fb23c85acc83dc3d6bac366391d6f5f589a985` (snapshot `ari-sofar-ems-controller-11fb23c`; tag `operator-interface-milestone-20261231-controller`) | Tarball snapshot + per-revision venv; active PID `2527093` verified 2026-12-31; snapshot runtime-file digest matches `11fb23c`; service reports `0.11.0`; previous snapshot/venv `d676173` and unit backup `.bak-pre-11fb23c` preserved; baseline `/home/rene/.local/state/ari-sofar-baselines/20261231T122359Z-pre-11fb23c-omarchy` | **Verified live** 2026-12-31; state `manual_ownership` (`manual_control_handover_ready`), `restoration_required=true` preserved, `unresolved_write=null`, `active_regulation=false`, ownership released, actual mode `3` / schedule `0/100/400` / timeout `0/0` unchanged, `release-manual-ownership` present but unavailable (`restoration_obligation_active`) |
 | Omarchy/home RS-485 gateway | `ari-sofar-gateway.service` (Omarchy) | `/home/rene/Projects/ari-sofar-gateway-73dc63c` / `/home/rene/.local/venvs/ari-sofar-gateway-73dc63c/bin/ari-sofar-gateway` | Snapshot `73dc63c134b4ca2d55f0007731affda1a27fb490` | Tarball snapshot + per-revision venv; `config.py` updated to the current autonomous-rule implementation (including mode 4 and `0x1130/4` capability support) | **Unchanged / not restarted** 2026-12-31; last verified 2026-12-30; gateway `73dc63c` snapshot with updated `config.py`; contract `ari-rtu-gateway/1` |
 | Omarchy/home local acquisition owner | `ari-sofar-local-acquisition.service` (Omarchy) | `/home/rene/Projects/ari-sofar-ram-first-local-20261228` / `/home/rene/.local/venvs/ari-sofar-ram-first-local-20261228/bin/python` | Unchanged from prior deployment (`f66170e`-compatible snapshot) | Tarball snapshot + per-revision venv; not changed in the 2026-12-30/2026-12-31 deployments | **Unchanged / not restarted** 2026-12-31; read-only acquisition; last verified 2026-12-30 |
@@ -53,9 +56,10 @@ earlier deployments and verification notes remain in Git history.
 ## Rollback availability
 
 - **Workstation Viewer:** `./update-sofar-monitor.sh --rollback` restores the
-  preserved `20261231T134845Z-4f447032d82e-2b2bcc7fd500-db3184` (`4f44703`)
-  deployment; older `11fb23c`/baseline copies remain in the
-  `20261231T122359Z-pre-11fb23c` baseline bundle.
+  preserved `20261231T140320Z-09f65fb2fe71-b571fc63b302-5ce025` (`09f65fb`)
+  operator-interface milestone deployment. The earlier `4f44703` deployment
+  snapshot was pruned by the minimum-two deployment retention policy after this
+  update.
 - **Omarchy/home EMS controller:** restore the unit from
   `ari-sofar-ems-controller.service.bak-pre-11fb23c` (or the baseline bundle),
   point it back to `/home/rene/Projects/ari-sofar-ems-controller-d676173` and
@@ -87,15 +91,18 @@ code expose the corresponding autonomous rules. See
   no active faults. Controller desired configuration remains Fixed Passive and
   performs no writes while `monitoring`; do not Start EMS unless intentionally
   re-entering autonomous Passive regulation.
-- Toshi has no running Viewer; the Workstation Viewer at `09f65fb` proxies the
+- Toshi has no running Viewer; the Workstation Viewer at `27649a6` proxies the
   Toshi gateway, snapshot API and controller through separate Labor tunnels.
 - Workstation Viewer is running immutable snapshot
-  `20261231T140320Z-09f65fb2fe71-b571fc63b302-5ce025` (`09f65fb`) with the
-  previous `20261231T134845Z-4f447032d82e-2b2bcc7fd500-db3184` (`4f44703`)
-  deployment preserved for rollback. This presentation-only Control
-  status-summary refinement changes only Control frontend assets
-  (`ems-controller.css`, `ems-controller.js`, `inverter-control.js`) and
-  focused tests; backend, parameter semantics, authorization, confirmation
+  `20261231T161634Z-27649a6f22b3-7c918632c0b9-dd92c0` (`27649a6`) with the
+  operator-interface milestone deployment
+  `20261231T140320Z-09f65fb2fe71-b571fc63b302-5ce025` (`09f65fb`) preserved
+  for rollback. This presentation/standardization change updates shared message
+  styling and Control frontend message classification
+  (`control.css`, `ems-controller.css`, `ems-controller.js`,
+  `inverter-control.js`), focused browser tests and the
+  [operator message standard](operator-message-standard.md); backend, safety
+  gates, parameter semantics, authorization, command verification, confirmation
   workflows, controllers, inverters and acquisition are unchanged. Annotated
   milestone tags preserve `09f65fb` (Viewer) and `11fb23c` (controller); the
   complete operator-interface milestone record and remaining physical

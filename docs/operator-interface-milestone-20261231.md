@@ -245,3 +245,27 @@ claimed by this milestone:
    write or authority change occurs.
 5. Labor/ARI operator visual acceptance in the actual themes/viewports and
    acceptance of the final documentation and rollback rehearsal by the owner.
+
+## Follow-up deployment — operator message presentation standard
+
+A presentation-only follow-up after this milestone standardized Control and
+shared Viewer message semantics in the
+[operator message presentation standard](operator-message-standard.md):
+Information (neutral, no colored border), Success (green text + green left
+border after confirmed outcomes), Pending (orange text, no border), Warning
+(orange text + full orange border + subtle background) and Error/Blocked (red
+text + full red border + subtle background). Existing message classes were
+consolidated onto shared theme-token rules; live operational warnings remain
+separate from historical command feedback, obsolete warnings clear from
+authoritative state while System Log/audit history is preserved, and critical
+warnings/details remain visible without duplication.
+
+The follow-up Viewer revision `27649a6f22b384997383c4930faae264b1dcc325` was
+deployed as `20261231T161634Z-27649a6f22b3-7c918632c0b9-dd92c0` on
+2026-12-31 UTC, preserving this milestone's Viewer deployment
+`20261231T140320Z-09f65fb2fe71-b571fc63b302-5ce025` (`09f65fb`) as the
+rollback target. The published milestone tags were not moved. No controller,
+gateway, acquisition or inverter change was made. Focused synthetic browser
+coverage for each severity, both Dark/Light themes, authoritative warning
+resolution, retained critical warnings, no duplicates and historical-feedback
+separation passed; see [deployed component revisions](deployment-revisions.md).

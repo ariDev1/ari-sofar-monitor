@@ -1,10 +1,14 @@
 # Operator message presentation standard
 
-Status: **implemented in the Viewer frontend and verified with focused synthetic
-browser tests**. This document is the authoritative presentation standard for
-Control messages and shared Viewer message surfaces. It changes presentation
-only; safety gates, authorization, command verification, restoration rules and
-warning conditions remain unchanged.
+Status: **implemented in the Viewer frontend, verified with focused synthetic
+browser tests and deployed in Viewer revision
+`27649a6f22b384997383c4930faae264b1dcc325`** (deployment
+`20261231T161634Z-27649a6f22b3-7c918632c0b9-dd92c0`), with the
+operator-interface milestone deployment `09f65fb` preserved for rollback. See
+[deployed component revisions](deployment-revisions.md). This document is the
+authoritative presentation standard for Control messages and shared Viewer
+message surfaces. It changes presentation only; safety gates, authorization,
+command verification, restoration rules and warning conditions remain unchanged.
 
 ## Semantic severities
 
