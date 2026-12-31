@@ -2159,22 +2159,40 @@ def _restoration_step_kinds(original: Mapping[str, Any],
     return kinds
 
 
-def _feed_in_limit_scope_bounds(authorization) -> tuple[dict[str, list[int]], str]:
+def _effective_feed_in_limit_bounds(
+        limits: Mapping[str, int] | None = None) -> dict[str, list[int]]:
+    """Effective reviewed bounds, preserving the EMS research grid cap."""
+    max_feed_w = FEED_IN_LIMIT_MAX_BOUNDS["feed_in_power_limit_w"][1]
+    if isinstance(limits, Mapping):
+        max_grid = max(int(limits.get("max_grid_import_w", 0)),
+                       int(limits.get("max_grid_export_w", 0)))
+        max_feed_w = min(max_feed_w, max(0, (max_grid // 100) * 100))
+    return {
+        "feed_in_limitation_mode": list(
+            FEED_IN_LIMIT_MAX_BOUNDS["feed_in_limitation_mode"]),
+        "feed_in_power_limit_w": [0, max_feed_w],
+    }
+
+
+def _feed_in_limit_scope_bounds(
+        authorization,
+        limits: Mapping[str, int] | None = None
+        ) -> tuple[dict[str, list[int]], str]:
     if authorization is not None:
         scope = authorization.scope_for(FEED_IN_LIMIT_ADDRESS, FEED_IN_LIMIT_WIDTH)
         if scope is not None and scope.kind == "feed_in_limit":
             return ({field: list(bounds)
                      for field, bounds in scope.bounds_dict.items()},
                     "active_authorization_scope")
-    return ({field: list(bounds)
-             for field, bounds in FEED_IN_LIMIT_MAX_BOUNDS.items()},
-            "reviewed_documentary_bounds")
+    return (_effective_feed_in_limit_bounds(limits),
+            "reviewed_documentary_and_ems_research_bounds")
 
 
 def _public_feed_in_limit_control(
         evidence: Mapping[str, Any], session: Mapping[str, Any] | None,
         authorization, proposed_values: Mapping[str, Any] | None = None,
-        capabilities: Mapping[str, Any] | None = None
+        capabilities: Mapping[str, Any] | None = None,
+        *, limits: Mapping[str, int] | None = None
 ) -> dict[str, Any]:
     actual = feed_in_limit_values_from_config(
         evidence.get("configuration_readback") or {})
@@ -2183,7 +2201,7 @@ def _public_feed_in_limit_control(
                if session else original)
     proposed = (dict(proposed_values or {}) if proposed_values is not None
                 else dict(original if session else actual))
-    bounds, bounds_source = _feed_in_limit_scope_bounds(authorization)
+    bounds, bounds_source = _feed_in_limit_scope_bounds(authorization, limits)
     scope = (authorization.scope_for(FEED_IN_LIMIT_ADDRESS, FEED_IN_LIMIT_WIDTH)
              if authorization is not None else None)
     available = bool(scope is not None and scope.kind == "feed_in_limit")
@@ -2219,6 +2237,10 @@ def _public_feed_in_limit_control(
         "physical_commissioning_status": capability_command.get(
             "physical_commissioning_status"),
         "active_authorization_available": available,
+        "operating_mode_qualification": capability_function.get(
+            "operating_mode_qualification"),
+        "operating_mode_qualifications": capability_function.get(
+            "operating_mode_qualifications") or {},
     }
     return {
         "register_address": FEED_IN_LIMIT_ADDRESS,
@@ -2259,18 +2281,21 @@ def _public_feed_in_limit_control(
             "identical. Grid-code profile/protections are never modified."),
         "physical_executable": False,
         "note": (
-            "Physically command/readback verified and restored on ARI "
-            "V120005/01.36 Self-use; this evidence is not inherited by other "
+            "Physically command/readback/restore verified on ARI "
+            "V120005/01.36 Self-use and in explicitly qualified ARI Passive "
+            "mode; Passive electrical effectiveness is unverified and this is "
+            "not proven curtailment. Evidence is not inherited by other "
             "devices or firmware versions. Requires deployed gateway support, "
-            "explicit feed_in_limit authorization scope, verified Self-use "
-            "operating mode and exact original two-word restoration."
+            "explicit feed_in_limit authorization scope, a verified applicable "
+            "mode for this exact device/firmware and exact original two-word "
+            "restoration."
             if feed_in_capability_dimensions.get(
                 "physical_command_verified") else
             "Supervised control ready; no ARI-specific physical commissioning "
             "evidence is inherited. Requires deployed gateway support, "
             "commissioned feed_in_limit function, explicit authorization scope, "
-            "verified Self-use operating mode and exact original two-word "
-            "restoration."),
+            "a verified applicable mode for this device/firmware and exact "
+            "original two-word restoration."),
     }
 
 
@@ -2472,10 +2497,11 @@ def _public_peak_shaving_control(
         "mode_threshold_ordering_note": (
             "Configure thresholds in verified Self-use (mode 0) before "
             "entering Peak Shaving (mode 4). Do not write 0x1130/4 while mode 4 "
-            "is active. Under accepted classification B restore the original "
-            "operating mode only and retain configured thresholds; exact "
-            "threshold restoration is not claimed for the observed original "
-            "zero thresholds."),
+            "is active. ARI observed/persisted thresholds are 100/100 W with "
+            "accepted classification-B persistence and retain configured "
+            "thresholds on mode-only restore; Labor observed 0/0 W is not "
+            "exactly restorable and threshold writes remain unavailable "
+            "pending a separate operator decision."),
         "current_mode": current_mode,
         "physical_readback_complete": complete,
         "original_snapshot_complete": original_complete,
@@ -2536,11 +2562,16 @@ def _public_peak_shaving_control(
             ("unavailable_pending_operator_decision"
              if not physical_writes_enabled else "unavailable")),
         "note": (
-            "Peak Shaving mode 4 and exact atomic 0x1130/4 threshold group "
-            "implemented; physical threshold writes remain unavailable unless "
-            "a separate documented operator decision enables the persistent "
-            "configuration path. 0x1134/0x1135 remain mask-unsupported and "
-            "are never exposed."),
+            "Peak Shaving mode 4 selection/restoration and exact atomic "
+            "0x1130/4 threshold group implemented. ARI 2026-12-30 Passive-3 "
+            "to Peak-4 set/readback/restore was physically verified with "
+            "thresholds and Passive schedule unchanged; actual Peak Shaving "
+            "electrical response remains untested. Persisted thresholds are "
+            "100/100 W on ARI with accepted classification-B persistence and "
+            "0/0 W on Labor where exact restoration is not established and "
+            "threshold writes remain unavailable pending a separate operator "
+            "decision. 0x1134/0x1135 remain mask-unsupported and are never "
+            "exposed."),
     }
 
 
@@ -2744,8 +2775,10 @@ def _public_remote_power_control(evidence: Mapping[str, Any],
         "original_snapshot_complete": original_complete,
         "mode_dependency_note": (
             "Documentation describes 0x1105-0x110B as an independent real-time "
-            "control block gated by 0x1105 flags; first V120005/01.36 commissioning "
-            "is restricted to verified Self-use mode 0 / on-grid state 2."),
+            "control block gated by 0x1105 flags. Applicability is resolved per "
+            "exact device/firmware verified mode: ARI Passive mode-3 "
+            "power-factor is physically verified; Q/active limits in Passive "
+            "and all Labor Passive combinations remain fail-closed."),
         "flags_contract": (
             "bit0 active output/input percentage limits; bit1 reactive enable; "
             "bit2 reactive mode 0=Q target / 1=PF target; higher bits not written"),
@@ -3757,6 +3790,20 @@ class InteractiveControlManager:
                                                     LABOR_DEVICE_ID)
         return current, ari, labor
 
+    def _verified_mode_for_device(self, device) -> int | None:
+        evidence, _ari, _labor = self._evidence_pair(device)
+        records = _actual_records(evidence)
+        mode = _actual_int(records.get("energy_storage_mode"))
+        with self._lock:
+            session = self._sessions.get(device.id)
+            if isinstance(session, Mapping):
+                session_mode = (session.get("current_verified") or {}).get(
+                    "energy_storage_mode")
+                if isinstance(session_mode, int) and not isinstance(
+                        session_mode, bool):
+                    mode = session_mode
+        return mode
+
     def session_transfer_state(self, device_id: str) -> dict[str, Any]:
         """Read-only session state relevant to Viewer -> EMS transfer.
 
@@ -3882,9 +3929,11 @@ class InteractiveControlManager:
         restrictions = _filter_restrictions_for_authorization(
             restrictions, physical_authorization)
         # The authorization-setup summary and manual-research control payload
-        # use the same capabilities arguments; compute once for this request.
+        # use the same capabilities arguments; resolve in the verified mode.
         manual_research_capabilities = self._capabilities_for(
-            device, authorization=physical_authorization)
+            device, authorization=physical_authorization,
+            current_operating_mode=_actual_int(
+                records.get("energy_storage_mode")))
         recent_events = self._recent_events(device.id)
         manual_research = None
         with self._lock:
@@ -4188,7 +4237,7 @@ class InteractiveControlManager:
                 evidence, session, physical_authorization, proposed_values),
             "feed_in_limit_control": _public_feed_in_limit_control(
                 evidence, session, physical_authorization, proposed_values,
-                capabilities),
+                capabilities, limits=limits),
             "remote_on_off_control": _public_remote_on_off_control(
                 evidence, session, physical_authorization, proposed_values,
                 capabilities),
@@ -4221,12 +4270,16 @@ class InteractiveControlManager:
                     "0x1035=0 on both; effective individual-phase behavior in "
                     "Self-use/Passive/Peak Shaving is unverified"),
                 "operating_mode_0x1110": (
-                    "ARI reads 0 Self-use; restricted physical command policy is "
-                    "FC16 0x1110 values {0,3}, plus explicit device-specific {0,3,4} "
-                    "for accepted reviewed ARI/Labor Mode 4; entering Passive uses the stored "
-                    "schedule (zeros are active setpoints, not neutral), timeout=0 "
-                    "disables automatic fallback, restoration to 0 is an explicit "
-                    "inverse write, and BMS/fault protections remain required"),
+                    "ARI/Labor read 0 Self-use or 3 Passive as applicable; "
+                    "verified physical command policy is FC16 0x1110 values "
+                    "{0,3}, plus explicit device-specific {0,3,4} for accepted "
+                    "reviewed ARI/Labor Mode 4 (ARI 2026-12-30 Passive-3 <-> "
+                    "Peak-4 set/restore verified; thresholds and schedule "
+                    "unchanged; electrical Peak Shaving response untested). "
+                    "Entering Passive uses the stored schedule (zeros are active "
+                    "setpoints, not neutral), timeout=0 disables automatic "
+                    "fallback, restoration to 0 is an explicit inverse write, "
+                    "and BMS/fault protections remain required"),
                 "passive_schedule_0x1187": (
                     "Reviewed physical scheduling block is six-word 0x1187/6 FC16 "
                     "Gdes/Blo/Bup within explicit authorized bounds and requires "
@@ -5227,7 +5280,9 @@ class InteractiveControlManager:
             "gateway_status": gateway_status,
             "available": available,
             "offered": available,
-            "status": "available" if available else "unavailable",
+            "status": ("available" if available else
+                       "unsupported" if not semantics_resolved else
+                       "unavailable"),
             "reason": "; ".join(reasons) if reasons else None,
         }
 
@@ -5289,6 +5344,13 @@ class InteractiveControlManager:
                 command.get("restoration_verified")),
             "active_authorization_available": bool(
                 command.get("active_authorization_available")),
+            "operating_mode_qualification": function.get(
+                "operating_mode_qualification"),
+            "operating_mode_qualifications": function.get(
+                "operating_mode_qualifications") or {},
+            "bounds": _effective_feed_in_limit_bounds(
+                _theme_limit_values(getattr(self.runtime, "ems_config", None))),
+            "bounds_source": "reviewed_documentary_and_ems_research_bounds",
             "available": available,
             "offered": available,
             "status": "available" if available else "unavailable",
@@ -5298,10 +5360,14 @@ class InteractiveControlManager:
             "physical_commissioning_status": command.get(
                 "physical_commissioning_status"),
             "semantics_note": (
-                "Exact atomic 0x1023/2 block; power restricted to non-negative "
-                "multiples of 100 W with raw 0..32767. Only reviewed modes 0 "
-                "disabled and 1 default feed-in/anti-backflow are available; "
-                "unresolved modes 2/3 are not offered."),
+                "Exact atomic 0x1023/2 block; power restricted to the displayed "
+                "effective 100 W-step bounds (preserving existing EMS research "
+                "limit). Only reviewed modes 0 disabled and 1 default "
+                "feed-in/anti-backflow are available; unresolved modes 2/3 are "
+                "not offered. ARI Passive is available only as an explicitly "
+                "qualified experimental control: command/readback/restore "
+                "verified, electrical effectiveness unverified, not proven "
+                "curtailment."),
         }
 
     def _remote_on_off_authorization_capability(
@@ -5531,10 +5597,10 @@ class InteractiveControlManager:
                 "[0,0,0,0] is preserved in audit history and is not written back."),
         }
 
-    def _authorization_setup_status(self, device=None, *,
-                                    authorization=None,
-                                    capabilities: Mapping[str, Any] | None = None
-                                    ) -> dict[str, Any]:
+    def _authorization_setup_status(
+            self, device=None, *, authorization=None,
+            capabilities: Mapping[str, Any] | None = None,
+            current_operating_mode: Any = None) -> dict[str, Any]:
         limits = {
             "max_commands": MAX_SESSION_COMMANDS,
             "max_session_duration_s": MAX_SESSION_DURATION_S,
@@ -5587,7 +5653,17 @@ class InteractiveControlManager:
         except PhysicalCommandError as exc:
             configured = False
             error = str(exc)
-        if capabilities is None:
+        if device is not None and current_operating_mode is not None and (
+                capabilities is None or
+                capabilities.get("current_operating_mode") !=
+                current_operating_mode):
+            # Authorization capability context must resolve in the verified
+            # operating mode instead of silently reporting mode applicability
+            # as unverified for every device.
+            capabilities = self._capabilities_for(
+                device, authorization=authorization,
+                current_operating_mode=current_operating_mode)
+        elif capabilities is None:
             capabilities = self._capabilities_for(
                 device, authorization=authorization)
         scopes = [
@@ -6252,7 +6328,9 @@ class InteractiveControlManager:
                 "summary": "Explicit restoration-only authorization renewed",
             })
         return {"request_status": "success", "authorization": public,
-                "authorization_setup": self._authorization_setup_status(device),
+                "authorization_setup": self._authorization_setup_status(
+                    device,
+                    current_operating_mode=self._verified_mode_for_device(device)),
                 "state": self.state(device_id)}
 
     def create_restoration_authorization(self, device_id: str,
@@ -6349,9 +6427,13 @@ class InteractiveControlManager:
                                  recent_events: Sequence[Mapping[str, Any]] | None = None,
                                  include_static: bool = True
                                  ) -> dict[str, Any]:
-        if capabilities is None:
+        if capabilities is None or (
+                actual_physical_mode is not None and
+                capabilities.get("current_operating_mode") !=
+                actual_physical_mode):
             capabilities = self._capabilities_for(
-                device, authorization=authorization)
+                device, authorization=authorization,
+                current_operating_mode=actual_physical_mode)
         now = datetime.now(timezone.utc)
         control = self._active_acquisition_control(device.id)
         hold = (control.control_hold_snapshot()
@@ -6671,7 +6753,7 @@ class InteractiveControlManager:
                     "sign/scope verification."),
                 "status": ("implemented_ready_for_supervised_commissioning"
                            if active_extended_schedule_scope is not None
-                           else "unavailable_without_explicit_extended_scope"),
+                           else "unsupported_or_withheld_without_explicit_extended_scope"),
             },
             "mode_control": {
                 "options": [{"value": 0, "label": "Self-use"},
@@ -6732,7 +6814,8 @@ class InteractiveControlManager:
         if include_static:
             payload["authorization_setup"] = self._authorization_setup_status(
                 device, authorization=authorization,
-                capabilities=capabilities)
+                capabilities=capabilities,
+                current_operating_mode=actual_physical_mode)
             payload["control_capabilities"] = capabilities
         return payload
 

@@ -5188,7 +5188,9 @@ def test_remote_power_block_rejects_invalid_flags_inactive_changes_and_mode(tmp_
                 f"/api/v1/ems/devices/{home.id}/control/review", json={})
             passive_refused = await (await _phase2c_bound_apply_post(client, home.id, {"recovery_wait_s": 0})).json()
             assert passive_refused["request_status"] == "failure"
-            assert "operating_mode_outside_command_scope" in {
+            # ARI Passive mode 3 is now a reviewed scope; reactive-Q remains
+            # unverified/fail-closed there while power-factor is verified.
+            assert "operating_mode_applicability_not_verified" in {
                 item["code"] for item in passive_refused["blockers"]}
             assert [item for item in fake_client.writes
                     if item[0] == 0x1105] == []

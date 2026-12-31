@@ -484,8 +484,8 @@ const FUNCTION_DESCRIPTIONS = {
     title: "Inverter AC active input limit · register 0x1107, five-word 0x1105/5 block",
   },
   feed_in_limit: {
-    text: "Grid (PCC) exported-power limitation.",
-    title: "Grid (PCC) feed-in limitation · registers 0x1023/2",
+    text: "Grid (PCC) exported-power limitation; ARI Passive is an explicitly qualified experimental control with readback/restore verified but electrical effectiveness unverified.",
+    title: "Grid (PCC) feed-in limitation · registers 0x1023/2 · mode-specific commissioning",
   },
   gdes: {
     text: "Grid (PCC) Passive grid power target.",
@@ -508,8 +508,8 @@ const FUNCTION_DESCRIPTIONS = {
     title: "Remote on/off · register 0x1104/1 · expected RemoteShutdown fault 162 only while intentionally stopped",
   },
   extended_passive_schedule: {
-    text: "Extended Grid (PCC) feed-in/import limits; sign/scope unresolved.",
-    title: "Extended Passive scheduling · 0x1187/10 block · not physically commissioned",
+    text: "Extended Grid (PCC) feed-in/import limits; unsupported/withheld for installed firmware profiles (sign/scope unresolved, gateway rule not deployed).",
+    title: "Extended Passive scheduling · 0x1187/10 block · unsupported/withheld",
   },
 };
 
@@ -548,6 +548,23 @@ function functionOperatingStatus(payload, functionId) {
 
 function functionOperatingLabel(status) {
   return MODE_FUNCTION_LABELS[status] || "Applicability not verified";
+}
+
+function peakThresholdSetup(payload) {
+  return payload?.manual_research?.authorization_setup?.peak_shaving_thresholds || {};
+}
+
+function peakThresholdUnavailableReason(payload) {
+  const setup = peakThresholdSetup(payload);
+  if (setup.available !== false) return "";
+  const reason = String(setup.reason || "");
+  if (reason.includes("pending_operator_decision")) {
+    return "Peak Shaving threshold configuration is unavailable on this device " +
+      "pending a separate operator decision; mode 4 cannot be entered here.";
+  }
+  return reason
+    ? `Peak Shaving threshold configuration is unavailable (${reason.replaceAll("_", " ")}).`
+    : "Peak Shaving threshold configuration is unavailable on this device.";
 }
 
 const BLOCKER_REASON_TEXT = {
@@ -1410,7 +1427,8 @@ function mountSkeleton() {
   const extendedScopeInput = extendedScope.button;
   const extendedScopeWrap = extendedScope.wrap;
   const feedInScope = scopeOption("control-auth-feed-in",
-    "control-auth-feed-in-wrap", "Feed-in limitation");
+    "control-auth-feed-in-wrap", "Feed-in limitation",
+    "Self-use commissioning; ARI Passive is an explicitly qualified experimental control: command/readback/restore verified, electrical effectiveness unverified, not proven curtailment.");
   const feedInScopeInput = feedInScope.button;
   const feedInScopeWrap = feedInScope.wrap;
   const remoteOnOffScope = scopeOption("control-auth-remote-on-off",
@@ -1526,7 +1544,7 @@ function mountSkeleton() {
   const modeChoices = [
     ["0", "Self-use (0)", "Inverter manages charging and grid exchange"],
     ["3", "Passive (3)", "External schedule sets Grid power target and battery limits"],
-    ["4", "Peak Shaving (4)", "Advanced commissioned mode"],
+    ["4", "Peak Shaving (4)", "Advanced import/export threshold mode"],
   ];
   for (const [value, label, detail] of modeChoices) {
     const segment = el("button", {type: "button", className: "control-mode-segment",
@@ -1827,7 +1845,7 @@ function mountSkeleton() {
   const feedInBlock = el("div", {className: "control-feed-in-block",
     id: "control-feed-in-block", hidden: true});
   const feedInHeading = el("div", {className: "control-setting-heading",
-    title: "Grid (PCC) feed-in limitation · registers 0x1023/2; Self-use commissioning"});
+    title: "Grid (PCC) feed-in limitation · registers 0x1023/2; mode-specific commissioning (ARI Passive experimental; electrical effectiveness unverified)"});
   feedInHeading.append(el("strong", {}, "Feed-in limitation"),
     el("span", {className: "control-commission-tag",
       id: "control-feed-in-tag"}, "Awaiting commissioning"));
@@ -2865,15 +2883,15 @@ function renderAuthorization(payload, manual, session) {
              : peakShavingModeAvailable
                ? "Overall energy management · Self-use 0 / Passive 3 — scope 0x1110 (optional explicit Peak Shaving mode 4 opt-in below)"
                : "Overall energy management · Self-use 0 / Passive 3 — scope 0x1110 (selects mode only)"],
-          ["Reactive power target", "Inverter AC · Scope 0x1105/5 · Self-use · Q/PF mutually exclusive"],
-          ["Power factor target", "Inverter AC · Scope 0x1105/5 · Self-use · Q/PF mutually exclusive"],
-          ["Active output limit", "Inverter AC · Scope 0x1105/5 · Self-use"],
-          ["Active input limit", "Inverter AC · Scope 0x1105/5 · Self-use"],
+          ["Reactive power target", "Inverter AC · Scope 0x1105/5 · verified mode only · Q/PF mutually exclusive"],
+          ["Power factor target", "Inverter AC · Scope 0x1105/5 · verified mode only (ARI Passive verified) · Q/PF mutually exclusive"],
+          ["Active output limit", "Inverter AC · Scope 0x1105/5 · verified Self-use commissioning"],
+          ["Active input limit", "Inverter AC · Scope 0x1105/5 · verified Self-use commissioning"],
           ["Gdes / Blo / Bup schedule", "Grid (PCC) Gdes + Battery Blo/Bup · atomic Scope 0x1187/6 · Passive mode only"],
           ["Feed-in limitation",
            feedInSelected
-             ? "Grid (PCC) · Scope 0x1023/2 included by opt-in · Self-use"
-             : "Grid (PCC) · requires explicit 0x1023/2 opt-in below · Self-use"],
+             ? `Grid (PCC) · Scope 0x1023/2 included by opt-in · Self-use${feedInCap.operating_mode_qualifications?.["3"]?.experimental ? "; ARI Passive experimental (readback verified; electrical effect unverified)" : ""}`
+             : `Grid (PCC) · requires explicit 0x1023/2 opt-in below · Self-use${feedInCap.operating_mode_qualifications?.["3"]?.experimental ? "; ARI Passive experimental (electrical effect unverified)" : ""}`],
           ["Remote on/off",
            remoteOnOffSelected
              ? `Inverter AC · Scope 0x1104/1 included by opt-in · Self-use${remoteOnOffCommissioned ? " · commissioned" : " · not commissioned"}`
@@ -2882,9 +2900,9 @@ function renderAuthorization(payload, manual, session) {
                : "Inverter AC · requires deployed 0x1104/1 gateway rule and explicit opt-in"],
           ["Peak Shaving thresholds (persistent)",
            peakShavingSelected
-             ? `Persistent NVM configuration · Scope 0x1130/4 included by opt-in · Self-use${peakShavingCap.persistent_configuration_accepted ? " · classification B accepted" : ""}`
+             ? `Persistent NVM configuration · Scope 0x1130/4 included by opt-in · Self-use only${peakShavingCap.persistent_configuration_accepted ? " · classification B accepted" : ""}`
              : peakShavingAvailable
-               ? `Persistent NVM configuration · optional 0x1130/4 opt-in below · Self-use${peakShavingCap.persistent_configuration_accepted ? " · classification B accepted" : ""}`
+               ? `Persistent NVM configuration · optional 0x1130/4 opt-in below · Self-use only${peakShavingCap.persistent_configuration_accepted ? " · classification B accepted" : ""}`
                : "Persistent configuration · requires accepted device decision, commissioned command, deployed 0x1130/4 gateway rule and explicit opt-in"],
         ];
     for (const [label, detail] of rows) {
@@ -2896,8 +2914,8 @@ function renderAuthorization(payload, manual, session) {
       const row = el("div", {className: "control-auth-scope-row"});
       row.append(el("strong", {}, "Extended Passive schedule"),
         el("span", {}, scopeOptionSelected(e.extendedScopeInput)
-          ? "Scope 0x1187/10 included by opt-in · Passive only · not commissioned"
-          : "Optional 0x1187/10 opt-in · Passive only · not commissioned"));
+          ? "Scope 0x1187/10 included by opt-in · Passive only · unsupported/withheld for installed profiles"
+          : "Optional 0x1187/10 opt-in · Passive only · unsupported/withheld for installed profiles"));
       e.authScopeSummary.append(row);
     }
   }
@@ -2921,8 +2939,8 @@ function renderAuthorization(payload, manual, session) {
         `), Inverter AC 0x1105/5,` +
         (feedInAvailable
           ? (scopeOptionSelected(e.feedInScopeInput)
-            ? " and 0x1023/2 feed-in limitation (explicit opt-in included)."
-            : " feed-in limitation available by opt-in.")
+            ? ` and 0x1023/2 feed-in limitation (explicit opt-in included${feedInCap.bounds?.feed_in_power_limit_w ? `, effective power limit ${feedInCap.bounds.feed_in_power_limit_w[0]}..${feedInCap.bounds.feed_in_power_limit_w[1]} W` : ""}${feedInCap.operating_mode_qualifications?.["3"]?.experimental ? "; ARI Passive experimental, electrical effectiveness unverified" : ""}).`
+            : ` feed-in limitation available by opt-in${feedInCap.bounds?.feed_in_power_limit_w ? ` (effective power limit ${feedInCap.bounds.feed_in_power_limit_w[0]}..${feedInCap.bounds.feed_in_power_limit_w[1]} W)` : ""}${feedInCap.operating_mode_qualifications?.["3"]?.experimental ? "; ARI Passive experimental, electrical effectiveness unverified" : ""}.`)
           : " no feed-in scope available.") +
         (remoteOnOffAvailable
           ? (remoteOnOffSelected
@@ -4296,7 +4314,10 @@ function computePendingPlan(payload, manual, session) {
     const finalPeakConfigured = PEAK_SHAVING_FIELDS.every(spec =>
       Number.isInteger(peakValues[spec.key]) && peakValues[spec.key] >= 100 &&
       peakValues[spec.key] <= 65535);
-    if (!finalPeakConfigured && !error) setError("Apply threshold settings first.");
+    if (!finalPeakConfigured && !error) {
+      setError(peakThresholdUnavailableReason(payload) ||
+        "Apply threshold settings first.");
+    }
     if (peakChanged) {
       if (!peak.software_implemented) {
         setError("Peak Shaving thresholds are not implemented.");
@@ -4423,7 +4444,7 @@ function computePendingPlan(payload, manual, session) {
     const desiredMode = parseStrictInteger(desiredModeRaw);
     const desiredPower = parseStrictInteger(desiredPowerRaw);
     const bounds = feedIn.authorized_bounds?.feed_in_power_limit_w ||
-      feedIn.bounds?.feed_in_power_limit_w || [0, 3276700];
+      feedIn.bounds?.feed_in_power_limit_w || [0, 500];
     if (desiredMode === null || ![0, 1].includes(desiredMode)) {
       setError("Feed-in mode must be 0 (disabled) or 1 (default feed-in / anti-backflow).");
     }
@@ -4779,9 +4800,12 @@ function renderSettings(payload, manual, session) {
     const draft = state.peakShavingDrafts[spec.key];
     return draft !== null && draft !== undefined;
   });
+  const peakThresholdUnavailable = peakModeThresholdsRequired
+    ? peakThresholdUnavailableReason(payload) : "";
   const modeApplyReason = peakModeThresholdsRequired && !pendingThresholdEdit &&
     !pending.error
-    ? "Apply threshold settings first." : (pending.error || applyBlockReason);
+    ? (peakThresholdUnavailable || "Apply threshold settings first.")
+    : (pending.error || applyBlockReason);
   const modeChangeLocked = Boolean(handoverReason);
   const modeCompatibility = operatingCompatibility(payload);
   const allowedModes = Array.isArray(modeCompatibility.allowed_operating_modes)
@@ -4831,7 +4855,7 @@ function renderSettings(payload, manual, session) {
   const modeDescriptions = {
     0: "Self-use (0) — the inverter manages battery charging and grid exchange on its own.",
     3: "Passive (3) — external schedule sets Grid power target, Battery minimum and Maximum battery charging power.",
-    4: "Peak Shaving (4) — commissioned advanced mode using persistent import/export limits.",
+    4: "Peak Shaving (4) — caps grid import/export using NVM-persistent thresholds; thresholds require verified Self-use configuration (ARI 2026-12-30 mode 3↔4 selection/restore verified with thresholds unchanged; electrical response untested).",
   };
   sameText(e.modeDescription, selectedMode !== null
     ? `${modeDescriptions[selectedMode] || ""} Operating mode selection alone never transmits. ` +
@@ -5386,6 +5410,11 @@ function renderSettings(payload, manual, session) {
     "unsupported"].includes(feedInStatus);
   const feedInImplemented = feedIn.software_implemented ??
     feedInCapability.software_implemented ?? true;
+  const feedInQualification = feedIn.operating_mode_qualification ||
+    feedInCapability.operating_mode_qualification || null;
+  const feedInExperimental = Boolean(
+    feedInQualification && feedInQualification.experimental === true);
+  const feedInQualificationNote = feedInQualification?.note || "";
   const feedInGatewayOk = (feedIn.gateway_capability_available ??
     feedInCapability.gateway_capability_available) === true;
   const feedInGatewayReason = feedIn.gateway_capability_reason ||
@@ -5399,17 +5428,21 @@ function renderSettings(payload, manual, session) {
   if (e.gridBlock) e.gridBlock.hidden = !feedInVisible;
   if (e.feedInTag) {
     const tagText = !feedInGatewayOk ? "Gateway support unavailable"
-      : feedInStatus === "applicable" ? "Commissioned · Self-use"
+      : feedInStatus === "applicable"
+        ? (feedInExperimental
+          ? "Commissioned (experimental Passive) · readback verified; effect unverified"
+          : `Commissioned · ${modeOperatorLabel(verifiedMode)}`)
         : functionOperatingLabel(feedInStatus);
     sameText(e.feedInTag, tagText);
     e.feedInTag.dataset.status = feedInGatewayOk
-      ? feedInStatus : "gateway_unavailable";
+      ? (feedInExperimental ? "applicable_experimental" : feedInStatus)
+      : "gateway_unavailable";
   }
   if (feedInVisible) {
     const feedCurrent = session?.current_verified_values ||
       feedIn.current_verified || feedIn.actual || {};
     const powerBounds = feedIn.authorized_bounds?.feed_in_power_limit_w ||
-      feedIn.bounds?.feed_in_power_limit_w || [0, 3276700];
+      feedIn.bounds?.feed_in_power_limit_w || [0, 500];
     const modeValue = state.feedInDraftMode !== null
       ? state.feedInDraftMode
       : Number(feedCurrent.feed_in_limitation_mode ?? 0);
@@ -5436,7 +5469,7 @@ function renderSettings(payload, manual, session) {
     e.feedInMode.disabled = feedDisabled;
     e.feedInPower.disabled = feedDisabled;
     e.feedInApply.disabled = feedDisabled;
-    const reason = !feedInImplemented
+    let reason = !feedInImplemented
       ? "Not implemented."
       : !feedInGatewayOk
         ? `Gateway support unavailable (${String(feedInGatewayReason).replaceAll("_", " ")}).`
@@ -5451,6 +5484,12 @@ function renderSettings(payload, manual, session) {
                   : applyBlockReason ? applyBlockReason
                     : !canControl ? "Authorization required"
                       : "";
+    if (!reason && feedInExperimental) {
+      reason = "Experimental Passive control: command/readback/restore verified for this exact ARI identity, but electrical effectiveness is unverified — not proven curtailment.";
+    } else if (feedInExperimental && feedInQualificationNote &&
+        !reason.includes("Experimental")) {
+      reason = `${reason} ${feedInQualificationNote}`;
+    }
     sameText(e.feedInNote, reason);
     e.feedInNote.hidden = !reason;
     e.feedInApply.title = reason ||
@@ -7467,7 +7506,8 @@ async function applyMode() {
           threshold <= 65535;
       });
     if (!configured) {
-      setControlMessage("Apply threshold settings first.", "error");
+      setControlMessage(peakThresholdUnavailableReason(payload) ||
+        "Apply threshold settings first.", "error");
       render();
       return;
     }
@@ -7607,7 +7647,7 @@ async function applyFeedInLimit() {
     return;
   }
   const bounds = feedIn.authorized_bounds || feedIn.bounds || {};
-  const powerBounds = bounds.feed_in_power_limit_w || [0, 3276700];
+  const powerBounds = bounds.feed_in_power_limit_w || [0, 500];
   const mode = Number(e.feedInMode.value);
   const power = Number(e.feedInPower.value);
   if (![0, 1].includes(mode)) {

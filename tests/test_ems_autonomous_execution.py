@@ -253,8 +253,12 @@ def _peak_shaving_thresholds_scope(*, bounds: dict | None = None) -> dict:
     }
 
 
-def _write_auth_with_scopes(tmp_path: Path, scopes: list[dict]) -> Path:
-    _write_controller_config(tmp_path)
+def _write_auth_with_scopes(
+        tmp_path: Path, scopes: list[dict], *, device_id: str = "inverter_home",
+        firmware: str = "V120005", protocol_version: str = "01.36") -> Path:
+    _write_controller_config(
+        tmp_path, device_id=device_id, firmware=firmware,
+        protocol_version=protocol_version)
     auth_path = tmp_path / "autonomous-authorization.json"
     payload = json.loads(auth_path.read_text())
     payload["scopes"] = scopes
@@ -1554,6 +1558,51 @@ def _feed_in_controller(tmp_path: Path, *, include_scope: bool = True):
     return controller, gateway, ownership, clock
 
 
+def test_labor_does_not_inherit_ari_passive_feed_in_or_pf_applicability(tmp_path):
+    gateway = FakeAutonomousGateway()
+    gateway.blocks[0x1023] = [0, 0]
+    gateway.blocks[0x1105] = [0, 1000, 1000, 0, 100]
+    ownership = FakeOwnership()
+    scopes = list(_authorization_payload(
+        device_id="inverter_lab", firmware="V112351",
+        protocol_version="01.08")["scopes"])
+    scopes.extend([
+        _feed_in_limit_scope(), _remote_power_block_scope(),
+        _peak_shaving_thresholds_scope()])
+    config = load_controller_config(_write_auth_with_scopes(
+        tmp_path, scopes, device_id="inverter_lab", firmware="V112351",
+        protocol_version="01.08"))
+    clock = FakeClock()
+    controller = ShadowController(
+        config, transport=ReadOnlyFakeTransport(),
+        execution_reader=gateway, execution_writer=gateway,
+        execution_ownership=ownership, clock=clock.monotonic,
+        wall_clock=clock.wall)
+    try:
+        assert controller.start_ems()["request_status"] == "success"
+        assert gateway.mode() == 3
+        status = controller.execution_status()
+        for action in ("apply-feed-in-limit", "apply-power-factor"):
+            entry = status["actions"][action]
+            assert entry["available"] is False
+            assert entry["reason"] == "operating_mode_applicability_not_verified"
+        attempts_before = len(gateway.write_attempts)
+        feed = controller.apply_feed_in_limit_ems(
+            {"mode": 1, "power_w": 100})
+        assert feed["error_category"] == "operating_mode_applicability_not_verified"
+        pf = controller.apply_power_factor_ems({"power_factor": 0.95})
+        assert pf["error_category"] == "operating_mode_applicability_not_verified"
+        assert len(gateway.write_attempts) == attempts_before
+        # Peak threshold apply is also blocked in the Fixed Passive active mode.
+        peak = controller.apply_peak_shaving_thresholds_ems(
+            {"threshold_1_w": 150, "threshold_2_w": 250})
+        assert peak["error_category"] == (
+            "peak_shaving_thresholds_require_self_use_mode_order")
+        assert len(gateway.write_attempts) == attempts_before
+    finally:
+        controller.close()
+
+
 def test_feed_in_limit_validation_scope_gating_and_explicit_restore(tmp_path):
     controller, gateway, _ownership, _ = _feed_in_controller(
         tmp_path / "missing-scope", include_scope=False)
@@ -2107,6 +2156,16 @@ def _peak_shaving_controller(
     return controller, gateway, ownership, clock
 
 
+def _seed_peak_restoration_obligation(
+        controller, gateway, *, pre=(0, 100, 0, 100),
+        written=(0, 150, 0, 250)):
+    """Simulate a legacy captured peak obligation after new apply restrictions."""
+    controller.execution._capture_peak_shaving_restoration(
+        list(pre), list(written))
+    gateway.blocks[0x1130] = list(written)
+    controller.execution._persist()
+
+
 def test_peak_shaving_validation_gating_and_explicit_restore(tmp_path):
     controller, gateway, _ownership, _ = _peak_shaving_controller(
         tmp_path / "missing-scope", include_scope=False)
@@ -2158,41 +2217,26 @@ def test_peak_shaving_validation_gating_and_explicit_restore(tmp_path):
         assert len(gateway.write_attempts) == attempts_before
         status = controller.execution_status()
         apply_action = status["actions"]["apply-peak-shaving-thresholds"]
-        assert apply_action["available"] is True
-        assert apply_action["blockers"] == []
+        # Active Fixed Passive mode 3 is not verified for 0x1130/4 writes;
+        # shared applicability now blocks new applies while restoration stays available.
+        assert apply_action["available"] is False
+        assert apply_action["reason"] == (
+            "peak_shaving_thresholds_require_self_use_mode_order")
+        assert apply_action["blockers"] == [
+            "peak_shaving_thresholds_require_self_use_mode_order"]
         assert "peak_shaving_mode_not_4_informational" in \
             apply_action["warnings"]
-
-        controller.execution._ownership_lease_valid_for_active = \
-            lambda: (False, "lease_lost")
+        attempts_before = len(gateway.write_attempts)
         blocked = controller.apply_peak_shaving_thresholds_ems(
             {"threshold_1_w": 150, "threshold_2_w": 250})
-        assert blocked["error_category"] == "ownership_conflict"
-        assert "lease_lost" in blocked["blockers"]
-        assert len(gateway.write_attempts) == attempts_before
-        del controller.execution._ownership_lease_valid_for_active
-
-        original_read = controller.execution._read_peak_shaving_block_direct
-        controller.execution._read_peak_shaving_block_direct = lambda: \
-            ReadOutcome(
-                False, None, "timeout", "synthetic direct read failure",
-                retryable_communication_error=True)
-        blocked = controller.apply_peak_shaving_thresholds_ems(
-            {"threshold_1_w": 150, "threshold_2_w": 250})
-        assert blocked["error_category"] == \
-            "peak_shaving_thresholds_readback_unavailable"
+        assert blocked["error_category"] == (
+            "peak_shaving_thresholds_require_self_use_mode_order")
         assert blocked["physical_transmission"] is False
         assert len(gateway.write_attempts) == attempts_before
-        controller.execution._read_peak_shaving_block_direct = original_read
 
-        applied = controller.apply_peak_shaving_thresholds_ems(
-            {"threshold_1_w": 150, "threshold_2_w": 250})
-        assert applied["request_status"] == "success", applied
-        assert applied["raw_words"] == [0, 150, 0, 250]
-        assert gateway.writes[-1] == (0x1130, [0, 150, 0, 250])
-        assert applied["readback_raw_words"] == [0, 150, 0, 250]
-        assert "peak_shaving_mode_not_4_informational" in \
-            applied["warnings"]
+        # Preserve the existing restoration path for a captured obligation
+        # created before the new apply restriction.
+        _seed_peak_restoration_obligation(controller, gateway)
         status = controller.execution_status()
         assert status["peak_shaving_restoration_required"] is True
         assert status["peak_shaving_restoration_verified"] is False
@@ -2204,8 +2248,6 @@ def test_peak_shaving_validation_gating_and_explicit_restore(tmp_path):
         assert status["restoration_verified"] is False
         assert status["original_snapshot"]["digest"] == original_digest
         assert snapshot_path.read_bytes() == original_bytes
-        assert status["actions"][
-            "apply-peak-shaving-thresholds"]["available"] is False
         assert status["actions"][
             "apply-peak-shaving-thresholds"]["reason"] == \
             "peak_shaving_thresholds_restoration_required"
@@ -2239,10 +2281,10 @@ def test_peak_shaving_readback_mismatch_unresolved_no_retry(tmp_path):
         assert controller.start_ems()["request_status"] == "success"
         snapshot_path = tmp_path / "state" / "original-snapshot.json"
         original_bytes = snapshot_path.read_bytes()
+        _seed_peak_restoration_obligation(controller, gateway)
         gateway.write_mode = "readback_mismatch"
         attempts_before = len(gateway.write_attempts)
-        failed = controller.apply_peak_shaving_thresholds_ems(
-            {"threshold_1_w": 150, "threshold_2_w": 250})
+        failed = controller.restore_peak_shaving_thresholds_ems()
         assert failed["request_status"] == "failure"
         assert failed["error_category"] == "readback_mismatch"
         assert len(gateway.write_attempts) == attempts_before + 1
@@ -2250,8 +2292,6 @@ def test_peak_shaving_readback_mismatch_unresolved_no_retry(tmp_path):
         assert status["state"] == STATE_RECOVERY_REQUIRED
         assert status["unresolved_write"]["register_address"] == 0x1130
         assert status["unresolved_write"]["expected_words"] == [
-            0, 150, 0, 250]
-        assert status["unresolved_write"]["pre_write_words"] == [
             0, 100, 0, 100]
         assert status["peak_shaving_restoration_required"] is True
         assert status["power_factor_restoration_required"] is False
@@ -2283,7 +2323,6 @@ def test_peak_shaving_readback_mismatch_unresolved_no_retry(tmp_path):
     finally:
         controller.close()
 
-
 def test_peak_shaving_restore_preserves_feed_in_and_pf_flags(tmp_path):
     controller, gateway, _ownership, _ = _peak_shaving_controller(
         tmp_path / "independent", include_feed_scope=True,
@@ -2293,9 +2332,7 @@ def test_peak_shaving_restore_preserves_feed_in_and_pf_flags(tmp_path):
         snapshot_path = (
             tmp_path / "independent" / "state" / "original-snapshot.json")
         original_bytes = snapshot_path.read_bytes()
-        assert controller.apply_peak_shaving_thresholds_ems(
-            {"threshold_1_w": 150, "threshold_2_w": 250}
-        )["request_status"] == "success"
+        _seed_peak_restoration_obligation(controller, gateway)
         assert controller.apply_feed_in_limit_ems(
             {"mode": 1, "power_w": 100})["request_status"] == "success"
         assert controller.apply_power_factor_ems(
@@ -2331,9 +2368,7 @@ def test_peak_shaving_stop_and_restore_restores_obligations(tmp_path):
         snapshot_path = (
             tmp_path / "stop-restore" / "state" / "original-snapshot.json")
         original_bytes = snapshot_path.read_bytes()
-        assert controller.apply_peak_shaving_thresholds_ems(
-            {"threshold_1_w": 150, "threshold_2_w": 250}
-        )["request_status"] == "success"
+        _seed_peak_restoration_obligation(controller, gateway)
         assert controller.apply_feed_in_limit_ems(
             {"mode": 1, "power_w": 100})["request_status"] == "success"
         status = controller.execution_status()
@@ -2521,6 +2556,23 @@ def test_operating_mode_validation_gating_and_explicit_restore(tmp_path):
         controller.close()
 
 
+def test_operating_mode_mode4_requires_configured_thresholds(tmp_path):
+    controller, gateway, _ownership, _ = _operating_mode_controller(
+        tmp_path / "mode4-thresholds")
+    try:
+        gateway.blocks[0x1130] = [0, 0, 0, 0]
+        assert controller.start_ems()["request_status"] == "success"
+        attempts_before = len(gateway.write_attempts)
+        blocked = controller.set_operating_mode_ems({"mode": 4})
+        assert blocked["request_status"] == "failure"
+        assert blocked["error_category"] == (
+            "peak_shaving_mode_4_requires_configured_thresholds")
+        assert len(gateway.write_attempts) == attempts_before
+        assert gateway.mode() == 3
+    finally:
+        controller.close()
+
+
 def test_operating_mode_readback_mismatch_unresolved_no_retry(tmp_path):
     controller, gateway, _ownership, _ = _operating_mode_controller(tmp_path)
     try:
@@ -2587,9 +2639,7 @@ def test_operating_mode_restore_preserves_other_restoration_flags(tmp_path):
             {"mode": 1, "power_w": 100})["request_status"] == "success"
         assert controller.apply_power_factor_ems(
             {"power_factor": 0.95})["request_status"] == "success"
-        assert controller.apply_peak_shaving_thresholds_ems(
-            {"threshold_1_w": 150, "threshold_2_w": 250}
-        )["request_status"] == "success"
+        _seed_peak_restoration_obligation(controller, gateway)
         assert controller.set_operating_mode_ems(
             {"mode": 4})["request_status"] == "success"
         status = controller.execution_status()
@@ -2629,9 +2679,7 @@ def test_operating_mode_stop_and_restore_restores_independent_obligations(
         snapshot_path = (
             tmp_path / "stop-restore" / "state" / "original-snapshot.json")
         original_bytes = snapshot_path.read_bytes()
-        assert controller.apply_peak_shaving_thresholds_ems(
-            {"threshold_1_w": 150, "threshold_2_w": 250}
-        )["request_status"] == "success"
+        _seed_peak_restoration_obligation(controller, gateway)
         assert controller.apply_feed_in_limit_ems(
             {"mode": 1, "power_w": 100})["request_status"] == "success"
         assert controller.set_operating_mode_ems(

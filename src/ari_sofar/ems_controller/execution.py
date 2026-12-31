@@ -57,6 +57,12 @@ from .plan import (
 )
 from .timestamp_integrity import outcome_timestamp_check
 from ..control.bms import evaluate_charging_eligibility
+from ..control.operating_modes import (
+    APPLICABLE as MODE_APPLICABLE,
+    device_function_mode_applicability,
+    device_function_mode_qualification,
+    peak_shaving_mode4_identity_supported,
+)
 from ..control.fault_coverage import build_fault_coverage_policy
 from ..control.firmware_semantics import (
     BMS_LOW_TEMPERATURE_OPERATOR_MESSAGE,
@@ -4700,6 +4706,40 @@ class AutonomousExecutionManager:
         })
         self._persist()
 
+    def _device_identity(self) -> tuple[str, str, str] | None:
+        try:
+            identity = controller_device_identity(self.config.device_id)
+        except Exception:
+            return None
+        return (
+            self.config.device_id,
+            str(identity.get("firmware") or ""),
+            str(identity.get("protocol_version") or ""),
+        )
+
+    def _function_mode_applicability(self, function_id: str,
+                                     mode: Any) -> tuple[str, dict[str, Any] | None]:
+        identity = self._device_identity()
+        if identity is None:
+            return "applicability_not_verified", None
+        device_id, firmware, protocol_version = identity
+        applicability = device_function_mode_applicability(
+            function_id, mode, device_id=device_id, firmware=firmware,
+            protocol_version=protocol_version)
+        qualification = device_function_mode_qualification(
+            function_id, mode, device_id=device_id, firmware=firmware,
+            protocol_version=protocol_version)
+        return applicability, qualification
+
+    def _execution_applicability_mode(self) -> int | None:
+        try:
+            profile = self._stored_active_profile() or self._current_desired()
+        except Exception:
+            return None
+        mode = profile.get("mode") if isinstance(profile, Mapping) else None
+        return mode if isinstance(mode, int) and not isinstance(mode, bool) \
+            else None
+
     def _profile_matches(self, snapshot: Mapping[str, Any],
                          desired: Mapping[str, Any]) -> bool:
         return all(snapshot.get(key) == desired.get(key) for key in (
@@ -6825,6 +6865,20 @@ class AutonomousExecutionManager:
                     "reference; use Manual Control to reconcile and never "
                     "overwrite an external change automatically",
                     ["external_operator_change_detected"])
+            mode_value = active.get("mode")
+            applicability, qualification = self._function_mode_applicability(
+                "feed_in_limit", mode_value)
+            if applicability != MODE_APPLICABLE:
+                return self._blocked_result(
+                    "operating_mode_applicability_not_verified",
+                    "Feed-in limitation is not verified applicable in the "
+                    f"current device/firmware operating mode {mode_value!r}; "
+                    "no write was sent",
+                    ["operating_mode_applicability_not_verified"])
+            mode_warnings = []
+            if qualification and qualification.get("experimental"):
+                mode_warnings.append(
+                    "feed_in_limit_passive_electrical_effectiveness_unverified")
             blockers = self._preflight(
                 snapshot, read_blockers, authorization, active)
             if blockers:
@@ -6922,6 +6976,7 @@ class AutonomousExecutionManager:
                 "raw_words": list(words),
                 "previous_words": pre_words,
                 "feed_in_limit_restoration": dict(record),
+                "warnings": list(mode_warnings),
                 "writes_sent": 1,
                 "write_count_boot": self._write_count_boot,
                 "no_automatic_retry": True,
@@ -6936,6 +6991,7 @@ class AutonomousExecutionManager:
                 readback_raw_words=result.get("readback_raw_words"),
                 feed_in_limit_restoration=dict(record),
                 feed_in_limit_restoration_required=True,
+                warnings=list(mode_warnings),
                 physical_transmission=bool(
                     result.get("physical_transmission")))
 
@@ -7362,6 +7418,16 @@ class AutonomousExecutionManager:
                     "reference; use Manual Control to reconcile and never "
                     "overwrite an external change automatically",
                     ["external_operator_change_detected"])
+            mode_value = active.get("mode")
+            applicability, _qualification = self._function_mode_applicability(
+                "power_factor_target", mode_value)
+            if applicability != MODE_APPLICABLE:
+                return self._blocked_result(
+                    "operating_mode_applicability_not_verified",
+                    "Power-factor target is not verified applicable in the "
+                    f"current device/firmware operating mode {mode_value!r}; "
+                    "no write was sent",
+                    ["operating_mode_applicability_not_verified"])
             blockers = self._preflight(
                 snapshot, read_blockers, authorization, active)
             if blockers:
@@ -7789,6 +7855,17 @@ class AutonomousExecutionManager:
             all(not isinstance(word, bool) and isinstance(word, int) and
                 0 <= word <= 0xFFFF for word in raw_words))
 
+    @staticmethod
+    def _peak_shaving_words_in_manufacturer_range(raw_words: Any) -> bool:
+        if not AutonomousExecutionManager._peak_shaving_words_valid(
+                raw_words):
+            return False
+        words = [int(word) for word in raw_words]
+        threshold_1 = (words[0] << 16) | words[1]
+        threshold_2 = (words[2] << 16) | words[3]
+        return (100 <= threshold_1 <= 65535 and
+                100 <= threshold_2 <= 65535)
+
     def _peak_shaving_restoration_record(
             self) -> tuple[dict[str, Any] | None, list[int] | None]:
         record = self._state.get("peak_shaving_restoration")
@@ -7903,6 +7980,17 @@ class AutonomousExecutionManager:
                     "reference; use Manual Control to reconcile and never "
                     "overwrite an external change automatically",
                     ["external_operator_change_detected"])
+            mode_value = active.get("mode")
+            applicability, _qualification = self._function_mode_applicability(
+                "peak_shaving_thresholds", mode_value)
+            if applicability != MODE_APPLICABLE:
+                return self._blocked_result(
+                    "peak_shaving_thresholds_require_self_use_mode_order",
+                    "Peak Shaving threshold writes are not applicable in the "
+                    f"current device/firmware operating mode {mode_value!r}; "
+                    "thresholds must be written in verified Self-use mode 0 "
+                    "before entering mode 4. No write was sent",
+                    ["peak_shaving_thresholds_require_self_use_mode_order"])
             blockers = self._preflight(
                 snapshot, read_blockers, authorization, active)
             if blockers:
@@ -8433,6 +8521,29 @@ class AutonomousExecutionManager:
                     "reference; use Manual Control to reconcile and never "
                     "overwrite an external change automatically",
                     ["external_operator_change_detected"])
+            target_mode = desired.get("mode")
+            if target_mode == 4:
+                identity = self._device_identity()
+                if identity is None or not peak_shaving_mode4_identity_supported(
+                        device_id=identity[0], firmware=identity[1],
+                        protocol_version=identity[2]):
+                    return self._blocked_result(
+                        "operating_mode_peak_shaving_4_not_supported_for_device",
+                        "Peak Shaving mode 4 is restricted to reviewed exact "
+                        "device/firmware/protocol identities with commissioned "
+                        "operating_mode; no write was sent",
+                        ["operating_mode_peak_shaving_4_not_supported_for_device"])
+                peak_read = self._read_peak_shaving_block_direct()
+                if not peak_read.ok or not \
+                        self._peak_shaving_words_in_manufacturer_range(
+                            peak_read.raw_words):
+                    return self._blocked_result(
+                        "peak_shaving_mode_4_requires_configured_thresholds",
+                        "Peak Shaving mode 4 requires configured 0x1130/4 "
+                        "thresholds within manufacturer-safe 100..65535 W "
+                        "(configure thresholds in verified Self-use mode 0 "
+                        "before entering mode 4); no write was sent",
+                        ["peak_shaving_mode_4_requires_configured_thresholds"])
             blockers = self._preflight(
                 snapshot, read_blockers, authorization, active)
             if blockers:
@@ -11885,6 +11996,18 @@ class AutonomousExecutionManager:
                         "preflight_blocked")
                     feed_apply_blockers = [feed_apply_reason]
         feed_apply_available = feed_apply_reason is None
+        feed_apply_warnings: list[str] = []
+        if feed_apply_available:
+            feed_mode = self._execution_applicability_mode()
+            feed_applicability, feed_qualification = \
+                self._function_mode_applicability("feed_in_limit", feed_mode)
+            if feed_applicability != MODE_APPLICABLE:
+                feed_apply_available = False
+                feed_apply_reason = "operating_mode_applicability_not_verified"
+                feed_apply_blockers = [feed_apply_reason]
+            elif feed_qualification and feed_qualification.get("experimental"):
+                feed_apply_warnings.append(
+                    "feed_in_limit_passive_electrical_effectiveness_unverified")
         remote_power_scope_present = "remote_power_block" in summary_scopes
         power_factor_restore_required = bool(
             self._state.get("power_factor_restoration_required"))
@@ -11931,6 +12054,15 @@ class AutonomousExecutionManager:
                         "preflight_blocked")
                     power_factor_apply_blockers = [power_factor_apply_reason]
         power_factor_apply_available = power_factor_apply_reason is None
+        if power_factor_apply_available:
+            pf_mode = self._execution_applicability_mode()
+            pf_applicability, _pf_qualification = \
+                self._function_mode_applicability("power_factor_target", pf_mode)
+            if pf_applicability != MODE_APPLICABLE:
+                power_factor_apply_available = False
+                power_factor_apply_reason = (
+                    "operating_mode_applicability_not_verified")
+                power_factor_apply_blockers = [power_factor_apply_reason]
         feed_restore_states = (
             STATE_ACTIVE, STATE_PAUSED, STATE_MANUAL_OWNERSHIP,
             STATE_COMMUNICATION_LOST, STATE_FAULT)
@@ -12042,6 +12174,16 @@ class AutonomousExecutionManager:
                         "preflight_blocked")
                     peak_shaving_apply_blockers = [peak_shaving_apply_reason]
         peak_shaving_apply_available = peak_shaving_apply_reason is None
+        if peak_shaving_apply_available:
+            peak_mode = self._execution_applicability_mode()
+            peak_applicability, _peak_qualification = \
+                self._function_mode_applicability(
+                    "peak_shaving_thresholds", peak_mode)
+            if peak_applicability != MODE_APPLICABLE:
+                peak_shaving_apply_available = False
+                peak_shaving_apply_reason = (
+                    "peak_shaving_thresholds_require_self_use_mode_order")
+                peak_shaving_apply_blockers = [peak_shaving_apply_reason]
         peak_shaving_restore_reason: str | None = None
         peak_shaving_restore_blockers: list[str] = []
         if not configured:
@@ -12172,6 +12314,10 @@ class AutonomousExecutionManager:
                     operating_mode_restore_reason]
         operating_mode_restore_available = (
             operating_mode_restore_reason is None)
+        feed_apply_action = action(
+            feed_apply_available, feed_apply_reason, feed_apply_blockers)
+        if feed_apply_warnings:
+            feed_apply_action["warnings"] = list(feed_apply_warnings)
         return {
             "start": action(
                 start_available, start_reason, start_blockers or None),
@@ -12206,9 +12352,7 @@ class AutonomousExecutionManager:
             "manual-control": action(
                 manual_control_available, manual_control_reason,
                 manual_control_blockers),
-            "apply-feed-in-limit": action(
-                feed_apply_available, feed_apply_reason,
-                feed_apply_blockers),
+            "apply-feed-in-limit": feed_apply_action,
             "restore-feed-in-limit": action(
                 feed_restore_available, feed_restore_reason,
                 feed_restore_blockers),

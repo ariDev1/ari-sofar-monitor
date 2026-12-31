@@ -18,7 +18,9 @@ from ari_sofar.control.operating_modes import (
     APPLICABLE, COMMAND_MODE_APPLICABILITY, EVIDENCE_NOTES,
     FUNCTION_MODE_APPLICABILITY, OPERATING_MODES,
     OPERATING_MODE_PEAK_SHAVING_VALUES, STATUS_LABELS,
-    command_mode_applicability, device_operating_mode_allowed_values,
+    command_mode_applicability, device_command_mode_applicability,
+    device_function_mode_applicability, device_function_mode_qualification,
+    device_function_mode_qualifications, device_operating_mode_allowed_values,
     device_peak_shaving_mode4_supported, function_mode_applicability,
     mode_label, mode_public_map, normalize_mode,
     resolve_operating_mode_status,
@@ -77,6 +79,8 @@ class PhysicalCommissioningEvidence:
     verified_words: tuple[int, ...] = ()
     restored_words: tuple[int, ...] = ()
     session_ids: tuple[str, ...] = ()
+    electrical_effectiveness_verified: bool = False
+    electrical_effectiveness_note: str = ""
     note: str = ""
 
     def public_dict(self) -> dict[str, Any]:
@@ -93,6 +97,10 @@ class PhysicalCommissioningEvidence:
             "mechanism": self.mechanism,
             "physical_command_verified": self.verified,
             "restoration_verified": self.restored,
+            "electrical_effectiveness_verified": (
+                self.electrical_effectiveness_verified),
+            "electrical_effectiveness_note": (
+                self.electrical_effectiveness_note),
             "verified_at": self.verified_at,
             "restored_at": self.restored_at,
             "verified_words": list(self.verified_words),
@@ -125,8 +133,11 @@ ARI_FIRMWARE_PROFILE = FirmwareProfile(
           "write transport; physical commissioning evidence remains bound to "
           "the exact device identity in CONTROL_COMMISSIONING_EVIDENCE. "
           "Feed-in limitation and Self-use remote on/off are explicit-"
-          "authorization opt-ins. Extended Passive and Unbalanced Support "
-          "remain uncommissioned/blocked by their documented unresolved issues."),
+          "authorization opt-ins; ARI Passive power-factor and qualified "
+          "experimental Passive feed-in evidence are bound to the exact "
+          "identity/mode. Extended ten-word Passive scheduling is unsupported/"
+          "withheld for the installed profiles; Unbalanced Support remains "
+          "blocked pending exception-0x04 resolution and commissioning."),
 )
 
 # V112351/01.08 firmware-specific command support.  It implements the reviewed
@@ -151,8 +162,9 @@ LABOR_FIRMWARE_PROFILE = FirmwareProfile(
           "physical commissioning evidence is inherited; register behavior "
           "remains firmware-specific and every first physical use is subject "
           "to the existing authorization, preflight, readback, restoration and "
-          "electrical protections. Extended Passive and Unbalanced Support "
-          "remain blocked by their documented unresolved issues."),
+          "electrical protections. Extended ten-word Passive scheduling is "
+          "unsupported/withheld for the installed profiles and Unbalanced "
+          "Support remains blocked pending exception-0x04 resolution."),
 )
 
 GENERIC_FIRMWARE_PROFILE = FirmwareProfile(
@@ -275,6 +287,70 @@ CONTROL_COMMISSIONING_EVIDENCE = (
               "and cleared after restore, and operating state returned to "
               "grid-connected code 2. Operational stop/start only, not "
               "electrical isolation; other modes remain fail-closed."),
+    ),
+    PhysicalCommissioningEvidence(
+        id="ari-power-factor-0x1105_5-passive-2026-12-30",
+        device_id="inverter_home", firmware="V120005", protocol_version="01.36",
+        operating_modes=(3,), command_id="remote_power_block",
+        function_ids=("power_factor_target",),
+        mechanism="fc16_0x1105_5_power_factor_passive",
+        verified_at="2026-12-30T20:50:29.125909+00:00",
+        restored_at="2026-12-30T20:53:16.228002+00:00",
+        verified_words=(6, 1000, 1000, 0, 95),
+        restored_words=(0, 1000, 1000, 0, 100),
+        electrical_effectiveness_verified=True,
+        electrical_effectiveness_note=(
+            "Controller action record: Passive mode-3 PF 0.95 command/readback "
+            "verified, +20 var observed on inverter AC, then exact original "
+            "restored. Independent electrical metering/settling remains "
+            "research subject."),
+        note=("Supervised EMS controller ARI Passive (mode 3) power-factor "
+              "target 0.95: 0x1105/5 [6,1000,1000,0,95] command/readback "
+              "verified, +20 var observed on inverter AC, exact original "
+              "[0,1000,1000,0,100] restored. Device/firmware/mode-specific "
+              "evidence; not inherited by Labor."),
+    ),
+    PhysicalCommissioningEvidence(
+        id="ari-feed-in-limit-0x1023_2-passive-2026-12-30",
+        device_id="inverter_home", firmware="V120005", protocol_version="01.36",
+        operating_modes=(3,), command_id="feed_in_limit",
+        function_ids=("feed_in_limit",),
+        mechanism="fc16_0x1023_2_feed_in_limit_passive",
+        verified_at="2026-12-30T20:12:46.642644+00:00",
+        restored_at="2026-12-30T20:17:22.815273+00:00",
+        verified_words=(1, 1),
+        restored_words=(0, 0),
+        electrical_effectiveness_verified=False,
+        electrical_effectiveness_note=(
+            "No energy-flow change was observed during the tested Passive-mode "
+            "interval. Command/readback/restore acceptance is not proof of "
+            "effective curtailment; electrical effectiveness remains "
+            "unverified and this remains an explicitly qualified experimental "
+            "capability."),
+        note=("Supervised EMS controller ARI Passive (mode 3) feed-in limit "
+              "[1,1] (mode 1 / 100 W): FC16 accepted, immediate FC03 readback "
+              "verified, exact original [0,0] restored; electrical "
+              "effectiveness unverified (no energy-flow change observed)."),
+    ),
+    PhysicalCommissioningEvidence(
+        id="ari-operating-mode-0x1110-mode4-2026-12-30",
+        device_id="inverter_home", firmware="V120005", protocol_version="01.36",
+        operating_modes=(3, 4), command_id="operating_mode",
+        function_ids=(),
+        mechanism="fc16_0x1110_1_mode4_set_restore",
+        verified_at="2026-12-30T21:23:29.775570+00:00",
+        restored_at="2026-12-30T21:26:54.893761+00:00",
+        verified_words=(4,),
+        restored_words=(3,),
+        electrical_effectiveness_note=(
+            "Mode transition/readback and on-site observation verified; "
+            "Peak Shaving electrical response was not load-tested and remains "
+            "untested."),
+        note=("Supervised EMS controller ARI Passive (mode 3) -> Peak Shaving "
+              "(mode 4) transition: 0x1110/1 FC16 set/readback verified, "
+              "observed on site, restored to Passive mode 3; six-word Passive "
+              "schedule and 0x1130/4 thresholds unchanged. Peak Shaving "
+              "electrical effect untested."),
     ),
 )
 
@@ -566,12 +642,26 @@ def _transport_capability(device, profile: FirmwareProfile | None = None) -> dic
     }
 
 
-def _command_applicability_map(command_id: str) -> dict[str, str]:
-    return mode_public_map(COMMAND_MODE_APPLICABILITY.get(command_id, {}))
+def _command_applicability_map(
+        command_id: str, *, device_id: Any = None, firmware: Any = None,
+        protocol_version: Any = None) -> dict[str, str]:
+    return {
+        str(value): device_command_mode_applicability(
+            command_id, value, device_id=device_id, firmware=firmware,
+            protocol_version=protocol_version)
+        for value in (0, 1, 2, 3, 4)
+    }
 
 
-def _function_applicability_map(function_id: str) -> dict[str, str]:
-    return mode_public_map(FUNCTION_MODE_APPLICABILITY.get(function_id, {}))
+def _function_applicability_map(
+        function_id: str, *, device_id: Any = None, firmware: Any = None,
+        protocol_version: Any = None) -> dict[str, str]:
+    return {
+        str(value): device_function_mode_applicability(
+            function_id, value, device_id=device_id, firmware=firmware,
+            protocol_version=protocol_version)
+        for value in (0, 1, 2, 3, 4)
+    }
 
 
 def _device_commissioning_evidence(
@@ -617,6 +707,12 @@ def resolve_control_capabilities(device, evidence: Mapping[str, Any] | None = No
     elif isinstance(active_authorization_kinds, (set, frozenset, list, tuple)):
         authorized_kinds = set(active_authorization_kinds)
     profile = resolve_firmware_profile(device)
+    identity_device_id = getattr(device, "id", None)
+    identity_firmware = str(
+        getattr(device, "firmware", "") or profile.firmware).strip()
+    identity_protocol = str(
+        getattr(device, "protocol_version", "") or
+        profile.protocol_version).strip()
     current_mode = normalize_mode(current_operating_mode)
     peak_shaving_mode4 = device_peak_shaving_mode4_supported(device)
     device_mode_values = device_operating_mode_allowed_values(device)
@@ -710,8 +806,10 @@ def resolve_control_capabilities(device, evidence: Mapping[str, Any] | None = No
             status = "unsupported"
             reasons.append("capability_mask_declares_register_unsupported")
         elif definition.id == "passive_schedule_extended" and \
-                extended_available is False:
-            status = "unavailable"
+                extended_available is not True:
+            status = "unsupported"
+            reasons.append(
+                "extended_passive_unsupported_or_withheld_installed_profiles")
             reasons.append("extended_passive_semantics_or_gateway_rule_unverified")
         elif gateway_available is False or (
                 definition.id in ("feed_in_limit", "remote_on_off",
@@ -789,7 +887,9 @@ def resolve_control_capabilities(device, evidence: Mapping[str, Any] | None = No
         })
 
     for command in commands:
-        applicability_map = _command_applicability_map(command["id"])
+        applicability_map = _command_applicability_map(
+            command["id"], device_id=identity_device_id,
+            firmware=identity_firmware, protocol_version=identity_protocol)
         if command["id"] == "operating_mode" and peak_shaving_mode4:
             # Only an explicitly configured/commissioned reviewed identity may
             # use mode 4; all other commands/devices retain the legacy matrix.
@@ -798,7 +898,11 @@ def resolve_control_capabilities(device, evidence: Mapping[str, Any] | None = No
         current_cell = (APPLICABLE
                         if command["id"] == "operating_mode" and
                         peak_shaving_mode4 and current_mode == 4 else
-                        command_mode_applicability(command["id"], current_mode))
+                        device_command_mode_applicability(
+                            command["id"], current_mode,
+                            device_id=identity_device_id,
+                            firmware=identity_firmware,
+                            protocol_version=identity_protocol))
         mode_status, mode_reasons = resolve_operating_mode_status(
             current_cell, command, bool(command["commissioned"]))
         command.update({
@@ -830,7 +934,15 @@ def resolve_control_capabilities(device, evidence: Mapping[str, Any] | None = No
         function_restoration_verified = bool(
             function_physical_verified and any(
                 record.restored for record in mode_function_evidence))
-        mode_cell_value = function_mode_applicability(item["id"], current_mode)
+        mode_cell_value = device_function_mode_applicability(
+            item["id"], current_mode, device_id=identity_device_id,
+            firmware=identity_firmware, protocol_version=identity_protocol)
+        mode_qualification = device_function_mode_qualification(
+            item["id"], current_mode, device_id=identity_device_id,
+            firmware=identity_firmware, protocol_version=identity_protocol)
+        mode_qualifications = device_function_mode_qualifications(
+            item["id"], device_id=identity_device_id,
+            firmware=identity_firmware, protocol_version=identity_protocol)
         mode_status, mode_reasons = resolve_operating_mode_status(
             mode_cell_value, command, function_commissioned)
         functions.append({
@@ -857,9 +969,14 @@ def resolve_control_capabilities(device, evidence: Mapping[str, Any] | None = No
             "register_address": command["register_address"],
             "register_hex": command["register_hex"],
             "width": command["width"],
-            "mode_applicability": _function_applicability_map(item["id"]),
+            "mode_applicability": _function_applicability_map(
+                item["id"], device_id=identity_device_id,
+                firmware=identity_firmware,
+                protocol_version=identity_protocol),
             "current_mode_applicability": mode_cell_value,
             "operating_mode_applicability_verified": mode_cell_value == APPLICABLE,
+            "operating_mode_qualification": mode_qualification,
+            "operating_mode_qualifications": mode_qualifications,
             "operating_mode_status": mode_status,
             "operating_mode_status_label": STATUS_LABELS[mode_status],
             "operating_mode_reasons": mode_reasons,
@@ -892,6 +1009,10 @@ def resolve_control_capabilities(device, evidence: Mapping[str, Any] | None = No
             "gateway_capability_reason": item["gateway_capability_reason"],
             "operating_mode_applicability_verified":
                 item["operating_mode_applicability_verified"],
+            "operating_mode_qualification": item[
+                "operating_mode_qualification"],
+            "operating_mode_qualifications": item[
+                "operating_mode_qualifications"],
             "physical_commissioning_completed":
                 item["physical_commissioning_completed"],
             "physical_command_verified": item["physical_command_verified"],

@@ -34,8 +34,9 @@ import uuid
 from ari_sofar.control.freshness import DEFAULT_FRESHNESS_POLICY
 from ari_sofar.device_ids import ARI_DEVICE_ID as PHYSICAL_DEVICE_ID
 from ari_sofar.control.operating_modes import (
-    APPLICABLE, function_mode_applicability,
-    peak_shaving_mode4_identity_supported,
+    APPLICABLE, device_function_mode_applicability,
+    device_function_mode_qualification,
+    function_mode_applicability, peak_shaving_mode4_identity_supported,
 )
 from ari_sofar.control.registers import parse_mask_evidence
 from ari_sofar.ems.models import finite_number, iso_now, parse_timestamp
@@ -2252,8 +2253,9 @@ def evaluate_unbalanced_support_preflight(
               f"Inverter operating state {state_value!r} is not documented on-grid code 2")
     mode = frame.measurements.get("energy_management_mode")
     mode_value = mode.value if mode and mode.usable else None
-    mode_applicability = function_mode_applicability(
-        "unbalanced_support", mode_value)
+    mode_applicability = device_function_mode_applicability(
+        "unbalanced_support", mode_value, device_id=device_id,
+        firmware=firmware, protocol_version=protocol_version)
     if mode_value not in (0, 3):
         block("operating_mode_outside_command_scope",
               f"Energy storage mode {mode_value!r} is outside documented self-use/Passive scope")
@@ -3990,17 +3992,28 @@ def evaluate_feed_in_limit_preflight(
               f"Inverter operating state {state_value!r} is not documented on-grid code 2")
     mode_measurement = frame.measurements.get("energy_management_mode")
     mode_value = mode_measurement.value if mode_measurement and mode_measurement.usable else None
-    mode_applicability = function_mode_applicability(
-        "feed_in_limit", mode_value)
+    mode_applicability = device_function_mode_applicability(
+        "feed_in_limit", mode_value, device_id=device_id, firmware=firmware,
+        protocol_version=protocol_version)
+    mode_qualification = device_function_mode_qualification(
+        "feed_in_limit", mode_value, device_id=device_id, firmware=firmware,
+        protocol_version=protocol_version)
     if mode_value not in (0, 3):
         block("operating_mode_outside_command_scope",
               f"Energy storage mode {mode_value!r} is outside Self-use/Passive scope")
     elif action == "apply" and mode_applicability != APPLICABLE:
         block("operating_mode_applicability_not_verified",
               f"Feed-in limitation applicability in verified operating mode "
-              f"{mode_value!r} is not verified; no write permitted without "
-              "mode-specific commissioning evidence.",
+              f"{mode_value!r} is not verified for this exact device/firmware; "
+              "no write permitted without mode-specific commissioning evidence.",
               observed_mode=mode_value, mode_applicability=mode_applicability)
+    if mode_qualification and mode_qualification.get("experimental"):
+        warn("feed_in_limit_passive_electrical_effectiveness_unverified",
+             "Experimental Passive feed-in limitation: command/readback/restore "
+             "is verified for this exact ARI identity, but electrical "
+             "effectiveness is unverified and this is not proven curtailment.",
+             observed_mode=mode_value,
+             evidence_id=mode_qualification.get("evidence_id"))
     faults = frame.measurements.get("fault_indicators")
     fault_value = (faults.value if faults and
                    faults.quality in ("valid", "derived") else None)
@@ -4480,14 +4493,18 @@ def evaluate_peak_shaving_thresholds_preflight(
               f"Inverter operating state {state_value!r} is not documented on-grid code 2")
     mode_measurement = frame.measurements.get("energy_management_mode")
     mode_value = mode_measurement.value if mode_measurement and mode_measurement.usable else None
-    if mode_value != 0:
+    threshold_mode_applicability = device_function_mode_applicability(
+        "peak_shaving_thresholds", mode_value, device_id=device_id,
+        firmware=firmware, protocol_version=protocol_version)
+    if action == "apply" and threshold_mode_applicability != APPLICABLE:
         block("peak_shaving_thresholds_require_self_use_mode_order",
               "Peak Shaving thresholds must be written in verified Self-use mode 0 "
               "before entering mode 4; writing 0x1130/4 while Passive/Peak Shaving "
               "or another mode is active can override the runtime control frame "
               "with a different P4/P5 sign/limit construction. Current mode "
-              f"{mode_value!r} is not Self-use.",
-              observed_mode=mode_value)
+              f"{mode_value!r} is not verified applicable for this exact device.",
+              observed_mode=mode_value,
+              mode_applicability=threshold_mode_applicability)
     faults = frame.measurements.get("fault_indicators")
     fault_value = (faults.value if faults and
                    faults.quality in ("valid", "derived") else None)
@@ -5003,8 +5020,9 @@ def evaluate_remote_on_off_preflight(
                   "on-grid code 2")
     mode_measurement = frame.measurements.get("energy_management_mode")
     mode_value = mode_measurement.value if mode_measurement and mode_measurement.usable else None
-    mode_applicability = function_mode_applicability(
-        "remote_on_off", mode_value)
+    mode_applicability = device_function_mode_applicability(
+        "remote_on_off", mode_value, device_id=device_id, firmware=firmware,
+        protocol_version=protocol_version)
     if mode_value not in (0, 3):
         block("operating_mode_outside_command_scope",
               f"Energy storage mode {mode_value!r} is outside Self-use/Passive scope")
@@ -5425,12 +5443,53 @@ def evaluate_remote_power_block_preflight(
               f"Inverter operating state {state_value!r} is not documented on-grid code 2")
     mode = frame.measurements.get("energy_management_mode")
     mode_value = mode.value if mode and mode.usable else None
-    allowed_modes = (0,) if action == "apply" else (0, 3)
+    allowed_modes = (0, 3)
     if mode_value not in allowed_modes:
         block("operating_mode_outside_command_scope",
               f"Energy storage mode {mode_value!r} is not in the reviewed "
-              f"remote-power commissioning scope {allowed_modes}; "
-              "first commissioning is restricted to verified Self-use")
+              f"remote-power commissioning scope {allowed_modes}")
+    elif action == "apply" and isinstance(proposed_value, Mapping) and \
+            isinstance(last_verified, Mapping):
+        proposed_flags = proposed_value.get("power_control_flags")
+        last_flags = last_verified.get("power_control_flags")
+        flags_changed = proposed_flags != last_flags
+        required_functions: list[str] = []
+        if proposed_value.get("power_factor_setpoint_raw") != \
+                last_verified.get("power_factor_setpoint_raw"):
+            required_functions.append("power_factor_target")
+        if proposed_value.get("reactive_power_setpoint_raw") != \
+                last_verified.get("reactive_power_setpoint_raw"):
+            required_functions.append("reactive_power_target")
+        if proposed_value.get("active_export_limit_raw") != \
+                last_verified.get("active_export_limit_raw"):
+            required_functions.append("active_output_limit")
+        if proposed_value.get("active_import_limit_raw") != \
+                last_verified.get("active_import_limit_raw"):
+            required_functions.append("active_input_limit")
+        if flags_changed:
+            bits = 0
+            for flags in (proposed_flags, last_flags):
+                if isinstance(flags, int) and not isinstance(flags, bool):
+                    bits |= flags
+            if bits & 0x0001:
+                required_functions.extend((
+                    "active_output_limit", "active_input_limit"))
+            if bits & 0x0002:
+                required_functions.append(
+                    "power_factor_target" if bits & 0x0004
+                    else "reactive_power_target")
+        for function_id in dict.fromkeys(required_functions):
+            applicability = device_function_mode_applicability(
+                function_id, mode_value, device_id=device_id,
+                firmware=firmware, protocol_version=protocol_version)
+            if applicability != APPLICABLE:
+                block("operating_mode_applicability_not_verified",
+                      f"{function_id} applicability in verified operating mode "
+                      f"{mode_value!r} is not verified for this exact "
+                      "device/firmware; no write permitted without "
+                      "mode-specific commissioning evidence.",
+                      observed_mode=mode_value, function_id=function_id,
+                      mode_applicability=applicability)
     faults = frame.measurements.get("fault_indicators")
     fault_value = (faults.value if faults and
                    faults.quality in ("valid", "derived") else None)
@@ -5498,10 +5557,12 @@ def evaluate_remote_power_block_preflight(
         },
         "operating_mode_dependency": (
             "Documentation describes 0x1105-0x110B as an independent real-time "
-            "Power Scheduling block gated by 0x1105 enable bits and does not state "
-            "a Passive-mode requirement. First ARI V120005/01.36 commissioning is "
-            "restricted to verified Self-use/on-grid (mode 0, state 2) so aggregate "
-            "Passive scheduling and per-phase behavior are not combined."),
+            "Power Scheduling block gated by 0x1105 enable bits without a stated "
+            "Passive-mode requirement. Applicability is resolved per exact "
+            "device/firmware verified mode: ARI V120005/01.36 Passive mode-3 "
+            "power-factor is physically verified; reactive-Q/active limits in "
+            "Passive and all Labor Passive combinations remain fail-closed. "
+            "Restoration of captured originals remains permitted."),
         "flags_enable_contract": {
             "bit0": "active power output/input percentage limits enable",
             "bit1": "reactive power enable",
@@ -5510,10 +5571,11 @@ def evaluate_remote_power_block_preflight(
         },
         "note": ("Smallest contiguous reviewed block covering flags, active "
                  "export/import limits, reactive-Q and PF targets. 0x110A/0x110B "
-                 "remain out of scope and read-only. V1.22/V1.43 contiguous block "
-                 "write evidence and V1.43 0x1105/4 example are documented; exact "
-                 "V120005/01.36 5-word acceptance remains the supervised "
-                 "commissioning question."),
+                 "remain out of scope and read-only. Device/firmware/mode "
+                 "applicability and commissioning evidence are resolved from "
+                 "the shared capability model; ARI Passive power-factor is "
+                 "verified by 2026-12-30 evidence while other unlisted "
+                 "combinations remain fail-closed."),
     }
 
 

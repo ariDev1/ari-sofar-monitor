@@ -37,8 +37,10 @@ def test_operating_mode_matrix_distinguishes_all_required_statuses():
     for key in ("reactive_power_target", "power_factor_target",
                 "active_output_limit", "active_input_limit"):
         assert self_use[key]["operating_mode_status"] == "applicable", key
-    for key in ("gdes", "blo", "bup", "extended_passive_schedule"):
+    for key in ("gdes", "blo", "bup"):
         assert self_use[key]["operating_mode_status"] == "not_applicable"
+    assert self_use["extended_passive_schedule"]["operating_mode_status"] == (
+        "unsupported")
     assert self_use["unbalanced_support"]["operating_mode_status"] == (
         "awaiting_physical_commissioning")
     # Without a gateway capability probe in this unit call, feed-in remains
@@ -65,18 +67,52 @@ def test_operating_mode_matrix_distinguishes_all_required_statuses():
     assert gateway_functions["remote_on_off"]["physical_command_verified"] is True
     assert gateway_functions["remote_on_off"]["restoration_verified"] is True
 
-    # Passive: Gdes/Blo/Bup applicable; AC regulation and feed-in limitation
-    # applicability are not assumed and remain unverified.
+    # Passive: Gdes/Blo/Bup applicable. Exact ARI 2026-12-30 evidence makes
+    # power-factor verified and feed-in a qualified experimental capability;
+    # reactive-Q/active limits, unbalanced support and remote on/off remain
+    # unverified/fail-closed. Extended ten-word scheduling is unsupported.
     assert caps_passive["current_operating_mode"] == 3
     for key in ("gdes", "blo", "bup"):
         assert passive[key]["operating_mode_status"] == "applicable"
-    for key in ("reactive_power_target", "power_factor_target",
-                "active_output_limit", "active_input_limit",
-                "unbalanced_support", "feed_in_limit", "remote_on_off"):
+    for key in ("reactive_power_target", "active_output_limit",
+                "active_input_limit", "unbalanced_support", "remote_on_off"):
         assert passive[key]["operating_mode_status"] == (
             "applicability_not_verified"), key
-    assert passive["extended_passive_schedule"]["operating_mode_status"] == (
+    assert passive["power_factor_target"]["operating_mode_status"] == "applicable"
+    assert passive["power_factor_target"]["physical_command_verified"] is True
+    assert passive["power_factor_target"]["operating_mode_qualification"][
+        "electrical_effectiveness_verified"] is True
+    assert passive["feed_in_limit"]["operating_mode_status"] == (
         "awaiting_physical_commissioning")
+    caps_passive_gateway = resolve_control_capabilities(
+        device, gateway_commands=gateway_commands, current_operating_mode=3)
+    passive_gateway = _functions(caps_passive_gateway)
+    assert passive_gateway["feed_in_limit"]["operating_mode_status"] == "applicable"
+    assert passive_gateway["feed_in_limit"]["physical_command_verified"] is True
+    feed_qualification = passive_gateway["feed_in_limit"][
+        "operating_mode_qualification"]
+    assert feed_qualification["experimental"] is True
+    assert feed_qualification["electrical_effectiveness_verified"] is False
+    assert passive["extended_passive_schedule"]["operating_mode_status"] == (
+        "unsupported")
+
+    # Labor identity must never inherit ARI Passive evidence.
+    lab = _device(
+        None, device_id="inverter_lab", name="Labor",
+        firmware="V112351", protocol_version="01.08",
+        gateway_channel="inverter_2",
+        control_commissioned_commands=(
+            "operating_mode", "passive_schedule", "remote_power_block",
+            "feed_in_limit", "remote_on_off"))
+    lab_passive = _functions(resolve_control_capabilities(
+        lab, gateway_commands=gateway_commands, current_operating_mode=3))
+    for key in ("power_factor_target", "feed_in_limit",
+                "reactive_power_target", "active_output_limit",
+                "active_input_limit"):
+        assert lab_passive[key]["operating_mode_status"] == (
+            "applicability_not_verified"), key
+    assert lab_passive["power_factor_target"]["physical_command_verified"] is False
+    assert lab_passive["feed_in_limit"]["physical_command_verified"] is False
 
     # Unverified/other mode fails closed for everything except mode selection.
     for key in ("gdes", "reactive_power_target", "power_factor_target",
@@ -143,7 +179,7 @@ def test_operating_mode_matrix_reports_unsupported_device_or_firmware():
         "unsupported")
 
 
-def test_feed_in_limit_apply_is_refused_in_unverified_passive_mode(tmp_path):
+def test_feed_in_limit_apply_in_ari_qualified_experimental_passive_mode(tmp_path):
     app, home, lab, production = _make_physical_service(tmp_path)
     _seed_zero_schedule(production, home.id)
     _seed_energy_storage_mode(production, home.id, 3)
@@ -175,8 +211,29 @@ def test_feed_in_limit_apply_is_refused_in_unverified_passive_mode(tmp_path):
                 "operating_mode_compatibility"]["current_mode"] == 3
             functions = {item["id"]: item for item in state[
                 "control_capabilities"]["operating_mode_compatibility"]["functions"]}
-            assert functions["feed_in_limit"]["status"] == (
-                "applicability_not_verified")
+            assert functions["feed_in_limit"]["status"] == "applicable"
+            qualification = functions["feed_in_limit"][
+                "operating_mode_qualification"]
+            assert qualification["experimental"] is True
+            assert qualification["electrical_effectiveness_verified"] is False
+            assert "not proven curtailment" in qualification["note"]
+            assert state["feed_in_limit_control"][
+                "physical_command_verified"] is True
+            assert state["feed_in_limit_control"]["bounds"] == {
+                "feed_in_limitation_mode": [0, 1],
+                "feed_in_power_limit_w": [0, 500]}
+            assert state["feed_in_limit_control"]["field_bounds_source"] == (
+                "active_authorization_scope")
+            assert state["feed_in_limit_control"]["authorized_bounds"] == {
+                "feed_in_limitation_mode": [0, 1],
+                "feed_in_power_limit_w": [0, 500]}
+            setup = state["manual_research"]["authorization_setup"]
+            assert setup["feed_in_limit"][
+                "operating_mode_applicability_verified"] is True
+            assert setup["feed_in_limit"][
+                "operating_mode_qualification"]["experimental"] is True
+            assert setup["feed_in_limit"]["bounds"][
+                "feed_in_power_limit_w"] == [0, 500]
             assert functions["gdes"]["status"] == "applicable"
             session = await (await client.post(
                 f"/api/v1/ems/devices/{home.id}/control/session",
@@ -189,13 +246,19 @@ def test_feed_in_limit_apply_is_refused_in_unverified_passive_mode(tmp_path):
             assert proposed["request_status"] == "success", proposed
             await client.post(
                 f"/api/v1/ems/devices/{home.id}/control/review", json={})
-            refused = await (await _phase2c_bound_apply_post(client, home.id, {"recovery_wait_s": 0})).json()
-            assert refused["request_status"] == "failure"
-            codes = {item["code"] for item in refused["blockers"]}
-            assert "operating_mode_applicability_not_verified" in codes
-            assert refused["physical_transmission"] is False
-            assert fake_client.writes == []
-            assert refused.get("readback") is None
+            applied = await (await _phase2c_bound_apply_post(client, home.id, {"recovery_wait_s": 0})).json()
+            assert applied["request_status"] == "success", applied
+            assert applied["readback"]["match"] is True
+            assert fake_client.writes[-1] == (0x1023, [1, 0])
+            warning_codes = {item["code"] for item in (
+                (applied.get("preflight") or {}).get("warnings") or [])}
+            assert "feed_in_limit_passive_electrical_effectiveness_unverified" in warning_codes
+            restored = await (await client.post(
+                f"/api/v1/ems/devices/{home.id}/control/restore",
+                json={"recovery_wait_s": 0})).json()
+            assert restored["request_status"] == "success", restored
+            assert restored["restoration_verified"] is True
+            assert fake_client.writes[-1] == (0x1023, [0, 0])
             await client.post(
                 f"/api/v1/ems/devices/{home.id}/control/session/end",
                 json={"revoke_authorization": True})

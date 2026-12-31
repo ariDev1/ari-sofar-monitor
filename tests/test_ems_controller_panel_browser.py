@@ -123,6 +123,21 @@ network_timeout_s = 4.0
                               "ems-pause-ems", "ems-reconcile"):
                 assert page.locator(f"#{action_id}").count() == 1
                 assert page.locator(f"#{action_id}").is_disabled()
+            # Existing guarded EMS functions are exposed in the current EMS
+            # interface without duplicating command implementations; in clean
+            # monitoring all are disabled with their exact reasons.
+            guarded = page.locator("#ems-guarded-actions")
+            assert guarded.count() == 1
+            for action_id in (
+                    "ems-apply-feed-in-limit", "ems-restore-feed-in-limit",
+                    "ems-apply-power-factor", "ems-restore-power-factor",
+                    "ems-apply-peak-shaving-thresholds",
+                    "ems-restore-peak-shaving-thresholds",
+                    "ems-set-operating-mode", "ems-restore-operating-mode"):
+                assert page.locator(f"#{action_id}").count() == 1
+                assert page.locator(f"#{action_id}").is_disabled()
+            assert "0..500 W" in page.locator("#ems-guarded-actions").inner_text()
+            assert "100..65535 W" in page.locator("#ems-guarded-actions").inner_text()
             for section in ("acquisition", "technical", "editor", "events"):
                 details = page.locator(f"details[data-section='{section}']")
                 assert details.count() == 1

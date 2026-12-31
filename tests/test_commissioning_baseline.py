@@ -164,8 +164,40 @@ def test_capabilities_expose_physical_command_and_restoration_dimensions():
         assert passive_functions[function_id]["physical_command_verified"] is True
         assert passive_functions[function_id]["restoration_verified"] is True
     assert passive_commands["passive_schedule"]["physical_command_verified"] is True
-    assert passive_functions["power_factor_target"]["physical_command_verified"] is False
-    assert passive_functions["feed_in_limit"]["physical_command_verified"] is False
+    # ARI 2026-12-30 Passive evidence is mode/identity-specific.
+    assert passive_functions["power_factor_target"]["physical_command_verified"] is True
+    assert passive_functions["power_factor_target"]["restoration_verified"] is True
+    assert passive_functions["power_factor_target"]["operating_mode_qualification"][
+        "electrical_effectiveness_verified"] is True
+    assert passive_functions["feed_in_limit"]["physical_command_verified"] is True
+    assert passive_functions["feed_in_limit"]["restoration_verified"] is True
+    feed_qualification = passive_functions["feed_in_limit"][
+        "operating_mode_qualification"]
+    assert feed_qualification["experimental"] is True
+    assert feed_qualification["electrical_effectiveness_verified"] is False
+    assert passive_functions["reactive_power_target"]["physical_command_verified"] is False
+    passive_evidence = {item["id"]: item for item in passive_caps[
+        "commissioning_evidence"]}
+    pf_passive = passive_evidence[
+        "ari-power-factor-0x1105_5-passive-2026-12-30"]
+    assert pf_passive["operating_modes"] == [3]
+    assert pf_passive["mechanism"] == "fc16_0x1105_5_power_factor_passive"
+    assert pf_passive["verified_words"] == [6, 1000, 1000, 0, 95]
+    assert pf_passive["restored_words"] == [0, 1000, 1000, 0, 100]
+    assert pf_passive["electrical_effectiveness_verified"] is True
+    feed_passive = passive_evidence[
+        "ari-feed-in-limit-0x1023_2-passive-2026-12-30"]
+    assert feed_passive["operating_modes"] == [3]
+    assert feed_passive["verified_words"] == [1, 1]
+    assert feed_passive["restored_words"] == [0, 0]
+    assert feed_passive["electrical_effectiveness_verified"] is False
+    assert "unverified" in feed_passive["electrical_effectiveness_note"].lower()
+    mode4_evidence = passive_evidence[
+        "ari-operating-mode-0x1110-mode4-2026-12-30"]
+    assert set(mode4_evidence["operating_modes"]) == {3, 4}
+    assert mode4_evidence["verified_words"] == [4]
+    assert mode4_evidence["restored_words"] == [3]
+    assert "threshold" in mode4_evidence["note"].lower()
     profile = caps["firmware_profile"]
     assert "reactive_power_target" in profile["physically_verified_functions"]
     assert "power_factor_target" in profile["physically_verified_functions"]

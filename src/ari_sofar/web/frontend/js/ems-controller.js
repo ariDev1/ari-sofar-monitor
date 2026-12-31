@@ -48,6 +48,7 @@ const state = {
   needsConfiguration: true,
   configurationSignature: null,
   drafts: {},
+  guardedDrafts: {},
   profileDraft: null,
   profileDraftDirty: false,
   loadedProfileName: null,
@@ -664,6 +665,46 @@ function actionAvailability(execution, action) {
       "Restoration obligations remain; restore or reconcile before releasing to Local",
     ownership_active: "Controller ownership is still held",
     restoration_failed: "Restoration failure reconciliation is outstanding",
+    feed_in_limit_scope_missing:
+      "Autonomous authorization does not include the feed_in_limit scope",
+    feed_in_limit_restoration_required:
+      "Restore the captured feed-in limitation original before another apply",
+    feed_in_limit_restoration_not_required:
+      "No captured feed-in limitation restoration is pending",
+    power_factor_scope_missing:
+      "Autonomous authorization does not include the remote_power_block scope",
+    power_factor_restoration_required:
+      "Restore the captured remote-power block original before another apply",
+    power_factor_restoration_not_required:
+      "No captured remote-power block restoration is pending",
+    peak_shaving_thresholds_scope_missing:
+      "Autonomous authorization does not include the peak_shaving_thresholds scope",
+    peak_shaving_thresholds_restoration_required:
+      "Restore the captured Peak Shaving threshold original before another apply",
+    peak_shaving_thresholds_restoration_not_required:
+      "No captured Peak Shaving threshold restoration is pending",
+    operating_mode_scope_missing:
+      "Autonomous authorization does not include the operating_mode scope",
+    operating_mode_restoration_required:
+      "Restore the captured operating mode before another mode change",
+    operating_mode_restoration_not_required:
+      "No captured operating-mode restoration is pending",
+    operating_mode_applicability_not_verified:
+      "This function/mode combination is not verified for this device/firmware",
+    peak_shaving_thresholds_require_self_use_mode_order:
+      "Peak Shaving thresholds must be written in verified Self-use mode 0 before mode 4",
+    peak_shaving_mode_4_requires_configured_thresholds:
+      "Peak Shaving mode 4 requires configured 100..65535 W thresholds in Self-use first",
+    operating_mode_peak_shaving_4_not_supported_for_device:
+      "Peak Shaving mode 4 is not supported for this device identity",
+    operating_mode_value_not_allowed:
+      "Value is outside the authorized operating-mode scope",
+    feed_in_limit_value_not_allowed:
+      "Feed-in limit value is outside the authorized scope/bounds",
+    power_factor_value_not_allowed:
+      "Power factor is outside the authorized bounds (magnitude 0.80..1.00 p.u.)",
+    peak_shaving_thresholds_value_not_allowed:
+      "Peak Shaving thresholds are outside the authorized bounds",
   };
   return {
     available: false,
@@ -844,6 +885,15 @@ function verifiedActionFeedback(action, result, label, {refreshed = false} = {})
     const text = resultMessage
       ? resultMessage.replace(/;\s*EMS stopped\.?/i, " — EMS regulation ended")
       : "Read-only reconciliation complete — no write was sent";
+    return {text, tone: "good"};
+  }
+  if ([
+    "apply-feed-in-limit", "restore-feed-in-limit",
+    "apply-power-factor", "restore-power-factor",
+    "apply-peak-shaving-thresholds", "restore-peak-shaving-thresholds",
+    "set-operating-mode", "restore-operating-mode",
+  ].includes(action)) {
+    const text = resultMessage || guardedActionFeedbackMessage(action, result, label);
     return {text, tone: "good"};
   }
   const fallback = resultMessage || `${label} complete`;
@@ -4693,6 +4743,252 @@ function renderPrimaryOperatorControls({controller, configured, staleControls}) 
   state.elements.primarySection = primarySection;
 }
 
+function guardedActionFeedbackMessage(action, result, label) {
+  if (result?.no_change === true) return `${label} already matched — no write sent`;
+  if (result?.changed === false && result?.physical_transmission === false)
+    return `${label}: no write sent`;
+  return `${label} complete — readback verified`;
+}
+
+function renderGuardedEmsActions(host, {execution, staleControls}) {
+  const guardedActions = [
+    "apply-feed-in-limit", "restore-feed-in-limit",
+    "apply-power-factor", "restore-power-factor",
+    "apply-peak-shaving-thresholds", "restore-peak-shaving-thresholds",
+    "set-operating-mode", "restore-operating-mode",
+  ];
+  if (!execution?.actions ||
+      !guardedActions.some(action =>
+        Object.prototype.hasOwnProperty.call(execution.actions, action))) {
+    return;
+  }
+  const drafts = state.guardedDrafts;
+  const observedMode = actualModeForOverview(mergedController());
+  const actualMode = [0, 3, 4].includes(Number(observedMode))
+    ? Number(observedMode) : Number(drafts.mode ?? 3);
+  if (drafts.feedMode === undefined) drafts.feedMode = 0;
+  if (drafts.feedPower === undefined) drafts.feedPower = 0;
+  if (drafts.powerFactor === undefined) drafts.powerFactor = 1.0;
+  if (drafts.peak1 === undefined) drafts.peak1 = 100;
+  if (drafts.peak2 === undefined) drafts.peak2 = 100;
+  if (drafts.mode === undefined) drafts.mode = Number.isFinite(actualMode) ? actualMode : 3;
+
+  const section = el("section", {
+    className: "ems-guarded-actions", id: "ems-guarded-actions",
+    "aria-label": "Guarded EMS inverter functions",
+  });
+  section.append(el("span", {className: "operator-choice-title"},
+    "Guarded EMS functions"));
+  section.append(el("p", {className: "ems-guarded-note", id: "ems-guarded-note"},
+    "Existing controller-authorized commands only. Editable values are limited to " +
+    "the displayed effective ranges; the controller authorization scope is enforced " +
+    "again by the controller and gateway. Every command uses fresh preflight, " +
+    "immediate readback, no automatic retry and its independent restoration obligation."));
+
+  const busyReason = state.actionBusy ? "Action in progress." :
+    (staleControls ? "Wait for fresh authoritative status." : "");
+  const setDraft = (key, value) => { drafts[key] = value; };
+
+  const row = (title, detail, controls, applyAction, applyLabel, applyPayload,
+               applyOptions = {}, restoreOptions = {}) => {
+    const {restoreAction, restoreLabel} = restoreOptions;
+    const line = el("div", {className: "ems-guarded-row",
+      dataset: {guarded: applyAction}});
+    const head = el("div", {className: "ems-guarded-heading"});
+    head.append(el("strong", {}, title), el("span", {className: "ems-guarded-detail"}, detail));
+    const controlsHost = el("div", {className: "ems-guarded-controls"});
+    controlsHost.append(...controls);
+    const applyAvailability = actionAvailability(execution, applyAction);
+    const applyEntry = execution?.actions?.[applyAction] || {};
+    const applyWarnings = [
+      ...(Array.isArray(applyEntry.warnings) ? applyEntry.warnings : []),
+      ...(Array.isArray(applyOptions.warnings) ? applyOptions.warnings : []),
+    ];
+    const disabled = !applyAvailability.available || Boolean(busyReason);
+    const applyButton = el("button", {
+      type: "button", className: "operator-btn ems-primary", id: `ems-${applyAction}`,
+      disabled: disabled ? "disabled" : undefined,
+      "aria-disabled": String(disabled),
+      title: busyReason || (applyAvailability.available
+        ? `${applyLabel} with existing confirmation, preflight, readback and restoration`
+        : applyAvailability.reason),
+    }, applyLabel);
+    applyButton.addEventListener("click", () => {
+      if (disabled) return;
+      let payload;
+      try {
+        payload = applyPayload();
+      } catch (error) {
+        state.error = sanitizeMessage(error, `${applyLabel} values are invalid`);
+        state.feedback = {tone: "error", text: state.error};
+        render();
+        return;
+      }
+      const facts = [...(applyOptions.facts || [])];
+      const modalWarnings = [...applyWarnings];
+      runExecutionAction(applyAction, applyLabel, {
+        confirmTitle: applyOptions.title || `${applyLabel}?`,
+        confirmActionLabel: applyOptions.actionLabel || applyLabel,
+        confirmMessage: applyOptions.message ||
+          `Send one guarded ${applyLabel} command through the active EMS controller?`,
+        confirmFacts: facts,
+        confirmWarnings: modalWarnings,
+        confirmDetails: applyOptions.details ||
+          "Existing controller authorization, ownership, fresh preflight, exact readback, no automatic retry and independent restoration obligations remain enforced.",
+        confirmDetailsSummary: "Technical details — action and safety context",
+        payload,
+      }).catch(console.error);
+    });
+    controlsHost.append(applyButton);
+    if (restoreAction) {
+      const restoreAvailability = actionAvailability(execution, restoreAction);
+      const restoreDisabled = !restoreAvailability.available || Boolean(busyReason);
+      const restoreButton = el("button", {
+        type: "button", className: "operator-btn ems-secondary",
+        id: `ems-${restoreAction}`,
+        disabled: restoreDisabled ? "disabled" : undefined,
+        "aria-disabled": String(restoreDisabled),
+        title: busyReason || (restoreAvailability.available
+          ? `Restore ${restoreLabel} to its captured original with exact readback`
+          : restoreAvailability.reason),
+      }, `Restore ${restoreLabel}`);
+      restoreButton.addEventListener("click", () => {
+        if (restoreDisabled) return;
+        runExecutionAction(restoreAction, `Restore ${restoreLabel}`, {
+          confirmTitle: `Restore ${restoreLabel}?`,
+          confirmActionLabel: `Restore ${restoreLabel}`,
+          confirmMessage: `Restore the captured original ${restoreLabel} through the EMS controller?`,
+          confirmWarnings: [
+            "Restoration writes the exact captured original words, requires fresh preflight and immediate readback, never retries automatically and preserves any other restoration obligations.",
+          ],
+          confirmDetails: "Existing controller restoration-budget, ownership, authorization and no-retry safeguards remain in force.",
+        }).catch(console.error);
+      });
+      controlsHost.append(restoreButton);
+    }
+    const availabilityNote = el("span", {
+      className: "ems-guarded-availability",
+      title: applyAvailability.available ? "" : applyAvailability.reason,
+    }, applyAvailability.available
+      ? (applyWarnings.length ? "Available · see warning in confirmation" : "Available")
+      : applyAvailability.reason);
+    line.append(head, controlsHost, availabilityNote);
+    section.append(line);
+  };
+
+  const numberInput = (id, value, {min, max, step, label}) => {
+    const input = el("input", {
+      type: "number", id, value: String(value), min: String(min),
+      max: String(max), step: String(step), "aria-label": label,
+    });
+    return input;
+  };
+
+  const feedMode = el("select", {id: "ems-feed-in-mode", "aria-label": "Feed-in limitation mode"});
+  feedMode.append(
+    el("option", {value: "0"}, "0 · Disabled"),
+    el("option", {value: "1"}, "1 · Default feed-in / anti-backflow"));
+  feedMode.value = String(drafts.feedMode);
+  feedMode.addEventListener("change", () => setDraft("feedMode", Number(feedMode.value)));
+  const feedPower = numberInput("ems-feed-in-power", drafts.feedPower,
+    {min: 0, max: 500, step: 100, label: "Feed-in power limit W"});
+  feedPower.addEventListener("input", () => setDraft("feedPower", Number(feedPower.value)));
+  row("Feed-in limitation (0x1023/2)", "Effective limit 0..500 W in 100 W steps (existing research/authorization cap preserved). ARI Passive is experimental: readback/restore verified, electrical effectiveness unverified.", [
+    feedMode, feedPower, el("span", {className: "ems-guarded-unit"}, "W"),
+  ], "apply-feed-in-limit", "Apply feed-in limit", () => {
+    const mode = Number(feedMode.value);
+    const power = finiteInteger(Number(feedPower.value));
+    if (![0, 1].includes(mode)) throw new Error("Feed-in mode must be 0 or 1");
+    if (power === null || power < 0 || power > 500 || power % 100 !== 0)
+      throw new Error("Feed-in power must be 0..500 W in 100 W steps");
+    return {mode, power_w: power};
+  }, {
+    title: "Apply feed-in limitation through EMS?",
+    facts: [["Register", "0x1023/2 · two-word FC16"], ["Effective bound", "0..500 W in 100 W steps"]],
+    warnings: [
+      "Feed-in limitation readback is not proof of electrical curtailment; ARI Passive operation is an explicitly qualified experimental capability with electrical effectiveness unverified.",
+    ],
+  }, {
+    restoreAction: "restore-feed-in-limit", restoreLabel: "feed-in limitation",
+  });
+
+  const pfInput = numberInput("ems-power-factor", drafts.powerFactor,
+    {min: -1, max: 1, step: 0.01, label: "Power factor p.u."});
+  pfInput.addEventListener("input", () => setDraft("powerFactor", Number(pfInput.value)));
+  row("Power factor (0x1105/5 PF mode)", "PF magnitude 0.80..1.00 p.u.; negative sign selects the controller's signed PF encoding. ARI Passive PF verified 2026-12-30; other unverified device/mode combinations remain blocked by the controller.", [
+    pfInput, el("span", {className: "ems-guarded-unit"}, "p.u."),
+  ], "apply-power-factor", "Apply power factor", () => {
+    const value = Number(pfInput.value);
+    if (!Number.isFinite(value) || Math.abs(value) < 0.80 - 1e-9 ||
+        Math.abs(value) > 1.0 + 1e-9)
+      throw new Error("Power factor magnitude must be within 0.80..1.00 p.u.");
+    return {power_factor: value};
+  }, {
+    title: "Apply power factor through EMS?",
+    facts: [["Register", "0x1105/5 · PF mode flags + preserved block"]],
+    warnings: [
+      "The command preserves other 0x1105/5 block fields and restores the exact captured original block; mode applicability is enforced per exact device/firmware.",
+    ],
+  }, {
+    restoreAction: "restore-power-factor", restoreLabel: "power factor block",
+  });
+
+  const peak1 = numberInput("ems-peak-threshold-1", drafts.peak1,
+    {min: 100, max: 65535, step: 1, label: "Peak Shaving import threshold W"});
+  peak1.addEventListener("input", () => setDraft("peak1", Number(peak1.value)));
+  const peak2 = numberInput("ems-peak-threshold-2", drafts.peak2,
+    {min: 100, max: 65535, step: 1, label: "Peak Shaving export threshold W"});
+  peak2.addEventListener("input", () => setDraft("peak2", Number(peak2.value)));
+  row("Peak Shaving thresholds (0x1130/4)", "Manufacturer-safe 100..65535 W per threshold; persistent NVM. Manual ordering requires verified Self-use mode 0 before mode 4; apply is unavailable in Passive/Peak mode.", [
+    peak1, el("span", {className: "ems-guarded-unit"}, "W import"),
+    peak2, el("span", {className: "ems-guarded-unit"}, "W export"),
+  ], "apply-peak-shaving-thresholds", "Apply Peak Shaving thresholds", () => {
+    const t1 = finiteInteger(Number(peak1.value));
+    const t2 = finiteInteger(Number(peak2.value));
+    if (t1 === null || t2 === null || t1 < 100 || t1 > 65535 ||
+        t2 < 100 || t2 > 65535)
+      throw new Error("Peak Shaving thresholds must be integers 100..65535 W");
+    return {threshold_1_w: t1, threshold_2_w: t2};
+  }, {
+    title: "Apply persistent Peak Shaving thresholds through EMS?",
+    facts: [["Register", "0x1130/4 · atomic four-word FC16"],
+      ["Bounds", "100..65535 W per threshold"]],
+    warnings: [
+      "Thresholds persist in NVM and are not cleared by mode 0. Accepted classification B restores the original operating mode only and retains configured thresholds; apply is refused outside verified Self-use mode 0.",
+    ],
+  }, {
+    restoreAction: "restore-peak-shaving-thresholds",
+    restoreLabel: "Peak Shaving thresholds",
+  });
+
+  const modeSelect = el("select", {id: "ems-operating-mode", "aria-label": "Operating mode"});
+  modeSelect.append(
+    el("option", {value: "0"}, "0 · Self-use"),
+    el("option", {value: "3"}, "3 · Passive"),
+    el("option", {value: "4"}, "4 · Peak Shaving (thresholds must already be configured in Self-use)"));
+  modeSelect.value = String([0, 3, 4].includes(Number(drafts.mode)) ? Number(drafts.mode) : 3);
+  modeSelect.addEventListener("change", () => setDraft("mode", Number(modeSelect.value)));
+  row("Operating mode (0x1110/1)", "Reviewed modes 0/3/4 only for reviewed exact identities; mode 4 additionally requires configured 100..65535 W thresholds in Self-use. Passive schedule and captured original restoration remain preserved.", [
+    modeSelect,
+  ], "set-operating-mode", "Apply operating mode", () => {
+    const mode = Number(modeSelect.value);
+    if (![0, 3, 4].includes(mode)) throw new Error("Mode must be 0, 3 or 4");
+    return {mode};
+  }, {
+    title: "Apply operating mode through EMS?",
+    facts: [["Register", "0x1110/1 · single-word FC16"],
+      ["Observed mode", modeOperatorLabel(actualMode)]],
+    warnings: [
+      "Changing operating mode can change electrical behaviour; ARI 2026-12-30 Passive↔Peak-4 selection/restore was readback verified with thresholds and schedule unchanged but Peak Shaving electrical response is untested. The original mode is captured for explicit restoration.",
+      "Mode 4 must not be treated as proven curtailment; configured thresholds are persistent NVM and are not modified by this action.",
+    ],
+  }, {
+    restoreAction: "restore-operating-mode", restoreLabel: "operating mode",
+  });
+
+  host.append(section);
+}
+
 function codeTransitional(stateName) {
   return ["starting", "activating", "recovering",
     "communication_lost", "restoring"].includes(stateName);
@@ -4940,6 +5236,7 @@ function renderPanel() {
   advancedActions.append(el("span", {className: "operator-choice-title"},
     "Controller actions"), startButton, pauseButton, transferActivate, reconcileButton);
   host.append(advancedActions);
+  renderGuardedEmsActions(host, {execution, staleControls});
   let actionRequired = "";
   let actionTone = "warning";
   if (linkTimeout || publicationStale || staleControls) {
