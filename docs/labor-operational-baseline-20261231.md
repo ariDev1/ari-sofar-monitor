@@ -6,7 +6,11 @@ a read-only operational record; no service, inverter register or configuration
 was changed while establishing it. The baseline is **Self-use monitoring**:
 inverter mode `0`, Passive schedule `0/0/0`, EMS controller `monitoring`, no
 outstanding restoration obligation. The ARI/Omarchy installation is outside
-this baseline and was not changed.
+this baseline and was not changed. **Later deployment note:** the subsequent
+2026-12-31 `11fb23c` operator-control deployment and its isolated Toshi
+controller snapshot are recorded in
+[deployment-revisions](deployment-revisions.md); this document remains the
+preserved Labor baseline and rollback reference.
 
 ## Verified revisions
 
