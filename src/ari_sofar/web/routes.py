@@ -547,7 +547,11 @@ async def version(request):
 async def application_revision(request):
     """Running deployment revision, kept distinct from local/upstream Git state."""
     from ari_sofar.revision import application_info
-    return web.json_response(await asyncio.to_thread(application_info))
+    runtime = _runtime(request)
+    return web.json_response(await asyncio.to_thread(
+        application_info,
+        database_schema_version=runtime.database_schema_version,
+        database_identity_value=runtime.database_identity))
 
 
 async def compatibility(request):

@@ -192,6 +192,7 @@ class Store:
         self._txn_depth = 0
         self._savepoint_counter = 0
         self._initialize()
+        self.schema_version = int(self._schema_version() or SCHEMA_VERSION)
         secure_sqlite_files(self.path)
 
     def _secure_files(self) -> None:

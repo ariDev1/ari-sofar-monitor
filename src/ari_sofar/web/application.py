@@ -33,6 +33,7 @@ from ari_sofar.acquisition_control import (AcquisitionControl,
                                            AcquisitionStateStore, GatedTransport)
 from ari_sofar.retention import RetentionManager
 from ari_sofar.storage import Store, SCHEMA_VERSION
+from ari_sofar.storage_support import database_identity
 from ari_sofar.ems.config import (default_disabled_config,
                                   validate_ems_database_separation,
                                   validate_ems_devices)
@@ -115,9 +116,14 @@ class MonitorRuntime:
                   cycles=None, metadata_catalogues=None, diagnostics_catalogues=None,
                   meters=(), meter_catalogues=None, meter_queries=None,
                   config_path=None, start_retention=False, ems_config=None,
-                  defer_additive_indexes=False):
+                  defer_additive_indexes=False, database_schema_version=None):
         self.settings = settings
         self.defer_additive_indexes = bool(defer_additive_indexes)
+        self.database_schema_version = (
+            database_schema_version
+            if isinstance(database_schema_version, int) and
+            not isinstance(database_schema_version, bool) and
+            database_schema_version > 0 else None)
         self._additive_index_thread = None
         self.catalogues = catalogues
         self.metadata_catalogues = metadata_catalogues or {}
@@ -126,6 +132,7 @@ class MonitorRuntime:
         self.meter_catalogues = meter_catalogues or {}
         self.meter_queries = meter_queries
         self.queries = EvidenceQueries(database)
+        self.database_identity = database_identity(self.queries.path)
         self.transport_factory = transport_factory
         self.cycles = cycles
         self.stop = threading.Event()
@@ -1262,7 +1269,8 @@ def create_app(settings, catalogues, database, *, start_workers=True,
                access_token=None, transport_factory=transport_for_device, cycles=None, bind_host="127.0.0.1",
                metadata_catalogues=None, diagnostics_catalogues=None, meters=(),
                meter_catalogues=None, meter_queries=None, config_path=None,
-               ems_config=None, defer_additive_indexes=False):
+               ems_config=None, defer_additive_indexes=False,
+               database_schema_version=None):
     runtime = MonitorRuntime(settings, catalogues, database,
                               transport_factory=transport_factory, cycles=cycles,
                               metadata_catalogues=metadata_catalogues,
@@ -1271,7 +1279,8 @@ def create_app(settings, catalogues, database, *, start_workers=True,
                               meter_queries=meter_queries, config_path=config_path,
                               start_retention=start_workers and config_path is not None,
                               ems_config=ems_config,
-                              defer_additive_indexes=defer_additive_indexes)
+                              defer_additive_indexes=defer_additive_indexes,
+                              database_schema_version=database_schema_version)
     if start_workers:
         from ari_sofar.gateway.status_probe import (
             default_gateway_command_capability_probe)
@@ -1521,6 +1530,7 @@ def main(argv=None):
                   "files are never overwritten.", file=sys.stderr)
             return 2
     store = Store(settings.database, defer_additive_indexes=True)
+    database_schema_version = store.schema_version
     store.close()
     catalogues = {}
     metadata_catalogues = {}
@@ -1602,7 +1612,9 @@ def main(argv=None):
               f"{len(meter_catalogues)} configured passive meter sources)", flush=True)
 
     try:
-        web.run_app(create_app(settings, catalogues, settings.database, access_token=token,
+        web.run_app(create_app(settings, catalogues, settings.database,
+                               database_schema_version=database_schema_version,
+                               access_token=token,
                                ems_config=ems_config,
                                bind_host=args.host,
                                metadata_catalogues=metadata_catalogues,

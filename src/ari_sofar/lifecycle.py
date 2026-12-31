@@ -39,7 +39,9 @@ import uuid
 
 from .config_files import (ConfigInitializationError, STANDARD_CONFIG_FILES,
                            initialize_config_file, provision_owner_only_token)
-from .storage_support import ReadOnlySqliteUnavailable, open_sqlite_readonly
+from .storage_support import (ReadOnlySqliteUnavailable, database_identity,
+                              open_sqlite_readonly)
+from .revision import RUNTIME_IDENTITY_CONTRACT
 from .private_fs import (audit_permissions, remediate_permissions,
                          private_paths_for_config, secure_private_file)
 
@@ -2152,13 +2154,6 @@ if __name__ == "__main__":
             raise LifecycleError(
                 "Prepared deployment failed Python validation: "
                 + (result.stderr.strip() or result.stdout.strip()))
-        current_db_schema = self._current_database_schema()
-        target_schema = manifest.get("schema_version")
-        if (isinstance(target_schema, int) and current_db_schema is not None and
-                current_db_schema > target_schema):
-            raise LifecycleError(
-                f"Prepared deployment supports database schema v{target_schema}, "
-                f"but the configured database is v{current_db_schema}; downgrade refused")
 
     def _current_database_schema(self) -> int | None:
         try:
@@ -2214,6 +2209,125 @@ if __name__ == "__main__":
                 f"Configured database {database} schema is unreadable/corrupt/"
                 f"locked ({type(exc).__name__}: {exc}); refusing fail-closed"
             ) from exc
+
+    def _check_schema_compatibility(self, deployment: dict, current: int | None, *,
+                                    phase: str) -> None:
+        target_schema = deployment.get("schema_version")
+        if isinstance(target_schema, bool) or not isinstance(target_schema, int):
+            return
+        if current is None or current <= target_schema:
+            return
+        if phase == "rollback":
+            raise LifecycleError(
+                "Previous deployment is preserved but rollback is incompatible "
+                "with the current database schema")
+        if phase == "restart":
+            raise LifecycleError(
+                f"Cannot restart deployment supporting schema v{target_schema}: "
+                f"configured database is schema v{current}")
+        if phase == "post-stop":
+            raise LifecycleError(
+                "Post-stop database schema validation failed: deployment supports "
+                f"schema v{target_schema}, but the configured database is "
+                f"v{current}; downgrade refused")
+        raise LifecycleError(
+            f"Prepared deployment supports database schema v{target_schema}, "
+            f"but the configured database is v{current}; downgrade refused")
+
+    def _quiescent_database_schema(self, options: ServiceOptions) -> int | None:
+        instance = self._inspect_running(options)
+        if instance.get("running"):
+            raise LifecycleError(
+                "Viewer is still running; refusing database schema validation "
+                "while the database may be live")
+        held = self.ownership_status()
+        if held:
+            details = ", ".join(
+                f"{item['device_id']} (pid {(item.get('owner') or {}).get('pid', '?')})"
+                for item in held)
+            raise LifecycleError(
+                "Local acquisition ownership remains held while validating the "
+                f"database schema: {details}; refusing to treat storage as quiescent")
+        return self._current_database_schema()
+
+    def _live_database_schema(self, options: ServiceOptions, instance: dict,
+                              active_manifest: dict | None) -> int:
+        if not isinstance(instance, dict) or not instance.get("running"):
+            raise LifecycleError(
+                "Cannot establish authoritative live database metadata because "
+                "the Viewer is not verified running")
+        if not isinstance(active_manifest, dict):
+            raise LifecycleError(
+                "Cannot verify running application database metadata without an "
+                "active deployment manifest")
+        try:
+            payload = self.http_json(options, "/api/v1/application", timeout=3.0)
+        except LifecycleError as exc:
+            raise LifecycleError(
+                "Cannot verify running application database metadata: "
+                f"{exc}; refusing without stopping the Viewer") from exc
+        if not isinstance(payload, dict):
+            raise LifecycleError(
+                "Running application metadata is invalid; refusing without "
+                "stopping the Viewer")
+        if payload.get("identity_contract") != RUNTIME_IDENTITY_CONTRACT:
+            raise LifecycleError(
+                "Running application identity contract is missing or incompatible; "
+                "refusing without stopping the Viewer")
+        if payload.get("deployment_id") != active_manifest.get("deployment_id"):
+            raise LifecycleError(
+                "Running application deployment identity does not match the active "
+                "deployment manifest; refusing without stopping the Viewer")
+        if payload.get("running_revision") != active_manifest.get("revision"):
+            raise LifecycleError(
+                "Running application revision does not match the active deployment "
+                "manifest; refusing without stopping the Viewer")
+        expected_fingerprint = active_manifest.get("source_fingerprint")
+        if expected_fingerprint and payload.get("source_fingerprint") != expected_fingerprint:
+            raise LifecycleError(
+                "Running application source fingerprint does not match the active "
+                "deployment manifest; refusing without stopping the Viewer")
+        expected_version = active_manifest.get("version")
+        if expected_version and payload.get("running_version") != expected_version:
+            raise LifecycleError(
+                "Running application version does not match the active deployment "
+                "manifest; refusing without stopping the Viewer")
+        if payload.get("revision_source") != "deployment_manifest":
+            raise LifecycleError(
+                "Running application does not report a managed deployment identity; "
+                "refusing without stopping the Viewer")
+        has_schema = "database_schema_version" in payload
+        has_identity = "database_identity" in payload
+        if has_schema or has_identity:
+            if not (has_schema and has_identity):
+                raise LifecycleError(
+                    "Running application database identity/schema metadata is "
+                    "incomplete; refusing without stopping the Viewer")
+            schema_version = payload.get("database_schema_version")
+            if (isinstance(schema_version, bool) or
+                    not isinstance(schema_version, int) or
+                    schema_version <= 0):
+                raise LifecycleError(
+                    "Running application database schema metadata is invalid; "
+                    "refusing without stopping the Viewer")
+            expected_identity = database_identity(self._config_database_path())
+            identity = payload.get("database_identity")
+            if not isinstance(identity, str) or identity != expected_identity:
+                raise LifecycleError(
+                    "Running application database identity does not match the "
+                    "configured database; refusing without stopping the Viewer")
+            return schema_version
+        # Migration compatibility for managed Viewers deployed before database
+        # identity/schema metadata existed. Their startup initialized/migrated
+        # the configured database to the verified active manifest schema.
+        manifest_schema = active_manifest.get("schema_version")
+        if (isinstance(manifest_schema, bool) or
+                not isinstance(manifest_schema, int) or manifest_schema <= 0):
+            raise LifecycleError(
+                "Running application does not expose database schema metadata and "
+                "the active deployment manifest has no valid schema_version; "
+                "refusing without stopping the Viewer")
+        return manifest_schema
 
     def _rollback_schema_compatible(self, deployment: dict) -> bool:
         target_schema = deployment.get("schema_version")
@@ -2976,6 +3090,9 @@ if __name__ == "__main__":
             except LifecycleError as exc:
                 errors.append(f"{device.id}: {exc}")
                 continue
+            if not isinstance(payload, dict):
+                errors.append(f"{device.id}: invalid live control status payload")
+                continue
             manual = payload.get("manual_research") if isinstance(
                 payload.get("manual_research"), dict) else {}
             active = bool(payload.get("session_active") or
@@ -3012,30 +3129,24 @@ if __name__ == "__main__":
 
     def assess_control_state(self, options: ServiceOptions, *,
                              running_instance: dict | None = None) -> dict:
-        disk = self._disk_control_state(options)
-        live = {"active_sessions": [], "unresolved_restorations": [], "errors": []}
         instance = running_instance if running_instance is not None else self._inspect_running(options)
         if instance.get("running"):
+            # The running Viewer owns the control databases. Query its
+            # authoritative live control API; never open its audit database
+            # independently while it is running.
             live = self._live_control_state(options)
-        active = list(live["active_sessions"])
-        seen = {item.get("session_id") for item in active}
-        for item in disk["active_sessions"]:
-            if item.get("session_id") not in seen:
-                active.append(item)
-        unresolved = list(live["unresolved_restorations"])
-        keys = {(item.get("audit_session_id"), item.get("session_id"),
-                 item.get("device_id")) for item in unresolved}
-        for item in disk["unresolved_restorations"]:
-            key = (item.get("audit_session_id"), item.get("session_id"),
-                   item.get("device_id"))
-            if key not in keys:
-                keys.add(key)
-                unresolved.append(item)
+            return {
+                "active_sessions": live["active_sessions"],
+                "unresolved_restorations": live["unresolved_restorations"],
+                "stale_sessions": [],
+                "live_errors": live["errors"],
+            }
+        disk = self._disk_control_state(options)
         return {
-            "active_sessions": active,
-            "unresolved_restorations": unresolved,
+            "active_sessions": disk["active_sessions"],
+            "unresolved_restorations": disk["unresolved_restorations"],
             "stale_sessions": disk["stale_sessions"],
-            "live_errors": live["errors"],
+            "live_errors": [],
         }
 
     def _assert_safe_to_stop(self, options: ServiceOptions, instance: dict) -> None:
@@ -3521,21 +3632,23 @@ if __name__ == "__main__":
             options = self.service_options()
             self.validate_configuration(options, require_ready=False)
             instance = self._inspect_running(options)
-            # Fail closed before stopping a running service if the configured
-            # database schema is unreadable/unknown/incompatible (DEP-06).
+            was_running = bool(instance["running"])
             active_manifest = self._load_active().get("current")
-            current_db_schema = self._current_database_schema()
-            if active_manifest:
-                target_schema = active_manifest.get("schema_version")
-                if isinstance(target_schema, int) and current_db_schema is not None \
-                        and current_db_schema > target_schema:
-                    raise LifecycleError(
-                        f"Cannot restart deployment supporting schema "
-                        f"v{target_schema}: configured database is schema "
-                        f"v{current_db_schema}")
-            if instance["running"]:
+            # Fail closed before stopping a running service if the
+            # authoritative live database schema is unavailable or incompatible.
+            if was_running:
+                current_db_schema = self._live_database_schema(
+                    options, instance, active_manifest)
+                if active_manifest:
+                    self._check_schema_compatibility(
+                        active_manifest, current_db_schema, phase="restart")
                 self._assert_safe_to_stop(options, instance)
                 self._stop_locked(options, instance)
+            # Final validation after the Viewer is verified stopped/quiescent.
+            current_db_schema = self._quiescent_database_schema(options)
+            if active_manifest:
+                self._check_schema_compatibility(
+                    active_manifest, current_db_schema, phase="restart")
             return self._start_locked(options)
 
     def _format_runtime(self, seconds) -> str:
@@ -4011,6 +4124,13 @@ if __name__ == "__main__":
             manifest = self.prepare_deployment_from_commit(target, selected_branch)
             try:
                 self.validate_deployment(manifest)
+                if was_running:
+                    current_db_schema = self._live_database_schema(
+                        options, instance, active_manifest)
+                else:
+                    current_db_schema = self._quiescent_database_schema(options)
+                self._check_schema_compatibility(
+                    manifest, current_db_schema, phase="update")
                 environment_preparation = self.prepare_deployment_environment(manifest)
                 if isinstance(environment_preparation, dict) and \
                         isinstance(environment_preparation.get("environment"), dict):
@@ -4051,8 +4171,15 @@ if __name__ == "__main__":
                 raise
             previous = active_before.get("current")
             failure = None
+            activated = False
             try:
+                # Final schema validation only after the Viewer is verified
+                # stopped and its SQLite ownership is quiescent.
+                current_db_schema = self._quiescent_database_schema(options)
+                self._check_schema_compatibility(
+                    manifest, current_db_schema, phase="post-stop")
                 self._activate_deployment(manifest)
+                activated = True
                 started = self._start_locked(options, use_active_deployment=True)
                 if not was_running:
                     latest = self._inspect_running(options)
@@ -4067,15 +4194,21 @@ if __name__ == "__main__":
                     if latest["running"]:
                         self._stop_locked(options, latest)
             if failure is not None:
-                rolled_back = self._restore_previous_deployment(
-                    previous, keep_current_as_previous=False,
-                    fallback_previous=older_previous)
-                rollback_started = False
+                if activated:
+                    rolled_back = self._restore_previous_deployment(
+                        previous, keep_current_as_previous=False,
+                        fallback_previous=older_previous)
+                elif previous:
+                    # The active pointer was never changed; preserve the exact
+                    # pre-update record and only verify the previous deployment
+                    # remains database-compatible before restarting it.
+                    rolled_back = self._rollback_schema_compatible(previous)
+                else:
+                    rolled_back = False
                 rollback_note = ""
                 if rolled_back and was_running:
                     try:
                         self._start_locked(options, use_active_deployment=True)
-                        rollback_started = True
                         rollback_note = "previous deployment restarted and verified"
                     except LifecycleError as rollback_exc:
                         rollback_note = f"previous deployment restart failed: {rollback_exc}"
@@ -4113,22 +4246,32 @@ if __name__ == "__main__":
     def _rollback_locked(self, options: ServiceOptions) -> dict:
         self._git_clean()
         self.validate_configuration(options, require_ready=False)
-        active = self._load_active()
-        previous = active.get("previous")
+        active_before = self._load_active()
+        current_manifest = active_before.get("current")
+        previous = active_before.get("previous")
         if not previous or not self._deployment_dir(previous):
             raise LifecycleError("No preserved previous deployment is available")
-        if not self._rollback_schema_compatible(previous):
-            raise LifecycleError(
-                "Previous deployment is preserved but rollback is incompatible with "
-                "the current database schema")
         self._validate_active_deployment(previous)
         self._validate_deployment_environment(previous)
         instance = self._inspect_running(options)
         was_running = bool(instance["running"])
         if was_running:
+            current_schema = self._live_database_schema(
+                options, instance, current_manifest)
+            self._check_schema_compatibility(
+                previous, current_schema, phase="rollback")
             self._assert_safe_to_stop(options, instance)
             self._stop_locked(options, instance)
+        else:
+            current_schema = self._quiescent_database_schema(options)
+            self._check_schema_compatibility(
+                previous, current_schema, phase="rollback")
         try:
+            # Final validation only after the Viewer is verified stopped and
+            # the database is quiescent.
+            current_schema = self._quiescent_database_schema(options)
+            self._check_schema_compatibility(
+                previous, current_schema, phase="rollback")
             self._restore_previous_deployment(previous, pin_rollback=True)
             started = self._start_locked(options, use_active_deployment=True)
             if not was_running:
@@ -4140,16 +4283,21 @@ if __name__ == "__main__":
                 latest = self._inspect_running(options)
                 if latest["running"]:
                     self._stop_locked(options, latest)
-            # Put the failed current deployment back as active for diagnosis.
-            active_now = self._load_active()
-            if active_now.get("previous"):
-                _safe_json(self.active_path, {
-                    "contract": ACTIVE_CONTRACT,
-                    "current": active_now.get("previous"),
-                    "previous": previous,
-                    "updated_at": _utc_now(),
-                })
-            raise LifecycleError(f"Rollback activation failed: {exc}") from exc
+            # Preserve the exact pre-rollback active pointer.
+            if self._load_active() != active_before:
+                with contextlib.suppress(OSError):
+                    _safe_json(self.active_path, active_before)
+            recovery_note = "current deployment remains active but stopped"
+            if was_running and current_manifest:
+                try:
+                    self._start_locked(options, use_active_deployment=True)
+                    recovery_note = "current deployment restarted and verified"
+                except LifecycleError as recovery_exc:
+                    recovery_note = (
+                        f"current deployment restart failed: {recovery_exc}")
+            raise LifecycleError(
+                f"Rollback activation failed: {exc}. Recovery: {recovery_note}"
+            ) from exc
         return {"rolled_back": True, "deployment_id": previous.get("deployment_id"),
                 "revision": previous.get("revision"),
                 "running": was_running, "ready": started.get("ready"),

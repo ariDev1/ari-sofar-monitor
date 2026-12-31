@@ -154,7 +154,8 @@ def repository_revision(root: str | Path | None, branch: str | None = None) -> d
     return info
 
 
-def application_info() -> dict:
+def application_info(*, database_schema_version=None,
+                     database_identity_value=None) -> dict:
     manifest = running_manifest()
     common = {
         "identity_contract": RUNTIME_IDENTITY_CONTRACT,
@@ -162,6 +163,8 @@ def application_info() -> dict:
         "api_contract_version": VIEWER_API_CONTRACT,
         "supported_capabilities": list(VIEWER_SUPPORTED_CAPABILITIES),
         "process_start_time": _process_start_time(),
+        "database_schema_version": database_schema_version,
+        "database_identity": database_identity_value,
         "component_compatibility_status": _component_compatibility_status(
             manifest is not None),
     }

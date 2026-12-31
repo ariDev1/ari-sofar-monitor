@@ -111,10 +111,23 @@ def _base_files(version="1.0.0", frontend_marker="frontend-v1",
 class FakeLifecycle(Lifecycle):
     """Lifecycle with synthetic API/probe and dependency installer."""
 
-    def __init__(self, *args, fail_revisions=None, control_payload=None, **kwargs):
+    def __init__(self, *args, fail_revisions=None, control_payload=None,
+                 database_schema_version=None, database_identity_override=None,
+                 legacy_application_metadata=False, application_overrides=None,
+                 omit_application_fields=None, application_metadata_error=None,
+                 control_error=None, **kwargs):
         super().__init__(*args, sleep=lambda _seconds: None, **kwargs)
         self.fail_revisions = set(fail_revisions or ())
         self.control_payload = control_payload
+        self.database_schema_version = database_schema_version
+        self.database_identity_override = database_identity_override
+        self.legacy_application_metadata = legacy_application_metadata
+        self.application_overrides = dict(application_overrides or {})
+        self.omit_application_fields = set(omit_application_fields or ())
+        self.application_metadata_error = application_metadata_error
+        self.control_error = control_error
+        self.control_calls = []
+        self.application_metadata_calls = 0
         self.dependency_install_calls = []
         self.gateway_probe_calls = []
 
@@ -126,11 +139,17 @@ class FakeLifecycle(Lifecycle):
         if path == "/api/v1/application":
             if manifest.get("revision") in self.fail_revisions:
                 raise LifecycleError("synthetic startup failure")
-            return {
+            if self.application_metadata_error is not None:
+                raise self.application_metadata_error
+            self.application_metadata_calls += 1
+            payload = {
+                "identity_contract": revision_module.RUNTIME_IDENTITY_CONTRACT,
                 "running_revision": manifest.get("revision"),
+                "git_revision": manifest.get("revision"),
                 "running_branch": manifest.get("branch"),
                 "running_dirty": manifest.get("dirty"),
                 "deployment_id": manifest.get("deployment_id"),
+                "source_fingerprint": manifest.get("source_fingerprint"),
                 "running_version": manifest.get("version"),
                 "revision_source": "deployment_manifest",
                 "local_repository_revision": None,
@@ -138,6 +157,20 @@ class FakeLifecycle(Lifecycle):
                 "upstream_revision": None,
                 "upstream_ref": None,
             }
+            if not self.legacy_application_metadata:
+                schema = (self.database_schema_version
+                          if self.database_schema_version is not None
+                          else manifest.get("schema_version"))
+                identity = (self.database_identity_override
+                            if self.database_identity_override is not None
+                            else lifecycle_module.database_identity(
+                                self._config_database_path()))
+                payload["database_schema_version"] = schema
+                payload["database_identity"] = identity
+            payload.update(self.application_overrides)
+            for field in self.omit_application_fields:
+                payload.pop(field, None)
+            return payload
         if path == "/api/v1/devices":
             return {
                 "devices": [{
@@ -152,6 +185,9 @@ class FakeLifecycle(Lifecycle):
             return {"requested": True, "actual": "online",
                     "updated_at": datetime.now(timezone.utc).isoformat()}
         if path.endswith("/control"):
+            self.control_calls.append(path)
+            if self.control_error is not None:
+                raise self.control_error
             if self.control_payload is not None:
                 return self.control_payload
             return {
@@ -336,6 +372,18 @@ def _systemctl_state(path: Path) -> dict:
     return json.loads(path.read_text())
 
 
+def _write_schema(path: Path, version: int) -> None:
+    connection = sqlite3.connect(path)
+    try:
+        connection.execute(
+            "CREATE TABLE IF NOT EXISTS schema_info(version INTEGER NOT NULL)")
+        connection.execute("DELETE FROM schema_info")
+        connection.execute("INSERT INTO schema_info VALUES (?)", (version,))
+        connection.commit()
+    finally:
+        connection.close()
+
+
 def test_start_stopped_and_already_running_is_idempotent(tmp_path, monkeypatch):
     work, _remote, lifecycle, state_file = _prepare_workstation(tmp_path, monkeypatch)
 
@@ -494,6 +542,18 @@ def test_unresolved_restoration_prevents_stop_restart_and_update(tmp_path, monke
         "device_id": "inverter_test",
         "original_values": {"energy_storage_mode": 0},
     }))
+    lifecycle.control_payload = {
+        "session_active": True,
+        "manual_research": {
+            "session_active": True,
+            "session": {
+                "session_id": "session-unresolved",
+                "status": "in_progress",
+                "recovery_requires_reconciliation": True,
+            },
+            "restoration": {"required": True},
+        },
+    }
 
     for action in (lifecycle.stop, lifecycle.restart,
                    lambda: lifecycle.update(branch=BRANCH)):
@@ -663,6 +723,7 @@ def test_explicit_rollback_uses_preserved_previous_build_and_schema_guard(tmp_pa
     connection.execute("INSERT INTO schema_info VALUES (10)")
     connection.commit()
     connection.close()
+    lifecycle.database_schema_version = 10
     with pytest.raises(LifecycleError, match="schema"):
         lifecycle.update(rollback=True)
     assert _systemctl_state(state_file)["active"] is True
@@ -785,6 +846,294 @@ def test_application_revision_endpoint_separates_running_manifest_from_repo(tmp_
             assert payload["revision_source"] == "deployment_manifest"
 
     asyncio.run(check())
+
+
+def test_application_metadata_exposes_initialized_database_schema_and_identity(
+        tmp_path, monkeypatch):
+    import asyncio
+    from aiohttp.test_utils import TestClient, TestServer
+    from ari_sofar.devices import load_settings
+    from ari_sofar.storage import Store
+    from ari_sofar.storage_support import database_identity
+    from ari_sofar.web.application import create_app
+
+    work, _remote, _lifecycle, _state_file = _prepare_workstation(
+        tmp_path, monkeypatch)
+    manifest = {
+        "contract": "ari_sofar_deployment_v1",
+        "deployment_id": "synthetic-metadata-dep",
+        "version": "0.11.0",
+        "revision": "e" * 40,
+        "branch": BRANCH,
+        "dirty": False,
+        "schema_version": 9,
+        "source_root": str(work),
+    }
+    manifest_path = tmp_path / "release.json"
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    monkeypatch.setenv("ARI_SOFAR_DEPLOYMENT_MANIFEST", str(manifest_path))
+    settings = load_settings(work / "config.toml")
+    store = Store(settings.database, defer_additive_indexes=True)
+    initialized_schema = store.schema_version
+    store.close()
+    expected_identity = database_identity(settings.database)
+
+    async def check():
+        app = create_app(
+            settings, {}, settings.database, start_workers=False,
+            database_schema_version=initialized_schema)
+        async with TestClient(TestServer(app)) as client:
+            payload = await (await client.get("/api/v1/application")).json()
+            assert payload["database_schema_version"] == initialized_schema == 9
+            assert payload["database_identity"] == expected_identity
+            raw = json.dumps(payload)
+            assert str(settings.database) not in raw
+            assert str(tmp_path) not in raw
+
+    asyncio.run(check())
+
+
+def test_update_uses_live_metadata_without_live_database_or_audit_access_and_legacy_migration(
+        tmp_path, monkeypatch):
+    work, remote, lifecycle, state_file = _prepare_workstation(
+        tmp_path, monkeypatch)
+    _write_schema(work / "ari-sofar.sqlite", 9)
+    lifecycle.start()
+    _push_change(remote, tmp_path, version="1.0.1",
+                 frontend_marker="frontend-metadata-v2")
+
+    original_open = lifecycle_module.open_sqlite_readonly
+
+    def guarded_open(*args, **kwargs):
+        assert not _systemctl_state(state_file)["active"], (
+            "live measurement database opened while Viewer is running")
+        return original_open(*args, **kwargs)
+
+    original_disk = lifecycle._disk_control_state
+
+    def guarded_disk(*args, **kwargs):
+        assert not _systemctl_state(state_file)["active"], (
+            "live control-audit database opened while Viewer is running")
+        return original_disk(*args, **kwargs)
+
+    monkeypatch.setattr(lifecycle_module, "open_sqlite_readonly", guarded_open)
+    lifecycle._disk_control_state = guarded_disk
+    result = lifecycle.update(branch=BRANCH)
+    assert result["updated"] is True
+    assert lifecycle.application_metadata_calls >= 1
+    assert _systemctl_state(state_file)["active"] is True
+
+    # Migration compatibility for a currently deployed managed Viewer that
+    # predates database schema/identity metadata.
+    lifecycle.application_metadata_calls = 0
+    lifecycle.legacy_application_metadata = True
+    _push_change(remote, tmp_path, version="1.0.2",
+                 frontend_marker="frontend-legacy-v3")
+    result = lifecycle.update(branch=BRANCH)
+    assert result["updated"] is True
+    assert lifecycle.application_metadata_calls >= 1
+    assert _systemctl_state(state_file)["active"] is True
+
+
+def test_update_restart_rollback_fail_closed_on_unverified_database_metadata(
+        tmp_path, monkeypatch):
+    work, remote, lifecycle, state_file = _prepare_workstation(
+        tmp_path, monkeypatch)
+    _write_schema(work / "ari-sofar.sqlite", 9)
+    lifecycle.start()
+    target = _push_change(remote, tmp_path, version="1.0.1",
+                          frontend_marker="frontend-metadata-fail")
+    active_before = lifecycle._load_active()
+
+    original_open = lifecycle_module.open_sqlite_readonly
+
+    def guarded_open(*args, **kwargs):
+        assert not _systemctl_state(state_file)["active"], (
+            "live measurement database opened while Viewer is running")
+        return original_open(*args, **kwargs)
+
+    monkeypatch.setattr(lifecycle_module, "open_sqlite_readonly", guarded_open)
+    cases = [
+        ({"application_metadata_error": LifecycleError("metadata unavailable")},
+         "metadata"),
+        ({"application_overrides": {"database_identity": "0" * 64}},
+         "database identity"),
+        ({"application_overrides": {"database_schema_version": None}},
+         "schema"),
+        ({"omit_application_fields": {"database_identity"}},
+         "incomplete|identity"),
+        ({"application_overrides": {"deployment_id": "other-deployment"}},
+         "deployment identity"),
+    ]
+    for kwargs, pattern in cases:
+        lifecycle.application_metadata_error = None
+        lifecycle.application_overrides = {}
+        lifecycle.omit_application_fields = set()
+        for key, value in kwargs.items():
+            setattr(lifecycle, key, value)
+        with pytest.raises(LifecycleError, match=pattern):
+            lifecycle.update(branch=BRANCH)
+        assert _systemctl_state(state_file)["active"] is True
+        assert lifecycle._load_active()["current"]["deployment_id"] == \
+            active_before["current"]["deployment_id"]
+        assert _git(work, "rev-parse", "HEAD") == \
+            active_before["current"]["revision"]
+
+    # Establish a previous deployment, then exercise restart and rollback
+    # metadata identity failures without stopping the Viewer.
+    lifecycle.application_metadata_error = None
+    lifecycle.application_overrides = {}
+    lifecycle.omit_application_fields = set()
+    result = lifecycle.update(branch=BRANCH)
+    assert result["updated"] is True
+    active_after_update = lifecycle._load_active()
+    assert active_after_update["current"]["revision"] == target
+
+    lifecycle.application_overrides = {"deployment_id": "wrong-deployment"}
+    with pytest.raises(LifecycleError, match="deployment identity"):
+        lifecycle.restart()
+    assert _systemctl_state(state_file)["active"] is True
+    assert lifecycle._load_active()["current"]["deployment_id"] == \
+        active_after_update["current"]["deployment_id"]
+
+    lifecycle.application_overrides = {"database_identity": "f" * 64}
+    with pytest.raises(LifecycleError, match="database identity"):
+        lifecycle.update(rollback=True)
+    assert _systemctl_state(state_file)["active"] is True
+    assert lifecycle._load_active()["current"]["deployment_id"] == \
+        active_after_update["current"]["deployment_id"]
+
+
+def test_live_control_failure_fails_closed_without_stopping_or_audit_db_access(
+        tmp_path, monkeypatch):
+    work, remote, lifecycle, state_file = _prepare_workstation(
+        tmp_path, monkeypatch)
+    _write_schema(work / "ari-sofar.sqlite", 9)
+    lifecycle.start()
+    _push_change(remote, tmp_path, version="1.0.1",
+                 frontend_marker="frontend-control-fail")
+    active_before = lifecycle._load_active()
+
+    original_disk = lifecycle._disk_control_state
+
+    def forbidden_disk(*args, **kwargs):
+        if _systemctl_state(state_file)["active"]:
+            raise AssertionError(
+                "control-audit database inspected while Viewer is running")
+        return original_disk(*args, **kwargs)
+
+    lifecycle._disk_control_state = forbidden_disk
+    original_open = lifecycle_module.open_sqlite_readonly
+
+    def guarded_open(*args, **kwargs):
+        if _systemctl_state(state_file)["active"]:
+            raise AssertionError(
+                "measurement database opened while Viewer is running")
+        return original_open(*args, **kwargs)
+
+    monkeypatch.setattr(lifecycle_module, "open_sqlite_readonly", guarded_open)
+    lifecycle.control_error = LifecycleError("control API unavailable")
+    with pytest.raises(LifecycleError, match="Cannot verify active physical control sessions"):
+        lifecycle.update(branch=BRANCH)
+    assert _systemctl_state(state_file)["active"] is True
+    assert lifecycle._load_active()["current"]["deployment_id"] == \
+        active_before["current"]["deployment_id"]
+    with pytest.raises(LifecycleError, match="Cannot verify active physical control sessions"):
+        lifecycle.restart()
+    assert _systemctl_state(state_file)["active"] is True
+
+    # Establish a previous deployment for rollback, then repeat the live
+    # control failure check.
+    lifecycle.control_error = None
+    lifecycle.update(branch=BRANCH)
+    active_before_rollback = lifecycle._load_active()
+    lifecycle.control_error = LifecycleError("control API unavailable")
+    with pytest.raises(LifecycleError, match="Cannot verify active physical control sessions"):
+        lifecycle.update(rollback=True)
+    assert _systemctl_state(state_file)["active"] is True
+    assert lifecycle._load_active()["current"]["deployment_id"] == \
+        active_before_rollback["current"]["deployment_id"]
+
+
+def test_update_post_stop_schema_failure_preserves_pointer_and_restarts_previous(
+        tmp_path, monkeypatch):
+    work, remote, lifecycle, state_file = _prepare_workstation(
+        tmp_path, monkeypatch)
+    _write_schema(work / "ari-sofar.sqlite", 9)
+    first = lifecycle.start()
+    old_manifest = first["deployment"]
+    _push_change(remote, tmp_path, version="1.0.1",
+                 frontend_marker="frontend-schema-downgrade",
+                 extra_files={"src/ari_sofar/storage.py": "SCHEMA_VERSION = 8\n"})
+    # Simulate authoritative live metadata claiming compatibility while the
+    # actual quiescent database is still schema v9 (post-stop check catches it).
+    lifecycle.database_schema_version = 8
+    with pytest.raises(LifecycleError,
+                       match="Post-stop database schema validation failed"):
+        lifecycle.update(branch=BRANCH)
+    assert _systemctl_state(state_file)["active"] is True
+    active = lifecycle._load_active()
+    assert active["current"]["deployment_id"] == old_manifest["deployment_id"]
+    assert active["current"]["revision"] == old_manifest["revision"]
+    assert _git(work, "rev-parse", "HEAD") == old_manifest["revision"]
+
+    # With accurate metadata the downgrade is refused before any stop.
+    lifecycle.database_schema_version = 9
+    state_before = _systemctl_state(state_file)
+    with pytest.raises(LifecycleError,
+                       match="Prepared deployment supports database schema v8"):
+        lifecycle.update(branch=BRANCH)
+    state_after = _systemctl_state(state_file)
+    assert state_after["active"] is True
+    assert state_after["actions"].count("stop") == \
+        state_before["actions"].count("stop")
+
+
+def test_restart_live_schema_failure_and_rollback_post_stop_restore(
+        tmp_path, monkeypatch):
+    files = _base_files()
+    files["src/ari_sofar/storage.py"] = "SCHEMA_VERSION = 8\n"
+    work, remote, lifecycle, state_file = _prepare_workstation(
+        tmp_path, monkeypatch, files=files)
+    _write_schema(work / "ari-sofar.sqlite", 8)
+    first = lifecycle.start()
+    _push_change(remote, tmp_path, version="1.0.1",
+                 frontend_marker="frontend-schema-9")
+    result = lifecycle.update(branch=BRANCH)
+    assert result["updated"] is True
+    active = lifecycle._load_active()
+    current_id = active["current"]["deployment_id"]
+    previous_id = active["previous"]["deployment_id"]
+    assert previous_id == first["deployment"]["deployment_id"]
+
+    # Restart refuses incompatible live metadata without stopping the Viewer.
+    lifecycle.database_schema_version = 10
+    stops_before = _systemctl_state(state_file)["actions"].count("stop")
+    with pytest.raises(LifecycleError,
+                       match="Cannot restart deployment supporting schema"):
+        lifecycle.restart()
+    assert _systemctl_state(state_file)["active"] is True
+    assert _systemctl_state(state_file)["actions"].count("stop") == stops_before
+
+    # Rollback refuses incompatible live metadata without stopping the Viewer.
+    _write_schema(work / "ari-sofar.sqlite", 9)
+    lifecycle.database_schema_version = 9
+    stops_before = _systemctl_state(state_file)["actions"].count("stop")
+    with pytest.raises(LifecycleError, match="rollback is incompatible"):
+        lifecycle.update(rollback=True)
+    assert _systemctl_state(state_file)["active"] is True
+    assert _systemctl_state(state_file)["actions"].count("stop") == stops_before
+
+    # If post-stop schema validation fails, keep the pre-rollback pointer and
+    # restart the compatible current deployment.
+    lifecycle.database_schema_version = 8
+    with pytest.raises(LifecycleError,
+                       match="Rollback activation failed.*restarted and verified"):
+        lifecycle.update(rollback=True)
+    assert _systemctl_state(state_file)["active"] is True
+    active = lifecycle._load_active()
+    assert active["current"]["deployment_id"] == current_id
+    assert active["previous"]["deployment_id"] == previous_id
 
 
 def test_run_executes_snapshot_code_and_frontend_revision(tmp_path, monkeypatch):

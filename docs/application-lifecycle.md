@@ -147,25 +147,43 @@ unsupported combinations.
 1. Verifies the checked-out branch (and optional configured branch).
 2. Refuses tracked/untracked local modifications that conflict; never runs
    `git reset`, `git checkout --`, or overwrites private files.
-3. Checks active control sessions and unresolved restoration requirements.
+3. While the Viewer is running, checks active control sessions, authorization
+   and unresolved restoration requirements through the Viewer's authoritative
+   live control API only; the deployment lifecycle does not independently open
+   the live control-audit database. If live control safety cannot be
+   established, update/restart/rollback fails closed without stopping the
+   Viewer.
 4. Fetches `origin`, verifies fast-forward ancestry, and prepares an exact
    `git archive` snapshot of the target revision under a staging directory.
 5. Validates the prepared snapshot (Python compilation, package/frontend
-   presence, strict configuration and fail-closed database schema
-   compatibility) while the running version is untouched. An existing database
-   whose schema cannot be read/locked/corrupt/unknown refuses update/start/
-   rollback without changing the active pointer; a genuinely absent database is
-   allowed for fresh installation.
+   presence, strict configuration and fail-closed database schema compatibility).
+   While the Viewer is running, schema compatibility is checked against
+   authoritative `/api/v1/application` metadata: the running deployment
+   identity, source fingerprint, revision and version must match the active
+   manifest, and the reported initialized `database_schema_version` and
+   `database_identity` must match the configured database. The lifecycle does
+   **not** open the live measurement database independently. Legacy managed
+   Viewers that do not yet expose database schema/identity metadata are
+   supported only through verified active-manifest identity/schema fallback;
+   missing, partial or mismatched metadata fails closed without stopping the
+   Viewer. If the service is already stopped, the database is verified
+   quiescent before a read-only schema check.
 6. Prepares a transactional per-deployment Python environment when the target
    dependency specification (including project version and packaging metadata)
    or lock differs, validating exact pinned dependency versions and the Python
    requirement before activation. A failed preparation leaves the prior
    environment and rollback target untouched.
-7. Stops the running application if needed, atomically activates the prepared
-   snapshot, starts it through the immutable launcher, verifies the running
-   deployment ID/revision, requires fresh expected acquisition devices to be
-   online (or explicit degraded readiness override), and prunes old snapshots
-   while preserving active/previous rollback targets.
+7. Stops the running application if needed, **verifies it is stopped and no
+   local acquisition ownership remains**, then performs the final read-only
+   database schema compatibility check while the database is quiescent. Only
+   after that check passes does it atomically activate the prepared snapshot,
+   start it through the immutable launcher, verify the running deployment
+   ID/revision, require fresh expected acquisition devices to be online (or
+   explicit degraded readiness override), and prune old snapshots while
+   preserving active/previous rollback targets. If the post-stop schema check
+   fails, the active deployment pointer is preserved and the previous working
+   deployment is restarted when schema-compatible and safe; otherwise the
+   service remains stopped and the failure is reported.
 8. Preserves the previous deployment snapshot and pointer. On startup failure
    the previous deployment is restarted/restored automatically when compatible
    with the current database schema; otherwise the previous build remains
@@ -173,6 +191,20 @@ unsupported combinations.
 9. If the application was stopped before update, it is temporarily started only
    for verification and then left stopped.
 10. Fast-forwards the repository working tree to the verified revision.
+
+### Database lifecycle hardening note
+
+The hardening above removes a **plausible trigger** for the SQLite WAL/SHM
+`SIGBUS` observed during one deployment pre-check: an independent lifecycle
+read-only connection to the live measurement database while the Viewer was
+writing WAL. It is **not a conclusively proven root cause** of that crash; the
+exact SQLite shared-memory invalidation mechanism remains uncertain. The
+correction does not change SQLite journal/checkpoint settings, retention
+behavior, storage architecture or inverter control logic and never manipulates
+live WAL/SHM files. Update, restart and rollback retain downgrade refusal,
+migration ownership, restoration/ownership checks and rollback-pointer
+preservation, and verify final schema compatibility only after the Viewer is
+stopped and storage is quiescent.
 
 Private configuration, credentials/token files, device-specific authorization
 templates (normally under `~/.config/ari-sofar-monitor/`), databases,

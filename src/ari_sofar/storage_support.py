@@ -15,11 +15,18 @@ missing sidecar disable that fallback.
 """
 from __future__ import annotations
 
+import hashlib
 from pathlib import Path
 import sqlite3
 from typing import Any
 
 WAL_DATABASE_SHM_SIDECAR_ABSENT = "wal_database_shm_sidecar_absent"
+
+
+def database_identity(path: str | Path) -> str:
+    """Stable non-reversible identity for a configured SQLite database path."""
+    canonical = str(Path(path).expanduser().resolve(strict=False))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
 class ReadOnlySqliteUnavailable(sqlite3.OperationalError):
