@@ -1,16 +1,21 @@
 # Interactive physical inverter control (restricted preparation/review)
 
-> **Current status note (Phase 2E reconciliation):** Direct acquisition,
-> diagnostics, queries, CHINT capture and EMS research remain read-only
-> FC03-only. The interactive workflow below is a separate, explicitly enabled
-> and independently authorized physical-control path; a subset of reviewed
-> commands is physically commissioned per device as recorded in
-> [control commissioning baseline](control-commissioning-baseline.md). Earlier
-> sections of this document preserve their original dated introduction and
-> phase status (including "no physical write" statements that were true when
-> written); treat the current commissioning baseline, capability matrix,
-> authorization records and tests as authoritative for what is currently
-> enabled. No generic write, automatic retry or autonomous EMS write path is
+> **Current status note (2026-12-31 reconciliation):** Direct acquisition,
+> diagnostics, queries, CHINT capture and the EMS research runtime remain
+> read-only FC03-only. The interactive workflow below is a separate, explicitly
+> enabled and independently authorized physical-control path; a subset of
+> reviewed commands is physically commissioned per device as recorded in
+> [control commissioning baseline](control-commissioning-baseline.md). The
+> autonomous EMS controller is a separate explicitly deployed service (not a
+> generic write path) and the unified Local/Manual/EMS operator workspace,
+> terminology, confirmation dialogs, restoration transitions and remaining
+> physical acceptance requirements are recorded in
+> [operator-interface-milestone-20261231](operator-interface-milestone-20261231.md).
+> Earlier sections of this document preserve their original dated introduction
+> and phase status (including "no physical write" statements that were true
+> when written); treat the current commissioning baseline, capability matrix,
+> authorization records, milestone record and tests as authoritative for what
+> is currently enabled. No generic register write or automatic retry is
 > introduced.
 
 Status: 2026-12-17 (historical introduction), updated 2026-12-21 for equal

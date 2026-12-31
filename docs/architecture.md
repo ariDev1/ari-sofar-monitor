@@ -164,11 +164,20 @@ in [README.md](README.md).
   with a separate research DB; the former hidden viewer workspace was removed
   and backend history/API remain available; see [ems.md](ems.md). It does not
   autonomously activate Passive Mode or perform physical writes.
-- Future automatic EMS control, CHINT passive monitoring integration and
-  additional safety gates remain design-only in
-  [ems-architecture.md](ems-architecture.md); evidence and live read-only
-  comparison are in
-  [research/external-energy-management.md](research/external-energy-management.md)
+- Automatic EMS control has since been implemented as the separate
+  independently authorized `ems_controller` service and the unified
+  Local/Manual/EMS operator workspace; its deployed milestone architecture,
+  terminology, transition/restoration behavior, Save-to-EMS workflow and
+  remaining physical acceptance requirements are in
+  [operator-interface-milestone-20261231](operator-interface-milestone-20261231.md),
+  with component deployment details in
+  [deployment-revisions](deployment-revisions.md) and controller contracts in
+  [autonomous-ems-controller](autonomous-ems-controller.md) and
+  [phase5a-autonomous-commissioning](phase5a-autonomous-commissioning.md).
+  CHINT passive monitoring integration and broader future safety expansion
+  remain outside that deployed milestone; [ems-architecture.md](ems-architecture.md)
+  preserves the earlier design/history. Evidence and live read-only comparison
+  are in [research/external-energy-management.md](research/external-energy-management.md)
   and [research/passive-mode-registers.md](research/passive-mode-registers.md).
   Existing historical research findings are preserved as evidence, including
   reports written before later supervised physical commissioning.

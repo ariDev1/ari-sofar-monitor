@@ -5,12 +5,13 @@ is the current stable release (`v0.11.0`). It packages the validated RAM-first
 architecture that was developed after v0.10.0: the Omarchy local acquisition
 owner, authenticated `shared_snapshot` Viewer transport, bounded RAM history,
 continuous RAM energy integration, compact minute/hour/day summaries,
-change-based events, explicit bounded research sessions, the shadow EMS
-controller and the Viewer EMS Controller proxy/panel, plus the previously
-validated external EMS research foundation, independently authorized physical
-control (restricted command gateway, owner-only authorization, fresh preflight,
-immediate readback, restoration/recovery and hash-chained audit), ARI/Labor
-commissioning/operating-mode support, the ARI Electrical Visualization
+change-based events, explicit bounded research sessions, the autonomous EMS
+controller with its authenticated Viewer proxy/control workspace, plus the
+previously validated external EMS research foundation, independently
+authorized physical control (restricted command gateway, owner-only
+authorization, fresh preflight, immediate readback, restoration/recovery and
+hash-chained audit), ARI/Labor commissioning/operating-mode support, the ARI
+Electrical Visualization
 Standard, Activity/System Log tooling and compact Viewer navigation.
 Installation and lifecycle management now initialize missing configuration
 files safely without overwriting existing configurations, support portable
@@ -34,9 +35,14 @@ chart follow. **Read-only acquisition is distinct from physical inverter
 control:** the browser/API also exposes a separately gated, independently
 authorized physical-control workflow for explicitly configured/commissioned
 devices via the restricted command gateway, owner-only authorization, fresh
-preflight, immediate readback, restoration/recovery and hash-chained audit. No
-autonomous EMS write path, generic register writer or SOLARMAN write transport
-exists. No cloud service, external frontend assets or Node build is required.
+preflight, immediate readback, restoration/recovery and hash-chained audit.
+The deployed operator workspace also includes the separate autonomous Fixed
+Passive EMS controller with restricted exact-rule gateway execution and the
+unified Local/Manual/EMS control, restoration, Save-to-EMS and confirmation
+interface; no generic/unrestricted register writer or SOLARMAN write transport
+exists. See [operator-interface milestone](docs/operator-interface-milestone-20261231.md)
+and [deployed component revisions](docs/deployment-revisions.md). No cloud
+service, external frontend assets or Node build is required.
 Existing schema-v8 deployments remain on v8 until a separately
 operator-authorized migration; v0.11.0 introduces no schema-change requirement
 beyond the existing additive schema-v9 indexes.

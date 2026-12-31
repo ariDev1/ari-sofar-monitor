@@ -1,10 +1,22 @@
 # Phase 4A/4B — EMS Controller Viewer integration and commissioning transfer
 
+> **Current-status note (2026-12-31):** This page preserves the historical
+> Phase 4A/4B integration description. The current deployed Viewer (revision
+> `09f65fb`) provides the unified Local/Manual/EMS Control workspace, the
+> three-field authoritative status summary (`Control mode`, `Operating mode`,
+> `EMS regulation`), consistent operator terminology and the shared styled
+> confirmation dialog system. Current deployed revisions, rollback references,
+> ARI/Labor Save-to-EMS behavior, supported transitions/restoration and
+> remaining physical acceptance requirements are in
+> [operator-interface-milestone-20261231](operator-interface-milestone-20261231.md)
+> and [deployment-revisions](deployment-revisions.md). The body below remains
+> historical implementation detail, not the current UI contract.
+
 Status: Phase 4A Viewer integration plus Phase 4B operator commissioning and
 EMS configuration transfer implementation with focused synthetic validation,
 2026-12-24, branch `feature/autonomous-ems-controller`. No production
 deployment, gateway change, inverter command, automatic correction or
-regulation activation is included.
+regulation activation is included in that historical phase.
 
 ## Viewer panel
 

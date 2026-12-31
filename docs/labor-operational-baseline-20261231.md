@@ -9,8 +9,13 @@ outstanding restoration obligation. The ARI/Omarchy installation is outside
 this baseline and was not changed. **Later deployment note:** the subsequent
 2026-12-31 `11fb23c` operator-control deployment and its isolated Toshi
 controller snapshot are recorded in
-[deployment-revisions](deployment-revisions.md); this document remains the
-preserved Labor baseline and rollback reference.
+[deployment-revisions](deployment-revisions.md); the final operator-interface
+milestone tags (`operator-interface-milestone-20261231-viewer` at `09f65fb` and
+`operator-interface-milestone-20261231-controller` at `11fb23c`) and the
+complete milestone/remaining-acceptance record are in
+[operator-interface-milestone-20261231](operator-interface-milestone-20261231.md).
+This document remains the preserved Labor baseline and rollback reference; its
+baseline tags and outside-Git bundles were not modified.
 
 ## Verified revisions
 

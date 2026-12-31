@@ -1,5 +1,16 @@
 # ARI EMS controller — Phase 2 read-only shadow implementation
 
+> **Current-status note (2026-12-31):** This page preserves the historical
+> Phase 2 read-only shadow implementation. The deployed controller has since
+> progressed through gated autonomous Fixed Passive execution, ownership,
+> restoration and the operator-interface milestone; the verified deployed
+> controller revision is `11fb23c` on Omarchy/home and Toshi/Labor, documented
+> in [deployment-revisions](deployment-revisions.md) and
+> [operator-interface-milestone-20261231](operator-interface-milestone-20261231.md).
+> The separate controller remains architecturally distinct from read-only
+> acquisition and has no serial access or generic write endpoint; the original
+> "no write path" statements below describe the historical shadow phase only.
+
 Status: 2026-12-24, branch `feature/autonomous-ems-controller`. This is the
 implemented read-only shadow service described by
 [autonomous-ems-controller](autonomous-ems-controller.md). It has **no write

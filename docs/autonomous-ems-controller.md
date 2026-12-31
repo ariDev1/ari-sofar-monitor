@@ -1,12 +1,24 @@
 # Autonomous ARI EMS Controller — Phase 1 architecture
 
+> **Current-status note (2026-12-31):** This page preserves the Phase 1
+> architecture and early implementation roadmap. Autonomous Fixed Passive
+> execution and the operator-interface milestone have since been implemented
+> and deployed for both ARI/Omarchy and Labor/Toshi; see
+> [operator-interface-milestone-20261231](operator-interface-milestone-20261231.md)
+> and [deployment-revisions](deployment-revisions.md) for the actual deployed
+> revisions, supported transitions/restoration, Save-to-EMS workflow and
+> remaining physical acceptance requirements. Statements below about Phase 2
+> not being deployed or later phases remaining design-only describe the
+> historical starting point, not current deployment state.
+
 Status: architecture and Phase 2 read-only shadow implementation, 2026-12-24,
 branch `feature/autonomous-ems-controller`, baseline `v0.10.0`
 (`c9c6953eb2dfc85fc8134dc858b852fff101c3b4`). Phase 2 implementation details
 are in [ems-controller](ems-controller.md). **No physical command, gateway
 permission change, command credential, service installation, production
-database access or deployment is part of this work.** ARI is the only control
-target; Labor is read-only and unchanged; Emonio remains optional.
+database access or deployment is part of this historical phase.** ARI is the
+only control target in this early phase; Labor is read-only and unchanged in
+that phase; Emonio remains optional.
 
 Phase 5A gated autonomous Fixed Passive execution/lifecycle, ownership
 handover, restoration, failure handling, BMS alarm bit 28 review and remaining
