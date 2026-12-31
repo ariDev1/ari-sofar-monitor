@@ -1080,3 +1080,45 @@
 @media (max-width: 760px) {
   .control-authority-segmented { grid-template-columns: minmax(0, 1fr); }
 }
+
+/* Three-mode operator control: Local / Manual / EMS.
+   Context-specific settings and actions are shown only for the selected mode. */
+.control-authority-segmented { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.operator-manual-context-actions {
+  display: none;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  padding: 3px 6px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-panel);
+  background: var(--surface-2);
+}
+.control-workspace[data-control-mode="manual"] .operator-manual-context-actions {
+  display: flex;
+}
+.control-workspace:not([data-control-mode="manual"]) .control-controls-column,
+.control-workspace:not([data-control-mode="manual"]) #control-change-bar,
+.control-workspace:not([data-control-mode="manual"]) #control-settings-status,
+.control-workspace:not([data-control-mode="manual"]) #control-research-details {
+  display: none !important;
+}
+.control-workspace:not([data-control-mode="manual"]) .control-mode-choice-card {
+  display: none !important;
+}
+.control-workspace:not([data-control-mode="ems"]) #unified-profile-editor,
+.control-workspace:not([data-control-mode="ems"]) #unified-profile-edit-toggle {
+  display: none !important;
+}
+.control-workspace[data-control-mode="local"] .operator-restoration-choice[hidden] {
+  display: none;
+}
+.operator-authority-note {
+  border-left-color: var(--warning);
+  background: var(--warn-soft);
+  color: var(--warning);
+}
+@media (max-width: 760px) {
+  .control-authority-segmented { grid-template-columns: minmax(0, 1fr); }
+}

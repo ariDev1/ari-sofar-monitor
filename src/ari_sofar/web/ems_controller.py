@@ -693,7 +693,8 @@ class EmsControllerProxy:
                          ) -> dict[str, Any]:
         allowed = {"start", "activate-reference", "preview-profile",
                    "apply-profile", "transfer-activate",
-                   "pause", "manual-control", "apply-feed-in-limit",
+                   "pause", "manual-control", "release-manual-ownership",
+                   "apply-feed-in-limit",
                    "restore-feed-in-limit", "apply-power-factor",
                    "restore-power-factor",
                    "apply-peak-shaving-thresholds",
@@ -919,6 +920,41 @@ def register_ems_controller_routes(app: web.Application) -> None:
             raise web.HTTPBadRequest(text="JSON object required")
         runtime = request.app[RUNTIME]
         device_id = _request_device_id(request)
+        if action == "release-manual-ownership":
+            selected_device_id = device_id or "inverter_home"
+            manager = getattr(runtime, "interactive_control", None)
+            blockers = []
+            if manager is not None and hasattr(
+                    manager, "manual_release_blockers"):
+                try:
+                    blockers = await asyncio.to_thread(
+                        manager.manual_release_blockers, selected_device_id)
+                except ValueError:
+                    blockers = ["unknown_device"]
+            if blockers:
+                messages = {
+                    "manual_session_active":
+                        "An active manual session must be restored and finished "
+                        "before idle manual ownership can be released to Local.",
+                    "manual_restoration_required":
+                        "Manual session restoration or reconciliation is "
+                        "outstanding; resolve it before releasing to Local.",
+                    "unresolved_manual_write":
+                        "An unresolved manual physical write requires "
+                        "reconciliation before releasing to Local.",
+                    "unknown_device": "Unknown device for manual ownership release.",
+                }
+                message = " ".join(
+                    messages.get(item, str(item)) for item in blockers)
+                return web.json_response({
+                    "contract": "ems_controller_viewer_v1",
+                    "action": action,
+                    "error": {"category": "manual_release_blocked",
+                              "message": message},
+                    "blockers": blockers,
+                    "physical_write_capability": False,
+                    "physical_transmission": False,
+                }, status=409)
         if action == "transfer-activate":
             try:
                 from ari_sofar.control.ems_transfer import (

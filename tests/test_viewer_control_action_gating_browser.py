@@ -113,19 +113,15 @@ def test_labor_active_regulation_gates_return_and_unavailable_stop_restore(
                 pause = page.locator("#ems-pause-ems")
                 assert pause.is_visible() and pause.is_enabled()
 
-                # With no actionable restoration obligation, Stop & Restore is
-                # disabled with an explicit reason (never a clickable no-op).
+                # With no restoration obligation, no restoration action is
+                # shown in the primary interface (no clickable no-op).
                 no_obligation["value"] = True
                 page.evaluate("""() => window.dispatchEvent(
                     new CustomEvent('ari:ems-controller-updated'))""")
                 page.wait_for_function(
-                    """() => document.getElementById('ems-stop-restore')?.disabled
-                        === true""",
+                    """() => !document.getElementById('ems-stop-restore')""",
                     timeout=15000)
-                stop_restore = page.locator("#ems-stop-restore")
-                assert stop_restore.is_disabled()
-                assert "No captured restoration obligation" in (
-                    stop_restore.get_attribute("title") or "")
+                assert page.locator("#operator-restoration-choice").count() == 0
                 assert page.locator("#control-ems-return").count() == 0
                 assert not errors, errors
             finally:
@@ -144,6 +140,7 @@ def test_labor_manual_ownership_and_active_session_gate_actions(tmp_path):
     service = _start_control_service(tmp_path, with_template=True)
     proxy = _FakeEmsProxy()
     proxy.execution.state = "manual_ownership"
+    proxy.execution.restoration_required = False
     service["runtime"].ems_controller_proxy = proxy
     session_mode = {"active": False}
 
@@ -223,8 +220,8 @@ def test_labor_manual_ownership_and_active_session_gate_actions(tmp_path):
                 return_button = page.locator("#control-ems-return")
                 assert return_button.is_visible()
                 assert return_button.is_enabled()
-                assert page.locator(
-                    "#control-restore-finish").is_disabled()
+                assert page.locator("#operator-restoration-choice").count() == 0
+                assert page.locator("#control-authority-local").is_enabled()
 
                 # Active manual session: Return is disabled with a reason and
                 # the single context-sensitive restoration action is the manual
@@ -302,7 +299,9 @@ def test_labor_controller_offline_hides_state_actions_with_reason(tmp_path):
                     timeout=15000)
                 assert page.locator("#control-ems-return").count() == 0
                 assert page.locator("#ems-stop-restore").count() == 0
-                assert page.locator("#ems-manual-control-open").count() == 0
+                manual = page.locator("#ems-manual-control-open")
+                assert manual.is_disabled()
+                assert "unavailable" in (manual.get_attribute("title") or "").lower()
                 assert "synthetic controller offline" in page.locator(
                     "#operator-action-message").inner_text()
                 assert not errors, errors

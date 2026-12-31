@@ -3782,6 +3782,21 @@ class InteractiveControlManager:
                 "session_id": session.get("session_id"),
             }
 
+    def manual_release_blockers(self, device_id: str) -> list[str]:
+        """Read-only blockers for releasing idle manual ownership to Local."""
+        device = self._device(device_id)
+        with self._lock:
+            session = self._sessions.get(device.id)
+            if not isinstance(session, Mapping):
+                return []
+            uncertain = self._uncertain_writes(session)
+            differences = self._restoration_differences(session)
+            if uncertain:
+                return ["unresolved_manual_write"]
+            if differences or session.get("recovery_requires_reconciliation"):
+                return ["manual_restoration_required"]
+            return ["manual_session_active"]
+
     def manual_restoration_snapshot(self, device_id: str
                                     ) -> dict[str, Any] | None:
         """Return the active manual session's immutable restoration snapshot.

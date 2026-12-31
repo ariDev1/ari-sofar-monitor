@@ -130,9 +130,19 @@ def _open_control_details(page):
 def _authorize_ui(page, *, max_commands="8", duration="20"):
     modal = page.locator("#control-auth-modal")
     if not modal.is_visible():
-        if not page.locator("#control-authorize-open").is_visible():
-            _open_control_details(page)
-        page.locator("#control-authorize-open").click()
+        authorize = page.locator("#control-authorize-open")
+        if not authorize.is_visible():
+            manual = page.locator("#ems-manual-control-open")
+            if manual.count() and manual.is_visible() and manual.is_enabled():
+                manual.click()
+                try:
+                    modal.wait_for(state="visible", timeout=5000)
+                except Exception:
+                    pass
+        if not modal.is_visible():
+            if not authorize.is_visible():
+                _open_control_details(page)
+            authorize.click()
     modal.wait_for(state="visible", timeout=5000)
     ack = page.locator("#control-authorize-ack")
     assert ack.is_visible() and not ack.is_checked()

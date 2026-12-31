@@ -63,6 +63,9 @@ const state = {
   profileEditorOpen: false,
   detailsOpen: false,
   restorationChoice: null,
+  pendingControlTransition: null,
+  pendingControlDevice: null,
+  controlModeOverride: null,
   elements: {},
 };
 let refreshHook = null;
@@ -246,6 +249,11 @@ function actionAvailability(execution, action) {
     no_pending_reference_change: "Stored reference already matches the active applied profile",
     restoration_not_available: "No captured restoration obligation is available",
     no_unresolved_write: "No unresolved write requires reconciliation",
+    not_in_manual_ownership: "Not in manual ownership state",
+    restoration_obligation_active:
+      "Restoration obligations remain; restore or reconcile before releasing to Local",
+    ownership_active: "Controller ownership is still held",
+    restoration_failed: "Restoration failure reconciliation is outstanding",
   };
   return {
     available: false,
@@ -313,7 +321,8 @@ async function runExecutionAction(action, label, {
     if (state.open) {
       if (action === "manual-control" || action === "start" ||
           action === "stop-restore" || action === "pause" ||
-          action === "reconcile" || action === "transfer-activate") {
+          action === "reconcile" || action === "transfer-activate" ||
+          action === "release-manual-ownership") {
         requestUnifiedRefresh();
       } else {
         await refreshStatus();
@@ -1619,6 +1628,9 @@ function renderOverview() {
     const configuredNow = Boolean(state.status?.configured ??
       state.controlEnvelope?.configured ?? false);
     controlBody.dataset.emsConfigured = String(configuredNow);
+    const modeInfo = controlModeInfo(controller, {configured: configuredNow});
+    controlBody.dataset.controlMode = modeInfo.selected;
+    controlBody.dataset.controlModeClean = String(modeInfo.cleanLocal);
   }
   const operation = overviewOperation(controller, ownership);
   const applied = overviewApplied(controller);
@@ -2747,90 +2759,56 @@ function setOperatorActionMessage(text, tone = "warning") {
   node.dataset.tone = tone;
 }
 
-function primaryAuthorityState(controller, {configured, staleControls}) {
-  const manual = manualControlContext(controller);
+function controlModeInfo(controller, {configured = false, staleControls = false} = {}) {
+  const manualContext = manualControlContext(controller);
   const ems = emsRegulationStatus(controller);
   const execution = controller?.execution || {};
-  const manualMode = manual.manualOwnership;
-  const manualSessionActive = manual.manualSessionActive;
-  const selected = manualMode ? "manual" : (configured ? "automatic" : "manual");
-  const startAvailability = actionAvailability(execution, "start");
-  const manualAvailability = actionAvailability(execution, "manual-control");
-  let automaticReason = "";
-  if (manualMode) {
-    if (manualSessionActive) {
-      automaticReason = "Restore & finish the active manual session before returning to Automatic EMS.";
-    } else if (staleControls) {
-      automaticReason = "Wait for fresh status before returning to Automatic EMS.";
-    } else if (state.actionBusy) {
-      automaticReason = "Action in progress.";
-    } else if (!ems.online) {
-      automaticReason = "EMS controller is not running — start it from the EMS Controller panel";
-    } else if (ems.monitoring) {
-      automaticReason = "EMS controller is running in monitoring — start it from the EMS Controller panel";
-    } else if (!startAvailability.available) {
-      automaticReason = startAvailability.reason;
-    }
-  } else if (!configured) {
-    automaticReason = "Automatic EMS is not configured for this Viewer.";
-  } else if (staleControls) {
-    automaticReason = "Wait for fresh authoritative status before starting Automatic EMS.";
-  } else if (state.actionBusy) {
-    automaticReason = "Action in progress.";
-  } else if (ems.activeRegulation || ems.holdingOwnership) {
-    automaticReason = "";
-  } else if (!ems.online) {
-    automaticReason = "EMS Controller is offline or authoritative status is unavailable.";
-  } else if (!startAvailability.available) {
-    automaticReason = startAvailability.reason;
-  }
-  const automaticAvailable = !automaticReason;
-  let manualReason = "";
-  if (staleControls) {
-    manualReason = "Wait for fresh status before taking manual control.";
-  } else if (state.actionBusy) {
-    manualReason = "Action in progress.";
-  } else if (manualMode || !configured) {
-    manualReason = "";
-  } else if (!manualAvailability.available) {
-    manualReason = manualAvailability.reason;
-  }
-  const manualAvailable = !manualReason;
-  let automaticDetail = "Available to start";
-  if (manualMode) {
-    automaticDetail = manualSessionActive
-      ? "Restore & finish manual session first"
-      : "Return ownership to automatic EMS";
-  } else if (!configured) {
-    automaticDetail = "Not configured";
-  } else if (ems.activeRegulation) {
-    automaticDetail = "Active EMS regulation";
-  } else if (ems.holdingOwnership) {
-    automaticDetail = "EMS ownership held";
-  } else if (ems.monitoring) {
-    automaticDetail = "Monitoring — not regulating";
-  } else if (!ems.online) {
-    automaticDetail = "Controller offline";
-  }
-  let manualDetail = "Authorize & take ownership";
-  if (manualMode) {
-    manualDetail = manualSessionActive
-      ? "Manual ownership · session active · not EMS regulation"
-      : "Manual ownership · no active session · not EMS regulation";
-  } else if (!configured) {
-    manualDetail = "Authorization required · local inverter settings";
-  } else if (manual.auth.granted) {
-    manualDetail = "Authorization prepared — start session";
-  }
+  const auth = manualContext.auth || {};
+  const stateName = ems.rawState || execution.state || "monitoring";
+  const restorationObligation = Boolean(
+    execution.restoration_required === true ||
+    execution.feed_in_limit_restoration_required === true ||
+    execution.power_factor_restoration_required === true ||
+    execution.peak_shaving_restoration_required === true ||
+    execution.operating_mode_restoration_required === true);
+  const restorationFailed = execution.restoration_failed === true;
+  const unresolved = Boolean(
+    execution.unresolved_write || execution.recovery_required === true ||
+    restorationFailed || execution.state_persistence_failed === true ||
+    execution.execution_state_corrupt === true);
+  const ownershipActive = Boolean(
+    ems.holdingOwnership || execution.ownership?.held === true ||
+    ems.activeRegulation);
+  const manualOwnership = manualContext.manualOwnership;
+  const manualSessionActive = manualContext.manualSessionActive;
+  const authGranted = Boolean(auth.granted);
+  const manualLease = Boolean(manualContext.manualLease);
+  const manualActive = Boolean(
+    manualOwnership || manualSessionActive || authGranted || manualLease);
+  const transitional = ["starting", "activating", "recovering",
+    "communication_lost", "restoring"].includes(stateName);
+  const emsSelected = !manualActive && Boolean(controller) &&
+    Boolean(ems.activeRegulation || ems.holdingOwnership || transitional ||
+      stateName === "paused");
+  let selected;
+  if (manualActive) selected = "manual";
+  else if (configured && !controller) selected = "blocked";
+  else if (emsSelected) selected = "ems";
+  else if (state.controlModeOverride === "manual" &&
+      !unresolved && !restorationObligation) selected = "manual";
+  else if (stateName === "monitoring" && !restorationObligation &&
+      !unresolved && !ownershipActive) selected = "local";
+  else selected = "blocked";
+  const cleanLocal = selected === "local" && !staleControls;
   return {
-    manual, ems, execution, manualMode, manualSessionActive, selected,
-    automaticAvailable, automaticReason, automaticDetail,
-    manualAvailable, manualReason, manualDetail,
-    startAvailability, manualAvailability,
+    manualContext, ems, execution, auth, stateName, restorationObligation,
+    restorationFailed, unresolved, ownershipActive, manualOwnership,
+    manualSessionActive, authGranted, manualLease, manualActive,
+    transitional, selected, cleanLocal,
   };
 }
 
-function primaryRestorationState(controller, manualContext, {configured}) {
+function primaryRestorationState(controller, modeInfo, {configured}) {
   const manualState = state.manual || {};
   const manualPayload = manualState.payload || null;
   const manualAction = manualState.restorationAction || null;
@@ -2845,10 +2823,10 @@ function primaryRestorationState(controller, manualContext, {configured}) {
     reason: manualAction?.reason || (manualAction
       ? "Restoration is unavailable." : "Waiting for manual control state."),
     title: manualAction?.title || "",
-    obligation: Boolean(manualAction?.obligated || manualContext.session),
+    obligation: Boolean(manualAction?.obligated || modeInfo.manualSessionActive),
   };
   const stopAvailability = stopRestoreApplicability(controller, {
-    manualSessionActive: manualContext.manualSessionActive,
+    manualSessionActive: modeInfo.manualSessionActive,
   });
   const emsDestination = emsRestorationDestination(controller);
   const preview = restorationPreview(controller);
@@ -2867,15 +2845,16 @@ function primaryRestorationState(controller, manualContext, {configured}) {
     title: stopAvailability.available
       ? "Stop automatic EMS and restore the exact captured original destination after confirmation."
       : stopAvailability.reason || "Restoration is unavailable.",
-    obligation: Boolean(controller?.execution?.restoration_required === true ||
+    obligation: Boolean(modeInfo.restorationObligation ||
+      modeInfo.restorationFailed ||
       (preview && preview.available)),
   };
   const candidates = [manualCandidate, emsCandidate];
   const available = candidates.filter(item => item.available);
   const ambiguous = available.length > 1 &&
     available[0].destination !== available[1].destination;
-  const preferredKind = manualContext.manualOwnership
-    ? "manual" : (configured ? "ems" : "manual");
+  const preferredKind = modeInfo.selected === "manual" ||
+    modeInfo.manualOwnership ? "manual" : "ems";
   let selected = available.find(item => item.kind === preferredKind) || available[0];
   if (ambiguous) {
     const persisted = candidates.find(item => item.kind === state.restorationChoice &&
@@ -2905,119 +2884,359 @@ function renderPrimaryOperatorControls({controller, configured, staleControls}) 
   });
   actionMessage.hidden = true;
   state.elements.operatorActionMessage = actionMessage;
-  const authority = primaryAuthorityState(controller, {configured, staleControls});
-  if (controller === null && configured && !authority.manualMode) {
-    primarySection.append(actionMessage);
-    state.elements.primarySection = primarySection;
-    return;
-  }
+  const modeInfo = controlModeInfo(controller, {configured, staleControls});
   const {
-    manual, ems, execution, manualMode, manualSessionActive, selected,
-    automaticAvailable, automaticReason, automaticDetail,
-    manualAvailable, manualReason, manualDetail, startAvailability,
-  } = authority;
+    manualContext, ems, execution, stateName, restorationObligation,
+    restorationFailed, unresolved, manualOwnership, manualSessionActive,
+    authGranted, selected, cleanLocal,
+  } = modeInfo;
+  const controlBody = document.getElementById("control-body");
+  if (controlBody) {
+    controlBody.dataset.controlMode = selected;
+    controlBody.dataset.controlModeClean = String(cleanLocal);
+  }
+  const manualState = state.manual || {};
+  const manualAction = manualState.restorationAction || null;
+  const manualRestoreDestination = manualAction?.destination ||
+    manualRestorationDestination(manualState.payload).text;
+  const stopAvailability = stopRestoreApplicability(controller, {
+    manualSessionActive,
+  });
+  const startAvailability = actionAvailability(execution, "start");
+  const manualControlAvailability = actionAvailability(execution, "manual-control");
+  const transferActivateAvailability = actionAvailability(execution, "transfer-activate");
+  const releaseAvailability = execution.actions &&
+      Object.prototype.hasOwnProperty.call(execution.actions,
+        "release-manual-ownership")
+    ? actionAvailability(execution, "release-manual-ownership")
+    : {available: false, reason:
+      "This controller does not support releasing idle manual ownership."};
+  const busyReason = state.actionBusy ? "Action in progress." :
+    (staleControls ? "Wait for fresh authoritative status before changing control mode." : "");
+
+  const localTransition = (() => {
+    if (selected === "local" && cleanLocal) {
+      return {available: true, reason: "", action: "none"};
+    }
+    if (selected === "manual") {
+      if (manualSessionActive) {
+        const available = Boolean(manualAction?.available);
+        return {
+          available,
+          action: available ? "manual_restore" : "blocked",
+          reason: available ? "" : (manualAction?.reason ||
+            "Restore and finish the active manual session before Local control."),
+        };
+      }
+      if (busyReason) return {available: false, reason: busyReason, action: "blocked"};
+      if (restorationFailed || execution.unresolved_write ||
+          execution.recovery_required === true) {
+        if (stopAvailability.available) {
+          return {available: true, reason: "", action: "stop_restore"};
+        }
+        return {available: false, action: "blocked",
+          reason: stopAvailability.reason ||
+            "Reconcile or restore recovery obligations before Local control."};
+      }
+      if (restorationObligation) {
+        return {
+          available: Boolean(stopAvailability.available),
+          action: stopAvailability.available ? "stop_restore" : "blocked",
+          reason: stopAvailability.available ? "" : (stopAvailability.reason ||
+            "Resolve restoration obligations before Local control."),
+        };
+      }
+      if (manualOwnership || stateName === "manual_ownership") {
+        return {
+          available: Boolean(releaseAvailability.available),
+          action: releaseAvailability.available ? "release_manual" : "blocked",
+          reason: releaseAvailability.available ? "" : (releaseAvailability.reason ||
+            "Release idle manual ownership before Local control."),
+        };
+      }
+      if (state.controlModeOverride === "manual") {
+        return {available: true, reason: "", action: "clear_override"};
+      }
+      return {available: false, action: "blocked",
+        reason: "Resolve manual control state before Local control."};
+    }
+    if (selected === "ems") {
+      if (busyReason) return {available: false, reason: busyReason, action: "blocked"};
+      if (stopAvailability.available) {
+        return {available: true, reason: "", action: "stop_restore"};
+      }
+      return {available: false, action: "blocked",
+        reason: stopAvailability.reason ||
+          "Stop EMS and restore its captured original before Local control."};
+    }
+    if (selected === "blocked") {
+      if (stopAvailability.available) {
+        return {available: true, reason: "", action: "stop_restore"};
+      }
+      return {available: false, action: "blocked",
+        reason: stopAvailability.reason ||
+          "Recovery or restoration resolution is required before Local control."};
+    }
+    return {available: false, action: "blocked", reason: "Local control unavailable."};
+  })();
+
+  const manualTransition = (() => {
+    if (selected === "manual") {
+      if (manualSessionActive) return {available: true, reason: "", action: "none"};
+      if (busyReason) return {available: false, reason: busyReason, action: "blocked"};
+      return {available: true, reason: "", action: "open_auth"};
+    }
+    if (busyReason) return {available: false, reason: busyReason, action: "blocked"};
+    if (configured && !controller) {
+      return {available: false, action: "blocked",
+        reason: "Controller status unavailable — fail-closed before Manual control."};
+    }
+    if (unresolved) {
+      return {available: false, action: "blocked",
+        reason: "Resolve recovery or restoration obligations before Manual control."};
+    }
+    if (!configured || execution.configured !== true) {
+      return {available: true, reason: "", action: "open_manual_auth"};
+    }
+    if (manualControlAvailability.available) {
+      return {available: true, reason: "", action: "manual_control"};
+    }
+    return {available: false, action: "blocked",
+      reason: manualControlAvailability.reason || "Manual control unavailable."};
+  })();
+
+  const emsTransition = (() => {
+    if (selected === "ems") return {available: true, reason: "", action: "none"};
+    if (busyReason) return {available: false, reason: busyReason, action: "blocked"};
+    if (unresolved) {
+      return {available: false, action: "blocked",
+        reason: "Resolve recovery or restoration obligations before starting EMS."};
+    }
+    if (!configured) {
+      return {available: false, action: "blocked",
+        reason: "EMS controller is not configured for this Viewer."};
+    }
+    if (selected === "manual") {
+      if (manualSessionActive) {
+        return {available: false, action: "blocked",
+          reason: "Restore & finish the active manual session before transferring to EMS."};
+      }
+      if (transferActivateAvailability.available) {
+        return {available: true, reason: "", action: "transfer_activate"};
+      }
+      if (startAvailability.available) {
+        return {available: true, reason: "", action: "start"};
+      }
+      return {available: false, action: "blocked",
+        reason: startAvailability.reason || transferActivateAvailability.reason ||
+          "EMS handover unavailable."};
+    }
+    if (startAvailability.available) {
+      return {available: true, reason: "", action: "start"};
+    }
+    return {available: false, action: "blocked",
+      reason: startAvailability.reason || "EMS start unavailable."};
+  })();
+
+  const localDetail = selected === "local" && cleanLocal
+    ? "Inverter/LCD control · monitoring only"
+    : localTransition.action === "manual_restore" ? "Restore manual session first"
+      : localTransition.action === "stop_restore" ? "Stop EMS & restore original"
+        : localTransition.action === "release_manual" ? "Release idle manual ownership"
+          : "Inverter/LCD control";
+  const manualDetail = selected === "manual"
+    ? (manualSessionActive ? "Authorized Viewer control · session active"
+      : authGranted ? "Authorization prepared · not active session"
+        : "Authorize a manual Viewer session")
+    : "Authorized Viewer control";
+  const emsDetail = selected === "ems"
+    ? (ems.activeRegulation && execution.regulation_confirmed === true
+      ? "Autonomous EMS regulation active"
+      : stateName === "paused" ? "Paused · restoration obligation preserved"
+        : "Autonomous external regulation")
+    : "Autonomous external regulation";
+
   const authorityGroup = el("div", {
     className: "operator-authority-choice", id: "operator-authority-choice",
   });
   authorityGroup.append(el("span", {className: "operator-choice-title"},
-    "Control authority"));
+    "Control mode"));
   const authoritySegmented = el("div", {
     className: "control-authority-segmented", id: "control-authority-segmented",
-    role: "radiogroup", "aria-label": "Control authority",
+    role: "radiogroup", "aria-label": "Control mode",
+    dataset: {controlMode: selected, cleanLocal: String(cleanLocal)},
   });
-  const automaticButton = el("button", {
-    type: "button", className: "control-authority-option",
-    id: manualMode ? "control-ems-return" : "control-authority-automatic",
-    role: "radio", "aria-checked": String(selected === "automatic"),
-    dataset: {authority: "automatic",
-      selected: String(selected === "automatic")},
-    title: automaticReason || automaticDetail,
-    disabled: !automaticAvailable ? "disabled" : undefined,
-    "aria-disabled": String(!automaticAvailable),
+  const optionButton = (kind, label, detail, transition) => {
+    const isSelected = selected === kind;
+    const button = el("button", {
+      type: "button", className: "control-authority-option",
+      id: kind === "local" ? "control-authority-local"
+        : kind === "manual" ? "ems-manual-control-open"
+          : selected === "manual" ? "control-ems-return"
+            : "control-authority-ems",
+      role: "radio", "aria-checked": String(isSelected),
+      dataset: {authority: kind, selected: String(isSelected),
+        available: String(transition.available)},
+      title: transition.reason || detail,
+      disabled: !transition.available ? "disabled" : undefined,
+      "aria-disabled": String(!transition.available),
+    });
+    button.append(
+      el("strong", {className: "control-authority-title"}, label),
+      el("span", {className: "control-authority-detail"}, detail));
+    return button;
+  };
+  const localButton = optionButton("local", "Local", localDetail, localTransition);
+  const manualButton = optionButton("manual", "Manual", manualDetail, manualTransition);
+  const emsButton = optionButton("ems", "EMS", emsDetail, emsTransition);
+  localButton.addEventListener("click", () => {
+    if (!localTransition.available) return;
+    const action = localTransition.action;
+    if (action === "none") return;
+    if (action === "clear_override") {
+      state.controlModeOverride = null;
+      render();
+      return;
+    }
+    state.controlModeOverride = null;
+    if (action === "manual_restore") {
+      if (!window.confirm(
+          "Switch to Local control? The active manual session must first restore " +
+          `its destination: ${manualRestoreDestination}. ` +
+          "Restoration is verified and never retried automatically.")) return;
+      state.pendingControlTransition = "local";
+      state.pendingControlDevice = state.deviceId;
+      window.dispatchEvent(new CustomEvent("ari:control-request-manual-restore"));
+      return;
+    }
+    if (action === "stop_restore") {
+      openRestoreModal();
+      return;
+    }
+    if (action === "release_manual") {
+      state.controlModeOverride = null;
+      runExecutionAction("release-manual-ownership", "Switch to Local control", {})
+        .catch(console.error);
+    }
   });
-  automaticButton.append(
-    el("strong", {className: "control-authority-title"}, "Automatic EMS"),
-    el("span", {className: "control-authority-detail"}, automaticDetail));
-  const manualButton = el("button", {
-    type: "button", className: "control-authority-option",
-    id: "ems-manual-control-open",
-    role: "radio", "aria-checked": String(selected === "manual"),
-    dataset: {authority: "manual", selected: String(selected === "manual")},
-    title: manualReason || manualDetail,
-    disabled: !manualAvailable ? "disabled" : undefined,
-    "aria-disabled": String(!manualAvailable),
+  manualButton.addEventListener("click", () => {
+    if (!manualTransition.available) return;
+    const action = manualTransition.action;
+    if (action === "none") return;
+    if (action === "open_auth" || action === "open_manual_auth") {
+      state.controlModeOverride = action === "open_manual_auth" ? "manual" : null;
+      openManualControlPanel();
+      window.dispatchEvent(new CustomEvent("ari:control-open-authorization"));
+      render();
+      return;
+    }
+    if (action === "manual_control") {
+      state.controlModeOverride = "manual";
+      runExecutionAction("manual-control", "Switch to Manual control", {
+        openManual: true,
+      }).then(ok => {
+        if (!ok && !manualControlContext(mergedController()).manualOwnership) {
+          state.controlModeOverride = null;
+          render();
+        }
+      }).catch(console.error);
+    }
   });
-  manualButton.append(
-    el("strong", {className: "control-authority-title"}, "Manual control"),
-    el("span", {className: "control-authority-detail"}, manualDetail));
-  automaticButton.addEventListener("click", () => {
-    if (!automaticAvailable) return;
-    if (manualMode) {
-      if (manualSessionActive || staleControls || state.actionBusy) return;
-      if (!ems.online) {
-        state.error = "";
-        state.message = "";
-        state.feedback = {tone: "danger", text:
-          "EMS controller is not running — start it from the EMS Controller panel"};
-        render();
-        return;
-      }
-      if (ems.monitoring) {
-        state.error = "";
-        state.message = "";
-        state.feedback = {tone: "warning", text:
-          "EMS controller is running in monitoring — start it from the EMS Controller panel"};
-        render();
-        return;
-      }
-      runExecutionAction("start", "Return to automatic EMS", {
-        confirmText: "Return control to automatic EMS? The controller acquires ownership, " +
-          "runs fresh preflight, and resumes the previously active Fixed Passive " +
-          "profile. Any stored reference change remains pending until explicit " +
-          "Activate reference; no write is sent when the settings already match.",
+  emsButton.addEventListener("click", () => {
+    if (!emsTransition.available) return;
+    const action = emsTransition.action;
+    if (action === "none") return;
+    state.controlModeOverride = null;
+    if (action === "transfer_activate") {
+      runExecutionAction("transfer-activate", "Transfer settings to EMS", {
+        confirmText: "Transfer the stored EMS profile and verified manual settings " +
+          "to autonomous EMS regulation? Existing restoration obligations are " +
+          "preserved; fresh preflight and readback verification remain required.",
       }).catch(console.error);
       return;
     }
-    if (!configured) return;
-    if (ems.activeRegulation || ems.holdingOwnership) return;
-    const supervised = Boolean(execution.supervised_commissioning ||
-      execution.execution_mode === "supervised_commissioning");
-    runExecutionAction("start", supervised
-      ? "Start supervised external EMS" : "Start external EMS", {
-      confirmText: supervised
-        ? "Start supervised EMS commissioning? Consumes the single bounded attempt, writes only Fixed Passive 0/100/400 differences after fresh preflight/readback, monitors battery/protection continuously, and requires manual Stop & Restore. No retry or unattended reactivation."
-        : "Start autonomous Fixed Passive EMS? Exclusive ownership is acquired and only differing settings are written.",
-    }).catch(console.error);
-  });
-  manualButton.addEventListener("click", () => {
-    if (!manualAvailable) return;
-    if (manualMode) {
-      openManualControlPanel();
-      if (!manualSessionActive) {
-        window.dispatchEvent(new CustomEvent("ari:control-open-authorization"));
-      }
-      return;
+    if (action === "start") {
+      const supervised = Boolean(execution.supervised_commissioning ||
+        execution.execution_mode === "supervised_commissioning");
+      runExecutionAction("start", supervised
+        ? "Start supervised external EMS" : "Start external EMS", {
+        confirmText: supervised
+          ? "Start supervised EMS commissioning? Consumes the single bounded attempt, writes only Fixed Passive 0/100/400 differences after fresh preflight/readback, monitors battery/protection continuously, and requires manual Stop & Restore. No retry or unattended reactivation."
+          : "Start autonomous Fixed Passive EMS? Exclusive ownership is acquired, the stored profile is applied with change-only verified writes, and restoration obligations are preserved.",
+      }).catch(console.error);
     }
-    if (!configured) {
-      openManualControlPanel();
-      window.dispatchEvent(new CustomEvent("ari:control-open-authorization"));
-      return;
-    }
-    runExecutionAction("manual-control", "Take manual control", {
-      openManual: true,
-    }).catch(console.error);
   });
-  authoritySegmented.append(automaticButton, manualButton);
+  authoritySegmented.append(localButton, manualButton, emsButton);
   authorityGroup.append(authoritySegmented);
-  if (execution.state === "manual_ownership") {
-    authorityGroup.append(el("p", {className: "operator-authority-note",
-      id: "control-authority-note"},
-      "Manual ownership is active; this is not automatic EMS regulation."));
+
+  let modeStatusText = "";
+  if (busyReason) modeStatusText = busyReason;
+  else if (selected === "blocked") {
+    if (configured && !controller) {
+      modeStatusText = "Controller status unavailable — control mode unknown; fail-closed.";
+    } else if (restorationFailed || execution.unresolved_write ||
+        execution.recovery_required === true ||
+        execution.execution_state_corrupt === true ||
+        execution.state_persistence_failed === true) {
+      modeStatusText = "Blocked/recovery required — reconcile or restore before selecting a clean control mode.";
+    } else if (restorationObligation) {
+      modeStatusText = "Restoration obligation remains — Local is not clean until restoration is confirmed.";
+    } else {
+      modeStatusText = "Control mode blocked in the current controller state.";
+    }
+  } else if (selected === "ems" && codeTransitional(stateName)) {
+    modeStatusText = `EMS transitional state: ${stateName.replaceAll("_", " ")} — not clean Local or active EMS.`;
+  } else if (selected === "manual" && manualOwnership && !manualSessionActive &&
+      !authGranted) {
+    modeStatusText = "Idle manual ownership — release to Local or authorize a manual session.";
+  }
+  if (modeStatusText) {
+    authorityGroup.append(el("p", {
+      className: "operator-authority-note", id: "control-authority-note",
+    }, modeStatusText));
   }
 
-  const restoration = primaryRestorationState(controller, manual, {configured});
+  if (state.pendingControlTransition === "local" &&
+      state.pendingControlDevice === state.deviceId && !state.actionBusy &&
+      !manualSessionActive) {
+    state.pendingControlTransition = null;
+    state.pendingControlDevice = null;
+    state.controlModeOverride = null;
+    window.setTimeout(() => {
+      if (restorationFailed || restorationObligation) {
+        if (stopRestoreApplicability(controller, {manualSessionActive: false}).available) {
+          openRestoreModal();
+        } else {
+          setOperatorActionMessage(
+            "Manual session restored; restoration/recovery resolution is still required before Local.",
+            "warning");
+          render();
+        }
+      } else if (manualOwnership || stateName === "manual_ownership") {
+        if (releaseAvailability.available) {
+          runExecutionAction("release-manual-ownership", "Switch to Local control", {})
+            .catch(console.error);
+        } else {
+          setOperatorActionMessage(releaseAvailability.reason ||
+            "Manual ownership could not be released to Local.", "warning");
+          render();
+        }
+      } else {
+        render();
+      }
+    }, 0);
+  }
+
+  const restoration = primaryRestorationState(controller, modeInfo, {configured});
+  const restorationRelevant = Boolean(
+    restoration.ambiguous || restoration.manualCandidate.obligation ||
+    restoration.emsCandidate.obligation ||
+    restoration.manualCandidate.available ||
+    restoration.emsCandidate.available ||
+    restorationObligation || restorationFailed);
   const restorationGroup = el("div", {
     className: "operator-restoration-choice", id: "operator-restoration-choice",
+    hidden: restorationRelevant ? undefined : "hidden",
   });
   restorationGroup.append(el("span", {className: "operator-choice-title"},
     "Restoration"));
@@ -3102,27 +3321,25 @@ function renderPrimaryOperatorControls({controller, configured, staleControls}) 
       .replace(/\s+/g, " ").trim();
     actionReasons.push(`${label}: ${reason}`);
   };
-  if (staleControls) {
-    actionReasons.push("Mutating controls are disabled while authoritative status is stale/timeout.");
+  if (selected !== "local" && !localTransition.available) {
+    addUnavailableReason("Local mode", localTransition);
   }
-  if (execution.actions && Object.prototype.hasOwnProperty.call(execution.actions, "start")) {
-    addUnavailableReason("Automatic EMS start", actionAvailability(execution, "start"));
+  if (selected !== "manual" && !manualTransition.available) {
+    addUnavailableReason("Manual mode", manualTransition);
   }
-  if (execution.actions && Object.prototype.hasOwnProperty.call(execution.actions, "manual-control")) {
-    addUnavailableReason("Manual control", actionAvailability(execution, "manual-control"));
+  if (selected !== "ems" && !emsTransition.available) {
+    addUnavailableReason("EMS mode", emsTransition);
   }
-  if (execution.actions && Object.prototype.hasOwnProperty.call(execution.actions, "pause")) {
-    addUnavailableReason("Pause external EMS", actionAvailability(execution, "pause"));
-  }
-  if (execution.actions && Object.prototype.hasOwnProperty.call(execution.actions, "transfer-activate")) {
-    addUnavailableReason("Transfer & Activate", actionAvailability(execution, "transfer-activate"));
-  }
-  if (execution.actions && Object.prototype.hasOwnProperty.call(execution.actions, "stop-restore")) {
-    const stop = stopRestoreApplicability(controller, {manualSessionActive});
-    addUnavailableReason("Stop & Restore", stop);
+  if (execution.actions && Object.prototype.hasOwnProperty.call(
+      execution.actions, "release-manual-ownership") &&
+      !releaseAvailability.available && selected === "manual") {
+    addUnavailableReason("Release idle manual ownership", releaseAvailability);
   }
   if (execution.actions && Object.prototype.hasOwnProperty.call(execution.actions, "reconcile")) {
     addUnavailableReason("Reconcile", actionAvailability(execution, "reconcile"));
+  }
+  if (restorationRelevant && actionReasons.length === 0) {
+    // Keep the concise context explanation in the mode status/restoration area.
   }
   if (actionReasons.length) {
     unavailableBody.append(el("ul", {className: "operator-unavailable-list"},
@@ -3133,9 +3350,15 @@ function renderPrimaryOperatorControls({controller, configured, staleControls}) 
   const actions = el("div", {
     className: "ems-actions operator-buttons", id: "ems-controller-actions",
   });
-  actions.append(authorityGroup, restorationGroup);
+  actions.append(authorityGroup);
+  if (restorationRelevant) actions.append(restorationGroup);
   primarySection.append(actionMessage, actions, unavailable);
   state.elements.primarySection = primarySection;
+}
+
+function codeTransitional(stateName) {
+  return ["starting", "activating", "recovering",
+    "communication_lost", "restoring"].includes(stateName);
 }
 
 function renderPanel() {
@@ -4029,6 +4252,9 @@ export function setUnifiedControlDevice(deviceId) {
   state.restoreModal = {open: false, busy: false, error: ""};
   state.profileEditorOpen = false;
   state.restorationChoice = null;
+  state.pendingControlTransition = null;
+  state.pendingControlDevice = null;
+  state.controlModeOverride = null;
   state.panelStatusSignature = null;
   state.reconciling = false;
   state.loaded = false;
@@ -4099,6 +4325,15 @@ export function setupEmsController() {
   });
   window.addEventListener("ari:measurement-cycle", () => {
     if (state.open) renderOverview();
+  });
+  window.addEventListener("ari:control-command-completed", event => {
+    const detail = event?.detail || {};
+    if (state.pendingControlTransition &&
+        detail.deviceId === state.pendingControlDevice &&
+        detail.verified === false) {
+      state.pendingControlTransition = null;
+      state.pendingControlDevice = null;
+    }
   });
   if (typeof MutationObserver !== "undefined") {
     const observer = new MutationObserver(() => {

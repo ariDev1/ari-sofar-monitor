@@ -32,6 +32,7 @@ class _FakeEmsExecution:
             "timeout_s": 0, "timeout_action": 0,
         }
         self.desired = dict(self.active_profile)
+        self.restoration_required = True
         self.calls = []
 
     def restoration_preview(self):
@@ -48,8 +49,8 @@ class _FakeEmsExecution:
             if current.get(key) != destination[key]
         ]
         return {
-            "available": bool(self.state == "active_regulation"),
-            "reason": None if self.state == "active_regulation"
+            "available": bool(self.restoration_required),
+            "reason": None if self.restoration_required
             else "restoration_not_required",
             "destination": destination,
             "current_profile": current,
@@ -107,8 +108,8 @@ class _FakeEmsExecution:
             "max_writes_per_boot": 8,
             "restart_recovery_writes": 6,
             "restoration_write_reserve": 1,
-            "restoration_required": True,
-            "restoration_verified": False,
+            "restoration_required": bool(self.restoration_required),
+            "restoration_verified": not bool(self.restoration_required),
             "unresolved_write": None,
             "restoration_failed": False,
             "state_persistence_failed": False,
@@ -140,10 +141,15 @@ class _FakeEmsExecution:
             "authorization": {"valid": True},
             "actions": {
                 "manual-control": {
-                    "available": active, "reason": None},
+                    "available": self.state in (
+                        "active_regulation", "monitoring", "paused"),
+                    "reason": None if self.state in (
+                        "active_regulation", "monitoring", "paused")
+                        else "not_active"},
                 "start": {
-                    "available": not active,
-                    "reason": None if not active else "already_active",
+                    "available": self.state != "active_regulation",
+                    "reason": None if self.state != "active_regulation"
+                    else "already_active",
                 },
                 "activate-reference": {
                     "available": active and self.desired != self.active_profile,
@@ -152,11 +158,29 @@ class _FakeEmsExecution:
                     ("no_pending_reference_change" if active else "not_active"),
                 },
                 "pause": {"available": active, "reason": None},
-                "stop-restore": {"available": True, "reason": None},
+                "release-manual-ownership": {
+                    "available": self.state == "manual_ownership" and
+                                 not self.restoration_required,
+                    "reason": None if (self.state == "manual_ownership" and
+                                       not self.restoration_required)
+                    else ("restoration_obligation_active"
+                          if self.restoration_required else
+                          "not_in_manual_ownership"),
+                },
+                "stop-restore": {
+                    "available": bool(self.restoration_required) and
+                                 self.state in (
+                                     "active_regulation", "paused",
+                                     "manual_ownership"),
+                    "reason": None if self.restoration_required else
+                    "restoration_not_available",
+                },
                 "reconcile": {"available": False,
                               "reason": "no_unresolved_write"},
                 "transfer-activate": {
-                    "available": not active, "reason": None},
+                    "available": self.state != "active_regulation",
+                    "reason": None if self.state != "active_regulation"
+                    else "already_active"},
             },
             "restoration_failure": None,
         }
@@ -208,6 +232,7 @@ class _FakeEmsProxy:
             }
         if action == "start":
             self.execution.state = "active_regulation"
+            self.execution.restoration_required = True
             return {
                 "request_status": "success",
                 "message": "EMS started; Fixed Passive profile active and verified",
@@ -230,6 +255,7 @@ class _FakeEmsProxy:
             }
         if action == "stop-restore":
             self.execution.state = "monitoring"
+            self.execution.restoration_required = False
             return {
                 "request_status": "success",
                 "message": "Stop & Restore complete; original settings restored and verified",
@@ -244,9 +270,20 @@ class _FakeEmsProxy:
             }
         if action == "transfer-activate":
             self.execution.state = "active_regulation"
+            self.execution.restoration_required = True
             return {
                 "request_status": "success",
                 "message": "Manual settings transferred and autonomous regulation active",
+                "physical_transmission": False,
+            }
+        if action == "release-manual-ownership":
+            if self.execution.state != "manual_ownership" or \
+                    self.execution.restoration_required:
+                raise AssertionError("release-manual-ownership called in invalid synthetic state")
+            self.execution.state = "monitoring"
+            return {
+                "request_status": "success",
+                "message": "Idle manual ownership released to clean Local monitoring; no inverter write was performed",
                 "physical_transmission": False,
             }
         if action == "preview-profile":

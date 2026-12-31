@@ -115,25 +115,20 @@ network_timeout_s = 4.0
             assert "Protection" in page.locator("#ems-protection-warning").inner_text()
             assert "Acquisition" in page.locator("#ems-acquisition-health").inner_text()
             assert page.locator("#ems-manual-control-open").is_visible()
-            assert page.locator("#ems-transfer-to-ems").is_visible()
+            assert page.locator("#ems-transfer-to-ems").is_hidden()
+            assert page.locator("#unified-profile-edit-toggle").is_hidden()
             assert page.locator("#ems-execution-state").is_visible()
             assert "Monitoring" in page.locator("#ems-execution-state").inner_text()
             for action_id in ("ems-start-ems", "ems-transfer-activate",
-                              "ems-pause-ems", "ems-stop-restore",
-                              "ems-reconcile"):
+                              "ems-pause-ems", "ems-reconcile"):
                 assert page.locator(f"#{action_id}").count() == 1
                 assert page.locator(f"#{action_id}").is_disabled()
             for section in ("acquisition", "technical", "editor", "events"):
                 details = page.locator(f"details[data-section='{section}']")
                 assert details.count() == 1
                 assert not details.evaluate("node => node.open")
-            # Stored vs actual is hidden unless editing or pending changes exist.
-            page.locator("#unified-profile-edit-toggle").click()
-            page.wait_for_timeout(200)
-            settings_text = page.locator(".ems-settings").inner_text()
-            assert "stored vs actual" in settings_text.lower()
-            assert "timeout / action" in settings_text.lower()
-            page.locator("#unified-profile-edit-toggle").click()
+            # Local hides Manual-only save action and EMS profile editor.
+            assert page.locator(".ems-settings").is_hidden()
             # No raw JSON dump in the primary panel or events.
             assert '{"' not in page.locator("#control-unified-overview").inner_text()
             # Collapsible acquisition details remain available on demand.
@@ -143,8 +138,21 @@ network_timeout_s = 4.0
             assert "ownership" in acquisition.inner_text().lower()
             acquisition.locator("summary").click()
 
-            # Transfer to EMS opens the compact verified confirmation dialog.
-            page.locator("#ems-transfer-to-ems").click()
+            # Selecting Manual exposes the Save current settings to EMS action.
+            page.locator("#ems-manual-control-open").click()
+            page.wait_for_function(
+                "() => document.getElementById('control-body')"
+                "?.dataset.controlMode === 'manual'", timeout=15000)
+            page.locator("#control-auth-modal").wait_for(
+                state="visible", timeout=5000)
+            page.locator("#control-auth-close").click()
+            page.wait_for_function(
+                "() => document.getElementById('control-body')"
+                "?.dataset.controlMode === 'manual'", timeout=5000)
+            save = page.locator("#ems-transfer-to-ems")
+            assert save.is_visible()
+            assert save.inner_text().strip() == "Save current settings to EMS"
+            save.click()
             modal = page.locator("#control-ems-transfer-modal")
             modal.wait_for(state="visible", timeout=10000)
             page.locator("#control-ems-transfer-confirm").wait_for(
@@ -152,6 +160,7 @@ network_timeout_s = 4.0
             body_text = page.locator("#control-ems-transfer-body").inner_text()
             assert "existing ems stored" in body_text.lower()
             assert "proposed manual" in body_text.lower()
+            assert "pending drafts are not copied" in body_text.lower()
             assert "no inverter command" in body_text.lower()
             assert "{" not in body_text
             evidence_details = page.locator("#control-ems-transfer-evidence")
@@ -169,6 +178,7 @@ network_timeout_s = 4.0
             assert "Previous profile preserved for rollback" in success
             assert "no inverter command sent" in success
             assert "restoration unchanged" in success
+            assert "control authority unchanged" in success
             assert "{" not in success
             page.locator("#control-ems-transfer-done").click()
             assert controller.configuration_payload()["desired"] == manual_values

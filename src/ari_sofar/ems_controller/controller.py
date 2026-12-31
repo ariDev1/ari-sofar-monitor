@@ -1345,6 +1345,9 @@ class ShadowController:
     def manual_control_ems(self) -> dict[str, Any]:
         return self.execution_action("manual-control")
 
+    def release_manual_ownership_ems(self) -> dict[str, Any]:
+        return self.execution_action("release-manual-ownership")
+
     def apply_feed_in_limit_ems(self, payload: Mapping[str, Any] | None = None
                                 ) -> dict[str, Any]:
         return self.execution_action("apply-feed-in-limit", payload)

@@ -1205,11 +1205,11 @@ function mountSkeleton() {
   const verifiedMode = el("span", {className: "control-verified-mode", id: "control-verified-mode"}, "Mode —");
   const statusActions = el("div", {className: "control-operator-actions"});
   const authOpen = el("button", {type: "button", className: "control-auth-open",
-    id: "control-authorize-open", "aria-expanded": "false"}, "Session & authorization");
+    id: "control-authorize-open", "aria-expanded": "false"}, "Authorize manual control");
   const emsTransferOpen = el("button", {type: "button", className: "control-auth-open",
     id: "ems-transfer-to-ems",
-    title: "Transfer fresh verified manual Passive settings to the EMS shadow reference (no inverter command or restoration change)"},
-    "Transfer to EMS");
+    title: "Save fresh verified inverter settings into the stored EMS profile (no inverter write, no EMS activation, no authority change; pending drafts are not copied)"},
+    "Save current settings to EMS");
   const operatorDetails = el("details", {className: "control-operator-details",
     id: "control-operator-details"});
   const operatorDetailsSummary = el("summary", {}, "Details");
@@ -1223,7 +1223,7 @@ function mountSkeleton() {
     "Capabilities, profiles & EMS advisory");
   operatorPopover.append(operatorTechnical, extensionsOpen);
   operatorDetails.append(operatorDetailsSummary, operatorPopover);
-  statusActions.append(emsTransferOpen, operatorDetails);
+  statusActions.append(operatorDetails);
   const closeButton = document.getElementById("control-close");
   statusTop.append(toolbarTitle, statusText, verifiedMode, statusActions);
 
@@ -1442,8 +1442,8 @@ function mountSkeleton() {
   const emsTransferHead = el("div", {className: "control-auth-dialog-head"});
   const emsTransferClose = el("button", {type: "button",
     id: "control-ems-transfer-close", "aria-label": "Close transfer to EMS dialog"}, "Close");
-  emsTransferHead.append(el("h3", {id: "control-ems-transfer-title"}, "Transfer to EMS"),
-    emsTransferClose);
+  emsTransferHead.append(el("h3", {id: "control-ems-transfer-title"},
+    "Save current settings to EMS"), emsTransferClose);
   const emsTransferBody = el("div", {className: "control-ems-transfer-body",
     id: "control-ems-transfer-body", "aria-live": "polite"});
   emsTransferCard.append(emsTransferHead, emsTransferBody);
@@ -2038,12 +2038,17 @@ function mountSkeleton() {
     detailsHost: controllerDetailsContent,
     primaryHost: primaryOperatorHost,
   });
-  primaryOperatorHost.append(modeChoiceCard);
+  const manualContextActions = el("div", {
+    className: "operator-manual-context-actions",
+    id: "operator-manual-context-actions",
+    "aria-label": "Manual control actions",
+  });
+  manualContextActions.append(authOpen, emsTransferOpen);
+  primaryOperatorHost.append(manualContextActions, modeChoiceCard);
   const summaryTools = unified.overview.querySelector("#operator-summary-tools");
   if (closeButton && summaryTools) summaryTools.append(closeButton);
   const advancedStatus = unified.overview.querySelector("#unified-advanced-status");
   if (advancedStatus) manualDetailsContent.prepend(advancedStatus);
-  manualDetailsContent.append(authOpen);
   const manualMessages = el("div", {
     className: "operator-manual-messages", id: "operator-manual-messages",
   });
@@ -2890,8 +2895,8 @@ function renderAuthorization(payload, manual, session) {
       : (auth.error ? `Authorization file invalid: ${auth.error}` :
          "No active authorization."));
   e.authModal.hidden = !state.authDialogOpen;
-  sameText(e.authOpen, session ? "Session & authorization"
-    : auth.granted ? "Authorization active" : "Session & authorization");
+  sameText(e.authOpen, session ? "Manual authorization"
+    : auth.granted ? "Authorization active" : "Authorize manual control");
   e.authOpen.setAttribute("aria-expanded", String(state.authDialogOpen));
   e.authOpen.dataset.state = auth.granted ? "active" : "idle";
   e.authForm.hidden = Boolean((session || auth.granted) &&
@@ -3450,8 +3455,8 @@ function renderStatus(payload, manual, session) {
   if (e.emsTransferOpen) {
     e.emsTransferOpen.disabled = Boolean(!transferAvailability.available);
     e.emsTransferOpen.title = transferAvailability.available
-      ? "Transfer fresh verified manual Passive settings to the EMS shadow " +
-        "reference (no inverter command or restoration change)"
+      ? "Save fresh verified inverter settings into the stored EMS profile " +
+        "(no inverter command, activation or restoration change)"
       : transferAvailability.reason;
   }
 
@@ -7817,7 +7822,7 @@ function renderEmsTransferModal() {
     host.append(el("p", {className: "control-note control-transfer-success"},
       noChange
         ? `Already matches the stored EMS profile — verified; no change needed${readTime ? ` · ${readTime}` : ""} · no inverter command sent · restoration unchanged.`
-        : `Stored EMS profile updated and verified · Previous profile preserved for rollback${readTime ? ` · ${readTime}` : ""} · no inverter command sent · restoration unchanged.`));
+        : `Stored EMS profile updated and verified · Previous profile preserved for rollback${readTime ? ` · ${readTime}` : ""} · no inverter command sent · restoration unchanged · control authority unchanged.`));
     const actions = el("div", {className: "control-button-row"});
     const close = el("button", {type: "button", className: "control-primary",
       id: "control-ems-transfer-done"}, "Done");
@@ -7880,9 +7885,12 @@ function renderEmsTransferModal() {
   }
   host.append(table);
   host.append(el("p", {className: "control-note"},
-    candidate.active_manual_session
-      ? "Manual session active · restoration unchanged · shadow reference only · no inverter command"
-      : "Shadow reference only · no inverter command · restoration unchanged"));
+    "Fresh verified persisted settings only; pending drafts are not copied. " +
+    "Saving does not write inverter registers, activate EMS or change control " +
+    "authority; no inverter command is sent. " +
+    (candidate.active_manual_session
+      ? "Manual session active · restoration unchanged · shadow reference only."
+      : "Restoration unchanged · shadow reference only.")));
   const evidenceDetails = el("details", {className: "control-transfer-evidence",
     id: "control-ems-transfer-evidence"});
   evidenceDetails.append(el("summary", {}, "Evidence details"));
@@ -7920,7 +7928,7 @@ function renderEmsTransferModal() {
   const confirm = el("button", {type: "button", className: "control-primary",
     id: "control-ems-transfer-confirm",
     title: confirmReason},
-    transfer.busy ? "Confirming…" : "Confirm transfer to EMS");
+    transfer.busy ? "Saving…" : "Save to EMS stored profile");
   confirm.disabled = Boolean(
     !preview.ready || transfer.busy || !candidate.digest || identical);
   confirm.addEventListener("click", () => confirmEmsTransfer().catch(console.error));

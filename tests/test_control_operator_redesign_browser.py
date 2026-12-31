@@ -43,20 +43,15 @@ def test_operator_redesign_header_modes_pending_discard_empty_and_confirm_browse
                 assert page.locator("#control-budget-state").inner_text().strip() == "—"
                 assert page.locator("#control-restoration-reserve").inner_text().strip() == "—"
                 assert page.locator("#control-restoration-state").is_visible()
-                assert page.locator("#control-authorize-open").is_visible()
-                assert page.locator("#control-restore-finish").is_visible()
-                assert page.locator("#control-restore-finish").is_disabled()
+                assert page.locator("#control-authorize-open").is_hidden()
+                assert page.locator("#operator-restoration-choice").count() == 0
+                assert page.locator("#control-authority-local").is_visible()
 
-                # Operating modes are all visible on both configured devices;
-                # selecting a mode never transmits and locked devices explain.
-                for mode in (0, 3, 4):
-                    assert page.locator(f"#control-mode-segment-{mode}").is_visible()
-                assert page.locator("#control-schedule-block").is_hidden()
-                assert page.locator("#control-self-use-block").is_visible()
-                assert page.locator("#control-advanced > summary").is_visible()
-                assert not page.locator("#control-advanced").evaluate("e => e.open")
-                assert page.locator("#control-research-details > summary").is_visible()
-                assert not page.locator("#control-research-details").evaluate("e => e.open")
+                # Local mode shows monitoring summary/live data only; Manual
+                # settings and operating-mode editor remain hidden.
+                assert page.locator("#control-mode-choice-card").is_hidden()
+                assert page.locator("#control-settings-card").is_hidden()
+                assert page.locator("#control-apply-changes").is_hidden()
                 assert page.locator("#control-live-strip").is_visible()
                 assert page.locator("#control-live-grid .control-metric").count() == 4
                 labels = page.locator("#control-live-grid .control-metric-label").all()
@@ -64,9 +59,6 @@ def test_operator_redesign_header_modes_pending_discard_empty_and_confirm_browse
                     "Battery active power", "Grid / PCC active power",
                     "Inverter AC active power", "DC input active power"]
                 assert page.locator("#control-response-card").is_visible()
-                assert page.locator("#control-apply-changes").is_visible()
-                assert page.locator("#control-apply-changes").is_disabled()
-                assert page.locator("#control-discard-changes").is_disabled()
 
                 lab = service["lab"].id
                 page.locator("#device-select").select_option(lab)
@@ -74,9 +66,7 @@ def test_operator_redesign_header_modes_pending_discard_empty_and_confirm_browse
                     """() => (document.getElementById('control-status-text')?.textContent
                         || '').includes('Labor synthetic')""",
                     timeout=15000)
-                for mode in (0, 3, 4):
-                    assert page.locator(f"#control-mode-segment-{mode}").is_visible()
-                assert page.locator("#control-apply-changes").is_disabled()
+                assert page.locator("#control-mode-choice-card").is_hidden()
                 page.locator("#device-select").select_option(service["home"].id)
                 page.wait_for_function(
                     """() => (document.getElementById('control-status-text')?.textContent
@@ -85,6 +75,18 @@ def test_operator_redesign_header_modes_pending_discard_empty_and_confirm_browse
                 assert service["fake_client"].writes == []
 
                 _authorize_ui(page)
+                # Manual mode exposes operating modes, settings and Apply/Discard.
+                for mode in (0, 3, 4):
+                    assert page.locator(f"#control-mode-segment-{mode}").is_visible()
+                assert page.locator("#control-schedule-block").is_hidden()
+                assert page.locator("#control-self-use-block").is_visible()
+                assert page.locator("#control-advanced > summary").is_visible()
+                assert not page.locator("#control-advanced").evaluate("e => e.open")
+                assert page.locator("#control-research-details > summary").is_visible()
+                assert not page.locator("#control-research-details").evaluate("e => e.open")
+                assert page.locator("#control-apply-changes").is_visible()
+                assert page.locator("#control-apply-changes").is_disabled()
+                assert page.locator("#control-discard-changes").is_disabled()
                 assert page.locator("#control-budget-state").inner_text().strip() != "—"
                 assert "remaining" in page.locator("#control-session-state").inner_text()
                 assert "Authorized" in page.locator("#control-authorization-state").inner_text()

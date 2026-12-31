@@ -2448,6 +2448,15 @@ class AutonomousExecutionManager:
         self._last_communication_failure_mono = self.clock()
         self._state["last_communication_failure_at"] = now_iso
 
+    def _restoration_obligation_present(self) -> bool:
+        """True when any independent restoration obligation remains active."""
+        return bool(
+            self._state.get("restoration_required") or
+            self._state.get("feed_in_limit_restoration_required") or
+            self._state.get("power_factor_restoration_required") or
+            self._state.get("peak_shaving_restoration_required") or
+            self._state.get("operating_mode_restoration_required"))
+
     def _restoration_obligation_valid(self) -> bool:
         """True only when a validated original snapshot is the active obligation."""
         return bool(
@@ -6594,6 +6603,87 @@ class AutonomousExecutionManager:
                 message="Manual ownership ready; autonomous writes stopped and "
                         "ownership released to Inverter Control",
                 manual_handover_ready=True,
+                physical_transmission=False)
+
+    def release_manual_ownership(self) -> dict[str, Any]:
+        """Release idle manual ownership to clean Local monitoring, no writes."""
+        with self._lock:
+            persistence_blocked = self._persistence_blocked_result()
+            if persistence_blocked is not None:
+                return persistence_blocked
+            if self._unresolved_write:
+                return self._blocked_result(
+                    "recovery_required",
+                    "Cannot release manual ownership while an unresolved "
+                    "physical write requires reconciliation",
+                    ["recovery_required", "unresolved_write"])
+            if self._state.get("restoration_failed"):
+                return self._blocked_result(
+                    "restoration_failed",
+                    "Cannot release manual ownership while restoration "
+                    "failure reconciliation/restoration is outstanding",
+                    ["recovery_required", "restoration_failed"])
+            if self._restoration_obligation_present():
+                return self._blocked_result(
+                    "restoration_obligation_active",
+                    "Cannot release manual ownership to Local while "
+                    "restoration obligations remain; resolve restoration first",
+                    ["restoration_obligation_active"])
+            state = self._state.get("state")
+            if state != STATE_MANUAL_OWNERSHIP:
+                return self._blocked_result(
+                    "not_in_manual_ownership",
+                    f"Manual ownership release requires manual_ownership state; "
+                    f"current state is {state!r}",
+                    [f"state_{state}"])
+            if self._state.get("ownership_held") or \
+                    self._state.get("gateway_ownership"):
+                return self._blocked_result(
+                    "ownership_active",
+                    "Cannot release manual ownership while controller "
+                    "ownership is still held",
+                    ["ownership_active"])
+            ownership_blockers = self._manual_handover_ownership_blockers()
+            if ownership_blockers:
+                conflict = any(
+                    blocker in (
+                        "ownership_conflict",
+                        "gateway_command_ownership_conflict")
+                    for blocker in ownership_blockers)
+                return self._blocked_result(
+                    "ownership_conflict" if conflict else ownership_blockers[0],
+                    "Cannot release manual ownership while an ownership lease "
+                    "remains active or ownership status is unavailable",
+                    ownership_blockers)
+            self._state["state"] = STATE_MONITORING
+            self._state["reason"] = "manual_ownership_released_to_local"
+            self._state["active_profile"] = None
+            self._state["last_preflight_blockers"] = []
+            self._state["ownership_held"] = False
+            self._state["gateway_ownership"] = None
+            if not self._persist():
+                self._state["state"] = STATE_FAULT
+                self._state["reason"] = "state_persistence_failed"
+                self._state["last_preflight_blockers"] = [
+                    "state_persistence_failed"]
+                return self._persistence_blocked_result() or \
+                    self._blocked_result(
+                        "state_persistence_failed",
+                        "Manual ownership release state could not be durably "
+                        "persisted; fail-closed blocking applied",
+                        ["state_persistence_failed"])
+            self._emit("autonomous_manual_ownership_released_to_local", "info", {
+                "state": STATE_MONITORING,
+                "reason": "manual_ownership_released_to_local",
+                "physical_transmission": False,
+                "restoration_obligation_preserved": False,
+                "no_automatic_retry": True,
+            })
+            return self._result(
+                "success",
+                message=(
+                    "Idle manual ownership released to clean Local monitoring; "
+                    "no inverter write was performed"),
                 physical_transmission=False)
 
     @staticmethod
@@ -11266,6 +11356,8 @@ class AutonomousExecutionManager:
             return self.set_operating_mode(payload)
         if action == "restore-operating-mode":
             return self.restore_operating_mode(payload)
+        if action == "release-manual-ownership":
+            return self.release_manual_ownership()
         if action == "stop-restore":
             return self.stop_and_restore(payload)
         if action == "reconcile":
@@ -11601,8 +11693,40 @@ class AutonomousExecutionManager:
             if blockers is not None:
                 payload["blockers"] = list(dict.fromkeys(blockers))
             return payload
-        restoration_failed = bool(self._state.get("restoration_failed"))
         persistence_blocked = bool(self._persist_failed or self._state_corrupt)
+        restoration_failed = bool(self._state.get("restoration_failed"))
+        restoration_obligation_active = bool(
+            self._state.get("restoration_required") or
+            self._state.get("feed_in_limit_restoration_required") or
+            self._state.get("power_factor_restoration_required") or
+            self._state.get("peak_shaving_restoration_required") or
+            self._state.get("operating_mode_restoration_required"))
+        release_ownership_blockers = list(
+            (readiness or {}).get("ownership_blockers") or [])
+        release_manual_reason = None
+        if not configured:
+            release_manual_reason = reason or "execution_disabled"
+        elif persistence_blocked:
+            release_manual_reason = reason or "state_persistence_failed"
+        elif self._unresolved_write:
+            release_manual_reason = "recovery_required"
+        elif restoration_failed:
+            release_manual_reason = "restoration_failed"
+        elif restoration_obligation_active:
+            release_manual_reason = "restoration_obligation_active"
+        elif state != STATE_MANUAL_OWNERSHIP:
+            release_manual_reason = "not_in_manual_ownership"
+        elif self._state.get("ownership_held") or \
+                self._state.get("gateway_ownership"):
+            release_manual_reason = "ownership_active"
+        elif release_ownership_blockers:
+            release_manual_reason = (
+                "ownership_conflict"
+                if any(item in (
+                    "ownership_conflict",
+                    "gateway_command_ownership_conflict")
+                    for item in release_ownership_blockers)
+                else release_ownership_blockers[0])
         start_blocked_states = (
             STATE_ACTIVE, STATE_RECOVERY_REQUIRED, STATE_STARTING,
             STATE_ACTIVATING, STATE_RESTORING, STATE_RECOVERING,
@@ -12105,6 +12229,10 @@ class AutonomousExecutionManager:
                 operating_mode_restore_available,
                 operating_mode_restore_reason,
                 operating_mode_restore_blockers),
+            "release-manual-ownership": action(
+                release_manual_reason is None,
+                release_manual_reason,
+                release_ownership_blockers or None),
             "stop-restore": action(
                 configured and bool(self._original) and
                 (self._state.get("restoration_required") or

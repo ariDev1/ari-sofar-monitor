@@ -143,6 +143,7 @@ class _StatusHandler(BaseHTTPRequestHandler):
             "apply-profile": "apply-profile",
             "transfer-activate": "transfer-activate",
             "pause": "pause", "manual-control": "manual-control",
+            "release-manual-ownership": "release-manual-ownership",
             "apply-feed-in-limit": "apply-feed-in-limit",
             "restore-feed-in-limit": "restore-feed-in-limit",
             "apply-power-factor": "apply-power-factor",
