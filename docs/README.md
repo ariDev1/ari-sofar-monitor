@@ -61,6 +61,7 @@ grant authority. See [interactive physical control](interactive-physical-control
 - [Phase 10 performance and reliability](engineering/phase10-performance-reliability.md) — industrial Viewer performance baseline, shared refresh scheduler, compact conditional control API, memory investigation and synthetic soak evidence.
 - [Application lifecycle management](application-lifecycle.md) — start/stop/restart/status/update, manual vs automatic startup, immutable version-consistent snapshots and safe rollback.
 - [Deployed component revisions](deployment-revisions.md) — verified workstation Viewer, Omarchy gateway/local-acquisition/controller and Toshiba/Labor gateway/local-acquisition identities, fingerprints, process metadata and deployment invariants.
+- [Labor operational baseline 2026-12-31](labor-operational-baseline-20261231.md) — verified Self-use monitoring baseline, annotated baseline tags, preserved rollback configuration outside Git and exact Workstation/Toshi rollback procedure.
 - [Pre-existing 1665 px header overlap](header-overlap-1665.md) — separate known baseline layout issue, unrelated to electrical visualization.
 
 ## Task → authority map
