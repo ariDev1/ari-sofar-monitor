@@ -204,7 +204,12 @@ behavior, storage architecture or inverter control logic and never manipulates
 live WAL/SHM files. Update, restart and rollback retain downgrade refusal,
 migration ownership, restoration/ownership checks and rollback-pointer
 preservation, and verify final schema compatibility only after the Viewer is
-stopped and storage is quiescent.
+stopped and storage is quiescent. The corrected mechanism was verified live on
+2026-12-31 when deploying Viewer revision
+`fd7b82f605dc51fd3604e7e0392028bb6f966235` from the legacy-metadata
+`27649a6` deployment (preserved for rollback), including quiescent schema-v9
+validation, new database identity/schema metadata and fresh telemetry from both
+installations.
 
 Private configuration, credentials/token files, device-specific authorization
 templates (normally under `~/.config/ari-sofar-monitor/`), databases,
