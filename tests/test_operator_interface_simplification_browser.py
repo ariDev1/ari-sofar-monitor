@@ -11,10 +11,13 @@ from pathlib import Path
 import pytest
 
 from test_interactive_control_browser import (
-    _authorize_ui, _open_control_workspace, _select_mode,
-    _start_control_service,
+    _authorize_ui, _open_control_workspace, _refresh_control_evidence_timestamps,
+    _select_mode, _start_control_service,
 )
 from test_phase9c_operator_workflow_browser import _FakeEmsProxy
+from test_unbalanced_support_physical import (
+    _seed_energy_storage_mode, _seed_zero_schedule,
+)
 
 SCREENSHOT_DIR = Path(os.environ.get(
     "OPERATOR_UI_SCREENSHOT_DIR",
@@ -343,6 +346,143 @@ def test_three_mode_selector_all_six_transitions_with_existing_workflows(tmp_pat
                 modal.wait_for(state="hidden", timeout=10000)
                 _wait_mode(page, "local", clean=True)
                 assert proxy.execution.restoration_required is False
+                assert not errors, errors
+            finally:
+                page.close()
+                browser.close()
+    finally:
+        service["stop"]()
+
+
+def test_final_control_refinements_authority_auth_and_fresh_verified_readback(
+        tmp_path):
+    playwright = pytest.importorskip("playwright.sync_api")
+    service = _start_control_service(tmp_path, with_template=True)
+    _seed_energy_storage_mode(service["production"], service["home"].id, 3)
+    _seed_zero_schedule(service["production"], service["home"].id,
+                        gdes=120, blo=40, bup=200)
+    _refresh_control_evidence_timestamps(service["production"],
+                                         service["home"].id)
+    try:
+        with playwright.sync_playwright() as tool:
+            browser = tool.chromium.launch()
+            page = browser.new_page(viewport={"width": 1440, "height": 1024})
+            errors = []
+            page.on("pageerror", lambda error: errors.append(str(error)))
+            page.on("console", lambda message: errors.append(message.text)
+                    if message.type == "error" else None)
+            try:
+                _open_control_workspace(page, service)
+                _wait_mode(page, "local", clean=True)
+
+                # Three equal-width authority choices spanning the full
+                # Control-mode row.
+                geometry = page.evaluate("""() => {
+                  const row = document.getElementById('operator-authority-choice');
+                  const seg = document.getElementById('control-authority-segmented');
+                  const ids = ['control-authority-local',
+                    'ems-manual-control-open', 'control-authority-ems'];
+                  const r = el => el.getBoundingClientRect();
+                  return {
+                    row: r(row).width, seg: r(seg).width,
+                    widths: ids.map(id => r(document.getElementById(id)).width),
+                  };
+                }""")
+                assert max(geometry["widths"]) - min(geometry["widths"]) <= 1.0
+                assert abs(geometry["seg"] - geometry["row"]) <= 2.0
+                assert abs(sum(geometry["widths"]) + 8 - geometry["seg"]) <= 2.0
+
+                # The standalone primary Authorize button is gone; the Manual
+                # selector itself opens the preserved authorization workflow.
+                assert not page.locator("#control-authorize-open").is_visible()
+                page.locator("#ems-manual-control-open").click()
+                _wait_mode(page, "manual")
+                page.locator("#control-auth-modal").wait_for(
+                    state="visible", timeout=5000)
+                page.locator("#control-auth-close").click()
+                page.locator("#control-auth-modal").wait_for(
+                    state="hidden", timeout=5000)
+                assert page.locator("#ems-transfer-to-ems").is_visible()
+                assert page.locator("#ems-transfer-to-ems").inner_text().strip() == (
+                    "Save current settings to EMS")
+                if page.locator("#control-mode-segment-3").get_attribute(
+                        "aria-checked") != "true":
+                    _select_mode(page, "3")
+                page.wait_for_function(
+                    "() => document.getElementById('control-gdes-verified')"
+                    "?.textContent?.trim() === 'Verified 120 W'", timeout=10000)
+                assert page.locator("#control-blo-verified").inner_text().strip() == (
+                    "Verified 40 W")
+                assert page.locator("#control-bup-verified").inner_text().strip() == (
+                    "Verified 200 W")
+                applied = page.locator("#unified-applied").inner_text()
+                assert "Grid target 120 W" in applied
+                assert "Battery minimum 40 W" in applied
+                assert "Max charging power 200 W" in applied
+
+                # Preserve authorization through the integrated Manual selector,
+                # then verify a desired draft never replaces verified readback.
+                page.locator("#ems-manual-control-open").click()
+                page.locator("#control-auth-modal").wait_for(
+                    state="visible", timeout=5000)
+                _authorize_ui(page)
+                page.wait_for_function(
+                    "() => document.getElementById('control-status-badge')"
+                    "?.textContent?.trim() === 'Session active'", timeout=20000)
+                page.locator("#control-gdes-number").fill("180")
+                page.locator("#control-gdes-number").dispatch_event("input")
+                page.wait_for_function(
+                    "() => /120 W.*180 W/.test(document.getElementById("
+                    "'control-pending-summary')?.textContent || '')",
+                    timeout=5000)
+                assert page.locator("#control-gdes-verified").inner_text().strip() == (
+                    "Verified 120 W")
+
+                # Stale readback evidence is not treated as verified and the
+                # desired/proposed value is never substituted for it.
+                def stale_control(route):
+                    if route.request.method != "GET":
+                        route.continue_()
+                        return
+                    response = route.fetch()
+                    payload = response.json()
+                    payload["session"] = None
+                    payload["session_active"] = False
+                    manual = payload.setdefault("manual_research", {})
+                    manual["session_active"] = False
+                    schedule_control = manual.setdefault("schedule_control", {})
+                    schedule_control["current_verified"] = {
+                        "gdes_w": None, "blo_w": None, "bup_w": None}
+                    manual.setdefault("bup_control", {})[
+                        "current_verified_bup_w"] = None
+                    for parameter in payload.get("parameters") or []:
+                        if parameter.get("key") in ("gdes_w", "blo_w", "bup_w"):
+                            parameter["actual_observed_at"] = (
+                                "2000-01-01T00:00:00+00:00")
+                            readback = parameter.get("latest_verified_readback")
+                            if isinstance(readback, dict):
+                                readback["observed_at"] = (
+                                    "2000-01-01T00:00:00+00:00")
+                            parameter["proposed_value"] = 999
+                    route.fulfill(response=response, json=payload)
+
+                import re
+                page.route(
+                    re.compile(r".*/api/v1/ems/devices/inverter_home/control"
+                               r"(\?.*)?$"),
+                    stale_control)
+                page.evaluate("""id => window.dispatchEvent(new CustomEvent(
+                    'ari:measurement-cycle', {detail: {device_id: id}}))""",
+                    service["home"].id)
+                page.wait_for_function(
+                    "() => document.getElementById('control-gdes-verified')"
+                    "?.textContent?.trim() === 'Verified —'", timeout=10000)
+                assert page.locator("#control-blo-verified").inner_text().strip() == (
+                    "Verified —")
+                assert page.locator("#control-bup-verified").inner_text().strip() == (
+                    "Verified —")
+                assert "999 W" not in page.locator(
+                    "#control-gdes-verified").inner_text()
                 assert not errors, errors
             finally:
                 page.close()

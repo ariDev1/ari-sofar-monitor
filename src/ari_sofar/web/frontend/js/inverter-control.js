@@ -18,6 +18,7 @@ import {
   mountUnifiedControl, refreshUnifiedControl, setUnifiedControlActive,
   setUnifiedControlDevice, pauseUnifiedControl, setUnifiedRefreshTrigger,
   updateUnifiedManualState, emsManualTransferAvailability,
+  authoritativeScheduleReadback,
 } from "./ems-controller.js";
 import {ELECTRICAL_CLASSES, electricalPresentation, applyElectricalValue}
   from "./color-semantics.js";
@@ -855,24 +856,16 @@ function scheduleProposalBounds(payload, manual, key) {
   return {gdes_w: [-500, 400], blo_w: [-200, 400], bup_w: [0, 400]}[key];
 }
 
-function scheduleVerifiedValues(manual, session) {
-  const fromSession = session?.current_verified_values;
-  const fromControl = manual?.schedule_control?.current_verified;
-  const values = {};
-  for (const {key} of SCHEDULE_FIELDS) {
-    let value = fromSession?.[key];
-    if (value === null || value === undefined) value = fromControl?.[key];
-    if (key === "bup_w" && (value === null || value === undefined)) {
-      value = manual?.bup_control?.current_verified_bup_w;
-    }
-    values[key] = value === null || value === undefined || !Number.isFinite(Number(value))
-      ? null : Number(value);
-  }
-  return values;
+function scheduleVerifiedValues(payload, manual, session) {
+  return authoritativeScheduleReadback(payload, manual, session).values;
+}
+
+function scheduleVerifiedReadback(payload, manual, session) {
+  return authoritativeScheduleReadback(payload, manual, session);
 }
 
 function scheduleControlValues(payload, manual, session, {clamp = false} = {}) {
-  const verified = scheduleVerifiedValues(manual, session);
+  const verified = scheduleVerifiedValues(payload, manual, session);
   const values = {};
   for (const {key} of SCHEDULE_FIELDS) {
     const parameter = parameterByKey(payload, key);
@@ -1016,7 +1009,7 @@ function scheduleApplyReason(payload, manual, session, values,
   }
   const evaluation = manual?.grid_import_criteria?.evaluation || {};
   if (policyIsStrict(payload, manual, session) && evaluation.breach) {
-    const current = scheduleVerifiedValues(manual, session);
+    const current = scheduleVerifiedValues(payload, manual, session);
     const increased = SCHEDULE_FIELDS.filter(spec =>
       current[spec.key] !== null && values[spec.key] > current[spec.key]);
     if (increased.length) {
@@ -1205,7 +1198,8 @@ function mountSkeleton() {
   const verifiedMode = el("span", {className: "control-verified-mode", id: "control-verified-mode"}, "Mode —");
   const statusActions = el("div", {className: "control-operator-actions"});
   const authOpen = el("button", {type: "button", className: "control-auth-open",
-    id: "control-authorize-open", "aria-expanded": "false"}, "Authorize manual control");
+    id: "control-authorize-open", "aria-expanded": "false",
+    hidden: "hidden"}, "Authorize manual control");
   const emsTransferOpen = el("button", {type: "button", className: "control-auth-open",
     id: "ems-transfer-to-ems",
     title: "Save fresh verified inverter settings into the stored EMS profile (no inverter write, no EMS activation, no authority change; pending drafts are not copied)"},
@@ -2029,7 +2023,8 @@ function mountSkeleton() {
   });
   // Session/auth, latest command and operator technical text are diagnostic detail.
   manualDetailsContent.append(statusBand);
-  operatorDiagnosticsBody.append(controllerDetailsContent, manualDetailsContent);
+  operatorDiagnosticsBody.append(controllerDetailsContent, manualDetailsContent,
+    authOpen);
   operatorDiagnostics.append(operatorDiagnosticsSummary, operatorDiagnosticsBody);
   const primaryOperatorHost = el("div", {
     className: "operator-primary-controls", id: "unified-primary-controls",
@@ -2043,7 +2038,7 @@ function mountSkeleton() {
     id: "operator-manual-context-actions",
     "aria-label": "Manual control actions",
   });
-  manualContextActions.append(authOpen, emsTransferOpen);
+  manualContextActions.append(emsTransferOpen);
   primaryOperatorHost.append(manualContextActions, modeChoiceCard);
   const summaryTools = unified.overview.querySelector("#operator-summary-tools");
   if (closeButton && summaryTools) summaryTools.append(closeButton);
@@ -4032,7 +4027,7 @@ function computePendingPlan(payload, manual, session) {
   // Passive schedule values (six-word 0x1187/6) and optional extended block.
   // Only explicit drafts form pending changes; an untouched editor must leave
   // Apply disabled even before a verified readback exists.
-  const scheduleVerified = scheduleVerifiedValues(manual, session);
+  const scheduleVerified = scheduleVerifiedValues(payload, manual, session);
   const scheduleValuesRaw = scheduleControlValues(payload, manual, session);
   const scheduleHasDraft = SCHEDULE_FIELDS.some(spec => {
     const draft = state.scheduleDrafts[spec.key];
@@ -4941,7 +4936,8 @@ function renderSettings(payload, manual, session) {
   if (e.gridBlock) e.gridBlock.dataset.passive = String(passiveSelected);
   const displayValues = scheduleControlValues(payload, manual, session, {clamp: true});
   const rawValues = scheduleControlValues(payload, manual, session);
-  const verifiedValues = scheduleVerifiedValues(manual, session);
+  const scheduleReadback = scheduleVerifiedReadback(payload, manual, session);
+  const verifiedValues = scheduleReadback.values;
   for (const spec of SCHEDULE_FIELDS) {
     const row = e.scheduleRows[spec.key];
     const [min, max] = scheduleProposalBounds(payload, manual, spec.key);
@@ -4986,6 +4982,13 @@ function renderSettings(payload, manual, session) {
       (validNumeric ? `${numericValue} W` : "—")}`);
     sameText(row.verified,
       `Verified ${verifiedValue === null || verifiedValue === undefined ? "—" : `${verifiedValue} W`}`);
+    const verifiedEvidence = scheduleReadback.evidence?.[spec.key];
+    row.verified.title = verifiedEvidence
+      ? `Fresh FC03 readback · ${formatTimestamp(verifiedEvidence.observed_at)} · ` +
+        `${verifiedEvidence.source} · raw [${verifiedEvidence.raw_words.join(", ")}]`
+      : (verifiedValue === null || verifiedValue === undefined
+        ? "No fresh verified readback available; desired values are not substituted."
+        : "Session-verified readback");
     row.row.dataset.proposed = hasDraft && draft === "" ? "" : String(rawValue);
     row.row.dataset.verified = verifiedValue === null ? "" : String(verifiedValue);
   }
@@ -7503,7 +7506,7 @@ async function applyBup() {
     render();
     return;
   }
-  const current = scheduleVerifiedValues(manual, session);
+  const current = scheduleVerifiedValues(payload, manual, session);
   const label = scheduleChangeLabel(values, current);
   await runPhysicalSequence({
     gdes_w: values.gdes_w,

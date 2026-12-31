@@ -1705,3 +1705,115 @@
   }
   .inverter-control-panel .control-schedule-head { grid-template-areas: none; }
 }
+
+/* Final focused Control-panel refinements (localized to Control interface). */
+.inverter-control-panel .operator-primary-actions {
+  width: 100%;
+  min-width: 0;
+}
+.inverter-control-panel .operator-primary-actions .operator-buttons {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-items: stretch;
+  gap: 4px;
+  width: 100%;
+  min-width: 0;
+}
+.inverter-control-panel .operator-authority-choice {
+  width: 100%;
+  min-width: 0;
+}
+.inverter-control-panel .operator-authority-choice > .operator-choice-title,
+.inverter-control-panel .operator-restoration-choice > .operator-choice-title {
+  display: none;
+}
+.inverter-control-panel .control-authority-segmented {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  width: 100%;
+  gap: 4px;
+}
+.inverter-control-panel .control-authority-option {
+  width: 100%;
+  min-width: 0;
+}
+.inverter-control-panel .operator-manual-context-actions {
+  display: none;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  min-width: 0;
+}
+.control-workspace[data-control-mode="manual"] .inverter-control-panel .operator-manual-context-actions,
+.inverter-control-panel .control-workspace[data-control-mode="manual"] .operator-manual-context-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 5px;
+}
+.inverter-control-panel #ems-transfer-to-ems {
+  min-height: 24px;
+  padding: 3px 10px;
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font: 700 .54rem/1.2 var(--mono);
+}
+.inverter-control-panel #ems-transfer-to-ems:hover:not(:disabled) {
+  border-color: var(--text);
+}
+.inverter-control-panel .operator-details-body > #control-authorize-open {
+  justify-self: start;
+  margin-top: 3px;
+}
+
+/* Restoration: compact aligned destination + action, no reserved empty rows. */
+.inverter-control-panel .operator-restoration-choice {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 3px 8px;
+  width: 100%;
+  padding: 4px 6px;
+}
+.inverter-control-panel .operator-restoration-destination {
+  flex: 1 1 320px;
+  min-width: 0;
+  margin: 0;
+}
+.inverter-control-panel .operator-restoration-choice .control-restoration-action {
+  flex: 0 0 auto;
+  justify-self: auto;
+}
+.inverter-control-panel .operator-restoration-choice #control-restoration-scope,
+.inverter-control-panel .operator-restoration-choice .operator-restoration-reason {
+  flex: 1 1 100%;
+  min-width: 0;
+}
+@media (max-width: 640px) {
+  .inverter-control-panel .control-authority-segmented {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .inverter-control-panel .operator-restoration-choice .control-restoration-action {
+    flex: 1 1 auto;
+  }
+}
+
+/* Remove repeated descriptions; keep required warnings and states visible. */
+.inverter-control-panel #unified-operation { display: none; }
+.inverter-control-panel #control-mode-description { display: none; }
+.inverter-control-panel #control-self-use-description { display: none; }
+.inverter-control-panel #control-battery-description { display: none; }
+
+/* Verified readback values use aligned tabular figures and compact evidence. */
+.inverter-control-panel .control-passive-block .control-schedule-verified {
+  display: block;
+  width: 100%;
+  text-align: right;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.inverter-control-panel .control-passive-block .control-schedule-head span:nth-child(2) {
+  text-align: right;
+}

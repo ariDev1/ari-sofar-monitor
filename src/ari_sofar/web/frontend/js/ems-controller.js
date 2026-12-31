@@ -106,6 +106,95 @@ function modeLabel(value, label) {
   return label ? `${value} · ${label}` : String(value);
 }
 
+const SCHEDULE_READBACK_FIELDS = [
+  "gdes_w", "blo_w", "bup_w", "timeout_s", "timeout_action",
+];
+const SCHEDULE_READBACK_MAX_AGE_S = 60.0;
+const READBACK_REJECT_SOURCE_TOKENS = [
+  "proposal", "preview", "review", "simulated", "plan",
+];
+
+function parseReadbackTimestamp(value) {
+  if (typeof value !== "string" || !value.trim()) return null;
+  const parsed = Date.parse(value);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+function decodeSignedI32Words(words) {
+  if (!Array.isArray(words) || words.length !== 2) return null;
+  if (words.some(word => !Number.isInteger(word) || word < 0 || word > 0xFFFF))
+    return null;
+  const unsigned = ((words[0] << 16) | words[1]) >>> 0;
+  return unsigned >= 0x80000000 ? unsigned - 0x100000000 : unsigned;
+}
+
+function finiteInteger(value) {
+  return Number.isInteger(value) && !Number.isNaN(value) ? value : null;
+}
+
+/* Authoritative fresh FC03 readback for Passive parameters.
+   The backend exposes session-only current_verified separately from the
+   actual raw-word-verified readback in parameters[]. Prefer fresh raw-word
+   evidence, then session-verified values; never use desired/proposed values. */
+export function authoritativeScheduleReadback(payload, manual, session) {
+  const values = {};
+  const evidence = {};
+  for (const key of SCHEDULE_READBACK_FIELDS) values[key] = null;
+  const parameters = Array.isArray(payload?.parameters) ? payload.parameters : [];
+  const referenceMs = parseReadbackTimestamp(manual?.live?.timestamp) ??
+    parseReadbackTimestamp(payload?.live?.timestamp) ?? Date.now();
+  for (const key of SCHEDULE_READBACK_FIELDS) {
+    const parameter = parameters.find(item => item?.key === key);
+    if (!parameter) continue;
+    const readback = parameter.latest_verified_readback;
+    const readbackValue = readback && typeof readback === "object"
+      ? finiteInteger(readback.value) : null;
+    const actualValue = finiteInteger(parameter.actual_physical_value);
+    if (readbackValue === null && actualValue === null) continue;
+    if (readbackValue !== null && actualValue !== null &&
+        readbackValue !== actualValue) continue;
+    const value = readbackValue ?? actualValue;
+    if (value === null) continue;
+    const rawWords = Array.isArray(readback?.raw_words)
+      ? readback.raw_words : parameter.actual_raw_words;
+    const width = key === "timeout_s" || key === "timeout_action" ? 1 : 2;
+    if (!Array.isArray(rawWords) || rawWords.length !== width) continue;
+    if (width === 1) {
+      if (!Number.isInteger(rawWords[0]) ||
+          rawWords[0] < 0 || rawWords[0] > 0xFFFF ||
+          rawWords[0] !== value) continue;
+    } else if (decodeSignedI32Words(rawWords) !== value) {
+      continue;
+    }
+    const source = String(
+      readback?.source ?? parameter.actual_source ?? "").toLowerCase();
+    if (!source || READBACK_REJECT_SOURCE_TOKENS.some(
+        token => source.includes(token))) continue;
+    const observedAt = readback?.observed_at ?? parameter.actual_observed_at;
+    const observedMs = parseReadbackTimestamp(observedAt);
+    if (observedMs === null) continue;
+    const ageS = (referenceMs - observedMs) / 1000;
+    if (!Number.isFinite(ageS) || ageS < -1 ||
+        ageS > SCHEDULE_READBACK_MAX_AGE_S) continue;
+    values[key] = value;
+    evidence[key] = {
+      value, observed_at: observedAt, source: String(source),
+      raw_words: [...rawWords], age_s: Math.max(0, Math.round(ageS * 10) / 10),
+    };
+  }
+  const sessionValues = session?.current_verified_values || {};
+  const controlValues = manual?.schedule_control?.current_verified || {};
+  for (const key of SCHEDULE_READBACK_FIELDS) {
+    if (values[key] !== null) continue;
+    let fallback = finiteInteger(sessionValues?.[key]);
+    if (fallback === null) fallback = finiteInteger(controlValues?.[key]);
+    if (key === "bup_w" && fallback === null)
+      fallback = finiteInteger(manual?.bup_control?.current_verified_bup_w);
+    values[key] = fallback;
+  }
+  return {values, evidence};
+}
+
 function executionStateInfo(controller) {
   const execution = controller?.execution || {};
   const currentStatus = execution.current_status || {};
@@ -1131,6 +1220,8 @@ function appliedProfileForOverview(controller) {
   const manual = payload?.manual_research || {};
   const sessionValues = payload?.session?.current_verified_values || {};
   const schedule = manual.schedule_control?.current_verified || {};
+  const fresh = authoritativeScheduleReadback(
+    payload, manual, payload?.session || null).values;
   const value = (...candidates) => {
     for (const item of candidates) {
       if (item !== null && item !== undefined && item !== "") return item;
@@ -1141,14 +1232,18 @@ function appliedProfileForOverview(controller) {
   const external = externalRegulationActive(controller);
   const profileValue = key => external
     ? value(active[key], actual[key], lastValue(controller, key),
-        schedule[key], sessionValues[key])
-    : value(actual[key], active[key], lastValue(controller, key),
-        schedule[key], sessionValues[key]);
+        fresh?.[key], schedule[key], sessionValues[key])
+    : value(actual[key], active[key], fresh?.[key],
+        lastValue(controller, key), schedule[key], sessionValues[key]);
   return {
     mode,
     gdes_w: profileValue("gdes_w"),
     blo_w: profileValue("blo_w"),
     bup_w: profileValue("bup_w"),
+    timeout_s: value(controller?.configuration?.actual?.timeout_s,
+      fresh?.timeout_s),
+    timeout_action: value(controller?.configuration?.actual?.timeout_action,
+      fresh?.timeout_action),
     manualMode: manualState.verifiedModeNumber,
   };
 }
@@ -1468,8 +1563,8 @@ function overviewApplied(controller) {
   const execution = controller?.execution || {};
   const profile = appliedProfileForOverview(controller);
   if (profile.mode !== null && profile.mode !== undefined) {
-    const timeout = controller?.configuration?.actual?.timeout_s ?? "—";
-    const action = controller?.configuration?.actual?.timeout_action ?? "—";
+    const timeout = profile.timeout_s ?? "—";
+    const action = profile.timeout_action ?? "—";
     return {
       label: profilePlainSummary(profile),
       detail: `Verified readback${execution.regulation_confirmed
@@ -2991,7 +3086,6 @@ function renderPrimaryOperatorControls({controller, configured, staleControls}) 
 
   const manualTransition = (() => {
     if (selected === "manual") {
-      if (manualSessionActive) return {available: true, reason: "", action: "none"};
       if (busyReason) return {available: false, reason: busyReason, action: "blocked"};
       return {available: true, reason: "", action: "open_auth"};
     }
@@ -3054,10 +3148,10 @@ function renderPrimaryOperatorControls({controller, configured, staleControls}) 
         : localTransition.action === "release_manual" ? "Release idle manual ownership"
           : "Inverter/LCD control";
   const manualDetail = selected === "manual"
-    ? (manualSessionActive ? "Authorized Viewer control · session active"
-      : authGranted ? "Authorization prepared · not active session"
-        : "Authorize a manual Viewer session")
-    : "Authorized Viewer control";
+    ? (manualSessionActive ? "Session active · Viewer manual control"
+      : authGranted ? "Authorization active · open to start session"
+        : "Authorize manual control")
+    : "Authorize manual control";
   const emsDetail = selected === "ems"
     ? (ems.activeRegulation && execution.regulation_confirmed === true
       ? "Autonomous EMS regulation active"
