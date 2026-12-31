@@ -43,7 +43,8 @@ def test_operator_primary_summary_mode_destination_and_advanced_browser(tmp_path
                 overview_text = page.locator(
                     "#control-unified-overview").inner_text().lower()
                 for label in ("operating now", "selected mode", "regulated by",
-                              "current applied settings"):
+                              "verified current settings", "stored ems target",
+                              "pending settings"):
                     assert label in overview_text
                 assert page.locator("#unified-mode").inner_text().strip() == (
                     "Self-use (0)")
@@ -54,11 +55,33 @@ def test_operator_primary_summary_mode_destination_and_advanced_browser(tmp_path
                 assert "Inverter itself" in page.locator(
                     "#unified-ownership").inner_text()
                 assert "Self-use" in page.locator("#unified-applied").inner_text()
+                assert page.locator("#unified-stored-target").inner_text().strip() == (
+                    "Not configured")
+                assert page.locator("#unified-pending").inner_text().strip() == "None"
+                assert page.locator("#control-mode-choice-card").is_visible()
                 assert page.locator("#control-mode-segment-0").inner_text()
                 assert "Inverter manages" in page.locator(
                     "#control-mode-segment-0").inner_text()
                 assert "External schedule" in page.locator(
                     "#control-mode-segment-3").inner_text()
+
+                # Two independent operator choices are visible in the primary
+                # interface: Control authority and operating mode.
+                authority = page.locator("#control-authority-segmented")
+                assert authority.is_visible()
+                assert "Automatic EMS" in authority.inner_text()
+                assert "Manual control" in authority.inner_text()
+                assert page.locator("#ems-manual-control-open").inner_text().strip().startswith(
+                    "Manual control")
+                assert page.locator("#control-restore-finish").is_visible()
+                assert page.locator("#control-restore-finish").is_disabled()
+                assert "Destination:" in page.locator(
+                    "#control-restoration-destination").inner_text()
+                assert page.locator("#operator-primary-actions-heading").count() == 0
+                assert page.locator("#operator-actions-heading").count() == 0
+                assert page.locator("#operator-unavailable-actions button").count() == 0
+                assert page.locator(
+                    "#operator-primary-actions #control-authorize-open").count() == 0
 
                 # Ownership/restoration/auth/technical details are in the
                 # collapsed advanced section; critical warning location remains
@@ -73,9 +96,7 @@ def test_operator_primary_summary_mode_destination_and_advanced_browser(tmp_path
                 assert page.locator("#unified-ownership-detail").count() == 1
                 assert page.locator("#unified-restoration").count() == 1
                 assert page.locator(
-                    "#operator-primary-actions-heading").is_visible()
-                assert "available operator actions" in page.locator(
-                    "#operator-primary-actions-heading").inner_text().lower()
+                    "#operator-primary-actions #ems-transfer-activate").count() == 0
 
                 _authorize_ui(page)
                 _select_mode(page, "3")
@@ -181,16 +202,88 @@ def test_external_ems_summary_stays_compact_and_manual_controls_wait(tmp_path):
                 assert "Grid target 0 W" in applied
                 assert "Battery minimum 100 W" in applied
                 assert "Max charging power 400 W" in applied
+                stored = page.locator("#unified-stored-target").inner_text()
+                assert "Mode 3 (Passive)" in stored
+                assert "Battery minimum 100 W" in stored
+                assert page.locator("#unified-pending").inner_text().strip() == "None"
                 assert page.locator("#control-settings-card").is_hidden()
                 assert page.locator("#control-change-bar").is_hidden()
-                assert page.locator("#operator-actions-heading").is_visible()
-                assert "Take manual control" in page.locator(
-                    "#ems-manual-control-open").inner_text()
+                assert page.locator("#control-mode-choice-card").is_visible()
+                authority = page.locator("#control-authority-segmented")
+                assert authority.is_visible()
+                assert "Automatic EMS" in authority.inner_text()
+                assert "Active EMS regulation" in authority.inner_text()
+                manual_choice = page.locator("#ems-manual-control-open")
+                assert manual_choice.is_visible() and manual_choice.is_enabled()
+                assert manual_choice.inner_text().strip().startswith("Manual control")
+                stop_restore = page.locator("#ems-stop-restore")
+                assert stop_restore.is_visible() and stop_restore.is_enabled()
+                assert "Max charging power 0 W" in stop_restore.inner_text()
+                assert "timeout 0 s / action 0" in stop_restore.inner_text()
+                assert page.locator("#operator-unavailable-actions button").count() == 0
+                assert page.locator("#operator-actions-heading").count() == 0
+                assert page.locator("#operator-primary-actions-heading").count() == 0
                 assert not page.locator(
                     "#control-details-diagnostics").evaluate("node => node.open")
                 assert "ownership" in page.locator(
                     "#control-details-diagnostics > summary").inner_text().lower()
                 _screenshot(page, "control-panel-external-ems.png")
+                assert not errors, errors
+            finally:
+                page.close()
+                browser.close()
+    finally:
+        service["stop"]()
+
+def test_manual_authority_integrates_authorization_and_single_restoration_context(tmp_path):
+    playwright = pytest.importorskip("playwright.sync_api")
+    service = _start_control_service(tmp_path, with_template=True)
+    service["runtime"].ems_controller_proxy = _FakeEmsProxy()
+    try:
+        with playwright.sync_playwright() as tool:
+            browser = tool.chromium.launch()
+            page = browser.new_page(viewport={"width": 1440, "height": 1024})
+            errors = []
+            page.on("pageerror", lambda error: errors.append(str(error)))
+            page.on("console", lambda message: errors.append(message.text)
+                    if message.type == "error" else None)
+            try:
+                _open_control_workspace(page, service)
+                page.wait_for_function(
+                    "() => document.getElementById('unified-ownership')"
+                    "?.dataset.ownership === 'automatic'", timeout=15000)
+                manual_choice = page.locator("#ems-manual-control-open")
+                assert manual_choice.inner_text().strip().startswith("Manual control")
+                manual_choice.click()
+                page.wait_for_function(
+                    "() => document.getElementById('unified-ownership')"
+                    "?.dataset.ownership === 'manual'", timeout=15000)
+                # Selecting Manual control integrates the existing ownership
+                # transfer and opens the existing authorization workflow.
+                page.locator("#control-auth-modal").wait_for(
+                    state="visible", timeout=5000)
+                ownership = page.locator("#unified-ownership").inner_text()
+                assert "Manual control" in ownership
+                assert "not active EMS regulation" in ownership
+                assert "Active regulation" not in page.locator(
+                    "#unified-operation").inner_text()
+                assert "Manual ownership is active; this is not automatic EMS regulation." in (
+                    page.locator("#control-authority-note").inner_text())
+                _authorize_ui(page)
+                page.wait_for_function(
+                    "() => document.getElementById('control-status-badge')"
+                    "?.textContent?.trim() === 'Session active'", timeout=20000)
+                restore = page.locator("#control-restore-finish")
+                assert restore.is_visible() and restore.is_enabled()
+                assert page.locator("#ems-stop-restore").count() == 0
+                destination = page.locator(
+                    "#control-restoration-destination").inner_text()
+                assert "Destination:" in destination
+                assert "Captured original" in destination or "Self-use" in destination
+                automatic = page.locator("#control-ems-return")
+                assert automatic.is_visible() and automatic.is_disabled()
+                assert "Restore & finish" in (automatic.get_attribute("title") or "")
+                assert page.locator("#operator-unavailable-actions button").count() == 0
                 assert not errors, errors
             finally:
                 page.close()

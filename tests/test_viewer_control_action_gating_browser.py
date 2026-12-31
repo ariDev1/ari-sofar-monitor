@@ -7,7 +7,9 @@ from __future__ import annotations
 
 import pytest
 
-from test_interactive_control_browser import _start_control_service
+from test_interactive_control_browser import (
+    _open_control_details, _start_control_service,
+)
 from test_phase9c_operator_workflow_browser import _FakeEmsProxy
 
 
@@ -103,10 +105,12 @@ def test_labor_active_regulation_gates_return_and_unavailable_stop_restore(
                 start = page.locator("#ems-start-ems")
                 assert start.is_disabled()
                 assert "already active" in (start.get_attribute("title") or "")
-                # Applicable active-regulation controls remain enabled.
+                # Applicable active-regulation controls remain enabled; the
+                # non-primary Pause action stays available in advanced details.
                 takeover = page.locator("#ems-manual-control-open")
-                pause = page.locator("#ems-pause-ems")
                 assert takeover.is_visible() and takeover.is_enabled()
+                _open_control_details(page)
+                pause = page.locator("#ems-pause-ems")
                 assert pause.is_visible() and pause.is_enabled()
 
                 # With no actionable restoration obligation, Stop & Restore is
@@ -222,8 +226,9 @@ def test_labor_manual_ownership_and_active_session_gate_actions(tmp_path):
                 assert page.locator(
                     "#control-restore-finish").is_disabled()
 
-                # Active manual session: Return and EMS Stop & Restore are
-                # disabled with reasons; manual Restore & finish is available.
+                # Active manual session: Return is disabled with a reason and
+                # the single context-sensitive restoration action is the manual
+                # Restore & finish action with its destination.
                 session_mode["active"] = True
                 _open_lab_workspace(page, service)
                 page.wait_for_function(
@@ -236,16 +241,12 @@ def test_labor_manual_ownership_and_active_session_gate_actions(tmp_path):
                 assert return_button.is_disabled()
                 assert "Restore & finish" in (
                     return_button.get_attribute("title") or "")
-                stop_restore = page.locator("#ems-stop-restore")
-                assert stop_restore.is_visible()
-                assert stop_restore.is_disabled()
-                assert "Manual session active" in (
-                    stop_restore.get_attribute("title") or "")
-                assert "Restore & finish" in (
-                    stop_restore.get_attribute("title") or "")
+                assert page.locator("#ems-stop-restore").count() == 0
                 restore_finish = page.locator("#control-restore-finish")
                 assert restore_finish.is_visible()
                 assert restore_finish.is_enabled()
+                assert "Destination:" in page.locator(
+                    "#control-restoration-destination").inner_text()
                 assert not errors, errors
             finally:
                 try:

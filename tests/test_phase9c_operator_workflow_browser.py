@@ -642,7 +642,7 @@ def test_inverter_control_explicit_ems_takeover_and_return_workflow(
                     "#unified-ownership").inner_text()
                 takeover = page.locator("#ems-manual-control-open")
                 assert takeover.is_visible() and takeover.is_enabled()
-                assert takeover.inner_text().strip() == "Take manual control"
+                assert takeover.inner_text().strip().startswith("Manual control")
                 assert page.locator("#control-ems-return").count() == 0
                 if not page.locator("#control-authorize-open").is_visible():
                     _open_control_details(page)
@@ -661,7 +661,8 @@ def test_inverter_control_explicit_ems_takeover_and_return_workflow(
                     "?.dataset.ownership === 'manual'", timeout=15000)
                 assert fake_proxy.execution.state == "manual_ownership"
                 assert fake_proxy.execution.calls[0][0] == "manual-control"
-                assert page.locator("#ems-manual-control-open").is_hidden()
+                assert takeover.is_visible()
+                assert takeover.get_attribute("aria-checked") == "true"
                 return_button = page.locator("#control-ems-return")
                 assert return_button.is_visible() and return_button.is_enabled()
 

@@ -1207,12 +1207,9 @@ function mountSkeleton() {
   const authOpen = el("button", {type: "button", className: "control-auth-open",
     id: "control-authorize-open", "aria-expanded": "false"}, "Session & authorization");
   const emsTransferOpen = el("button", {type: "button", className: "control-auth-open",
-    id: "control-ems-transfer-open",
+    id: "ems-transfer-to-ems",
     title: "Transfer fresh verified manual Passive settings to the EMS shadow reference (no inverter command or restoration change)"},
     "Transfer to EMS");
-  const restoreFinish = el("button", {type: "button", className: "control-restore-button control-restore-compact",
-    id: "control-restore-finish"}, "Restore & finish");
-  restoreFinish.hidden = true;
   const operatorDetails = el("details", {className: "control-operator-details",
     id: "control-operator-details"});
   const operatorDetailsSummary = el("summary", {}, "Details");
@@ -1498,6 +1495,11 @@ function mountSkeleton() {
   modeRow.append(modeSegmented, modeSelect, modeApply);
   const scheduleHint = el("span", {className: "control-inline-hint", id: "control-schedule-hint", hidden: true}, "");
   const modeNote = el("p", {className: "control-note control-note-compact", id: "control-mode-availability", hidden: true}, "");
+  const modeChoiceCard = el("section", {
+    className: "control-card control-mode-choice-card", id: "control-mode-choice-card",
+    title: "Operating mode: overall energy management strategy · register 0x1110/1",
+  });
+  modeChoiceCard.append(modeHeading, modeRow, modeVerified, modeDescription, modeNote);
   const selfUseBlock = el("section", {className: "control-mode-settings control-self-use-block",
     id: "control-self-use-block", hidden: true});
   selfUseBlock.append(
@@ -1579,8 +1581,7 @@ function mountSkeleton() {
   peakTechnical.append(el("summary", {}, "Technical details"), peakTechnicalBody);
   peakShavingBlock.append(peakHeading, peakTable, peakWarning, peakValidation,
     peakActions, peakTechnical);
-  settingsCard.append(modeHeading, modeRow, modeVerified, modeDescription, modeNote,
-    selfUseBlock, peakShavingBlock);
+  settingsCard.append(selfUseBlock, peakShavingBlock);
 
   // Grid (PCC) — Gdes Passive target and feed-in limitation share the grid
   // connection point, but remain separate commands and authorization scopes.
@@ -2030,19 +2031,23 @@ function mountSkeleton() {
   manualDetailsContent.append(statusBand);
   operatorDiagnosticsBody.append(controllerDetailsContent, manualDetailsContent);
   operatorDiagnostics.append(operatorDiagnosticsSummary, operatorDiagnosticsBody);
-  const unified = mountUnifiedControl({detailsHost: controllerDetailsContent});
+  const primaryOperatorHost = el("div", {
+    className: "operator-primary-controls", id: "unified-primary-controls",
+  });
+  const unified = mountUnifiedControl({
+    detailsHost: controllerDetailsContent,
+    primaryHost: primaryOperatorHost,
+  });
+  primaryOperatorHost.append(modeChoiceCard);
   const summaryTools = unified.overview.querySelector("#operator-summary-tools");
-  if (summaryTools) summaryTools.append(authOpen, restoreFinish);
   if (closeButton && summaryTools) summaryTools.append(closeButton);
   const advancedStatus = unified.overview.querySelector("#unified-advanced-status");
   if (advancedStatus) manualDetailsContent.prepend(advancedStatus);
+  manualDetailsContent.append(authOpen);
   const manualMessages = el("div", {
     className: "operator-manual-messages", id: "operator-manual-messages",
   });
   manualMessages.append(criticalAlerts, warningBanner, message, gridBreach);
-  const primaryActionsHeading = el("div", {
-    className: "operator-actions-heading", id: "operator-primary-actions-heading",
-  }, "Available operator actions");
   for (const node of [
     operatorDetails, authAdvanced, authTechnical, peakTechnical,
     remoteTechnicalDetails, commissioning, criteriaDetails, criteriaConfig,
@@ -2059,10 +2064,10 @@ function mountSkeleton() {
   const manualWorkspace = el("div", {
     className: "operator-manual-workspace", id: "operator-manual-workspace",
   });
-  manualWorkspace.append(manualMessages, primaryActionsHeading, settingsStatus,
-    changeBar, mainGrid);
-  shell.append(unified.overview, unified.emsSection, operatorDiagnostics,
-    manualWorkspace, authModal, emsTransferModal, unified.profileModal,
+  manualWorkspace.append(settingsStatus, changeBar, mainGrid);
+  shell.append(unified.overview, manualMessages, primaryOperatorHost,
+    unified.emsSection, operatorDiagnostics, manualWorkspace,
+    authModal, emsTransferModal, unified.profileModal,
     unified.restoreModal);
   host.append(shell);
 
@@ -2131,7 +2136,7 @@ function mountSkeleton() {
     criteriaDetails, criteriaDetailsSummary, criteriaCurrent, criteriaRows,
     criteriaConfig, criteriaInputs, criteriaSave, baselineRecapture,
     criticalAlerts, warningBanner,
-    restorationState, restoreFinish, gridBreach,
+    restorationState, gridBreach,
     energySession, energyWindow, message,
     sessionState, authorizationState, budgetState, restorationReserve,
     experimentItem: experimentItem.item, reserveItem: reserveItem.item,
@@ -2297,7 +2302,6 @@ function mountSkeleton() {
   authorizeRestore.addEventListener("click", () => authorizeRestoration());
   startSession.addEventListener("click", () => startAuthorizedSession());
   cancelAuth.addEventListener("click", () => cancelAuthorization());
-  restoreFinish.addEventListener("click", () => restoreAndFinish());
   emsTransferOpen.addEventListener("click", () => {
     openEmsTransfer().catch(console.error);
   });
@@ -2322,6 +2326,9 @@ function mountSkeleton() {
   }
   durationInput.addEventListener("input", () => updateAuthorizationValidityDetail());
   durationInput.addEventListener("change", () => updateAuthorizationValidityDetail());
+  window.addEventListener("ari:control-request-manual-restore", () => {
+    restoreAndFinish().catch(console.error);
+  });
   state.mounted = true;
 }
 
@@ -3154,6 +3161,35 @@ function commandExecutionPresentation(payload, manual, session, auth, allowed, b
   return {text: "Available — preflight per Apply", tone: "accent"};
 }
 
+function manualRestorationDestinationText(payload) {
+  const manual = payload?.manual_research || {};
+  const restoration = manual.restoration || {};
+  const session = payload?.session || null;
+  const label = restoration.destination_label ||
+    session?.restoration_destination_label || "Captured original";
+  const destination = restoration.destination ||
+    session?.restoration_destination || "";
+  if (destination === "mode_only_self_use" || /mode only/i.test(String(label))) {
+    return "Self-use (0), mode only";
+  }
+  const original = restoration.original_values || session?.original_values || null;
+  if (original && typeof original === "object") {
+    const mode = Number(original.energy_storage_mode ?? original.mode);
+    const g = original.gdes_w;
+    const lo = original.blo_w;
+    const up = original.bup_w;
+    const timeout = original.timeout_s ?? original.passive_timeout_s ?? "—";
+    const action = original.timeout_action ?? original.passive_timeout_action ?? "—";
+    const modeText = [0, 3, 4].includes(mode)
+      ? `Mode ${mode} (${modeLabel(mode)})` : "Mode —";
+    const profileText = [0, 3].includes(mode)
+      ? ` · Grid target ${formatPlainWatts(g)} · Battery minimum ${formatPlainWatts(lo)} · Max charging power ${formatPlainWatts(up)}`
+      : (mode === 4 ? ` · Import limit ${formatPlainWatts(original.peak_shaving_threshold_1_w)} · Export limit ${formatPlainWatts(original.peak_shaving_threshold_2_w)}` : "");
+    return `Captured original — ${modeText}${profileText} · timeout ${timeout} s / action ${action}`;
+  }
+  return String(label || "Captured original");
+}
+
 function restorationFieldLabel(key) {
   const labels = {
     power_control_flags: "reactive control flags",
@@ -3569,8 +3605,6 @@ function renderStatus(payload, manual, session) {
     restoreFinishReason = restorePermission.reason ||
       "Restore & finish is blocked by the backend.";
   }
-  e.restoreFinish.hidden = false;
-  e.restoreFinish.disabled = Boolean(restoreFinishReason);
   const restoreRetainsPeak = Boolean(
     restoration.persistent_thresholds_retained ||
     restoration.peak_restoration_classification &&
@@ -3588,7 +3622,19 @@ function renderStatus(payload, manual, session) {
         ? "Verify original mode, retain persistent Peak Shaving thresholds, end session and remove authorization"
         : "Verify original configuration, end session and remove authorization"))
     : "Start an authorized session to enable Restore & finish";
-  e.restoreFinish.title = restoreFinishReason || restoreFinishActionTitle;
+  state.restorationAction = {
+    kind: "manual",
+    available: !restoreFinishReason,
+    reason: restoreFinishReason || "",
+    title: restoreFinishReason || restoreFinishActionTitle,
+    actionTitle: restoreFinishActionTitle,
+    destination: manualRestorationDestinationText(payload),
+    sessionActive: Boolean(session),
+    obligated: Boolean(restoration.required || restoration.uncertain_writes?.length ||
+      session?.recovery_requires_reconciliation),
+    retainsPeakThresholds: restoreRetainsPeak,
+    renewalAvailable: Boolean(manual.restoration_renewal_available),
+  };
 
   const latestAvailable = latestCommand.available === true ||
     Boolean(latestCommand.outcome || latestCommand.status);
@@ -4630,15 +4676,21 @@ function renderSettings(payload, manual, session) {
     !pending.error
     ? "Apply threshold settings first." : (pending.error || applyBlockReason);
   const modeChangeLocked = Boolean(handoverReason);
+  const modeCompatibility = operatingCompatibility(payload);
+  const allowedModes = Array.isArray(modeCompatibility.allowed_operating_modes)
+    ? modeCompatibility.allowed_operating_modes.map(Number)
+    : [0, 3, 4];
   e.modeSelect.value = selectedMode === null ? "" : String(selectedMode);
   e.modeSelect.disabled = !allowed || state.busy || modeChangeLocked;
   for (const [value, segment] of Object.entries(e.modeSegments || {})) {
     const numeric = Number(value);
+    const modeUnsupported = !allowedModes.includes(numeric);
     // Mode selection never transmits; keep all offered modes reviewable and
     // explain any apply restriction through the pending action bar instead
     // of hiding modes. A missing transient verification never fabricates
     // Self-use: retain the last known selection until fresh evidence returns.
-    segment.disabled = Boolean(!allowed || state.busy || modeChangeLocked);
+    segment.disabled = Boolean(!allowed || state.busy || modeChangeLocked ||
+      modeUnsupported);
     segment.classList.toggle("is-selected",
       selectedMode !== null && numeric === selectedMode);
     segment.classList.toggle("is-verified", verifiedMode !== null && numeric === Number(verifiedMode));
@@ -4646,12 +4698,14 @@ function renderSettings(payload, manual, session) {
       numeric === selectedMode && numeric !== Number(verifiedMode));
     segment.setAttribute("aria-checked", String(
       selectedMode !== null && numeric === selectedMode));
-    segment.title = modeChangeLocked
-      ? `${modeLabel(numeric)} (${numeric}) · ${handoverReason} Take manual control first.`
-      : verifiedMode !== null && numeric === Number(verifiedMode)
-        ? `${modeLabel(numeric)} (${numeric}) · current verified mode` +
-          (numeric === selectedMode ? "" : " · select to keep or switch selected mode")
-        : `${modeLabel(numeric)} (${numeric}) · select operating mode (no write until review and confirm)`;
+    segment.title = modeUnsupported
+      ? `${modeLabel(numeric)} (${numeric}) · Not available for this device`
+      : modeChangeLocked
+        ? `${modeLabel(numeric)} (${numeric}) · ${handoverReason} Take manual control first.`
+        : verifiedMode !== null && numeric === Number(verifiedMode)
+          ? `${modeLabel(numeric)} (${numeric}) · current verified mode` +
+            (numeric === selectedMode ? "" : " · select to keep or switch selected mode")
+          : `${modeLabel(numeric)} (${numeric}) · select operating mode (no write until review and confirm)`;
   }
   e.modeApply.disabled = Boolean(!canControl || Boolean(modeApplyReason));
   e.modeApply.title = modeApplyReason ||
@@ -6230,6 +6284,7 @@ function publishUnifiedManualState(payload = null) {
     budgetState: e.budgetState?.textContent || "",
     readinessState: e.readinessState?.textContent || "",
     restorationState: e.restorationState?.textContent || "",
+    restorationAction: payload ? (state.restorationAction || null) : null,
     statusText: e.statusText?.textContent || "",
   });
 }
@@ -7990,6 +8045,11 @@ export function setupInverterControl() {
   const panel = document.getElementById("inverter-control-panel");
   const close = document.getElementById("control-close");
   if (!button || !panel) return;
+  window.addEventListener("ari:control-open-authorization", () => {
+    state.authDialogOpen = true;
+    state.authDialogDismissed = false;
+    if (state.mounted && state.active) render();
+  });
   setUnifiedRefreshTrigger(() => {
     if (!state.active) return;
     if (refreshScheduler) {
