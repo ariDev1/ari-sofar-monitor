@@ -462,8 +462,10 @@ def test_passive_controls_self_use_to_passive_atomic_browser(
                 assert "Apply Passive schedule" in page.locator(
                     "#control-pending-steps").inner_text()
                 assert client.writes == writes_before_select
-                page.once("dialog", lambda dialog: dialog.accept())
                 page.locator("#control-apply-changes").click()
+                page.locator("#control-confirm-modal").wait_for(
+                    state="visible", timeout=5000)
+                page.locator("#control-confirm-action").click()
                 page.wait_for_function(
                     """() => /No pending changes/.test(
                         document.getElementById(
@@ -545,8 +547,10 @@ def test_passive_controls_peak_shaving_to_passive_browser(
                 assert "Switch to Passive (3)" in steps
                 assert "Apply Passive schedule" in steps
                 assert client.writes == writes_before_select
-                page.once("dialog", lambda dialog: dialog.accept())
                 page.locator("#control-apply-changes").click()
+                page.locator("#control-confirm-modal").wait_for(
+                    state="visible", timeout=5000)
+                page.locator("#control-confirm-action").click()
                 page.wait_for_function(
                     """() => /No pending changes/.test(
                         document.getElementById(

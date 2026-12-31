@@ -721,8 +721,11 @@ def test_inverter_control_explicit_ems_takeover_and_return_workflow(
                 page.wait_for_function(
                     "() => document.getElementById('control-ems-return')"
                     "?.disabled === false", timeout=10000)
-                page.once("dialog", lambda dialog: dialog.accept())
                 page.locator("#control-ems-return").click()
+                confirm = page.locator("#control-confirm-modal")
+                confirm.wait_for(state="visible", timeout=5000)
+                page.locator("#control-confirm-action").click()
+                confirm.wait_for(state="hidden", timeout=5000)
                 page.wait_for_function(
                     "() => document.getElementById('unified-ownership')"
                     "?.dataset.ownership === 'automatic'", timeout=15000)
@@ -850,8 +853,12 @@ def test_ems_panel_save_pending_reference_and_explicit_activation(tmp_path):
                     "blo_w"] == 100
                 assert fake_proxy.execution.desired["blo_w"] == 150
 
-                page.once("dialog", lambda dialog: dialog.accept())
                 activate.click()
+                confirm = page.locator("#control-confirm-modal")
+                confirm.wait_for(state="visible", timeout=5000)
+                assert "Activate the stored EMS reference?" in confirm.inner_text()
+                page.locator("#control-confirm-action").click()
+                confirm.wait_for(state="hidden", timeout=5000)
                 page.wait_for_function(
                     "() => document.getElementById('control-body')"
                     "?.textContent?.includes('Active applied reference matches "

@@ -213,25 +213,28 @@ def test_operator_redesign_header_modes_pending_discard_empty_and_confirm_browse
                 page.wait_for_function(
                     "() => !document.getElementById('control-apply-changes').disabled",
                     timeout=5000)
-                seen = {}
-
-                def dismiss(dialog):
-                    seen["message"] = dialog.message
-                    dialog.dismiss()
-
-                page.once("dialog", dismiss)
                 page.locator("#control-apply-changes").click()
-                page.wait_for_timeout(250)
-                assert "Apply 2 supervised commands" in seen["message"]
-                assert "Switch to Passive (3)" in seen["message"]
-                assert "Apply Passive schedule" in seen["message"]
+                confirm = page.locator("#control-confirm-modal")
+                confirm.wait_for(state="visible", timeout=5000)
+                confirm_text = confirm.inner_text()
+                assert "Apply 2 supervised commands" in confirm_text
+                assert "Switch to Passive (3)" in confirm_text
+                assert "Apply Passive schedule" in confirm_text
+                assert "control-modal-table" in confirm.locator(
+                    "#control-confirm-body").inner_html()
+                assert "control-modal-technical" in confirm.locator(
+                    "#control-confirm-body").inner_html()
                 assert service["fake_client"].writes == []
+                page.locator("#control-confirm-cancel").click()
+                confirm.wait_for(state="hidden", timeout=5000)
                 assert "cancelled" in page.locator("#control-message").inner_text().lower()
                 assert "Grid power target (Gdes)" in page.locator(
                     "#control-pending-summary").inner_text()
 
-                page.once("dialog", lambda dialog: dialog.accept())
                 page.locator("#control-apply-changes").click()
+                confirm.wait_for(state="visible", timeout=5000)
+                page.locator("#control-confirm-action").click()
+                confirm.wait_for(state="hidden", timeout=5000)
                 page.wait_for_function(
                     """() => document.getElementById('control-pending-summary')
                         ?.textContent?.trim() === 'No pending changes'""",

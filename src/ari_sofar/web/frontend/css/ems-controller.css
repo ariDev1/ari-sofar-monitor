@@ -1817,3 +1817,292 @@
 .inverter-control-panel .control-passive-block .control-schedule-head span:nth-child(2) {
   text-align: right;
 }
+
+/* Shared Control dialog system: one consistent modal shell for authorization,
+   transfer, profile review, Stop & Restore and explicit action confirmations. */
+#control-confirm-modal { z-index: 70; }
+.control-auth-dialog.control-modal-card,
+.unified-dialog.control-modal-card {
+  width: min(640px, calc(100vw - 28px));
+  max-height: min(86vh, 820px);
+  padding: 0;
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr) auto;
+  gap: 0;
+  overflow: hidden;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-panel);
+  background: var(--surface);
+  box-shadow: var(--overlay-shadow);
+}
+.control-auth-dialog.control-modal-danger,
+.control-auth-dialog.control-modal-warning {
+  border-color: var(--danger);
+}
+.control-auth-dialog.control-modal-warning { border-color: var(--warning); }
+.control-auth-dialog-head.control-modal-head {
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  margin: 0;
+  padding: 10px 14px 8px;
+  border-bottom: 1px solid var(--row-divider);
+  background: var(--surface-2);
+}
+.control-modal-heading {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+.control-modal-eyebrow {
+  color: var(--muted);
+  font: 700 .48rem/1.2 var(--mono);
+  letter-spacing: .08em;
+  text-transform: uppercase;
+}
+.control-auth-dialog-head.control-modal-head h3 {
+  margin: 0;
+  color: var(--text);
+  font: 700 .95rem/1.25 var(--sans);
+  overflow-wrap: anywhere;
+}
+.control-auth-dialog-head button.control-modal-close {
+  flex: 0 0 auto;
+  min-height: 26px;
+  padding: 3px 9px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-control);
+  background: var(--surface);
+  color: var(--text);
+  font: 600 .60rem/1.2 var(--mono);
+  cursor: pointer;
+}
+.control-auth-dialog-head button.control-modal-close:hover:not(:disabled) {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+.control-auth-dialog-head button.control-modal-close:disabled {
+  opacity: .45;
+  cursor: not-allowed;
+}
+.control-modal-body {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+  min-height: 0;
+  overflow: auto;
+  padding: 10px 14px 12px;
+  align-content: start;
+}
+.control-modal-body[hidden] { display: none; }
+.control-modal-body > * { min-width: 0; margin: 0; }
+.control-modal-message {
+  margin: 0;
+  color: var(--text);
+  font: 500 .68rem/1.4 var(--sans);
+  overflow-wrap: anywhere;
+}
+.control-modal-facts {
+  display: grid;
+  grid-template-columns: minmax(96px, .7fr) minmax(0, 1.3fr);
+  gap: 3px 10px;
+  margin: 0;
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+  background: var(--inset);
+  font: .58rem/1.35 var(--mono);
+}
+.control-modal-facts dt { color: var(--muted); }
+.control-modal-facts dd {
+  margin: 0;
+  color: var(--text);
+  font-weight: 700;
+  overflow-wrap: anywhere;
+}
+.control-modal-table {
+  display: grid;
+  gap: 0;
+  padding: 0;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-panel);
+  background: var(--surface-2);
+}
+.control-modal-table-title {
+  padding: 5px 8px;
+  border-bottom: 1px solid var(--border);
+  background: var(--inset);
+  color: var(--muted);
+  font: 700 .50rem/1.25 var(--mono);
+  letter-spacing: .05em;
+  text-transform: uppercase;
+}
+.control-modal-table .control-transfer-row {
+  grid-template-columns: minmax(96px, .85fr) minmax(0, 1.25fr) minmax(0, 1.25fr);
+  align-items: center;
+  gap: 4px 10px;
+  padding: 4px 8px;
+  border-bottom: 1px solid var(--row-divider);
+  font: .60rem/1.35 var(--mono);
+}
+.control-modal-table .control-transfer-row:last-child { border-bottom: 0; }
+.control-modal-table .control-transfer-head {
+  padding: 3px 8px;
+  background: var(--surface);
+  color: var(--muted);
+  font-size: .50rem;
+  text-transform: uppercase;
+  letter-spacing: .05em;
+}
+.control-modal-table .control-transfer-row[role="row"]:not(.control-transfer-head) strong {
+  color: var(--text);
+  font-weight: 700;
+  text-align: left;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+.control-modal-table .control-transfer-row.is-changed {
+  background: var(--warn-soft);
+  box-shadow: inset 2px 0 0 var(--warning);
+}
+.control-modal-table .control-transfer-row.is-changed .control-transfer-label {
+  color: var(--text);
+  font-weight: 700;
+}
+.control-modal-table .control-transfer-row.is-changed .control-transfer-changed {
+  color: var(--warning);
+  font-weight: 800;
+}
+.control-modal-warnings,
+.control-modal-steps {
+  margin: 0;
+  padding: 6px 8px 6px 24px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+  background: var(--inset);
+  color: var(--text);
+  font: .58rem/1.4 var(--mono);
+  overflow-wrap: anywhere;
+}
+.control-modal-warnings {
+  border-color: var(--warning);
+  background: var(--warn-soft);
+  color: var(--text);
+}
+.control-modal-warnings li,
+.control-modal-steps li { margin: 0 0 2px; }
+.control-modal-warnings li:last-child,
+.control-modal-steps li:last-child { margin-bottom: 0; }
+.control-modal-technical,
+.control-transfer-evidence.control-modal-technical {
+  margin: 0;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+  background: var(--surface-2);
+}
+.control-modal-technical > summary {
+  cursor: pointer;
+  padding: 5px 8px;
+  color: var(--accent);
+  font: 700 .56rem/1.35 var(--mono);
+  list-style-position: inside;
+}
+.control-modal-technical[open] > summary {
+  border-bottom: 1px solid var(--row-divider);
+}
+.control-modal-technical-body {
+  display: grid;
+  gap: 4px;
+  margin: 0;
+  padding: 5px 8px 7px;
+  min-width: 0;
+}
+.control-modal-technical-body .control-note,
+.control-modal-technical-line {
+  margin: 0;
+  color: var(--muted);
+  font: .54rem/1.4 var(--mono);
+  overflow-wrap: anywhere;
+}
+.control-modal-technical-body .control-transfer-evidence-list {
+  margin: 0;
+  padding-left: 16px;
+  color: var(--muted);
+  font: .54rem/1.4 var(--mono);
+}
+.control-auth-dialog .control-modal-footer {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 14px 10px;
+  border-top: 1px solid var(--row-divider);
+  background: var(--surface-2);
+}
+.control-modal-footer[hidden] { display: none; }
+.control-auth-dialog .control-modal-footer button,
+.control-auth-dialog .control-modal-footer .control-primary,
+.control-auth-dialog .control-modal-footer .control-restore-button {
+  min-height: 31px;
+  padding: 4px 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-control);
+  background: var(--surface);
+  color: var(--text);
+  font: 700 .62rem/1.2 var(--mono);
+  letter-spacing: .02em;
+  cursor: pointer;
+}
+.control-auth-dialog .control-modal-footer button:hover:not(:disabled) {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+.control-auth-dialog .control-modal-footer .control-primary {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.control-auth-dialog .control-modal-footer .control-primary:hover:not(:disabled) {
+  border-color: var(--text);
+  color: var(--text);
+}
+.control-auth-dialog .control-modal-footer .control-restore-button {
+  border-color: var(--danger);
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+.control-auth-dialog .control-modal-footer .control-restore-button:hover:not(:disabled) {
+  border-color: var(--danger);
+  color: var(--text);
+}
+.control-auth-dialog .control-modal-footer button:disabled {
+  opacity: .45;
+  cursor: not-allowed;
+}
+.control-modal-card .control-auth-form { margin-top: 0; }
+.control-modal-card .unified-impact-list,
+.control-modal-card .unified-restore-steps {
+  margin: 0;
+  padding-left: 18px;
+  color: var(--text);
+  font: .58rem/1.45 var(--mono);
+}
+@media (max-width: 640px) {
+  .control-auth-dialog.control-modal-card,
+  .unified-dialog.control-modal-card {
+    width: calc(100vw - 16px);
+    max-height: calc(100vh - 16px);
+  }
+  .control-auth-dialog-head.control-modal-head { padding: 8px 10px 7px; }
+  .control-modal-body { padding: 8px 10px 10px; }
+  .control-auth-dialog .control-modal-footer { padding: 7px 10px 9px; }
+  .control-modal-table .control-transfer-row {
+    grid-template-columns: minmax(76px, .8fr) minmax(0, 1.2fr) minmax(0, 1.2fr);
+    gap: 3px 6px;
+    padding: 4px 6px;
+    font-size: .55rem;
+  }
+}

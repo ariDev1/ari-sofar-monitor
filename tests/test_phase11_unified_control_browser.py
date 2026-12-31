@@ -275,8 +275,14 @@ def test_unified_control_profile_apply_profiles_restore_and_live_editing(tmp_pat
                 assert len(proxy.execution.calls) == execution_calls_before
 
                 # Delete named profile never activates or writes.
-                page.once("dialog", lambda dialog: dialog.accept())
                 page.locator("#unified-profile-delete").click()
+                confirm = page.locator("#control-confirm-modal")
+                confirm.wait_for(state="visible", timeout=5000)
+                assert "Delete named EMS profile" in confirm.inner_text()
+                assert not any(call[0] == "delete_profile"
+                               for call in proxy.profile_calls)
+                page.locator("#control-confirm-action").click()
+                confirm.wait_for(state="hidden", timeout=5000)
                 page.wait_for_function(
                     "() => [...document.querySelectorAll("
                     "'#unified-profile-select option')].every("
@@ -296,10 +302,17 @@ def test_unified_control_profile_apply_profiles_restore_and_live_editing(tmp_pat
                 restore_lower = restore_text.lower()
                 for expected in (
                     "restoration destination", "mode", "gdes", "blo", "bup",
-                    "0 w", "0x1187", "0x1110", "passive_schedule",
-                    "operating_mode", "synthetic-original-digest",
-                    "no automatic retry", "restoration snapshot"):
+                    "0 w", "no automatic retry", "restoration snapshot"):
                     assert expected in restore_lower, expected
+                technical = page.locator("#unified-stop-restore-technical")
+                assert technical.count() == 1
+                assert not technical.evaluate("node => node.open")
+                technical.locator("summary").click()
+                restore_technical = technical.inner_text().lower()
+                for expected in (
+                    "0x1187", "0x1110", "passive_schedule",
+                    "operating_mode", "synthetic-original-digest"):
+                    assert expected in restore_technical, expected
                 restore_confirm = page.locator("#unified-stop-restore-confirm")
                 assert restore_confirm.is_enabled()
                 _screenshot(page, "unified-stop-restore-modal.png",
@@ -464,6 +477,10 @@ def test_unified_control_ownership_states_responsive_themes_and_polling(
                 _set_visibility(page, "visible")
                 page.wait_for_timeout(350)
                 assert _customs_requests(requests), requests
+                if page.locator("#control-auth-modal").is_visible():
+                    page.locator("#control-auth-close").click()
+                    page.locator("#control-auth-modal").wait_for(
+                        state="hidden", timeout=5000)
                 page.locator("#control-close").click()
                 page.wait_for_timeout(250)
                 requests.clear()

@@ -192,16 +192,25 @@ def _open_advanced(page):
     return details
 
 
+def _confirm_control_modal(page, *, accept=True):
+    modal = page.locator("#control-confirm-modal")
+    modal.wait_for(state="visible", timeout=5000)
+    if accept:
+        page.locator("#control-confirm-action").click()
+    else:
+        page.locator("#control-confirm-cancel").click()
+    modal.wait_for(state="hidden", timeout=5000)
+
+
 def _apply_control(page, *, confirm=False):
-    # Operating-mode transitions and multi-step plans always present a
-    # destination confirmation; the helper accepts that explicit dialog.
-    def accept(dialog):
-        dialog.accept()
-    page.on("dialog", accept)
-    try:
-        page.locator("#control-apply-changes").click()
-    finally:
-        page.remove_listener("dialog", accept)
+    # Operating-mode transitions and multi-step plans present a styled
+    # destination confirmation; the helper accepts that explicit modal.
+    page.locator("#control-apply-changes").click()
+    page.wait_for_timeout(50)
+    modal = page.locator("#control-confirm-modal")
+    if modal.count() and modal.is_visible():
+        page.locator("#control-confirm-action").click()
+        modal.wait_for(state="hidden", timeout=5000)
 
 
 def _open_research(page):

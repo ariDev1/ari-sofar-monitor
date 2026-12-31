@@ -106,6 +106,277 @@ function modeLabel(value, label) {
   return label ? `${value} · ${label}` : String(value);
 }
 
+let activeConfirmModal = null;
+
+export function bindControlModalKeyboard(modal, card, onCancel) {
+  modal.addEventListener("keydown", event => {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      onCancel();
+      return;
+    }
+    if (event.key !== "Tab") return;
+    const selector = [
+      "button:not([disabled]):not([hidden])", "[href]",
+      "input:not([disabled]):not([type='hidden'])",
+      "select:not([disabled])", "textarea:not([disabled])",
+      "[tabindex]:not([tabindex='-1'])",
+    ].join(",");
+    const focusable = [...card.querySelectorAll(selector)].filter(node =>
+      node.getClientRects().length > 0 &&
+      getComputedStyle(node).visibility !== "hidden");
+    if (!focusable.length) {
+      event.preventDefault();
+      if (!card.hasAttribute("tabindex")) card.setAttribute("tabindex", "-1");
+      card.focus();
+      return;
+    }
+    const first = focusable[0];
+    const last = focusable[focusable.length - 1];
+    if (event.shiftKey &&
+        (document.activeElement === first ||
+         !card.contains(document.activeElement))) {
+      event.preventDefault();
+      last.focus();
+    } else if (!event.shiftKey &&
+        (document.activeElement === last ||
+         !card.contains(document.activeElement))) {
+      event.preventDefault();
+      first.focus();
+    }
+  });
+}
+
+export function focusControlModal(modal, preferredSelector = null) {
+  if (!modal || modal.hidden) return;
+  const preferred = preferredSelector
+    ? modal.querySelector(preferredSelector) : null;
+  const target = preferred || modal.querySelector(
+    "button:not([disabled]):not([hidden]), input:not([disabled]), " +
+    "select:not([disabled]), textarea:not([disabled])");
+  if (!target) return;
+  try { target.focus(); } catch (error) { /* focus is best-effort */ }
+}
+
+function buildConfirmationTable(spec) {
+  if (!spec || !Array.isArray(spec.rows) || !spec.rows.length) return null;
+  const columns = Array.isArray(spec.columns) && spec.columns.length
+    ? spec.columns : ["Setting", "Current", "Destination"];
+  const table = el("div", {
+    className: "control-transfer-table control-modal-table",
+    role: "table", "aria-label": spec.ariaLabel || spec.title ||
+      "Settings comparison",
+  });
+  if (spec.title) table.append(el("div", {
+    className: "control-modal-table-title", role: "caption",
+  }, spec.title));
+  const head = el("div", {
+    className: "control-transfer-row control-transfer-head", role: "row",
+  });
+  for (const column of columns)
+    head.append(el("span", {role: "columnheader"}, column));
+  table.append(head);
+  for (const row of spec.rows) {
+    const values = Array.isArray(row.values)
+      ? row.values : (Array.isArray(row.cells) ? row.cells : []);
+    const changed = Array.isArray(row.changed) ? row.changed : [];
+    const node = el("div", {
+      className: "control-transfer-row" +
+        (changed.some(Boolean) ? " is-changed" : ""),
+      role: "row", dataset: row.key ? {field: row.key} : {},
+    });
+    node.append(el("span", {
+      className: "control-transfer-label", role: "rowheader",
+    }, row.label || "—"));
+    values.forEach((value, index) => node.append(el("strong", {
+      className: changed[index] ? "control-transfer-changed" : "",
+      role: "cell",
+    }, value === null || value === undefined || value === "" ? "—" : value)));
+    table.append(node);
+  }
+  return table;
+}
+
+function normalizeProfileForModal(source) {
+  const raw = source && typeof source === "object" ? source : {};
+  return {
+    mode: raw.mode ?? raw.energy_storage_mode ?? null,
+    gdes_w: raw.gdes_w ?? null,
+    blo_w: raw.blo_w ?? null,
+    bup_w: raw.bup_w ?? null,
+    timeout_s: raw.timeout_s ?? raw.passive_timeout_s ?? null,
+    timeout_action: raw.timeout_action ?? raw.passive_timeout_action ?? null,
+  };
+}
+
+function profileComparisonTable(current, destination, {
+  currentLabel = "Current verified", destinationLabel = "Destination",
+  title = "",
+} = {}) {
+  const currentValues = normalizeProfileForModal(current);
+  const destinationValues = normalizeProfileForModal(destination);
+  const hasAny = PROFILE_FIELDS.some(key =>
+    currentValues[key] !== null && currentValues[key] !== undefined ||
+    destinationValues[key] !== null && destinationValues[key] !== undefined);
+  if (!hasAny) return null;
+  const unit = key => key === "gdes_w" || key === "blo_w" || key === "bup_w"
+    ? " W" : key === "timeout_s" ? " s" : "";
+  const display = (key, value) => value === null || value === undefined
+    ? "—" : `${value}${unit(key)}`;
+  const rows = PROFILE_FIELDS.map(key => {
+    const a = currentValues[key];
+    const b = destinationValues[key];
+    const changed = a !== null && a !== undefined && b !== null &&
+      b !== undefined && Number(a) !== Number(b);
+    return {
+      key, label: PROFILE_LABELS[key],
+      values: [display(key, a), display(key, b)],
+      changed: [false, changed],
+    };
+  });
+  return {title, columns: ["Setting", currentLabel, destinationLabel], rows};
+}
+
+export function requestControlConfirmation(options = {}) {
+  if (activeConfirmModal) return Promise.resolve(false);
+  return new Promise(resolve => {
+    const tone = options.tone === "danger" ? "danger" :
+      (options.tone === "warning" ? "warning" : "primary");
+    const title = String(options.title || "Confirm control action");
+    const actionLabel = String(options.actionLabel || "Confirm");
+    const cancelLabel = String(options.cancelLabel || "Cancel");
+    const modal = el("div", {
+      className: "control-auth-modal control-modal-standard",
+      id: "control-confirm-modal",
+    });
+    const card = el("section", {
+      className: `control-card control-auth-dialog control-modal-card ` +
+        `control-modal-${tone}`,
+      id: "control-confirm-card", role: "dialog", "aria-modal": "true",
+      "aria-labelledby": "control-confirm-title",
+      "aria-describedby": "control-confirm-message", tabindex: "-1",
+    });
+    const head = el("div", {
+      className: "control-auth-dialog-head control-modal-head",
+    });
+    const heading = el("div", {className: "control-modal-heading"});
+    heading.append(
+      el("span", {className: "control-modal-eyebrow"},
+        options.eyebrow || "Control confirmation"),
+      el("h3", {id: "control-confirm-title"}, title));
+    const close = el("button", {
+      type: "button", className: "control-modal-close",
+      id: "control-confirm-close",
+      "aria-label": "Close confirmation dialog",
+    }, "Close");
+    head.append(heading, close);
+    const body = el("div", {
+      className: "control-modal-body", id: "control-confirm-body",
+    });
+    body.append(el("p", {
+      className: "control-modal-message", id: "control-confirm-message",
+    }, options.message || "Review this action before confirming."));
+    if (Array.isArray(options.facts) && options.facts.length) {
+      const facts = el("dl", {className: "control-modal-facts"});
+      for (const [label, value] of options.facts) {
+        if (value === null || value === undefined || value === "") continue;
+        facts.append(el("dt", {}, label), el("dd", {}, value));
+      }
+      if (facts.children.length) body.append(facts);
+    }
+    const table = buildConfirmationTable(options.table);
+    if (table) body.append(table);
+    if (Array.isArray(options.warnings) && options.warnings.length) {
+      const warnings = el("ul", {
+        className: "control-modal-warnings", id: "control-confirm-warnings",
+        role: "list",
+      });
+      for (const warning of options.warnings)
+        warnings.append(el("li", {}, warning));
+      body.append(warnings);
+    }
+    if (Array.isArray(options.steps) && options.steps.length) {
+      const stepList = el("ol", {
+        className: "control-modal-steps", id: "control-confirm-steps",
+      });
+      for (const step of options.steps) stepList.append(el("li", {}, step));
+      body.append(stepList);
+    }
+    if (options.details) {
+      const details = el("details", {
+        className: "control-modal-technical", id: "control-confirm-technical",
+      });
+      details.append(el("summary", {},
+        options.detailsSummary || "Technical details"));
+      const detailsBody = el("div", {
+        className: "control-modal-technical-body",
+      });
+      const lines = Array.isArray(options.details)
+        ? options.details : [options.details];
+      for (const line of lines) {
+        if (line === null || line === undefined || line === "") continue;
+        detailsBody.append(el("p", {
+          className: "control-modal-technical-line",
+        }, String(line)));
+      }
+      details.append(detailsBody);
+      if (options.detailsOpen === true) details.open = true;
+      body.append(details);
+    }
+    const footer = el("div", {className: "control-modal-footer"});
+    const cancel = el("button", {
+      type: "button", className: "control-modal-cancel",
+      id: "control-confirm-cancel",
+    }, cancelLabel);
+    const action = el("button", {
+      type: "button",
+      className: `control-modal-action ${
+        tone === "danger" ? "control-restore-button" : "control-primary"}`,
+      id: "control-confirm-action",
+    }, actionLabel);
+    footer.append(cancel, action);
+    card.append(head, body, footer);
+    modal.append(card);
+    const previousFocus = document.activeElement instanceof HTMLElement
+      ? document.activeElement : null;
+    let pending = null;
+    let settled = false;
+    const finish = confirmed => {
+      if (settled) return;
+      settled = true;
+      if (activeConfirmModal === pending) activeConfirmModal = null;
+      modal.hidden = true;
+      modal.remove();
+      if (previousFocus && document.contains(previousFocus) &&
+          typeof previousFocus.focus === "function") {
+        try { previousFocus.focus(); } catch (error) { /* best effort */ }
+      }
+      resolve(Boolean(confirmed));
+    };
+    pending = {modal, finish};
+    activeConfirmModal = pending;
+    close.addEventListener("click", () => finish(false));
+    cancel.addEventListener("click", () => finish(false));
+    action.addEventListener("click", () => {
+      if (settled) return;
+      action.disabled = true;
+      cancel.disabled = true;
+      close.disabled = true;
+      finish(true);
+    });
+    modal.addEventListener("click", event => {
+      if (event.target === modal) finish(false);
+    });
+    bindControlModalKeyboard(modal, card, () => finish(false));
+    const host = document.getElementById("control-body") || document.body;
+    host.append(modal);
+    modal.hidden = false;
+    window.setTimeout(() => {
+      if (!settled) (tone === "danger" ? cancel : action).focus();
+    }, 0);
+  });
+}
+
 const SCHEDULE_READBACK_FIELDS = [
   "gdes_w", "blo_w", "bup_w", "timeout_s", "timeout_action",
 ];
@@ -371,7 +642,10 @@ function requestUnifiedRefresh() {
 }
 
 async function runExecutionAction(action, label, {
-  confirmText = "", openManual = false, payload = {}, skipConfirm = false,
+  confirmText = "", confirmTitle = "", confirmActionLabel = "",
+  confirmMessage = "", confirmTable = null, confirmWarnings = [],
+  confirmFacts = [], confirmDetails = "", confirmDetailsSummary = "",
+  openManual = false, payload = {}, skipConfirm = false,
 } = {}) {
   if (state.actionBusy || state.reconciling) return false;
   const stale = controlsAreStale();
@@ -382,7 +656,24 @@ async function runExecutionAction(action, label, {
     render();
     return false;
   }
-  if (confirmText && !skipConfirm && !window.confirm(confirmText)) return false;
+  if (!skipConfirm &&
+      (confirmText || confirmMessage || confirmTitle)) {
+    const confirmed = await requestControlConfirmation({
+      title: confirmTitle || label,
+      actionLabel: confirmActionLabel || label,
+      message: confirmMessage || confirmText,
+      table: confirmTable,
+      warnings: confirmWarnings,
+      facts: confirmFacts,
+      details: confirmDetails,
+      detailsSummary: confirmDetailsSummary ||
+        "Technical details — action and safety context",
+      eyebrow: "Control action confirmation",
+      tone: action === "stop-restore" ||
+        action === "release-manual-ownership" ? "danger" : "primary",
+    });
+    if (!confirmed) return false;
+  }
   state.actionBusy = true;
   state.message = "";
   state.error = "";
@@ -2022,35 +2313,39 @@ function renderProfileModal() {
   } else {
     const active = preview.active_profile || {};
     const target = preview.target_profile || {};
-    const changes = Array.isArray(preview.changes) ? preview.changes :
-      PROFILE_FIELDS.filter(key => Number(active[key]) !== Number(target[key]));
     host.append(el("p", {className: "control-note"},
-      `Applied active profile → target profile. Preview contract ` +
-      `${preview.contract || "ems_controller_profile_preview_v1"} · ` +
-      `review only, nothing transmitted yet.`));
-    const table = el("div", {className: "control-transfer-table", role: "table",
-      "aria-label": "Applied active profile versus target profile"});
-    const head = el("div", {className: "control-transfer-row control-transfer-head", role: "row"});
-    for (const label of ["Setting", "Applied active", "Target", "Change"])
+      "Applied active profile → target profile. Review the changed values " +
+      "below; nothing is transmitted until you confirm."));
+    const table = el("div", {
+      className: "control-transfer-table control-modal-table", role: "table",
+      "aria-label": "Applied active profile versus target profile",
+    });
+    const caption = el("div", {
+      className: "control-modal-table-title", role: "caption",
+    }, "Current settings vs profile destination");
+    table.append(caption);
+    const head = el("div", {
+      className: "control-transfer-row control-transfer-head", role: "row",
+    });
+    for (const label of ["Setting", "Applied active", "Target"])
       head.append(el("span", {role: "columnheader"}, label));
     table.append(head);
     for (const key of PROFILE_FIELDS) {
-      const row = el("div", {className: "control-transfer-row", role: "row",
-        dataset: {field: key}});
       const changed = Number(active[key]) !== Number(target[key]);
+      const row = el("div", {
+        className: "control-transfer-row" + (changed ? " is-changed" : ""),
+        role: "row", dataset: {field: key},
+      });
       const unit = key === "gdes_w" || key === "blo_w" || key === "bup_w"
         ? " W" : key === "timeout_s" ? " s" : "";
       const valueText = value => value === null || value === undefined
         ? "—" : `${value}${unit}`;
       row.append(
         el("span", {className: "control-transfer-label"}, PROFILE_LABELS[key]),
-        el("strong", {}, valueText(active[key])),
-        el("strong", {className: changed ? "control-transfer-changed" : ""},
-          valueText(target[key])),
-        el("strong", {className: changed ? "control-transfer-changed" : ""},
-          changed
-            ? `${valueText(active[key])} → ${valueText(target[key])}`
-            : "unchanged"));
+        el("strong", {role: "cell"}, valueText(active[key])),
+        el("strong", {
+          className: changed ? "control-transfer-changed" : "", role: "cell",
+        }, valueText(target[key])));
       table.append(row);
     }
     host.append(table);
@@ -2081,15 +2376,6 @@ function renderProfileModal() {
       el("li", {}, `Restoration obligation preserved · destination ${destination}`),
     );
     host.append(impactList);
-    if (impact.write_management) {
-      const wm = impact.write_management;
-      host.append(el("p", {className: "control-note"},
-        `Write management: ${wm.mode || "—"} · normal window ` +
-        `${fmtValue(wm.normal_writes_in_window)}/${fmtValue(wm.max_normal_writes_per_window)} · ` +
-        `normal headroom ${fmtValue(wm.normal_write_headroom)} · restore reserve ` +
-        `${fmtValue(wm.restoration_write_reserve)} · restoration writes bypass normal window: ` +
-        `${wm.restoration_writes_bypass_normal_window ? "yes" : "no"}`));
-    }
     if (Array.isArray(preview.blockers) && preview.blockers.length) {
       const blockers = el("p", {className: "control-transfer-error", role: "alert"},
         `Blocked: ${preview.blockers.join(", ")}` +
@@ -2097,17 +2383,43 @@ function renderProfileModal() {
           ? ` — ${preview.blocker_reason.message}` : ""));
       host.append(blockers);
     }
+    const technical = el("details", {
+      className: "control-modal-technical",
+      id: "unified-profile-apply-technical",
+    });
+    technical.append(el("summary", {},
+      "Technical details — preview digest and write management"));
+    const technicalBody = el("div", {
+      className: "control-modal-technical-body",
+    });
+    technicalBody.append(el("p", {className: "control-modal-technical-line"},
+      `Preview contract: ${preview.contract || "ems_controller_profile_preview_v1"}`));
     if (preview.preview_digest) {
-      host.append(el("p", {className: "control-note"},
-        `Preview digest: ${preview.preview_digest}`));
+      technicalBody.append(el("p", {
+        className: "control-modal-technical-line",
+        id: "unified-profile-apply-digest",
+      }, `Preview digest: ${preview.preview_digest}`));
     }
+    if (impact.write_management) {
+      const wm = impact.write_management;
+      technicalBody.append(el("p", {className: "control-modal-technical-line"},
+        `Write management: ${wm.mode || "—"} · normal window ` +
+        `${fmtValue(wm.normal_writes_in_window)}/${fmtValue(wm.max_normal_writes_per_window)} · ` +
+        `normal headroom ${fmtValue(wm.normal_write_headroom)} · restore reserve ` +
+        `${fmtValue(wm.restoration_write_reserve)} · restoration writes bypass normal window: ` +
+        `${wm.restoration_writes_bypass_normal_window ? "yes" : "no"}`));
+    }
+    technical.append(technicalBody);
+    host.append(technical);
     host.append(el("p", {className: "control-note"},
       preview.ready
-        ? "Review complete. Confirm applies only the exact reviewed change set; no automatic retry."
+        ? "Review complete. Confirm applies only the exact reviewed change set; " +
+          "no automatic retry."
         : "Profile change is blocked until the listed reasons are resolved."));
   }
   const confirm = state.elements?.profileConfirm;
   const cancel = state.elements?.profileCancel;
+  const close = state.elements?.profileModalClose;
   if (confirm) {
     const confirmDisabled = Boolean(!preview?.ready || modalState.busy ||
       modalState.error || state.profileBusy);
@@ -2119,16 +2431,20 @@ function renderProfileModal() {
       ? (modalState.busy ? "Applying profile change." :
         (state.profileBusy ? "Profile operation in progress." : blockers))
       : "Confirm and apply the exact reviewed profile change set.";
-    confirm.textContent = modalState.busy ? "Applying…" : "Confirm apply";
+    confirm.textContent = modalState.busy ? "Applying…" : "Apply profile change";
   }
   if (cancel) {
     cancel.disabled = Boolean(modalState.busy);
     cancel.title = modalState.busy
       ? "Profile apply in progress." : "Cancel profile review without changes.";
   }
-  if (state.elements?.profileModalDigest)
-    state.elements.profileModalDigest.textContent = preview?.preview_digest
-      ? `Digest ${String(preview.preview_digest).slice(0, 16)}…` : "";
+  if (close) close.disabled = Boolean(modalState.busy);
+  if (!modal.contains(document.activeElement)) {
+    window.setTimeout(() => {
+      if (!modal.hidden && !modal.contains(document.activeElement))
+        focusControlModal(modal, "#unified-profile-apply-close");
+    }, 0);
+  }
 }
 
 function closeRestoreModal() {
@@ -2180,35 +2496,58 @@ function renderRestoreModal() {
       id: "unified-stop-restore-destination",
     }, `Confirm destination: Mode ${dest.mode} / ${dest.gdes_w} / ${dest.blo_w} / ${dest.bup_w}`));
     host.append(el("p", {className: "control-note"},
-      `Restoration destination (exact captured original snapshot` +
-      (preview.original_snapshot_digest
-        ? ` · digest ${preview.original_snapshot_digest}` : "") +
-      "):"));
-    const table = el("div", {className: "control-transfer-table", role: "table",
-      "aria-label": "Restoration destination settings"});
-    const head = el("div", {className: "control-transfer-row control-transfer-head", role: "row"});
+      "Restoration destination (exact captured original snapshot):"));
+    const table = el("div", {
+      className: "control-transfer-table control-modal-table", role: "table",
+      "aria-label": "Restoration destination settings",
+    });
+    const caption = el("div", {
+      className: "control-modal-table-title", role: "caption",
+    }, "Current settings vs captured restoration destination");
+    table.append(caption);
+    const head = el("div", {
+      className: "control-transfer-row control-transfer-head", role: "row",
+    });
     for (const label of ["Setting", "Current profile", "Restore destination"])
       head.append(el("span", {role: "columnheader"}, label));
     table.append(head);
     for (const key of PROFILE_FIELDS) {
-      const row = el("div", {className: "control-transfer-row", role: "row",
-        dataset: {field: key}});
       const unit = key === "gdes_w" || key === "blo_w" || key === "bup_w"
         ? " W" : key === "timeout_s" ? " s" : "";
       const valueText = value => value === null || value === undefined
         ? "—" : `${value}${unit}`;
       const differs = current[key] !== undefined &&
         Number(current[key]) !== Number(dest[key]);
+      const row = el("div", {
+        className: "control-transfer-row" + (differs ? " is-changed" : ""),
+        role: "row", dataset: {field: key},
+      });
       row.append(
         el("span", {className: "control-transfer-label"}, PROFILE_LABELS[key]),
-        el("strong", {}, valueText(current[key])),
-        el("strong", {className: differs ? "control-transfer-changed" : ""},
-          valueText(dest[key])));
+        el("strong", {role: "cell"}, valueText(current[key])),
+        el("strong", {
+          className: differs ? "control-transfer-changed" : "", role: "cell",
+        }, valueText(dest[key])));
       table.append(row);
     }
     host.append(table);
     const steps = Array.isArray(preview.steps) ? preview.steps : [];
-    host.append(el("p", {className: "control-note"},
+    const technical = el("details", {
+      className: "control-modal-technical",
+      id: "unified-stop-restore-technical",
+    });
+    technical.append(el("summary", {},
+      "Technical details — ordered restoration steps and snapshot digest"));
+    const technicalBody = el("div", {
+      className: "control-modal-technical-body",
+    });
+    if (preview.original_snapshot_digest) {
+      technicalBody.append(el("p", {
+        className: "control-modal-technical-line",
+        id: "unified-stop-restore-digest",
+      }, `Original snapshot digest: ${preview.original_snapshot_digest}`));
+    }
+    technicalBody.append(el("p", {className: "control-modal-technical-line"},
       `Ordered restoration steps (${steps.length}):`));
     if (steps.length) {
       const list = el("ol", {className: "unified-restore-steps"});
@@ -2222,14 +2561,17 @@ function renderRestoreModal() {
           `${step.kind || "step"} → ${step.target || "target"} · ` +
           `${step.register_hex || step.register_address || "—"} · words [${words}]${values}`));
       }
-      host.append(list);
+      technicalBody.append(list);
     } else {
-      host.append(el("p", {className: "control-note"},
+      technicalBody.append(el("p", {className: "control-modal-technical-line"},
         "No differing restoration steps are required; destination matches the captured original."));
     }
+    technical.append(technicalBody);
+    host.append(technical);
   }
   const confirm = state.elements?.restoreConfirm;
   const cancel = state.elements?.restoreCancel;
+  const close = state.elements?.restoreModalClose;
   if (confirm) {
     const confirmDisabled = Boolean(
       !available.available || modalState.busy || state.actionBusy || state.reconciling);
@@ -2243,6 +2585,13 @@ function renderRestoreModal() {
     cancel.disabled = Boolean(modalState.busy);
     cancel.title = modalState.busy
       ? "Stop & Restore in progress." : "Cancel Stop & Restore without changes.";
+  }
+  if (close) close.disabled = Boolean(modalState.busy);
+  if (!modal.contains(document.activeElement)) {
+    window.setTimeout(() => {
+      if (!modal.hidden && !modal.contains(document.activeElement))
+        focusControlModal(modal, "#unified-stop-restore-cancel");
+    }, 0);
   }
 }
 
@@ -2407,9 +2756,21 @@ async function deleteSelectedProfile() {
   if (state.profileBusy || state.actionBusy) return;
   const name = state.elements.profileSelect?.value;
   if (!name) return;
-  if (!window.confirm(
-      `Delete named operating profile "${name}"? This never changes the active ` +
-      "or stored reference and never writes the inverter.")) return;
+  const confirmed = await requestControlConfirmation({
+    title: `Delete named EMS profile “${name}”?`,
+    actionLabel: "Delete profile",
+    cancelLabel: "Keep profile",
+    message: "This removes only the saved named profile. It never changes the " +
+      "active or stored EMS reference and never writes the inverter.",
+    tone: "danger",
+    facts: [["Profile", name]],
+    details: [
+      "Action: delete named operating profile",
+      `Profile name: ${name}`,
+      "No activation and no inverter write is performed.",
+    ],
+  });
+  if (!confirmed) return;
   state.profileBusy = true;
   setFeedback("", `Deleting named profile ${name}…`);
   renderProfileEditor();
@@ -2769,69 +3130,108 @@ function buildOverview() {
 }
 
 function buildProfileModal() {
-  const modal = el("div", {className: "control-auth-modal",
-    id: "unified-profile-apply-modal", hidden: "hidden"});
-  const card = el("section", {className: "control-card control-auth-dialog unified-dialog",
+  const modal = el("div", {
+    className: "control-auth-modal control-modal-standard",
+    id: "unified-profile-apply-modal", hidden: "hidden",
+  });
+  const card = el("section", {
+    className: "control-card control-auth-dialog unified-dialog " +
+      "control-modal-card control-modal-primary",
     id: "unified-profile-apply-card", role: "dialog", "aria-modal": "true",
-    "aria-labelledby": "unified-profile-apply-title"});
-  const head = el("div", {className: "control-auth-dialog-head"});
-  head.append(
-    el("h3", {id: "unified-profile-apply-title"}, "Review automatic profile change"),
-    el("span", {className: "control-note", id: "unified-profile-apply-digest"}, ""));
+    "aria-labelledby": "unified-profile-apply-title", tabindex: "-1",
+  });
+  const head = el("div", {
+    className: "control-auth-dialog-head control-modal-head",
+  });
+  const heading = el("div", {className: "control-modal-heading"});
+  heading.append(
+    el("span", {className: "control-modal-eyebrow"}, "Profile change"),
+    el("h3", {id: "unified-profile-apply-title"},
+      "Review automatic profile change"));
+  const close = el("button", {
+    type: "button", className: "control-modal-close",
+    id: "unified-profile-apply-close",
+    "aria-label": "Close profile change review",
+  }, "Close");
+  head.append(heading, close);
   card.append(head);
-  const body = el("div", {className: "unified-dialog-body",
-    id: "unified-profile-apply-body", "aria-live": "polite"});
-  const actions = el("div", {className: "control-button-row"});
-  const confirm = el("button", {type: "button", className: "control-primary",
-    id: "unified-profile-apply-confirm"}, "Confirm apply");
+  const body = el("div", {
+    className: "unified-dialog-body control-modal-body",
+    id: "unified-profile-apply-body", "aria-live": "polite",
+  });
+  const actions = el("div", {className: "control-modal-footer"});
   const cancel = el("button", {type: "button",
     id: "unified-profile-apply-cancel"}, "Cancel");
+  const confirm = el("button", {type: "button", className: "control-primary",
+    id: "unified-profile-apply-confirm"}, "Apply profile change");
   confirm.addEventListener("click", () => { confirmProfileApply().catch(console.error); });
   cancel.addEventListener("click", closeProfileModal);
-  actions.append(confirm, cancel);
+  close.addEventListener("click", closeProfileModal);
+  actions.append(cancel, confirm);
   card.append(body, actions);
   modal.append(card);
   modal.addEventListener("click", event => {
     if (event.target === modal) closeProfileModal();
   });
+  bindControlModalKeyboard(modal, card, closeProfileModal);
   state.elements.profileModal = modal;
   state.elements.profileModalBody = body;
   state.elements.profileConfirm = confirm;
   state.elements.profileCancel = cancel;
-  state.elements.profileModalDigest = head.querySelector(
-    "#unified-profile-apply-digest");
+  state.elements.profileModalClose = close;
   return modal;
 }
 
 function buildRestoreModal() {
-  const modal = el("div", {className: "control-auth-modal",
-    id: "unified-stop-restore-modal", hidden: "hidden"});
-  const card = el("section", {className: "control-card control-auth-dialog unified-dialog",
+  const modal = el("div", {
+    className: "control-auth-modal control-modal-standard",
+    id: "unified-stop-restore-modal", hidden: "hidden",
+  });
+  const card = el("section", {
+    className: "control-card control-auth-dialog unified-dialog " +
+      "control-modal-card control-modal-danger",
     id: "unified-stop-restore-card", role: "dialog", "aria-modal": "true",
-    "aria-labelledby": "unified-stop-restore-title"});
-  const head = el("div", {className: "control-auth-dialog-head"});
-  head.append(el("h3", {id: "unified-stop-restore-title"},
-    "Review Stop & Restore destination"));
+    "aria-labelledby": "unified-stop-restore-title", tabindex: "-1",
+  });
+  const head = el("div", {
+    className: "control-auth-dialog-head control-modal-head",
+  });
+  const heading = el("div", {className: "control-modal-heading"});
+  heading.append(
+    el("span", {className: "control-modal-eyebrow"}, "Stop & Restore"),
+    el("h3", {id: "unified-stop-restore-title"},
+      "Review Stop & Restore destination"));
+  const close = el("button", {
+    type: "button", className: "control-modal-close",
+    id: "unified-stop-restore-close",
+    "aria-label": "Close Stop and Restore review",
+  }, "Close");
+  head.append(heading, close);
   card.append(head);
-  const body = el("div", {className: "unified-dialog-body",
-    id: "unified-stop-restore-body", "aria-live": "polite"});
-  const actions = el("div", {className: "control-button-row"});
-  const confirm = el("button", {type: "button", className: "control-restore-button",
-    id: "unified-stop-restore-confirm"}, "Confirm Stop & Restore");
+  const body = el("div", {
+    className: "unified-dialog-body control-modal-body",
+    id: "unified-stop-restore-body", "aria-live": "polite",
+  });
+  const actions = el("div", {className: "control-modal-footer"});
   const cancel = el("button", {type: "button",
     id: "unified-stop-restore-cancel"}, "Cancel");
+  const confirm = el("button", {type: "button", className: "control-restore-button",
+    id: "unified-stop-restore-confirm"}, "Confirm Stop & Restore");
   confirm.addEventListener("click", () => { confirmRestoreAction().catch(console.error); });
   cancel.addEventListener("click", closeRestoreModal);
-  actions.append(confirm, cancel);
+  close.addEventListener("click", closeRestoreModal);
+  actions.append(cancel, confirm);
   card.append(body, actions);
   modal.append(card);
   modal.addEventListener("click", event => {
     if (event.target === modal) closeRestoreModal();
   });
+  bindControlModalKeyboard(modal, card, closeRestoreModal);
   state.elements.restoreModal = modal;
   state.elements.restoreModalBody = body;
   state.elements.restoreConfirm = confirm;
   state.elements.restoreCancel = cancel;
+  state.elements.restoreModalClose = close;
   return modal;
 }
 
@@ -2968,6 +3368,147 @@ function primaryRestorationState(controller, modeInfo, {configured}) {
     selected = candidates.find(item => item.kind === preferredKind) || manualCandidate;
   }
   return {candidates, ambiguous, selected, manualCandidate, emsCandidate};
+}
+
+function manualRestorationModalOptions(controller, modeInfo, destinationText) {
+  const manualState = state.manual || {};
+  const payload = manualState.payload || {};
+  const manual = payload.manual_research || {};
+  const session = payload.session || {};
+  const restoration = manual.restoration || {};
+  const current = restoration.current_verified_values ||
+    session.current_verified_values || {};
+  const destination = restoration.original_values ||
+    session.original_values || {};
+  const table = profileComparisonTable(current, destination, {
+    currentLabel: "Current verified",
+    destinationLabel: "Restoration destination",
+    title: "Current settings vs captured restoration destination",
+  });
+  const retainsPeak = Boolean(
+    restoration.persistent_thresholds_retained ||
+    restoration.peak_restoration_classification &&
+    String(restoration.peak_restoration_classification).startsWith("B_"));
+  const warnings = [
+    "The active manual session restores its captured destination before Local control becomes clean.",
+    retainsPeak
+      ? "Accepted classification B restores the original operating mode only and retains configured persistent Peak Shaving thresholds."
+      : "Restoration is verified by immediate readback and is never retried automatically.",
+  ];
+  const details = [
+    `Manual session: ${session.session_id || manualState.session_id || "—"}`,
+    `Restoration destination: ${destinationText}`,
+    `Destination scope: ${restoration.destination ||
+      payload.restoration_destination || "captured_original"}`,
+    "No further experimental write is sent while restoring and switching to Local.",
+  ];
+  if (restoration.last_restore?.status) {
+    details.push(`Last restoration status: ${restoration.last_restore.status}`);
+  }
+  return {
+    title: "Restore original settings and switch to Local control?",
+    actionLabel: "Restore & switch to Local",
+    cancelLabel: "Stay in Manual",
+    message: "Switching to Local requires the active manual session to restore " +
+      "its captured destination first. Review the current and destination values " +
+      "before confirming; nothing is sent until you confirm.",
+    tone: "danger",
+    eyebrow: "Local restoration",
+    table,
+    warnings,
+    details,
+    detailsSummary: "Technical details — session and restoration context",
+  };
+}
+
+function emsActionModalOptions(controller, action, label, {
+  supervised = false, payload = {},
+} = {}) {
+  const config = configValues();
+  const current = appliedProfileForOverview(controller) || {};
+  const desired = config.desired || controller?.configuration?.desired ||
+    controller?.profile?.desired || {};
+  let table = null;
+  let title = `${label}?`;
+  let actionLabel = label;
+  let message = "Review the action and its settings impact before confirming.";
+  let warnings = [];
+  let details = [
+    `Action: ${action}`,
+    `Profile: fixed_passive`,
+    `Payload: ${JSON.stringify(payload || {})}`,
+  ];
+  if (action === "start") {
+    title = supervised ? "Start supervised EMS commissioning?"
+      : "Start external EMS regulation?";
+    actionLabel = supervised ? "Start supervised EMS" : "Start EMS regulation";
+    message = "Start autonomous Fixed Passive EMS control? Exclusive ownership " +
+      "is acquired and only differing settings are written after fresh preflight " +
+      "and immediate readback verification.";
+    table = profileComparisonTable(current, desired, {
+      currentLabel: "Current verified",
+      destinationLabel: "EMS stored profile",
+      title: "Current settings vs EMS stored profile",
+    });
+    warnings = [
+      "Fresh preflight, ownership validation and immediate FC03 readback are required before any write.",
+      "Restoration obligations, authorization scope and write reserve are preserved; no automatic retry.",
+    ];
+    if (supervised) {
+      warnings.push("Single bounded supervised attempt; manual supervision and Stop & Restore remain required.");
+    } else {
+      warnings.push("Exclusive autonomous ownership is acquired; only differing settings are written.");
+    }
+  } else if (action === "transfer-activate") {
+    title = "Transfer manual settings and activate EMS?";
+    actionLabel = "Transfer & activate EMS";
+    message = "Transfer the stored EMS profile and verified manual settings to " +
+      "autonomous EMS regulation? Existing restoration obligations are preserved; " +
+      "fresh preflight and immediate readback remain required.";
+    table = profileComparisonTable(current, desired, {
+      currentLabel: "Current manual settings",
+      destinationLabel: "EMS stored profile",
+      title: "Current manual settings vs EMS stored profile",
+    });
+    warnings = [
+      "No intermediate restoration is performed; settings and ownership transfer explicitly.",
+      "Fresh preflight, change-only writes and immediate FC03 readback are required.",
+      "Restoration obligations and write reserve are preserved; no automatic retry.",
+    ];
+  } else if (action === "activate-reference") {
+    title = "Activate the stored EMS reference?";
+    actionLabel = "Activate stored reference";
+    message = "Apply the stored EMS reference now? The controller runs fresh " +
+      "preflight and change-only writes while preserving the restoration " +
+      "obligation and reserve.";
+    const active = activeProfile(controller) || config.actual || {};
+    table = profileComparisonTable(active, desired, {
+      currentLabel: "Active applied profile",
+      destinationLabel: "Stored desired reference",
+      title: "Active applied profile vs stored desired reference",
+    });
+    warnings = [
+      "Only differing settings are written after fresh preflight and immediate readback.",
+      "Restoration obligation and restoration write reserve remain preserved.",
+    ];
+  } else if (action === "reconcile") {
+    title = "Reconcile unresolved physical write?";
+    actionLabel = "Reconcile (read-only)";
+    message = "Reconcile the unresolved write with a fresh read-only read? " +
+      "No physical write is sent.";
+    warnings = [
+      "Read-only reconciliation; no physical command or restoration write is transmitted.",
+    ];
+  }
+  return {
+    confirmTitle: title,
+    confirmActionLabel: actionLabel,
+    confirmMessage: message,
+    confirmTable: table,
+    confirmWarnings: warnings,
+    confirmDetails: details,
+    confirmDetailsSummary: "Technical details — action and safety context",
+  };
 }
 
 function renderPrimaryOperatorControls({controller, configured, staleControls}) {
@@ -3192,7 +3733,7 @@ function renderPrimaryOperatorControls({controller, configured, staleControls}) 
   const localButton = optionButton("local", "Local", localDetail, localTransition);
   const manualButton = optionButton("manual", "Manual", manualDetail, manualTransition);
   const emsButton = optionButton("ems", "EMS", emsDetail, emsTransition);
-  localButton.addEventListener("click", () => {
+  localButton.addEventListener("click", async () => {
     if (!localTransition.available) return;
     const action = localTransition.action;
     if (action === "none") return;
@@ -3201,17 +3742,18 @@ function renderPrimaryOperatorControls({controller, configured, staleControls}) 
       render();
       return;
     }
-    state.controlModeOverride = null;
     if (action === "manual_restore") {
-      if (!window.confirm(
-          "Switch to Local control? The active manual session must first restore " +
-          `its destination: ${manualRestoreDestination}. ` +
-          "Restoration is verified and never retried automatically.")) return;
+      const confirmed = await requestControlConfirmation(
+        manualRestorationModalOptions(controller, modeInfo,
+          manualRestoreDestination));
+      if (!confirmed) return;
+      state.controlModeOverride = null;
       state.pendingControlTransition = "local";
       state.pendingControlDevice = state.deviceId;
       window.dispatchEvent(new CustomEvent("ari:control-request-manual-restore"));
       return;
     }
+    state.controlModeOverride = null;
     if (action === "stop_restore") {
       openRestoreModal();
       return;
@@ -3251,22 +3793,22 @@ function renderPrimaryOperatorControls({controller, configured, staleControls}) 
     if (action === "none") return;
     state.controlModeOverride = null;
     if (action === "transfer_activate") {
-      runExecutionAction("transfer-activate", "Transfer settings to EMS", {
-        confirmText: "Transfer the stored EMS profile and verified manual settings " +
-          "to autonomous EMS regulation? Existing restoration obligations are " +
-          "preserved; fresh preflight and readback verification remain required.",
-      }).catch(console.error);
+      const options = emsActionModalOptions(
+        controller, "transfer-activate", "Transfer settings to EMS");
+      runExecutionAction("transfer-activate", "Transfer settings to EMS",
+        options).catch(console.error);
       return;
     }
     if (action === "start") {
       const supervised = Boolean(execution.supervised_commissioning ||
         execution.execution_mode === "supervised_commissioning");
+      const options = emsActionModalOptions(
+        controller, "start", supervised
+          ? "Start supervised external EMS" : "Start external EMS",
+        {supervised});
       runExecutionAction("start", supervised
-        ? "Start supervised external EMS" : "Start external EMS", {
-        confirmText: supervised
-          ? "Start supervised EMS commissioning? Consumes the single bounded attempt, writes only Fixed Passive 0/100/400 differences after fresh preflight/readback, monitors battery/protection continuously, and requires manual Stop & Restore. No retry or unattended reactivation."
-          : "Start autonomous Fixed Passive EMS? Exclusive ownership is acquired, the stored profile is applied with change-only verified writes, and restoration obligations are preserved.",
-      }).catch(console.error);
+        ? "Start supervised external EMS" : "Start external EMS",
+      options).catch(console.error);
     }
   });
   authoritySegmented.append(localButton, manualButton, emsButton);
@@ -3375,6 +3917,7 @@ function renderPrimaryOperatorControls({controller, configured, staleControls}) 
     disabled: (!chosen || !chosen.available || state.actionBusy) ? "disabled" : undefined,
     "aria-disabled": String(!chosen || !chosen.available || Boolean(state.actionBusy)),
   });
+
   const destinationText = restoration.ambiguous && !chosen
     ? "Select which restoration obligation to apply — the obligations have different destinations."
     : chosen
@@ -3629,7 +4172,9 @@ function renderPanel() {
   const manualMode = manualContext.manualOwnership;
   const manualSessionActive = manualContext.manualSessionActive;
   const actionButton = (action, label, id, {primary = false, danger = false,
-    title = "", confirmText = "", openManual = false, payload = {},
+    title = "", confirmText = "", confirmTitle = "", confirmActionLabel = "",
+    confirmMessage = "", confirmTable = null, confirmWarnings = [],
+    confirmDetails = "", openManual = false, payload = {},
     emergency = false, onClick = null, availabilityOverride = null} = {}) => {
     const availability = availabilityOverride ||
       actionAvailability(execution, action);
@@ -3661,7 +4206,8 @@ function renderPanel() {
         return;
       }
       runExecutionAction(action, label, {
-        confirmText, openManual, payload,
+        confirmText, confirmTitle, confirmActionLabel, confirmMessage,
+        confirmTable, confirmWarnings, confirmDetails, openManual, payload,
       }).catch(console.error);
     });
     return button;
@@ -3669,6 +4215,10 @@ function renderPanel() {
   const advancedActions = el("div", {
     className: "operator-advanced-actions", id: "ems-advanced-actions",
   });
+  const startModal = emsActionModalOptions(
+    controller, "start",
+    supervised ? "Start supervised external EMS" : "Start external EMS",
+    {supervised});
   const startButton = actionButton("start",
     supervised ? "Start supervised external EMS" : "Start external EMS",
     "ems-start-ems", {
@@ -3678,21 +4228,23 @@ function renderPanel() {
         : (execution.active_profile
           ? "Return to the last active Fixed Passive profile with fresh preflight; pending stored reference changes require Activate reference"
           : "Load stored Fixed Passive profile, capture original obligation and start"),
-      confirmText: supervised
-        ? "Start supervised EMS commissioning? Consumes the single bounded attempt, writes only Fixed Passive 0/100/400 differences after fresh preflight/readback, monitors battery/protection continuously, and requires manual Stop & Restore. No retry or unattended reactivation."
-        : "Start autonomous Fixed Passive EMS? Exclusive ownership is acquired and only differing settings are written.",
+      ...startModal,
     });
+  const transferModal = emsActionModalOptions(
+    controller, "transfer-activate", "Transfer & Activate");
   const transferActivate = actionButton("transfer-activate", "Transfer & Activate",
     "ems-transfer-activate", {
       title: "Transfer verified manual settings/ownership without intermediate restoration",
-      confirmText: "Transfer verified manual settings and ownership to EMS now?",
+      ...transferModal,
     });
   const pauseButton = actionButton("pause", "Pause external EMS", "ems-pause-ems", {
     title: "Suspend automatic external regulation without changing inverter settings",
   });
+  const reconcileModal = emsActionModalOptions(
+    controller, "reconcile", "Reconcile", {payload: {confirm: true}});
   const reconcileButton = actionButton("reconcile", "Reconcile", "ems-reconcile", {
     title: "Read-only reconciliation of an unresolved physical write",
-    confirmText: "Reconcile the unresolved write with a fresh read-only read? No write is sent.",
+    ...reconcileModal,
     payload: {confirm: true},
   });
   advancedActions.append(el("span", {className: "operator-choice-title"},
@@ -3984,13 +4536,12 @@ function renderPanel() {
       }, state.actionBusy ? "Activating…" : "Activate reference");
       activate.addEventListener("click", () => {
         const target = desired;
+        const payload = {expected_desired: {...target}};
+        const options = emsActionModalOptions(
+          controller, "activate-reference", "Activate reference",
+          {payload});
         runExecutionAction("activate-reference", "Activate reference", {
-          payload: {expected_desired: {...target}},
-          confirmText: `Activate stored reference (Mode ${target.mode}, ` +
-            `Gdes ${target.gdes_w} W, Blo ${target.blo_w} W, Bup ` +
-            `${target.bup_w} W)? The controller runs fresh preflight and ` +
-            `change-only writes while preserving the restoration obligation ` +
-            `and reserve.`,
+          ...options, payload,
         }).catch(console.error);
       });
       settings.append(activate);

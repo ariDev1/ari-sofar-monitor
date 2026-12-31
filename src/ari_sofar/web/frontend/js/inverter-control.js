@@ -18,7 +18,8 @@ import {
   mountUnifiedControl, refreshUnifiedControl, setUnifiedControlActive,
   setUnifiedControlDevice, pauseUnifiedControl, setUnifiedRefreshTrigger,
   updateUnifiedManualState, emsManualTransferAvailability,
-  authoritativeScheduleReadback,
+  authoritativeScheduleReadback, requestControlConfirmation,
+  bindControlModalKeyboard, focusControlModal,
 } from "./ems-controller.js";
 import {ELECTRICAL_CLASSES, electricalPresentation, applyElectricalValue}
   from "./color-semantics.js";
@@ -1300,17 +1301,35 @@ function mountSkeleton() {
   statusBand.append(statusTop, stateGrid);
 
   // Session authorization stays a compact dialog opened only when needed.
-  const authModal = el("div", {className: "control-auth-modal", id: "control-auth-modal"});
-  const authCard = el("section", {className: "control-card control-auth-dialog",
+  const authModal = el("div", {
+    className: "control-auth-modal control-modal-standard",
+    id: "control-auth-modal",
+  });
+  const authCard = el("section", {
+    className: "control-card control-auth-dialog control-modal-card " +
+      "control-modal-primary",
     id: "control-authorization-card", role: "dialog", "aria-modal": "true",
-    "aria-labelledby": "control-auth-title"});
-  const authDialogHead = el("div", {className: "control-auth-dialog-head"});
-  const authClose = el("button", {type: "button", id: "control-auth-close",
-    "aria-label": "Close authorization dialog"}, "Close");
-  authDialogHead.append(el("h3", {id: "control-auth-title"}, "Session authorization"), authClose);
+    "aria-labelledby": "control-auth-title", tabindex: "-1",
+  });
+  const authDialogHead = el("div", {
+    className: "control-auth-dialog-head control-modal-head",
+  });
+  const authHeading = el("div", {className: "control-modal-heading"});
+  authHeading.append(
+    el("span", {className: "control-modal-eyebrow"},
+      "Manual control authorization"),
+    el("h3", {id: "control-auth-title"}, "Session authorization"));
+  const authClose = el("button", {
+    type: "button", id: "control-auth-close", className: "control-modal-close",
+    "aria-label": "Close authorization dialog",
+  }, "Close");
+  authDialogHead.append(authHeading, authClose);
   authCard.append(authDialogHead);
+  const authBody = el("div", {
+    className: "control-modal-body", id: "control-auth-body",
+  });
   const authSummary = el("p", {className: "control-note", id: "control-authorization-summary"}, "—");
-  authCard.append(authSummary);
+  authBody.append(authSummary);
   const authForm = el("div", {className: "control-auth-form", id: "control-auth-form"});
   const authStandardControls = el("div", {className: "control-auth-standard-controls",
     id: "control-auth-standard-controls"});
@@ -1393,7 +1412,10 @@ function mountSkeleton() {
   const authorizeAckText = el("span", {id: "control-authorize-ack-text"}, "");
   const authorizeAckLabel = el("label", {className: "control-check", for: "control-authorize-ack"});
   authorizeAckLabel.append(authorizeAck, authorizeAckText);
-  const authButtons = el("div", {className: "control-button-row"});
+  const authButtons = el("div", {
+    className: "control-button-row control-modal-footer",
+    id: "control-auth-footer",
+  });
   const authorizeStart = el("button", {type: "button", className: "control-primary", id: "control-authorize-start"}, "Authorize & start session");
   const authorizeRestore = el("button", {type: "button", className: "control-primary",
     id: "control-authorize-restore"}, "Authorize restoration & finish");
@@ -1418,28 +1440,44 @@ function mountSkeleton() {
     authScopeSummary, authCompatibilityNote, authPolicyDescription,
     authPolicyLimits, authValidityDetail);
   authTechnical.append(authTechnicalBody);
-  authForm.append(authFields, authOptional, authorizeAckLabel, authButtons,
-    authTechnical);
+  authForm.append(authFields, authOptional, authorizeAckLabel, authTechnical);
   const authStatusDetail = el("p", {className: "control-note", id: "control-auth-status-detail"}, "");
-  authCard.append(authForm, authStatusDetail);
+  authBody.append(authForm, authStatusDetail);
+  authCard.append(authBody, authButtons);
   authModal.append(authCard);
   authModal.hidden = true;
 
   // Compact verified manual -> EMS shadow reference transfer dialog.
-  const emsTransferModal = el("div", {className: "control-auth-modal",
-    id: "control-ems-transfer-modal"});
+  const emsTransferModal = el("div", {
+    className: "control-auth-modal control-modal-standard",
+    id: "control-ems-transfer-modal",
+  });
   emsTransferModal.hidden = true;
   const emsTransferCard = el("section", {
-    className: "control-card control-auth-dialog control-ems-transfer-dialog",
+    className: "control-card control-auth-dialog control-ems-transfer-dialog " +
+      "control-modal-card control-modal-primary",
     id: "control-ems-transfer-card", role: "dialog", "aria-modal": "true",
-    "aria-labelledby": "control-ems-transfer-title"});
-  const emsTransferHead = el("div", {className: "control-auth-dialog-head"});
-  const emsTransferClose = el("button", {type: "button",
-    id: "control-ems-transfer-close", "aria-label": "Close transfer to EMS dialog"}, "Close");
-  emsTransferHead.append(el("h3", {id: "control-ems-transfer-title"},
-    "Save current settings to EMS"), emsTransferClose);
-  const emsTransferBody = el("div", {className: "control-ems-transfer-body",
-    id: "control-ems-transfer-body", "aria-live": "polite"});
+    "aria-labelledby": "control-ems-transfer-title", tabindex: "-1",
+  });
+  const emsTransferHead = el("div", {
+    className: "control-auth-dialog-head control-modal-head",
+  });
+  const emsTransferHeading = el("div", {className: "control-modal-heading"});
+  emsTransferHeading.append(
+    el("span", {className: "control-modal-eyebrow"},
+      "Save verified manual settings"),
+    el("h3", {id: "control-ems-transfer-title"},
+      "Save current settings to EMS"));
+  const emsTransferClose = el("button", {
+    type: "button", id: "control-ems-transfer-close",
+    className: "control-modal-close",
+    "aria-label": "Close transfer to EMS dialog",
+  }, "Close");
+  emsTransferHead.append(emsTransferHeading, emsTransferClose);
+  const emsTransferBody = el("div", {
+    className: "control-ems-transfer-body control-modal-body",
+    id: "control-ems-transfer-body", "aria-live": "polite",
+  });
   emsTransferCard.append(emsTransferHead, emsTransferBody);
   emsTransferModal.append(emsTransferCard);
 
@@ -2086,7 +2124,7 @@ function mountSkeleton() {
     advanced, advancedBody, liveStrip, liveGrid, researchDetails,
     operatorState, operatorStateDetail, operatorDetails, operatorPopover,
     operatorTechnical,
-    authOpen, authModal, authClose, authCard,
+    authOpen, authModal, authClose, authCard, authFooter: authButtons,
     emsTransferOpen, emsTransferModal, emsTransferClose, emsTransferBody,
     authSummary, authForm, authStandardControls, authStandardTitle,
     authStandardList, authSetupNote, authScopeSummary,
@@ -2293,11 +2331,17 @@ function mountSkeleton() {
     state.authDialogDismissed = false;
     render();
   });
-  authClose.addEventListener("click", () => {
+  const closeAuthDialog = () => {
     state.authDialogOpen = false;
     state.authDialogDismissed = true;
     render();
+  };
+  authClose.addEventListener("click", closeAuthDialog);
+  authModal.addEventListener("click", event => {
+    if (event.target === authModal) closeAuthDialog();
   });
+  bindControlModalKeyboard(authModal, authCard, closeAuthDialog);
+  bindControlModalKeyboard(emsTransferModal, emsTransferCard, closeEmsTransfer);
   authorizeStart.addEventListener("click", () => authorizeAndStart());
   authorizeRestore.addEventListener("click", () => authorizeRestoration());
   startSession.addEventListener("click", () => startAuthorizedSession());
@@ -2561,6 +2605,11 @@ function updateAuthorizationButtons() {
   e.authorizeRestore.hidden = !manual.restoration_renewal_available;
   e.startSession.hidden = Boolean(!auth.granted || session);
   e.cancelAuth.hidden = Boolean(!auth.granted || session);
+  if (e.authFooter) {
+    e.authFooter.hidden = Boolean(
+      e.authorizeStart.hidden && e.authorizeRestore.hidden &&
+      e.startSession.hidden && e.cancelAuth.hidden);
+  }
   updateAuthorizationValidityDetail(formValidation);
   updateAuthorizationScopeCount();
 }
@@ -2623,9 +2672,12 @@ function renderEmsWorkflow(payload, manual, session) {
     : "";
 }
 
-async function runEmsWorkflowAction(action, label, confirmText) {
+async function runEmsWorkflowAction(action, label, confirmOptions = null) {
   if (!state.active || state.emsWorkflowBusy) return;
-  if (confirmText && !window.confirm(confirmText)) return;
+  if (confirmOptions) {
+    const confirmed = await requestControlConfirmation(confirmOptions);
+    if (!confirmed || !state.active || state.emsWorkflowBusy) return;
+  }
   state.emsWorkflowBusy = true;
   state.message = `${label}…`;
   render();
@@ -2890,6 +2942,12 @@ function renderAuthorization(payload, manual, session) {
       : (auth.error ? `Authorization file invalid: ${auth.error}` :
          "No active authorization."));
   e.authModal.hidden = !state.authDialogOpen;
+  if (state.authDialogOpen && !e.authModal.contains(document.activeElement)) {
+    window.setTimeout(() => {
+      if (!e.authModal.hidden && !e.authModal.contains(document.activeElement))
+        focusControlModal(e.authModal, "#control-auth-close");
+    }, 0);
+  }
   sameText(e.authOpen, session ? "Manual authorization"
     : auth.granted ? "Authorization active" : "Authorize manual control");
   e.authOpen.setAttribute("aria-expanded", String(state.authDialogOpen));
@@ -6862,9 +6920,58 @@ async function updateActivePeak(payload, limits) {
     return;
   }
   const [buy, sell] = keys.map(k => limits[k]);
-  if (!window.confirm(`Switch to Self-use, save import ${buy} W and export ${sell} W, ` +
-      "verify both, then return to Peak Shaving? Limits persist after Restore & finish. " +
-      "A failure can leave Self-use active.")) return;
+  const previousBuy = old.peak_shaving_threshold_1_w;
+  const previousSell = old.peak_shaving_threshold_2_w;
+  const confirmed = await requestControlConfirmation({
+    title: "Update persistent Peak Shaving thresholds?",
+    eyebrow: "Persistent threshold update",
+    actionLabel: "Save thresholds",
+    cancelLabel: "Keep thresholds",
+    tone: "warning",
+    message: "Switch to Self-use, save import " + buy + " W and export " +
+      sell + " W, verify both, then return to Peak Shaving. Limits persist " +
+      "after Restore & finish. A failure can leave Self-use active.",
+    table: {
+      title: "Current verified settings vs destination after update",
+      columns: ["Setting", "Current verified", "Destination"],
+      rows: [
+        {
+          key: "energy_storage_mode", label: "Operating mode",
+          values: ["Peak Shaving (4)",
+            "Peak Shaving (4) · temporary Self-use during write"],
+          changed: [false, true],
+        },
+        {
+          key: "peak_shaving_threshold_1_w", label: "Import limit",
+          values: [`${previousBuy} W`, `${buy} W`],
+          changed: [false, previousBuy !== buy],
+        },
+        {
+          key: "peak_shaving_threshold_2_w", label: "Export limit",
+          values: [`${previousSell} W`, `${sell} W`],
+          changed: [false, previousSell !== sell],
+        },
+      ],
+    },
+    steps: [
+      "Switch to Self-use (0)",
+      `Save persistent import ${buy} W / export ${sell} W`,
+      "Return to Peak Shaving (4)",
+    ],
+    warnings: [
+      "Thresholds are persistent NVM configuration and remain stored after Restore & finish.",
+      "The sequence temporarily switches to Self-use; a failure can leave Self-use active.",
+      "Three supervised commands are verified and read back in order; no automatic retry.",
+    ],
+    details: [
+      "1. Switch to Self-use (mode 0) · register 0x1110/1 · words [0]",
+      `2. Save persistent thresholds · register 0x1130/4 · words [0, ${buy}, 0, ${sell}]`,
+      "3. Return to Peak Shaving (mode 4) · register 0x1110/1 · words [4]",
+      "Each step is separately reviewed and verified; execution stops on failure or uncertainty.",
+    ],
+    detailsSummary: "Technical details — register sequence",
+  });
+  if (!confirmed) return;
 
   const steps = [
     ["Self-use", {energy_storage_mode: 0}, 0x1110, [0]],
@@ -6982,31 +7089,75 @@ function discardPendingChanges() {
   render();
 }
 
-function applyPlanConfirmation(plan, payload) {
-  const lines = plan.steps.map((step, index) =>
-    `${index + 1}. ${step.summary || step.label}`);
+function applyPlanModalOptions(plan, payload) {
   const header = plan.steps.length > 1
     ? `Apply ${plan.steps.length} supervised commands in this order?`
-    : `Apply this change?`;
-  if (plan.modeChanged && plan.destination) {
-    const current = plan.verifiedMode === null || plan.verifiedMode === undefined
-      ? "unverified" : `${modeLabel(plan.verifiedMode)} (${plan.verifiedMode})`;
-    lines.unshift(`Operating-mode transition: ${current} → ` +
-      operatingModeDestinationText(plan.destination));
-  }
-  const notes = [];
+    : "Apply this change?";
+  const rows = plan.changes.map(item => {
+    const from = formatPendingValue(item.from, item.unit);
+    const to = formatPendingValue(item.to, item.unit);
+    return {
+      key: item.key, label: item.label,
+      values: [from, to],
+      changed: [false, String(item.from) !== String(item.to)],
+    };
+  });
+  const table = rows.length ? {
+    title: "Current verified settings vs destination after apply",
+    columns: ["Setting", "Current verified", "Destination"],
+    rows,
+  } : null;
+  const warnings = [];
   const peakStep = plan.steps.find(step => step.kind === "peak_shaving_thresholds");
   if (peakStep) {
-    notes.push("Peak Shaving thresholds are persistent and may remain stored after returning to Self-use.");
+    warnings.push("Peak Shaving thresholds are persistent and may remain stored after returning to Self-use.");
   }
   if (plan.steps.some(step => step.kind === "remote_on_off" &&
       Number(step.values.remote_on_off) === 0)) {
-    notes.push("Remote power off is an operational stop only, not electrical isolation; expected RemoteShutdown fault 162 may appear while stopped and must clear after restore.");
+    warnings.push("Remote power off is an operational stop only, not electrical isolation; expected RemoteShutdown fault 162 may appear while stopped and must clear after restore.");
   }
   if (plan.steps.length > 1) {
-    notes.push("Each command is separately reviewed, verified and read back; execution stops immediately on failure or uncertainty.");
+    warnings.push("Each command is separately reviewed, verified and read back; execution stops immediately on failure or uncertainty.");
   }
-  return [header, ...lines, ...notes].join("\n");
+  let transition = "";
+  if (plan.modeChanged && plan.destination) {
+    const current = plan.verifiedMode === null || plan.verifiedMode === undefined
+      ? "unverified" : `${modeLabel(plan.verifiedMode)} (${plan.verifiedMode})`;
+    transition = `Operating-mode transition: ${current} → ` +
+      operatingModeDestinationText(plan.destination) + ". ";
+  }
+  const details = plan.steps.map((step, index) => {
+    const address = Number(step.address);
+    const register = Number.isFinite(address)
+      ? `0x${address.toString(16).padStart(4, "0")}` : "—";
+    const width = step.width !== undefined ? `/${step.width}` : "";
+    const values = step.values && typeof step.values === "object"
+      ? Object.entries(step.values)
+        .map(([key, value]) => `${key}=${value}`).join(", ") : "—";
+    const words = Array.isArray(step.rawWords)
+      ? ` · words [${step.rawWords.join(", ")}]` : "";
+    return `${index + 1}. ${step.summary || step.label} · ` +
+      `register ${register}${width} · values ${values}${words}`;
+  });
+  details.push("No automatic retry; each command is separately reviewed, " +
+    "verified and read back.");
+  return {
+    title: header,
+    eyebrow: "Apply pending changes",
+    actionLabel: plan.steps.length > 1
+      ? `Apply ${plan.steps.length} changes` : "Apply change",
+    cancelLabel: "Cancel — no command sent",
+    tone: plan.steps.some(step => step.kind === "remote_on_off" &&
+      Number(step.values.remote_on_off) === 1) ? "danger" : "warning",
+    message: transition +
+      "Review the changed values and exact ordered steps before confirming. " +
+      "No command is sent until you confirm.",
+    table,
+    steps: plan.steps.map(step => step.summary || step.label),
+    warnings,
+    details,
+    detailsSummary: "Technical details — registers, values and raw words",
+  };
 }
 
 async function executeApplyPlan(plan) {
@@ -7220,11 +7371,14 @@ async function applyPendingChanges() {
   if (plan.steps.length > 1 || plan.modeChanged ||
       plan.steps.some(step => step.kind === "remote_on_off" &&
         Number(step.values.remote_on_off) === 0)) {
-    if (!window.confirm(applyPlanConfirmation(plan, payload))) {
+    const confirmed = await requestControlConfirmation(
+      applyPlanModalOptions(plan, payload));
+    if (!confirmed) {
       state.message = "Apply cancelled — no command sent.";
       render();
       return;
     }
+    if (!state.active || !state.deviceId || state.busy) return;
   }
   await executeApplyPlan(plan);
 }
@@ -7839,6 +7993,15 @@ function renderEmsTransferModal() {
   if (!host || !state.elements?.emsTransferModal) return;
   state.elements.emsTransferModal.hidden = !state.emsTransfer.open;
   if (!state.emsTransfer.open) return;
+  const modal = state.elements.emsTransferModal;
+  if (!modal.contains(document.activeElement)) {
+    window.setTimeout(() => {
+      if (!modal.hidden && !modal.contains(document.activeElement))
+        focusControlModal(modal, "#control-ems-transfer-close");
+    }, 0);
+  }
+  const closeButton = state.elements.emsTransferClose;
+  if (closeButton) closeButton.disabled = Boolean(state.emsTransfer.busy);
   host.replaceChildren();
   const transfer = state.emsTransfer;
   const preview = transfer.preview;
@@ -7856,7 +8019,7 @@ function renderEmsTransferModal() {
       noChange
         ? `Already matches the stored EMS profile — verified; no change needed${readTime ? ` · ${readTime}` : ""} · no inverter command sent · restoration unchanged.`
         : `Stored EMS profile updated and verified · Previous profile preserved for rollback${readTime ? ` · ${readTime}` : ""} · no inverter command sent · restoration unchanged · control authority unchanged.`));
-    const actions = el("div", {className: "control-button-row"});
+    const actions = el("div", {className: "control-modal-footer"});
     const close = el("button", {type: "button", className: "control-primary",
       id: "control-ems-transfer-done"}, "Done");
     close.addEventListener("click", closeEmsTransfer);
@@ -7869,11 +8032,14 @@ function renderEmsTransferModal() {
       transfer.error));
   }
   if (!preview) {
-    const actions = el("div", {className: "control-button-row"});
+    const actions = el("div", {className: "control-modal-footer"});
+    const cancel = el("button", {type: "button",
+      id: "control-ems-transfer-cancel"}, "Cancel");
+    cancel.addEventListener("click", closeEmsTransfer);
     const recapture = el("button", {type: "button", className: "control-primary",
       id: "control-ems-transfer-recapture"}, "Load preview");
     recapture.addEventListener("click", () => refreshEmsTransferPreview().catch(console.error));
-    actions.append(recapture);
+    actions.append(cancel, recapture);
     host.append(actions);
     return;
   }
@@ -7898,22 +8064,33 @@ function renderEmsTransferModal() {
       : identical
         ? "Already matches the stored EMS profile — no transfer is needed."
         : "Confirm to update EMS shadow reference."));
-  const table = el("div", {className: "control-transfer-table", role: "table",
-    "aria-label": "Existing EMS profile versus proposed verified manual settings"});
-  const head = el("div", {className: "control-transfer-row control-transfer-head", role: "row"});
+  const table = el("div", {
+    className: "control-transfer-table control-modal-table", role: "table",
+    "aria-label": "Existing EMS profile versus proposed verified manual settings",
+  });
+  const caption = el("div", {
+    className: "control-modal-table-title", role: "caption",
+  }, "Existing EMS stored profile vs proposed verified manual settings");
+  table.append(caption);
+  const head = el("div", {
+    className: "control-transfer-row control-transfer-head", role: "row",
+  });
   for (const label of ["Setting", "Existing EMS stored", "Proposed manual"]) {
     head.append(el("span", {role: "columnheader"}, label));
   }
   table.append(head);
   for (const [key, label] of fields) {
-    const row = el("div", {className: "control-transfer-row", role: "row"});
     const changed = (existing?.[key] ?? null) !== (proposed?.[key] ?? null);
+    const row = el("div", {
+      className: "control-transfer-row" + (changed ? " is-changed" : ""),
+      role: "row",
+    });
     row.append(
-      el("span", {className: "control-transfer-label"}, label),
-      el("strong", {className: changed ? "control-transfer-changed" : ""},
-        emsProfileValue(key, existing?.[key])),
-      el("strong", {className: changed ? "control-transfer-changed" : ""},
-        emsProfileValue(key, proposed?.[key])));
+      el("span", {className: "control-transfer-label", role: "rowheader"}, label),
+      el("strong", {className: changed ? "control-transfer-changed" : "",
+        role: "cell"}, emsProfileValue(key, existing?.[key])),
+      el("strong", {className: changed ? "control-transfer-changed" : "",
+        role: "cell"}, emsProfileValue(key, proposed?.[key])));
     table.append(row);
   }
   host.append(table);
@@ -7924,15 +8101,23 @@ function renderEmsTransferModal() {
     (candidate.active_manual_session
       ? "Manual session active · restoration unchanged · shadow reference only."
       : "Restoration unchanged · shadow reference only.")));
-  const evidenceDetails = el("details", {className: "control-transfer-evidence",
-    id: "control-ems-transfer-evidence"});
+  const evidenceDetails = el("details", {
+    className: "control-transfer-evidence control-modal-technical",
+    id: "control-ems-transfer-evidence",
+  });
   evidenceDetails.append(el("summary", {}, "Evidence details"));
-  const evidenceBody = el("div", {className: "control-transfer-evidence-body"});
+  const evidenceBody = el("div", {
+    className: "control-transfer-evidence-body control-modal-technical-body",
+  });
   const timeoutCompatible = Number(proposed.timeout_s) === 0 &&
     Number(proposed.timeout_action) === 0;
   evidenceBody.append(el("p", {className: "control-note"},
     `Verified FC03 readback · freshness limit ${candidate.max_age_s ?? "—"} s · ` +
     `timeout/action ${timeoutCompatible ? "0/0 compatible" : "incompatible"}`));
+  if (candidate.digest) {
+    evidenceBody.append(el("p", {className: "control-note"},
+      `Preview digest: ${candidate.digest}`));
+  }
   const evidenceList = el("ul", {className: "control-transfer-evidence-list"});
   for (const [key, label] of fields) {
     const item = evidence[key] || {};
@@ -7950,7 +8135,7 @@ function renderEmsTransferModal() {
   bindExpandable(evidenceDetails, "inverter-control:control-ems-transfer-evidence",
     {defaultOpen: false});
   host.append(evidenceDetails);
-  const actions = el("div", {className: "control-button-row"});
+  const actions = el("div", {className: "control-modal-footer"});
   const confirmReason = preview.ready && !identical
     ? "Confirm transfer to EMS shadow reference"
     : (identical
@@ -7961,7 +8146,7 @@ function renderEmsTransferModal() {
   const confirm = el("button", {type: "button", className: "control-primary",
     id: "control-ems-transfer-confirm",
     title: confirmReason},
-    transfer.busy ? "Saving…" : "Save to EMS stored profile");
+    transfer.busy ? "Saving…" : "Save to EMS profile");
   confirm.disabled = Boolean(
     !preview.ready || transfer.busy || !candidate.digest || identical);
   confirm.addEventListener("click", () => confirmEmsTransfer().catch(console.error));
@@ -7972,7 +8157,7 @@ function renderEmsTransferModal() {
   const cancel = el("button", {type: "button", id: "control-ems-transfer-cancel"}, "Cancel");
   cancel.disabled = transfer.busy;
   cancel.addEventListener("click", closeEmsTransfer);
-  actions.append(confirm, recapture, cancel);
+  actions.append(cancel, recapture, confirm);
   host.append(actions);
 }
 

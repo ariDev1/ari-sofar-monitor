@@ -122,23 +122,26 @@ def test_local_manual_summary_mode_destination_and_manual_workspace_browser(tmp_
                 assert "Bup" not in destination_text
                 _screenshot(page, "control-panel-passive-destination.png")
 
-                seen = {}
-
-                def dismiss(dialog):
-                    seen["message"] = dialog.message
-                    dialog.dismiss()
-
-                page.once("dialog", dismiss)
                 page.locator("#control-apply-changes").click()
-                page.wait_for_timeout(200)
-                assert "Operating-mode transition:" in seen["message"]
-                assert "Self-use (0) → Passive (3)" in seen["message"]
+                confirm = page.locator("#control-confirm-modal")
+                confirm.wait_for(state="visible", timeout=5000)
+                confirm_text = confirm.inner_text()
+                assert "Operating-mode transition:" in confirm_text
+                assert "Self-use (0) → Passive (3)" in confirm_text
+                assert "Switch to Passive (3)" in confirm_text
+                assert "control-modal-table" in confirm.locator(
+                    "#control-confirm-body").inner_html()
                 assert service["fake_client"].writes == []
+                page.locator("#control-confirm-cancel").click()
+                confirm.wait_for(state="hidden", timeout=5000)
                 assert "cancelled" in page.locator(
                     "#control-message").inner_text().lower()
+                assert service["fake_client"].writes == []
 
-                page.once("dialog", lambda dialog: dialog.accept())
                 page.locator("#control-apply-changes").click()
+                confirm.wait_for(state="visible", timeout=5000)
+                page.locator("#control-confirm-action").click()
+                confirm.wait_for(state="hidden", timeout=5000)
                 page.wait_for_function(
                     "() => document.getElementById('unified-mode')"
                     "?.textContent?.trim() === 'Passive (3)'", timeout=30000)
@@ -296,9 +299,18 @@ def test_three_mode_selector_all_six_transitions_with_existing_workflows(tmp_pat
                 assert proxy.execution.state == "monitoring"
                 assert proxy.execution.calls[-1][0] == "release-manual-ownership"
 
-                # Local -> EMS (existing Start EMS workflow with confirmation).
-                page.once("dialog", lambda dialog: dialog.accept())
+                # Local -> EMS (styled Start EMS confirmation with settings table).
                 page.locator("#control-authority-ems").click()
+                confirm = page.locator("#control-confirm-modal")
+                confirm.wait_for(state="visible", timeout=5000)
+                assert "Start external EMS" in confirm.inner_text()
+                assert "control-modal-table" in confirm.locator(
+                    "#control-confirm-body").inner_html()
+                assert "control-modal-technical" in confirm.locator(
+                    "#control-confirm-body").inner_html()
+                assert proxy.execution.calls[-1][0] == "release-manual-ownership"
+                page.locator("#control-confirm-action").click()
+                confirm.wait_for(state="hidden", timeout=5000)
                 _wait_mode(page, "ems")
                 assert proxy.execution.state == "active_regulation"
                 assert proxy.execution.calls[-1][0] == "start"
@@ -323,8 +335,14 @@ def test_three_mode_selector_all_six_transitions_with_existing_workflows(tmp_pat
                 page.locator("#control-auth-modal").wait_for(
                     state="visible", timeout=5000)
                 page.locator("#control-auth-close").click()
-                page.once("dialog", lambda dialog: dialog.accept())
                 page.locator("#control-ems-return").click()
+                confirm = page.locator("#control-confirm-modal")
+                confirm.wait_for(state="visible", timeout=5000)
+                assert "Transfer manual settings and activate EMS?" in (
+                    confirm.inner_text())
+                assert proxy.execution.calls[-1][0] != "transfer-activate"
+                page.locator("#control-confirm-action").click()
+                confirm.wait_for(state="hidden", timeout=5000)
                 _wait_mode(page, "ems")
                 assert proxy.execution.state == "active_regulation"
                 assert proxy.execution.calls[-1][0] == "transfer-activate"
@@ -483,6 +501,130 @@ def test_final_control_refinements_authority_auth_and_fresh_verified_readback(
                     "Verified —")
                 assert "999 W" not in page.locator(
                     "#control-gdes-verified").inner_text()
+                assert not errors, errors
+            finally:
+                page.close()
+                browser.close()
+    finally:
+        service["stop"]()
+
+
+def test_control_styled_modal_keyboard_cancel_guard_and_no_dispatch_browser(tmp_path):
+    playwright = pytest.importorskip("playwright.sync_api")
+    service = _start_control_service(tmp_path, with_template=True)
+    try:
+        with playwright.sync_playwright() as tool:
+            browser = tool.chromium.launch()
+            page = browser.new_page(viewport={"width": 1440, "height": 1024})
+            errors = []
+            page.on("pageerror", lambda error: errors.append(str(error)))
+            page.on("console", lambda message: errors.append(message.text)
+                    if message.type == "error" else None)
+            try:
+                _open_control_workspace(page, service)
+                # Authorization dialog uses the shared modal shell; Escape
+                # cancels without creating authorization.
+                page.locator("#ems-manual-control-open").click()
+                auth_modal = page.locator("#control-auth-modal")
+                auth_modal.wait_for(state="visible", timeout=5000)
+                auth_card = page.locator("#control-authorization-card")
+                assert "control-modal-card" in (
+                    auth_card.get_attribute("class") or "")
+                assert auth_modal.locator("#control-auth-title").inner_text() == (
+                    "Session authorization")
+                assert auth_modal.locator(".control-modal-eyebrow").count() == 1
+                assert auth_modal.locator("#control-auth-footer").is_visible()
+                assert not service["auth_path"].exists()
+                page.keyboard.press("Escape")
+                auth_modal.wait_for(state="hidden", timeout=5000)
+                assert not service["auth_path"].exists()
+                assert service["fake_client"].writes == []
+
+                page.locator("#ems-manual-control-open").click()
+                auth_modal.wait_for(state="visible", timeout=5000)
+                _authorize_ui(page)
+                page.wait_for_function(
+                    "() => document.getElementById('control-status-badge')"
+                    "?.textContent?.trim() === 'Session active'", timeout=20000)
+                _select_mode(page, "3")
+                page.wait_for_function(
+                    "() => !document.getElementById('control-apply-changes').disabled",
+                    timeout=5000)
+                assert service["fake_client"].writes == []
+
+                page.locator("#control-apply-changes").click()
+                modal = page.locator("#control-confirm-modal")
+                modal.wait_for(state="visible", timeout=5000)
+                card = page.locator("#control-confirm-card")
+                assert card.get_attribute("role") == "dialog"
+                assert card.get_attribute("aria-modal") == "true"
+                assert page.locator("#control-confirm-action").inner_text().strip() == (
+                    "Apply change")
+                assert page.locator("#control-confirm-cancel").inner_text().strip() == (
+                    "Cancel — no command sent")
+                body = page.locator("#control-confirm-body")
+                assert body.locator(".control-modal-table").count() == 1
+                assert body.locator(
+                    ".control-transfer-row.is-changed").count() >= 1
+                assert "Passive (3)" in body.locator(
+                    ".control-transfer-row.is-changed").first.inner_text()
+                assert body.locator(".control-transfer-changed").count() >= 1
+                technical = body.locator("#control-confirm-technical")
+                assert technical.count() == 1
+                assert not technical.evaluate("node => node.open")
+                assert "register 0x1110" in technical.text_content()
+                assert service["fake_client"].writes == []
+                page.wait_for_function(
+                    "() => document.getElementById('control-confirm-card')"
+                    "?.contains(document.activeElement) === true", timeout=5000)
+
+                # Re-invoking the action while the modal is open cannot open a
+                # second modal or queue an extra command.
+                page.locator("#control-apply-changes").evaluate(
+                    "button => button.click()")
+                page.wait_for_timeout(100)
+                assert page.locator("#control-confirm-modal").count() == 1
+                page.keyboard.press("Tab")
+                assert page.evaluate(
+                    "() => document.getElementById('control-confirm-card')"
+                    "?.contains(document.activeElement) === true")
+                assert service["fake_client"].writes == []
+
+                page.keyboard.press("Escape")
+                modal.wait_for(state="hidden", timeout=5000)
+                assert service["fake_client"].writes == []
+                assert "cancelled" in page.locator(
+                    "#control-message").inner_text().lower()
+
+                page.locator("#control-apply-changes").click()
+                modal.wait_for(state="visible", timeout=5000)
+                page.locator("#control-confirm-action").click()
+                modal.wait_for(state="hidden", timeout=5000)
+                page.wait_for_function(
+                    "() => document.getElementById('unified-mode')"
+                    "?.textContent?.trim() === 'Passive (3)'", timeout=30000)
+                assert service["fake_client"].writes == [(0x1110, [3])]
+
+                # Local restoration confirmation shows current vs captured
+                # destination, highlights changes, and sends nothing on cancel.
+                page.locator("#control-authority-local").click()
+                modal.wait_for(state="visible", timeout=5000)
+                restore_text = modal.inner_text()
+                assert "Restore original settings and switch to Local control?" in (
+                    restore_text)
+                assert "Restore & switch to Local" in restore_text
+                assert "Stay in Manual" in restore_text
+                assert modal.locator(".control-modal-table").count() == 1
+                assert modal.locator(
+                    ".control-transfer-row.is-changed").count() >= 1
+                assert not modal.locator("#control-confirm-technical").evaluate(
+                    "node => node.open")
+                assert service["fake_client"].writes == [(0x1110, [3])]
+                page.locator("#control-confirm-cancel").click()
+                modal.wait_for(state="hidden", timeout=5000)
+                assert service["fake_client"].writes == [(0x1110, [3])]
+                assert page.locator("#control-body").get_attribute(
+                    "data-control-mode") == "manual"
                 assert not errors, errors
             finally:
                 page.close()

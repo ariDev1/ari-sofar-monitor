@@ -527,7 +527,7 @@ def test_peak_shaving_independent_threshold_edits_and_active_mode_message_browse
             page.on("console", lambda message: errors.append(message.text)
                     if message.type == "error" else None)
             _open_control_workspace(page, service)
-            page.locator("#control-authorize-open").click()
+            page.locator("#ems-manual-control-open").click()
             page.locator("#control-auth-modal").wait_for(
                 state="visible", timeout=5000)
             _open_auth_permissions(page)
@@ -598,8 +598,14 @@ def test_peak_shaving_independent_threshold_edits_and_active_mode_message_browse
             page.wait_for_function(
                 "() => !document.getElementById('control-apply-changes').disabled",
                 timeout=5000)
-            page.once("dialog", lambda dialog: dialog.dismiss())
             button.click()
+            confirm = page.locator("#control-confirm-modal")
+            confirm.wait_for(state="visible", timeout=5000)
+            assert "Apply 3 supervised commands" in confirm.inner_text()
+            assert "0x1130" in confirm.locator(
+                "#control-confirm-technical").text_content()
+            page.locator("#control-confirm-cancel").click()
+            confirm.wait_for(state="hidden", timeout=5000)
             page.wait_for_timeout(200)
             assert fake.writes == before
             if replace_review:
@@ -614,8 +620,10 @@ def test_peak_shaving_independent_threshold_edits_and_active_mode_message_browse
                         assert response.json()["review"]["executable"]
                     route.continue_()
                 page.route("**/control/apply", compete)
-            page.once("dialog", lambda dialog: dialog.accept())
             button.click()
+            confirm.wait_for(state="visible", timeout=5000)
+            page.locator("#control-confirm-action").click()
+            confirm.wait_for(state="hidden", timeout=5000)
             page.wait_for_function("""() => /Stopped at|Peak Shaving verified/.test(
                 document.getElementById('control-message').textContent)""",
                 timeout=20000)
