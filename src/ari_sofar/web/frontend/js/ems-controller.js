@@ -661,8 +661,170 @@ function openManualControlPanel() {
 
 function requestUnifiedRefresh() {
   if (refreshHook) {
-    try { refreshHook(); return; } catch (error) { console.error(error); }
+    try { return Promise.resolve(refreshHook()); }
+    catch (error) { console.error(error); return Promise.resolve(false); }
   }
+  return Promise.resolve(false);
+}
+
+async function refreshAfterControlAction() {
+  if (!state.open) return false;
+  if (refreshHook) {
+    try {
+      const refreshed = await requestUnifiedRefresh();
+      if (refreshed !== false) return true;
+    } catch (error) {
+      console.error(error);
+    }
+  }
+  try {
+    return await refreshStatus({force: true});
+  } catch (error) {
+    console.error(error);
+    return false;
+  }
+}
+
+function verifiedActionFeedback(action, result, label, {refreshed = false} = {}) {
+  const configured = Boolean(state.status?.configured ??
+    state.controlEnvelope?.configured ?? false);
+  const stale = controlsAreStale();
+  const controller = mergedController();
+  const controlSummary = authoritativeControlMode(controller, {
+    configured, staleControls: stale,
+  });
+  const regulationSummary = emsRegulationSummary(controller, {configured});
+  const execution = controller?.execution || {};
+  const resultMessage = String(result?.message || "").trim();
+  if (!refreshed) {
+    return {
+      text: `${label} response received — resulting control state could not be refreshed; ` +
+        "verify current status before relying on this result",
+      tone: "warning",
+    };
+  }
+  if (action === "stop-restore") {
+    if (controlSummary.code === "local" && controlSummary.state === "local" && !stale) {
+      const details = [];
+      if (result?.restored_verified === true) {
+        details.push("original settings restored and freshly verified");
+      } else if (result?.changed === true || /restored and.*verified/i.test(resultMessage)) {
+        details.push("original settings restored and verified");
+      } else if (result?.no_change === true) {
+        details.push("original settings already matched");
+      }
+      return {
+        text: "EMS regulation ended — Local control active" +
+          (details.length ? ` · ${details.join(" · ")}` : ""),
+        tone: "good",
+      };
+    }
+    return {
+      text: "Stop & Restore response received — Local control not confirmed; " +
+        "verify current status before relying on the result",
+      tone: "warning",
+    };
+  }
+  if (action === "release-manual-ownership") {
+    if (controlSummary.code === "local" && controlSummary.state === "local" && !stale) {
+      return {
+        text: "Manual ownership released — Local control active" +
+          (result?.physical_transmission === false
+            ? " · no inverter write performed" : ""),
+        tone: "good",
+      };
+    }
+    return {
+      text: "Manual ownership release response received — Local control not confirmed; " +
+        "verify current status",
+      tone: "warning",
+    };
+  }
+  if (action === "manual-control") {
+    if (controlSummary.code === "manual") {
+      return {
+        text: `Manual control active — autonomous EMS writes stopped · ${controlSummary.detail}`,
+        tone: "good",
+      };
+    }
+    return {
+      text: "Manual control response received — Manual control not confirmed; verify current status",
+      tone: "warning",
+    };
+  }
+  if (action === "start" || action === "transfer-activate") {
+    const activeVerified = execution.state === "active_regulation" &&
+      execution.active_regulation === true &&
+      execution.regulation_confirmed === true && !stale;
+    if (activeVerified) {
+      const supervised = Boolean(execution.supervised_commissioning ||
+        execution.execution_mode === "supervised_commissioning");
+      const base = action === "transfer-activate"
+        ? (result?.no_change === true
+          ? "Transfer complete — EMS regulation active"
+          : "Manual settings transferred — EMS regulation active")
+        : supervised
+          ? "Supervised EMS regulation active — Fixed Passive profile verified"
+          : "EMS regulation active — Fixed Passive profile verified";
+      const preserved = execution.restoration_required === true
+        ? " · restoration obligation preserved" : "";
+      return {text: base + preserved, tone: "good"};
+    }
+    return {
+      text: `${label} response received — EMS regulation not confirmed active; ` +
+        "verify current status before relying on the result",
+      tone: "warning",
+    };
+  }
+  if (action === "pause") {
+    const inactive = ["paused", "monitoring"].includes(execution.state) &&
+      execution.active_regulation !== true &&
+      execution.regulation_confirmed !== true && !stale;
+    if (inactive) {
+      const base = execution.state === "paused"
+        ? "EMS regulation paused — settings unchanged"
+        : "EMS regulation inactive — settings unchanged";
+      const preserved = execution.restoration_required === true
+        ? " · restoration obligation preserved" : "";
+      return {text: base + preserved, tone: "good"};
+    }
+    return {
+      text: "Pause response received — inactive EMS regulation not confirmed; verify current status",
+      tone: "warning",
+    };
+  }
+  if (action === "activate-reference") {
+    const active = activeProfile(controller);
+    const desired = controller?.configuration?.desired ||
+      configValues().desired || {};
+    if (active && sameProfile(active, desired) && !stale) {
+      const noChange = result?.no_change === true || result?.changed === false;
+      const preserved = execution.restoration_required === true
+        ? " · restoration obligation preserved" : "";
+      return {
+        text: noChange
+          ? "Stored reference already active — no write sent"
+          : "Stored reference activated — active applied profile verified" + preserved,
+        tone: "good",
+      };
+    }
+    return {
+      text: "Stored reference activation response received — active applied profile " +
+        "not confirmed; verify current status",
+      tone: "warning",
+    };
+  }
+  if (action === "reconcile") {
+    const text = resultMessage
+      ? resultMessage.replace(/;\s*EMS stopped\.?/i, " — EMS regulation ended")
+      : "Read-only reconciliation complete — no write was sent";
+    return {text, tone: "good"};
+  }
+  const fallback = resultMessage || `${label} complete`;
+  return {
+    text: fallback.replace(/;\s*EMS stopped\.?/i, " — EMS regulation ended"),
+    tone: "good",
+  };
 }
 
 async function runExecutionAction(action, label, {
@@ -709,8 +871,10 @@ async function runExecutionAction(action, label, {
     if (result?.request_status !== "success") {
       throw new Error(result?.message || `${label} was refused`);
     }
-    state.message = result.message || `${label} complete`;
-    state.feedback = {tone: "good", text: state.message};
+    const refreshed = await refreshAfterControlAction();
+    const feedback = verifiedActionFeedback(action, result, label, {refreshed});
+    state.message = feedback.text;
+    state.feedback = {tone: feedback.tone, text: feedback.text};
     succeeded = true;
     if (openManual || action === "manual-control") {
       openManualControlPanel();
@@ -722,16 +886,6 @@ async function runExecutionAction(action, label, {
     state.feedback = {tone: "danger", text: state.error};
   } finally {
     state.actionBusy = false;
-    if (state.open) {
-      if (action === "manual-control" || action === "start" ||
-          action === "stop-restore" || action === "pause" ||
-          action === "reconcile" || action === "transfer-activate" ||
-          action === "release-manual-ownership") {
-        requestUnifiedRefresh();
-      } else {
-        await refreshStatus();
-      }
-    }
     render();
   }
   return succeeded;
@@ -1764,6 +1918,345 @@ function overviewOperation(controller, ownership) {
   };
 }
 
+function formatRemainingLabel(value) {
+  const seconds = Number(value);
+  if (!Number.isFinite(seconds) || seconds < 0) return "";
+  const minutes = Math.max(0, Math.ceil(seconds / 60));
+  if (minutes >= 60) return `${Math.floor(minutes / 60)} h ${minutes % 60} min`;
+  return `${minutes} min`;
+}
+
+function manualAuthorizationSummary(manual, session, auth) {
+  if (manual?.restoration_renewal_available) {
+    return {
+      text: session
+        ? "Restoration authorization required to finish session"
+        : "Restoration authorization required",
+      tone: "warning",
+    };
+  }
+  if (auth?.granted) {
+    const label = auth.purpose === "restore_only"
+      ? "Restoration-only authorization" : "Authorization active";
+    if (session) {
+      const remaining = auth.remaining_s ?? auth.session_remaining_s;
+      const remainingText = remaining !== null && remaining !== undefined
+        ? formatRemainingLabel(remaining) : "";
+      return {
+        text: `${label} · session active` +
+          (remainingText ? ` · ${remainingText} remaining` : ""),
+        tone: "good",
+      };
+    }
+    return {text: `${label} · session not started`, tone: "neutral"};
+  }
+  if (session) return {text: "Session active · authorization inactive", tone: "warning"};
+  if (auth?.error) return {text: "Authorization invalid — re-authorize", tone: "danger"};
+  return {text: "Authorization required · session not started", tone: "warning"};
+}
+
+function authoritativeControlMode(controller, {
+  configured = false, staleControls = false,
+} = {}) {
+  const manualContext = manualControlContext(controller);
+  const {manual, session, auth} = manualRuntime();
+  const ems = emsRegulationStatus(controller);
+  const execution = controller?.execution || {};
+  const info = executionStateInfo(controller);
+  const stateName = ems.rawState || execution.state || "monitoring";
+  const restorationObligation = Boolean(
+    execution.restoration_required === true ||
+    execution.feed_in_limit_restoration_required === true ||
+    execution.power_factor_restoration_required === true ||
+    execution.peak_shaving_restoration_required === true ||
+    execution.operating_mode_restoration_required === true);
+  const restorationFailed = execution.restoration_failed === true;
+  const unresolved = Boolean(
+    execution.unresolved_write || execution.recovery_required === true ||
+    restorationFailed || execution.state_persistence_failed === true ||
+    execution.execution_state_corrupt === true);
+  const actionPendingText = state.actionBusy
+    ? "Control action in progress — verify resulting state"
+    : state.pendingControlTransition === "local"
+      ? "Restoring manual session before Local control"
+      : "";
+  const overridePendingText = state.controlModeOverride === "manual"
+    ? "Manual authorization pending — authoritative control mode unchanged"
+    : state.controlModeOverride
+      ? `Pending ${state.controlModeOverride} selection — not applied`
+      : "";
+  const pendingText = [overridePendingText, actionPendingText]
+    .filter(Boolean).join(" · ");
+  const pending = Boolean(pendingText);
+  const stale = Boolean(configured && (staleControls ||
+    state.status?.transient_timeout || state.status?.persistent_timeout));
+  const appendDetail = (base, extra) => [base, extra].filter(Boolean).join(" · ");
+  if (manualContext.manualOwnership || manualContext.manualSessionActive) {
+    const authContext = manualAuthorizationSummary(manual, session, auth);
+    let detail = authContext.text;
+    if (restorationObligation) detail += " · restoration obligation pending";
+    if (unresolved) {
+      detail += restorationFailed
+        ? " · restoration failed — recovery required"
+        : " · recovery/reconciliation required";
+    }
+    if (actionPendingText) detail += ` · ${actionPendingText}`;
+    return {
+      code: "manual", value: "Manual", detail,
+      tone: unresolved ? "danger" : "warning",
+      ownership: "manual", state: "manual",
+      pending: Boolean(actionPendingText),
+      authTone: authContext.tone, rawState: stateName,
+    };
+  }
+  if (configured && (!controller || state.online !== true)) {
+    const timeout = Boolean(state.status?.transient_timeout ||
+      state.status?.persistent_timeout);
+    return {
+      code: "unavailable", value: "Unavailable",
+      detail: appendDetail(
+        timeout ? "EMS controller unreachable — control mode unavailable"
+          : "EMS controller offline — control mode unavailable",
+        pendingText),
+      tone: "danger", ownership: "offline", state: "unavailable",
+      pending, rawState: stateName,
+    };
+  }
+  if (unresolved || restorationFailed ||
+      (!ems.activeRegulation && !ems.holdingOwnership &&
+        restorationObligation &&
+        !["starting", "activating", "restoring", "recovering",
+          "communication_lost"].includes(stateName))) {
+    const reason = restorationFailed
+      ? "Restoration failed — recovery required before control"
+      : execution.unresolved_write
+        ? "Unresolved physical write — read-only reconciliation required"
+        : execution.recovery_required
+          ? "Recovery required — reconcile or restore before control"
+          : "Restoration obligation outstanding — Local control not clean";
+    return {
+      code: "blocked", value: "Blocked", detail: appendDetail(reason, pendingText),
+      tone: "danger", ownership: "offline", state: "blocked",
+      pending, rawState: stateName,
+    };
+  }
+  const emsOwnedOrState = Boolean(
+    ems.activeRegulation || ems.holdingOwnership ||
+    ["starting", "activating", "recovering", "restoring", "paused",
+      "communication_lost", "fault", "recovery_required"].includes(stateName));
+  if (emsOwnedOrState) {
+    let detail;
+    let tone = "good";
+    if (["starting", "activating", "restoring", "recovering"].includes(stateName)) {
+      detail = `${info.label} — transitional state`;
+      tone = "warning";
+    } else if (stateName === "paused") {
+      detail = "Paused — restoration obligation preserved";
+      tone = "warning";
+    } else if (["communication_lost", "fault", "recovery_required"].includes(stateName)) {
+      detail = `${info.label} — recovery required before further control`;
+      tone = "danger";
+    } else if (info.activeUnconfirmed) {
+      detail = "Active regulation unconfirmed — fresh verification required";
+      tone = "warning";
+    } else if (info.regulationConfirmed || execution.regulation_confirmed === true) {
+      detail = info.supervised
+        ? "Supervised commissioning active" : "Autonomous Fixed Passive regulation";
+      tone = "good";
+    } else {
+      detail = info.label || "EMS control";
+      tone = "warning";
+    }
+    if (staleControls) detail += " · status stale — last known";
+    if (pendingText) detail += ` · ${pendingText}`;
+    return {
+      code: "ems", value: "EMS", detail, tone,
+      ownership: "automatic", state: "ems", pending, rawState: stateName,
+    };
+  }
+  if (["monitoring", "ready", ""].includes(stateName)) {
+    let detail = "Inverter/LCD control — monitoring only";
+    if (stale) detail += " · last known (status stale)";
+    if (pendingText) detail += ` · ${pendingText}`;
+    return {
+      code: "local", value: "Local", detail,
+      tone: pending ? "warning" : "neutral",
+      ownership: "locked", state: "local", pending, rawState: stateName,
+    };
+  }
+  return {
+    code: "blocked", value: "Blocked",
+    detail: appendDetail(`Blocked — ${info.label || stateName}`, pendingText),
+    tone: "danger", ownership: "offline", state: "blocked",
+    pending, rawState: stateName,
+  };
+}
+
+function pendingOperatingModeChange(controller) {
+  const active = activeProfile(controller);
+  const automatic = Boolean(state.profileDraftDirty && state.profileDraft &&
+    Number(state.profileDraft.mode) !== Number(active?.mode));
+  const manualPending = String(manualRuntime().manualState.pendingSummary || "");
+  const manualModePending = /operating mode/i.test(manualPending) &&
+    !/^no pending changes$/i.test(manualPending.trim());
+  return automatic || manualModePending;
+}
+
+function operatingModeSummary(controller) {
+  const selected = selectedModeForOverview(controller);
+  const mode = selected.actual;
+  const {manualState} = manualRuntime();
+  const status = state.status || {};
+  const linkTimeout = Boolean(status.persistent_timeout ||
+    status.transient_timeout);
+  const manualFresh = manualState.verifiedModeNumber !== null &&
+    manualState.verifiedModeNumber !== undefined;
+  const controllerPresent = Boolean(controller && (
+    controller.contract || controller.execution || controller.configuration));
+  const stale = Boolean(mode !== null && (linkTimeout ||
+    (controllerPresent && !publicationIsFresh(controller) && !manualFresh)));
+  if (mode === null) {
+    return {
+      value: "Unavailable",
+      detail: stale
+        ? "Last known operating mode unavailable — status stale"
+        : "Authoritative operating mode unavailable",
+      tone: "danger", state: "unavailable", mode: null, pending: false,
+    };
+  }
+  const value = modeOperatorLabel(mode);
+  const pending = pendingOperatingModeChange(controller);
+  if (stale) {
+    return {
+      value, detail: "Last known — authoritative status stale",
+      tone: "warning", state: "stale", mode, pending,
+    };
+  }
+  if (pending) {
+    return {
+      value, detail: "Pending operating-mode change visible in Pending settings",
+      tone: "warning", state: "pending", mode, pending: true,
+    };
+  }
+  return {
+    value, detail: "Verified from authoritative operating-mode readback",
+    tone: "neutral", state: "verified", mode, pending: false,
+  };
+}
+
+function emsRegulationSummary(controller, {configured = false} = {}) {
+  const status = state.status || {};
+  const execution = controller?.execution || {};
+  const info = executionStateInfo(controller);
+  const online = state.online === true && Boolean(controller);
+  if (configured === false || status.configured === false) {
+    return {
+      value: "Unavailable", detail: "Automatic EMS not configured for this Viewer",
+      tone: "neutral", state: "unavailable", rawState: info.state,
+    };
+  }
+  if (!online) {
+    const timeout = Boolean(status.persistent_timeout ||
+      status.transient_timeout);
+    return {
+      value: "Unavailable",
+      detail: timeout
+        ? "EMS controller unreachable — regulation state unavailable"
+        : "EMS controller offline — regulation state unavailable",
+      tone: "danger", state: "unavailable", rawState: info.state,
+    };
+  }
+  const rawState = info.state;
+  if (rawState === "active_regulation") {
+    const backendConfirmed = execution.active_regulation === true &&
+      execution.regulation_confirmed === true;
+    if (backendConfirmed) {
+      if (info.regulationConfirmed) {
+        return {
+          value: "Active",
+          detail: info.supervised
+            ? "Supervised commissioning active · verified"
+            : "Autonomous regulation active · verified",
+          tone: "good", state: "active", rawState,
+        };
+      }
+      return {
+        value: "Active",
+        detail: "Active regulation unconfirmed — fresh verification required",
+        tone: "warning", state: "active-unconfirmed", rawState,
+      };
+    }
+    return {
+      value: "Transitional",
+      detail: "Active regulation unconfirmed — fresh verification required",
+      tone: "warning", state: "transitional", rawState,
+    };
+  }
+  if (["starting", "activating", "restoring", "recovering"].includes(rawState)) {
+    return {
+      value: "Transitional", detail: `${info.label} — regulation not yet active`,
+      tone: "warning", state: "transitional", rawState,
+    };
+  }
+  if (rawState === "paused") {
+    return {
+      value: "Inactive",
+      detail: "Paused — automatic regulation suspended; settings unchanged",
+      tone: "warning", state: "inactive", rawState,
+    };
+  }
+  if (rawState === "manual_ownership") {
+    return {
+      value: "Inactive", detail: "Manual control active — EMS writes stopped",
+      tone: "neutral", state: "inactive", rawState,
+    };
+  }
+  if (rawState === "communication_lost") {
+    return {
+      value: "Unavailable",
+      detail: "Communication lost — autonomous writes stopped; recovery required",
+      tone: "danger", state: "unavailable", rawState,
+    };
+  }
+  if (["fault", "recovery_required", "blocked"].includes(rawState)) {
+    return {
+      value: "Unavailable",
+      detail: `${info.label} — regulation blocked; recovery required`,
+      tone: "danger", state: "unavailable", rawState,
+    };
+  }
+  const detail = execution.configured === false
+    ? "Monitoring — autonomous execution not commissioned"
+    : execution.enabled === false
+      ? "Monitoring — autonomous execution disabled"
+      : "Monitoring — not regulating";
+  return {
+    value: "Inactive", detail, tone: "neutral",
+    state: "inactive", rawState,
+  };
+}
+
+function emsServiceDetail(controller) {
+  const status = state.status || {};
+  const configured = Boolean(status.configured ??
+    state.controlEnvelope?.configured ?? false);
+  if (!configured) return "EMS service: not configured for this Viewer";
+  const online = state.online === true && Boolean(controller);
+  const service = status.service_status || (online ? "online" : "offline");
+  const endpoint = status.endpoint?.address
+    ? `${status.endpoint.address}:${status.endpoint.port ?? "—"}`
+    : "endpoint unavailable";
+  const publication = publicationFor(controller);
+  const publicationText = publication
+    ? `status ${publication.fresh === true ? "fresh" : "stale"} · ` +
+      `evaluated ${fmtTime(publication.evaluated_at)}`
+    : "status publication unavailable";
+  const communication = controller?.communication || {};
+  const communicationText = communication.state
+    ? ` · communication ${communication.state}` : "";
+  return `EMS service ${service} · ${endpoint}${communicationText} · ${publicationText}`;
+}
+
 function pendingAutomaticChanges(active) {
   if (!state.profileDraftDirty || !state.profileDraft || !active) return [];
   return PROFILE_FIELDS.filter(key => {
@@ -1970,6 +2463,88 @@ function operatorWarnings(controller) {
     });
   }
   const execution = controller?.execution || {};
+  const status = state.status || {};
+  const configured = Boolean(status.configured ??
+    state.controlEnvelope?.configured ?? false);
+  if (status.persistent_timeout) {
+    warnings.push({
+      key: "ems-controller-unreachable", tone: "danger",
+      title: "EMS controller unreachable",
+      meaning: "Authoritative EMS status is unavailable; mutating EMS controls are blocked.",
+      detail: `Last successful status ${fmtTime(status.last_success_at)}` +
+        (status.error?.message ? ` · ${status.error.message}` : ""),
+    });
+  } else if (status.transient_timeout) {
+    warnings.push({
+      key: "ems-controller-timeout", tone: "warning",
+      title: "EMS controller status timeout",
+      meaning: "Authoritative EMS status is temporarily delayed; mutating EMS controls are blocked.",
+      detail: `Last successful status ${fmtTime(status.last_success_at)}` +
+        (status.error?.message ? ` · ${status.error.message}` : ""),
+    });
+  } else if (state.online === false && configured) {
+    warnings.push({
+      key: "ems-controller-offline", tone: "danger",
+      title: "EMS controller offline",
+      meaning: "EMS service is unavailable; EMS regulation cannot be confirmed.",
+      detail: status.error?.message || "Controller unreachable",
+    });
+  }
+  const communication = controller?.communication || {};
+  const communicationState = String(communication.state || "").toLowerCase();
+  if (communicationState && !["online", "ok", "healthy"].includes(communicationState)) {
+    warnings.push({
+      key: "ems-communication-state",
+      tone: ["offline", "lost", "failed", "error"].some(item =>
+        communicationState.includes(item)) ? "danger" : "warning",
+      title: "EMS controller communication issue",
+      meaning: `EMS controller communication is ${communication.state}.`,
+      detail: communication.last_error_message ||
+        `Consecutive failures: ${communication.consecutive_failures ?? "—"}`,
+    });
+  } else if (communication.last_error_message) {
+    warnings.push({
+      key: "ems-communication-error", tone: "warning",
+      title: "EMS communication error",
+      meaning: "The EMS controller reported a communication error.",
+      detail: communication.last_error_message,
+    });
+  }
+  if (execution.state === "communication_lost") {
+    warnings.push({
+      key: "ems-communication-lost", tone: "danger",
+      title: "EMS communication lost",
+      meaning: "Autonomous EMS writes are stopped; recovery is required.",
+      detail: execution.reason || "Communication with the inverter was lost.",
+    });
+  }
+  if (execution.recovery_required && !execution.restoration_failed) {
+    warnings.push({
+      key: "ems-recovery-required", tone: "danger", title: "Recovery required",
+      meaning: "EMS control is blocked until recovery or reconciliation completes.",
+      detail: execution.reason || "Review Details / Diagnostics before further control.",
+    });
+  }
+  if (execution.state === "fault") {
+    warnings.push({
+      key: "ems-fault", tone: "danger", title: "EMS controller fault",
+      meaning: "EMS regulation is blocked by a controller fault.",
+      detail: execution.reason || "Inspect controller status before further control.",
+    });
+  }
+  if (controller && state.online === true) {
+    const info = executionStateInfo(controller);
+    if (info.activeUnconfirmed) {
+      warnings.push({
+        key: "ems-regulation-unconfirmed", tone: "warning",
+        title: "EMS regulation unconfirmed",
+        meaning: "Backend reports active regulation but confirmation prerequisites are incomplete.",
+        detail: info.readinessBlockers.length
+          ? info.readinessBlockers.join(", ")
+          : "Fresh authoritative verification is required.",
+      });
+    }
+  }
   if (execution.unresolved_write) {
     warnings.push({
       key: "unresolved-write", tone: "danger", title: "Unresolved write",
@@ -2050,17 +2625,24 @@ function renderOverview() {
   const controller = mergedController();
   const {manualState, payload} = manualRuntime();
   const ownership = overviewOwnership(controller);
+  const configuredNow = Boolean(state.status?.configured ??
+    state.controlEnvelope?.configured ?? false);
+  const staleControls = controlsAreStale();
+  const controlSummary = authoritativeControlMode(controller, {
+    configured: configuredNow, staleControls,
+  });
+  const operatingSummary = operatingModeSummary(controller);
+  const regulationSummary = emsRegulationSummary(controller, {
+    configured: configuredNow,
+  });
   const controlBody = document.getElementById("control-body");
   if (controlBody) {
     controlBody.dataset.ownership = ownership.state;
-    const configuredNow = Boolean(state.status?.configured ??
-      state.controlEnvelope?.configured ?? false);
     controlBody.dataset.emsConfigured = String(configuredNow);
     const modeInfo = controlModeInfo(controller, {configured: configuredNow});
     controlBody.dataset.controlMode = modeInfo.selected;
     controlBody.dataset.controlModeClean = String(modeInfo.cleanLocal);
   }
-  const operation = overviewOperation(controller, ownership);
   const applied = overviewApplied(controller);
   const pending = overviewPending(controller);
   const restoration = overviewRestoration(controller);
@@ -2071,40 +2653,58 @@ function renderOverview() {
     e.deviceStatus.textContent = online;
     e.deviceStatus.dataset.state = online.toLowerCase();
   }
-  const modeSelection = selectedModeForOverview(controller);
+  if (e.controlMode) {
+    e.controlMode.textContent = controlSummary.value;
+    e.controlMode.dataset.controlMode = controlSummary.code;
+    e.controlMode.dataset.ownership = controlSummary.ownership;
+    e.controlMode.dataset.tone = controlSummary.tone;
+    e.controlMode.title = controlSummary.detail;
+  }
+  if (e.controlModeDetail) {
+    e.controlModeDetail.textContent = controlSummary.detail;
+    e.controlModeDetail.dataset.tone = controlSummary.tone;
+    e.controlModeDetail.dataset.pending = String(controlSummary.pending);
+    e.controlModeDetail.title = controlSummary.detail;
+  }
+  if (e.controlModeCard) {
+    e.controlModeCard.dataset.tone = controlSummary.tone;
+    e.controlModeCard.dataset.pending = String(controlSummary.pending);
+  }
   if (e.mode) {
-    e.mode.textContent = overviewMode(controller);
-    e.mode.dataset.mode = modeSelection.actual === null ? "" :
-      String(modeSelection.actual);
+    e.mode.textContent = operatingSummary.value;
+    e.mode.dataset.mode = operatingSummary.mode === null ? "" :
+      String(operatingSummary.mode);
+    e.mode.dataset.tone = operatingSummary.tone;
+    e.mode.title = operatingSummary.detail;
   }
-  if (e.selectedMode) {
-    e.selectedMode.textContent = modeSelection.selected === null
-      ? "Unavailable" : `${modeDisplayName(modeSelection.selected)} ` +
-        `(${modeSelection.selected})`;
-    e.selectedMode.dataset.mode = modeSelection.selected === null ? "" :
-      String(modeSelection.selected);
-    e.selectedMode.dataset.pending = String(modeSelection.pending);
+  if (e.modeDetail) {
+    e.modeDetail.textContent = operatingSummary.detail;
+    e.modeDetail.dataset.tone = operatingSummary.tone;
+    e.modeDetail.dataset.pending = String(operatingSummary.pending);
+    e.modeDetail.title = operatingSummary.detail;
   }
-  if (e.selectedModeDetail) {
-    e.selectedModeDetail.textContent = modeSelection.selected === null
-      ? "Selection unavailable"
-      : modeSelection.pending
-        ? "Pending confirmation — not applied yet"
-        : "Matches current operating mode";
-    e.selectedModeDetail.dataset.pending = String(modeSelection.pending);
+  if (e.operatingModeCard) {
+    e.operatingModeCard.dataset.tone = operatingSummary.tone;
+    e.operatingModeCard.dataset.pending = String(operatingSummary.pending);
   }
-  if (e.operation) {
-    e.operation.textContent = operation.label;
-    e.operation.title = operation.detail || operation.label;
+  if (e.emsRegulation) {
+    e.emsRegulation.textContent = regulationSummary.value;
+    e.emsRegulation.dataset.regulation = regulationSummary.state;
+    e.emsRegulation.dataset.tone = regulationSummary.tone;
+    e.emsRegulation.title = regulationSummary.detail;
   }
-  if (e.ownership) {
-    e.ownership.textContent = ownership.label;
-    e.ownership.dataset.ownership = ownership.state;
-    e.ownership.title = ownership.title || ownership.detail || ownership.label;
+  if (e.emsRegulationDetail) {
+    e.emsRegulationDetail.textContent = regulationSummary.detail;
+    e.emsRegulationDetail.dataset.tone = regulationSummary.tone;
+    e.emsRegulationDetail.title = regulationSummary.detail;
+  }
+  if (e.emsRegulationCard) {
+    e.emsRegulationCard.dataset.tone = regulationSummary.tone;
   }
   if (e.ownershipDetail) {
-    e.ownershipDetail.textContent = ownership.detail || "";
-    e.ownershipDetail.hidden = !ownership.detail;
+    e.ownershipDetail.textContent =
+      `${emsServiceDetail(controller)} · ${ownership.detail || ownership.label}`;
+    e.ownershipDetail.hidden = false;
   }
   if (e.restoration) {
     e.restoration.textContent = restoration.label;
@@ -2883,28 +3483,35 @@ function buildOverview() {
   overview.append(header);
 
   const modeSummary = el("div", {className: "operator-mode-summary", id: "unified-mode-summary"});
-  const summaryCard = (label, valueId, extraClass = "") => {
-    const card = el("div", {className: `operator-mode-card ${extraClass}`.trim()});
+  const summaryCard = (label, valueId, cardId, detailId, extraClass = "") => {
+    const card = el("div", {
+      className: `operator-mode-card ${extraClass}`.trim(), id: cardId,
+      dataset: {tone: "neutral", pending: "false"},
+    });
     card.append(el("span", {className: "operator-label"}, label));
     const value = el("strong", {
-      className: "operator-mode-value", id: valueId, dataset: {mode: ""},
+      className: "operator-mode-value", id: valueId,
+      dataset: {tone: "neutral"},
     }, "—");
-    card.append(value);
-    return {card, value};
+    const detail = el("span", {
+      className: "operator-mode-detail", id: detailId,
+      dataset: {tone: "neutral", pending: "false"},
+    }, "—");
+    card.append(value, detail);
+    return {card, value, detail};
   };
-  const currentCard = summaryCard("Operating now", "unified-mode", "operator-current-mode");
-  const selectedCard = summaryCard("Selected operating mode", "unified-selected-mode", "operator-selected-mode");
-  const selectedDetail = el("span", {className: "operator-mode-detail",
-    id: "unified-selected-mode-detail"}, "Matches current operating mode");
-  selectedCard.card.append(selectedDetail);
-  const regulatorCard = el("div", {className: "operator-mode-card operator-regulator-card"});
-  regulatorCard.append(
-    el("span", {className: "operator-label"}, "Regulated by"),
-    el("strong", {className: "operator-mode-value", id: "unified-ownership",
-      dataset: {ownership: "unknown"}}, "—"),
-    el("span", {className: "operator-mode-detail operator-operation",
-      id: "unified-operation"}, "—"));
-  modeSummary.append(currentCard.card, selectedCard.card, regulatorCard);
+  const controlCard = summaryCard("Control mode", "unified-ownership",
+    "unified-control-mode-card", "unified-operation", "operator-control-mode");
+  controlCard.value.dataset.ownership = "unknown";
+  controlCard.value.dataset.controlMode = "";
+  const operatingCard = summaryCard("Operating mode", "unified-mode",
+    "unified-operating-mode-card", "unified-mode-detail", "operator-current-mode");
+  operatingCard.value.dataset.mode = "";
+  const regulationCard = summaryCard("EMS regulation", "unified-ems-regulation",
+    "unified-ems-regulation-card", "unified-ems-regulation-detail",
+    "operator-regulator-card");
+  regulationCard.value.dataset.regulation = "";
+  modeSummary.append(controlCard.card, operatingCard.card, regulationCard.card);
   overview.append(modeSummary);
 
   const profileRow = el("div", {className: "operator-profile-row operator-applied-settings"});
@@ -2999,7 +3606,7 @@ function buildOverview() {
     id: "unified-advanced-status"});
   const ownershipLine = el("div", {className: "operator-state-line operator-ownership-line"});
   ownershipLine.append(
-    el("span", {className: "operator-label"}, "Ownership details"),
+    el("span", {className: "operator-label"}, "Service & ownership details"),
     el("span", {id: "unified-ownership-detail"}, "—"));
   const restorationLine = el("div", {className: "operator-state-line operator-restoration-line"});
   restorationLine.append(
@@ -3127,11 +3734,17 @@ function buildOverview() {
   state.elements.overview = overview;
   state.elements.deviceName = identity.querySelector("#unified-device-name");
   state.elements.deviceStatus = identity.querySelector("#unified-device-status");
-  state.elements.operation = regulatorCard.querySelector("#unified-operation");
-  state.elements.mode = currentCard.value;
-  state.elements.selectedMode = selectedCard.value;
-  state.elements.selectedModeDetail = selectedDetail;
-  state.elements.ownership = regulatorCard.querySelector("#unified-ownership");
+  state.elements.controlModeCard = controlCard.card;
+  state.elements.controlMode = controlCard.value;
+  state.elements.controlModeDetail = controlCard.detail;
+  state.elements.operatingModeCard = operatingCard.card;
+  state.elements.mode = operatingCard.value;
+  state.elements.modeDetail = operatingCard.detail;
+  state.elements.emsRegulationCard = regulationCard.card;
+  state.elements.emsRegulation = regulationCard.value;
+  state.elements.emsRegulationDetail = regulationCard.detail;
+  state.elements.ownership = controlCard.value;
+  state.elements.operation = controlCard.detail;
   state.elements.ownershipDetail = ownershipLine.querySelector("#unified-ownership-detail");
   state.elements.applied = applied;
   state.elements.appliedDetail = appliedDetail;
@@ -5020,7 +5633,7 @@ export function setupEmsController() {
   if (windowListenersBound || typeof window === "undefined") return;
   windowListenersBound = true;
   window.addEventListener("ari:ems-controller-updated", () => {
-    if (!state.open) return;
+    if (!state.open || state.actionBusy) return;
     if (refreshHook) requestUnifiedRefresh();
     else refreshStatus({force: true}).catch(() => {});
   });

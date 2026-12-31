@@ -54,12 +54,18 @@ def test_local_manual_summary_mode_destination_and_manual_workspace_browser(tmp_
                 _open_control_workspace(page, service)
                 overview_text = page.locator(
                     "#control-unified-overview").inner_text().lower()
-                for label in ("operating now", "selected operating mode", "regulated by",
+                for label in ("control mode", "operating mode", "ems regulation",
                               "verified current settings", "stored ems target",
                               "pending settings"):
                     assert label in overview_text
+                assert page.locator("#unified-ownership").inner_text().strip() == (
+                    "Local")
                 assert page.locator("#unified-mode").inner_text().strip() == (
                     "Self-use (0)")
+                assert page.locator("#unified-ems-regulation").inner_text().strip() == (
+                    "Unavailable")
+                assert "not configured" in page.locator(
+                    "#unified-ems-regulation-detail").inner_text().lower()
                 assert page.locator("#unified-stored-target").inner_text().strip() == (
                     "Not configured")
                 assert page.locator("#unified-pending").inner_text().strip() == "None"
@@ -108,10 +114,16 @@ def test_local_manual_summary_mode_destination_and_manual_workspace_browser(tmp_
                     "#control-mode-segment-3").inner_text()
 
                 _select_mode(page, "3")
-                assert page.locator("#unified-selected-mode").inner_text().strip() == (
-                    "Passive (3)")
-                assert "Pending confirmation" in page.locator(
-                    "#unified-selected-mode-detail").inner_text()
+                # The summary stays on the authoritative operating mode; the
+                # selected draft remains visible in the pending-settings area.
+                assert page.locator("#unified-mode").inner_text().strip() == (
+                    "Self-use (0)")
+                assert "Pending operating-mode change" in page.locator(
+                    "#unified-mode-detail").inner_text()
+                pending_summary = page.locator("#unified-pending").inner_text()
+                assert "Operating mode" in pending_summary
+                assert "Self-use (0)" in pending_summary
+                assert "Passive (3)" in pending_summary
                 destination = page.locator("#control-pending-destination")
                 assert destination.is_visible()
                 destination_text = destination.inner_text()
@@ -243,11 +255,15 @@ def test_manual_mode_authorization_and_save_to_ems_action_context(tmp_path):
                 _wait_mode(page, "manual")
                 page.locator("#control-auth-modal").wait_for(
                     state="visible", timeout=5000)
-                ownership = page.locator("#unified-ownership").inner_text()
-                assert "Manual control" in ownership
-                assert "not active EMS regulation" in ownership
-                assert "Active regulation" not in page.locator(
-                    "#unified-operation").inner_text()
+                assert page.locator("#unified-ownership").inner_text().strip() == (
+                    "Manual")
+                manual_detail = page.locator("#unified-operation").inner_text()
+                assert "Authorization" in manual_detail
+                assert "Active regulation" not in manual_detail
+                assert page.locator("#unified-ems-regulation").inner_text().strip() == (
+                    "Inactive")
+                assert "EMS writes stopped" in page.locator(
+                    "#unified-ems-regulation-detail").inner_text()
                 assert "Idle manual ownership" in page.locator(
                     "#control-authority-note").inner_text()
                 assert page.locator("#operator-manual-context-actions").is_visible()
@@ -258,6 +274,10 @@ def test_manual_mode_authorization_and_save_to_ems_action_context(tmp_path):
                 page.wait_for_function(
                     "() => document.getElementById('control-status-badge')"
                     "?.textContent?.trim() === 'Session active'", timeout=20000)
+                page.wait_for_function(
+                    "() => /Authorization active · session active/.test("
+                    "document.getElementById('unified-operation')?.textContent || '')",
+                    timeout=5000)
                 restore = page.locator("#control-restore-finish")
                 assert restore.is_visible() and restore.is_enabled()
                 assert page.locator("#ems-stop-restore").count() == 0
@@ -298,6 +318,12 @@ def test_three_mode_selector_all_six_transitions_with_existing_workflows(tmp_pat
                     state="visible", timeout=5000)
                 assert proxy.execution.state == "manual_ownership"
                 assert proxy.execution.calls[-1][0] == "manual-control"
+                page.wait_for_function(
+                    "() => /Manual control active — autonomous EMS writes stopped/.test("
+                    "document.getElementById('unified-feedback')?.textContent || '')",
+                    timeout=5000)
+                assert "Manual ownership ready" not in page.locator(
+                    "#unified-feedback").inner_text()
                 page.locator("#control-auth-close").click()
 
                 # Manual idle -> Local (non-physical ownership release).
@@ -322,6 +348,13 @@ def test_three_mode_selector_all_six_transitions_with_existing_workflows(tmp_pat
                 assert proxy.execution.state == "active_regulation"
                 assert proxy.execution.calls[-1][0] == "start"
                 assert page.locator("#ems-stop-restore").is_visible()
+                page.wait_for_function(
+                    "() => /EMS regulation active — Fixed Passive profile verified/.test("
+                    "document.getElementById('unified-feedback')?.textContent || '')",
+                    timeout=5000)
+                start_feedback = page.locator("#unified-feedback").inner_text()
+                assert "restoration obligation preserved" in start_feedback
+                assert "EMS started" not in start_feedback
 
                 # EMS -> Local (explicit restoration destination + confirmation).
                 page.locator("#control-authority-local").click()
@@ -340,6 +373,18 @@ def test_three_mode_selector_all_six_transitions_with_existing_workflows(tmp_pat
                 assert proxy.execution.state == "monitoring"
                 assert proxy.execution.restoration_required is False
                 assert proxy.execution.calls[-1][0] == "stop-restore"
+                assert page.locator("#unified-ownership").inner_text().strip() == (
+                    "Local")
+                assert page.locator("#unified-ems-regulation").inner_text().strip() == (
+                    "Inactive")
+                page.wait_for_function(
+                    "() => /EMS regulation ended — Local control active/.test("
+                    "document.getElementById('unified-feedback')?.textContent || '')",
+                    timeout=5000)
+                end_feedback = page.locator("#unified-feedback").inner_text()
+                assert "EMS regulation ended — Local control active" in end_feedback
+                assert "original settings restored" in end_feedback
+                assert "EMS stopped" not in end_feedback
 
                 # Local -> Manual -> EMS (transfer saved/verified settings).
                 page.locator("#ems-manual-control-open").click()
@@ -358,6 +403,17 @@ def test_three_mode_selector_all_six_transitions_with_existing_workflows(tmp_pat
                 _wait_mode(page, "ems")
                 assert proxy.execution.state == "active_regulation"
                 assert proxy.execution.calls[-1][0] == "transfer-activate"
+                assert page.locator("#unified-ownership").inner_text().strip() == (
+                    "EMS")
+                assert page.locator("#unified-ems-regulation").inner_text().strip() == (
+                    "Active")
+                page.wait_for_function(
+                    "() => /Manual settings transferred — EMS regulation active/.test("
+                    "document.getElementById('unified-feedback')?.textContent || '')",
+                    timeout=5000)
+                transfer_feedback = page.locator("#unified-feedback").inner_text()
+                assert "Manual settings transferred — EMS regulation active" in (
+                    transfer_feedback)
 
                 # EMS -> Manual preserves EMS obligation, then Manual -> Local
                 # resolves the obligation explicitly through Stop & Restore.
@@ -696,6 +752,102 @@ def test_control_styled_modal_keyboard_cancel_guard_and_no_dispatch_browser(tmp_
                 assert service["fake_client"].writes == [(0x1110, [3])]
                 assert page.locator("#control-body").get_attribute(
                     "data-control-mode") == "manual"
+                assert not errors, errors
+            finally:
+                page.close()
+                browser.close()
+    finally:
+        service["stop"]()
+
+
+def test_control_status_summary_authoritative_fields_warnings_and_service_details_browser(
+        tmp_path):
+    playwright = pytest.importorskip("playwright.sync_api")
+    service = _start_control_service(tmp_path, with_template=True)
+    proxy = _FakeEmsProxy()
+    service["runtime"].ems_controller_proxy = proxy
+    try:
+        with playwright.sync_playwright() as tool:
+            browser = tool.chromium.launch()
+            page = browser.new_page(viewport={"width": 1440, "height": 1024})
+            errors = []
+            page.on("pageerror", lambda error: errors.append(str(error)))
+            page.on("console", lambda message: errors.append(message.text)
+                    if message.type == "error" else None)
+            try:
+                _open_control_workspace(page, service)
+                page.wait_for_function(
+                    "() => document.getElementById('unified-ownership')"
+                    "?.dataset.ownership === 'automatic'", timeout=15000)
+                assert page.locator("#unified-ownership").inner_text().strip() == "EMS"
+                assert page.locator("#unified-mode").inner_text().strip() == (
+                    "Passive (3)")
+                assert page.locator(
+                    "#unified-ems-regulation").inner_text().strip() == "Active"
+                geometry = page.evaluate("""() => {
+                  const cards = [...document.querySelectorAll(
+                    '#unified-mode-summary .operator-mode-card')];
+                  const rects = cards.map(card => {
+                    const r = card.getBoundingClientRect();
+                    return {width: r.width, height: r.height};
+                  });
+                  return {count: cards.length, widths: rects.map(r => r.width),
+                    heights: rects.map(r => r.height)};
+                }""")
+                assert geometry["count"] == 3
+                assert max(geometry["widths"]) - min(geometry["widths"]) <= 1.0
+                assert min(geometry["heights"]) > 40
+                # Routine service status lives in advanced details, while
+                # visible communication/critical warnings remain in the summary.
+                summary_text = page.locator("#unified-mode-summary").inner_text()
+                assert "EMS service" not in summary_text
+                diagnostics = page.locator("#control-details-diagnostics")
+                assert not diagnostics.evaluate("node => node.open")
+                diagnostics.locator(":scope > summary").click()
+                service_detail = page.locator(
+                    "#unified-ownership-detail").inner_text()
+                assert "EMS service online" in service_detail
+                assert "communication online" in service_detail
+
+                # Communication loss is presented as Unavailable plus a
+                # visible warning, rather than as routine service status.
+                proxy.execution.state = "communication_lost"
+                page.evaluate("""() => window.dispatchEvent(new CustomEvent(
+                    'ari:ems-controller-updated'))""")
+                page.wait_for_function(
+                    "() => document.getElementById('unified-ems-regulation')"
+                    "?.textContent?.trim() === 'Unavailable'", timeout=15000)
+                assert "Communication lost" in page.locator(
+                    "#unified-ems-regulation-detail").inner_text()
+                warnings = page.locator("#operator-active-warnings").inner_text()
+                assert "EMS communication lost" in warnings
+                assert page.locator("#unified-ownership").inner_text().strip() == "EMS"
+
+                # Monitoring with an outstanding restoration obligation is
+                # truthfully Blocked rather than shown as clean Local control.
+                proxy.execution.state = "monitoring"
+                assert proxy.execution.restoration_required is True
+                page.evaluate("""() => window.dispatchEvent(new CustomEvent(
+                    'ari:ems-controller-updated'))""")
+                page.wait_for_function(
+                    "() => document.getElementById('unified-ownership')"
+                    "?.textContent?.trim() === 'Blocked'", timeout=15000)
+                assert "Restoration obligation outstanding" in page.locator(
+                    "#unified-operation").inner_text()
+                assert page.locator("#unified-ems-regulation").inner_text().strip() == (
+                    "Inactive")
+
+                # Clean monitoring without obligations is Local / Inactive.
+                proxy.execution.restoration_required = False
+                page.evaluate("""() => window.dispatchEvent(new CustomEvent(
+                    'ari:ems-controller-updated'))""")
+                page.wait_for_function(
+                    "() => document.getElementById('unified-ownership')"
+                    "?.textContent?.trim() === 'Local'", timeout=15000)
+                assert page.locator("#unified-ems-regulation").inner_text().strip() == (
+                    "Inactive")
+                assert "Monitoring — not regulating" in page.locator(
+                    "#unified-ems-regulation-detail").inner_text()
                 assert not errors, errors
             finally:
                 page.close()

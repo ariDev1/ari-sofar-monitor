@@ -1800,7 +1800,6 @@
 }
 
 /* Remove repeated descriptions; keep required warnings and states visible. */
-.inverter-control-panel #unified-operation { display: none; }
 .inverter-control-panel #control-mode-description { display: none; }
 .inverter-control-panel #control-self-use-description { display: none; }
 .inverter-control-panel #control-battery-description { display: none; }
@@ -2159,4 +2158,69 @@
     padding: 4px 6px;
     font-size: .55rem;
   }
+}
+
+/* Focused status-summary refinement: three equal, readable authoritative fields. */
+.operator-mode-summary {
+  align-items: stretch;
+  gap: 4px;
+}
+.operator-mode-card,
+.inverter-control-panel .operator-mode-card {
+  display: grid;
+  grid-template-rows: auto auto minmax(0, 1fr);
+  align-items: start;
+  align-content: start;
+  gap: 2px;
+  min-height: 56px;
+  padding: 4px 7px 5px;
+  border-left-width: 3px;
+}
+.operator-mode-card .operator-label,
+.inverter-control-panel .operator-mode-card .operator-label {
+  color: var(--muted);
+  font: 700 .48rem/1.2 var(--mono);
+  letter-spacing: .06em;
+  white-space: normal;
+}
+.operator-mode-card .operator-mode-value,
+.inverter-control-panel .operator-mode-card .operator-mode-value {
+  font: 800 .66rem/1.2 var(--mono);
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.operator-mode-card .operator-mode-detail,
+.operator-mode-card .operator-operation,
+.inverter-control-panel .operator-mode-card .operator-mode-detail,
+.inverter-control-panel .operator-mode-card .operator-operation {
+  max-height: none;
+  overflow: visible;
+  color: var(--muted);
+  font: 500 .48rem/1.28 var(--mono);
+  line-height: 1.3;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.operator-mode-card[data-tone="good"] { border-left-color: var(--good); }
+.operator-mode-card[data-tone="good"] .operator-mode-value { color: var(--good); }
+.operator-mode-card[data-tone="warning"] { border-left-color: var(--warning); }
+.operator-mode-card[data-tone="warning"] .operator-mode-value { color: var(--warning); }
+.operator-mode-card[data-tone="danger"] { border-left-color: var(--danger); }
+.operator-mode-card[data-tone="danger"] .operator-mode-value { color: var(--danger); }
+.operator-mode-card[data-tone="neutral"] { border-left-color: var(--border-strong); }
+.operator-mode-card[data-tone="neutral"] .operator-mode-value { color: var(--text); }
+.operator-mode-card[data-tone="accent"] { border-left-color: var(--accent); }
+.operator-mode-card[data-tone="accent"] .operator-mode-value { color: var(--accent); }
+.operator-mode-card[data-pending="true"] {
+  border-left-color: var(--warning);
+  background: var(--warn-soft);
+}
+.operator-mode-card[data-pending="true"] .operator-mode-detail {
+  color: var(--warning);
+  font-weight: 600;
+}
+@media (max-width: 760px) {
+  .operator-mode-summary { grid-template-columns: minmax(0, 1fr); }
+  .operator-mode-card,
+  .inverter-control-panel .operator-mode-card { min-height: 0; }
 }

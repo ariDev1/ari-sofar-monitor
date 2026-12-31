@@ -79,8 +79,9 @@ def test_unified_control_profile_apply_profiles_restore_and_live_editing(tmp_pat
                 page.wait_for_function(
                     "() => document.getElementById('unified-ownership')"
                     "?.dataset.ownership === 'automatic'", timeout=15000)
-                assert "Automatic" in page.locator(
-                    "#unified-ownership").inner_text()
+                assert page.locator("#unified-ownership").inner_text().strip() == "EMS"
+                assert page.locator(
+                    "#unified-ems-regulation").inner_text().strip() == "Active"
                 assert "Active regulation" in page.locator(
                     "#unified-operation").inner_text()
                 applied = page.locator("#unified-applied").inner_text()
@@ -334,9 +335,15 @@ def test_unified_control_profile_apply_profiles_restore_and_live_editing(tmp_pat
                 restore_confirm.click()
                 restore_modal.wait_for(state="hidden", timeout=10000)
                 page.wait_for_function(
-                    "() => (document.getElementById('unified-feedback')"
-                    "?.textContent || '').includes('Stop & Restore')",
+                    "() => /EMS regulation ended — Local control active/.test("
+                    "document.getElementById('unified-feedback')?.textContent || '')",
                     timeout=10000)
+                assert "original settings restored" in page.locator(
+                    "#unified-feedback").inner_text()
+                assert page.locator("#unified-ownership").inner_text().strip() == (
+                    "Local")
+                assert page.locator("#unified-ems-regulation").inner_text().strip() == (
+                    "Inactive")
                 assert proxy.execution.calls[-1][0] == "stop-restore"
                 assert proxy.execution.state == "monitoring"
                 assert not errors, errors
@@ -384,8 +391,9 @@ def test_unified_control_ownership_states_responsive_themes_and_polling(
                 page.wait_for_function(
                     "() => document.getElementById('unified-ownership')"
                     "?.dataset.ownership === 'automatic'", timeout=15000)
-                assert "Automatic" in page.locator(
-                    "#unified-ownership").inner_text()
+                assert page.locator("#unified-ownership").inner_text().strip() == "EMS"
+                assert page.locator(
+                    "#unified-ems-regulation").inner_text().strip() == "Active"
 
                 # Responsive and theme geometry of the unified workspace.
                 for theme in ("dark", "light", "instrument"):
@@ -459,16 +467,22 @@ def test_unified_control_ownership_states_responsive_themes_and_polling(
                 page.wait_for_function(
                     "() => document.getElementById('unified-ownership')"
                     "?.dataset.ownership === 'manual'", timeout=15000)
-                manual_text = page.locator("#unified-ownership").inner_text()
-                assert "Manual" in manual_text
-                assert "Manual ownership" in manual_text
+                assert page.locator("#unified-ownership").inner_text().strip() == (
+                    "Manual")
+                assert "Authorization" in page.locator(
+                    "#unified-operation").inner_text()
+                assert page.locator("#unified-ems-regulation").inner_text().strip() == (
+                    "Inactive")
                 assert proxy.execution.state == "manual_ownership"
                 assert "manual" in page.locator(
-                    "#unified-operation").inner_text().lower()
+                    "#unified-operation").inner_text().lower() or "authorization" in (
+                    page.locator("#unified-operation").inner_text().lower())
                 page.wait_for_timeout(300)
 
-                # Locked/read-only state when no ownership is held.
+                # No ownership held and no restoration obligation: Local
+                # control / EMS not regulating.
                 proxy.execution.state = "monitoring"
+                proxy.execution.restoration_required = False
                 page.evaluate("""() => window.dispatchEvent(new CustomEvent(
                     'ari:ems-controller-updated'))""")
                 page.wait_for_function(
@@ -478,9 +492,13 @@ def test_unified_control_ownership_states_responsive_themes_and_polling(
                 page.wait_for_function(
                     "() => { const e = document.getElementById('unified-ownership');"
                     " return e?.dataset.ownership === 'locked' &&"
-                    " /Locked/.test(e.textContent || ''); }", timeout=15000)
+                    " /Local/.test(e.textContent || ''); }", timeout=15000)
                 locked_text = page.locator("#unified-ownership").inner_text()
-                assert "Locked" in locked_text
+                assert "Local" in locked_text
+                assert page.locator("#unified-ems-regulation").inner_text().strip() == (
+                    "Inactive")
+                assert "Monitoring" in page.locator(
+                    "#unified-ems-regulation-detail").inner_text()
                 _screenshot(page, "unified-workspace-ownership-locked.png")
 
                 # Hidden and closed workspaces make zero polling requests.

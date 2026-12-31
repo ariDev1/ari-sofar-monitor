@@ -3479,6 +3479,9 @@ function renderStatus(payload, manual, session) {
   const restorePermission = permission.restore || {};
   const latestCommand = manual.latest_command || {};
   const operator = manual.operator_status || {};
+  if (!session && /^Session active\b/i.test(String(state.message || ""))) {
+    state.message = "";
+  }
   const allowed = Boolean(payload.control_allowed);
   const alerts = collectAlerts(payload, session);
   e.criticalAlerts.replaceChildren();
@@ -8303,12 +8306,9 @@ export function setupInverterControl() {
     if (state.mounted && state.active) render();
   });
   setUnifiedRefreshTrigger(() => {
-    if (!state.active) return;
-    if (refreshScheduler) {
-      refreshScheduler.trigger({force: true}).catch(() => {});
-    } else {
-      refreshUnifiedControl({force: true}).catch(() => {});
-    }
+    if (!state.active) return Promise.resolve(false);
+    if (refreshScheduler) return refreshScheduler.trigger({force: true});
+    return refreshUnifiedControl({force: true});
   });
   const setOpen = async open => {
     panel.hidden = !open;
