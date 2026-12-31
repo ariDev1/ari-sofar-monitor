@@ -642,6 +642,8 @@ function clearAllDrafts() {
   clearPeakDrafts();
   clearAdvancedDrafts();
   state.modeDraft = null;
+  state.operatorSelectedMode = null;
+  state.operatorModePending = false;
   state.criteriaDirty = false;
 }
 
@@ -1465,12 +1467,20 @@ function mountSkeleton() {
   const modeRow = el("div", {className: "control-setting-row control-mode-row"});
   const modeSegmented = el("div", {className: "control-mode-segmented",
     id: "control-mode-segmented", role: "radiogroup",
-    "aria-label": "Desired operating mode"});
+    "aria-label": "Selected operating mode"});
   const modeSegments = {};
-  for (const [value, label] of [["0", "Self-use"], ["3", "Passive"], ["4", "Peak Shaving"]]) {
+  const modeChoices = [
+    ["0", "Self-use", "Inverter manages charging and grid exchange"],
+    ["3", "Passive", "External schedule sets grid target and battery limits"],
+    ["4", "Peak Shaving", "Advanced commissioned mode"],
+  ];
+  for (const [value, label, detail] of modeChoices) {
     const segment = el("button", {type: "button", className: "control-mode-segment",
       id: `control-mode-segment-${value}`, dataset: {mode: value},
-      role: "radio", "aria-checked": "false"}, label);
+      role: "radio", "aria-checked": "false"});
+    segment.append(
+      el("strong", {className: "control-mode-segment-title"}, label),
+      el("span", {className: "control-mode-segment-detail"}, detail));
     modeSegments[value] = segment;
     modeSegmented.append(segment);
   }
@@ -1484,7 +1494,7 @@ function mountSkeleton() {
   const modeVerified = el("span", {className: "control-verified", id: "control-mode-verified"}, "Verified: —");
   const modeDescription = el("p", {className: "control-target-desc control-mode-desc",
     id: "control-mode-description"},
-    "Select the desired operating mode. Mode selection alone never transmits a command.");
+    "Choose the selected operating mode. Selecting a mode never sends a command; review the destination and confirm before applying.");
   modeRow.append(modeSegmented, modeSelect, modeApply);
   const scheduleHint = el("span", {className: "control-inline-hint", id: "control-schedule-hint", hidden: true}, "");
   const modeNote = el("p", {className: "control-note control-note-compact", id: "control-mode-availability", hidden: true}, "");
@@ -1965,6 +1975,8 @@ function mountSkeleton() {
     id: "control-pending-summary", role: "status", "aria-live": "polite"}, "No pending changes");
   const pendingSteps = el("div", {className: "control-pending-steps",
     id: "control-pending-steps", hidden: true});
+  const pendingDestination = el("p", {className: "control-pending-destination",
+    id: "control-pending-destination", hidden: true});
   const applyReason = el("p", {className: "control-apply-reason",
     id: "control-apply-reason", role: "status", "aria-live": "polite"}, "");
   const changeActions = el("div", {className: "control-change-actions"});
@@ -1976,7 +1988,7 @@ function mountSkeleton() {
     id: "control-discard-changes"}, "Discard changes");
   changeActions.append(applyChanges, discardChanges);
   changeBar.append(el("span", {className: "control-change-label"}, "Pending changes"),
-    pendingSummary, pendingSteps, applyReason, changeActions);
+    pendingSummary, pendingSteps, pendingDestination, applyReason, changeActions);
 
   const controlsColumn = el("div", {className: "control-controls-column"});
   controlsColumn.append(settingsCard, advanced, acLoadScopeNote);
@@ -2003,7 +2015,8 @@ function mountSkeleton() {
   const operatorDiagnostics = el("details", {
     className: "operator-details-card", id: "control-details-diagnostics",
   });
-  const operatorDiagnosticsSummary = el("summary", {}, "Details / Diagnostics");
+  const operatorDiagnosticsSummary = el("summary", {},
+    "Advanced — ownership, restoration, authorization & diagnostics");
   const operatorDiagnosticsBody = el("div", {
     className: "operator-details-body", id: "operator-details-body",
   });
@@ -2021,6 +2034,15 @@ function mountSkeleton() {
   const summaryTools = unified.overview.querySelector("#operator-summary-tools");
   if (summaryTools) summaryTools.append(authOpen, restoreFinish);
   if (closeButton && summaryTools) summaryTools.append(closeButton);
+  const advancedStatus = unified.overview.querySelector("#unified-advanced-status");
+  if (advancedStatus) manualDetailsContent.prepend(advancedStatus);
+  const manualMessages = el("div", {
+    className: "operator-manual-messages", id: "operator-manual-messages",
+  });
+  manualMessages.append(criticalAlerts, warningBanner, message, gridBreach);
+  const primaryActionsHeading = el("div", {
+    className: "operator-actions-heading", id: "operator-primary-actions-heading",
+  }, "Available operator actions");
   for (const node of [
     operatorDetails, authAdvanced, authTechnical, peakTechnical,
     remoteTechnicalDetails, commissioning, criteriaDetails, criteriaConfig,
@@ -2029,19 +2051,16 @@ function mountSkeleton() {
     if (!node || !node.id) continue;
     bindExpandable(node, `inverter-control:${node.id}`, {defaultOpen: false});
   }
-  // The top-level Details / Diagnostics container is Viewer panel chrome used
-  // across device switches (status/authorization header lives inside it).
+  // The top-level Advanced container is Viewer panel chrome used across
+  // device switches (ownership, restoration, authorization and diagnostics).
   bindExpandable(operatorDiagnostics,
     "inverter-control:control-details-diagnostics",
     {defaultOpen: false, scope: "global"});
   const manualWorkspace = el("div", {
     className: "operator-manual-workspace", id: "operator-manual-workspace",
   });
-  const manualMessages = el("div", {
-    className: "operator-manual-messages", id: "operator-manual-messages",
-  });
-  manualMessages.append(criticalAlerts, warningBanner, message, gridBreach);
-  manualWorkspace.append(manualMessages, changeBar, settingsStatus, mainGrid);
+  manualWorkspace.append(manualMessages, primaryActionsHeading, settingsStatus,
+    changeBar, mainGrid);
   shell.append(unified.overview, unified.emsSection, operatorDiagnostics,
     manualWorkspace, authModal, emsTransferModal, unified.profileModal,
     unified.restoreModal);
@@ -2057,7 +2076,7 @@ function mountSkeleton() {
   });
   state.elements = {
     statusBand, statusBadge, statusText, verifiedMode, peakWarning,
-    changeBar, pendingSummary, pendingSteps, applyReason, applyChanges,
+    changeBar, pendingSummary, pendingSteps, pendingDestination, applyReason, applyChanges,
     discardChanges, modeSegmented, modeSegments, selfUseBlock,
     advanced, advancedBody, liveStrip, liveGrid, researchDetails,
     operatorState, operatorStateDetail, operatorDetails, operatorPopover,
@@ -4403,13 +4422,67 @@ function computePendingPlan(payload, manual, session) {
     });
   }
 
+  const destination = {mode: selectedMode, schedule: null, peak: null};
+  if (selectedMode === 3) {
+    const schedule = {};
+    for (const spec of SCHEDULE_FIELDS) {
+      let value = null;
+      if (scheduleChanged &&
+          Object.prototype.hasOwnProperty.call(scheduleValues, spec.key)) {
+        value = scheduleValues[spec.key];
+      }
+      if (value === null) value = parseStrictInteger(scheduleVerified[spec.key]);
+      if (value === null) value = parseStrictInteger(scheduleValuesRaw[spec.key]);
+      schedule[spec.key] = value;
+    }
+    destination.schedule = schedule;
+  } else if (selectedMode === 4) {
+    destination.peak = {
+      import_w: parseStrictInteger(
+        peakChanged && peakValues.peak_shaving_threshold_1_w !== undefined
+          ? peakValues.peak_shaving_threshold_1_w
+          : peakVerified.peak_shaving_threshold_1_w),
+      export_w: parseStrictInteger(
+        peakChanged && peakValues.peak_shaving_threshold_2_w !== undefined
+          ? peakValues.peak_shaving_threshold_2_w
+          : peakVerified.peak_shaving_threshold_2_w),
+    };
+  }
   return {
     changes, steps, error,
     hasChanges: changes.length > 0,
     verifiedMode, selectedMode, modeChanged,
     scheduleChanged, extendedChanged, peakChanged,
     remoteChanged, feedInChanged, remoteOnOffChanged,
+    destination,
   };
+}
+
+function formatPlainWatts(value) {
+  if (value === null || value === undefined || value === "") return "—";
+  return Number.isFinite(Number(value)) ? `${Number(value)} W` : "—";
+}
+
+function operatingModeDestinationText(destination) {
+  if (!destination) return "";
+  const mode = Number(destination.mode);
+  if (mode === 0) {
+    return "Self-use (0) — inverter manages battery charging and grid exchange";
+  }
+  if (mode === 3) {
+    const schedule = destination.schedule || {};
+    return "Passive (3) — " +
+      `Grid target ${formatPlainWatts(schedule.gdes_w)} · ` +
+      `Battery minimum ${formatPlainWatts(schedule.blo_w)} · ` +
+      `Max charging power ${formatPlainWatts(schedule.bup_w)}`;
+  }
+  if (mode === 4) {
+    const peak = destination.peak || {};
+    return "Peak Shaving (4) — " +
+      `Import limit ${formatPlainWatts(peak.import_w)} · ` +
+      `Export limit ${formatPlainWatts(peak.export_w)}`;
+  }
+  return `${modeLabel(mode)} (${mode})`;
 }
 
 function formatPendingValue(value, unit = "") {
@@ -4442,6 +4515,13 @@ function renderPendingChanges(payload, manual, session, pending) {
     : "";
   sameText(e.pendingSteps, stepText);
   e.pendingSteps.hidden = !stepText;
+  const destinationText = pending.modeChanged && pending.destination
+    ? `Destination after confirmation: ${operatingModeDestinationText(pending.destination)}`
+    : "";
+  if (e.pendingDestination) {
+    sameText(e.pendingDestination, destinationText);
+    e.pendingDestination.hidden = !destinationText;
+  }
   let reason = "";
   const handoverReason = emsHandoverReason(manual);
   if (state.reconciling) reason = "Reconciling fresh control state before enabling changes…";
@@ -4549,15 +4629,16 @@ function renderSettings(payload, manual, session) {
   const modeApplyReason = peakModeThresholdsRequired && !pendingThresholdEdit &&
     !pending.error
     ? "Apply threshold settings first." : (pending.error || applyBlockReason);
+  const modeChangeLocked = Boolean(handoverReason);
   e.modeSelect.value = selectedMode === null ? "" : String(selectedMode);
-  e.modeSelect.disabled = !allowed || state.busy;
+  e.modeSelect.disabled = !allowed || state.busy || modeChangeLocked;
   for (const [value, segment] of Object.entries(e.modeSegments || {})) {
     const numeric = Number(value);
     // Mode selection never transmits; keep all offered modes reviewable and
     // explain any apply restriction through the pending action bar instead
     // of hiding modes. A missing transient verification never fabricates
     // Self-use: retain the last known selection until fresh evidence returns.
-    segment.disabled = Boolean(!allowed || state.busy);
+    segment.disabled = Boolean(!allowed || state.busy || modeChangeLocked);
     segment.classList.toggle("is-selected",
       selectedMode !== null && numeric === selectedMode);
     segment.classList.toggle("is-verified", verifiedMode !== null && numeric === Number(verifiedMode));
@@ -4565,10 +4646,12 @@ function renderSettings(payload, manual, session) {
       numeric === selectedMode && numeric !== Number(verifiedMode));
     segment.setAttribute("aria-checked", String(
       selectedMode !== null && numeric === selectedMode));
-    segment.title = verifiedMode !== null && numeric === Number(verifiedMode)
-      ? `${modeLabel(numeric)} (${numeric}) · verified active mode` +
-        (numeric === selectedMode ? "" : " · select to keep or switch desired mode")
-      : `${modeLabel(numeric)} (${numeric}) · select desired mode (no write until Apply changes)`;
+    segment.title = modeChangeLocked
+      ? `${modeLabel(numeric)} (${numeric}) · ${handoverReason} Take manual control first.`
+      : verifiedMode !== null && numeric === Number(verifiedMode)
+        ? `${modeLabel(numeric)} (${numeric}) · current verified mode` +
+          (numeric === selectedMode ? "" : " · select to keep or switch selected mode")
+        : `${modeLabel(numeric)} (${numeric}) · select operating mode (no write until review and confirm)`;
   }
   e.modeApply.disabled = Boolean(!canControl || Boolean(modeApplyReason));
   e.modeApply.title = modeApplyReason ||
@@ -4581,8 +4664,20 @@ function renderSettings(payload, manual, session) {
   e.modeActual.dataset.mode = verifiedMode === null ? "" : String(verifiedMode);
   const pendingMode = state.modeDraft !== null &&
     Number(state.modeDraft) !== Number(verifiedMode);
+  state.operatorSelectedMode = selectedMode;
+  state.operatorVerifiedMode = verifiedMode === null ? null : Number(verifiedMode);
+  state.operatorModePending = pendingMode;
+  const modeDescriptions = {
+    0: "Self-use — the inverter manages battery charging and grid exchange on its own.",
+    3: "Passive — external schedule sets grid target, battery minimum and maximum charging power.",
+    4: "Peak Shaving — commissioned advanced mode using persistent import/export limits.",
+  };
+  sameText(e.modeDescription, selectedMode !== null
+    ? `${modeDescriptions[selectedMode] || ""} Mode selection alone never transmits. ` +
+      (pendingMode ? "Selected mode is not applied yet; review destination and confirm before applying." : "")
+    : "Select an operating mode. Mode selection alone never transmits.");
   sameText(e.modeVerified, pendingMode
-    ? `Verified: ${modeLabel(verifiedMode)} (${verifiedMode}) · desired ${modeLabel(state.modeDraft)} (${state.modeDraft}) · pending Apply changes`
+    ? `Verified: ${modeLabel(verifiedMode)} (${verifiedMode}) · selected ${modeLabel(state.modeDraft)} (${state.modeDraft}) · pending Apply changes`
     : `Verified: ${verifiedMode === null ? "unverified" : `${modeLabel(verifiedMode)} (${verifiedMode})`}`);
   e.modeVerified.dataset.pending = String(pendingMode);
   if (e.selfUseBlock) e.selfUseBlock.hidden = selectedMode !== 0;
@@ -6120,6 +6215,10 @@ function publishUnifiedManualState(payload = null) {
     deviceId: payload?.device_id || state.deviceId || null,
     payload,
     verifiedMode: e.verifiedMode?.textContent || "",
+    verifiedModeNumber: payload ? (state.operatorVerifiedMode ?? null) : null,
+    selectedMode: payload ? (state.operatorSelectedMode ?? null) : null,
+    modeDraft: payload ? (state.modeDraft ?? null) : null,
+    modePending: payload ? Boolean(state.operatorModePending) : false,
     operatorState: e.operatorState?.textContent || "",
     operatorStateDetail: e.operatorStateDetail?.textContent || "",
     statusBadge: e.statusBadge?.textContent || "",
@@ -6826,6 +6925,12 @@ function applyPlanConfirmation(plan, payload) {
   const header = plan.steps.length > 1
     ? `Apply ${plan.steps.length} supervised commands in this order?`
     : `Apply this change?`;
+  if (plan.modeChanged && plan.destination) {
+    const current = plan.verifiedMode === null || plan.verifiedMode === undefined
+      ? "unverified" : `${modeLabel(plan.verifiedMode)} (${plan.verifiedMode})`;
+    lines.unshift(`Operating-mode transition: ${current} → ` +
+      operatingModeDestinationText(plan.destination));
+  }
   const notes = [];
   const peakStep = plan.steps.find(step => step.kind === "peak_shaving_thresholds");
   if (peakStep) {
@@ -7049,7 +7154,7 @@ async function applyPendingChanges() {
     render();
     return;
   }
-  if (plan.steps.length > 1 ||
+  if (plan.steps.length > 1 || plan.modeChanged ||
       plan.steps.some(step => step.kind === "remote_on_off" &&
         Number(step.values.remote_on_off) === 0)) {
     if (!window.confirm(applyPlanConfirmation(plan, payload))) {

@@ -970,6 +970,109 @@ function modeDisplayName(mode) {
   return "Mode";
 }
 
+function externalRegulationActive(controller) {
+  const execution = controller?.execution || {};
+  return Boolean(
+    execution.regulation_confirmed ||
+    execution.ownership?.held === true ||
+    execution.active_regulation === true ||
+    ["active_regulation", "paused", "recovering", "activating",
+      "starting", "restoring"].includes(execution.state)
+  );
+}
+
+function actualModeForOverview(controller) {
+  const {manualState, payload} = manualRuntime();
+  const manual = payload?.manual_research || {};
+  const modeControl = manual.mode_control || {};
+  const liveMode = manual.live?.values?.energy_management_mode;
+  const actual = controller?.configuration?.actual || {};
+  const lastVerified = controller?.execution?.last_verified_actual || {};
+  const active = activeProfile(controller) || {};
+  const controllerCandidates = [
+    active.mode,
+    actual.mode,
+    lastVerified.mode,
+  ];
+  const manualCandidates = [
+    manualState.verifiedModeNumber,
+    modeControl.actual_physical_mode,
+    liveMode,
+  ];
+  const candidates = externalRegulationActive(controller)
+    ? [...controllerCandidates, ...manualCandidates]
+    : [...manualCandidates, ...controllerCandidates];
+  for (const value of candidates) {
+    if (value !== null && value !== undefined &&
+        [0, 3, 4].includes(Number(value))) return Number(value);
+  }
+  return null;
+}
+
+function selectedModeForOverview(controller) {
+  const {manualState} = manualRuntime();
+  const actual = actualModeForOverview(controller);
+  const raw = manualState.selectedMode;
+  const selected = raw !== null && raw !== undefined &&
+    [0, 3, 4].includes(Number(raw)) ? Number(raw) : actual;
+  return {
+    actual,
+    selected,
+    pending: actual !== null && selected !== null && selected !== actual,
+  };
+}
+
+function appliedProfileForOverview(controller) {
+  const {payload, manualState} = manualRuntime();
+  const actual = controller?.configuration?.actual || {};
+  const active = activeProfile(controller) || {};
+  const manual = payload?.manual_research || {};
+  const sessionValues = payload?.session?.current_verified_values || {};
+  const schedule = manual.schedule_control?.current_verified || {};
+  const value = (...candidates) => {
+    for (const item of candidates) {
+      if (item !== null && item !== undefined && item !== "") return item;
+    }
+    return null;
+  };
+  const mode = selectedModeForOverview(controller).actual;
+  const external = externalRegulationActive(controller);
+  const profileValue = key => external
+    ? value(active[key], actual[key], lastValue(controller, key),
+        schedule[key], sessionValues[key])
+    : value(actual[key], active[key], lastValue(controller, key),
+        schedule[key], sessionValues[key]);
+  return {
+    mode,
+    gdes_w: profileValue("gdes_w"),
+    blo_w: profileValue("blo_w"),
+    bup_w: profileValue("bup_w"),
+    manualMode: manualState.verifiedModeNumber,
+  };
+}
+
+function lastValue(controller, field) {
+  return controller?.execution?.last_verified_actual?.[field];
+}
+
+function profilePlainSummary(profile) {
+  const mode = Number(profile?.mode);
+  const value = (number, unit = "W") => number === null || number === undefined
+    ? "—" : `${number} ${unit}`;
+  if (mode === 0) {
+    return "Self-use · inverter manages battery charging and grid exchange";
+  }
+  if (mode === 3) {
+    return `Passive · Grid target ${value(profile.gdes_w)} · ` +
+      `Battery minimum ${value(profile.blo_w)} · ` +
+      `Max charging power ${value(profile.bup_w)}`;
+  }
+  if (mode === 4) {
+    return "Peak Shaving · commissioned import/export limits";
+  }
+  return "Current applied settings unavailable";
+}
+
 function manualControlContext(controller = mergedController()) {
   const {manual, session, operator, guard, auth} = manualRuntime();
   const execution = controller?.execution || {};
@@ -1032,8 +1135,8 @@ function overviewOwnership(controller, ownershipOverride = null) {
   if (actualManual) {
     const sessionId = session?.session_id ? String(session.session_id) : "";
     const label = session
-      ? `Manual control · Manual ownership (session ${sessionId ? sessionId.slice(0, 8) : "active"})`
-      : "Manual control · Manual ownership (no active session)";
+      ? `Manual operator · Manual ownership (session ${sessionId ? sessionId.slice(0, 8) : "active"})`
+      : "Manual operator · Manual ownership (no active session)";
     const parts = [];
     if (manual?.authorization) parts.push(auth.granted ? "manual authority granted" : "manual authority absent");
     if (manual?.budget?.commands_available_for_experiments !== undefined)
@@ -1059,7 +1162,7 @@ function overviewOwnership(controller, ownershipOverride = null) {
       details.push(`write policy ${execution.write_management.mode}`);
     return {
       state: "automatic",
-      label: `Automatic EMS regulation active (EMS regulation active · holder ${own.owner_id || "controller"})`,
+      label: "External EMS · Automatic EMS regulation active",
       detail: details.join(" · "), title: details.join(" · "),
     };
   }
@@ -1069,25 +1172,36 @@ function overviewOwnership(controller, ownershipOverride = null) {
       : "";
     return {
       state: "locked",
-      label: "EMS controller running (monitoring, not regulating) · Locked",
-      detail: `No active regulation or autonomous ownership · Locked` + blockers,
+      label: "Inverter itself · Locked — EMS controller running (monitoring, not regulating)",
+      detail: `No active external regulation · Locked` + blockers,
       title: `Controller state: ${ems.rawState || "monitoring"} · start ` +
         `${ems.startAvailable ? "available" : (ems.startReason || "unavailable")}` + blockers,
     };
   }
   if (ems.notRunning) {
-    return {state: "offline", label: "EMS controller not running",
+    const configured = state.status?.configured ?? state.controlEnvelope?.configured;
+    if (configured === false) {
+      return {
+        state: "locked",
+        label: "Inverter itself · No external EMS configured",
+        detail: "Inverter operates in its own setting; manual operator control is available after authorization",
+        title: "No external EMS controller configured",
+      };
+    }
+    return {state: "offline", label: "Unknown regulator · EMS controller not running",
       detail: "Controller status unavailable", title: "Controller status unavailable"};
   }
   if (execution.state === "paused") {
-    return {state: "locked", label: "Paused", detail: "Automatic regulation paused; settings unchanged", title: "Automatic regulation paused"};
+    return {state: "locked", label: "External EMS · Paused",
+      detail: "Automatic regulation paused; settings unchanged",
+      title: "Automatic regulation paused"};
   }
   if (auth.granted) {
-    return {state: "locked", label: "Paused · Locked — session not active",
+    return {state: "locked", label: "Inverter itself · Locked — manual session not active",
       detail: "Authorization granted; session not active", title: "Authorization granted; session not active"};
   }
-  return {state: "locked", label: "Paused · Locked — read-only",
-    detail: "Authorization required · no ownership", title: "Authorization required; no ownership"};
+  return {state: "locked", label: "Inverter itself · Locked — read-only",
+    detail: "Manual session authorization required", title: "Authorization required; no active external regulation"};
 }
 
 function overviewOperation(controller, ownership) {
@@ -1250,37 +1364,28 @@ function overviewRestoration(controller) {
 function overviewApplied(controller) {
   const {manualState} = manualRuntime();
   const execution = controller?.execution || {};
-  const active = activeProfile(controller);
-  if (active) {
-    const timeout = active.timeout_s ?? "—";
-    const action = active.timeout_action ?? "—";
+  const profile = appliedProfileForOverview(controller);
+  if (profile.mode !== null && profile.mode !== undefined) {
+    const timeout = controller?.configuration?.actual?.timeout_s ?? "—";
+    const action = controller?.configuration?.actual?.timeout_action ?? "—";
     return {
-      label: `Mode ${active.mode} (${modeDisplayName(active.mode)}) · ` +
-        `Gdes ${active.gdes_w} W · Blo ${active.blo_w} W · Bup ${active.bup_w} W · ` +
-        `timeout/action ${timeout}/${action}`,
-      detail: `Applied active profile${execution.regulation_confirmed
-        ? " · verified active regulation"
-        : " · not currently regulating"}`,
-    };
-  }
-  const actual = controller?.configuration?.actual;
-  if (actual && actual.mode !== null && actual.mode !== undefined) {
-    return {
-      label: formatProfile(actual, {short: true}),
-      detail: "Readback actual settings (no active applied profile reported)",
+      label: profilePlainSummary(profile),
+      detail: `Verified readback${execution.regulation_confirmed
+        ? " · external EMS active regulation"
+        : ""} · timeout/action ${timeout}/${action}`,
     };
   }
   return {
-    label: manualState.verifiedMode || "No verified setting",
-    detail: "Manual verified setting (EMS unavailable)",
+    label: manualState.verifiedMode || "Current applied settings unavailable",
+    detail: "No verified applied settings reported",
   };
 }
 
 function overviewMode(controller) {
-  const active = activeProfile(controller);
-  const mode = active?.mode ?? controller?.configuration?.actual?.mode;
-  if (mode === null || mode === undefined) return "Mode unavailable";
-  return `Mode ${modeDisplayName(mode)} ${mode}`;
+  const mode = actualModeForOverview(controller);
+  return mode === null
+    ? "Operating mode unavailable"
+    : `${modeDisplayName(mode)} (${mode})`;
 }
 
 function operatorLiveValues() {
@@ -1433,7 +1538,28 @@ function renderOverview() {
     e.deviceStatus.textContent = online;
     e.deviceStatus.dataset.state = online.toLowerCase();
   }
-  if (e.mode) e.mode.textContent = overviewMode(controller);
+  const modeSelection = selectedModeForOverview(controller);
+  if (e.mode) {
+    e.mode.textContent = overviewMode(controller);
+    e.mode.dataset.mode = modeSelection.actual === null ? "" :
+      String(modeSelection.actual);
+  }
+  if (e.selectedMode) {
+    e.selectedMode.textContent = modeSelection.selected === null
+      ? "Unavailable" : `${modeDisplayName(modeSelection.selected)} ` +
+        `(${modeSelection.selected})`;
+    e.selectedMode.dataset.mode = modeSelection.selected === null ? "" :
+      String(modeSelection.selected);
+    e.selectedMode.dataset.pending = String(modeSelection.pending);
+  }
+  if (e.selectedModeDetail) {
+    e.selectedModeDetail.textContent = modeSelection.selected === null
+      ? "Selection unavailable"
+      : modeSelection.pending
+        ? "Pending confirmation — not applied yet"
+        : "Matches current mode";
+    e.selectedModeDetail.dataset.pending = String(modeSelection.pending);
+  }
   if (e.operation) {
     e.operation.textContent = operation.label;
     e.operation.title = operation.detail || operation.label;
@@ -1444,8 +1570,8 @@ function renderOverview() {
     e.ownership.title = ownership.title || ownership.detail || ownership.label;
   }
   if (e.ownershipDetail) {
-    e.ownershipDetail.textContent = ownership.detail;
-    e.ownershipDetail.hidden = true;
+    e.ownershipDetail.textContent = ownership.detail || "";
+    e.ownershipDetail.hidden = !ownership.detail;
   }
   if (e.restoration) {
     e.restoration.textContent = restoration.label;
@@ -1457,7 +1583,7 @@ function renderOverview() {
   }
   if (e.restorationDetail) {
     e.restorationDetail.textContent = restoration.detail || "";
-    e.restorationDetail.hidden = true;
+    e.restorationDetail.hidden = !restoration.detail;
   }
   if (e.applied) {
     e.applied.textContent = applied.label;
@@ -2138,26 +2264,46 @@ function buildOverview() {
   identity.append(
     el("span", {className: "operator-eyebrow"}, "Inverter"),
     el("strong", {className: "operator-device-name", id: "unified-device-name"}, "—"),
-    el("span", {className: "operator-status-pill", id: "unified-device-status"}, "—"),
-    el("span", {className: "operator-operation", id: "unified-operation"}, "—"));
-  const modeBlock = el("div", {className: "operator-mode-block"});
-  modeBlock.append(
-    el("span", {className: "operator-label"}, "Mode"),
-    el("strong", {className: "operator-mode-value", id: "unified-mode"}, "—"));
+    el("span", {className: "operator-status-pill", id: "unified-device-status"}, "—"));
   const summaryTools = el("div", {className: "operator-summary-tools", id: "operator-summary-tools"});
-  header.append(identity, modeBlock, summaryTools);
+  header.append(identity, summaryTools);
   overview.append(header);
 
-  const profileRow = el("div", {className: "operator-profile-row"});
-  const applied = el("strong", {className: "operator-applied-value", id: "unified-applied"}, "—");
-  const appliedDetail = el("span", {id: "unified-applied-detail", hidden: "hidden"});
+  const modeSummary = el("div", {className: "operator-mode-summary", id: "unified-mode-summary"});
+  const summaryCard = (label, valueId, extraClass = "") => {
+    const card = el("div", {className: `operator-mode-card ${extraClass}`.trim()});
+    card.append(el("span", {className: "operator-label"}, label));
+    const value = el("strong", {
+      className: "operator-mode-value", id: valueId, dataset: {mode: ""},
+    }, "—");
+    card.append(value);
+    return {card, value};
+  };
+  const currentCard = summaryCard("Operating now", "unified-mode", "operator-current-mode");
+  const selectedCard = summaryCard("Selected mode", "unified-selected-mode", "operator-selected-mode");
+  const selectedDetail = el("span", {className: "operator-mode-detail",
+    id: "unified-selected-mode-detail"}, "Matches current mode");
   const pending = el("span", {className: "operator-pending", id: "unified-pending",
     dataset: {pending: "false"}, hidden: "hidden"}, "None");
+  selectedCard.card.append(selectedDetail, pending);
+  const regulatorCard = el("div", {className: "operator-mode-card operator-regulator-card"});
+  regulatorCard.append(
+    el("span", {className: "operator-label"}, "Regulated by"),
+    el("strong", {className: "operator-mode-value", id: "unified-ownership",
+      dataset: {ownership: "unknown"}}, "—"),
+    el("span", {className: "operator-mode-detail operator-operation",
+      id: "unified-operation"}, "—"));
+  modeSummary.append(currentCard.card, selectedCard.card, regulatorCard);
+  overview.append(modeSummary);
+
+  const profileRow = el("div", {className: "operator-profile-row operator-applied-settings"});
+  const applied = el("strong", {className: "operator-applied-value", id: "unified-applied"}, "—");
+  const appliedDetail = el("span", {id: "unified-applied-detail", hidden: "hidden"});
   const editToggle = el("button", {
     type: "button", className: "operator-edit-button", id: "unified-profile-edit-toggle",
     "aria-expanded": "false", "aria-controls": "unified-profile-editor",
-    title: "Open the focused automatic Fixed Passive profile editor",
-  }, "Edit profile");
+    title: "Open the automatic Fixed Passive schedule editor",
+  }, "Edit EMS settings");
   editToggle.addEventListener("click", () => {
     state.profileEditorOpen = !state.profileEditorOpen;
     renderProfileEditor();
@@ -2168,8 +2314,8 @@ function buildOverview() {
     }
   });
   profileRow.append(
-    el("span", {className: "operator-label"}, "Applied profile"),
-    applied, appliedDetail, pending, editToggle);
+    el("span", {className: "operator-label"}, "Current applied settings"),
+    applied, appliedDetail, editToggle);
   overview.append(profileRow);
 
   const liveRow = el("div", {className: "unified-live-row operator-live-row",
@@ -2198,21 +2344,19 @@ function buildOverview() {
   }
   overview.append(liveRow);
 
-  const stateGrid = el("div", {className: "operator-state-grid"});
+  const stateGrid = el("div", {className: "operator-state-grid",
+    id: "unified-advanced-status"});
   const ownershipLine = el("div", {className: "operator-state-line operator-ownership-line"});
   ownershipLine.append(
-    el("span", {className: "operator-label"}, "Ownership"),
-    el("strong", {className: "operator-state-value", id: "unified-ownership",
-      dataset: {ownership: "unknown"}}, "—"),
-    el("span", {id: "unified-ownership-detail", hidden: "hidden"}));
+    el("span", {className: "operator-label"}, "Ownership details"),
+    el("span", {id: "unified-ownership-detail"}, "—"));
   const restorationLine = el("div", {className: "operator-state-line operator-restoration-line"});
   restorationLine.append(
     el("span", {className: "operator-label"}, "Restoration"),
     el("strong", {className: "operator-state-value", id: "unified-restoration",
       dataset: {state: "unknown", tone: "neutral"}}, "—"),
-    el("span", {id: "unified-restoration-detail", hidden: "hidden"}));
+    el("span", {id: "unified-restoration-detail"}, ""));
   stateGrid.append(ownershipLine, restorationLine);
-  overview.append(stateGrid);
 
   const warnings = el("div", {className: "operator-active-warnings",
     id: "operator-active-warnings", "aria-label": "Active warnings", hidden: "hidden"});
@@ -2222,6 +2366,8 @@ function buildOverview() {
     id: "unified-feedback", role: "status", "aria-live": "polite"});
   feedback.hidden = true;
   overview.append(feedback);
+
+  overview.append(stateGrid);
 
   const editor = el("div", {className: "unified-profile-editor operator-profile-editor",
     id: "unified-profile-editor", hidden: "hidden"});
@@ -2330,9 +2476,11 @@ function buildOverview() {
   state.elements.overview = overview;
   state.elements.deviceName = identity.querySelector("#unified-device-name");
   state.elements.deviceStatus = identity.querySelector("#unified-device-status");
-  state.elements.operation = identity.querySelector("#unified-operation");
-  state.elements.mode = modeBlock.querySelector("#unified-mode");
-  state.elements.ownership = ownershipLine.querySelector("#unified-ownership");
+  state.elements.operation = regulatorCard.querySelector("#unified-operation");
+  state.elements.mode = currentCard.value;
+  state.elements.selectedMode = selectedCard.value;
+  state.elements.selectedModeDetail = selectedDetail;
+  state.elements.ownership = regulatorCard.querySelector("#unified-ownership");
   state.elements.ownershipDetail = ownershipLine.querySelector("#unified-ownership-detail");
   state.elements.applied = applied;
   state.elements.appliedDetail = appliedDetail;
@@ -2466,8 +2614,11 @@ function renderPanel() {
   outerHost.replaceChildren();
   const primarySection = el("section", {
     className: "operator-primary-actions", id: "operator-primary-actions",
-    "aria-label": "Primary actions",
+    "aria-label": "Available operator actions",
   });
+  const actionsHeading = el("div", {
+    className: "operator-actions-heading", id: "operator-actions-heading",
+  }, "Available operator actions");
   const actionMessage = el("p", {
     className: "operator-action-message", id: "operator-action-message",
     role: "status", "aria-live": "polite",
@@ -2476,7 +2627,7 @@ function renderPanel() {
   const actionRow = el("div", {
     className: "operator-action-row", id: "operator-action-row",
   });
-  primarySection.append(actionMessage, actionRow);
+  primarySection.append(actionsHeading, actionMessage, actionRow);
   outerHost.append(primarySection);
   let detailsHost = state.elements.detailsHost;
   if (!detailsHost) {
@@ -2733,7 +2884,7 @@ function renderPanel() {
     if (panel?.hidden) document.getElementById("control-open")?.click();
     window.dispatchEvent(new CustomEvent("ari:ems-transfer-open"));
   });
-  const startButton = actionButton("start", supervised ? "Start Supervised EMS" : "Start EMS",
+  const startButton = actionButton("start", supervised ? "Start supervised external EMS" : "Start external EMS",
     "ems-start-ems", {
       primary: true,
       title: supervised
@@ -2749,8 +2900,8 @@ function renderPanel() {
     title: "Transfer verified manual settings/ownership without intermediate restoration",
     confirmText: "Transfer verified manual settings and ownership to EMS now?",
   });
-  const pauseButton = actionButton("pause", "Pause EMS", "ems-pause-ems", {
-    title: "Suspend automatic regulation without changing inverter settings",
+  const pauseButton = actionButton("pause", "Pause external EMS", "ems-pause-ems", {
+    title: "Suspend automatic external regulation without changing inverter settings",
   });
   const stopRestoreState = stopRestoreApplicability(controller, {
     manualSessionActive,
@@ -2758,7 +2909,7 @@ function renderPanel() {
   const stopRestore = actionButton("stop-restore", "Stop & Restore", "ems-stop-restore", {
     danger: true,
     emergency: true,
-    title: "Review exact restoration destination and confirm Stop & Restore",
+    title: "Stop external EMS and restore original inverter settings — review destination before confirming",
     confirmText: "",
     onClick: openRestoreModal,
     availabilityOverride: stopRestoreState,
@@ -2863,9 +3014,9 @@ function renderPanel() {
   }
   const actionReasons = [];
   for (const [action, label] of [
-    ["start", supervised ? "Start Supervised EMS" : "Start EMS"],
+    ["start", supervised ? "Start supervised external EMS" : "Start external EMS"],
     ["transfer-activate", "Transfer & Activate"],
-    ["pause", "Pause EMS"],
+    ["pause", "Pause external EMS"],
     ["manual-control", "Take manual control"],
     ["stop-restore", "Stop & Restore"],
     ["reconcile", "Reconcile"],

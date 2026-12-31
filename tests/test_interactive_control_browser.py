@@ -181,9 +181,15 @@ def _open_advanced(page):
 
 
 def _apply_control(page, *, confirm=False):
-    if confirm:
-        page.once("dialog", lambda dialog: dialog.accept())
-    page.locator("#control-apply-changes").click()
+    # Operating-mode transitions and multi-step plans always present a
+    # destination confirmation; the helper accepts that explicit dialog.
+    def accept(dialog):
+        dialog.accept()
+    page.on("dialog", accept)
+    try:
+        page.locator("#control-apply-changes").click()
+    finally:
+        page.remove_listener("dialog", accept)
 
 
 def _open_research(page):
@@ -1861,7 +1867,7 @@ def test_operating_mode_dependent_controls_and_restoration_availability(tmp_path
                 _select_mode(page, "3")
                 page.wait_for_timeout(250)
                 assert page.locator("#control-mode-actual").inner_text().strip() == "Self-use (0)"
-                assert "desired Passive (3)" in page.locator(
+                assert "selected Passive (3)" in page.locator(
                     "#control-mode-verified").inner_text()
                 assert page.locator("#control-schedule-block").is_visible()
                 assert page.locator("#control-apply-changes").is_enabled()

@@ -780,24 +780,13 @@
 .operator-unavailable:not([open]) > .operator-unavailable-body { display: none; }
 .operator-details-card:not([open]) > .operator-details-body { display: none; }
 
-.operator-manual-workspace { display: grid; gap: 4px; min-width: 0; }
+.operator-manual-workspace { display: grid; gap: 2px; min-width: 0; }
 .control-workspace[data-ownership="automatic"] .operator-manual-workspace,
 .control-workspace[data-ownership="locked"][data-ems-configured="true"] .operator-manual-workspace,
 .control-workspace[data-ownership="offline"][data-ems-configured="true"] .operator-manual-workspace {
   display: none;
 }
 .operator-manual-workspace > * { min-width: 0; }
-
-.control-workspace[data-ems-configured="false"] .operator-summary-card > :not(header) {
-  display: none;
-}
-
-.control-workspace[data-ems-configured="false"] .operator-summary-card > header > :not(.operator-summary-tools) {
-  display: none;
-}
-.control-workspace[data-ems-configured="false"] .operator-summary-card > header {
-  justify-content: flex-end;
-}
 
 .operator-manual-messages { display: contents; }
 .operator-manual-messages > * { min-width: 0; }
@@ -807,4 +796,157 @@
 .control-workspace[data-ownership="locked"][data-ems-configured="true"] .control-restore-compact,
 .control-workspace[data-ownership="offline"][data-ems-configured="true"] .control-restore-compact {
   display: none;
+}
+
+/* Compact industrial operator summary: operating mode, selected mode,
+   regulator and applied settings remain visible; detailed ownership,
+   restoration, authorization and diagnostics live in the advanced section. */
+.unified-overview.operator-summary-card {
+  gap: 2px;
+  padding-bottom: 3px;
+}
+.operator-mode-summary {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 2px;
+  min-width: 0;
+}
+.operator-mode-card {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  align-content: center;
+  gap: 0 4px;
+  min-width: 0;
+  padding: 2px 5px;
+  border: 1px solid var(--border);
+  border-left-width: 3px;
+  border-radius: var(--radius-control);
+  background: var(--surface);
+}
+.operator-mode-card .operator-label {
+  font-size: .46rem;
+  white-space: normal;
+}
+.operator-mode-card .operator-mode-value {
+  color: var(--text);
+  font: 800 .60rem/1.2 var(--mono);
+  white-space: normal;
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+.operator-mode-detail {
+  color: var(--muted);
+  font: 500 .46rem/1.25 var(--mono);
+  overflow-wrap: anywhere;
+}
+.operator-current-mode { border-left-color: var(--accent); }
+.operator-current-mode .operator-mode-value { color: var(--accent); }
+.operator-selected-mode:has(.operator-mode-value[data-pending="true"]) {
+  border-left-color: var(--warning);
+  background: var(--warn-soft);
+}
+.operator-selected-mode .operator-mode-value[data-pending="true"] { color: var(--warning); }
+.operator-selected-mode .operator-mode-detail[data-pending="true"] { color: var(--warning); }
+.operator-regulator-card:has(.operator-mode-value[data-ownership="automatic"]) {
+  border-left-color: var(--good);
+}
+.operator-regulator-card:has(.operator-mode-value[data-ownership="automatic"]) .operator-mode-value {
+  color: var(--good);
+}
+.operator-regulator-card:has(.operator-mode-value[data-ownership="manual"]) {
+  border-left-color: var(--warning);
+}
+.operator-regulator-card:has(.operator-mode-value[data-ownership="manual"]) .operator-mode-value {
+  color: var(--warning);
+}
+.operator-regulator-card:has(.operator-mode-value[data-ownership="offline"]) {
+  border-left-color: var(--danger);
+}
+.operator-regulator-card:has(.operator-mode-value[data-ownership="offline"]) .operator-mode-value {
+  color: var(--danger);
+}
+.operator-regulator-card .operator-operation {
+  color: var(--text);
+  font-weight: 600;
+}
+.operator-applied-settings {
+  padding-top: 2px;
+  border-top: 1px solid var(--row-divider);
+}
+.operator-applied-settings .operator-applied-value {
+  flex: 1 1 260px;
+  color: var(--text);
+  font: 600 .56rem/1.35 var(--mono);
+  overflow-wrap: anywhere;
+}
+.operator-primary-controls {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+  padding-top: 3px;
+  border-top: 1px solid var(--row-divider);
+}
+.operator-primary-controls > .operator-manual-messages { display: contents; }
+.operator-primary-controls > * { min-width: 0; }
+.control-workspace[data-ownership="manual"] .operator-live-row,
+.control-workspace[data-ownership="locked"][data-ems-configured="false"] .operator-live-row {
+  display: none;
+}
+.control-workspace[data-ownership="automatic"] #unified-primary-controls > #operator-primary-actions-heading,
+.control-workspace[data-ownership="locked"][data-ems-configured="true"] #unified-primary-controls > #operator-primary-actions-heading,
+.control-workspace[data-ownership="offline"][data-ems-configured="true"] #unified-primary-controls > #operator-primary-actions-heading,
+.control-workspace[data-ownership="automatic"] #unified-primary-controls > #control-settings-card,
+.control-workspace[data-ownership="locked"][data-ems-configured="true"] #unified-primary-controls > #control-settings-card,
+.control-workspace[data-ownership="offline"][data-ems-configured="true"] #unified-primary-controls > #control-settings-card,
+.control-workspace[data-ownership="automatic"] #unified-primary-controls > #control-change-bar,
+.control-workspace[data-ownership="locked"][data-ems-configured="true"] #unified-primary-controls > #control-change-bar,
+.control-workspace[data-ownership="offline"][data-ems-configured="true"] #unified-primary-controls > #control-change-bar,
+.control-workspace[data-ownership="automatic"] #unified-primary-controls > #control-settings-status,
+.control-workspace[data-ownership="locked"][data-ems-configured="true"] #unified-primary-controls > #control-settings-status,
+.control-workspace[data-ownership="offline"][data-ems-configured="true"] #unified-primary-controls > #control-settings-status {
+  display: none;
+}
+.operator-primary-actions {
+  padding: 3px 6px 4px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-panel);
+  background: var(--surface-2);
+}
+.operator-actions-heading {
+  color: var(--accent);
+  font: 800 .48rem/1.15 var(--mono);
+  letter-spacing: .06em;
+  text-transform: uppercase;
+  margin: 0;
+}
+.operator-mode-summary .operator-pending {
+  margin-top: 1px;
+  font-size: .48rem;
+}
+.operator-advanced-status {
+  display: grid;
+  gap: 2px;
+  padding: 2px 0 3px;
+  border-bottom: 1px solid var(--row-divider);
+}
+.operator-advanced-status .operator-state-line {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  align-items: baseline;
+  gap: 0 6px;
+  border-left-width: 2px;
+}
+.operator-advanced-status #unified-ownership-detail,
+.operator-advanced-status #unified-restoration-detail {
+  color: var(--muted);
+  font: 500 .50rem/1.35 var(--mono);
+  overflow-wrap: anywhere;
+}
+.operator-advanced-status #unified-ownership-detail[hidden],
+.operator-advanced-status #unified-restoration-detail[hidden] {
+  display: none;
+}
+@media (max-width: 760px) {
+  .operator-mode-summary { grid-template-columns: minmax(0, 1fr); }
 }

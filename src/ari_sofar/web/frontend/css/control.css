@@ -1904,3 +1904,127 @@
 }
 .control-ems-workflow .control-primary:disabled { opacity: .55; cursor: not-allowed; }
 #ems-activate-reference { margin-top: 2px; justify-self: start; }
+
+/* ============================================================
+   Operator-interface simplification (mode-oriented primary view)
+   Keeps the compact instrument density and shared theme tokens.
+   ============================================================ */
+.control-mode-segmented {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 3px;
+  width: 100%;
+  border: 0;
+  border-radius: 0;
+  overflow: visible;
+  background: transparent;
+}
+.control-mode-segment {
+  display: grid;
+  align-content: start;
+  gap: 1px;
+  min-height: 42px;
+  padding: 4px 7px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-control);
+  background: var(--surface);
+  color: var(--text);
+  text-align: left;
+  white-space: normal;
+}
+.control-mode-segment:last-child { border-right: 1px solid var(--border-strong); }
+.control-mode-segment-title {
+  color: inherit;
+  font: 800 0.62rem/1.2 var(--mono);
+}
+.control-mode-segment-detail {
+  color: var(--muted);
+  font: 500 0.47rem/1.25 var(--mono);
+}
+.control-mode-segment:hover:not(:disabled) {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+.control-mode-segment.is-selected {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+  box-shadow: inset 0 -2px 0 var(--accent);
+}
+.control-mode-segment.is-selected .control-mode-segment-detail { color: var(--text); }
+.control-mode-segment.is-verified:not(.is-selected)::after {
+  content: "Current";
+  justify-self: start;
+  margin-top: 1px;
+  padding: 0 3px;
+  border: 1px solid var(--good);
+  border-radius: var(--radius-control);
+  color: var(--good);
+  font: 700 0.44rem/1.25 var(--mono);
+  letter-spacing: .03em;
+  text-transform: uppercase;
+}
+.control-mode-segment.is-selected.is-verified {
+  box-shadow: inset 0 -2px 0 var(--good);
+}
+.control-mode-segment.is-pending {
+  border-color: var(--warning);
+  box-shadow: inset 0 -2px 0 var(--warning);
+}
+.control-mode-segment:disabled {
+  opacity: .62;
+  cursor: not-allowed;
+}
+.control-mode-segmented { margin-top: 1px; }
+#control-settings-card .control-mode-desc {
+  color: var(--muted);
+  font: 500 0.50rem/1.35 var(--mono);
+  overflow-wrap: anywhere;
+}
+.control-pending-destination {
+  margin: 0;
+  padding: 2px 5px;
+  border-left: 2px solid var(--accent);
+  border-radius: var(--radius-control);
+  background: var(--accent-soft);
+  color: var(--text);
+  font: 600 0.52rem/1.35 var(--mono);
+  overflow-wrap: anywhere;
+}
+.control-pending-destination[hidden] { display: none; }
+.operator-primary-controls .control-change-bar {
+  margin: 0;
+}
+.operator-primary-controls .control-settings-card {
+  margin: 0;
+}
+#control-settings-card {
+  gap: 1px 5px;
+  padding: 3px 5px;
+}
+#control-settings-card .control-mode-segmented { gap: 2px; }
+#control-settings-card .control-mode-segment {
+  min-height: 34px;
+  padding: 3px 6px;
+}
+#control-settings-card .control-mode-segment-detail {
+  font-size: 0.44rem;
+  line-height: 1.15;
+}
+#control-settings-card .control-mode-desc {
+  font-size: 0.46rem;
+  line-height: 1.2;
+}
+#control-settings-card .control-self-use-block {
+  margin-top: 1px;
+  padding-top: 2px;
+  gap: 1px;
+}
+#control-settings-card .control-self-use-block .control-target-desc {
+  font-size: 0.46rem;
+  line-height: 1.2;
+}
+.control-change-bar { padding: 3px 6px; }
+@media (max-width: 760px) {
+  .control-mode-segmented { grid-template-columns: minmax(0, 1fr); }
+}

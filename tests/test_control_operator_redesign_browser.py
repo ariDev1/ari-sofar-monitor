@@ -93,7 +93,7 @@ def test_operator_redesign_header_modes_pending_discard_empty_and_confirm_browse
                 # selection never transmits. Modified values are highlighted.
                 _select_mode(page, "3")
                 assert page.locator("#control-mode-actual").inner_text().strip() == "Self-use (0)"
-                assert "desired Passive (3)" in page.locator(
+                assert "selected Passive (3)" in page.locator(
                     "#control-mode-verified").inner_text()
                 assert "Active mode" in page.locator("#control-pending-summary").inner_text()
                 assert page.locator("#control-schedule-block").is_visible()

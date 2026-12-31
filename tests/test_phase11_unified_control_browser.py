@@ -84,11 +84,13 @@ def test_unified_control_profile_apply_profiles_restore_and_live_editing(tmp_pat
                 assert "Active regulation" in page.locator(
                     "#unified-operation").inner_text()
                 applied = page.locator("#unified-applied").inner_text()
-                assert "Mode 3" in applied and "Gdes 0 W" in applied
-                assert "Blo 100 W" in applied and "Bup 400 W" in applied
+                assert "Passive" in applied and "Grid target 0 W" in applied
+                assert "Battery minimum 100 W" in applied and "Max charging power 400 W" in applied
                 assert page.locator("#unified-pending").inner_text().strip() == "None"
+                assert not page.locator(
+                    "#control-details-diagnostics").evaluate("e => e.open")
                 assert "Bup 0 W" in page.locator(
-                    "#unified-restoration").inner_text()
+                    "#unified-restoration").text_content()
                 page.wait_for_function(
                     "() => (document.getElementById('unified-live-battery_power_w')"
                     "?.textContent || '').includes('120')", timeout=10000)
@@ -197,7 +199,7 @@ def test_unified_control_profile_apply_profiles_restore_and_live_editing(tmp_pat
                 modal.wait_for(state="hidden", timeout=10000)
                 page.wait_for_function(
                     "() => (document.getElementById('unified-applied')"
-                    "?.textContent || '').includes('Blo 150 W')",
+                    "?.textContent || '').includes('Battery minimum 150 W')",
                     timeout=15000)
                 page.wait_for_function(
                     "() => (document.getElementById('unified-pending')"
@@ -516,7 +518,7 @@ def test_unified_workspace_real_controller_proxy_applies_active_profile(
                 page.wait_for_function(
                     "() => document.getElementById('unified-ownership')"
                     "?.dataset.ownership === 'automatic'", timeout=15000)
-                assert "Blo 100 W" in page.locator(
+                assert "Battery minimum 100 W" in page.locator(
                     "#unified-applied").inner_text()
                 page.locator("#unified-profile-edit-toggle").click()
                 page.locator("#unified-profile-editor").wait_for(
@@ -533,7 +535,7 @@ def test_unified_workspace_real_controller_proxy_applies_active_profile(
                 modal.wait_for(state="hidden", timeout=10000)
                 page.wait_for_function(
                     "() => (document.getElementById('unified-applied')"
-                    "?.textContent || '').includes('Blo 150 W')",
+                    "?.textContent || '').includes('Battery minimum 150 W')",
                     timeout=15000)
                 assert gateway.write_attempts[:2] == [
                     (0x1110, [3]),
