@@ -172,14 +172,25 @@ Activate reference. Mixed-version behavior is fail-closed as documented in
 
 ## Verified manual settings transfer to EMS
 
-Inverter Control includes `Transfer to EMS`. Preview captures fresh persisted
-raw-word-verified FC03 readback for mode, Gdes, Blo, Bup and timeout/action
-compatibility from the monitor database (manual session readbacks persist
-immediate FC03 schedule/mode evidence; diagnostics persist timeout/action).
-Proposal/preview records, stale observations, raw/value mismatches,
-non-Passive modes, non-0/0 timeout/action, out-of-bounds values and unresolved
-uncertain writes are rejected. Confirmation re-captures fresh authoritative
-evidence and checks a semantic confirmation digest over the verified values,
+Inverter Control includes `Save current settings to EMS` for both reviewed
+production installations (`inverter_home` ARI and `inverter_lab` Labor).
+Preview captures fresh persisted raw-word-verified FC03 readback for mode,
+Gdes, Blo, Bup and timeout/action compatibility from the selected device's
+monitor/owner evidence (manual session readbacks persist immediate FC03
+schedule/mode evidence; diagnostics persist timeout/action). It resolves
+per-device capability and authorization: the device must be a reviewed
+production identity with matching configured firmware/protocol, explicit
+operating-mode and Passive-schedule capability where configured, a supported
+firmware command profile, and a capability mask that does not declare the
+required registers unsupported. The selected per-device EMS controller must be
+online, configured with the separate configuration token authorization, bound
+to the same `device_id`, and using the `fixed_passive` profile. Cross-device
+routing or a controller reporting another inverter fails closed before any
+confirmation, and confirmation sends the selected `device_id` only to its
+own per-device controller endpoint. Proposal/preview records, stale
+observations, raw/value mismatches, non-Passive modes, non-0/0
+timeout/action, out-of-bounds values and unresolved uncertain writes are
+rejected. Confirmation re-captures fresh authoritative evidence and checks a semantic confirmation digest over the verified values,
 raw words, device/profile identity and stable authorization context; it
 deliberately excludes volatile observation timestamps, snapshot/measurement
 IDs and acquisition sequence numbers so continuously refreshed evidence for
@@ -189,8 +200,9 @@ are rejected. Confirming:
 
 * treats an identical already-stored profile as a validated successful
   no-change operation (no file rewrite, existing rollback profile preserved);
-* otherwise persists the profile atomically owner-only on Omarchy with the
-  previous stored profile preserved for rollback;
+* otherwise persists the profile atomically owner-only on the selected
+  device's EMS controller with the previous stored profile preserved for
+  rollback;
 * re-reads `desired.json` from disk and returns verified readback/digest;
 * records a human-readable `ems_profile_transferred` event with no-change
   status;
@@ -202,7 +214,9 @@ evidence details in a collapsible section and concise human-readable results
 and errors (never raw JSON errors). Controller endpoint
 `PUT /v1/configuration/transfer` uses the separate configuration token and
 re-validates device/profile/source, evidence raw words and Fixed Passive
-bounds. It remains shadow-reference-only.
+bounds. It remains shadow-reference-only and rejects a payload for any
+`device_id` other than the controller's own; the Viewer verifies the returned
+readback belongs to the same device/profile before reporting success.
 
 ## Manual Inverter Control with shared acquisition handover
 

@@ -512,7 +512,8 @@ def test_manual_control_separate_and_shared_snapshot_transport_limitation():
 def _write_transfer_evidence(db_path: Path, *, observed,
                               values: dict | None = None,
                               kind="diagnostics_passive_configuration",
-                              snapshot_id="transfer-evidence-1") -> dict:
+                              snapshot_id="transfer-evidence-1",
+                              device_id="inverter_home") -> dict:
     from datetime import datetime
     from ari_sofar.ems.simulator import encode_i32, encode_passive_setpoints
     from ari_sofar.measurements import BlockResult
@@ -524,7 +525,7 @@ def _write_transfer_evidence(db_path: Path, *, observed,
         observed = datetime.fromisoformat(observed.replace("Z", "+00:00"))
     store = Store(db_path)
     store.begin_auxiliary(
-        snapshot_id, "inverter_home", kind, observed.isoformat(),
+        snapshot_id, device_id, kind, observed.isoformat(),
         "sofar_hyd_g3", "v1", "test-decoder",
         compatibility_status="documented_unverified", status="in_progress")
     mode_block = BlockResult(
@@ -650,9 +651,13 @@ def test_transfer_candidate_rejects_stale_unverified_unsupported_and_out_of_boun
     result = build_transfer_candidate(bounds, device_id="inverter_home", now=now)
     assert any(item.startswith("configuration_rejected")
                for item in result["blockers"])
-    # Non-ARI device is never eligible.
+    # Both reviewed production identities are eligible; unknown devices are not.
     assert build_transfer_candidate(evidence, device_id="inverter_lab",
-                                    now=now)["ready"] is False
+                                    now=now)["ready"] is True
+    unknown = build_transfer_candidate(evidence, device_id="inverter_other",
+                                       now=now)
+    assert unknown["ready"] is False
+    assert "unsupported_transfer_device" in unknown["blockers"]
 
 
 def test_controller_transfer_endpoint_persists_previous_profile_and_event(tmp_path):

@@ -211,6 +211,10 @@ def _ems_transfer_preview(runtime, device) -> dict:
         "configured": False,
         "online": False,
         "status": "unavailable",
+        "device_id": None,
+        "device_match": False,
+        "configuration_authorization_available": None,
+        "configuration_authorization_reason": None,
         "existing_profile": None,
         "previous_profile": None,
         "rollback_available": False,
@@ -223,6 +227,17 @@ def _ems_transfer_preview(runtime, device) -> dict:
             "message": "EMS controller proxy is not available",
         }
     else:
+        auth_check = getattr(
+            proxy, "configuration_authorization_status", None)
+        if callable(auth_check):
+            try:
+                auth_available, auth_reason = auth_check()
+                ems["configuration_authorization_available"] = bool(
+                    auth_available)
+                ems["configuration_authorization_reason"] = auth_reason
+            except Exception as exc:
+                ems["configuration_authorization_available"] = False
+                ems["configuration_authorization_reason"] = type(exc).__name__
         try:
             config_payload = proxy.configuration_payload()
             ems["configured"] = bool(config_payload.get("configured"))
@@ -231,6 +246,11 @@ def _ems_transfer_preview(runtime, device) -> dict:
                              config_payload.get("service_status") or "offline")
             ems["error"] = config_payload.get("error")
             configuration = config_payload.get("configuration") or {}
+            if not isinstance(configuration, Mapping):
+                configuration = {}
+            ems["device_id"] = configuration.get("device_id")
+            ems["device_match"] = bool(
+                ems["device_id"] == device.id)
             ems["existing_profile"] = configuration.get("desired")
             ems["previous_profile"] = configuration.get("previous_profile")
             ems["rollback_available"] = bool(
@@ -245,6 +265,13 @@ def _ems_transfer_preview(runtime, device) -> dict:
         blockers.append("ems_controller_not_configured")
     elif not ems["online"]:
         blockers.append("ems_controller_offline")
+    else:
+        if not ems["device_match"]:
+            blockers.append("ems_controller_device_mismatch")
+        if ems.get("profile") != "fixed_passive":
+            blockers.append("ems_controller_profile_mismatch")
+    if ems.get("configuration_authorization_available") is False:
+        blockers.append("ems_controller_configuration_auth_unavailable")
     blockers = list(dict.fromkeys(blockers))
     existing_profile = ems["existing_profile"]
     proposed_profile = candidate.get("values")
@@ -401,6 +428,23 @@ async def control_ems_transfer_confirm(request):
     after = (manager.session_transfer_state(device.id)
              if manager is not None and
              hasattr(manager, "session_transfer_state") else None)
+    returned_configuration = result.get("configuration")
+    if not isinstance(returned_configuration, Mapping) or \
+            returned_configuration.get("device_id") != device.id or \
+            returned_configuration.get("profile") != "fixed_passive":
+        return web.json_response({
+            "contract": "ems_transfer_result_v1",
+            "transferred": False,
+            "error": {
+                "category": "ems_controller_device_mismatch",
+                "message": (
+                    "EMS Controller returned configuration for a different "
+                    "inverter or profile; no profile change was confirmed."),
+            },
+            "configuration": result.get("configuration"),
+            "physical_transmission": False,
+            "shadow_reference_only": True,
+        }, status=503)
     if not result.get("readback", {}).get("verified"):
         return web.json_response({
             "contract": "ems_transfer_result_v1",

@@ -13,10 +13,18 @@ import json
 from pathlib import Path
 from typing import Any, Mapping
 
+from ari_sofar.control.capabilities import (
+    capability_for_scope, resolve_control_capabilities,
+    resolve_firmware_profile,
+)
 from ari_sofar.control.evidence import read_persisted_control_evidence
 from ari_sofar.control.freshness import DEFAULT_FRESHNESS_POLICY
+from ari_sofar.device_ids import PRODUCTION_DEVICE_IDS
 from ari_sofar.ems.config import default_disabled_config
 from ari_sofar.ems.models import iso_now
+from ari_sofar.ems_controller.config import (
+    ControllerConfigError, controller_device_identity,
+)
 from ari_sofar.ems_controller.desired import (
     DesiredConfigError, validate_desired_payload,
 )
@@ -24,7 +32,7 @@ from ari_sofar.ems_controller.desired import (
 TRANSFER_CONTRACT = "ems_transfer_candidate_v1"
 TRANSFER_DIGEST_VERSION = "semantic_v2"
 DEFAULT_MAX_AGE_S = 60.0
-ARI_DEVICE_ID = "inverter_home"
+TRANSFER_REQUIRED_COMMANDS = ("operating_mode", "passive_schedule")
 
 # (candidate key, persisted configuration key, register width)
 _TRANSFER_FIELDS = (
@@ -73,21 +81,129 @@ def _authorization_context(active_session: bool,
     return normalized
 
 
+def _identity_transfer_capability(device_id: str) -> dict[str, Any]:
+    """Fail-closed identity capability when no device configuration is given."""
+    blockers: list[str] = []
+    expected = None
+    try:
+        expected = controller_device_identity(device_id)
+    except ControllerConfigError:
+        blockers.append("unsupported_transfer_device")
+    return {
+        "device_id": device_id,
+        "source": "reviewed_device_identity",
+        "expected_controller_identity": expected,
+        "required_commands": list(TRANSFER_REQUIRED_COMMANDS),
+        "ready": not blockers,
+        "blockers": blockers,
+    }
+
+
+def resolve_transfer_capability(device,
+                                evidence: Mapping[str, Any] | None = None
+                                ) -> dict[str, Any]:
+    """Resolve per-device capability checks for the Fixed Passive profile.
+
+    This is a shadow-reference transfer only: it checks that the device is a
+    reviewed production identity whose firmware profile and explicit device
+    configuration support operating mode and Passive schedule, and that any
+    persisted capability mask does not declare those registers unsupported.
+    It never grants physical write authority or requires a live write transport.
+    """
+    device_id = str(getattr(device, "id", "") or "").strip()
+    blockers: list[str] = []
+    expected = None
+    try:
+        expected = controller_device_identity(device_id)
+    except ControllerConfigError:
+        blockers.append("unsupported_transfer_device")
+    if device_id not in PRODUCTION_DEVICE_IDS and \
+            "unsupported_transfer_device" not in blockers:
+        blockers.append("unsupported_transfer_device")
+    firmware = str(getattr(device, "firmware", "") or "").strip()
+    protocol = str(getattr(device, "protocol_version", "") or "").strip()
+    profile = resolve_firmware_profile(device)
+    effective_protocol = protocol or profile.protocol_version
+    if expected is not None and (
+            firmware != expected["firmware"] or
+            effective_protocol != expected["protocol_version"]):
+        blockers.append("device_identity_mismatch")
+    if not profile.command_profile_supported:
+        blockers.append("firmware_command_profile_unverified")
+    for command_id in TRANSFER_REQUIRED_COMMANDS:
+        if command_id not in profile.implemented_commands:
+            blockers.append(f"firmware_capability_missing_{command_id}")
+    control_enabled = bool(getattr(device, "control_enabled", True))
+    if not control_enabled:
+        blockers.append("device_control_disabled")
+    raw_commissioned = getattr(device, "control_commissioned_commands", None)
+    commissioned = (None if raw_commissioned is None
+                    else tuple(raw_commissioned))
+    if commissioned is not None:
+        for command_id in TRANSFER_REQUIRED_COMMANDS:
+            if command_id not in commissioned:
+                blockers.append(
+                    f"device_capability_not_commissioned_{command_id}")
+    capabilities = resolve_control_capabilities(device, evidence)
+    commands: dict[str, dict[str, Any]] = {}
+    for command_id in TRANSFER_REQUIRED_COMMANDS:
+        info = capability_for_scope(capabilities, command_id) or {}
+        mask = info.get("capability_mask")
+        if mask == "declared_unsupported":
+            blockers.append(f"capability_mask_unsupported_{command_id}")
+        if info and (
+                not info.get("implemented") or
+                not info.get("firmware_registered") or
+                not info.get("firmware_supported")):
+            blockers.append(f"firmware_capability_unavailable_{command_id}")
+        commands[command_id] = {
+            "implemented": bool(info.get("implemented")),
+            "firmware_registered": bool(info.get("firmware_registered")),
+            "firmware_supported": bool(info.get("firmware_supported")),
+            "commissioned": bool(info.get("commissioned")),
+            "capability_mask": mask,
+            "status": info.get("status"),
+        }
+    unique = list(dict.fromkeys(blockers))
+    return {
+        "device_id": device_id or None,
+        "source": "per_device_capability_resolution",
+        "firmware": firmware or None,
+        "protocol_version": protocol or None,
+        "expected_controller_identity": expected,
+        "firmware_profile": profile.id,
+        "command_profile_supported": bool(profile.command_profile_supported),
+        "control_enabled": control_enabled,
+        "commissioned_commands": (None if commissioned is None
+                                  else list(commissioned)),
+        "required_commands": list(TRANSFER_REQUIRED_COMMANDS),
+        "commands": commands,
+        "ready": not unique,
+        "blockers": unique,
+    }
+
+
 def build_transfer_candidate(evidence: Mapping[str, Any], *,
                              device_id: str,
                              now: datetime | None = None,
                              max_age_s: float = DEFAULT_MAX_AGE_S,
                              uncertain_writes: bool = False,
                              active_session: bool = False,
-                             authorization_context: Mapping[str, Any] | None = None
+                             authorization_context: Mapping[str, Any] | None = None,
+                             capability: Mapping[str, Any] | None = None
                              ) -> dict[str, Any]:
     current = now or datetime.now(timezone.utc)
     if current.tzinfo is None:
         current = current.replace(tzinfo=timezone.utc)
     current = current.astimezone(timezone.utc)
     blockers: list[str] = []
-    if device_id != ARI_DEVICE_ID:
-        blockers.append("device_not_ari_inverter_home")
+    capability_info = (dict(capability) if isinstance(capability, Mapping)
+                       else _identity_transfer_capability(device_id))
+    if capability_info.get("device_id") not in (None, device_id):
+        blockers.append("transfer_device_capability_mismatch")
+    if not capability_info.get("ready"):
+        blockers.extend(str(item) for item in
+                        capability_info.get("blockers") or [])
     if uncertain_writes:
         blockers.append("uncertain_physical_writes_present")
     config = (evidence or {}).get("configuration_readback") or {}
@@ -188,6 +304,7 @@ def build_transfer_candidate(evidence: Mapping[str, Any], *,
         "evidence": field_evidence,
         "max_age_s": float(max_age_s),
         "source": "persisted_verified_fc03_readback",
+        "capability": capability_info,
         "active_manual_session": bool(active_session),
         "authorization_context": context_value,
         "uncertain_physical_writes": bool(uncertain_writes),
@@ -220,8 +337,28 @@ def blocker_message(code: str) -> str:
         return "Timeout and timeout action must both be 0 for Fixed Passive."
     if code == "uncertain_physical_writes_present":
         return "Unresolved physical writes must be reconciled before transfer."
-    if code == "device_not_ari_inverter_home":
-        return "Transfer is supported only for the ARI inverter."
+    if code == "unsupported_transfer_device":
+        return "Transfer is supported only for reviewed ARI and Labor production inverters."
+    if code == "transfer_device_capability_mismatch":
+        return "Transfer capability data does not match the selected inverter."
+    if code == "device_identity_mismatch":
+        return "Selected inverter identity does not match its reviewed firmware/protocol profile."
+    if code == "device_control_disabled":
+        return "Control is disabled for this inverter in configuration."
+    if code.startswith("device_capability_not_commissioned_") or \
+            code.startswith("firmware_capability_missing_") or \
+            code.startswith("firmware_capability_unavailable_"):
+        return "This inverter is not configured for the required Passive settings capability."
+    if code == "firmware_command_profile_unverified":
+        return "The selected inverter firmware/profile is not verified for Passive settings."
+    if code.startswith("capability_mask_unsupported_"):
+        return "The inverter capability mask does not report the required Passive registers."
+    if code == "ems_controller_device_mismatch":
+        return "EMS Controller is configured for a different inverter; no profile change was made."
+    if code == "ems_controller_profile_mismatch":
+        return "EMS Controller profile does not match Fixed Passive; no profile change was made."
+    if code == "ems_controller_configuration_auth_unavailable":
+        return "EMS Controller configuration authorization is not available for this inverter."
     if code == "ems_controller_not_configured":
         return "EMS Controller is not configured for this Viewer."
     if code == "ems_controller_offline":
@@ -267,10 +404,12 @@ def capture_candidate_from_runtime(runtime, device, *,
         return build_transfer_candidate(
             {}, device_id=device.id, now=now, max_age_s=max_age_s,
             uncertain_writes=True, active_session=active_session,
-            authorization_context=session_state) | {
+            authorization_context=session_state,
+            capability=resolve_transfer_capability(device, {})) | {
             "blockers": [f"evidence_read_failed:{type(exc).__name__}"],
         }
     return build_transfer_candidate(
         evidence, device_id=device.id, now=now, max_age_s=max_age_s,
         uncertain_writes=uncertain, active_session=active_session,
-        authorization_context=session_state)
+        authorization_context=session_state,
+        capability=resolve_transfer_capability(device, evidence))

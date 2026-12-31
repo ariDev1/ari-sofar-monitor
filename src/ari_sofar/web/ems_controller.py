@@ -409,6 +409,18 @@ class EmsControllerProxy:
                 "EMS controller is not configured for this Viewer",
                 category="not_configured")
 
+    def configuration_authorization_status(self) -> tuple[bool, str | None]:
+        """Check separate configuration-token authorization without a request."""
+        if not self.config.enabled:
+            return False, "ems_controller_not_configured"
+        if not self.config.config_token_file:
+            return False, "configuration_token_not_configured"
+        try:
+            load_owner_only_token(self.config.config_token_file)
+        except Exception:
+            return False, "configuration_token_unavailable"
+        return True, None
+
     def _cached_timeout_payload(self, exc: EmsControllerProxyError,
                                 events_limit: int) -> dict[str, Any]:
         now_mono = self._clock()
@@ -735,6 +747,9 @@ class EmsControllerProxy:
             self._require_enabled()
             if not isinstance(payload, Mapping):
                 raise DesiredConfigError("transfer payload must be an object")
+            device_id = payload.get("device_id")
+            if not isinstance(device_id, str) or not device_id.strip():
+                raise DesiredConfigError("transfer device_id is required")
             desired = validate_desired_payload(payload.get("desired"))
             evidence = payload.get("evidence")
             if not isinstance(evidence, Mapping):
@@ -771,6 +786,14 @@ class EmsControllerProxy:
                 result = self.client.request(
                     "PUT", "/v1/configuration/transfer",
                     token_file=self.config.config_token_file, payload=body)
+            expected_device_id = body["device_id"]
+            if result.get("device_id") != expected_device_id or \
+                    (result.get("configuration") or {}).get("device_id") not in (
+                        None, expected_device_id):
+                raise EmsControllerProxyError(
+                    "EMS Controller returned configuration for a different "
+                    "inverter; no profile change was confirmed.",
+                    category="controller_rejected", status=409)
             transfer_info = result.get("transfer") or {}
             return {
                 "contract": "ems_controller_viewer_v1",

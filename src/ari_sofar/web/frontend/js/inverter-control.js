@@ -7707,6 +7707,36 @@ function transferBlockerMessages(preview) {
     if (text === "uncertain_physical_writes_present") {
       return "Unresolved physical writes must be reconciled before transfer.";
     }
+    if (text === "unsupported_transfer_device" ||
+        text === "transfer_device_capability_mismatch") {
+      return "Transfer is supported only for the selected reviewed inverter configuration.";
+    }
+    if (text === "device_identity_mismatch") {
+      return "Selected inverter identity does not match its reviewed firmware/protocol profile.";
+    }
+    if (text === "device_control_disabled") {
+      return "Control is disabled for this inverter in configuration.";
+    }
+    if (text.startsWith("device_capability_not_commissioned_") ||
+        text.startsWith("firmware_capability_missing_") ||
+        text.startsWith("firmware_capability_unavailable_")) {
+      return "This inverter is not configured for the required Passive settings capability.";
+    }
+    if (text === "firmware_command_profile_unverified") {
+      return "The selected inverter firmware/profile is not verified for Passive settings.";
+    }
+    if (text.startsWith("capability_mask_unsupported_")) {
+      return "The inverter capability mask does not report the required Passive registers.";
+    }
+    if (text === "ems_controller_device_mismatch") {
+      return "EMS Controller is configured for a different inverter; no profile change was made.";
+    }
+    if (text === "ems_controller_profile_mismatch") {
+      return "EMS Controller profile does not match Fixed Passive; no profile change was made.";
+    }
+    if (text === "ems_controller_configuration_auth_unavailable") {
+      return "EMS Controller configuration authorization is not available for this inverter.";
+    }
     if (text === "ems_controller_not_configured") {
       return "EMS Controller is not configured for this Viewer.";
     }
