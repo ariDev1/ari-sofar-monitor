@@ -39,6 +39,56 @@ def _wait_mode(page, mode, *, clean=None):
     page.wait_for_function("() => " + condition, timeout=15000)
 
 
+def _message_style(page, selector):
+    return page.evaluate("""selector => {
+      const node = document.querySelector(selector);
+      if (!node) return null;
+      const style = getComputedStyle(node);
+      const token = (name, prop) => {
+        const probe = document.createElement('span');
+        probe.style[prop] = `var(${name})`;
+        document.body.appendChild(probe);
+        const value = getComputedStyle(probe)[prop];
+        probe.remove();
+        return value;
+      };
+      return {
+        severity: node.dataset.severity || '',
+        color: style.color,
+        background: style.backgroundColor,
+        borderTopWidth: parseFloat(style.borderTopWidth) || 0,
+        borderRightWidth: parseFloat(style.borderRightWidth) || 0,
+        borderBottomWidth: parseFloat(style.borderBottomWidth) || 0,
+        borderLeftWidth: parseFloat(style.borderLeftWidth) || 0,
+        borderTopColor: style.borderTopColor,
+        borderRightColor: style.borderRightColor,
+        borderBottomColor: style.borderBottomColor,
+        borderLeftColor: style.borderLeftColor,
+        tokens: {
+          good: token('--good', 'color'),
+          warning: token('--warning', 'color'),
+          danger: token('--danger', 'color'),
+          muted: token('--muted', 'color'),
+          warnSoft: token('--warn-soft', 'backgroundColor'),
+          dangerSoft: token('--danger-soft', 'backgroundColor'),
+        },
+      };
+    }""", selector)
+
+
+def _assert_full_border(style, token, background):
+    for edge in ("Top", "Right", "Bottom", "Left"):
+        assert style[f"border{edge}Width"] >= 1
+        assert style[f"border{edge}Color"] == style["tokens"][token]
+    assert style["background"] == style["tokens"][background]
+    assert style["color"] == style["tokens"][token]
+
+
+def _assert_no_border(style):
+    for edge in ("Top", "Right", "Bottom", "Left"):
+        assert style[f"border{edge}Width"] == 0
+
+
 def test_local_manual_summary_mode_destination_and_manual_workspace_browser(tmp_path):
     playwright = pytest.importorskip("playwright.sync_api")
     service = _start_control_service(tmp_path, with_template=True)
@@ -848,6 +898,241 @@ def test_control_status_summary_authoritative_fields_warnings_and_service_detail
                     "Inactive")
                 assert "Monitoring — not regulating" in page.locator(
                     "#unified-ems-regulation-detail").inner_text()
+                assert not errors, errors
+            finally:
+                page.close()
+                browser.close()
+    finally:
+        service["stop"]()
+
+
+def test_control_message_severity_standard_and_both_themes_browser(tmp_path):
+    playwright = pytest.importorskip("playwright.sync_api")
+    service = _start_control_service(tmp_path, with_template=True)
+    try:
+        with playwright.sync_playwright() as tool:
+            browser = tool.chromium.launch()
+            page = browser.new_page(viewport={"width": 1440, "height": 1024})
+            errors = []
+            page.on("pageerror", lambda error: errors.append(str(error)))
+            page.on("console", lambda message: errors.append(message.text)
+                    if message.type == "error" else None)
+            try:
+                _open_control_workspace(page, service)
+                _wait_mode(page, "local", clean=True)
+                page.locator("#ems-manual-control-open").click()
+                _wait_mode(page, "manual")
+                page.locator("#control-auth-modal").wait_for(
+                    state="visible", timeout=5000)
+                _authorize_ui(page)
+                page.wait_for_function(
+                    "() => document.getElementById('control-status-badge')"
+                    "?.textContent?.trim() === 'Session active'", timeout=20000)
+                _select_mode(page, "3")
+
+                # Pending draft: orange text, no colored border.
+                pending = page.locator("#unified-pending")
+                page.wait_for_function(
+                    "() => document.getElementById('unified-pending')"
+                    "?.dataset.severity === 'pending'", timeout=5000)
+                pending_style = _message_style(page, "#unified-pending")
+                assert pending_style["severity"] == "pending"
+                assert pending_style["color"] == pending_style["tokens"]["warning"]
+                _assert_no_border(pending_style)
+
+                # Cancelling is historical command feedback: neutral info text,
+                # no colored border.
+                page.locator("#control-apply-changes").click()
+                confirm = page.locator("#control-confirm-modal")
+                confirm.wait_for(state="visible", timeout=5000)
+                page.locator("#control-confirm-cancel").click()
+                confirm.wait_for(state="hidden", timeout=5000)
+                page.wait_for_function(
+                    "() => document.getElementById('control-message')"
+                    "?.dataset.severity === 'info'", timeout=5000)
+                info_style = _message_style(page, "#control-message")
+                assert "cancelled" in page.locator(
+                    "#control-message").inner_text().lower()
+                assert info_style["severity"] == "info"
+                assert info_style["color"] == info_style["tokens"]["muted"]
+                _assert_no_border(info_style)
+
+                # Verified apply: green text + green left border only.
+                page.locator("#control-apply-changes").click()
+                confirm.wait_for(state="visible", timeout=5000)
+                page.locator("#control-confirm-action").click()
+                confirm.wait_for(state="hidden", timeout=5000)
+                page.wait_for_function(
+                    "() => document.getElementById('unified-mode')"
+                    "?.textContent?.trim() === 'Passive (3)'", timeout=30000)
+                page.wait_for_function(
+                    "() => /applied and verified/i.test("
+                    "document.getElementById('control-message')?.textContent || '')",
+                    timeout=30000)
+                success_style = _message_style(page, "#control-message")
+                assert success_style["severity"] == "success"
+                assert success_style["color"] == success_style["tokens"]["good"]
+                assert success_style["borderLeftWidth"] >= 2
+                assert success_style["borderLeftColor"] == success_style["tokens"]["good"]
+                for edge in ("Top", "Right", "Bottom"):
+                    assert success_style[f"border{edge}Width"] == 0
+
+                # No pending draft is neutral info, not warning/pending color.
+                page.wait_for_function(
+                    "() => document.getElementById('unified-pending')"
+                    "?.dataset.severity === 'info'", timeout=5000)
+                none_style = _message_style(page, "#unified-pending")
+                assert none_style["color"] == none_style["tokens"]["muted"]
+                _assert_no_border(none_style)
+
+                # A failed command response is error/blocked presentation: red
+                # text, full red border, subtle red background; verify in both
+                # themes.
+                import re
+
+                def fail_propose(route):
+                    if route.request.method == "POST":
+                        route.fulfill(status=200, content_type="text/plain",
+                                      body="invalid synthetic response")
+                    else:
+                        route.continue_()
+
+                page.route(
+                    re.compile(r".*/api/v1/ems/devices/inverter_home/control"
+                               r"/propose(\?.*)?$"),
+                    fail_propose)
+                page.locator("#control-gdes-number").fill("120")
+                page.locator("#control-gdes-number").dispatch_event("input")
+                page.wait_for_function(
+                    "() => !document.getElementById('control-apply-changes')?.disabled",
+                    timeout=5000)
+                page.locator("#control-apply-changes").click()
+                page.wait_for_function(
+                    "() => document.getElementById('control-message')"
+                    "?.dataset.severity === 'error'", timeout=10000)
+                assert "not applied" in page.locator(
+                    "#control-message").inner_text()
+                seen_theme_colors = set()
+                for theme in ("dark", "light"):
+                    page.evaluate("theme => { "
+                        "document.documentElement.dataset.theme = theme; }", theme)
+                    error_style = _message_style(page, "#control-message")
+                    assert error_style["severity"] == "error"
+                    assert error_style["color"] == error_style["tokens"]["danger"]
+                    _assert_full_border(error_style, "danger", "dangerSoft")
+                    seen_theme_colors.add(error_style["color"])
+                assert len(seen_theme_colors) == 2
+                page.evaluate(
+                    "() => { document.documentElement.dataset.theme = 'dark'; }")
+                assert not errors, errors
+            finally:
+                page.close()
+                browser.close()
+    finally:
+        service["stop"]()
+
+
+def test_control_live_warnings_resolve_while_historical_feedback_remains_browser(
+        tmp_path):
+    playwright = pytest.importorskip("playwright.sync_api")
+    service = _start_control_service(tmp_path, with_template=True)
+    proxy = _FakeEmsProxy()
+    service["runtime"].ems_controller_proxy = proxy
+    try:
+        with playwright.sync_playwright() as tool:
+            browser = tool.chromium.launch()
+            page = browser.new_page(viewport={"width": 1440, "height": 1024})
+            errors = []
+            page.on("pageerror", lambda error: errors.append(str(error)))
+            page.on("console", lambda message: errors.append(message.text)
+                    if message.type == "error" else None)
+            try:
+                _open_control_workspace(page, service)
+                page.wait_for_function(
+                    "() => document.getElementById('unified-ownership')"
+                    "?.dataset.ownership === 'automatic'", timeout=15000)
+
+                # Operational warning: orange text, full orange border,
+                # subtle background, expandable technical detail preserved.
+                warning_selector = (
+                    "#operator-active-warnings "
+                    ".operator-warning-item[data-warning='ems-regulation-unconfirmed']")
+                page.locator(warning_selector).wait_for(
+                    state="visible", timeout=15000)
+                assert page.locator(warning_selector).get_attribute(
+                    "data-live-warning") == "true"
+                assert page.locator(
+                    f"{warning_selector} .operator-warning-detail").count() == 1
+                warning_style = _message_style(page, warning_selector)
+                assert warning_style["severity"] == "warning"
+                assert warning_style["color"] == warning_style["tokens"]["warning"]
+                _assert_full_border(warning_style, "warning", "warnSoft")
+
+                # Confirmed command outcome is separate historical feedback.
+                page.locator("#ems-stop-restore").click()
+                modal = page.locator("#unified-stop-restore-modal")
+                modal.wait_for(state="visible", timeout=5000)
+                page.locator("#unified-stop-restore-confirm").click()
+                modal.wait_for(state="hidden", timeout=10000)
+                page.wait_for_function(
+                    "() => /EMS regulation ended — Local control active/.test("
+                    "document.getElementById('unified-feedback')?.textContent || '')",
+                    timeout=15000)
+                page.wait_for_function(
+                    "() => document.querySelectorAll("
+                    "'#operator-active-warnings "
+                    ".operator-warning-item[data-warning="
+                    "\"ems-regulation-unconfirmed\"]').length === 0",
+                    timeout=15000)
+                assert page.locator(
+                    "#operator-active-warnings .operator-warning-item"
+                    "[data-warning='ems-regulation-unconfirmed']").count() == 0
+                feedback = page.locator("#unified-feedback")
+                assert "EMS regulation ended" in feedback.inner_text()
+                feedback_style = _message_style(page, "#unified-feedback")
+                assert feedback_style["severity"] == "success"
+                assert feedback_style["color"] == feedback_style["tokens"]["good"]
+                assert feedback_style["borderLeftWidth"] >= 2
+
+                # A new critical/blocked warning becomes visible as red error
+                # styling without removing or duplicating historical feedback.
+                proxy.execution.state = "communication_lost"
+                page.evaluate("""() => window.dispatchEvent(new CustomEvent(
+                    'ari:ems-controller-updated'))""")
+                critical_selector = (
+                    "#operator-active-warnings "
+                    ".operator-warning-item[data-warning='ems-communication-lost']")
+                page.locator(critical_selector).wait_for(
+                    state="visible", timeout=15000)
+                assert page.locator(critical_selector).count() == 1
+                critical_style = _message_style(page, critical_selector)
+                assert critical_style["severity"] == "error"
+                _assert_full_border(critical_style, "danger", "dangerSoft")
+                assert "EMS regulation ended" in feedback.inner_text()
+                warnings = page.locator(
+                    "#operator-active-warnings .operator-warning-item")
+                titles = [item.locator("summary strong").inner_text()
+                          for item in warnings.all()]
+                assert len(titles) == len(set(titles))
+
+                # Authoritative resolution clears the obsolete live warning
+                # while historical command feedback remains as feedback only.
+                proxy.execution.state = "monitoring"
+                proxy.execution.restoration_required = False
+                page.evaluate("""() => window.dispatchEvent(new CustomEvent(
+                    'ari:ems-controller-updated'))""")
+                page.wait_for_function(
+                    "() => document.querySelectorAll("
+                    "'#operator-active-warnings "
+                    ".operator-warning-item[data-warning="
+                    "\"ems-communication-lost\"]').length === 0",
+                    timeout=15000)
+                assert page.locator(
+                    "#operator-active-warnings .operator-warning-item"
+                    "[data-warning='ems-communication-lost']").count() == 0
+                assert "EMS communication lost" not in page.locator(
+                    "#control-unified-overview").inner_text()
+                assert "EMS regulation ended" in feedback.inner_text()
                 assert not errors, errors
             finally:
                 page.close()

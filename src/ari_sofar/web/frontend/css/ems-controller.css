@@ -189,14 +189,11 @@
 .unified-live-value.unavailable { color: var(--muted); }
 .unified-live-unit { color: var(--muted); font-size: .44rem; }
 .unified-feedback {
-  margin: 0; padding: 2px 6px; border-left: 2px solid var(--accent);
-  background: var(--inset); color: var(--text);
+  margin: 0; padding: 2px 6px;
+  border-radius: var(--radius-control);
   font: 500 .52rem/1.3 var(--mono); overflow-wrap: anywhere;
 }
 .unified-feedback[hidden] { display: none; }
-.unified-feedback[data-tone="good"] { border-left-color: var(--good); color: var(--good); }
-.unified-feedback[data-tone="warning"] { border-left-color: var(--warning); color: var(--warning); }
-.unified-feedback[data-tone="danger"] { border-left-color: var(--danger); color: var(--danger); }
 
 .unified-profile-editor {
   display: grid; gap: 3px; padding-top: 3px;
@@ -379,7 +376,6 @@
   overflow-wrap: anywhere;
 }
 .operator-pending {
-  color: var(--warning);
   font: 600 .54rem/1.25 var(--mono);
   overflow-wrap: anywhere;
 }
@@ -505,17 +501,10 @@
 }
 .operator-active-warnings[hidden] { display: none; }
 .operator-warning-item {
-  border: 1px solid var(--warning);
   border-radius: var(--radius-control);
-  background: var(--warn-soft);
-  color: var(--text);
   font-family: var(--mono);
   min-width: 0;
   max-width: 100%;
-}
-.operator-warning-item[data-tone="danger"] {
-  border-color: var(--danger);
-  background: var(--danger-soft);
 }
 .operator-warning-item > summary {
   cursor: pointer;
@@ -527,9 +516,8 @@
   text-overflow: ellipsis;
   max-width: 100%;
 }
-.operator-warning-item > summary strong { color: var(--warning); }
-.operator-warning-item[data-tone="danger"] > summary strong { color: var(--danger); }
-.operator-warning-meaning { margin-left: 4px; color: var(--text); font-weight: 400; }
+.operator-warning-item > summary strong { color: inherit; }
+.operator-warning-meaning { margin-left: 4px; color: inherit; font-weight: 400; }
 .operator-warning-detail {
   margin: 0;
   padding: 2px 5px 3px 12px;
@@ -537,19 +525,6 @@
   font: 500 .52rem/1.35 var(--mono);
   overflow-wrap: anywhere;
 }
-.unified-feedback {
-  margin: 0;
-  padding: 2px 6px;
-  border-left: 2px solid var(--accent);
-  border-radius: var(--radius-control);
-  background: var(--inset);
-  color: var(--text);
-  font: 500 .52rem/1.3 var(--mono);
-  overflow-wrap: anywhere;
-}
-.unified-feedback[data-tone="good"] { border-left-color: var(--good); color: var(--good); }
-.unified-feedback[data-tone="warning"] { border-left-color: var(--warning); color: var(--warning); }
-.unified-feedback[data-tone="danger"] { border-left-color: var(--danger); color: var(--danger); }
 .ems-controller-panel.unified-ems-section.operator-actions-section {
   border: 0;
   background: transparent;
@@ -567,17 +542,8 @@
 .operator-action-message {
   margin: 0;
   padding: 3px 7px;
-  border: 1px solid var(--warning);
-  border-left-width: 3px;
   border-radius: var(--radius-panel);
-  background: var(--warn-soft);
-  color: var(--warning);
   font: 500 .56rem/1.35 var(--mono);
-}
-.operator-action-message[data-tone="danger"] {
-  border-color: var(--danger);
-  color: var(--danger);
-  background: var(--danger-soft);
 }
 .operator-action-message[hidden] { display: none; }
 .operator-action-row { min-width: 0; }
@@ -1005,10 +971,7 @@
 .operator-authority-note {
   margin: 0;
   padding: 2px 5px;
-  border-left: 2px solid var(--warning);
   border-radius: var(--radius-control);
-  background: var(--warn-soft);
-  color: var(--warning);
   font: 600 .50rem/1.3 var(--mono);
 }
 .operator-restoration-choice {
@@ -1113,11 +1076,6 @@
 }
 .control-workspace[data-control-mode="local"] .operator-restoration-choice[hidden] {
   display: none;
-}
-.operator-authority-note {
-  border-left-color: var(--warning);
-  background: var(--warn-soft);
-  color: var(--warning);
 }
 @media (max-width: 760px) {
   .control-authority-segmented { grid-template-columns: minmax(0, 1fr); }
@@ -1264,10 +1222,8 @@
 }
 .inverter-control-panel .operator-pending {
   font: 700 .54rem/1.3 var(--mono);
-  color: var(--warning);
 }
 .inverter-control-panel .operator-pending[data-pending="false"] {
-  color: var(--muted);
   font-weight: 600;
 }
 .inverter-control-panel .operator-edit-button {
@@ -1358,9 +1314,6 @@
 }
 .inverter-control-panel .operator-authority-note {
   padding: 3px 6px;
-  border-left: 2px solid var(--warning);
-  background: var(--warn-soft);
-  color: var(--warning);
   font: 600 .48rem/1.3 var(--mono);
 }
 

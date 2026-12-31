@@ -85,6 +85,32 @@ function el(tag, attrs = {}, text = null) {
   return node;
 }
 
+const MESSAGE_SEVERITY_ALIASES = {
+  success: "success", verified: "success", good: "success", ok: "success",
+  warning: "warning", warn: "warning",
+  pending: "pending", progress: "pending", busy: "pending",
+  error: "error", danger: "error", blocked: "error", failure: "error",
+  failed: "error",
+  info: "info", neutral: "info", "": "info",
+};
+
+export function normalizeMessageSeverity(tone) {
+  const key = String(tone ?? "").trim().toLowerCase();
+  return MESSAGE_SEVERITY_ALIASES[key] || "info";
+}
+
+/* Apply the shared semantic message standard from authoritative state/tone.
+   Never classify by color or component origin; callers pass the actual
+   meaning (info/success/pending/warning/error). */
+export function applyMessageSeverity(node, tone) {
+  if (!node) return "info";
+  const severity = normalizeMessageSeverity(tone);
+  node.dataset.severity = severity;
+  node.dataset.tone = severity === "success" ? "good"
+    : severity === "error" ? "danger" : severity;
+  return severity;
+}
+
 function fmtValue(value, unit = "") {
   if (value === null || value === undefined) return "—";
   if (typeof value === "number" && Number.isFinite(value)) {
@@ -838,7 +864,7 @@ async function runExecutionAction(action, label, {
   if (stale && action !== "stop-restore") {
     state.error = "Authoritative status is stale; wait for a fresh status before using this control.";
     state.message = "";
-    state.feedback = {tone: "danger", text: state.error};
+    state.feedback = {tone: "error", text: state.error};
     render();
     return false;
   }
@@ -863,7 +889,7 @@ async function runExecutionAction(action, label, {
   state.actionBusy = true;
   state.message = "";
   state.error = "";
-  state.feedback = {tone: "", text: `${label}…`};
+  state.feedback = {tone: "pending", text: `${label}…`};
   render();
   let succeeded = false;
   try {
@@ -883,7 +909,7 @@ async function runExecutionAction(action, label, {
     window.dispatchEvent(new CustomEvent("ari:ems-controller-updated"));
   } catch (error) {
     state.error = sanitizeMessage(error, `${label} could not be completed`);
-    state.feedback = {tone: "danger", text: state.error};
+    state.feedback = {tone: "error", text: state.error};
   } finally {
     state.actionBusy = false;
     render();
@@ -1177,7 +1203,7 @@ function namedProfileValidation() {
 }
 
 function setFeedback(tone, text) {
-  state.feedback = {tone: tone || "", text: text || ""};
+  state.feedback = {tone: normalizeMessageSeverity(tone), text: text || ""};
 }
 
 function ownershipSummary(controller) {
@@ -2568,11 +2594,15 @@ function renderOperatorWarnings(controller) {
   host.replaceChildren();
   const warnings = operatorWarnings(controller);
   host.hidden = warnings.length === 0;
+  host.dataset.warningCount = String(warnings.length);
   for (const item of warnings) {
     const node = el("details", {
-      className: "operator-warning-item", dataset: {warning: item.key, tone: item.tone},
+      className: "operator-warning-item", dataset: {
+        warning: item.key, liveWarning: "true",
+      },
       title: item.detail || item.meaning,
     });
+    applyMessageSeverity(node, item.tone === "danger" ? "error" : "warning");
     const summary = el("summary", {});
     summary.append(el("strong", {}, item.title),
       el("span", {className: "operator-warning-meaning"}, item.meaning));
@@ -2736,6 +2766,7 @@ function renderOverview() {
     e.pending.dataset.pending = String(pending.label !== "None");
     e.pending.title = pending.detail || "";
     e.pending.hidden = false;
+    applyMessageSeverity(e.pending, pending.label === "None" ? "info" : "pending");
   }
   if (e.pendingDetail) {
     e.pendingDetail.textContent = pending.label === "None"
@@ -2750,10 +2781,12 @@ function renderOverview() {
     const text = state.feedback.text || state.message ||
       (configured && state.error ? state.error : "") ||
       manualState.message || "";
-    const tone = state.feedback.tone || (state.error ? "danger" :
-      (state.message ? "good" : ""));
+    const tone = state.feedback.tone ||
+      (state.error ? "error" :
+        (state.actionBusy || state.profileBusy || state.reconciling ? "pending" :
+          (state.message ? "success" : "info")));
     e.feedback.textContent = text || "";
-    e.feedback.dataset.tone = tone || "";
+    applyMessageSeverity(e.feedback, tone);
     e.feedback.hidden = !text;
   }
   const ownershipTag = e.overview.querySelector("[data-unified-ownership]");
@@ -3256,7 +3289,7 @@ async function reviewProfileApply() {
   state.profileBusy = true;
   state.profilePreview = null;
   state.profileModal = {open: true, busy: false, preview: null, error: ""};
-  setFeedback("", "Requesting read-only profile preview…");
+  setFeedback("pending", "Requesting read-only profile preview…");
   renderProfileEditor();
   renderOverview();
   renderProfileModal();
@@ -3279,7 +3312,7 @@ async function reviewProfileApply() {
       setFeedback("warning", preview.message ||
         "Profile change preview has blockers; review before applying.");
     } else {
-      setFeedback("", "Profile change preview ready; confirm to apply the exact reviewed change.");
+      setFeedback("info", "Profile change preview ready; confirm to apply the exact reviewed change.");
     }
   } catch (error) {
     const message = sanitizeMessage(error,
@@ -3362,7 +3395,7 @@ async function saveNamedProfile() {
     return;
   }
   state.profileBusy = true;
-  setFeedback("", `Saving named profile ${validation.name}…`);
+  setFeedback("pending", `Saving named profile ${validation.name}…`);
   renderProfileEditor();
   renderOverview();
   try {
@@ -3414,7 +3447,7 @@ async function deleteSelectedProfile() {
   });
   if (!confirmed) return;
   state.profileBusy = true;
-  setFeedback("", `Deleting named profile ${name}…`);
+  setFeedback("pending", `Deleting named profile ${name}…`);
   renderProfileEditor();
   renderOverview();
   try {
@@ -3422,9 +3455,10 @@ async function deleteSelectedProfile() {
     if (Array.isArray(result.profiles)) state.profiles = result.profiles;
     if (state.loadedProfileName === name) state.loadedProfileName = null;
     state.profileSelectValue = "";
-    setFeedback(result.deleted === false
-      ? `Named profile ${name} was already absent.`
-      : `Named profile ${name} deleted — no activation or inverter write was performed.`);
+    setFeedback(result.deleted === false ? "info" : "good",
+      result.deleted === false
+        ? `Named profile ${name} was already absent.`
+        : `Named profile ${name} deleted — no activation or inverter write was performed.`);
     window.dispatchEvent(new CustomEvent("ari:ems-controller-updated"));
   } catch (error) {
     setFeedback("danger", sanitizeMessage(error,
@@ -3451,7 +3485,7 @@ function loadSelectedProfile() {
     state.elements.profileName.value = profile.name;
   if (state.elements.profileLabel)
     state.elements.profileLabel.value = profile.label || profile.name;
-  setFeedback("", `Loaded named profile ${profile.name} into the draft — not ` +
+  setFeedback("info", `Loaded named profile ${profile.name} into the draft — not ` +
     "activated; review & apply to change the inverter.");
   renderProfileEditor();
   renderOverview();
@@ -3462,7 +3496,7 @@ function resetProfileDraft() {
   state.profileDraftDirty = false;
   state.profileDraft = null;
   state.loadedProfileName = null;
-  setFeedback("", "Draft reset to the active applied profile.");
+  setFeedback("info", "Draft reset to the active applied profile.");
   renderProfileEditor();
   renderOverview();
 }
@@ -3915,7 +3949,7 @@ function setOperatorActionMessage(text, tone = "warning") {
   if (!node) return;
   node.textContent = text || "";
   node.hidden = !text;
-  node.dataset.tone = tone;
+  applyMessageSeverity(node, tone);
 }
 
 function controlModeInfo(controller, {configured = false, staleControls = false} = {}) {

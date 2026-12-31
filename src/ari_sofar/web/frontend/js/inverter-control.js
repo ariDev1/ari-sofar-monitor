@@ -20,6 +20,7 @@ import {
   updateUnifiedManualState, emsManualTransferAvailability,
   authoritativeScheduleReadback, requestControlConfirmation,
   bindControlModalKeyboard, focusControlModal,
+  applyMessageSeverity, normalizeMessageSeverity,
 } from "./ems-controller.js";
 import {ELECTRICAL_CLASSES, electricalPresentation, applyElectricalValue}
   from "./color-semantics.js";
@@ -193,7 +194,15 @@ const state = {
   },
   set busy(value) { this.localBusy = value; },
   emsWorkflowBusy: false,
-  message: "",
+  _message: "",
+  _messageSeverity: "info",
+  get message() { return this._message; },
+  set message(value) {
+    this._message = value === null || value === undefined ? "" : String(value);
+    this._messageSeverity = "info";
+  },
+  get messageSeverity() { return this._messageSeverity; },
+  set messageSeverity(value) { this._messageSeverity = normalizeMessageSeverity(value); },
   scheduleDrafts: {gdes_w: null, blo_w: null, bup_w: null},
   extendedDrafts: {allowed_feed_in_w: null, allowed_grid_import_w: null},
   peakShavingDrafts: {peak_shaving_threshold_1_w: null,
@@ -273,6 +282,11 @@ function sameText(node, text) {
   if (!node) return;
   const next = text === null || text === undefined ? "" : String(text);
   if (node.textContent !== next) node.textContent = next;
+}
+
+function setControlMessage(text, tone = "info") {
+  state.message = text;
+  state.messageSeverity = normalizeMessageSeverity(tone);
 }
 
 function formatRemaining(value) {
@@ -2692,18 +2706,18 @@ async function runEmsWorkflowAction(action, label, confirmOptions = null) {
     if (!confirmed || !state.active || state.emsWorkflowBusy) return;
   }
   state.emsWorkflowBusy = true;
-  state.message = `${label}…`;
+  setControlMessage(`${label}…`, "pending");
   render();
   try {
     const result = await emsControllerAction(action, {}, state.deviceId);
     if (result?.request_status !== "success") {
       throw new Error(result?.message || `${label} was refused`);
     }
-    state.message = result.message || `${label} complete`;
+    setControlMessage(result.message || `${label} complete`, "success");
     window.dispatchEvent(new CustomEvent("ari:ems-controller-updated"));
     await refresh();
   } catch (error) {
-    state.message = `${label} failed: ${error?.message || error}`;
+    setControlMessage(`${label} failed: ${error?.message || error}`, "error");
   } finally {
     state.emsWorkflowBusy = false;
     if (state.active) render();
@@ -2889,8 +2903,8 @@ function renderAuthorization(payload, manual, session) {
   }
   if (e.authCompatibilityNote) {
     sameText(e.authCompatibilityNote, compatibility.note);
-    e.authCompatibilityNote.dataset.tone = compatibility.extendedAvailable
-      ? "good" : (compatibility.incompatible ? "danger" : "warning");
+    applyMessageSeverity(e.authCompatibilityNote, compatibility.extendedAvailable
+      ? "success" : (compatibility.incompatible ? "error" : "warning"));
   }
   const capabilityNote = controlCapabilityNote(payload);
   const handoverReason = emsHandoverReason(manual);
@@ -3484,9 +3498,14 @@ function renderStatus(payload, manual, session) {
   }
   const allowed = Boolean(payload.control_allowed);
   const alerts = collectAlerts(payload, session);
+  const seenCritical = new Set();
   e.criticalAlerts.replaceChildren();
   for (const item of alerts.critical) {
+    const key = `${item.title}\u0000${item.detail}`;
+    if (seenCritical.has(key)) continue;
+    seenCritical.add(key);
     const node = el("div", {className: "control-critical-alert", role: "alert"});
+    applyMessageSeverity(node, "error");
     node.append(el("strong", {}, `CRITICAL · ${item.title}`),
       el("span", {}, item.detail));
     e.criticalAlerts.append(node);
@@ -3585,11 +3604,16 @@ function renderStatus(payload, manual, session) {
   e.readinessState.dataset.tone = readiness.tone;
   e.readinessState.title = readiness.title;
 
-  const messageText = progressText() || state.message || (state.error
+  const progress = progressText();
+  const messageText = progress || state.message || (state.error
     ? "Temporary API failure — showing last valid state."
     : (!allowed ? (payload.control_forbidden_reason || "") : ""));
   sameText(e.message, messageText);
   e.message.title = messageText;
+  applyMessageSeverity(e.message, progress ? "pending"
+    : state.message ? state.messageSeverity
+    : state.error ? "error"
+    : (!allowed && messageText ? "error" : "info"));
 
   const warningThreshold = authorizationWarningThreshold(manual);
   const warningParts = [];
@@ -3608,14 +3632,16 @@ function renderStatus(payload, manual, session) {
       "reserve time to restore; experimental Apply stops at the limit.");
   }
   warningParts.push(...alerts.warnings);
-  const warningText = warningParts.join(" ");
+  const warningText = [...new Set(warningParts.filter(Boolean))].join(" ");
   sameText(e.warningBanner, warningText);
+  applyMessageSeverity(e.warningBanner, "warning");
   e.warningBanner.hidden = !warningText;
 
   const evaluation = manual.grid_import_criteria?.evaluation || {};
   const strictPolicy = policyIsStrict(payload, manual, session);
   const breach = Boolean(strictPolicy && evaluation.breach);
   sameText(e.gridBreach, breach ? criteriaBreachText(evaluation) : "");
+  applyMessageSeverity(e.gridBreach, "warning");
   e.gridBreach.hidden = !breach;
 
   const restorationDiff = restoration.differences || {};
@@ -6389,6 +6415,7 @@ function render() {
       ? "Inverter control state temporarily unavailable — showing last valid state."
       : "Loading inverter control…");
     sameText(e.message, state.message || "");
+    applyMessageSeverity(e.message, state.error ? "error" : state.messageSeverity);
     for (const key of ["authorizeStart", "authorizeRestore", "startSession",
                        "cancelAuth", "modeSelect", "modeApply", "bupApply",
                        "restoreFinish", "remoteApply", "feedInApply",
@@ -6469,7 +6496,10 @@ function updateTimer() {
   if (state.active && activeProgress()) {
     progressTimer = setInterval(() => {
       const text = progressText();
-      if (text) sameText(state.elements.message, text);
+      if (text) {
+        sameText(state.elements.message, text);
+        applyMessageSeverity(state.elements.message, "pending");
+      }
     }, 100);
   }
 }
@@ -6504,7 +6534,11 @@ function finishOperation(deviceId) {
     return;
   }
   state.busy = false;
-  if (op) state.message += ` · ${((performance.now() - op.start) / 1000).toFixed(2)} s total`;
+  if (op) {
+    const severity = state.messageSeverity;
+    state.message += ` · ${((performance.now() - op.start) / 1000).toFixed(2)} s total`;
+    state.messageSeverity = severity;
+  }
   updateTimer();
   if (state.active) render();
 }
@@ -6520,6 +6554,7 @@ function receiveProgress({detail: event}) {
     Object.assign(local, event);
     if (id === state.deviceId && state.active) {
       sameText(state.elements.message, progressText());
+      applyMessageSeverity(state.elements.message, "pending");
       if (!state.elements.scheduleBody.hidden) sameText(state.elements.bupModeHint, progressLabel());
     }
     return;
@@ -6620,7 +6655,7 @@ async function runAction(label, fn) {
   const deviceId = state.deviceId;
   const generation = state.generation;
   state.busy = true;
-  state.message = `${label}…`;
+  setControlMessage(`${label}…`, "pending");
   render();
   try {
     const result = await fn(deviceId);
@@ -6629,7 +6664,7 @@ async function runAction(label, fn) {
     return result;
   } catch (error) {
     if (isCurrent(deviceId, generation))
-      state.message = `${label} failed: ${error?.message || error}`;
+      setControlMessage(`${label} failed: ${error?.message || error}`, "error");
     return null;
   } finally {
     if (isCurrent(deviceId, generation)) {
@@ -6644,7 +6679,7 @@ async function authorizeRestoration() {
   if (!state.active || !state.deviceId || state.busy) return;
   const acknowledged = Boolean(e.authorizeAck?.checked);
   if (!acknowledged) {
-    state.message = "Explicit on-site restoration acknowledgment is required.";
+    setControlMessage("Explicit on-site restoration acknowledgment is required.", "error");
     render();
     return;
   }
@@ -6659,14 +6694,14 @@ async function authorizeRestoration() {
   if (result?.request_status === "success") {
     state.authDialogOpen = false;
     e.authorizeAck.checked = false;
-    state.message = "Restoration-only authorization confirmed. Restoring the exact " +
-      "captured original settings; experimental changes remain disabled…";
+    setControlMessage("Restoration-only authorization confirmed. Restoring the exact " +
+      "captured original settings; experimental changes remain disabled…", "pending");
     render();
     await restoreAndFinish();
     return;
   }
   if (result) {
-    state.message = `Restoration authorization refused: ${result.error_message || result.error_category}`;
+    setControlMessage(`Restoration authorization refused: ${result.error_message || result.error_category}`, "error");
   }
   render();
 }
@@ -6679,13 +6714,13 @@ async function authorizeAndStart() {
   const sameContext = () => isCurrent(deviceId, generation);
   const compatibility = authorizationCompatibility(currentPayload());
   if (compatibility.incompatible) {
-    state.message = compatibility.note;
+    setControlMessage(compatibility.note, "error");
     render();
     return;
   }
   const acknowledged = Boolean(e.authorizeAck?.checked);
   if (!acknowledged) {
-    state.message = "Explicit on-site authorization acknowledgment is required.";
+    setControlMessage("Explicit on-site authorization acknowledgment is required.", "error");
     render();
     return;
   }
@@ -6693,13 +6728,13 @@ async function authorizeAndStart() {
   const maxMinutes = Number(e.durationInput.max);
   if (!Number.isInteger(durationMinutes) || durationMinutes < 1 ||
       !Number.isInteger(maxMinutes) || durationMinutes > maxMinutes) {
-    state.message = `Session duration must be an integer from 1 to ${Number.isFinite(maxMinutes) ? maxMinutes : 1} minutes.`;
+    setControlMessage(`Session duration must be an integer from 1 to ${Number.isFinite(maxMinutes) ? maxMinutes : 1} minutes.`, "error");
     render();
     return;
   }
   const maxCommands = Number(e.maxCommandsInput.value);
   if (!Number.isInteger(maxCommands) || maxCommands < 1) {
-    state.message = "Maximum physical commands must be a positive integer.";
+    setControlMessage("Maximum physical commands must be a positive integer.", "error");
     render();
     return;
   }
@@ -6732,14 +6767,14 @@ async function authorizeAndStart() {
       scopeOptionSelected(e.peakShavingModeScopeInput));
   }
   state.busy = true;
-  state.message = "Creating short-lived owner-only authorization and starting session…";
+  setControlMessage("Creating short-lived owner-only authorization and starting session…", "pending");
   render();
   try {
     const authResult = await interactiveControlAuthorization(deviceId, body);
     if (!sameContext()) return;
     if (!applyControlResult(authResult, {deviceId, generation})) return;
     if (authResult.request_status !== "success") {
-      state.message = `Authorization refused: ${authResult.error_message || authResult.error_category || "invalid request"}`;
+      setControlMessage(`Authorization refused: ${authResult.error_message || authResult.error_category || "invalid request"}`, "error");
       return;
     }
     const sessionResult = await interactiveControlSession(deviceId, {
@@ -6750,14 +6785,18 @@ async function authorizeAndStart() {
     if (!sameContext()) return;
     if (!applyControlResult(sessionResult, {deviceId, generation})) return;
     if (sessionResult.request_status !== "success") {
-      state.message = `Session start refused: ${sessionResult.error_message || sessionResult.error_category || "failure"}`;
+      setControlMessage(`Session start refused: ${sessionResult.error_message || sessionResult.error_category || "failure"}`, "error");
       try {
         const revoke = await interactiveControlAuthorizationRevoke(deviceId);
         if (sameContext()) {
           applyControlResult(revoke, {deviceId, generation});
         }
       } catch (error) {
-        if (sameContext()) state.message += ` · authorization cleanup failed: ${error?.message || error}`;
+        if (sameContext()) {
+          const severity = state.messageSeverity;
+          state.message += ` · authorization cleanup failed: ${error?.message || error}`;
+          state.messageSeverity = severity;
+        }
       }
       return;
     }
@@ -6765,9 +6804,9 @@ async function authorizeAndStart() {
     state.authDialogOpen = false;
     state.authDialogDismissed = false;
     e.authorizeAck.checked = false;
-    state.message = "Session active — original configuration captured; no physical command written.";
+    setControlMessage("Session active — original configuration captured; no physical command written.", "success");
   } catch (error) {
-    if (sameContext()) state.message = `Authorize & start failed: ${error?.message || error}`;
+    if (sameContext()) setControlMessage(`Authorize & start failed: ${error?.message || error}`, "error");
   } finally {
     if (sameContext()) {
       state.busy = false;
@@ -6788,9 +6827,9 @@ async function startAuthorizedSession() {
   if (result?.request_status === "success") {
     state.authDialogOpen = false;
     state.authDialogDismissed = false;
-    state.message = "Session active — original configuration captured; no physical command written.";
+    setControlMessage("Session active — original configuration captured; no physical command written.", "success");
   } else if (result) {
-    state.message = `Session start refused: ${result.error_message || result.error_category || "failure"}`;
+    setControlMessage(`Session start refused: ${result.error_message || result.error_category || "failure"}`, "error");
   }
 }
 
@@ -6798,10 +6837,10 @@ async function cancelAuthorization() {
   const result = await runAction("Cancel authorization", deviceId =>
     interactiveControlAuthorizationRevoke(deviceId));
   if (result?.request_status === "success") {
-    state.message = "Authorization removed. No physical write was transmitted.";
+    setControlMessage("Authorization removed. No physical write was transmitted.", "success");
     state.authFormInitialized = false;
   } else if (result) {
-    state.message = `Cancel authorization refused: ${result.error_message || result.error_category || "failure"}`;
+    setControlMessage(`Cancel authorization refused: ${result.error_message || result.error_category || "failure"}`, "error");
   }
 }
 
@@ -6810,7 +6849,7 @@ async function runPhysicalSequence(values, label) {
   const payload = currentPayload();
   const permissionBlock = definitiveApplyBlock(payload, payload?.manual_research || {});
   if (permissionBlock) {
-    state.message = permissionBlock;
+    setControlMessage(permissionBlock, "error");
     render();
     return;
   }
@@ -6820,7 +6859,7 @@ async function runPhysicalSequence(values, label) {
   const sameContext = () => isCurrent(deviceId, generation);
   state.busy = true;
   const phase = startOperation(deviceId, "Preparing command");
-  state.message = `${label}: validating and reviewing…`;
+  setControlMessage(`${label}: validating and reviewing…`, "pending");
   render();
   let verifiedOutcome = false;
   try {
@@ -6828,7 +6867,7 @@ async function runPhysicalSequence(values, label) {
     if (!sameContext()) return;
     if (!applyControlResult(proposed, {deviceId, generation})) return;
     if (proposed.request_status !== "success") {
-      state.message = `${label} proposal refused: ${proposed.error_message || proposed.error_category || "validation failed"}`;
+      setControlMessage(`${label} proposal refused: ${proposed.error_message || proposed.error_category || "validation failed"}`, "error");
       return;
     }
     const reviewed = await interactiveControlReview(deviceId, phase("Requesting command review"));
@@ -6838,7 +6877,7 @@ async function runPhysicalSequence(values, label) {
     if (review?.executable !== true) {
       const reason = reviewRefusalReason(reviewed)
         .replace(/[.\s]+$/, "");
-      state.message = `Command refused — ${label} not applied — ${reason}. No write sent.`;
+      setControlMessage(`Command refused — ${label} not applied — ${reason}. No write sent.`, "error");
       return;
     }
     if (!review.review_id ||
@@ -6857,14 +6896,14 @@ async function runPhysicalSequence(values, label) {
     verifiedOutcome = applied.request_status === "success" &&
       applied.readback?.match === true;
     if (applied.outcome_unknown) {
-      state.message = `Transmission uncertain — verification required · ${applied.status || label}`;
+      setControlMessage(`Transmission uncertain — verification required · ${applied.status || label}`, "error");
     } else if (applied.result_classification === "readback_mismatch") {
-      state.message = "Command failed — acknowledged but readback differs; verification required. No automatic retry.";
+      setControlMessage("Command failed — acknowledged but readback differs; verification required. No automatic retry.", "error");
     } else if (applied.request_status !== "success" &&
         ["communication_failure", "inverter_rejection"].includes(applied.result_classification)) {
-      state.message = `Command failed — ${applied.error_category || applied.status}. No automatic retry.`;
+      setControlMessage(`Command failed — ${applied.error_category || applied.status}. No automatic retry.`, "error");
     } else if (applied.physical_transmission && applied.readback?.match !== true) {
-      state.message = "Readback unverified — verification required. No automatic retry.";
+      setControlMessage("Readback unverified — verification required. No automatic retry.", "error");
     } else if (applied.request_status === "success" && applied.physical_transmission === true) {
       clearScheduleDrafts();
       state.modeDraft = null;
@@ -6892,17 +6931,17 @@ async function runPhysicalSequence(values, label) {
       }
       const readback = applied.readback || {};
       const value = readback.decoded !== undefined ? readback.decoded : readback.value;
-      state.message = `${label} applied and verified · verified readback ` +
+      setControlMessage(`${label} applied and verified · verified readback ` +
         `${describeReadbackValue(value)} · observed ${formatTimestamp(readback.observed_at)} · ` +
-        `readback ${readback.match === true ? "verified" : "not verified"}`;
+        `readback ${readback.match === true ? "verified" : "not verified"}`, "success");
     } else if (applied.request_status === "success") {
-      state.message = `${label} completed without physical transmission (${applied.status || "already original"}).`;
+      setControlMessage(`${label} completed without physical transmission (${applied.status || "already original"}).`, "success");
     } else {
-      state.message = (applied.status === "PHYSICAL_WRITE_FAILED" ? "Command failed — " : "Command refused — ") +
-        conciseRefusal(label, applied);
+      setControlMessage((applied.status === "PHYSICAL_WRITE_FAILED" ? "Command failed — " : "Command refused — ") +
+        conciseRefusal(label, applied), "error");
     }
   } catch (error) {
-    if (sameContext()) state.message = `Command response unavailable — verify outcome · ${error?.message || error}`;
+    if (sameContext()) setControlMessage(`Command response unavailable — verify outcome · ${error?.message || error}`, "error");
   } finally {
     window.dispatchEvent(new CustomEvent("ari:control-command-completed", {
       detail: {deviceId, verified: verifiedOutcome},
@@ -6938,7 +6977,7 @@ async function updateActivePeak(payload, limits) {
   const keys = PEAK_SHAVING_FIELDS.map(spec => spec.key);
   if (old?.energy_storage_mode !== 4 || keys.some(k => !Number.isInteger(old[k]))) return;
   if (keys.every(k => limits[k] === old[k])) {
-    state.message = "Thresholds unchanged. No write sent.";
+    setControlMessage("Thresholds unchanged. No write sent.", "info");
     render();
     return;
   }
@@ -7029,7 +7068,7 @@ async function updateActivePeak(payload, limits) {
   try {
     for (const [index, [name, values, address, words]] of steps.entries()) {
       stage = `${index + 1}/3 ${name}`;
-      state.message = stage;
+      setControlMessage(stage, "pending");
       render();
       if (!active()) throw new Error("Control workspace changed.");
       if (performance.now() > deadline) throw new Error("Update timed out.");
@@ -7060,10 +7099,10 @@ async function updateActivePeak(payload, limits) {
     verified = true;
     state.modeDraft = null;
     for (const k of keys) state.peakShavingDrafts[k] = null;
-    state.message = `Peak Shaving verified · import ${buy} W · export ${sell} W`;
+    setControlMessage(`Peak Shaving verified · import ${buy} W · export ${sell} W`, "success");
   } catch (error) {
     if (state.deviceId === deviceId) {
-      state.message = `Stopped at ${stage} · ${error.message} Check mode and limits before Restore & finish.`;
+      setControlMessage(`Stopped at ${stage} · ${error.message} Check mode and limits before Restore & finish.`, "error");
     }
   } finally {
     window.dispatchEvent(new CustomEvent("ari:control-command-completed", {
@@ -7078,8 +7117,8 @@ async function applyPeakShaving() {
   if (!payload) return;
   const peak = payload.peak_shaving_control || {};
   if (!peak.physical_threshold_writes_available) {
-    state.message = "Peak Shaving thresholds not applied — threshold writes are " +
-      "disabled pending operator approval and an exact restoration procedure. No write sent.";
+    setControlMessage("Peak Shaving thresholds not applied — threshold writes are " +
+      "disabled pending operator approval and an exact restoration procedure. No write sent.", "error");
     render();
     return;
   }
@@ -7089,8 +7128,8 @@ async function applyPeakShaving() {
     const raw = row?.input?.value;
     const value = raw === "" || raw === null || raw === undefined ? NaN : Number(raw);
     if (!Number.isInteger(value) || value < 100 || value > 65535) {
-      state.message = `${spec.title} must be a whole number from 100 to 65535 W ` +
-        "(both persistent thresholds are applied together).";
+      setControlMessage(`${spec.title} must be a whole number from 100 to 65535 W ` +
+        "(both persistent thresholds are applied together).", "error");
       render();
       return;
     }
@@ -7108,7 +7147,7 @@ async function applyPeakShaving() {
 function discardPendingChanges() {
   if (!state.active || state.busy) return;
   clearAllDrafts();
-  state.message = "Changes discarded — displayed verified values restored; no write sent.";
+  setControlMessage("Changes discarded — displayed verified values restored; no write sent.", "info");
   render();
 }
 
@@ -7224,7 +7263,7 @@ async function executeApplyPlan(plan) {
       currentIndex = index;
       const stage = steps.length > 1
         ? `${index + 1}/${steps.length} ${step.label}` : step.label;
-      state.message = `${stage}…`;
+      setControlMessage(`${stage}…`, "pending");
       render();
       if (!active()) throw new Error("Control workspace changed.");
       if (performance.now() > deadline) throw new Error("Apply timed out.");
@@ -7330,17 +7369,17 @@ async function executeApplyPlan(plan) {
     const peakStep = steps.find(step => step.kind === "peak_shaving_thresholds");
     if (steps.length > 1 && plan.peakChanged && peakStep &&
         Number(originalMode) === 4 && plan.selectedMode === 4) {
-      state.message = `Peak Shaving verified · import ` +
+      setControlMessage(`Peak Shaving verified · import ` +
         `${peakStep.values.peak_shaving_threshold_1_w} W · export ` +
-        `${peakStep.values.peak_shaving_threshold_2_w} W`;
+        `${peakStep.values.peak_shaving_threshold_2_w} W`, "success");
     } else if (steps.length === 1) {
-      state.message = `${steps[0].label} applied and verified · verified readback ` +
+      setControlMessage(`${steps[0].label} applied and verified · verified readback ` +
         `${describeReadbackValue(lastValue)} · observed ` +
         `${formatTimestamp(lastReadback.observed_at)} · readback ` +
-        `${lastReadback.match === true ? "verified" : "not verified"}`;
+        `${lastReadback.match === true ? "verified" : "not verified"}`, "success");
     } else {
-      state.message = `Applied ${steps.length} changes and verified · ` +
-        steps.map(step => step.label).join(" → ");
+      setControlMessage(`Applied ${steps.length} changes and verified · ` +
+        steps.map(step => step.label).join(" → "), "success");
     }
   } catch (error) {
     if (state.deviceId === deviceId) {
@@ -7348,10 +7387,11 @@ async function executeApplyPlan(plan) {
       const prefix = steps.length > 1 && currentStep
         ? `Stopped at ${currentIndex + 1}/${steps.length} ${currentStep.label}`
         : `Command refused — ${currentStep?.label || "Apply"} not applied`;
-      state.message = `${prefix} · ${detail}`;
+      let text = `${prefix} · ${detail}`;
       if (steps.length > 1 && !/Restore & finish|No write sent|No automatic retry|verification required/i.test(detail)) {
-        state.message += " Check mode and limits before Restore & finish.";
+        text += " Check mode and limits before Restore & finish.";
       }
+      setControlMessage(text, "error");
     }
   } finally {
     window.dispatchEvent(new CustomEvent("ari:control-command-completed", {
@@ -7369,12 +7409,12 @@ async function applyPendingChanges() {
   const session = payload.session;
   const plan = computePendingPlan(payload, manual, session);
   if (!plan.hasChanges) {
-    state.message = "No changes to apply.";
+    setControlMessage("No changes to apply.", "info");
     render();
     return;
   }
   if (plan.error) {
-    state.message = `Apply blocked — ${plan.error}`;
+    setControlMessage(`Apply blocked — ${plan.error}`, "error");
     render();
     return;
   }
@@ -7384,10 +7424,10 @@ async function applyPendingChanges() {
     auth.session_authorization_bound !== false);
   const permissionBlock = definitiveApplyBlock(payload, manual);
   if (!payload.control_allowed || !session || !authorized || permissionBlock) {
-    state.message = "Apply blocked — " +
+    setControlMessage("Apply blocked — " +
       (permissionBlock || (!session ? "start an authorized session."
         : !authorized ? "authorization is missing, expired or not bound to this session."
-          : payload.control_forbidden_reason || "control unavailable for this device."));
+          : payload.control_forbidden_reason || "control unavailable for this device.")), "error");
     render();
     return;
   }
@@ -7397,7 +7437,7 @@ async function applyPendingChanges() {
     const confirmed = await requestControlConfirmation(
       applyPlanModalOptions(plan, payload));
     if (!confirmed) {
-      state.message = "Apply cancelled — no command sent.";
+      setControlMessage("Apply cancelled — no command sent.", "info");
       render();
       return;
     }
@@ -7410,7 +7450,7 @@ async function applyMode() {
   const e = state.elements;
   const value = state.modeDraft !== null ? state.modeDraft : Number(e.modeSelect.value);
   if (![0, 3, 4].includes(Number(value))) {
-    state.message = "Mode rejected: select Self-use (0), Passive (3) or Peak Shaving (4).";
+    setControlMessage("Mode rejected: select Self-use (0), Passive (3) or Peak Shaving (4).", "error");
     render();
     return;
   }
@@ -7427,7 +7467,7 @@ async function applyMode() {
           threshold <= 65535;
       });
     if (!configured) {
-      state.message = "Apply threshold settings first.";
+      setControlMessage("Apply threshold settings first.", "error");
       render();
       return;
     }
@@ -7485,38 +7525,38 @@ async function applyRemoteTarget(modeValue, rawEngineeringValue) {
   const status = functionOperatingStatus(payload, functionId);
   const spec = remoteModeSpec(payload, mode);
   if (["applicability_not_verified", "not_applicable", "unsupported"].includes(status)) {
-    state.message = `${spec.title} not applied — ` +
+    setControlMessage(`${spec.title} not applied — ` +
       (status === "applicability_not_verified"
         ? "not verified in the current operating mode"
         : status === "not_applicable"
           ? "not applicable in the current operating mode"
           : "unsupported by this device or firmware") +
-      ". No write sent.";
+      ". No write sent.", "error");
     render();
     return;
   }
   const engineeringValue = parseStrictNumber(rawEngineeringValue);
   if (engineeringValue === null) {
-    state.message = `${spec.title} is empty or invalid — enter a number.`;
+    setControlMessage(`${spec.title} is empty or invalid — enter a number.`, "error");
     render();
     return;
   }
   if (engineeringValue < spec.min - 1e-9 ||
       engineeringValue > spec.max + 1e-9) {
-    state.message = `${spec.title} must be within ${spec.min}..${spec.max} ${spec.unit}.`;
+    setControlMessage(`${spec.title} must be within ${spec.min}..${spec.max} ${spec.unit}.`, "error");
     render();
     return;
   }
   const rawSteps = engineeringValue / spec.scale;
   if (Math.abs(rawSteps - Math.round(rawSteps)) > 1e-6) {
-    state.message = `${spec.title} resolution is ${spec.step} ${spec.unit} (one raw step); ` +
-      `${engineeringValue} ${spec.unit} is not a valid ${spec.step} ${spec.unit} target.`;
+    setControlMessage(`${spec.title} resolution is ${spec.step} ${spec.unit} (one raw step); ` +
+      `${engineeringValue} ${spec.unit} is not a valid ${spec.step} ${spec.unit} target.`, "error");
     render();
     return;
   }
   const values = buildRemoteProposal(payload, mode, engineeringValue);
   if (!values) {
-    state.message = `${spec.title} not applied — current setting could not be verified. No write sent.`;
+    setControlMessage(`${spec.title} not applied — current setting could not be verified. No write sent.`, "error");
     render();
     return;
   }
@@ -7542,13 +7582,13 @@ async function applyFeedInLimit() {
   const e = state.elements;
   const status = functionOperatingStatus(payload, "feed_in_limit");
   if (["applicability_not_verified", "not_applicable", "unsupported"].includes(status)) {
-    state.message = "Feed-in limit not applied — " +
+    setControlMessage("Feed-in limit not applied — " +
       (status === "applicability_not_verified"
         ? "not verified in the current operating mode"
         : status === "not_applicable"
           ? "not applicable in the current operating mode"
           : "unsupported by this device or firmware") +
-      ". No write sent.";
+      ". No write sent.", "error");
     render();
     return;
   }
@@ -7557,12 +7597,12 @@ async function applyFeedInLimit() {
   const gatewayAvailable = (feedIn.gateway_capability_available ??
     feedInCapability.gateway_capability_available) === true;
   if (!gatewayAvailable) {
-    state.message = "Feed-in limit not applied — Gateway support unavailable. No write sent.";
+    setControlMessage("Feed-in limit not applied — Gateway support unavailable. No write sent.", "error");
     render();
     return;
   }
   if (!feedIn.available) {
-    state.message = "Feed-in limit not applied — Authorization required. No write sent.";
+    setControlMessage("Feed-in limit not applied — Authorization required. No write sent.", "error");
     render();
     return;
   }
@@ -7571,14 +7611,14 @@ async function applyFeedInLimit() {
   const mode = Number(e.feedInMode.value);
   const power = Number(e.feedInPower.value);
   if (![0, 1].includes(mode)) {
-    state.message = "Feed-in limitation mode must be 0 (disabled) or 1 (default feed-in/anti-backflow).";
+    setControlMessage("Feed-in limitation mode must be 0 (disabled) or 1 (default feed-in/anti-backflow).", "error");
     render();
     return;
   }
   if (!Number.isInteger(power) || power < Number(powerBounds[0]) ||
       power > Number(powerBounds[1]) || power % 100 !== 0) {
-    state.message = `Feed-in power limit must be a multiple of 100 W within ` +
-      `${powerBounds[0]}..${powerBounds[1]} W.`;
+    setControlMessage(`Feed-in power limit must be a multiple of 100 W within ` +
+      `${powerBounds[0]}..${powerBounds[1]} W.`, "error");
     render();
     return;
   }
@@ -7596,13 +7636,13 @@ async function applyRemoteOnOff() {
   const e = state.elements;
   const status = functionOperatingStatus(payload, "remote_on_off");
   if (["applicability_not_verified", "not_applicable", "unsupported"].includes(status)) {
-    state.message = "Remote on/off not applied — " +
+    setControlMessage("Remote on/off not applied — " +
       (status === "applicability_not_verified"
         ? "not verified in the current operating mode"
         : status === "not_applicable"
           ? "not applicable in the current operating mode"
           : "unsupported by this device or firmware") +
-      ". No write sent.";
+      ". No write sent.", "error");
     render();
     return;
   }
@@ -7611,18 +7651,18 @@ async function applyRemoteOnOff() {
   const gatewayAvailable = (control.gateway_capability_available ??
     capability.gateway_capability_available) === true;
   if (!gatewayAvailable) {
-    state.message = "Remote on/off not applied — Gateway support unavailable. No write sent.";
+    setControlMessage("Remote on/off not applied — Gateway support unavailable. No write sent.", "error");
     render();
     return;
   }
   if (!control.available) {
-    state.message = "Remote on/off not applied — Authorization required. No write sent.";
+    setControlMessage("Remote on/off not applied — Authorization required. No write sent.", "error");
     render();
     return;
   }
   const value = Number(e.remoteOnOffSelect?.value);
   if (![0, 1].includes(value)) {
-    state.message = "Remote on/off value must be 0 (power off) or 1 (power on).";
+    setControlMessage("Remote on/off value must be 0 (power off) or 1 (power on).", "error");
     render();
     return;
   }
@@ -7638,14 +7678,14 @@ async function applyExtendedSchedule() {
   const session = payload?.session || null;
   const control = manual?.extended_schedule_control || {};
   if (!control.available) {
-    state.message = "Extended 10-word scheduling requires an explicit 0x1187/10 authorization scope.";
+    setControlMessage("Extended 10-word scheduling requires an explicit 0x1187/10 authorization scope.", "error");
     render();
     return;
   }
   const scheduleValues = scheduleControlValues(payload, manual, session);
   const reason = scheduleApplyReason(payload, manual, session, scheduleValues);
   if (reason) {
-    state.message = reason;
+    setControlMessage(reason, "error");
     render();
     return;
   }
@@ -7658,7 +7698,7 @@ async function applyExtendedSchedule() {
     const raw = state.extendedDrafts[spec.key] !== null
       ? state.extendedDrafts[spec.key] : Number(source?.[spec.key] ?? 0);
     if (!Number.isInteger(raw) || raw < Number(allowed[0]) || raw > Number(allowed[1])) {
-      state.message = `${spec.title} must be an integer within ${allowed[0]}..${allowed[1]} W.`;
+      setControlMessage(`${spec.title} must be an integer within ${allowed[0]}..${allowed[1]} W.`, "error");
       render();
       return;
     }
@@ -7681,7 +7721,7 @@ async function applyBup() {
   const values = scheduleControlValues(payload, manual, session);
   const reason = scheduleApplyReason(payload, manual, session, values);
   if (reason) {
-    state.message = reason;
+    setControlMessage(reason, "error");
     render();
     return;
   }
@@ -7706,15 +7746,15 @@ async function restoreAndFinish() {
     state.authDialogOpen = true;
     state.authDialogDismissed = false;
     e.authorizeAck.checked = false;
-    state.message = "Experimental authorization is expired, exhausted or unavailable, " +
+    setControlMessage("Experimental authorization is expired, exhausted or unavailable, " +
       "but the inverter still differs from the original captured settings. " +
       "Confirm on-site presence, independent shutdown readiness and explicit " +
-      "restoration authorization to proceed. No experimental changes are allowed.";
+      "restoration authorization to proceed. No experimental changes are allowed.", "error");
     render();
     return;
   }
   state.busy = true;
-  state.message = "Restore and finish: restoring original configuration…";
+  setControlMessage("Restore and finish: restoring original configuration…", "pending");
   const phase = startOperation(deviceId, "Preparing restoration");
   render();
   try {
@@ -7732,10 +7772,10 @@ async function restoreAndFinish() {
       if (restored.status === "REFUSED_GATEWAY_UNAVAILABLE" ||
           restored.error_category === "gateway_status_unavailable") {
         const blockers = (restored.blockers || []).map(item => item.code).filter(Boolean);
-        state.message = "Restore deferred: gateway status temporarily unavailable — " +
+        setControlMessage("Restore deferred: gateway status temporarily unavailable — " +
           "authorization was not rejected and no restoration write was transmitted. " +
           "Session remains active; retry Restore & finish when the gateway is reachable" +
-          (blockers.length ? ` · blockers: ${blockers.join(", ")}` : "") + ".";
+          (blockers.length ? ` · blockers: ${blockers.join(", ")}` : "") + ".", "warning");
         return;
       }
       if (restored.status === "REFUSED_AUTHORIZATION_INVALID" &&
@@ -7743,15 +7783,15 @@ async function restoreAndFinish() {
         state.authDialogOpen = true;
         state.authDialogDismissed = false;
         e.authorizeAck.checked = false;
-        state.message = "Experimental authorization expired or unavailable. " +
+        setControlMessage("Experimental authorization expired or unavailable. " +
           "Confirm restoration-only authorization to restore the exact captured " +
-          "original settings and finish. Experimental changes remain disabled.";
+          "original settings and finish. Experimental changes remain disabled.", "error");
         return;
       }
       const reason = blockerReasonText(restored.blockers) ||
         restored.error_category || restored.status || "failure";
-      state.message = (restored.outcome_unknown ? "Transmission uncertain — verification required · " : "") +
-        `Restoration incomplete — ${reason}. Session remains active; verify readback before retrying.`;
+      setControlMessage((restored.outcome_unknown ? "Transmission uncertain — verification required · " : "") +
+        `Restoration incomplete — ${reason}. Session remains active; verify readback before retrying.`, "error");
       return;
     }
     if (state.control?.session?.recovery_requires_reconciliation) {
@@ -7760,8 +7800,8 @@ async function restoreAndFinish() {
       if (!applyControlResult(restored, {deviceId, generation})) return;
       if (restored.request_status !== "success" ||
           restored.restoration_verified !== true) {
-        state.message = "Restoration verified, but fresh read-only reconciliation " +
-          `did not confirm the original configuration: ${restored.error_category || restored.status || "failure"}`;
+        setControlMessage("Restoration verified, but fresh read-only reconciliation " +
+          `did not confirm the original configuration: ${restored.error_category || restored.status || "failure"}`, "error");
         return;
       }
     }
@@ -7770,7 +7810,7 @@ async function restoreAndFinish() {
     if (!sameContext()) return;
     if (!applyControlResult(ended, {deviceId, generation})) return;
     if (ended.request_status !== "success") {
-      state.message = `Restoration verified but session end refused: ${ended.error_message || ended.error_category || ended.status || "failure"}`;
+      setControlMessage(`Restoration verified but session end refused: ${ended.error_message || ended.error_category || ended.status || "failure"}`, "error");
       return;
     }
     clearAllDrafts();
@@ -7787,12 +7827,12 @@ async function restoreAndFinish() {
     state.authDialogOpen = false;
     state.authDialogDismissed = false;
     e.authorizeAck.checked = false;
-    state.message = (restored.persistent_thresholds_retained
+    setControlMessage((restored.persistent_thresholds_retained
       ? `Original operating mode restored and verified; configured persistent Peak Shaving thresholds retained under accepted classification B (${restored.status}); session finished and authorization removed.`
       : `Original configuration restored and verified (${restored.status}); session finished and authorization removed.`) +
-      (ended.authorization_revoked ? "" : " · authorization file was already absent.");
+      (ended.authorization_revoked ? "" : " · authorization file was already absent."), "success");
   } catch (error) {
-    if (sameContext()) state.message = `Restoration response unavailable — verify outcome · ${error?.message || error}`;
+    if (sameContext()) setControlMessage(`Restoration response unavailable — verify outcome · ${error?.message || error}`, "error");
     window.dispatchEvent(new CustomEvent("ari:control-command-completed", {
       detail: {deviceId, verified: false},
     }));
@@ -7807,7 +7847,7 @@ async function saveResearchEnvelope(recaptureBaseline) {
   for (const [key, input] of Object.entries(state.elements.criteriaInputs || {})) {
     const value = Number(input.value);
     if (!Number.isFinite(value)) {
-      state.message = `Grid-import criteria rejected: ${key} must be finite.`;
+      setControlMessage(`Grid-import criteria rejected: ${key} must be finite.`, "error");
       render();
       return;
     }
@@ -7819,12 +7859,12 @@ async function saveResearchEnvelope(recaptureBaseline) {
   if (result?.request_status === "success") {
     state.criteriaDirty = false;
     const envelope = result.envelope || {};
-    state.message = recaptureBaseline
+    setControlMessage(recaptureBaseline
       ? `Research baseline recaptured (${formatSeconds(envelope.baseline_window_duration_s)}, ` +
         `${envelope.baseline_sample_count ?? "—"} samples) and bounded criteria updated.`
-      : "Bounded experimental grid-import criteria updated; breach history reset.";
+      : "Bounded experimental grid-import criteria updated; breach history reset.", "success");
   } else if (result) {
-    state.message = `Criteria update refused: ${result.error_message || result.error_category || "invalid request"}`;
+    setControlMessage(`Criteria update refused: ${result.error_message || result.error_category || "invalid request"}`, "error");
   }
   if (state.active && state.deviceId) render();
 }
@@ -7992,9 +8032,9 @@ async function confirmEmsTransfer() {
     }
     state.emsTransfer.result = result;
     const noChange = Boolean(result.no_change || result.transfer?.no_change);
-    state.message = noChange
+    setControlMessage(noChange
       ? "Verified manual settings already match the stored EMS profile — no change made; no inverter command sent."
-      : "Stored EMS profile updated and verified — previous profile preserved; no inverter command sent.";
+      : "Stored EMS profile updated and verified — previous profile preserved; no inverter command sent.", "success");
     window.dispatchEvent(new CustomEvent("ari:ems-controller-updated"));
     refresh().catch(console.error);
   } catch (error) {
@@ -8033,17 +8073,21 @@ function renderEmsTransferModal() {
   const result = transfer.result;
 
   if (transfer.loading) {
-    host.append(el("p", {className: "control-note"}, "Checking verified settings…"));
+    const loading = el("p", {className: "control-note"}, "Checking verified settings…");
+    applyMessageSeverity(loading, "pending");
+    host.append(loading);
     return;
   }
   if (result?.transferred) {
     const noChange = Boolean(result.no_change || result.transfer?.no_change);
     const readTime = result.readback?.read_back_at
       ? formatTimestamp(result.readback.read_back_at) : "";
-    host.append(el("p", {className: "control-note control-transfer-success"},
+    const success = el("p", {className: "control-note control-transfer-success"},
       noChange
         ? `Already matches the stored EMS profile — verified; no change needed${readTime ? ` · ${readTime}` : ""} · no inverter command sent · restoration unchanged.`
-        : `Stored EMS profile updated and verified · Previous profile preserved for rollback${readTime ? ` · ${readTime}` : ""} · no inverter command sent · restoration unchanged · control authority unchanged.`));
+        : `Stored EMS profile updated and verified · Previous profile preserved for rollback${readTime ? ` · ${readTime}` : ""} · no inverter command sent · restoration unchanged · control authority unchanged.`);
+    applyMessageSeverity(success, "success");
+    host.append(success);
     const actions = el("div", {className: "control-modal-footer"});
     const close = el("button", {type: "button", className: "control-primary",
       id: "control-ems-transfer-done"}, "Done");
@@ -8053,8 +8097,10 @@ function renderEmsTransferModal() {
     return;
   }
   if (transfer.error) {
-    host.append(el("p", {className: "control-transfer-error", role: "alert"},
-      transfer.error));
+    const errorNode = el("p", {className: "control-transfer-error", role: "alert"},
+      transfer.error);
+    applyMessageSeverity(errorNode, "error");
+    host.append(errorNode);
   }
   if (!preview) {
     const actions = el("div", {className: "control-modal-footer"});
@@ -8081,15 +8127,19 @@ function renderEmsTransferModal() {
   const identical = preview.no_change || fields.every(
     ([key]) => (existing?.[key] ?? null) === (proposed?.[key] ?? null));
   if (blockers.length) {
-    host.append(el("p", {className: "control-transfer-error", role: "alert"},
-      blockers.join(" ")));
+    const blockerNode = el("p", {className: "control-transfer-error", role: "alert"},
+      blockers.join(" "));
+    applyMessageSeverity(blockerNode, "error");
+    host.append(blockerNode);
   }
-  host.append(el("p", {className: "control-note"},
+  const previewNote = el("p", {className: "control-note"},
     !preview.ems?.online
       ? "EMS Controller offline."
       : identical
         ? "Already matches the stored EMS profile — no transfer is needed."
-        : "Confirm to update EMS shadow reference."));
+        : "Confirm to update EMS shadow reference.");
+  applyMessageSeverity(previewNote, !preview.ems?.online ? "error" : "info");
+  host.append(previewNote);
   const table = el("div", {
     className: "control-transfer-table control-modal-table", role: "table",
     "aria-label": "Existing EMS profile versus proposed verified manual settings",
@@ -8203,7 +8253,7 @@ if (typeof window !== "undefined") {
   window.addEventListener("ari:control-proposal-transferred", event => {
     const detail = event?.detail || {};
     if (!state.active || !detail.deviceId || detail.deviceId !== state.deviceId) return;
-    state.message = "Advisory values transferred into session proposed values — review and apply remain explicit manual actions (no transmission occurred).";
+    setControlMessage("Advisory values transferred into session proposed values — review and apply remain explicit manual actions (no transmission occurred).", "success");
     state.forceFullRefresh = true;
     refreshScheduler?.trigger({force: true}).catch(() => {});
   });

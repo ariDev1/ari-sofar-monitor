@@ -198,10 +198,92 @@
   .control-popover-grid dt { margin-top: 3px; }
 }
 
+/* Shared semantic message presentation standard (Control + Viewer messages).
+   Info: ordinary neutral text, no colored border.
+   Success: green text + green left border, only after confirmed outcome.
+   Pending: orange text, no colored border.
+   Warning: orange text, full orange border, subtle background.
+   Error / Blocked: red text, full red border, subtle background. */
+:is(.control-note, .control-message, .unified-feedback, .operator-action-message,
+    .operator-pending, .operator-warning-item, .control-critical-alert,
+    .control-warning-banner, .control-breach, .control-transfer-success,
+    .control-transfer-error, .operator-authority-note, .ui-message) {
+  border: 0;
+  background: transparent;
+  color: var(--text);
+}
+.control-note { color: var(--muted); }
+:is(.control-note, .control-message, .unified-feedback, .operator-action-message,
+    .operator-pending, .operator-warning-item, .control-critical-alert,
+    .control-warning-banner, .control-breach, .control-transfer-success,
+    .control-transfer-error, .operator-authority-note, .ui-message)[data-severity="info"],
+.operator-pending[data-pending="false"] {
+  color: var(--muted);
+  border: 0;
+  background: transparent;
+}
+:is(.control-note, .control-message, .unified-feedback, .operator-action-message,
+    .operator-pending, .operator-warning-item, .control-critical-alert,
+    .control-warning-banner, .control-breach, .control-transfer-success,
+    .control-transfer-error, .operator-authority-note, .ui-message)[data-severity="success"],
+:is(.control-note, .control-message, .unified-feedback, .operator-action-message,
+    .operator-pending, .operator-warning-item, .control-critical-alert,
+    .control-warning-banner, .control-breach, .control-transfer-success,
+    .control-transfer-error, .operator-authority-note, .ui-message)[data-tone="good"],
+.control-transfer-success {
+  color: var(--good);
+  border: 0;
+  border-left: 2px solid var(--good);
+  background: transparent;
+}
+:is(.control-note, .control-message, .unified-feedback, .operator-action-message,
+    .operator-pending, .operator-warning-item, .control-critical-alert,
+    .control-warning-banner, .control-breach, .control-transfer-success,
+    .control-transfer-error, .operator-authority-note, .ui-message)[data-severity="pending"],
+:is(.control-note, .control-message, .unified-feedback, .operator-action-message,
+    .operator-pending, .operator-warning-item, .control-critical-alert,
+    .control-warning-banner, .control-breach, .control-transfer-success,
+    .control-transfer-error, .operator-authority-note, .ui-message)[data-tone="pending"],
+.operator-pending:not([data-pending="false"]):not([data-severity]) {
+  color: var(--warning);
+  border: 0;
+  background: transparent;
+}
+:is(.control-note, .control-message, .unified-feedback, .operator-action-message,
+    .operator-pending, .operator-warning-item, .control-critical-alert,
+    .control-warning-banner, .control-breach, .control-transfer-success,
+    .control-transfer-error, .operator-authority-note, .ui-message)[data-severity="warning"],
+:is(.control-note, .control-message, .unified-feedback, .operator-action-message,
+    .operator-pending, .operator-warning-item, .control-critical-alert,
+    .control-warning-banner, .control-breach, .control-transfer-success,
+    .control-transfer-error, .operator-authority-note, .ui-message)[data-tone="warning"],
+.operator-warning-item:not([data-tone="danger"]):not([data-severity]),
+.control-warning-banner,
+.control-breach,
+.operator-authority-note {
+  color: var(--warning);
+  border: 1px solid var(--warning);
+  background: var(--warn-soft);
+}
+:is(.control-note, .control-message, .unified-feedback, .operator-action-message,
+    .operator-pending, .operator-warning-item, .control-critical-alert,
+    .control-warning-banner, .control-breach, .control-transfer-success,
+    .control-transfer-error, .operator-authority-note, .ui-message)[data-severity="error"],
+:is(.control-note, .control-message, .unified-feedback, .operator-action-message,
+    .operator-pending, .operator-warning-item, .control-critical-alert,
+    .control-warning-banner, .control-breach, .control-transfer-success,
+    .control-transfer-error, .operator-authority-note, .ui-message)[data-tone="danger"],
+.operator-warning-item[data-tone="danger"],
+.control-critical-alert,
+.control-transfer-error {
+  color: var(--danger);
+  border: 1px solid var(--danger);
+  background: var(--danger-soft);
+}
+
 .control-message {
   margin: 0; min-height: 0; padding: 1px 6px;
-  border-left: 2px solid var(--accent); background: var(--inset);
-  color: var(--text); font: 400 0.54rem/1.3 var(--mono);
+  font: 400 0.54rem/1.3 var(--mono);
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
 .control-message:empty { display: none; }
@@ -212,7 +294,7 @@
   }
 }
 .control-note {
-  margin: 1px 0 0; color: var(--muted);
+  margin: 1px 0 0;
   font: 400 0.54rem/1.3 var(--mono); overflow-wrap: anywhere;
 }
 .control-note:empty { display: none; }
@@ -223,20 +305,19 @@
 .control-critical-alerts[hidden] { display: none; }
 .control-critical-alert {
   display: grid; gap: 1px; padding: 4px 7px;
-  border: 1px solid var(--danger); border-left-width: 3px;
-  background: var(--danger-soft); color: var(--text);
+  border-radius: var(--radius-control);
   font: 400 0.56rem/1.3 var(--mono);
 }
-.control-critical-alert strong { color: var(--danger); font-weight: 700; }
+.control-critical-alert strong { color: inherit; font-weight: 700; }
 .control-warning-banner {
-  margin: 0; padding: 3px 7px; border: 1px solid var(--warning);
-  border-left-width: 3px; background: var(--warn-soft); color: var(--warning);
+  margin: 0; padding: 3px 7px;
+  border-radius: var(--radius-control);
   font: 500 0.56rem/1.3 var(--mono);
 }
 .control-warning-banner[hidden], .control-warning-banner:empty { display: none; }
 .control-breach {
-  margin: 0; padding: 3px 7px; border: 1px solid var(--warning);
-  border-left-width: 3px; color: var(--warning); background: var(--warn-soft);
+  margin: 0; padding: 3px 7px;
+  border-radius: var(--radius-control);
   font: 500 0.56rem/1.3 var(--mono);
 }
 .control-breach:empty { display: none; }
@@ -1885,9 +1966,10 @@
   text-transform: uppercase; letter-spacing: .04em; }
 .control-transfer-label { color: var(--muted); }
 .control-transfer-changed { color: var(--warning); }
-.control-transfer-error { margin: 0; color: var(--danger);
+.control-transfer-error { margin: 0; padding: 3px 6px;
+  border-radius: var(--radius-control);
   font: 600 .60rem/1.35 var(--mono); overflow-wrap: anywhere; }
-.control-transfer-success { color: var(--good); font-weight: 700; }
+.control-transfer-success { padding-left: 6px; font-weight: 700; }
 .control-transfer-evidence { margin-top: 2px; border-top: 1px solid var(--row-divider); padding-top: 4px; }
 .control-transfer-evidence > summary { cursor: pointer; color: var(--muted);
   font: 600 .56rem/1.3 var(--mono); }
