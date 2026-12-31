@@ -631,7 +631,7 @@ def test_inverter_control_accepts_typed_negative_passive_values(tmp_path):
                 assert number.input_value() == "-50"
                 assert "-50" in page.locator(
                     "#control-gdes-proposed").inner_text()
-                assert "Gdes" in page.locator(
+                assert "Grid power target" in page.locator(
                     "#control-pending-summary").inner_text()
                 assert "-50 W" in page.locator(
                     "#control-pending-summary").inner_text()

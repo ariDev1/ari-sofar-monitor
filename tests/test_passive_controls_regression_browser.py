@@ -402,9 +402,10 @@ def _edit_passive_fields(page, values):
           const steps = document.getElementById(
             'control-pending-steps')?.textContent || '';
           return !document.getElementById('control-apply-changes')?.disabled &&
-            /Grid power target \\(Gdes\\)/.test(summary) &&
-            /Battery minimum \\(Blo\\)/.test(summary) &&
-            /Maximum battery charging power \\(Bup\\)/.test(summary) &&
+            /Grid power target/.test(summary) &&
+            /Battery minimum/.test(summary) &&
+            /Maximum battery charging power/.test(summary) &&
+            !/\\(Gdes\\)|\\(Blo\\)|\\(Bup\\)/.test(summary) &&
             /Apply Passive schedule/.test(steps);
         }""",
         timeout=5000)
@@ -453,11 +454,11 @@ def test_passive_controls_self_use_to_passive_atomic_browser(
                 _edit_passive_fields(page, (
                     ("gdes", "120"), ("blo", "40"), ("bup", "250")))
                 summary = page.locator("#control-pending-summary").inner_text()
-                assert "Grid power target (Gdes): 0 W" in summary
+                assert "Grid power target: 0 W" in summary
                 assert "120 W" in summary
-                assert "Battery minimum (Blo): 0 W" in summary
+                assert "Battery minimum: 0 W" in summary
                 assert "40 W" in summary
-                assert "Maximum battery charging power (Bup): 0 W" in summary
+                assert "Maximum battery charging power: 0 W" in summary
                 assert "250 W" in summary
                 assert "Apply Passive schedule" in page.locator(
                     "#control-pending-steps").inner_text()
@@ -536,12 +537,13 @@ def test_passive_controls_peak_shaving_to_passive_browser(
                 _edit_passive_fields(page, (
                     ("gdes", "-120"), ("blo", "-50"), ("bup", "250")))
                 summary = page.locator("#control-pending-summary").inner_text()
-                assert "Active mode: Peak Shaving (4)" in summary
-                assert "Grid power target (Gdes): 0 W" in summary
+                assert "Peak Shaving (4)" in summary
+                assert "Operating mode" in summary
+                assert "Grid power target: 0 W" in summary
                 assert "-120 W" in summary
-                assert "Battery minimum (Blo): 0 W" in summary
+                assert "Battery minimum: 0 W" in summary
                 assert "-50 W" in summary
-                assert "Maximum battery charging power (Bup): 0 W" in summary
+                assert "Maximum battery charging power: 0 W" in summary
                 assert "250 W" in summary
                 steps = page.locator("#control-pending-steps").inner_text()
                 assert "Switch to Passive (3)" in steps

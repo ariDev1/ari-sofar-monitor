@@ -84,12 +84,13 @@ def test_unified_control_profile_apply_profiles_restore_and_live_editing(tmp_pat
                 assert "Active regulation" in page.locator(
                     "#unified-operation").inner_text()
                 applied = page.locator("#unified-applied").inner_text()
-                assert "Passive" in applied and "Grid target 0 W" in applied
-                assert "Battery minimum 100 W" in applied and "Max charging power 400 W" in applied
+                assert "Passive (3)" in applied and "Grid power target 0 W" in applied
+                assert "Battery minimum 100 W" in applied
+                assert "Maximum battery charging power 400 W" in applied
                 assert page.locator("#unified-pending").inner_text().strip() == "None"
                 assert not page.locator(
                     "#control-details-diagnostics").evaluate("e => e.open")
-                assert "Bup 0 W" in page.locator(
+                assert "Maximum battery charging power 0 W" in page.locator(
                     "#unified-restoration").text_content()
                 page.wait_for_function(
                     "() => (document.getElementById('unified-live-battery_power_w')"
@@ -149,7 +150,7 @@ def test_unified_control_profile_apply_profiles_restore_and_live_editing(tmp_pat
                 page.locator("#unified-profile-blo").fill("150")
                 page.wait_for_function(
                     "() => (document.getElementById('unified-pending')"
-                    "?.textContent || '').includes('Blo 100 → 150')",
+                    "?.textContent || '').includes('Battery minimum 100 W → 150 W')",
                     timeout=5000)
                 assert "Pending draft" in page.locator(
                     "#unified-profile-draft-summary").inner_text()
@@ -164,7 +165,7 @@ def test_unified_control_profile_apply_profiles_restore_and_live_editing(tmp_pat
                     "() => (document.getElementById('unified-live-battery_power_w')"
                     "?.textContent || '').includes('234')", timeout=10000)
                 assert page.locator("#unified-profile-blo").input_value() == "150"
-                assert "Blo 100 → 150" in page.locator(
+                assert "Battery minimum 100 W → 150 W" in page.locator(
                     "#unified-pending").inner_text()
                 _screenshot(page, "unified-workspace-automatic.png")
 
@@ -182,15 +183,21 @@ def test_unified_control_profile_apply_profiles_restore_and_live_editing(tmp_pat
                     "#unified-profile-apply-body").inner_text()
                 body_lower = modal_body.lower()
                 for expected in (
-                    "blo", "100 w", "150 w",
+                    "operating mode", "grid power target", "battery minimum",
+                    "maximum battery charging power", "command timeout",
+                    "timeout action", "100 w", "150 w",
                     "1 change-only schedule write",
                     "no manual takeover required",
                     "no operating mode change required",
                     "no intermediate restore required",
                     "automatic regulation continues",
                     "restoration obligation preserved",
-                    "mode 0 / gdes 0 w / blo 0 w / bup 0 w"):
+                    "self-use (0) · grid power target 0 w · battery minimum 0 w · "
+                    "maximum battery charging power 0 w"):
                     assert expected in body_lower, expected
+                assert "gdes 0 w" not in body_lower
+                assert "blo 0 w" not in body_lower
+                assert "bup 0 w" not in body_lower
                 confirm = page.locator("#unified-profile-apply-confirm")
                 assert confirm.is_enabled()
                 _screenshot(page, "unified-profile-review-modal.png",
@@ -267,8 +274,8 @@ def test_unified_control_profile_apply_profiles_restore_and_live_editing(tmp_pat
                     "?.value === '120'", timeout=5000)
                 assert page.locator("#unified-profile-bup").input_value() == "350"
                 pending_text = page.locator("#unified-pending").inner_text()
-                assert "Blo 150 → 120" in pending_text
-                assert "Bup 400 → 350" in pending_text
+                assert "Battery minimum 150 W → 120 W" in pending_text
+                assert "Maximum battery charging power 400 W → 350 W" in pending_text
                 assert "Loaded named profile evening" in page.locator(
                     "#unified-feedback").inner_text()
                 assert proxy.execution.active_profile["blo_w"] == 150
@@ -301,17 +308,24 @@ def test_unified_control_profile_apply_profiles_restore_and_live_editing(tmp_pat
                     "#unified-stop-restore-body").inner_text()
                 restore_lower = restore_text.lower()
                 for expected in (
-                    "restoration destination", "mode", "gdes", "blo", "bup",
-                    "0 w", "no automatic retry", "restoration snapshot"):
+                    "restoration destination", "operating mode",
+                    "grid power target", "battery minimum",
+                    "maximum battery charging power", "command timeout",
+                    "timeout action", "0 w", "no automatic retry",
+                    "restoration snapshot"):
                     assert expected in restore_lower, expected
+                assert "gdes" not in restore_lower
+                assert "blo" not in restore_lower
+                assert "bup" not in restore_lower
                 technical = page.locator("#unified-stop-restore-technical")
                 assert technical.count() == 1
                 assert not technical.evaluate("node => node.open")
                 technical.locator("summary").click()
                 restore_technical = technical.inner_text().lower()
                 for expected in (
-                    "0x1187", "0x1110", "passive_schedule",
-                    "operating_mode", "synthetic-original-digest"):
+                    "gdes_w=", "blo_w=", "bup_w=", "0x1187", "0x1110",
+                    "passive_schedule", "operating_mode",
+                    "synthetic-original-digest"):
                     assert expected in restore_technical, expected
                 restore_confirm = page.locator("#unified-stop-restore-confirm")
                 assert restore_confirm.is_enabled()
@@ -543,7 +557,7 @@ def test_unified_workspace_real_controller_proxy_applies_active_profile(
                 page.locator("#unified-profile-blo").fill("150")
                 page.wait_for_function(
                     "() => (document.getElementById('unified-pending')"
-                    "?.textContent || '').includes('Blo 100 → 150')",
+                    "?.textContent || '').includes('Battery minimum 100 W → 150 W')",
                     timeout=5000)
                 page.locator("#unified-profile-review").click()
                 modal = page.locator("#unified-profile-apply-modal")

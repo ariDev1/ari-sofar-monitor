@@ -97,7 +97,7 @@ def test_operator_redesign_header_modes_pending_discard_empty_and_confirm_browse
                 assert page.locator("#control-mode-actual").inner_text().strip() == "Self-use (0)"
                 assert "selected Passive (3)" in page.locator(
                     "#control-mode-verified").inner_text()
-                assert "Active mode" in page.locator("#control-pending-summary").inner_text()
+                assert "Operating mode" in page.locator("#control-pending-summary").inner_text()
                 assert page.locator("#control-schedule-block").is_visible()
                 assert page.locator("#control-self-use-block").is_hidden()
                 assert page.locator("#control-apply-changes").is_enabled()
@@ -111,14 +111,16 @@ def test_operator_redesign_header_modes_pending_discard_empty_and_confirm_browse
                             ?.textContent || '';
                         return text.includes('120 W') && text.includes('40 W')
                             && text.includes('200 W')
-                            && text.includes('Maximum battery charging power (Bup)');
+                            && text.includes('Maximum battery charging power');
                     }""",
                     timeout=5000)
                 summary = page.locator("#control-pending-summary").inner_text()
-                assert "Active mode" in summary
-                assert "Grid power target (Gdes)" in summary
-                assert "Battery minimum (Blo)" in summary
-                assert "Maximum battery charging power (Bup)" in summary
+                assert "Operating mode" in summary
+                assert "Grid power target" in summary
+                assert "Battery minimum" in summary
+                assert "Maximum battery charging power" in summary
+                assert "(Gdes)" not in summary and "(Blo)" not in summary
+                assert "(Bup)" not in summary
                 steps = page.locator("#control-pending-steps").inner_text()
                 assert "Switch to Passive (3)" in steps
                 assert "Passive schedule" in steps
@@ -179,7 +181,7 @@ def test_operator_redesign_header_modes_pending_discard_empty_and_confirm_browse
                 page.locator("#control-gdes-number").fill("")
                 page.locator("#control-gdes-number").dispatch_event("input")
                 page.wait_for_function(
-                    """() => /Gdes is empty/.test(
+                    """() => /Grid power target is empty/.test(
                         document.getElementById('control-apply-reason')?.textContent || '')""",
                     timeout=5000)
                 assert page.locator("#control-apply-changes").is_disabled()
@@ -228,7 +230,7 @@ def test_operator_redesign_header_modes_pending_discard_empty_and_confirm_browse
                 page.locator("#control-confirm-cancel").click()
                 confirm.wait_for(state="hidden", timeout=5000)
                 assert "cancelled" in page.locator("#control-message").inner_text().lower()
-                assert "Grid power target (Gdes)" in page.locator(
+                assert "Grid power target" in page.locator(
                     "#control-pending-summary").inner_text()
 
                 page.locator("#control-apply-changes").click()

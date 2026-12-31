@@ -54,7 +54,7 @@ def test_local_manual_summary_mode_destination_and_manual_workspace_browser(tmp_
                 _open_control_workspace(page, service)
                 overview_text = page.locator(
                     "#control-unified-overview").inner_text().lower()
-                for label in ("operating now", "selected mode", "regulated by",
+                for label in ("operating now", "selected operating mode", "regulated by",
                               "verified current settings", "stored ems target",
                               "pending settings"):
                     assert label in overview_text
@@ -116,7 +116,9 @@ def test_local_manual_summary_mode_destination_and_manual_workspace_browser(tmp_
                 assert destination.is_visible()
                 destination_text = destination.inner_text()
                 assert "Passive (3)" in destination_text
-                assert "Grid target 0 W" in destination_text
+                assert "Grid power target 0 W" in destination_text
+                assert "Battery minimum 0 W" in destination_text
+                assert "Maximum battery charging power 0 W" in destination_text
                 assert "Gdes" not in destination_text
                 assert "Blo" not in destination_text
                 assert "Bup" not in destination_text
@@ -182,17 +184,22 @@ def test_external_ems_summary_stays_compact_and_shows_restoration_destination(
                 assert page.locator("#control-settings-card").is_hidden()
                 assert page.locator("#operator-manual-context-actions").is_hidden()
                 stored = page.locator("#unified-stored-target").inner_text()
-                assert "Mode 3 (Passive)" in stored
+                assert "Passive (3)" in stored
+                assert "Grid power target 0 W" in stored
                 assert "Battery minimum 100 W" in stored
+                assert "Maximum battery charging power 400 W" in stored
+                assert "Command timeout 0 s" in stored
+                assert "Timeout action 0" in stored
                 stop_restore = page.locator("#ems-stop-restore")
                 assert stop_restore.is_visible() and stop_restore.is_enabled()
                 assert stop_restore.inner_text().strip() == "Stop & Restore"
                 restoration_destination = page.locator(
                     "#control-restoration-destination").inner_text()
                 assert "Destination:" in restoration_destination
-                assert "Max charging power 0 W" in restoration_destination
-                assert "timeout 0 s / action 0" in restoration_destination
-                assert "Max charging power 0 W" in (
+                assert "Maximum battery charging power 0 W" in restoration_destination
+                assert "Command timeout 0 s" in restoration_destination
+                assert "Timeout action 0" in restoration_destination
+                assert "Maximum battery charging power 0 W" in (
                     stop_restore.get_attribute("aria-label") or "")
                 assert page.locator("#operator-unavailable-actions button").count() == 0
                 assert page.locator("#operator-actions-heading").count() == 0
@@ -320,8 +327,13 @@ def test_three_mode_selector_all_six_transitions_with_existing_workflows(tmp_pat
                 page.locator("#control-authority-local").click()
                 modal = page.locator("#unified-stop-restore-modal")
                 modal.wait_for(state="visible", timeout=5000)
-                assert "Mode 0 / 0 / 0 / 0" in page.locator(
+                destination_text = page.locator(
                     "#unified-stop-restore-destination").inner_text()
+                assert "Self-use (0)" in destination_text
+                assert "Grid power target 0 W" in destination_text
+                assert "Battery minimum 0 W" in destination_text
+                assert "Maximum battery charging power 0 W" in destination_text
+                assert "Mode 0 /" not in destination_text
                 page.locator("#unified-stop-restore-confirm").click()
                 modal.wait_for(state="hidden", timeout=10000)
                 _wait_mode(page, "local", clean=True)
@@ -434,9 +446,10 @@ def test_final_control_refinements_authority_auth_and_fresh_verified_readback(
                 assert page.locator("#control-bup-verified").inner_text().strip() == (
                     "Verified 200 W")
                 applied = page.locator("#unified-applied").inner_text()
-                assert "Grid target 120 W" in applied
+                assert "Passive (3)" in applied
+                assert "Grid power target 120 W" in applied
                 assert "Battery minimum 40 W" in applied
-                assert "Max charging power 200 W" in applied
+                assert "Maximum battery charging power 200 W" in applied
 
                 # Preserve authorization through the integrated Manual selector,
                 # then verify a desired draft never replaces verified readback.
@@ -546,10 +559,25 @@ def test_control_styled_modal_keyboard_cancel_guard_and_no_dispatch_browser(tmp_
                 page.wait_for_function(
                     "() => document.getElementById('control-status-badge')"
                     "?.textContent?.trim() === 'Session active'", timeout=20000)
+                for value, code in (("0", "Self-use (0)"), ("3", "Passive (3)"),
+                                    ("4", "Peak Shaving (4)")):
+                    assert code in page.locator(
+                        f"#control-mode-segment-{value}").inner_text()
                 _select_mode(page, "3")
                 page.wait_for_function(
                     "() => !document.getElementById('control-apply-changes').disabled",
                     timeout=5000)
+                schedule_text = page.locator("#control-schedule-block").inner_text()
+                for label in ("Grid power target", "Battery minimum",
+                              "Maximum battery charging power"):
+                    assert label in schedule_text, (label, schedule_text)
+                assert "Gdes" not in schedule_text
+                assert "Blo" not in schedule_text
+                assert "Bup" not in schedule_text
+                assert "0x1187/2" in page.locator(
+                    "#control-gdes-number").locator(
+                        "xpath=ancestor::*[@data-schedule]"
+                    ).get_attribute("title")
                 assert service["fake_client"].writes == []
 
                 page.locator("#control-apply-changes").click()
@@ -563,11 +591,17 @@ def test_control_styled_modal_keyboard_cancel_guard_and_no_dispatch_browser(tmp_
                 assert page.locator("#control-confirm-cancel").inner_text().strip() == (
                     "Cancel — no command sent")
                 body = page.locator("#control-confirm-body")
-                assert body.locator(".control-modal-table").count() == 1
+                table = body.locator(".control-modal-table")
+                assert table.count() == 1
+                table_text = table.inner_text()
+                assert "Operating mode" in table_text
+                assert "Mode 3 /" not in table_text
+                assert "Gdes" not in table_text and "Blo" not in table_text
+                assert "Bup" not in table_text
+                assert "Self-use (0)" in table_text
+                assert "Passive (3)" in table_text
                 assert body.locator(
                     ".control-transfer-row.is-changed").count() >= 1
-                assert "Passive (3)" in body.locator(
-                    ".control-transfer-row.is-changed").first.inner_text()
                 assert body.locator(".control-transfer-changed").count() >= 1
                 technical = body.locator("#control-confirm-technical")
                 assert technical.count() == 1
@@ -615,10 +649,47 @@ def test_control_styled_modal_keyboard_cancel_guard_and_no_dispatch_browser(tmp_
                 assert "Restore & switch to Local" in restore_text
                 assert "Stay in Manual" in restore_text
                 assert modal.locator(".control-modal-table").count() == 1
+                restore_table_text = modal.locator(
+                    ".control-modal-table").inner_text()
+                for label in ("Operating mode", "Grid power target",
+                              "Battery minimum", "Maximum battery charging power",
+                              "Command timeout", "Timeout action"):
+                    assert label in restore_table_text, (
+                        label, restore_table_text)
+                assert "Gdes" not in restore_table_text
+                assert "Blo" not in restore_table_text
+                assert "Bup" not in restore_table_text
+                assert "Mode 0 /" not in modal.inner_text()
                 assert modal.locator(
                     ".control-transfer-row.is-changed").count() >= 1
-                assert not modal.locator("#control-confirm-technical").evaluate(
-                    "node => node.open")
+                geometry = page.evaluate("""() => {
+                  const card = document.getElementById('control-confirm-card');
+                  const box = card.getBoundingClientRect();
+                  return [...card.querySelectorAll(
+                    '.control-modal-table .control-transfer-row')].map(row => {
+                      const r = row.getBoundingClientRect();
+                      const cells = [...row.children].map(
+                        cell => cell.getBoundingClientRect());
+                      return {
+                        overflow: row.scrollWidth - row.clientWidth,
+                        cols: cells.length,
+                        inCard: cells.every(c => c.left >= box.left - 1 &&
+                          c.right <= box.right + 1),
+                        rowWidth: Math.round(r.width),
+                      };
+                    });
+                  }""")
+                assert geometry and all(
+                    item["overflow"] <= 1 and item["cols"] == 3 and
+                    item["inCard"] for item in geometry), geometry
+                technical = modal.locator("#control-confirm-technical")
+                assert not technical.evaluate("node => node.open")
+                technical.locator("summary").click()
+                raw_technical = technical.inner_text()
+                assert "gdes_w=" in raw_technical
+                assert "blo_w=" in raw_technical
+                assert "bup_w=" in raw_technical
+                assert "mode=" in raw_technical
                 assert service["fake_client"].writes == [(0x1110, [3])]
                 page.locator("#control-confirm-cancel").click()
                 modal.wait_for(state="hidden", timeout=5000)

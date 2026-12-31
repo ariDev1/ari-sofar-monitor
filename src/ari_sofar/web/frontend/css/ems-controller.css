@@ -2106,3 +2106,57 @@
     font-size: .55rem;
   }
 }
+
+/* Terminology-aware alignment for the longer operator-facing labels. */
+.control-modal-table .control-transfer-row {
+  grid-template-columns: minmax(150px, 1.35fr) minmax(0, 1fr) minmax(0, 1fr);
+  gap: 4px 10px;
+  padding: 4px 8px;
+  font: .58rem/1.3 var(--mono);
+}
+.control-modal-table .control-transfer-label,
+.control-modal-table .control-transfer-row strong {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.control-modal-table .control-transfer-label { line-height: 1.25; }
+.ems-value-row {
+  grid-template-columns: minmax(146px, 1.35fr) minmax(64px, .75fr)
+    minmax(64px, .75fr) minmax(74px, .65fr);
+}
+.ems-value-label { line-height: 1.2; overflow-wrap: anywhere; }
+.ems-config-grid {
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+}
+.unified-profile-grid,
+.operator-profile-editor .unified-profile-grid {
+  grid-template-columns: repeat(auto-fit, minmax(min(140px, 100%), 1fr));
+}
+.inverter-control-panel .control-schedule-head,
+.inverter-control-panel .control-passive-block .control-schedule-row {
+  grid-template-columns: minmax(150px, 1.6fr) 76px minmax(100px, 1fr);
+}
+.inverter-control-panel .control-passive-block .control-schedule-title strong {
+  line-height: 1.25;
+  overflow-wrap: anywhere;
+}
+@media (max-width: 760px) {
+  .ems-value-row {
+    grid-template-columns: minmax(118px, 1.2fr) minmax(56px, .75fr)
+      minmax(56px, .75fr) minmax(64px, .65fr);
+  }
+  .inverter-control-panel .control-schedule-head,
+  .inverter-control-panel .control-passive-block .control-schedule-row {
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-areas: "title verified" "desired desired" "slider slider";
+  }
+  .inverter-control-panel .control-schedule-head { grid-template-areas: none; }
+}
+@media (max-width: 640px) {
+  .control-modal-table .control-transfer-row {
+    grid-template-columns: minmax(112px, 1.2fr) minmax(0, 1fr) minmax(0, 1fr);
+    gap: 3px 6px;
+    padding: 4px 6px;
+    font-size: .55rem;
+  }
+}

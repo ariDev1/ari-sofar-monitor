@@ -132,17 +132,17 @@ const PHASE_SERIES = [
 const SCHEDULE_FIELDS = [
   {key: "gdes_w", short: "gdes", title: "Grid power target", symbol: "Gdes",
    semantics: "positive import / negative export",
-   tooltip: "Grid (PCC) Passive target Gdes (0x1187/2, atomic 0x1187/6 block): " +
+   tooltip: "Grid power target (Gdes, 0x1187/2, atomic 0x1187/6 block): " +
      "+ grid import / − grid export (manufacturer-documented command input " +
      "convention; distinct from measured SOFAR PCC telemetry sign)"},
   {key: "blo_w", short: "blo", title: "Battery minimum", symbol: "Blo",
    semantics: "positive charge / negative discharge",
-   tooltip: "Battery Passive lower bound Blo (0x1189/2, atomic 0x1187/6 block): " +
+   tooltip: "Battery minimum (Blo, 0x1189/2, atomic 0x1187/6 block): " +
      "+ charging / − discharging"},
   {key: "bup_w", short: "bup", title: "Maximum battery charging power", symbol: "Bup",
    semantics: "maximum charging power",
-   tooltip: "Battery Passive upper bound Bup (0x118B/2, atomic 0x1187/6 block): " +
-     "maximum charging power; Blo <= Bup"},
+   tooltip: "Maximum battery charging power (Bup, 0x118B/2, atomic 0x1187/6 block): " +
+     "maximum charging power; Battery minimum <= Maximum battery charging power"},
 ];
 const EXTENDED_SCHEDULE_FIELDS = [
   {key: "allowed_feed_in_w", short: "allowed-feed-in", title: "Allowed feed-in power",
@@ -351,7 +351,8 @@ function describeReadbackValue(value) {
   if (value === null || value === undefined) return "—";
   if (typeof value !== "object") return String(value);
   if (Object.prototype.hasOwnProperty.call(value, "gdes_w")) {
-    return `Gdes ${value.gdes_w} W, Blo ${value.blo_w} W, Bup ${value.bup_w} W`;
+    return `Grid power target ${value.gdes_w} W, Battery minimum ${value.blo_w} W, ` +
+      `Maximum battery charging power ${value.bup_w} W`;
   }
   if (Object.prototype.hasOwnProperty.call(value, "peak_shaving_threshold_1_w")) {
     return `Import limit ${value.peak_shaving_threshold_1_w} W, ` +
@@ -428,6 +429,14 @@ function modeLabel(value) {
   return `Unknown (${number})`;
 }
 
+function modeOperatorLabel(value) {
+  if (value === null || value === undefined || value === "" ||
+      !Number.isFinite(Number(value))) return "Unverified";
+  const numeric = Number(value);
+  if ([0, 3, 4].includes(numeric)) return `${modeLabel(numeric)} (${numeric})`;
+  return modeLabel(numeric);
+}
+
 const MODE_FUNCTION_LABELS = {
   applicable: "Applicable",
   not_applicable: "Not applicable",
@@ -465,16 +474,16 @@ const FUNCTION_DESCRIPTIONS = {
     title: "Grid (PCC) feed-in limitation · registers 0x1023/2",
   },
   gdes: {
-    text: "Grid (PCC) Passive grid-power target.",
-    title: "Grid (PCC) Gdes target · register 0x1187/2, atomic 0x1187/6 block",
+    text: "Grid (PCC) Passive grid power target.",
+    title: "Grid power target (Gdes) · register 0x1187/2, atomic 0x1187/6 block",
   },
   blo: {
     text: "Battery Passive lower charging bound.",
-    title: "Battery lower bound Blo · register 0x1189/2, atomic 0x1187/6 block",
+    title: "Battery minimum (Blo) · register 0x1189/2, atomic 0x1187/6 block",
   },
   bup: {
     text: "Battery Passive upper charging bound.",
-    title: "Battery upper bound Bup · register 0x118B/2, atomic 0x1187/6 block",
+    title: "Maximum battery charging power (Bup) · register 0x118B/2, atomic 0x1187/6 block",
   },
   unbalanced_support: {
     text: "Inverter phase compensation using PCC feedback; commissioning restricted.",
@@ -576,7 +585,8 @@ function conciseRefusal(label, result) {
     .map(item => item?.code).filter(Boolean));
   const shortLabel = label.startsWith("Feed-in limit") ? "Feed-in limit"
     : label.startsWith("Remote power") ? "Remote on/off"
-    : label.startsWith("Mode ") ? label.replace(/^Mode \d+ · /, "") + " mode"
+    : label.startsWith("Operating mode ")
+      ? label.replace(/^Operating mode /, "") + " operating mode"
     : label.startsWith("Extended schedule") ? "Extended schedule"
     : label;
   if (status === "REFUSED_PREWRITE_READBACK_FAILED" ||
@@ -696,8 +706,8 @@ function modeStep(mode, prefix = "") {
   const numeric = Number(mode);
   return {
     kind: "operating_mode",
-    label: `${prefix}Mode ${numeric} · ${modeLabel(numeric)}`,
-    summary: `Switch to ${modeLabel(numeric)} (${numeric})`,
+    label: `${prefix}Operating mode ${modeOperatorLabel(numeric)}`,
+    summary: `Switch to ${modeOperatorLabel(numeric)}`,
     values: {energy_storage_mode: numeric},
     address: 0x1110, width: 1, rawWords: [numeric],
   };
@@ -996,17 +1006,18 @@ function scheduleApplyReason(payload, manual, session, values,
     const value = values[spec.key];
     const [min, max] = scheduleProposalBounds(payload, manual, spec.key);
     if (!Number.isInteger(value) || value < min || value > max) {
-      return `${spec.symbol} must be an integer within ${min}..${max} W.`;
+      return `${spec.title} must be an integer within ${min}..${max} W.`;
     }
     const active = manual?.schedule_control?.authorized_bounds?.[spec.key];
     if (Array.isArray(active) && active.length === 2 &&
         (value < Number(active[0]) || value > Number(active[1]))) {
-      return `${spec.symbol} ${value} W is outside the active authorization bounds ` +
+      return `${spec.title} ${value} W is outside the active authorization bounds ` +
         `${active[0]}..${active[1]} W.`;
     }
   }
   if (values.blo_w > values.bup_w) {
-    return `Blo ${values.blo_w} W must be <= Bup ${values.bup_w} W.`;
+    return `Battery minimum ${values.blo_w} W must be <= ` +
+      `Maximum battery charging power ${values.bup_w} W.`;
   }
   const evaluation = manual?.grid_import_criteria?.evaluation || {};
   if (policyIsStrict(payload, manual, session) && evaluation.breach) {
@@ -1015,7 +1026,7 @@ function scheduleApplyReason(payload, manual, session, values,
       current[spec.key] !== null && values[spec.key] > current[spec.key]);
     if (increased.length) {
       const names = increased.map(spec =>
-        `${spec.symbol} ${values[spec.key]} > ${current[spec.key]} W`).join(", ");
+        `${spec.title} ${values[spec.key]} > ${current[spec.key]} W`).join(", ");
       const details = (evaluation.breaches || []).map(item => item.detail)
         .filter(Boolean).join("; ");
       return `Grid-import criteria BREACH — increase blocked (${names})` +
@@ -1030,9 +1041,9 @@ function scheduleChangeLabel(values, current) {
     current[spec.key] === null || values[spec.key] !== current[spec.key]);
   const chosen = changed.length ? changed : SCHEDULE_FIELDS;
   if (chosen.length === 1) {
-    return `${chosen[0].symbol} ${values[chosen[0].key]} W`;
+    return `${chosen[0].title} ${values[chosen[0].key]} W`;
   }
-  return chosen.map(spec => `${spec.symbol} ${values[spec.key]} W`).join(", ");
+  return chosen.map(spec => `${spec.title} ${values[spec.key]} W`).join(", ");
 }
 
 function remotePowerField(payload, key) {
@@ -1196,7 +1207,7 @@ function mountSkeleton() {
   const statusTop = el("div", {className: "control-toolbar-row control-toolbar-row1"});
   const toolbarTitle = el("strong", {className: "control-toolbar-title"}, "Inverter Control");
   const statusText = el("span", {className: "control-status-text", id: "control-status-text"}, "Loading inverter control…");
-  const verifiedMode = el("span", {className: "control-verified-mode", id: "control-verified-mode"}, "Mode —");
+  const verifiedMode = el("span", {className: "control-verified-mode", id: "control-verified-mode"}, "Operating mode —");
   const statusActions = el("div", {className: "control-operator-actions"});
   const authOpen = el("button", {type: "button", className: "control-auth-open",
     id: "control-authorize-open", "aria-expanded": "false",
@@ -1499,9 +1510,9 @@ function mountSkeleton() {
     "aria-label": "Selected operating mode"});
   const modeSegments = {};
   const modeChoices = [
-    ["0", "Self-use", "Inverter manages charging and grid exchange"],
-    ["3", "Passive", "External schedule sets grid target and battery limits"],
-    ["4", "Peak Shaving", "Advanced commissioned mode"],
+    ["0", "Self-use (0)", "Inverter manages charging and grid exchange"],
+    ["3", "Passive (3)", "External schedule sets Grid power target and battery limits"],
+    ["4", "Peak Shaving (4)", "Advanced commissioned mode"],
   ];
   for (const [value, label, detail] of modeChoices) {
     const segment = el("button", {type: "button", className: "control-mode-segment",
@@ -1515,15 +1526,15 @@ function mountSkeleton() {
   }
   const modeSelect = el("select", {id: "control-mode-select",
     "aria-label": "Inverter operating mode", hidden: "hidden", tabindex: "-1"});
-  modeSelect.append(el("option", {value: "0"}, "Self-use"),
-                     el("option", {value: "3"}, "Passive"),
-                     el("option", {value: "4"}, "Peak Shaving"));
+  modeSelect.append(el("option", {value: "0"}, "Self-use (0)"),
+                     el("option", {value: "3"}, "Passive (3)"),
+                     el("option", {value: "4"}, "Peak Shaving (4)"));
   const modeApply = el("button", {type: "button", className: "control-apply",
     id: "control-mode-apply", hidden: "hidden"}, "Apply mode");
   const modeVerified = el("span", {className: "control-verified", id: "control-mode-verified"}, "Verified: —");
   const modeDescription = el("p", {className: "control-target-desc control-mode-desc",
     id: "control-mode-description"},
-    "Choose the selected operating mode. Selecting a mode never sends a command; review the destination and confirm before applying.");
+    "Choose an operating mode. Selecting an operating mode never sends a command; review the destination and confirm before applying.");
   modeRow.append(modeSegmented, modeSelect, modeApply);
   const scheduleHint = el("span", {className: "control-inline-hint", id: "control-schedule-hint", hidden: true}, "");
   const modeNote = el("p", {className: "control-note control-note-compact", id: "control-mode-availability", hidden: true}, "");
@@ -1593,7 +1604,7 @@ function mountSkeleton() {
     className: "control-technical-body control-peak-technical-body",
     id: "control-peak-technical-body"});
   const peakCurrentMode = el("p", {className: "control-peak-tech-line",
-    id: "control-peak-current-mode"}, "Current mode: —");
+    id: "control-peak-current-mode"}, "Current operating mode: —");
   const peakReadback = el("p", {className: "control-peak-tech-line control-schedule-readback",
     id: "control-peak-readback"}, "Latest readback: —");
   const peakRangeNote = el("p", {className: "control-peak-tech-line",
@@ -1631,7 +1642,7 @@ function mountSkeleton() {
   // Passive schedule — Gdes, Blo and Bup are one atomic six-word write.
   const scheduleBlock = el("section", {className: "control-card control-setting-block control-passive-block",
     id: "control-schedule-block", dataset: {target: "passive"},
-    title: "Passive schedule: Gdes (0x1187/2), Blo (0x1189/2) and Bup (0x118B/2), applied atomically in 0x1187/6"});
+    title: "Passive schedule: Grid power target (0x1187/2), Battery minimum (0x1189/2) and Maximum battery charging power (0x118B/2), applied atomically in 0x1187/6"});
   const scheduleHeading = el("div", {className: "control-setting-heading"});
   scheduleHeading.append(el("h4", {}, "Passive settings"),
     el("span", {className: "control-target-scope"}, "Atomic 0x1187/6 block"));
@@ -1655,7 +1666,7 @@ function mountSkeleton() {
       id: `control-${spec.short}-verified`}, "Verified: —");
     const title = el("div", {className: "control-schedule-title", title: spec.tooltip});
     title.append(el("strong", {}, spec.title),
-      el("span", {}, `${spec.symbol} · ${spec.semantics}`), actual);
+      el("span", {}, spec.semantics), actual);
     const slider = el("input", {type: "range", id: `control-${spec.short}-slider`,
       step: "1", value: "0", "aria-label": `${spec.title} slider watts`});
     const number = el("input", {type: "text", inputmode: "numeric",
@@ -1708,7 +1719,7 @@ function mountSkeleton() {
 
   const bupApply = el("button", {type: "button", className: "control-apply",
     id: "control-bup-apply", hidden: "hidden",
-    title: "Apply Gdes, Blo and Bup together in one atomic six-word FC16 0x1187/6 block"},
+    title: "Apply Grid power target, Battery minimum and Maximum battery charging power together in one atomic six-word FC16 0x1187/6 block"},
     "Apply schedule");
   const bupModeHint = el("span", {className: "control-verified control-mode-required",
     id: "control-bup-mode-hint"}, "");
@@ -1719,9 +1730,11 @@ function mountSkeleton() {
   scheduleActions.append(bupReadback);
   const scheduleAtomicNote = el("p", {className: "control-note control-note-compact control-schedule-atomic-note",
     id: "control-schedule-atomic-note"},
-    "Gdes, Blo and Bup are applied together as one atomic 0x1187/6 block. " +
-    "Command sign: Gdes positive import / negative export; Blo positive charge / negative discharge; " +
-    "Bup maximum charging power. Measured SOFAR PCC telemetry uses its own reported sign convention.");
+    "Grid power target, Battery minimum and Maximum battery charging power are " +
+    "applied together as one atomic 0x1187/6 block. Command signs: Grid power " +
+    "target positive import / negative export; Battery minimum positive charge / " +
+    "negative discharge; Maximum battery charging power is the positive charging " +
+    "ceiling. Measured SOFAR PCC telemetry uses its own reported sign convention.");
   scheduleBody.append(scheduleAtomicNote, scheduleActions);
   scheduleBlock.append(scheduleHeading, batteryDescription, scheduleBody);
   settingsCard.append(scheduleBlock);
@@ -3239,11 +3252,12 @@ function manualRestorationDestinationText(payload) {
     const timeout = original.timeout_s ?? original.passive_timeout_s ?? "—";
     const action = original.timeout_action ?? original.passive_timeout_action ?? "—";
     const modeText = [0, 3, 4].includes(mode)
-      ? `Mode ${mode} (${modeLabel(mode)})` : "Mode —";
+      ? modeOperatorLabel(mode) : "Operating mode —";
     const profileText = [0, 3].includes(mode)
-      ? ` · Grid target ${formatPlainWatts(g)} · Battery minimum ${formatPlainWatts(lo)} · Max charging power ${formatPlainWatts(up)}`
+      ? ` · Grid power target ${formatPlainWatts(g)} · Battery minimum ${formatPlainWatts(lo)} · Maximum battery charging power ${formatPlainWatts(up)}`
       : (mode === 4 ? ` · Import limit ${formatPlainWatts(original.peak_shaving_threshold_1_w)} · Export limit ${formatPlainWatts(original.peak_shaving_threshold_2_w)}` : "");
-    return `Captured original — ${modeText}${profileText} · timeout ${timeout} s / action ${action}`;
+    const timeoutText = timeout === "—" ? "—" : `${timeout} s`;
+    return `Captured original — ${modeText}${profileText} · Command timeout ${timeoutText} · Timeout action ${action}`;
   }
   return String(label || "Captured original");
 }
@@ -3255,9 +3269,10 @@ function restorationFieldLabel(key) {
     active_import_limit_raw: "active input limit",
     reactive_power_setpoint_raw: "reactive power target",
     power_factor_setpoint_raw: "power factor target",
-    energy_storage_mode: "operating mode",
-    gdes_w: "Gdes", blo_w: "Blo", bup_w: "Bup",
-    timeout_s: "Passive timeout", timeout_action: "Passive timeout action",
+    energy_storage_mode: "Operating mode",
+    gdes_w: "Grid power target", blo_w: "Battery minimum",
+    bup_w: "Maximum battery charging power",
+    timeout_s: "Command timeout", timeout_action: "Timeout action",
     allowed_feed_in_w: "allowed feed-in", allowed_grid_import_w: "allowed grid import",
     unbalanced_support: "Unbalanced Support",
     feed_in_limitation_mode: "feed-in limitation mode",
@@ -3499,9 +3514,9 @@ function renderStatus(payload, manual, session) {
   }
   sameText(e.verifiedMode, verifiedMode === null
     ? (state.lastKnownMode !== null
-      ? `Mode unverified · last ${modeLabel(state.lastKnownMode)} (${state.lastKnownMode})`
-      : "Mode unverified")
-    : `${modeLabel(verifiedMode)} (${verifiedMode})`);
+      ? `Operating mode unverified · last ${modeOperatorLabel(state.lastKnownMode)}`
+      : "Operating mode unverified")
+    : modeOperatorLabel(verifiedMode));
   e.verifiedMode.dataset.mode = verifiedMode === null ? "" : String(verifiedMode);
   if (capabilityNote) e.statusText.title = capabilityNote;
   const transferAvailability = emsManualTransferAvailability();
@@ -3729,7 +3744,8 @@ function renderStatus(payload, manual, session) {
     ["Operator state", operator.state || presentation.state],
     ["Context", `${presentation.label}${presentation.detail ? ` · ${presentation.detail}` : ""}`],
     ["Device", payload.device_name || payload.device_id],
-    ["Verified mode", verifiedMode === null ? "Unverified" : `${modeLabel(verifiedMode)} (${verifiedMode})`],
+    ["Verified operating mode",
+      verifiedMode === null ? "Unverified" : modeOperatorLabel(verifiedMode)],
   ]));
   sections.push(detailSection("Authorization", [
     ["Status", auth.granted
@@ -3885,7 +3901,7 @@ function renderCommissioning(payload, manual, session) {
     ].map(([id, label]) => ({id, label, status: functionOperatingStatus(payload, id)}));
   }
   sameText(e.commissioningCount,
-    `${functions.length} not in normal operation · verified ${modeLabel(activeMode)}`);
+    `${functions.length} not in normal operation · verified ${modeOperatorLabel(activeMode)}`);
   if (e.commissioningFunctions) {
     e.commissioningFunctions.replaceChildren();
     if (!functions.length) {
@@ -3973,9 +3989,9 @@ function renderCommissioning(payload, manual, session) {
       payload, session, auth, allowed, busy, applyBlockReason);
     const reason = modeBlocked
       ? (status === "applicability_not_verified"
-        ? `Not verified in ${modeLabel(verifiedActualMode(payload, manual))} mode.`
+        ? `Not verified in operating mode ${modeOperatorLabel(verifiedActualMode(payload, manual))}.`
         : status === "not_applicable"
-          ? `Not applicable in ${modeLabel(verifiedActualMode(payload, manual))} mode.`
+          ? `Not applicable in operating mode ${modeOperatorLabel(verifiedActualMode(payload, manual))}.`
           : "Unsupported by this device or firmware.")
       : remoteState.reason;
     e.commissioningRemoteMode.disabled = Boolean(modeBlocked);
@@ -4045,9 +4061,9 @@ function renderCommissioning(payload, manual, session) {
       : !remoteOnOffGatewayOk
         ? `Gateway support unavailable (${String(remoteOnOffGatewayReason).replaceAll("_", " ")}).`
         : remoteOnOffStatus === "applicability_not_verified"
-          ? `Not verified in ${modeLabel(activeMode)} mode.`
+          ? `Not verified in operating mode ${modeOperatorLabel(activeMode)}.`
           : remoteOnOffStatus === "not_applicable"
-            ? `Not applicable in ${modeLabel(activeMode)} mode.`
+            ? `Not applicable in operating mode ${modeOperatorLabel(activeMode)}.`
             : remoteOnOffStatus === "unsupported"
               ? "Unsupported by this device or firmware."
               : !remoteOnOffAuthorized ? "Authorization required"
@@ -4103,17 +4119,17 @@ function computePendingPlan(payload, manual, session) {
         scheduleChanged = true;
         changes.push({
           group: "Passive", key: spec.key,
-          label: `${spec.title} (${spec.symbol})`,
+          label: spec.title,
           from: verified, to: desiredRaw, unit: "W",
         });
       }
       if (desiredRaw === "") {
-        setError(`${spec.symbol} is empty — enter a whole number of watts.`);
+        setError(`${spec.title} is empty — enter a whole number of watts.`);
       } else {
         const integer = parseStrictInteger(desiredRaw);
-        if (integer === null) setError(`${spec.symbol} must be a whole number of watts.`);
+        if (integer === null) setError(`${spec.title} must be a whole number of watts.`);
         else if (integer < min || integer > max) {
-          setError(`${spec.symbol} must be within ${min}..${max} W.`);
+          setError(`${spec.title} must be within ${min}..${max} W.`);
         } else scheduleValues[spec.key] = integer;
       }
     }
@@ -4174,7 +4190,7 @@ function computePendingPlan(payload, manual, session) {
         const [min, max] = scheduleProposalBounds(payload, manual, spec.key);
         const integer = parseStrictInteger(baseCheck[spec.key]);
         if (integer === null || integer < min || integer > max) {
-          setError(`${spec.symbol} must be within ${min}..${max} W.`);
+          setError(`${spec.title} must be within ${min}..${max} W.`);
         } else scheduleValues[spec.key] = integer;
       }
     }
@@ -4270,7 +4286,7 @@ function computePendingPlan(payload, manual, session) {
           setError("Authorization must include Self-use mode 0 to configure Peak Shaving thresholds.");
         }
         if (selectedMode !== 0 && !allowedModes.includes(selectedMode)) {
-          setError(`Authorization must include ${modeLabel(selectedMode)} mode ${selectedMode}.`);
+          setError(`Authorization must include operating mode ${modeOperatorLabel(selectedMode)}.`);
         }
       }
     }
@@ -4475,8 +4491,11 @@ function computePendingPlan(payload, manual, session) {
       steps.push({
         kind: "passive_schedule_extended",
         label: "Extended schedule " + [
-          `Gdes ${values.gdes_w}`, `Blo ${values.blo_w}`, `Bup ${values.bup_w}`,
-          `feed-in ${values.allowed_feed_in_w}`, `import ${values.allowed_grid_import_w}`,
+          `Grid power target ${values.gdes_w} W`,
+          `Battery minimum ${values.blo_w} W`,
+          `Maximum battery charging power ${values.bup_w} W`,
+          `Allowed feed-in power ${values.allowed_feed_in_w} W`,
+          `Allowed grid import power ${values.allowed_grid_import_w} W`,
         ].join(", "),
         summary: "Apply extended 10-word Passive schedule",
         values, address: 0x1187, width: 10,
@@ -4490,7 +4509,8 @@ function computePendingPlan(payload, manual, session) {
       steps.push({
         kind: "passive_schedule",
         label: scheduleChangeLabel(values, scheduleVerified),
-        summary: "Apply Passive schedule (Gdes/Blo/Bup atomic block)",
+        summary: "Apply Passive schedule (Grid power target, Battery minimum, " +
+          "Maximum battery charging power atomic block)",
         values, address: 0x1187, width: 6,
         rawWords: passiveScheduleWords(values),
       });
@@ -4520,9 +4540,9 @@ function computePendingPlan(payload, manual, session) {
 
   if (modeChanged) {
     changes.unshift({
-      group: "Mode", key: "energy_storage_mode", label: "Active mode",
-      from: verifiedMode === null ? "unverified" : `${modeLabel(verifiedMode)} (${verifiedMode})`,
-      to: `${modeLabel(selectedMode)} (${selectedMode})`, unit: "",
+      group: "Mode", key: "energy_storage_mode", label: "Operating mode",
+      from: verifiedMode === null ? "unverified" : modeOperatorLabel(verifiedMode),
+      to: modeOperatorLabel(selectedMode), unit: "",
     });
   }
 
@@ -4576,9 +4596,9 @@ function operatingModeDestinationText(destination) {
   if (mode === 3) {
     const schedule = destination.schedule || {};
     return "Passive (3) — " +
-      `Grid target ${formatPlainWatts(schedule.gdes_w)} · ` +
+      `Grid power target ${formatPlainWatts(schedule.gdes_w)} · ` +
       `Battery minimum ${formatPlainWatts(schedule.blo_w)} · ` +
-      `Max charging power ${formatPlainWatts(schedule.bup_w)}`;
+      `Maximum battery charging power ${formatPlainWatts(schedule.bup_w)}`;
   }
   if (mode === 4) {
     const peak = destination.peak || {};
@@ -4586,7 +4606,7 @@ function operatingModeDestinationText(destination) {
       `Import limit ${formatPlainWatts(peak.import_w)} · ` +
       `Export limit ${formatPlainWatts(peak.export_w)}`;
   }
-  return `${modeLabel(mode)} (${mode})`;
+  return modeOperatorLabel(mode);
 }
 
 function formatPendingValue(value, unit = "") {
@@ -4743,7 +4763,7 @@ function renderSettings(payload, manual, session) {
   for (const [value, segment] of Object.entries(e.modeSegments || {})) {
     const numeric = Number(value);
     const modeUnsupported = !allowedModes.includes(numeric);
-    // Mode selection never transmits; keep all offered modes reviewable and
+    // Operating mode selection never transmits; keep all offered modes reviewable and
     // explain any apply restriction through the pending action bar instead
     // of hiding modes. A missing transient verification never fabricates
     // Self-use: retain the last known selection until fresh evidence returns.
@@ -4757,22 +4777,22 @@ function renderSettings(payload, manual, session) {
     segment.setAttribute("aria-checked", String(
       selectedMode !== null && numeric === selectedMode));
     segment.title = modeUnsupported
-      ? `${modeLabel(numeric)} (${numeric}) · Not available for this device`
+      ? `${modeOperatorLabel(numeric)} · Not available for this device`
       : modeChangeLocked
-        ? `${modeLabel(numeric)} (${numeric}) · ${handoverReason} Take manual control first.`
+        ? `${modeOperatorLabel(numeric)} · ${handoverReason} Take manual control first.`
         : verifiedMode !== null && numeric === Number(verifiedMode)
-          ? `${modeLabel(numeric)} (${numeric}) · current verified mode` +
+          ? `${modeOperatorLabel(numeric)} · current verified mode` +
             (numeric === selectedMode ? "" : " · select to keep or switch selected mode")
-          : `${modeLabel(numeric)} (${numeric}) · select operating mode (no write until review and confirm)`;
+          : `${modeOperatorLabel(numeric)} · select operating mode (no write until review and confirm)`;
   }
   e.modeApply.disabled = Boolean(!canControl || Boolean(modeApplyReason));
   e.modeApply.title = modeApplyReason ||
     (canControl ? "Apply selected operating mode" : "Control is unavailable.");
   sameText(e.modeActual, verifiedMode === null
     ? (stableMode !== null
-      ? `Mode unverified · last ${modeLabel(stableMode)} (${stableMode})`
-      : "Mode unverified")
-    : `${modeLabel(verifiedMode)} (${verifiedMode})`);
+      ? `Operating mode unverified · last ${modeOperatorLabel(stableMode)}`
+      : "Operating mode unverified")
+    : modeOperatorLabel(verifiedMode));
   e.modeActual.dataset.mode = verifiedMode === null ? "" : String(verifiedMode);
   const pendingMode = state.modeDraft !== null &&
     Number(state.modeDraft) !== Number(verifiedMode);
@@ -4780,17 +4800,17 @@ function renderSettings(payload, manual, session) {
   state.operatorVerifiedMode = verifiedMode === null ? null : Number(verifiedMode);
   state.operatorModePending = pendingMode;
   const modeDescriptions = {
-    0: "Self-use — the inverter manages battery charging and grid exchange on its own.",
-    3: "Passive — external schedule sets grid target, battery minimum and maximum charging power.",
-    4: "Peak Shaving — commissioned advanced mode using persistent import/export limits.",
+    0: "Self-use (0) — the inverter manages battery charging and grid exchange on its own.",
+    3: "Passive (3) — external schedule sets Grid power target, Battery minimum and Maximum battery charging power.",
+    4: "Peak Shaving (4) — commissioned advanced mode using persistent import/export limits.",
   };
   sameText(e.modeDescription, selectedMode !== null
-    ? `${modeDescriptions[selectedMode] || ""} Mode selection alone never transmits. ` +
-      (pendingMode ? "Selected mode is not applied yet; review destination and confirm before applying." : "")
-    : "Select an operating mode. Mode selection alone never transmits.");
+    ? `${modeDescriptions[selectedMode] || ""} Operating mode selection alone never transmits. ` +
+      (pendingMode ? "Selected operating mode is not applied yet; review destination and confirm before applying." : "")
+    : "Select an operating mode. Operating mode selection alone never transmits.");
   sameText(e.modeVerified, pendingMode
-    ? `Verified: ${modeLabel(verifiedMode)} (${verifiedMode}) · selected ${modeLabel(state.modeDraft)} (${state.modeDraft}) · pending Apply changes`
-    : `Verified: ${verifiedMode === null ? "unverified" : `${modeLabel(verifiedMode)} (${verifiedMode})`}`);
+    ? `Verified: ${modeOperatorLabel(verifiedMode)} · selected ${modeOperatorLabel(state.modeDraft)} · pending Apply changes`
+    : `Verified: ${verifiedMode === null ? "unverified" : modeOperatorLabel(verifiedMode)}`);
   e.modeVerified.dataset.pending = String(pendingMode);
   if (e.selfUseBlock) e.selfUseBlock.hidden = selectedMode !== 0;
   if (e.modeNote) {
@@ -4883,8 +4903,8 @@ function renderSettings(payload, manual, session) {
     }
     if (e.peakCurrentMode) {
       sameText(e.peakCurrentMode,
-        `Current verified mode: ${verifiedMode === null
-          ? "unverified" : `${modeLabel(verifiedMode)} (${verifiedMode})`}` +
+        `Current verified operating mode: ${verifiedMode === null
+          ? "unverified" : modeOperatorLabel(verifiedMode)}` +
         `${selectedMode === 4 ? " · selected Peak Shaving (4)" : ""}`);
     }
     if (e.peakTag) {
@@ -5055,7 +5075,7 @@ function renderSettings(payload, manual, session) {
     : scheduleApplyReason(payload, manual, session, rawValues);
   e.bupApply.disabled = Boolean(scheduleReason || !canControl);
   e.bupApply.title = scheduleReason ||
-    "Apply Gdes, Blo and Bup together in one atomic six-word FC16 0x1187/6 block";
+    "Apply Grid power target, Battery minimum and Maximum battery charging power together in one atomic six-word FC16 0x1187/6 block";
   sameText(e.bupModeHint, passiveSelected ? scheduleReason : "");
   e.bupModeHint.dataset.required = String(Boolean(passiveSelected && scheduleReason));
   const lastApply = session?.last_apply || {};
@@ -5250,7 +5270,7 @@ function renderSettings(payload, manual, session) {
     ` · Active limits: ${activeLimitsEnabled
       ? `enabled (out ${exportValue ?? "—"} % / in ${importValue ?? "—"} %)`
       : "inactive"}` +
-    ` · ${modeLabel(displayedActualMode)}`);
+    ` · ${modeOperatorLabel(displayedActualMode)}`);
   sameText(e.fineLabel,
     `Fine adjustment around verified ${Number(anchor.toFixed(spec.digits))} ${spec.unit} ` +
     `(${Number(fineMin.toFixed(spec.digits))}…${Number(fineMax.toFixed(spec.digits))} ${spec.unit})`);
@@ -5392,9 +5412,9 @@ function renderSettings(payload, manual, session) {
       : !feedInGatewayOk
         ? `Gateway support unavailable (${String(feedInGatewayReason).replaceAll("_", " ")}).`
         : feedInStatus === "applicability_not_verified"
-          ? `Not verified in ${modeLabel(verifiedMode)} mode.`
+          ? `Not verified in operating mode ${modeOperatorLabel(verifiedMode)}.`
           : feedInStatus === "not_applicable"
-            ? `Not applicable in ${modeLabel(verifiedMode)} mode.`
+            ? `Not applicable in operating mode ${modeOperatorLabel(verifiedMode)}.`
             : feedInStatus === "unsupported"
               ? "Unsupported by this device or firmware."
               : !feedInAuthorized ? "Authorization required"
@@ -7122,7 +7142,7 @@ function applyPlanModalOptions(plan, payload) {
   let transition = "";
   if (plan.modeChanged && plan.destination) {
     const current = plan.verifiedMode === null || plan.verifiedMode === undefined
-      ? "unverified" : `${modeLabel(plan.verifiedMode)} (${plan.verifiedMode})`;
+      ? "unverified" : modeOperatorLabel(plan.verifiedMode);
     transition = `Operating-mode transition: ${current} → ` +
       operatingModeDestinationText(plan.destination) + ". ";
   }
@@ -7425,8 +7445,7 @@ async function applyMode() {
       values[key] = verifiedValue;
     }
   }
-  const label = Number(value) === 3 ? "Mode 3 · Passive"
-    : Number(value) === 4 ? "Mode 4 · Peak Shaving" : "Mode 0 · Self-use";
+  const label = `Operating mode ${modeOperatorLabel(value)}`;
   await runPhysicalSequence(values, label);
 }
 
@@ -7643,8 +7662,11 @@ async function applyExtendedSchedule() {
     merged[spec.key] = raw;
   }
   const label = "Extended schedule " + [
-    `Gdes ${merged.gdes_w}`, `Blo ${merged.blo_w}`, `Bup ${merged.bup_w}`,
-    `feed-in ${merged.allowed_feed_in_w}`, `import ${merged.allowed_grid_import_w}`,
+    `Grid power target ${merged.gdes_w} W`,
+    `Battery minimum ${merged.blo_w} W`,
+    `Maximum battery charging power ${merged.bup_w} W`,
+    `Allowed feed-in power ${merged.allowed_feed_in_w} W`,
+    `Allowed grid import power ${merged.allowed_grid_import_w} W`,
   ].join(", ");
   await runPhysicalSequence(merged, label);
 }
@@ -7859,7 +7881,7 @@ function transferBlockerMessages(preview) {
       return "Manual operating mode is not Fixed Passive (mode 3).";
     }
     if (text === "timeout_action_incompatible") {
-      return "Timeout and timeout action must both be 0 for Fixed Passive.";
+      return "Command timeout and Timeout action must both be 0 for Fixed Passive.";
     }
     if (text === "uncertain_physical_writes_present") {
       return "Unresolved physical writes must be reconciled before transfer.";
@@ -7982,7 +8004,7 @@ async function confirmEmsTransfer() {
 }
 
 function emsProfileValue(key, value) {
-  if (key === "mode") return value === null || value === undefined ? "—" : String(value);
+  if (key === "mode") return modeOperatorLabel(value);
   if (key === "timeout_s") return value === null || value === undefined ? "—" : `${value} s`;
   if (key === "timeout_action") return value === null || value === undefined ? "—" : String(value);
   return value === null || value === undefined ? "—" : `${value} W`;
@@ -8049,8 +8071,9 @@ function renderEmsTransferModal() {
   const existing = preview.existing_profile || {};
   const proposed = preview.proposed_profile || candidate.values || candidate.partial_values || {};
   const fields = [
-    ["mode", "Mode"], ["gdes_w", "Gdes"], ["blo_w", "Blo"], ["bup_w", "Bup"],
-    ["timeout_s", "Timeout"], ["timeout_action", "Timeout action"],
+    ["mode", "Operating mode"], ["gdes_w", "Grid power target"],
+    ["blo_w", "Battery minimum"], ["bup_w", "Maximum battery charging power"],
+    ["timeout_s", "Command timeout"], ["timeout_action", "Timeout action"],
   ];
   const identical = preview.no_change || fields.every(
     ([key]) => (existing?.[key] ?? null) === (proposed?.[key] ?? null));
@@ -8113,7 +8136,10 @@ function renderEmsTransferModal() {
     Number(proposed.timeout_action) === 0;
   evidenceBody.append(el("p", {className: "control-note"},
     `Verified FC03 readback · freshness limit ${candidate.max_age_s ?? "—"} s · ` +
-    `timeout/action ${timeoutCompatible ? "0/0 compatible" : "incompatible"}`));
+    `Command timeout / Timeout action ${timeoutCompatible ? "0/0 compatible" : "incompatible"}`));
+  evidenceBody.append(el("p", {className: "control-note"},
+    "Raw fields: mode (0x1110/1), gdes_w (0x1187/2), blo_w (0x1189/2), " +
+    "bup_w (0x118B/2), timeout_s, timeout_action"));
   if (candidate.digest) {
     evidenceBody.append(el("p", {className: "control-note"},
       `Preview digest: ${candidate.digest}`));

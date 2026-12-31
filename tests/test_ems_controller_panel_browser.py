@@ -162,6 +162,12 @@ network_timeout_s = 4.0
             assert "proposed manual" in body_text.lower()
             assert "pending drafts are not copied" in body_text.lower()
             assert "no inverter command" in body_text.lower()
+            for label in ("Operating mode", "Grid power target",
+                          "Battery minimum", "Maximum battery charging power",
+                          "Command timeout", "Timeout action"):
+                assert label in body_text, (label, body_text)
+            assert "Gdes" not in body_text and "Blo" not in body_text
+            assert "Bup" not in body_text
             assert "{" not in body_text
             evidence_details = page.locator("#control-ems-transfer-evidence")
             assert evidence_details.count() == 1

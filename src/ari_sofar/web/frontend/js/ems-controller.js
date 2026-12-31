@@ -18,8 +18,9 @@ const DEFAULT_BOUNDS = {
 const PROFILE_FIELDS = ["mode", "gdes_w", "blo_w", "bup_w",
   "timeout_s", "timeout_action"];
 const PROFILE_LABELS = {
-  mode: "Mode", gdes_w: "Gdes", blo_w: "Blo", bup_w: "Bup",
-  timeout_s: "Timeout", timeout_action: "Timeout action",
+  mode: "Operating mode", gdes_w: "Grid power target",
+  blo_w: "Battery minimum", bup_w: "Maximum battery charging power",
+  timeout_s: "Command timeout", timeout_action: "Timeout action",
 };
 const state = {
   open: false,
@@ -104,6 +105,33 @@ function fmtTime(value) {
 function modeLabel(value, label) {
   if (value === null || value === undefined) return "—";
   return label ? `${value} · ${label}` : String(value);
+}
+
+function modeOperatorLabel(value) {
+  if (value === null || value === undefined || value === "") return "—";
+  const numeric = Number(value);
+  if (!Number.isFinite(numeric)) return String(value);
+  if ([0, 3, 4].includes(numeric)) return `${modeDisplayName(numeric)} (${numeric})`;
+  return `Mode ${numeric}`;
+}
+
+function profileFieldValueText(key, value) {
+  if (key === "mode") return modeOperatorLabel(value);
+  if (value === null || value === undefined || value === "") return "—";
+  const unit = key === "gdes_w" || key === "blo_w" || key === "bup_w"
+    ? " W" : key === "timeout_s" ? " s" : "";
+  return `${value}${unit}`;
+}
+
+function rawProfileFieldsText(profile) {
+  if (!profile || typeof profile !== "object") return "—";
+  return PROFILE_FIELDS.map(key => `${key}=${profile[key] ?? "—"}`).join(", ");
+}
+
+function timeoutFieldText(value, unit = " s") {
+  if (value === null || value === undefined || value === "" || value === "—")
+    return "—";
+  return unit ? `${value}${unit}` : String(value);
 }
 
 let activeConfirmModal = null;
@@ -219,10 +247,6 @@ function profileComparisonTable(current, destination, {
     currentValues[key] !== null && currentValues[key] !== undefined ||
     destinationValues[key] !== null && destinationValues[key] !== undefined);
   if (!hasAny) return null;
-  const unit = key => key === "gdes_w" || key === "blo_w" || key === "bup_w"
-    ? " W" : key === "timeout_s" ? " s" : "";
-  const display = (key, value) => value === null || value === undefined
-    ? "—" : `${value}${unit(key)}`;
   const rows = PROFILE_FIELDS.map(key => {
     const a = currentValues[key];
     const b = destinationValues[key];
@@ -230,7 +254,7 @@ function profileComparisonTable(current, destination, {
       b !== undefined && Number(a) !== Number(b);
     return {
       key, label: PROFILE_LABELS[key],
-      values: [display(key, a), display(key, b)],
+      values: [profileFieldValueText(key, a), profileFieldValueText(key, b)],
       changed: [false, changed],
     };
   });
@@ -798,21 +822,22 @@ function profileSummary(controller) {
   };
   if ([values.mode, values.gdes_w, values.blo_w, values.bup_w]
       .some(value => value === null || value === undefined)) return "";
-  const modeName = values.mode === 3 ? "Passive" : "Mode";
-  return `${modeName} ${values.mode} / ${values.gdes_w} / ${values.blo_w} / ${values.bup_w}`;
+  return formatProfile(values, {short: true});
 }
 
 function formatProfile(profile, {short = false} = {}) {
   if (!profile || typeof profile !== "object") return "—";
-  const mode = profile.mode ?? "—";
-  const g = profile.gdes_w ?? "—";
-  const lo = profile.blo_w ?? "—";
-  const up = profile.bup_w ?? "—";
-  if (short) return `Mode ${mode} / ${g} / ${lo} / ${up} W`;
-  return `Mode ${mode} / Gdes ${g} W / Blo ${lo} W / Bup ${up} W` +
-    (profile.timeout_s !== undefined || profile.timeout_action !== undefined
-      ? ` / timeout ${profile.timeout_s ?? "—"} s action ${profile.timeout_action ?? "—"}`
-      : "");
+  const parts = [
+    modeOperatorLabel(profile.mode),
+    `Grid power target ${fmtValue(profile.gdes_w, "W")}`,
+    `Battery minimum ${fmtValue(profile.blo_w, "W")}`,
+    `Maximum battery charging power ${fmtValue(profile.bup_w, "W")}`,
+  ];
+  if (!short && (profile.timeout_s !== undefined || profile.timeout_action !== undefined)) {
+    parts.push(`Command timeout ${timeoutFieldText(profile.timeout_s)}`);
+    parts.push(`Timeout action ${profile.timeout_action ?? "—"}`);
+  }
+  return parts.join(" · ");
 }
 
 function sameProfile(a, b) {
@@ -943,11 +968,14 @@ function validateProfileDraft() {
     }
     values[key] = value;
   }
-  if (values.mode !== 3) return {valid: false, error: "Fixed Passive mode must be 3"};
+  if (values.mode !== 3)
+    return {valid: false, error: "Fixed Passive requires operating mode Passive (3)"};
   if (values.timeout_s !== 0 || values.timeout_action !== 0)
-    return {valid: false, error: "Timeout and action are fixed at 0/0"};
+    return {valid: false, error:
+      "Command timeout and Timeout action are fixed at 0/0"};
   if (values.blo_w > values.bup_w)
-    return {valid: false, error: "Blo must be <= Bup"};
+    return {valid: false, error:
+      "Battery minimum must be <= Maximum battery charging power"};
   return {valid: true, values};
 }
 
@@ -1150,12 +1178,12 @@ function renderEditor(container, {staleControls = false, legacyController = fals
   const form = el("form", {className: "ems-config-form", id: "ems-config-form"});
   const grid = el("div", {className: "ems-config-grid"});
   const fieldDefs = [
-    ["gdes_w", "Gdes", "W", false],
-    ["blo_w", "Blo", "W", false],
-    ["bup_w", "Bup", "W", false],
-    ["mode", "Mode", "", true],
-    ["timeout_s", "Timeout", "s", true],
-    ["timeout_action", "Action", "", true],
+    ["gdes_w", "Grid power target", "W", false],
+    ["blo_w", "Battery minimum", "W", false],
+    ["bup_w", "Maximum battery charging power", "W", false],
+    ["mode", "Operating mode", "", true],
+    ["timeout_s", "Command timeout", "s", true],
+    ["timeout_action", "Timeout action", "", true],
   ];
   const inputs = {};
   for (const [key, label, unit, fixed] of fieldDefs) {
@@ -1189,7 +1217,7 @@ function renderEditor(container, {staleControls = false, legacyController = fals
   }
   form.append(grid);
   form.append(el("p", {className: "ems-hint"},
-    "Mode 3, timeout 0 and action 0 are fixed by the Fixed Passive profile. " +
+    "Passive (3), Command timeout 0 and Timeout action 0 are fixed by the Fixed Passive profile. " +
     (legacyController
       ? "Stored-reference editing is disabled: this controller lacks the active-profile/pending-reference contract. Saving here would immediately change controller supervision semantics without explicit activation. Coordinate compatible controller deployment first."
       : staleControls
@@ -1202,8 +1230,8 @@ function renderEditor(container, {staleControls = false, legacyController = fals
   for (const [key, input] of Object.entries(inputs)) {
     if (input.disabled) {
       input.title = key === "mode"
-        ? "Unsupported here: Fixed Passive profile fixes mode 3"
-        : "Unsupported here: Fixed Passive profile fixes timeout/action 0/0";
+        ? "Unsupported here: Fixed Passive profile fixes operating mode Passive (3)"
+        : "Unsupported here: Fixed Passive profile fixes Command timeout / Timeout action 0/0";
     }
   }
   const actions = el("div", {className: "ems-config-actions"});
@@ -1251,23 +1279,24 @@ async function saveConfiguration(inputs) {
   const payload = {};
   const bounds = state.configuration?.configuration?.editable_bounds || DEFAULT_BOUNDS;
   for (const key of ["mode", "gdes_w", "blo_w", "bup_w", "timeout_s", "timeout_action"]) {
+    const label = PROFILE_LABELS[key] || inputs[key].name;
     const raw = String(inputs[key].value ?? "").trim();
     if (raw === "" || !/^[+-]?\d+$/.test(raw)) {
-      state.error = `${inputs[key].name}: integer value required`;
+      state.error = `${label}: integer value required`;
       state.message = "";
       render();
       return;
     }
     const value = Number(raw);
     if (!Number.isInteger(value)) {
-      state.error = `${inputs[key].name}: integer value required`;
+      state.error = `${label}: integer value required`;
       state.message = "";
       render();
       return;
     }
     if (bounds[key] && (value < Number(bounds[key].min) ||
         value > Number(bounds[key].max))) {
-      state.error = `${inputs[key].name} must be within ` +
+      state.error = `${label} must be within ` +
         `${bounds[key].min}..${bounds[key].max} ${bounds[key].unit || ""}`.trim();
       state.message = "";
       render();
@@ -1276,7 +1305,7 @@ async function saveConfiguration(inputs) {
     payload[key] = value;
   }
   if (payload.blo_w > payload.bup_w) {
-    state.error = "Blo must be <= Bup";
+    state.error = "Battery minimum must be <= Maximum battery charging power";
     state.message = "";
     render();
     return;
@@ -1377,19 +1406,19 @@ function formatDestinationProfile(profile, fallbackLabel = "") {
   if (mode === 0) {
     const schedule = profile.gdes_w !== undefined || profile.blo_w !== undefined ||
       profile.bup_w !== undefined
-      ? ` · Grid target ${fmtValue(profile.gdes_w, "W")} · ` +
+      ? ` · Grid power target ${fmtValue(profile.gdes_w, "W")} · ` +
         `Battery minimum ${fmtValue(profile.blo_w, "W")} · ` +
-        `Max charging power ${fmtValue(profile.bup_w, "W")}`
+        `Maximum battery charging power ${fmtValue(profile.bup_w, "W")}`
       : "";
-    return `${label}Mode 0 (Self-use)${schedule}`;
+    return `${label}${modeOperatorLabel(0)}${schedule}`;
   }
   if (mode === 3) {
-    return `${label}Mode 3 (Passive) · Grid target ${fmtValue(profile.gdes_w, "W")} · ` +
+    return `${label}${modeOperatorLabel(3)} · Grid power target ${fmtValue(profile.gdes_w, "W")} · ` +
       `Battery minimum ${fmtValue(profile.blo_w, "W")} · ` +
-      `Max charging power ${fmtValue(profile.bup_w, "W")}`;
+      `Maximum battery charging power ${fmtValue(profile.bup_w, "W")}`;
   }
   if (mode === 4) {
-    return `${label}Mode 4 (Peak Shaving) · ` +
+    return `${label}${modeOperatorLabel(4)} · ` +
       `Import limit ${fmtValue(profile.peak_shaving_threshold_1_w, "W")} · ` +
       `Export limit ${fmtValue(profile.peak_shaving_threshold_2_w, "W")}`;
   }
@@ -1415,7 +1444,7 @@ function manualRestorationDestination(payload) {
     return {
       label: "Captured original",
       text: `Captured original — ${formatDestinationProfile(original, "").replace(/^ — /, "")}` +
-        ` · timeout ${timeout} s / action ${action}`,
+        ` · Command timeout ${timeoutFieldText(timeout)} · Timeout action ${action}`,
     };
   }
   return {label: label || "Captured original", text: String(label || "Captured original")};
@@ -1430,9 +1459,9 @@ function emsRestorationDestination(controller) {
   const action = dest.timeout_action ?? "—";
   return {
     label: "Captured original",
-    text: `${formatDestinationProfile(dest)} · timeout ${timeout} s / action ${action}`,
-    short: `Mode ${dest.mode ?? "—"} / Gdes ${fmtValue(dest.gdes_w, "W")} / ` +
-      `Blo ${fmtValue(dest.blo_w, "W")} / Bup ${fmtValue(dest.bup_w, "W")}`,
+    text: `${formatDestinationProfile(dest)} · Command timeout ${timeoutFieldText(timeout)} · ` +
+      `Timeout action ${action}`,
+    short: formatDestinationProfile(dest),
     mode,
   };
 }
@@ -1449,7 +1478,8 @@ function storedTargetForOverview(controller) {
   if (mode === null) return "Stored target unavailable";
   const timeout = desired.timeout_s ?? "—";
   const action = desired.timeout_action ?? "—";
-  return `${formatDestinationProfile(desired)} · timeout ${timeout} s / action ${action}`;
+  return `${formatDestinationProfile(desired)} · Command timeout ${timeoutFieldText(timeout)} · ` +
+    `Timeout action ${action}`;
 }
 
 function externalRegulationActive(controller) {
@@ -1544,19 +1574,20 @@ function lastValue(controller, field) {
 }
 
 function profilePlainSummary(profile) {
-  const mode = Number(profile?.mode);
+  const mode = profileModeValue(profile);
   const value = (number, unit = "W") => number === null || number === undefined
     ? "—" : `${number} ${unit}`;
-  if (mode === 0) {
-    return "Self-use · inverter manages battery charging and grid exchange";
+  const modeValue = profileModeValue(profile);
+  if (modeValue === 0) {
+    return "Self-use (0) · inverter manages battery charging and grid exchange";
   }
-  if (mode === 3) {
-    return `Passive · Grid target ${value(profile.gdes_w)} · ` +
+  if (modeValue === 3) {
+    return `Passive (3) · Grid power target ${value(profile.gdes_w)} · ` +
       `Battery minimum ${value(profile.blo_w)} · ` +
-      `Max charging power ${value(profile.bup_w)}`;
+      `Maximum battery charging power ${value(profile.bup_w)}`;
   }
-  if (mode === 4) {
-    return "Peak Shaving · commissioned import/export limits";
+  if (modeValue === 4) {
+    return "Peak Shaving (4) · commissioned import/export limits";
   }
   return "Current applied settings unavailable";
 }
@@ -1698,7 +1729,9 @@ function overviewOperation(controller, ownership) {
   const info = executionStateInfo(controller);
   if (ownership?.state === "manual") {
     const label = "Manual control active" +
-      (manualState.verifiedMode ? ` · verified mode ${manualState.verifiedMode}` : "") +
+      (manualState.verifiedMode
+        ? ` · verified operating mode ${modeOperatorLabel(manualState.verifiedMode)}`
+        : "") +
       (operator.state ? ` · ${operator.state.replaceAll("_", " ")}` : "");
     const detail = [manualState.operatorState,
       manualState.operatorStateDetail, manualState.statusBadge]
@@ -1764,9 +1797,13 @@ function overviewPending(controller) {
   const parts = [];
   const automaticChanges = pendingAutomaticChanges(active);
   if (state.profileDraftDirty && automaticChanges.length) {
-    parts.push("Automatic draft " + automaticChanges.map(key =>
-      `${PROFILE_LABELS[key]} ${active?.[key] ?? "—"} → ${state.profileDraft[key] || "—"}`).join(", ") +
-      " (not applied)");
+    parts.push("Automatic draft " + automaticChanges.map(key => {
+      const draftValue = state.profileDraft[key];
+      const displayDraft = draftValue === null || draftValue === undefined ||
+        draftValue === "" ? "—" : draftValue;
+      return `${PROFILE_LABELS[key]} ${profileFieldValueText(key, active?.[key])} → ` +
+        `${profileFieldValueText(key, displayDraft)}`;
+    }).join(", ") + " (not applied)");
   } else if (state.profileDraftDirty && state.profileDraft) {
     parts.push("Automatic draft edited (no difference from applied profile)");
   }
@@ -1778,7 +1815,8 @@ function overviewPending(controller) {
       ? execution.pending_reference_change_fields
       : PROFILE_FIELDS.filter(key => active && execution.desired &&
         Number(execution.desired[key]) !== Number(active[key]));
-    parts.push(`Stored reference change pending activation (${fields.join(", ") || "values"})`);
+    parts.push("Stored reference change pending activation (" +
+      `${fields.map(key => PROFILE_LABELS[key] || key).join(", ") || "values"})`);
   }
   const manualPending = String(manualState.pendingSummary || "").trim();
   if (manualPending && !/^No pending changes$/i.test(manualPending)) {
@@ -1804,14 +1842,18 @@ function overviewRestoration(controller) {
   }
   if (preview?.available && preview.destination) {
     const dest = preview.destination;
-    const destination = `Mode ${dest.mode} / Gdes ${dest.gdes_w} W / Blo ${dest.blo_w} W / Bup ${dest.bup_w} W`;
+    const destination = `${modeOperatorLabel(dest.mode)} · ` +
+      `Grid power target ${fmtValue(dest.gdes_w, "W")} · ` +
+      `Battery minimum ${fmtValue(dest.blo_w, "W")} · ` +
+      `Maximum battery charging power ${fmtValue(dest.bup_w, "W")}`;
     const statusText = required
       ? (verified ? "verified" : "required — not verified")
       : (verified ? "verified — no outstanding obligation" : "available");
     const steps = preview.steps?.length ?? preview.step_count ?? 0;
     const detail = [
       `${steps} restoration step(s)`,
-      `timeout ${dest.timeout_s ?? "—"} s / action ${dest.timeout_action ?? "—"}`,
+      `Command timeout ${timeoutFieldText(dest.timeout_s ?? "—")} · ` +
+        `Timeout action ${dest.timeout_action ?? "—"}`,
       preview.original_snapshot_digest ? `digest ${String(preview.original_snapshot_digest).slice(0, 12)}` : null,
     ].filter(Boolean).join(" · ");
     return {
@@ -1860,7 +1902,7 @@ function overviewApplied(controller) {
       label: profilePlainSummary(profile),
       detail: `Verified readback${execution.regulation_confirmed
         ? " · external EMS active regulation"
-        : ""} · timeout/action ${timeout}/${action}`,
+        : ""} · Command timeout ${timeoutFieldText(timeout)} · Timeout action ${action}`,
     };
   }
   return {
@@ -2048,7 +2090,7 @@ function renderOverview() {
       ? "Selection unavailable"
       : modeSelection.pending
         ? "Pending confirmation — not applied yet"
-        : "Matches current mode";
+        : "Matches current operating mode";
     e.selectedModeDetail.dataset.pending = String(modeSelection.pending);
   }
   if (e.operation) {
@@ -2280,7 +2322,8 @@ function renderProfileEditor() {
     const changes = pendingAutomaticChanges(active);
     e.profileDraftSummary.textContent = state.profileDraftDirty && changes.length
       ? `Pending draft: ${changes.map(key =>
-        `${PROFILE_LABELS[key]} ${active?.[key]}→${state.profileDraft[key]}`).join(", ")}`
+        `${PROFILE_LABELS[key]} ${profileFieldValueText(key, active?.[key])} → ` +
+        `${profileFieldValueText(key, state.profileDraft[key])}`).join(", ")}`
       : state.profileDraftDirty
         ? "Pending draft: edited (no difference from applied)"
         : "Draft matches applied profile";
@@ -2336,16 +2379,13 @@ function renderProfileModal() {
         className: "control-transfer-row" + (changed ? " is-changed" : ""),
         role: "row", dataset: {field: key},
       });
-      const unit = key === "gdes_w" || key === "blo_w" || key === "bup_w"
-        ? " W" : key === "timeout_s" ? " s" : "";
-      const valueText = value => value === null || value === undefined
-        ? "—" : `${value}${unit}`;
       row.append(
         el("span", {className: "control-transfer-label"}, PROFILE_LABELS[key]),
-        el("strong", {role: "cell"}, valueText(active[key])),
+        el("strong", {role: "cell"},
+          profileFieldValueText(key, active[key])),
         el("strong", {
           className: changed ? "control-transfer-changed" : "", role: "cell",
-        }, valueText(target[key])));
+        }, profileFieldValueText(key, target[key])));
       table.append(row);
     }
     host.append(table);
@@ -2353,8 +2393,7 @@ function renderProfileModal() {
     const writes = Number(impact.physical_writes_required || 0);
     const restore = preview.restoration_preview || {};
     const destination = restore.destination
-      ? `Mode ${restore.destination.mode} / Gdes ${restore.destination.gdes_w} W / ` +
-        `Blo ${restore.destination.blo_w} W / Bup ${restore.destination.bup_w} W`
+      ? formatDestinationProfile(restore.destination)
       : "captured original snapshot";
     const impactList = el("ul", {className: "unified-impact-list"});
     impactList.append(
@@ -2394,6 +2433,10 @@ function renderProfileModal() {
     });
     technicalBody.append(el("p", {className: "control-modal-technical-line"},
       `Preview contract: ${preview.contract || "ems_controller_profile_preview_v1"}`));
+    technicalBody.append(el("p", {className: "control-modal-technical-line"},
+      `Raw active fields: ${rawProfileFieldsText(active)}`));
+    technicalBody.append(el("p", {className: "control-modal-technical-line"},
+      `Raw target fields: ${rawProfileFieldsText(target)}`));
     if (preview.preview_digest) {
       technicalBody.append(el("p", {
         className: "control-modal-technical-line",
@@ -2494,7 +2537,7 @@ function renderRestoreModal() {
     host.append(el("p", {
       className: "unified-restore-destination-line",
       id: "unified-stop-restore-destination",
-    }, `Confirm destination: Mode ${dest.mode} / ${dest.gdes_w} / ${dest.blo_w} / ${dest.bup_w}`));
+    }, `Confirm destination: ${formatDestinationProfile(dest)}`));
     host.append(el("p", {className: "control-note"},
       "Restoration destination (exact captured original snapshot):"));
     const table = el("div", {
@@ -2512,10 +2555,6 @@ function renderRestoreModal() {
       head.append(el("span", {role: "columnheader"}, label));
     table.append(head);
     for (const key of PROFILE_FIELDS) {
-      const unit = key === "gdes_w" || key === "blo_w" || key === "bup_w"
-        ? " W" : key === "timeout_s" ? " s" : "";
-      const valueText = value => value === null || value === undefined
-        ? "—" : `${value}${unit}`;
       const differs = current[key] !== undefined &&
         Number(current[key]) !== Number(dest[key]);
       const row = el("div", {
@@ -2524,10 +2563,11 @@ function renderRestoreModal() {
       });
       row.append(
         el("span", {className: "control-transfer-label"}, PROFILE_LABELS[key]),
-        el("strong", {role: "cell"}, valueText(current[key])),
+        el("strong", {role: "cell"},
+          profileFieldValueText(key, current[key])),
         el("strong", {
           className: differs ? "control-transfer-changed" : "", role: "cell",
-        }, valueText(dest[key])));
+        }, profileFieldValueText(key, dest[key])));
       table.append(row);
     }
     host.append(table);
@@ -2541,6 +2581,8 @@ function renderRestoreModal() {
     const technicalBody = el("div", {
       className: "control-modal-technical-body",
     });
+    technicalBody.append(el("p", {className: "control-modal-technical-line"},
+      `Raw destination fields: ${rawProfileFieldsText(dest)}`));
     if (preview.original_snapshot_digest) {
       technicalBody.append(el("p", {
         className: "control-modal-technical-line",
@@ -2851,9 +2893,9 @@ function buildOverview() {
     return {card, value};
   };
   const currentCard = summaryCard("Operating now", "unified-mode", "operator-current-mode");
-  const selectedCard = summaryCard("Selected mode", "unified-selected-mode", "operator-selected-mode");
+  const selectedCard = summaryCard("Selected operating mode", "unified-selected-mode", "operator-selected-mode");
   const selectedDetail = el("span", {className: "operator-mode-detail",
-    id: "unified-selected-mode-detail"}, "Matches current mode");
+    id: "unified-selected-mode-detail"}, "Matches current operating mode");
   selectedCard.card.append(selectedDetail);
   const regulatorCard = el("div", {className: "operator-mode-card operator-regulator-card"});
   regulatorCard.append(
@@ -3007,16 +3049,16 @@ function buildOverview() {
   const modeInput = el("input", {type: "text", name: "mode", id: "unified-profile-mode",
     value: "3", disabled: "disabled", autocomplete: "off"});
   const modeField = el("label", {className: "unified-profile-field"});
-  modeField.append(el("span", {}, "Mode"), modeInput);
+  modeField.append(el("span", {}, "Operating mode"), modeInput);
   profileGrid.append(modeField);
-  const gdesInput = numberField("gdes_w", "Gdes", "W");
-  const bloInput = numberField("blo_w", "Blo", "W");
-  const bupInput = numberField("bup_w", "Bup", "W");
+  const gdesInput = numberField("gdes_w", "Grid power target", "W");
+  const bloInput = numberField("blo_w", "Battery minimum", "W");
+  const bupInput = numberField("bup_w", "Maximum battery charging power", "W");
   const timeoutInput = el("input", {type: "text", name: "timeout_s",
     id: "unified-profile-timeout", value: "0", disabled: "disabled",
     autocomplete: "off"});
   const timeoutField = el("label", {className: "unified-profile-field"});
-  timeoutField.append(el("span", {}, "Timeout"), timeoutInput);
+  timeoutField.append(el("span", {}, "Command timeout"), timeoutInput);
   profileGrid.append(timeoutField);
   const actionInput = el("input", {type: "text", name: "timeout_action",
     id: "unified-profile-action", value: "0", disabled: "disabled",
@@ -3335,8 +3377,7 @@ function primaryRestorationState(controller, modeInfo, {configured}) {
   const emsDestination = emsRestorationDestination(controller);
   const preview = restorationPreview(controller);
   const fallbackEmsLabel = preview?.available && preview.destination
-    ? `Mode ${preview.destination.mode ?? "—"} / Gdes ${fmtValue(preview.destination.gdes_w, "W")} / ` +
-      `Blo ${fmtValue(preview.destination.blo_w, "W")} / Bup ${fmtValue(preview.destination.bup_w, "W")}`
+    ? formatDestinationProfile(preview.destination)
     : "Captured original destination unavailable";
   const emsCandidate = {
     kind: "ems",
@@ -3400,6 +3441,8 @@ function manualRestorationModalOptions(controller, modeInfo, destinationText) {
     `Restoration destination: ${destinationText}`,
     `Destination scope: ${restoration.destination ||
       payload.restoration_destination || "captured_original"}`,
+    `Raw current fields: ${rawProfileFieldsText(current)}`,
+    `Raw destination fields: ${rawProfileFieldsText(destination)}`,
     "No further experimental write is sent while restoring and switching to Local.",
   ];
   if (restoration.last_restore?.status) {
@@ -4480,18 +4523,21 @@ function renderPanel() {
   header.append(el("span", {}, "Setting"), el("strong", {}, "Stored"),
     el("strong", {}, "Actual"), el("span", {}, "Status"));
   settings.append(header);
-  settings.append(valueRow("Mode", modeLabel(desired.mode),
-    modeLabel(actual.mode, actual.mode_label), "", differences.has("mode"), "mode"));
-  settings.append(valueRow("Gdes", desired.gdes_w, actual.gdes_w, "W",
+  settings.append(valueRow("Operating mode", modeOperatorLabel(desired.mode),
+    modeOperatorLabel(actual.mode), "", differences.has("mode"), "mode"));
+  settings.append(valueRow("Grid power target", desired.gdes_w, actual.gdes_w, "W",
     differences.has("gdes_w"), "gdes_w"));
-  settings.append(valueRow("Blo", desired.blo_w, actual.blo_w, "W",
+  settings.append(valueRow("Battery minimum", desired.blo_w, actual.blo_w, "W",
     differences.has("blo_w"), "blo_w"));
-  settings.append(valueRow("Bup", desired.bup_w, actual.bup_w, "W",
+  settings.append(valueRow("Maximum battery charging power",
+    desired.bup_w, actual.bup_w, "W",
     differences.has("bup_w"), "bup_w"));
-  settings.append(valueRow("Timeout / action",
-    `${desired.timeout_s ?? "—"} s / ${desired.timeout_action ?? "—"}`,
-    `${actual.timeout_s ?? "—"} s / ${actual.timeout_action ?? "—"}`, "",
-    differences.has("timeout_s") || differences.has("timeout_action"), "timeout_s"));
+  settings.append(valueRow("Command timeout",
+    timeoutFieldText(desired.timeout_s), timeoutFieldText(actual.timeout_s), "",
+    differences.has("timeout_s"), "timeout_s"));
+  settings.append(valueRow("Timeout action",
+    desired.timeout_action ?? "—", actual.timeout_action ?? "—", "",
+    differences.has("timeout_action"), "timeout_action"));
   if ((controller.configuration?.differences || []).length) {
     settings.append(el("p", {className: "ems-inline-warning"},
       "Stored reference differs: " +

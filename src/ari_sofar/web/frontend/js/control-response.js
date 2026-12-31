@@ -53,8 +53,10 @@ const FIELD_NAMES = Object.freeze({
   BUS: "DC bus voltage", STATE: "operating state",
 });
 const CHANGE_LABELS = Object.freeze({
-  energy_storage_mode: ["Mode", ""],
-  gdes_w: ["Gdes", " W"], blo_w: ["Blo", " W"], bup_w: ["Bup", " W"],
+  energy_storage_mode: ["Operating mode", ""],
+  gdes_w: ["Grid power target", " W"],
+  blo_w: ["Battery minimum", " W"],
+  bup_w: ["Maximum battery charging power", " W"],
   allowed_feed_in_w: ["Allowed feed-in", " W"],
   allowed_grid_import_w: ["Allowed grid import", " W"],
   power_control_flags: ["flags", " raw"],
@@ -334,6 +336,16 @@ function mergeEvents(incoming) {
   return changed;
 }
 
+function modeChangeValue(value) {
+  if (value === null || value === undefined || value === "") return "—";
+  const numeric = Number(value);
+  if (!Number.isFinite(numeric)) return String(value);
+  if (numeric === 0) return "Self-use (0)";
+  if (numeric === 3) return "Passive (3)";
+  if (numeric === 4) return "Peak Shaving (4)";
+  return `Mode ${numeric}`;
+}
+
 function changeLabel(changes) {
   const parts = [];
   for (const [field, value] of Object.entries(changes || {})) {
@@ -341,7 +353,11 @@ function changeLabel(changes) {
       [field.replaceAll("_", " "), ""];
     const from = value?.from ?? value?.original ?? value?.old;
     const to = value?.to ?? value?.proposed ?? value?.new;
-    parts.push(`${label} ${from ?? "—"} → ${to ?? "—"}${suffix}`);
+    const fromText = field === "energy_storage_mode"
+      ? modeChangeValue(from) : (from ?? "—");
+    const toText = field === "energy_storage_mode"
+      ? modeChangeValue(to) : (to ?? "—");
+    parts.push(`${label} ${fromText} → ${toText}${suffix}`);
   }
   return parts.join(", ");
 }
