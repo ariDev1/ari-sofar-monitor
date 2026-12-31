@@ -2,10 +2,11 @@
 
 Status: **verified deployment record for the Workstation Viewer, Omarchy/home
 components and Toshiba/Labor components**, updated 2026-12-31 UTC on branch
-`feature/operator-interface-simplification` at commit
-`11fb23c85acc83dc3d6bac366391d6f5f589a985`. The Labor operational baseline is
-recorded in [labor-operational-baseline-20261231](labor-operational-baseline-20261231.md);
-this update records the subsequent three-mode operator-control deployment.
+`feature/operator-interface-simplification`. Controller services remain at
+`11fb23c85acc83dc3d6bac366391d6f5f589a985`; the Viewer has the visual-only
+refinement `a59db511f9ca9fc293d89071cf973a0d2076ed66` deployed with `11fb23c`
+preserved as the rollback target. The Labor operational baseline is recorded
+in [labor-operational-baseline-20261231](labor-operational-baseline-20261231.md).
 This is an operational record; no credentials, tokens, private device
 addresses, backup contents or hardware serial details are included.
 
@@ -16,7 +17,7 @@ earlier deployments and verification notes remain in Git history.
 
 | Component / host | User service | Executable / runtime snapshot | Verified Git revision | Deployment / process identity | Verification status |
 |---|---|---|---|---|---|
-| Workstation Viewer | `ari-sofar-monitor.service` (workstation) | Managed immutable snapshot `.ari-sofar-runtime/deployments/20261231T122407Z-11fb23c85acc-72723fdcf3b3-ed58c2` via `.ari-sofar-runtime/launcher.py` and `.venv/bin/python` | `11fb23c85acc83dc3d6bac366391d6f5f589a985` (`feature/operator-interface-simplification`, clean, pushed) | `deployment_id=20261231T122407Z-11fb23c85acc-72723fdcf3b3-ed58c2`; listens `127.0.0.1:8788`; previous deployment `20261231T112924Z-75d7d362439b-ba2049e09da6-9cbe91` (`75d7d36`) preserved | **Verified live** through `/api/v1/application`, controller proxy status and read-only transfer previews; baseline bundle `/home/rene1/ari-sofar-monitor/.ari-sofar-runtime/baselines/20261231T122359Z-pre-11fb23c` preserved |
+| Workstation Viewer | `ari-sofar-monitor.service` (workstation) | Managed immutable snapshot `.ari-sofar-runtime/deployments/20261231T124701Z-a59db511f9ca-54b3feaa6f08-7aa0d6` via `.ari-sofar-runtime/launcher.py` and `.venv/bin/python` | `a59db511f9ca9fc293d89071cf973a0d2076ed66` (`feature/operator-interface-simplification`, clean, pushed; visual refinement over `11fb23c`) | `deployment_id=20261231T124701Z-a59db511f9ca-54b3feaa6f08-7aa0d6`; listens `127.0.0.1:8788`; previous deployment `20261231T122407Z-11fb23c85acc-72723fdcf3b3-ed58c2` (`11fb23c`) preserved | **Verified live** through `/api/v1/application`, deployed static assets and both controller proxy status checks; no controller, gateway or acquisition service was restarted |
 | Omarchy/home EMS controller | `ari-sofar-ems-controller.service` (Omarchy) | Isolated snapshot `/home/rene/Projects/ari-sofar-ems-controller-11fb23c` / per-revision venv `/home/rene/.local/venvs/ari-sofar-ems-11fb23c/bin/python` | `11fb23c85acc83dc3d6bac366391d6f5f589a985` (snapshot `ari-sofar-ems-controller-11fb23c`) | Tarball snapshot + per-revision venv; service reports `0.11.0`; previous snapshot/venv `d676173` and unit backup `.bak-pre-11fb23c` preserved; baseline `/home/rene/.local/state/ari-sofar-baselines/20261231T122359Z-pre-11fb23c-omarchy` | **Verified live** 2026-12-31; state `manual_ownership` (`manual_control_handover_ready`), `restoration_required=true` preserved, `unresolved_write=null`, `active_regulation=false`, ownership released, actual mode `3` / schedule `0/100/400` / timeout `0/0` unchanged, `release-manual-ownership` present but unavailable (`restoration_obligation_active`) |
 | Omarchy/home RS-485 gateway | `ari-sofar-gateway.service` (Omarchy) | `/home/rene/Projects/ari-sofar-gateway-73dc63c` / `/home/rene/.local/venvs/ari-sofar-gateway-73dc63c/bin/ari-sofar-gateway` | Snapshot `73dc63c134b4ca2d55f0007731affda1a27fb490` | Tarball snapshot + per-revision venv; `config.py` updated to the current autonomous-rule implementation (including mode 4 and `0x1130/4` capability support) | **Unchanged / not restarted** 2026-12-31; last verified 2026-12-30; gateway `73dc63c` snapshot with updated `config.py`; contract `ari-rtu-gateway/1` |
 | Omarchy/home local acquisition owner | `ari-sofar-local-acquisition.service` (Omarchy) | `/home/rene/Projects/ari-sofar-ram-first-local-20261228` / `/home/rene/.local/venvs/ari-sofar-ram-first-local-20261228/bin/python` | Unchanged from prior deployment (`f66170e`-compatible snapshot) | Tarball snapshot + per-revision venv; not changed in the 2026-12-30/2026-12-31 deployments | **Unchanged / not restarted** 2026-12-31; read-only acquisition; last verified 2026-12-30 |
@@ -46,8 +47,8 @@ earlier deployments and verification notes remain in Git history.
 ## Rollback availability
 
 - **Workstation Viewer:** `./update-sofar-monitor.sh --rollback` restores the
-  preserved `20261231T112924Z-75d7d362439b-ba2049e09da6-9cbe91` (`75d7d36`)
-  deployment; pre-update active/release/config/unit copies are in the
+  preserved `20261231T122407Z-11fb23c85acc-72723fdcf3b3-ed58c2` (`11fb23c`)
+  deployment; pre-`11fb23c` copies remain in the
   `20261231T122359Z-pre-11fb23c` baseline bundle.
 - **Omarchy/home EMS controller:** restore the unit from
   `ari-sofar-ems-controller.service.bak-pre-11fb23c` (or the baseline bundle),
@@ -83,10 +84,12 @@ code expose the corresponding autonomous rules. See
 - Toshi has no running Viewer; the Workstation Viewer at `11fb23c` proxies the
   Toshi gateway, snapshot API and controller through separate Labor tunnels.
 - Workstation Viewer is running immutable snapshot
-  `20261231T122407Z-11fb23c85acc-72723fdcf3b3-ed58c2` (`11fb23c`) with the
-  previous `20261231T112924Z-75d7d362439b-ba2049e09da6-9cbe91` (`75d7d36`)
-  deployment preserved for rollback; the older Labor baseline tags and exact
-  rollback procedure are in [labor-operational-baseline-20261231](labor-operational-baseline-20261231.md).
+  `20261231T124701Z-a59db511f9ca-54b3feaa6f08-7aa0d6` (`a59db51`) with the
+  previous `20261231T122407Z-11fb23c85acc-72723fdcf3b3-ed58c2` (`11fb23c`)
+  deployment preserved for rollback. The visual refinement changes only the
+  Control-panel frontend assets (`ems-controller.css`, `ems-controller.js`);
+  the older Labor baseline tags and exact rollback procedure are in
+  [labor-operational-baseline-20261231](labor-operational-baseline-20261231.md).
 - Home now runs the `11fb23c` isolated controller snapshot while preserving
   its outstanding `manual_ownership` restoration obligation
   (`restoration_required=true`, original snapshot digest unchanged) and actual
