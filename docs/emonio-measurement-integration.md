@@ -1,8 +1,9 @@
 # Optional read-only Emonio P3 measurement source (Stage 1)
 
-Status: **implemented and focused-tested on isolated branch
-`feature/emonio-readonly-measurement`; not deployed, not operationally
-verified with a physical Emonio, and not connected to inverter regulation.**
+Status: **implemented and focused-tested (`7ca3488`) and operationally deployed
+for read-only Stage 1 on the Omarchy/ARI EMS controller on 2027-01-01; not
+deployed on Toshi/Labor and not connected to inverter regulation.** See the
+[Stage 1 deployment record](deployment-revisions.md#2027-01-01-omarchy-ems-controller-7ca3488-stage-1-emonio-read-only-measurement-deployment).
 Stage 1 adds only read-only measurement acquisition and exposure. No closed-loop
 power regulation, inverter write, new systemd service, new configuration file,
 database schema or runtime dependency is added. Existing Fixed Passive
@@ -212,8 +213,7 @@ Modbus/TCP server; no physical Emonio, service, production config or database):
   controller/status API/Viewer proxy, disabled behavior and bounded snapshot/
   event/memory resource checks.
 - Directly affected existing focused checks were run for controller/config/
-  Viewer-proxy/compatibility/independence/installation behavior; no production
-  or physical-device test was run.
+  Viewer-proxy/compatibility/independence/installation behavior.
 - **Inherited baseline test issue (not introduced by Stage 1):**
   `tests/test_ems_controller_viewer.py::test_viewer_config_validation_and_frontend_panel_static_contract`
   fails identically on unmodified base revision `b1cb789` because the unchanged
@@ -221,19 +221,36 @@ Modbus/TCP server; no physical Emonio, service, production config or database):
   `emergency: true` asserted by that test. Stage 1 does not modify that
   frontend file; the test was deselected only in the focused Viewer-proxy
   rerun and remains an unrelated follow-up.
+- **Operational Stage 1 deployment (Omarchy/ARI only, 2027-01-01):** deployed
+  and operationally verified with the assigned heat-pump-feeder Emonio P3 on
+  Branch B, firmware `3.0.80-release`, register map `P3-3.0.79-verified`,
+  released from the Workstation Viewer with no competing Modbus session. Live
+  authenticated API returned `ONLINE`/`VALID` fresh cycles with signed
+  per-phase/total P/Q, timestamps and 16 raw words per block; controller
+  remained `active_regulation` Fixed Passive `3/0/100/400` timeout `0/0` with
+  ownership, restoration obligation, authorization/desired/original hashes,
+  `write_count_boot=17`, gateway counters `23/23/0` and owner acquisition
+  healthy/unchanged; only controller PID changed (`3118849→3247163`), gateway
+  and owner PIDs unchanged. Controller steady sample ~41 MB RSS, 3 threads
+  (+1 worker), ~2.4% of one core. See the
+  [deployment record](deployment-revisions.md#2027-01-01-omarchy-ems-controller-7ca3488-stage-1-emonio-read-only-measurement-deployment)
+  for exact revision/backup/verification and rollback.
 
-**Not yet operationally verified; requires separate approval and cutover:**
-real assigned Emonio firmware/register-map behavior, stable network/DNS/clock
-behavior, measured long-duration resource usage on omaMac, absence of competing
-clients, and independent validation of measurement point/CT/phase/sign/scale
-and Emonio/SOFAR timing offsets. Stage 2 read-only validation, Stage 3 shadow
-strategy and Stage 4 supervised closed-loop regulation remain unimplemented and
-unauthorized.
+**Remaining beyond Stage 1 operational verification:** long-duration soak and
+network/DNS/clock observation, independent electrical validation of heat-pump
+feeder phase mapping/CT orientation/P-Q sign/scale and SOFAR timing/boundary
+offsets, Viewer UI integration, eventual Emonio Viewer consumption of this
+owner's snapshot, Toshi/Labor enablement only under separate approval, and
+Stage 2 read-only validation/Stage 3 shadow strategy/Stage 4 supervised
+closed-loop regulation (all unimplemented and unauthorized).
 
-## 8. Operational commissioning and rollback checklist for omaMac (after approval)
+## 8. Operational commissioning and rollback checklist for omaMac
 
-Do not perform this checklist as part of development; it requires explicit
-operator maintenance approval and confirmed single-owner handover.
+This checklist was executed for the Omarchy/ARI Stage 1 deployment on
+2027-01-01 under explicit approval; see the
+[deployment record](deployment-revisions.md#2027-01-01-omarchy-ems-controller-7ca3488-stage-1-emonio-read-only-measurement-deployment).
+For any repeat or further assignment it still requires explicit operator
+maintenance approval and confirmed single-owner handover.
 
 ### Information required to assign the physical Emonio
 
