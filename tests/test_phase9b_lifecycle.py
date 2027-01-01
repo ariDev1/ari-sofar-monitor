@@ -204,6 +204,12 @@ class SimulatedOwnership:
         self.mode = None
         return {"request_status": "success", "ownership": {"released": True}}
 
+    def ownership_events(self, *, limit: int = 1000,
+                         after_sequence: int | None = None,
+                         before_sequence: int | None = None,
+                         newest_first: bool = True) -> dict:
+        return {"events": []}
+
     def pause_for_command(self, owner_id: str, *, ttl_s: float, reason: str,
                           wait_timeout_s: float = 3.0) -> dict:
         if self.holder != owner_id or self.mode != "autonomous_control":

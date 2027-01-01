@@ -13,20 +13,24 @@ gateway, inverter, production configuration/database or service is touched.
 """
 from __future__ import annotations
 
+from pathlib import Path
+
 from ari_sofar.ems_controller.client import ReadOutcome
 from ari_sofar.ems_controller.controller import ShadowController
 from ari_sofar.ems_controller.execution import (
     REQUIRED_LOCAL_BLOCKS, REQUIRED_MASKS, STATE_ACTIVE,
-    STATE_COMMUNICATION_LOST, STATE_FAULT, STATE_RECOVERING,
-    STATE_RECOVERY_REQUIRED, encode_schedule,
+    STATE_COMMUNICATION_LOST, STATE_FAULT, STATE_MANUAL_OWNERSHIP,
+    STATE_RECOVERING, STATE_RECOVERY_REQUIRED, encode_schedule,
 )
 from ari_sofar.ems_controller.snapshot_client import SnapshotReadClient
+from ari_sofar.gateway.ownership import CommandOwnershipClientError
+from ari_sofar.local_acquisition.client import SnapshotClientError
 from test_ems_autonomous_execution import (
-    FakeAutonomousGateway, FakeOwnership,
+    FakeAutonomousGateway, FakeOwnership, _controller,
 )
 from test_ems_controller import FakeClock, ReadOnlyFakeTransport
 from test_ems_phase8_2a import (
-    _gateway_words, _new_controller, _snapshot_config,
+    _OwnedFakeGateway, _gateway_words, _new_controller, _snapshot_config,
 )
 
 INCIDENT_DEGRADED_BLOCKS = frozenset({
@@ -247,6 +251,74 @@ def _incident_controller(tmp_path, name: str, *,
 
 def _original_snapshot_bytes(tmp_path, name: str) -> bytes:
     return (tmp_path / name / "state" / "original-snapshot.json").read_bytes()
+
+
+class _OutageOwnership(FakeOwnership):
+    """Synthetic local ownership API with bounded transport outage support."""
+
+    def __init__(self):
+        super().__init__()
+        self.unavailable = False
+        self.events_unavailable = False
+        self.events_invalid = False
+        self.acquire_attempts = 0
+        self.release_attempts = 0
+        self.events_attempts = 0
+        self._event_sequence = 0
+
+    @staticmethod
+    def _transport_error() -> SnapshotClientError:
+        return SnapshotClientError(
+            "snapshot unavailable: ConnectionRefusedError: synthetic owner "
+            "restart", category="snapshot_unavailable")
+
+    def acquire(self, owner_id: str, *, ttl_s: float, reason: str) -> dict:
+        self.acquire_attempts += 1
+        if self.unavailable:
+            raise self._transport_error()
+        return super().acquire(owner_id, ttl_s=ttl_s, reason=reason)
+
+    def release(self, owner_id: str) -> dict:
+        self.release_attempts += 1
+        if self.unavailable:
+            raise self._transport_error()
+        return super().release(owner_id)
+
+    def add_event(self, timestamp: str, event: str, details: dict) -> None:
+        self._event_sequence += 1
+        self.ownership_event_rows.append({
+            "sequence": self._event_sequence,
+            "timestamp": timestamp,
+            "event": event,
+            "details": dict(details),
+        })
+
+    def ownership_events(self, *, limit: int = 1000,
+                         after_sequence: int | None = None,
+                         before_sequence: int | None = None,
+                         newest_first: bool = True) -> dict:
+        self.events_attempts += 1
+        if self.events_unavailable:
+            raise self._transport_error()
+        if self.events_invalid:
+            raise SnapshotClientError(
+                "events response missing events",
+                category="snapshot_invalid_response")
+        return super().ownership_events(
+            limit=limit, after_sequence=after_sequence,
+            before_sequence=before_sequence, newest_first=newest_first)
+
+
+def _outage_controller(tmp_path, name: str, *, gateway=None):
+    ownership = _OutageOwnership()
+    controller, gateway, ownership, clock = _controller(
+        tmp_path / name, gateway=gateway, ownership=ownership)
+    started = controller.start_ems()
+    assert started["request_status"] == "success", started
+    clock.advance(1.0)
+    baseline = controller.execution.supervise()
+    assert baseline["state"] == STATE_ACTIVE, baseline
+    return controller, gateway, ownership, clock
 
 
 def test_transient_gateway_restart_blip_retry_keeps_active_without_writes(
@@ -1401,3 +1473,448 @@ def test_restart_recovery_transient_evidence_degrades_then_auto_recovers_no_writ
             controller.close()
         except Exception:
             pass
+
+
+def test_short_owner_api_outage_uses_bounded_degradation_and_recovers_no_write(
+        tmp_path):
+    name = "owner-api-outage"
+    controller, gateway, ownership, clock = _outage_controller(tmp_path, name)
+    original_path = tmp_path / name / "state" / "original-snapshot.json"
+    original_bytes = original_path.read_bytes()
+    try:
+        writes_before = len(gateway.write_attempts)
+        write_count_before = controller.execution_status()["write_count_boot"]
+        owner_before = ownership.holder
+        assert owner_before is not None
+
+        ownership.unavailable = True
+        clock.advance(1.0)
+        degraded = controller.execution.supervise()
+        assert degraded["state"] == STATE_COMMUNICATION_LOST
+        assert degraded["reason"] == "ownership_renewal_unavailable"
+        assert degraded["active_regulation"] is False
+        assert degraded["regulation_confirmed"] is False
+        assert degraded["ownership"]["held"] is True
+        assert ownership.holder == owner_before
+        assert "snapshot_unavailable" in degraded["last_preflight_blockers"]
+        assert degraded["optional_operation_readiness"]["ready"] is False
+        assert len(gateway.write_attempts) == writes_before
+        assert original_path.read_bytes() == original_bytes
+        events = [event["event"] for event in controller.events(
+            limit=200)["events"]]
+        assert "autonomous_communication_lost" in events
+        assert "autonomous_ownership_renewal_failed" not in events
+
+        # A second consecutive outage tick reaches the communication-recovery
+        # ownership renewal path and must remain bounded, not latch FAULT.
+        clock.advance(1.0)
+        still = controller.execution.supervise()
+        assert still["state"] == STATE_COMMUNICATION_LOST
+        assert still["reason"] == "ownership_renewal_unavailable"
+        assert still["active_regulation"] is False
+        assert still["ownership"]["held"] is True
+        assert "snapshot_unavailable" in still["last_preflight_blockers"]
+        assert len(gateway.write_attempts) == writes_before
+        assert original_path.read_bytes() == original_bytes
+
+        ownership.unavailable = False
+        clock.advance(1.0)
+        recovered = controller.execution.supervise()
+        assert recovered["state"] == STATE_ACTIVE
+        assert recovered["reason"] == "communication_recovered_verified_unchanged"
+        assert recovered["active_regulation"] is True
+        assert recovered["regulation_confirmed"] is True
+        assert recovered["last_preflight_blockers"] == []
+        assert recovered["ownership"]["held"] is True
+        assert ownership.holder == recovered["ownership"]["owner_id"]
+        assert recovered["write_count_boot"] == write_count_before
+        assert len(gateway.write_attempts) == writes_before
+        assert original_path.read_bytes() == original_bytes
+        assert recovered["restoration_required"] is True
+        assert recovered["restoration_verified"] is False
+        events = [event["event"] for event in controller.events(
+            limit=200)["events"]]
+        assert "autonomous_communication_recovered" in events
+        assert recovered["supervision"]["last_ownership_renewal_at"]
+    finally:
+        controller.close()
+
+
+def test_owner_restart_transient_history_and_lease_failures_stay_bounded(
+        tmp_path):
+    name = "owner-restart-history"
+    controller, gateway, ownership, clock = _outage_controller(tmp_path, name)
+    original_path = tmp_path / name / "state" / "original-snapshot.json"
+    original_bytes = original_path.read_bytes()
+    try:
+        writes_before = len(gateway.write_attempts)
+        ownership.unavailable = True
+        ownership.events_unavailable = True
+        clock.advance(1.0)
+        first = controller.execution.supervise()
+        assert first["state"] == STATE_COMMUNICATION_LOST
+        assert first["reason"] == "ownership_renewal_unavailable"
+        assert len(gateway.write_attempts) == writes_before
+
+        # During the restart the owner event-history API is also temporarily
+        # unavailable; history uncertainty remains blocked but recoverable.
+        clock.advance(1.0)
+        second = controller.execution.supervise()
+        assert second["state"] == STATE_COMMUNICATION_LOST
+        assert second["reason"] == "ownership_history_unavailable"
+        assert second["active_regulation"] is False
+        assert second["regulation_confirmed"] is False
+        assert second["ownership"]["held"] is True
+        assert "snapshot_unavailable" in second["last_preflight_blockers"]
+        assert len(gateway.write_attempts) == writes_before
+        assert original_path.read_bytes() == original_bytes
+
+        ownership.unavailable = False
+        ownership.events_unavailable = False
+        clock.advance(1.0)
+        recovered = controller.execution.supervise()
+        assert recovered["state"] == STATE_ACTIVE
+        assert recovered["active_regulation"] is True
+        assert recovered["regulation_confirmed"] is True
+        assert len(gateway.write_attempts) == writes_before
+        assert original_path.read_bytes() == original_bytes
+        assert ownership.events_attempts >= 2
+    finally:
+        controller.close()
+
+
+def test_prolonged_owner_outage_exhausts_limit_latches_terminal_fault(
+        tmp_path):
+    name = "owner-outage-limit"
+    controller, gateway, ownership, clock = _outage_controller(tmp_path, name)
+    original_path = tmp_path / name / "state" / "original-snapshot.json"
+    original_bytes = original_path.read_bytes()
+    try:
+        writes_before = len(gateway.write_attempts)
+        write_count_before = controller.execution_status()["write_count_boot"]
+        limit = controller.config.execution.communication_loss_limit
+        assert limit == 3
+        ownership.unavailable = True
+        status = None
+        for index in range(limit):
+            clock.advance(1.0)
+            status = controller.execution.supervise()
+            if index < limit - 1:
+                assert status["state"] == STATE_COMMUNICATION_LOST
+                assert status["active_regulation"] is False
+            else:
+                assert status["state"] == STATE_FAULT
+                assert status["reason"] == "communication_lost_limit_exceeded"
+        assert status is not None
+        assert status["active_regulation"] is False
+        assert status["regulation_confirmed"] is False
+        assert ownership.acquire_attempts >= limit
+        assert ownership.release_attempts >= 1
+        assert status["write_count_boot"] == write_count_before
+        assert status["restoration_required"] is True
+        assert status["restoration_verified"] is False
+        assert status["unresolved_write"] is None
+        assert len(gateway.write_attempts) == writes_before
+        assert original_path.read_bytes() == original_bytes
+        events = [event["event"] for event in controller.events(
+            limit=200)["events"]]
+        assert "autonomous_degradation_limit_exceeded" in events
+
+        # Terminal fault does not auto-recover when the owner returns.
+        ownership.unavailable = False
+        clock.advance(1.0)
+        still = controller.execution.supervise()
+        assert still["state"] == STATE_FAULT
+        assert still["active_regulation"] is False
+        assert len(gateway.write_attempts) == writes_before
+        assert original_path.read_bytes() == original_bytes
+    finally:
+        controller.close()
+
+
+def test_manual_takeover_history_during_outage_blocks_automatic_recovery(
+        tmp_path):
+    name = "manual-history"
+    controller, gateway, ownership, clock = _outage_controller(tmp_path, name)
+    original_path = tmp_path / name / "state" / "original-snapshot.json"
+    original_bytes = original_path.read_bytes()
+    try:
+        writes_before = len(gateway.write_attempts)
+        ownership.unavailable = True
+        clock.advance(1.0)
+        assert controller.execution.supervise()["state"] == \
+            STATE_COMMUNICATION_LOST
+
+        clock.advance(1.0)
+        timestamp = clock.wall().isoformat()
+        ownership.add_event(timestamp, "ownership_acquired_for_control", {
+            "mode": "manual_control",
+            "owner_id": "viewer-manual-control:synthetic-session",
+            "reason": "manual takeover during outage",
+        })
+        ownership.add_event(timestamp, "ownership_released_for_control", {
+            "mode": "manual_control",
+            "owner_id": "viewer-manual-control:synthetic-session",
+        })
+        ownership.unavailable = False
+        clock.advance(1.0)
+        yielded = controller.execution.supervise()
+        assert yielded["state"] == STATE_MANUAL_OWNERSHIP
+        assert yielded["reason"] == (
+            "ownership_conflict_or_manual_takeover_during_communication_loss")
+        assert yielded["active_regulation"] is False
+        assert yielded["regulation_confirmed"] is False
+        assert yielded["ownership"]["held"] is False
+        assert "ownership_conflict_history" in \
+            yielded["last_preflight_blockers"]
+        assert len(gateway.write_attempts) == writes_before
+        assert original_path.read_bytes() == original_bytes
+        assert yielded["restoration_required"] is True
+        events = [event["event"] for event in controller.events(
+            limit=200)["events"]]
+        assert "autonomous_yielded_to_manual_ownership" in events
+        assert "autonomous_communication_recovered" not in events
+    finally:
+        controller.close()
+
+    # Malformed/indeterminate ownership history fails closed blocked.
+    name2 = "manual-history-uncertain"
+    controller2, gateway2, ownership2, clock2 = _outage_controller(
+        tmp_path, name2)
+    original_path2 = tmp_path / name2 / "state" / "original-snapshot.json"
+    original_bytes2 = original_path2.read_bytes()
+    try:
+        writes_before2 = len(gateway2.write_attempts)
+        ownership2.unavailable = True
+        clock2.advance(1.0)
+        assert controller2.execution.supervise()["state"] == \
+            STATE_COMMUNICATION_LOST
+        ownership2.unavailable = False
+        ownership2.events_invalid = True
+        clock2.advance(1.0)
+        blocked = controller2.execution.supervise()
+        assert blocked["state"] == STATE_FAULT
+        assert blocked["reason"] == (
+            "communication_recovery_ownership_history_uncertain")
+        assert blocked["active_regulation"] is False
+        assert blocked["ownership"]["held"] is False
+        assert "snapshot_invalid_response" in \
+            blocked["last_preflight_blockers"]
+        assert len(gateway2.write_attempts) == writes_before2
+        assert original_path2.read_bytes() == original_bytes2
+        assert blocked["restoration_required"] is True
+    finally:
+        controller2.close()
+
+
+def test_lease_loss_during_outage_requires_verified_ownership_before_active(
+        tmp_path):
+    name = "local-lease-loss"
+    controller, gateway, ownership, clock = _outage_controller(tmp_path, name)
+    original_path = tmp_path / name / "state" / "original-snapshot.json"
+    original_bytes = original_path.read_bytes()
+    try:
+        writes_before = len(gateway.write_attempts)
+        ownership.unavailable = True
+        clock.advance(1.0)
+        assert controller.execution.supervise()["state"] == \
+            STATE_COMMUNICATION_LOST
+        ownership.holder = None
+        ownership.mode = None
+        ownership.unavailable = False
+        clock.advance(31.0)
+        recovered = controller.execution.supervise()
+        assert recovered["state"] == STATE_ACTIVE
+        assert recovered["active_regulation"] is True
+        assert recovered["regulation_confirmed"] is True
+        assert recovered["ownership"]["held"] is True
+        assert ownership.holder == recovered["ownership"]["owner_id"]
+        assert recovered["supervision"]["last_ownership_renewal_at"]
+        assert len(gateway.write_attempts) == writes_before
+        assert original_path.read_bytes() == original_bytes
+    finally:
+        controller.close()
+
+    # Gateway command lease loss is authority loss, never auto-ACTIVE.
+    gateway2 = _OwnedFakeGateway()
+    ownership2 = _OutageOwnership()
+    controller2, gateway2, ownership2, clock2 = _controller(
+        tmp_path / "gateway-lease-loss", gateway=gateway2,
+        ownership=ownership2)
+    original_path2 = tmp_path / "gateway-lease-loss" / "state" / \
+        "original-snapshot.json"
+    try:
+        assert controller2.start_ems()["request_status"] == "success"
+        original_bytes2 = original_path2.read_bytes()
+        clock2.advance(1.0)
+        assert controller2.execution.supervise()["state"] == STATE_ACTIVE
+        writes_before2 = len(gateway2.write_attempts)
+        ownership2.unavailable = True
+        clock2.advance(1.0)
+        assert controller2.execution.supervise()["state"] == \
+            STATE_COMMUNICATION_LOST
+        ownership2.unavailable = False
+        gateway2.gateway_renew_returns_missing = True
+        clock2.advance(1.0)
+        failed = controller2.execution.supervise()
+        assert failed["state"] == STATE_FAULT
+        assert failed["reason"] == "gateway_command_ownership_missing"
+        assert failed["active_regulation"] is False
+        assert failed["ownership"]["held"] is False
+        assert "gateway_command_ownership_missing" in \
+            failed["last_preflight_blockers"]
+        assert len(gateway2.write_attempts) == writes_before2
+        assert original_path2.read_bytes() == original_bytes2
+        assert failed["restoration_required"] is True
+    finally:
+        controller2.close()
+
+
+def test_gateway_ownership_transient_transport_outage_degrades_bounded(
+        tmp_path):
+    class _OutageGateway(_OwnedFakeGateway):
+        def __init__(self):
+            super().__init__()
+            self.renew_outage = False
+
+        def renew_command_ownership(self, owner_id: str, *, ttl_s: float,
+                                    reason: str | None = None) -> dict:
+            if self.renew_outage:
+                raise CommandOwnershipClientError(
+                    "Command ownership network timeout: synthetic",
+                    category="network_timeout", outcome_unknown=True)
+            return super().renew_command_ownership(
+                owner_id, ttl_s=ttl_s, reason=reason)
+
+    name = "gateway-transport-outage"
+    gateway = _OutageGateway()
+    controller, gateway, ownership, clock = _outage_controller(
+        tmp_path, name, gateway=gateway)
+    original_path = tmp_path / name / "state" / "original-snapshot.json"
+    original_bytes = original_path.read_bytes()
+    try:
+        writes_before = len(gateway.write_attempts)
+        gateway.renew_outage = True
+        clock.advance(1.0)
+        degraded = controller.execution.supervise()
+        assert degraded["state"] == STATE_COMMUNICATION_LOST
+        assert degraded["reason"] == "ownership_renewal_unavailable"
+        assert degraded["active_regulation"] is False
+        assert "network_timeout" in degraded["last_preflight_blockers"]
+        assert len(gateway.write_attempts) == writes_before
+
+        clock.advance(1.0)
+        still = controller.execution.supervise()
+        assert still["state"] == STATE_COMMUNICATION_LOST
+        assert still["reason"] == "ownership_renewal_unavailable"
+        assert still["active_regulation"] is False
+        assert len(gateway.write_attempts) == writes_before
+
+        gateway.renew_outage = False
+        clock.advance(1.0)
+        recovered = controller.execution.supervise()
+        assert recovered["state"] == STATE_ACTIVE
+        assert recovered["active_regulation"] is True
+        assert recovered["regulation_confirmed"] is True
+        assert len(gateway.write_attempts) == writes_before
+        assert original_path.read_bytes() == original_bytes
+        assert recovered["restoration_required"] is True
+    finally:
+        controller.close()
+
+
+def test_external_configuration_change_during_outage_yields_without_overwrite(
+        tmp_path):
+    name = "config-change-during-outage"
+    controller, gateway, ownership, clock = _outage_controller(tmp_path, name)
+    original_path = tmp_path / name / "state" / "original-snapshot.json"
+    original_bytes = original_path.read_bytes()
+    try:
+        writes_before = len(gateway.write_attempts)
+        ownership.unavailable = True
+        clock.advance(1.0)
+        assert controller.execution.supervise()["state"] == \
+            STATE_COMMUNICATION_LOST
+        gateway.set_schedule(-10, 90, 350)
+        ownership.unavailable = False
+        clock.advance(1.0)
+        yielded = controller.execution.supervise()
+        assert yielded["state"] == STATE_MANUAL_OWNERSHIP
+        assert yielded["reason"] == "external_operator_change_detected"
+        assert yielded["active_regulation"] is False
+        assert yielded["ownership"]["held"] is False
+        assert ownership.holder is None
+        assert gateway.schedule() == {
+            "gdes_w": -10, "blo_w": 90, "bup_w": 350}
+        assert len(gateway.write_attempts) == writes_before
+        assert original_path.read_bytes() == original_bytes
+        assert yielded["restoration_required"] is True
+        events = [event["event"] for event in controller.events(
+            limit=200)["events"]]
+        assert "external_operator_change_detected" in events
+        assert "autonomous_communication_recovered" not in events
+    finally:
+        controller.close()
+
+
+def test_invalid_authorization_during_owner_outage_blocks_recovery_no_write(
+        tmp_path):
+    name = "authorization-change-during-outage"
+    controller, gateway, ownership, clock = _outage_controller(tmp_path, name)
+    original_path = tmp_path / name / "state" / "original-snapshot.json"
+    original_bytes = original_path.read_bytes()
+    try:
+        writes_before = len(gateway.write_attempts)
+        ownership.unavailable = True
+        clock.advance(1.0)
+        assert controller.execution.supervise()["state"] == \
+            STATE_COMMUNICATION_LOST
+        auth_path = Path(controller.config.execution.authorization_file)
+        auth_path.chmod(0o644)
+        ownership.unavailable = False
+        clock.advance(1.0)
+        bounded = controller.execution.supervise()
+        assert bounded["state"] == STATE_FAULT
+        assert bounded["reason"] == "authorization_invalid"
+        assert bounded["active_regulation"] is False
+        assert bounded["regulation_confirmed"] is False
+        assert bounded["ownership"]["held"] is False
+        assert ownership.holder is None
+        assert len(gateway.write_attempts) == writes_before
+        assert original_path.read_bytes() == original_bytes
+        assert bounded["restoration_required"] is True
+        assert bounded["restoration_verified"] is False
+    finally:
+        controller.close()
+
+
+def test_confirmed_protection_fault_during_outage_recovery_is_terminal(
+        tmp_path):
+    name = "protection-fault-during-outage"
+    controller, gateway, ownership, clock = _outage_controller(tmp_path, name)
+    original_path = tmp_path / name / "state" / "original-snapshot.json"
+    original_bytes = original_path.read_bytes()
+    try:
+        writes_before = len(gateway.write_attempts)
+        ownership.unavailable = True
+        clock.advance(1.0)
+        assert controller.execution.supervise()["state"] == \
+            STATE_COMMUNICATION_LOST
+        gateway.blocks[0x900E] = [70, 4000, 0, 70, 70, 99, 1, 0]
+        ownership.unavailable = False
+        clock.advance(1.0)
+        faulted = controller.execution.supervise()
+        assert faulted["state"] == STATE_FAULT
+        assert faulted["reason"] == "communication_recovery_preflight_blocked"
+        assert faulted["active_regulation"] is False
+        assert faulted["regulation_confirmed"] is False
+        assert faulted["ownership"]["held"] is False
+        assert ownership.holder is None
+        assert "bms_protection_active" in \
+            faulted["last_preflight_blockers"]
+        assert len(gateway.write_attempts) == writes_before
+        assert original_path.read_bytes() == original_bytes
+        assert faulted["restoration_required"] is True
+        assert faulted["restoration_verified"] is False
+    finally:
+        controller.close()

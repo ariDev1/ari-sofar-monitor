@@ -140,6 +140,23 @@ class FakeOwnership:
         self.mode: str | None = None
         self.history: list[tuple] = []
         self.fail_release = False
+        self.ownership_event_rows: list[dict] = []
+
+    def ownership_events(self, *, limit: int = 1000,
+                         after_sequence: int | None = None,
+                         before_sequence: int | None = None,
+                         newest_first: bool = True) -> dict:
+        rows = [dict(row) for row in self.ownership_event_rows]
+        if after_sequence is not None:
+            rows = [row for row in rows
+                    if int(row.get("sequence", 0)) > after_sequence]
+        if before_sequence is not None:
+            rows = [row for row in rows
+                    if int(row.get("sequence", 0)) < before_sequence]
+        if newest_first:
+            rows.reverse()
+            return {"events": rows[:max(1, int(limit))]}
+        return {"events": rows[-max(1, int(limit)):]}
 
     def acquire(self, owner_id: str, *, ttl_s: float, reason: str) -> dict:
         if self.holder is not None and (

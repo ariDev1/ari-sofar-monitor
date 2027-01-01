@@ -632,3 +632,77 @@ Documentation-only change. Relevant check: `scripts/test.sh docs`
 (`git diff --check` plus relative-link verification); no pytest, browser,
 regression suite, physical command, service change, production database access
 or deployment.
+
+## 19. Bounded recovery from temporary ownership-API transport outages
+
+Status: **implemented and focused-tested on `feature/history-plot-worker`;
+not deployed to production controllers** (production controllers remain on
+`058fa80`). No production service restart, configuration change, inverter
+command or ownership mutation is part of this correction.
+
+### Root cause
+
+During a brief local-acquisition owner restart/outage, the owner snapshot and
+ownership API can refuse connections or time out while its state and the
+inverter remain safe. The controller's active supervision renewal failure set
+`communication_lost` with `ownership_renewal_failed`, and the next
+communication-recovery cycle's `_renew_communication_recovery_ownership()`
+caught every non-conflict transport exception and immediately latched terminal
+`fault`/`communication_recovery_ownership_renewal_failed`, calling ownership
+release on the first transport failure. That bypassed the existing bounded
+degradation path (`communication_loss_limit`) even though no ownership conflict,
+authorization failure or inverter safety fault had occurred.
+
+### Corrected behavior
+
+* Ownership/lease API failures are classified explicitly. Temporary transport
+  unavailability (`snapshot_unavailable`, `network_timeout`,
+  `transport_error`, connection/timeout categories) enters/continues the
+  existing bounded degradation path (`_enter_or_continue_degradation`) using
+  the configured `communication_loss_limit`; writes stay suspended and
+  ownership/restoration obligations/write counters are preserved until
+  recovery or the bounded limit latches terminal
+  `communication_lost_limit_exceeded` (or the recovery-state equivalent).
+  Genuine ownership conflicts/manual takeovers yield to `manual_ownership`;
+  authorization/configuration errors, malformed responses and confirmed
+  safety/configuration preflight faults remain terminal and released.
+* No recovery write or automatic physical command retry is performed. Automatic
+  return to `active_regulation` still requires valid authorization, a valid
+  original restoration snapshot obligation/digest, one fresh coherent snapshot
+  generation with clean preflight, unchanged inverter settings/profile,
+  verified local and gateway command ownership leases, and immediate
+  validation before reporting active.
+* Communication recovery verifies the local owner's retained control-ownership
+  event history since the degradation started (`communication_degraded_since`)
+  before renewing leases or reading. Any manual/conflicting control ownership
+  acquisition/release or yield event during the outage yields to
+  `manual_ownership` (`ownership_conflict_history`) and never auto-activates.
+  Transient history API transport failure stays in bounded
+  `communication_lost` (`ownership_history_unavailable`); malformed,
+  truncated, pagination-exhausted or otherwise unverifiable history remains
+  blocked as terminal
+  `communication_recovery_ownership_history_uncertain`. Supervised
+  commissioning continues to fail closed without automatic reactivation.
+* The same transport/conflict/safety classification is applied to active
+  supervision lease renewal and controller-restart recovery ownership handover;
+  malformed history or uncertain authority is never treated as permission to
+  activate.
+
+### Focused synthetic regressions
+
+`tests/test_ems_transient_resilience.py` covers short owner API outages,
+owner-restart combined history/lease transport failures, prolonged outage
+limit exhaustion, lease loss (local expiry and gateway command-lease loss),
+manual takeover history (including released takeovers), uncertain/invalid
+history, external configuration changes during outage, invalid authorization
+during outage, gateway ownership transport timeout, and confirmed BMS
+protection faults during recovery. Results: all 32 tests in
+`tests/test_ems_transient_resilience.py` pass; targeted existing checks pass
+(`tests/test_ems_phase8_2a.py` communication-recovery/persistence selection: 4
+passed; `tests/test_ems_autonomous_execution.py` autonomous
+supervision/manual-handover selection: 3 passed;
+`tests/test_gateway_command_ownership.py` crash/ownership-conflict: 1 passed;
+`tests/test_phase9b_lifecycle.py` manual-return reconnection: 1 passed);
+changed Python files compile and `git diff --check` passes. All fixtures are
+in-memory/temporary synthetic state; no serial port, gateway, inverter or
+production state is accessed.

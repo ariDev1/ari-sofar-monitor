@@ -242,6 +242,26 @@ _TRANSIENT_EVIDENCE_BLOCKERS = frozenset({
     "operating_state_missing",
     "required_configuration_evidence_missing",
 })
+# Ownership API/lease transport failures are temporary communication loss,
+# never immediate ownership conflicts, authorization failures or safety faults.
+_OWNERSHIP_TRANSIENT_TRANSPORT_CATEGORIES = frozenset({
+    "snapshot_unavailable",
+    "snapshot_stale",
+    "network_timeout",
+    "transport_error",
+    "connection_error",
+    "connection_lost",
+    "timeout",
+    "gateway_unavailable",
+    "gateway_timeout",
+    "gateway_busy",
+})
+_OWNERSHIP_CONTROL_HISTORY_EVENTS = frozenset({
+    "ownership_acquired_for_control",
+    "ownership_released_for_control",
+})
+_OWNERSHIP_HISTORY_PAGE_LIMIT = 1000
+_OWNERSHIP_HISTORY_MAX_PAGES = 10
 WRITE_ENDPOINT = "/v1/command/" + "write"
 WRITE_PROTOCOL = "ari-rtu-gateway/1"
 MAX_RESPONSE_BYTES = 262144
@@ -1715,6 +1735,14 @@ class LocalOwnershipAdapter:
     def ownership_status(self) -> dict[str, Any]:
         return self._client.ownership()
 
+    def ownership_events(self, *, limit: int = 1000,
+                         before_sequence: int | None = None,
+                         newest_first: bool = True) -> dict[str, Any]:
+        """Read owner control-ownership history without any device I/O."""
+        return self._client.fetch_events(
+            limit=limit, before_sequence=before_sequence,
+            newest_first=newest_first)
+
     def close(self) -> None:
         close = getattr(self._client, "close", None)
         if callable(close):
@@ -1842,6 +1870,8 @@ class AutonomousExecutionManager:
             self._state.get("last_ownership_renewal_at")
         self._last_communication_failure_at: str | None = \
             self._state.get("last_communication_failure_at")
+        self._communication_degraded_since: str | None = \
+            self._state.get("communication_degraded_since")
         self._last_successful_supervision_mono: float | None = None
         self._last_execution_verified_mono: float | None = None
         self._last_ownership_renewal_mono: float | None = None
@@ -2200,6 +2230,7 @@ class AutonomousExecutionManager:
             "last_execution_verified_at": None,
             "last_ownership_renewal_at": None,
             "last_communication_failure_at": None,
+            "communication_degraded_since": None,
             "last_preflight_blockers": [],
             "write_count_boot": 0,
             "write_history": [],
@@ -2361,6 +2392,8 @@ class AutonomousExecutionManager:
             self._last_ownership_renewal_at
         self._state["last_communication_failure_at"] = \
             self._last_communication_failure_at
+        self._state["communication_degraded_since"] = \
+            self._communication_degraded_since
         if self._original is not None:
             self._state["original_snapshot_digest"] = \
                 self._original.get("capture_sha256")
@@ -2426,6 +2459,8 @@ class AutonomousExecutionManager:
     def _mark_supervision_success(self, *, execution_verified: bool = True
                                   ) -> None:
         self._comm_failures = 0
+        self._communication_degraded_since = None
+        self._state["communication_degraded_since"] = None
         now_iso = _utc_iso(self.wall_clock)
         now_mono = self.clock()
         self._last_successful_supervision_at = now_iso
@@ -2453,6 +2488,9 @@ class AutonomousExecutionManager:
         self._last_communication_failure_at = now_iso
         self._last_communication_failure_mono = self.clock()
         self._state["last_communication_failure_at"] = now_iso
+        if not self._communication_degraded_since:
+            self._communication_degraded_since = now_iso
+            self._state["communication_degraded_since"] = now_iso
 
     def _restoration_obligation_present(self) -> bool:
         """True when any independent restoration obligation remains active."""
@@ -10254,7 +10292,10 @@ class AutonomousExecutionManager:
                 "recovery_communication_lost"))
         if emit_event and entering:
             communication_reason = reason in (
-                "communication_lost", "recovery_communication_lost")
+                "communication_lost", "recovery_communication_lost",
+                "ownership_renewal_unavailable",
+                "recovery_ownership_renewal_unavailable",
+                "ownership_history_unavailable")
             event = ("autonomous_communication_lost"
                      if communication_reason else
                      "autonomous_evidence_degraded")
@@ -10383,11 +10424,8 @@ class AutonomousExecutionManager:
             try:
                 self._ownership_renew("autonomous supervision lease renewal")
             except Exception as exc:
-                category = getattr(exc, "category", None) or "ownership_conflict"
-                if isinstance(exc, SnapshotClientError) and \
-                        exc.category == "ownership_conflict" or \
-                        "conflict" in category.lower() or \
-                        "held by" in str(exc).lower():
+                category = self._ownership_error_category(exc)
+                if self._is_ownership_conflict(exc, category):
                     self._state["state"] = STATE_MANUAL_OWNERSHIP
                     self._state["reason"] = "ownership_conflict_or_manual_takeover"
                     self._state["ownership_held"] = False
@@ -10408,10 +10446,23 @@ class AutonomousExecutionManager:
                         "physical_transmission": False,
                     })
                     return self.status()
-                self._state["state"] = STATE_COMMUNICATION_LOST
+                if self._is_transient_ownership_failure(exc, category):
+                    return self._enter_or_continue_degradation(
+                        reason="ownership_renewal_unavailable",
+                        blockers=[category],
+                        degraded_state=STATE_COMMUNICATION_LOST,
+                        exhausted_reason="communication_lost_limit_exceeded")
+                self._state["state"] = STATE_FAULT
                 self._state["reason"] = "ownership_renewal_failed"
                 self._state["last_preflight_blockers"] = [category]
+                self._ownership_release("ownership_renewal_failed",
+                                        best_effort=True)
                 self._persist()
+                self._emit("autonomous_ownership_renewal_failed", "error", {
+                    "category": category, "message": str(exc),
+                    "state": STATE_FAULT, "physical_transmission": False,
+                    "no_automatic_retry": True,
+                })
                 return self.status()
             # Continuous supervision uses the validated local-acquisition
             # snapshot instead of sixteen sequential blocking on-demand reads.
@@ -10573,9 +10624,14 @@ class AutonomousExecutionManager:
                     self._ownership_renew(
                         "controller_restart_recovery_renewal")
             except Exception as exc:
-                category = getattr(exc, "category", None) or "ownership_conflict"
-                if isinstance(exc, SnapshotClientError):
-                    category = exc.category
+                category = self._ownership_error_category(exc)
+                if self._is_transient_ownership_failure(exc, category):
+                    return self._enter_or_continue_degradation(
+                        reason="recovery_ownership_renewal_unavailable",
+                        blockers=[category],
+                        degraded_state=STATE_RECOVERING,
+                        exhausted_reason=(
+                            "recovery_communication_limit_exceeded"))
                 self._state["state"] = STATE_FAULT
                 self._state["reason"] = "recovery_ownership_handover_failed"
                 self._state["last_preflight_blockers"] = [category]
@@ -10713,6 +10769,19 @@ class AutonomousExecutionManager:
         return self.status()
 
     @staticmethod
+    def _ownership_error_category(exc: BaseException) -> str:
+        category = getattr(exc, "category", None)
+        if isinstance(exc, (SnapshotClientError,
+                            CommandOwnershipClientError)):
+            category = exc.category
+        if category:
+            return str(category)
+        if isinstance(exc, (TimeoutError, ConnectionError, OSError,
+                            http.client.HTTPException, socket.timeout)):
+            return "transport_error"
+        return "ownership_renewal_error"
+
+    @staticmethod
     def _is_ownership_conflict(exc: BaseException, category: str) -> bool:
         return bool(
             category == "ownership_conflict" or
@@ -10720,6 +10789,206 @@ class AutonomousExecutionManager:
             "held by" in str(exc).lower() or
             (isinstance(exc, SnapshotClientError) and
              exc.category == "ownership_conflict"))
+
+    @classmethod
+    def _is_transient_ownership_failure(
+            cls, exc: BaseException, category: str) -> bool:
+        if cls._is_ownership_conflict(exc, category):
+            return False
+        if category in _OWNERSHIP_TRANSIENT_TRANSPORT_CATEGORIES:
+            return True
+        return bool(
+            category in ("transport_error", "ownership_renewal_error") and
+            isinstance(exc, (TimeoutError, ConnectionError, OSError,
+                             http.client.HTTPException, socket.timeout)))
+
+    @staticmethod
+    def _ownership_history_event_verdict(
+            event: str, details: Mapping[str, Any],
+            owner_id: str | None) -> str:
+        """Classify one retained owner event as clear, takeover or uncertain."""
+        if event in _OWNERSHIP_CONTROL_HISTORY_EVENTS:
+            mode = details.get("mode")
+            event_owner = details.get("owner_id")
+            if not isinstance(mode, str) or not isinstance(event_owner, str) \
+                    or not mode or not event_owner:
+                return "uncertain"
+            if event_owner == owner_id and mode == AUTONOMOUS_OWNERSHIP_MODE:
+                return "clear"
+            return "takeover"
+        if event == "ownership_yielded":
+            lease = details.get("lease")
+            if not isinstance(lease, Mapping):
+                return "uncertain"
+            mode = lease.get("mode")
+            event_owner = lease.get("owner_id")
+            if not isinstance(mode, str) or not isinstance(event_owner, str) \
+                    or not mode or not event_owner:
+                return "uncertain"
+            if event_owner == owner_id and mode == AUTONOMOUS_OWNERSHIP_MODE:
+                return "clear"
+            return "takeover"
+        return "clear"
+
+    def _inspect_ownership_history_since(
+            self, started_at: str | None,
+            owner_id: str | None) -> tuple[str, dict[str, Any]]:
+        """Verify retained owner history contains no takeover since outage.
+
+        Returns ``clear`` only when every retained event in the outage window
+        was inspected and no conflicting/manual control ownership occurred (or
+        the retained history is empty); ``takeover`` for conflicting control
+        ownership; otherwise ``uncertain``.  API/transport exceptions propagate
+        to the caller for bounded degradation vs terminal classification.
+        """
+        start = _parse_iso(started_at)
+        if start is None:
+            return "uncertain", {
+                "category": "ownership_history_start_unknown",
+                "started_at": started_at,
+            }
+        method = getattr(self._ownership, "ownership_events", None)
+        if not callable(method):
+            return "uncertain", {
+                "category": "ownership_history_unavailable"}
+        before_sequence: int | None = None
+        inspected = 0
+        for _page in range(_OWNERSHIP_HISTORY_MAX_PAGES):
+            envelope = method(
+                limit=_OWNERSHIP_HISTORY_PAGE_LIMIT,
+                before_sequence=before_sequence, newest_first=True)
+            if not isinstance(envelope, Mapping) or \
+                    not isinstance(envelope.get("events"), list):
+                return "uncertain", {
+                    "category": "ownership_history_invalid_response"}
+            rows = envelope["events"]
+            if not rows:
+                return "clear", {
+                    "events_inspected": inspected,
+                    "retained_window_verified": True,
+                }
+            for row in rows:
+                if not isinstance(row, Mapping):
+                    return "uncertain", {
+                        "category": "ownership_history_invalid_response"}
+                row_ts = _parse_iso(row.get("timestamp"))
+                if row_ts is None:
+                    return "uncertain", {
+                        "category": "ownership_history_timestamp_invalid",
+                        "sequence": row.get("sequence"),
+                    }
+                if row_ts < start:
+                    return "clear", {
+                        "events_inspected": inspected,
+                        "retained_window_verified": True,
+                    }
+                inspected += 1
+                event = str(row.get("event") or "")
+                details = row.get("details")
+                details = details if isinstance(details, Mapping) else {}
+                verdict = self._ownership_history_event_verdict(
+                    event, details, owner_id)
+                if verdict == "takeover":
+                    lease = details.get("lease")
+                    event_owner = details.get("owner_id")
+                    if event_owner is None and isinstance(lease, Mapping):
+                        event_owner = lease.get("owner_id")
+                    return "takeover", {
+                        "category": "ownership_conflict_history",
+                        "event": event,
+                        "event_owner_id": event_owner,
+                        "timestamp": row.get("timestamp"),
+                        "sequence": row.get("sequence"),
+                    }
+                if verdict == "uncertain":
+                    return "uncertain", {
+                        "category": "ownership_history_event_uncertain",
+                        "event": event,
+                        "timestamp": row.get("timestamp"),
+                        "sequence": row.get("sequence"),
+                    }
+            if len(rows) < _OWNERSHIP_HISTORY_PAGE_LIMIT:
+                # The retained log ended before reaching the pre-outage
+                # boundary; the outage window cannot be verified completely.
+                return "uncertain", {
+                    "category": "ownership_history_incomplete",
+                    "events_inspected": inspected,
+                }
+            sequences = []
+            for row in rows:
+                sequence = row.get("sequence")
+                if isinstance(sequence, bool) or not isinstance(sequence, int) \
+                        or sequence < 0:
+                    return "uncertain", {
+                        "category": "ownership_history_sequence_invalid"}
+                sequences.append(sequence)
+            next_before = min(sequences)
+            if before_sequence is not None and \
+                    next_before >= before_sequence:
+                return "uncertain", {
+                    "category": "ownership_history_pagination_stalled"}
+            before_sequence = next_before
+        return "uncertain", {
+            "category": "ownership_history_page_limit",
+            "events_inspected": inspected,
+        }
+
+    def _block_communication_recovery_history_uncertain(
+            self, category: str, message: str) -> dict[str, Any]:
+        self._state["state"] = STATE_FAULT
+        self._state["reason"] = (
+            "communication_recovery_ownership_history_uncertain")
+        self._state["last_preflight_blockers"] = [category]
+        if self._state.get("ownership_held"):
+            self._ownership_release("ownership_history_uncertain",
+                                    best_effort=True)
+        self._persist()
+        self._emit("autonomous_ownership_history_uncertain", "error", {
+            "category": category, "message": message[:300],
+            "state": STATE_FAULT, "physical_transmission": False,
+            "no_automatic_retry": True,
+        })
+        return self.status()
+
+    def _verify_communication_recovery_ownership_history(
+            self, authorization: Mapping[str, Any]
+    ) -> dict[str, Any] | None:
+        try:
+            if self._ownership is None:
+                self._ensure_clients(authorization)
+            verdict, info = self._inspect_ownership_history_since(
+                self._communication_degraded_since or
+                self._state.get("last_communication_failure_at"),
+                self._state.get("owner_id"))
+        except Exception as exc:
+            category = self._ownership_error_category(exc)
+            if self._is_ownership_conflict(exc, category):
+                return self._yield_to_manual_on_ownership_conflict(
+                    category, str(exc),
+                    reason=("ownership_conflict_or_manual_takeover_during_"
+                            "communication_loss"))
+            if self._is_transient_ownership_failure(exc, category):
+                return self._enter_or_continue_degradation(
+                    reason="ownership_history_unavailable",
+                    blockers=[category],
+                    degraded_state=STATE_COMMUNICATION_LOST,
+                    exhausted_reason="communication_lost_limit_exceeded")
+            return self._block_communication_recovery_history_uncertain(
+                category, f"{type(exc).__name__}: {exc}")
+        if verdict == "takeover":
+            return self._yield_to_manual_on_ownership_conflict(
+                str(info.get("category") or "ownership_conflict_history"),
+                ("Control ownership takeover detected during communication "
+                 f"loss: {info.get('event')} "
+                 f"owner={info.get('event_owner_id')}"),
+                reason=("ownership_conflict_or_manual_takeover_during_"
+                        "communication_loss"))
+        if verdict == "uncertain":
+            return self._block_communication_recovery_history_uncertain(
+                str(info.get("category") or "ownership_history_uncertain"),
+                "Control ownership history could not be verified after "
+                "communication loss")
+        return None
 
     def _yield_to_manual_on_ownership_conflict(
             self, category: str, message: str, *, reason: str) -> dict[str, Any]:
@@ -10754,15 +11023,18 @@ class AutonomousExecutionManager:
             else:
                 self._ownership_renew(f"{reason} lease renewal")
         except Exception as exc:
-            category = str(getattr(exc, "category", None) or
-                           "ownership_conflict")
-            if isinstance(exc, SnapshotClientError):
-                category = exc.category
+            category = self._ownership_error_category(exc)
             if self._is_ownership_conflict(exc, category):
                 return self._yield_to_manual_on_ownership_conflict(
                     category, str(exc),
                     reason=("ownership_conflict_or_manual_takeover_during_"
                             "communication_loss"))
+            if self._is_transient_ownership_failure(exc, category):
+                return self._enter_or_continue_degradation(
+                    reason="ownership_renewal_unavailable",
+                    blockers=[category],
+                    degraded_state=STATE_COMMUNICATION_LOST,
+                    exhausted_reason="communication_lost_limit_exceeded")
             self._state["state"] = STATE_FAULT
             self._state["reason"] = (
                 "communication_recovery_ownership_renewal_failed")
@@ -10817,6 +11089,14 @@ class AutonomousExecutionManager:
                 "no_automatic_retry": True,
             })
             return self.status()
+        # Verify retained owner control-ownership history before renewing or
+        # reading: any manual/conflicting takeover during the outage blocks
+        # automatic activation, and unavailable/uncertain history stays
+        # blocked rather than guessing authority.
+        failed = self._verify_communication_recovery_ownership_history(
+            authorization)
+        if failed is not None:
+            return failed
         # EMS-12: every communication-loss recovery attempt renews/verifies
         # local + gateway ownership before reading, and never reports ACTIVE
         # without valid leases.
