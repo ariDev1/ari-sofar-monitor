@@ -117,7 +117,12 @@ facts) without duplicating decoded channel storage on the acquisition host.
 The Viewer reconstructs supported missing AC/PV electrical and calculated
 channels on demand from those blocks using the existing decoder/calculation
 functions, with a bounded per-device raw observation cache and incremental
-tail requests. The Viewer exposes the same read-only authenticated history
+tail requests. Cache entries claim complete coverage only when continuity is
+proven; an incremental cursor beyond the cached newest observation invalidates
+coverage rather than stitching across an unknown gap, so a later complete request
+refetches the missing range while ordinary valid tails remain incremental.
+Ordinary shared-snapshot series incremental requests also use the owner's
+bounded `after`/limit pagination instead of fetching the full window first. The Viewer exposes the same read-only authenticated history
 through `GET /api/v1/devices/{device_id}/local-history` (alias
 `/api/v1/devices/{device_id}/omarchy-history`) for both configured devices,
 using the configured `shared_snapshot` endpoint/token after Workstation

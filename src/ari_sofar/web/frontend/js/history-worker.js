@@ -45,20 +45,34 @@ self.onmessage = ({data: frame}) => {
     if (frame.trace) {
       ctx.setLineDash(diagnostic ? [3,3] : dashed ? [5,3] : []);
       ctx.beginPath();
+      let previousTime = null, previousValue = null;
       for (let i = 0; i < values.length; i += 3) {
-        const px = x(values[i]), py = clamp(y(values[i+1]));
-        if (!i || values[i] - values[i-3] > gapSeconds * 1000) ctx.moveTo(px, py);
-        else {
-          ctx.lineTo(px, clamp(y(values[i-2])));
+        const time = values[i], value = values[i+1];
+        // Missing measurements are NaN barriers: never draw them as zero and
+        // never connect a trace across them.
+        if (!Number.isFinite(time) || !Number.isFinite(value)) {
+          previousTime = null;
+          previousValue = null;
+          continue;
+        }
+        const px = x(time), py = clamp(y(value));
+        if (previousTime === null || time - previousTime > gapSeconds * 1000) {
+          ctx.moveTo(px, py);
+        } else {
+          ctx.lineTo(px, clamp(y(previousValue)));
           ctx.lineTo(px, py);
         }
+        previousTime = time;
+        previousValue = value;
       }
       ctx.stroke();
     }
     if (trend && values.length) {
       const points = [];
-      for (let i = 0; i < values.length; i += 3)
+      for (let i = 0; i < values.length; i += 3) {
+        if (!Number.isFinite(values[i])) continue;
         points.push({time: values[i], value: values[i+1]});
+      }
       const line = rollingTrend(points, {...trend, gapSeconds, minSamples: 3});
       if (line.length > 1) {
         ctx.setLineDash(diagnostic ? [3,3] : dashed ? [4,3] : []);
@@ -70,11 +84,13 @@ self.onmessage = ({data: frame}) => {
       ctx.lineWidth = 1.4;
       ctx.fillStyle = shape === "ring" ? frame.inset : color;
       for (let i = 0; i < values.length; i += 3) {
+        const time = values[i], value = values[i+1];
+        if (!Number.isFinite(time) || !Number.isFinite(value)) continue;
         const picked = i === selected * 3;
         ctx.globalAlpha = picked ? 1 : trend ? .5 : values[i+2] ? .35 : 1;
         ctx.strokeStyle = picked ? frame.text : color;
         const radius = picked ? (trend ? 5.5 : 5) : layer.radius * (trend ? .62 : 1);
-        marker(ctx, shape, x(values[i]), clamp(y(values[i+1])), radius, picked || shape === "ring");
+        marker(ctx, shape, x(time), clamp(y(value)), radius, picked || shape === "ring");
       }
     }
     ctx.restore();

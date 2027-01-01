@@ -165,3 +165,79 @@ assert.ok(!/C .*C /.test(flat.d) || flat.d.includes("5"));
 """
     result = run_module(script)
     assert result.returncode == 0, result.stderr
+
+def test_trend_module_missing_values_are_barriers_not_zero():
+    source = (JS / "trend.js").read_text()
+    script = f"""
+{source}
+import assert from "node:assert/strict";
+// Reproducer: [100, null, 100] must not create a zero sample or mean 66.67.
+const missingOnly = rollingTrend(
+  [{{time: 0, value: 100}}, {{time: 1000, value: null}},
+   {{time: 2000, value: 100}}],
+  {{windowSeconds: 15, minSamples: 3, gapSeconds: 5}});
+assert.equal(missingOnly.length, 0);
+const aroundMissing = rollingTrend(
+  [{{time: 0, value: 100}}, {{time: 1000, value: 100}},
+   {{time: 2000, value: 100}}, {{time: 3000, value: null}},
+   {{time: 4000, value: 100}}, {{time: 5000, value: 100}},
+   {{time: 6000, value: 100}}],
+  {{windowSeconds: 15, minSamples: 3, gapSeconds: 5}});
+assert.deepEqual(aroundMissing.map(point => point.time), [2000, 6000]);
+assert.ok(aroundMissing.every(point => point.value === 100));
+assert.equal(aroundMissing.some(point => point.value === 66.66666666666667), false);
+// A genuine measured zero remains a valid sample and contributes to the mean.
+const genuineZero = rollingTrend(
+  [{{time: 0, value: 0}}, {{time: 1000, value: 0}},
+   {{time: 2000, value: 0}}],
+  {{windowSeconds: 15, minSamples: 3, gapSeconds: 5}});
+assert.equal(genuineZero.length, 1);
+assert.equal(genuineZero[0].value, 0);
+const zerosAndValue = rollingTrend(
+  [{{time: 0, value: 0}}, {{time: 1000, value: 30}},
+   {{time: 2000, value: 60}}],
+  {{windowSeconds: 15, minSamples: 3, gapSeconds: 5}});
+assert.equal(zerosAndValue.at(-1).value, 30);
+const missingStep = stepPath(
+  [{{time: 0, value: 100}}, {{time: 1000, value: null}},
+   {{time: 2000, value: 100}}],
+  {{x: t => t / 1000, y: v => v, gapSeconds: 5}});
+assert.equal(missingStep.segments, 2);
+assert.equal(missingStep.points, 2);
+assert.equal(missingStep.missing, 1);
+assert.equal((missingStep.d.match(/M /g) || []).length, 2);
+assert.equal(/[HV] /.test(missingStep.d), false);
+const missingLine = linePath(
+  [{{time: 0, value: 100}}, {{time: 1000, value: null}},
+   {{time: 2000, value: 100}}, {{time: 3000, value: 100}}],
+  {{x: t => t / 1000, y: v => v, gapSeconds: 5}});
+assert.equal(missingLine.segments, 2);
+assert.equal(missingLine.points, 3);
+assert.equal((missingLine.d.match(/M /g) || []).length, 2);
+const missingCurve = monotonePath(
+  [{{time: 0, value: 1}}, {{time: 1000, value: 2}},
+   {{time: 2000, value: null}}, {{time: 3000, value: 3}},
+   {{time: 4000, value: 4}}],
+  {{x: t => t / 1000, y: v => v, gapSeconds: 5}});
+assert.equal(missingCurve.segments, 2);
+assert.equal(missingCurve.points, 4);
+assert.equal((missingCurve.d.match(/M /g) || []).length, 2);
+const zeroStep = stepPath(
+  [{{time: 0, value: 100}}, {{time: 1000, value: 0}},
+   {{time: 2000, value: 100}}],
+  {{x: t => t / 1000, y: v => v, gapSeconds: 5}});
+assert.equal(zeroStep.segments, 1);
+assert.equal(zeroStep.missing, 0);
+assert.ok(zeroStep.d.includes("V 0"));
+const counterMissing = counterIncrements(
+  [{{time: 0, value: 10}}, {{time: 1000, value: 20}},
+   {{time: 2000, value: null}}, {{time: 3000, value: 40}},
+   {{time: 4000, value: 50}}]);
+assert.deepEqual(counterMissing.map(entry => entry.state),
+  ["increment", "missing", "increment"]);
+assert.equal(counterMissing[0].value, 10);
+assert.equal(counterMissing[1].value, null);
+assert.equal(counterMissing[2].value, 10);
+"""
+    result = run_module(script)
+    assert result.returncode == 0, result.stderr

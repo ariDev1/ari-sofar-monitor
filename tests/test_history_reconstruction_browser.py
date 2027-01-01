@@ -18,7 +18,9 @@ def test_history_browser_distinguishes_exact_reconstruction_and_summary(
     if history_service["layout"] != "contiguous":
         pytest.skip("display distinction is covered by the contiguous fixture")
     device_id = history_service["device"].id
-    base = datetime(2027, 1, 1, 12, 0, tzinfo=timezone.utc)
+    # Keep synthetic samples inside the browser's default 2-minute window now
+    # that History enforces selected-window filtering on every path.
+    base = datetime.now(timezone.utc) - timedelta(seconds=90)
     mode = {"value": "passthrough"}
     legacy_requests = []
 

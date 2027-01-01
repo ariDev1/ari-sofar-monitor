@@ -59,7 +59,7 @@ function delta(values, old) {
   let offset = 0, kept = 0;
   if (old && values.length) {
     while (offset < old.length && old[offset] < values[0]) offset += 3;
-    while (kept < values.length && old[offset + kept] === values[kept]) kept++;
+    while (kept < values.length && Object.is(old[offset + kept], values[kept])) kept++;
     kept -= kept % 3;
   }
   return {offset, kept, tail: values.slice(kept)};

@@ -1,12 +1,14 @@
 # History summary metadata, raw-block reconstruction and performance verification
 
-Status: **implemented, focused-tested, deployed and operationally verified**
-on `feature/history-plot-worker` (work on top of `85763f4`). The first
+Status: **implemented and focused-tested on `feature/history-plot-worker`
+(work on top of `0b10180`); the 2027-01-01 audit corrective follow-up below is
+Viewer-only and not yet deployed pending owner approval. The production
+revisions remain the `4e9adfe` deployment and `0b10180` milestone.** The first
 production deployment of `b598fa3` was rolled back on 2027-01-01 after
 operational acceptance found a concurrent writer/status metadata race causing
 intermittent full-table summary scans and high read activity. Corrective
 commits `62631c5`, `b338dc4` and `4e9adfe` resolved that race and a related
-scheduled-prune full-table scan; `4e9adfe` is now deployed and verified on
+scheduled-prune full-table scan; `4e9adfe` is deployed and verified on
 both local acquisition owners and the Viewer. See
 [deployment revisions](../deployment-revisions.md#2027-01-01-b598fa3-regression-correction-and-4e9adfe-deployment)
 for the deployment sequence, measured production acceptance and rollback
@@ -165,6 +167,94 @@ Controlled `4e9adfe` deployment acceptance:
   ownership rejections, controller/gateway PIDs unchanged, and config/desired/
   authorization/original-snapshot hashes unchanged (only expected owner unit
   path and live controller execution timestamps changed).
+
+## 2027-01-01 audit corrective follow-up (implemented/tested, not deployed)
+
+Status: **implemented and focused-tested; no production service was restarted
+or deployed.** Changes are confined to the Viewer/frontend and Viewer HTTP
+reconstruction paths; no owner, acquisition, Modbus, storage, schema or
+production configuration change is required, so the deployment target is a
+Viewer-only update after explicit owner approval.
+
+### Corrected audit findings
+
+1. **Missing measurements are discontinuities, never zero.** `trend.js` now
+   preserves null/undefined/non-finite entries as barriers for rolling mean/
+   median, step/line/monotone paths and counter increments. The SVG and
+   OffscreenCanvas worker paths pass missing values as non-finite barriers,
+   exclude them from Y-axis scaling, skip false markers and expose explicit
+   inspectable `.history-missing-measurement` failure markers while retaining
+   the original sample/null/outcome/error evidence. Inspection displays `—`
+   rather than `null`/zero. Genuine measured zeros remain ordinary finite
+   samples and contribute to scaling and trends.
+2. **History session recovery.** Failed requests now preserve the previous
+   `history_session`, resolution, history source and reconstruction metadata
+   alongside the previous samples. When a later response changes session,
+   resolution or source, the obsolete cursor is invalidated and the full
+   selected window reloads. Initial, incremental and failed-request paths
+   exclude samples outside the selected time window.
+3. **Proven raw-cache coverage.** `history_reconstruction.py` extends cached
+   coverage only for a proven continuous cursor (`after` within the cached
+   coverage tail or continuation from cached newest). An incremental cursor
+   beyond cached newest invalidates coverage instead of stitching across an
+   unknown gap; cache trimming never invents a coverage start, and
+   `cache_complete_window`/`cache_hit` are only claimed when proven. The
+   bounded LRU limits (8 entries, 1,024 observations) are unchanged.
+4. **Bounded owner History transfers.** Ordinary shared-snapshot
+   `/history/series` incremental `after` requests now pass the bounded
+   `limit`/`after` cursor directly to the owner endpoint. Initial and `before`
+   pages retain bounded full-window retrieval because the owner has no backward
+   cursor; response metadata, exact timestamps and measurement provenance are
+   preserved. Reconstructed-channel paths are unchanged.
+
+### Focused verification and measurements
+
+Added/updated focused regressions:
+
+- `tests/test_frontend_modules.py`: missing-vs-zero trend/path/counter module
+  assertions (including the `[100, null, 100]` reproducer and genuine zero).
+- `tests/test_history_corrective_audit_browser.py`: SVG/worker missing-value
+  rendering, scaling, trace/trend interruption, marker inspection and evidence
+  retention, plus session-preservation/cursor-invalidation/resolution-change/
+  window-filtering browser regression.
+- `tests/test_history_reconstruction.py`: raw-cache cursor-gap coverage proof
+  (IDs 1–11 cached, incremental after ID 20, then complete IDs 1–30) and
+  shared-snapshot incremental owner pagination/metadata regression.
+- `tests/test_history_reconstruction_browser.py`: fixture timestamps moved
+  inside the selected window so the existing exact-vs-summary test validates
+  the enforced window contract.
+
+Measured synthetic before/after results (isolated temp state, no production
+services or database accessed):
+
+- **Incremental owner transfer volume (900 historical rows + 3 new rows):**
+  before `1` owner request, `900` rows / `503,490` bytes (`limit=5000`,
+  `after=None`); after `1` owner request, `3` rows / `2,387` bytes
+  (`limit=3`, `after=897`) — **~99.5% fewer owner bytes (211× smaller)** while
+  the Viewer response remained identical (`3` samples, `2,696` bytes).
+- **Main-thread rendering and resources (4 series; median of 5 warm runs,
+  Chromium):**
+  - Dense OffscreenCanvas, 3,600 points/series, normal: main-thread
+    `renderPlot` ~`11.2–14.4 ms` before/after (noise), frame ready
+    `64.0→64.0 ms`, DOM `14→14` nodes, JS heap `5.27→5.21 MB`.
+  - Dense OffscreenCanvas, missing+trend: main-thread ~`11.0–12.8 ms`
+    (repeat run range overlaps; noise), frame ready `80.7→80.7 ms`, DOM
+    `15→18` nodes (4 explicit missing markers), JS heap `5.27→5.31 MB`.
+  - SVG, 100 points/series, normal: `17.5→16.7 ms` median (repeat
+    `14.9→15.6 ms`), DOM `620→620`, heap `2.12→2.17 MB`.
+  - SVG, missing+trend: `15.5→16.3 ms` median, DOM `621→618`
+    (400→396 sample points + 4 missing markers), heap `2.12→2.15 MB`.
+  Main-thread time and resource envelope remain effectively unchanged; the
+  dense worker and bounded architecture are preserved.
+- Focused tests after the corrections: `135 passed, 7 skipped` across the new
+  and existing History/reconstruction/frontend/shared-acquisition/storage/
+  measurement-integrity files; additional targeted control/performance and
+  focus-mode History checks passed; compile, JS `--check`, and
+  `scripts/test.sh docs` passed.
+- **Deployment recommendation:** **GO for a Viewer-only deployment after
+  explicit owner approval**, preserving the active `4e9adfe` Viewer deployment
+  and its rollback target and making no owner/controller/gateway restart or
+  configuration change. No deployment was performed by this corrective task.
 
 ## Deployment recommendation and outcome
 

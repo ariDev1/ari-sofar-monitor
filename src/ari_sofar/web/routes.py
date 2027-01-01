@@ -898,10 +898,22 @@ async def series(request):
     elif shared_snapshot:
         from ari_sofar.local_acquisition.client import SnapshotClientError
         from ari_sofar.web.history_reconstruction import slice_series_page
+        incremental_owner_request = after is not None and cursor is not None
         try:
-            local = await _fetch_owner_history_window(
-                device, start=start, end=end, channel=channel,
-                include_raw=False)
+            if incremental_owner_request:
+                # Owner /v1/history already supports bounded incremental tails.
+                # Fetch only the requested limit after the cursor instead of
+                # downloading the full window and discarding the old prefix.
+                local = await _fetch_local_history(
+                    device, start=start, end=end, channels=[channel],
+                    limit=limit, after=cursor, include_raw=False)
+            else:
+                # Owner has no backward cursor; initial and before pages still
+                # need the bounded full window because newest-page semantics
+                # cannot be proven from an earliest-first owner page alone.
+                local = await _fetch_owner_history_window(
+                    device, start=start, end=end, channel=channel,
+                    include_raw=False)
         except SnapshotClientError as exc:
             kind, category = _history_error_kind(exc)
             if kind == "channel_not_recorded":
@@ -927,20 +939,46 @@ async def series(request):
                     "error": str(local.get("query_error")),
                     "samples": [], "has_more": False, "limit": limit,
                 }, status=503)
-            page = local.get("page") or {}
-            sliced = slice_series_page(
-                local["samples"], limit=limit,
-                before=cursor if before is not None else None,
-                after=cursor if after is not None else None)
-            samples = sliced["samples"]
+            page = local if incremental_owner_request else (local.get("page") or {})
+            if incremental_owner_request:
+                def cursor_id(sample):
+                    value = sample.get("measurement_id")
+                    if isinstance(value, bool) or not isinstance(value, int):
+                        value = sample.get("summary_id")
+                    return value if isinstance(value, int) and not isinstance(
+                        value, bool) else 0
+                filtered_samples = [
+                    dict(sample) for sample in (page.get("samples") or [])
+                    if isinstance(sample, Mapping) and
+                    cursor_id(sample) > cursor]
+                filtered_samples.sort(key=lambda item: (
+                    str(item.get("recorded_at") or
+                        item.get("response_received_at") or ""),
+                    cursor_id(item)))
+                samples = filtered_samples[:limit]
+                has_more = (bool(page.get("has_more")) or
+                            len(filtered_samples) > len(samples))
+                oldest_id = cursor_id(samples[0]) if samples else None
+                newest_id = cursor_id(samples[-1]) if samples else None
+                next_after = newest_id if has_more and samples else None
+            else:
+                sliced = slice_series_page(
+                    local["samples"], limit=limit,
+                    before=cursor if before is not None else None,
+                    after=cursor if after is not None else None)
+                samples = sliced["samples"]
+                has_more = bool(sliced["has_more"])
+                oldest_id = sliced.get("oldest_id")
+                newest_id = sliced.get("newest_id")
+                next_after = sliced.get("next_after")
             result = {
                 "device_id": device.id, "channel": channel,
                 "samples": samples,
-                "has_more": bool(sliced["has_more"]),
+                "has_more": has_more,
                 "limit": limit,
-                "oldest_id": sliced.get("oldest_id"),
-                "newest_id": sliced.get("newest_id"),
-                "next_after": sliced.get("next_after"),
+                "oldest_id": oldest_id,
+                "newest_id": newest_id,
+                "next_after": next_after,
                 "resolution": page.get("resolution"),
                 "history_source": page.get("history_source"),
                 "history_session": page.get("history_session"),

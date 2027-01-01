@@ -37,7 +37,19 @@ const label = (svg, x, y, value, anchor = "start", style = "chart-label") => {
 const identity = item => item.source === "diagnostic"
   ? `${item.device_id}/${item.series_id}/${item.evidence_id}`
   : `${item.device_id}/${item.cycle_id}/${item.block_id}/${item.series_id || item.name}/${item.measurement_id}`;
-const timestamp = item => item.response_received_at || item.observed_at;
+const timestamp = item => item?.response_received_at || item?.observed_at || item?.recorded_at || "";
+const finiteMeasurement = value => {
+  if (value === null || value === undefined || value === "") return null;
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? parsed : null;
+};
+const sampleTimestamp = item => timestamp(item) || null;
+const withinSelectedWindow = (sample, start, end) => {
+  const at = Date.parse(sampleTimestamp(sample));
+  const startMs = Date.parse(start), endMs = Date.parse(end);
+  return Number.isFinite(at) && Number.isFinite(startMs) &&
+    Number.isFinite(endMs) && at >= startMs && at <= endMs;
+};
 const ordered = (a, b) => timestamp(a).localeCompare(timestamp(b)) ||
   (a.measurement_id || 0) - (b.measurement_id || 0) ||
   String(a.series_id || a.name).localeCompare(String(b.series_id || b.name));
@@ -120,6 +132,7 @@ export const state = {
   available: new Set(), series: [], samples: [], pages: new Map(), failures: new Map(),
   historyErrors: new Map(), historyUnavailable: new Map(),
   historyResolutions: new Map(), historySessions: new Map(),
+  historySources: new Map(),
   localResolution: null, localHistorySource: null,
   reconstructionNotes: new Map(),
   visible: new Set(PHASES), paused: false, follow: true, end: null,
@@ -354,6 +367,7 @@ export function resetHistory(deviceId, definitions = [], loadAvailability = true
   state.historyUnavailable = new Map();
   state.historyResolutions = new Map();
   state.historySessions = new Map();
+  state.historySources = new Map();
   state.localResolution = null; state.localHistorySource = null;
   state.reconstructionNotes = new Map();
   state.samples = [];
@@ -557,6 +571,7 @@ function changeContext(change) {
   state.historyUnavailable = new Map();
   state.historyResolutions = new Map();
   state.historySessions = new Map();
+  state.historySources = new Map();
   state.reconstructionNotes = new Map();
   state.counterInterpretations = new Map();
   state.controlEvents = []; state.controlEventsAt = 0;
@@ -627,8 +642,14 @@ async function loadChannel(series, start, end, incremental, signal,
     }
   }
   const previous = state.pages.get(series.channel) || [];
-  let resolution = null, historySource = null, historySession = null, reconstruction = null;
   const previousSession = state.historySessions.get(series.channel) || null;
+  const previousResolution = state.historyResolutions.get(series.channel) || null;
+  const previousHistorySource = state.historySources.get(series.channel) || null;
+  const previousReconstruction = state.reconstructionNotes.get(series.channel) || null;
+  let resolution = previousResolution, historySource = previousHistorySource;
+  let historySession = previousSession, reconstruction = previousReconstruction;
+  const windowed = samples => samples.filter(sample =>
+    withinSelectedWindow(sample, start, end));
   try {
     if (incremental && previous.length) {
       const sampleId = sample =>
@@ -648,7 +669,12 @@ async function loadChannel(series, start, end, incremental, signal,
         historySource = next.history_source ?? historySource;
         historySession = next.history_session ?? historySession;
         reconstruction = next.reconstruction ?? reconstruction;
-        if (previousSession && historySession && previousSession !== historySession) {
+        if ((previousSession && historySession && previousSession !== historySession) ||
+            (previousResolution && resolution && previousResolution !== resolution) ||
+            (previousHistorySource && historySource &&
+             previousHistorySource !== historySource)) {
+          // Owner restart/reset or raw/summary resolution switch invalidates
+          // the numeric cursor; reload the full selected window instead.
           return await loadChannel(series, start, end, false, signal,
             deviceId, generation);
         }
@@ -661,8 +687,7 @@ async function loadChannel(series, start, end, incremental, signal,
         if (nextCursor === cursor) break;
         cursor = nextCursor;
       }
-      return {samples: [...unique.values()].filter(s =>
-        s.response_received_at >= start && s.response_received_at <= end).sort(ordered),
+      return {samples: windowed([...unique.values()]).sort(ordered),
         partial: hasMore, failures, historyUnavailable, historyError: null,
         resolution, historySource, historySession, reconstruction};
     }
@@ -673,7 +698,7 @@ async function loadChannel(series, start, end, incremental, signal,
     historySession = page.history_session ?? historySession;
     reconstruction = page.reconstruction ?? reconstruction;
     const historyUnavailable = historyUnavailableFrom(page);
-    const all = [...page.samples];
+    const all = [...(page.samples || [])];
     let pages = 1;
     while (page.has_more && page.oldest_id && pages < 12) {
       if (deviceId !== state.deviceId || generation !== state.generation) return null;
@@ -684,20 +709,27 @@ async function loadChannel(series, start, end, incremental, signal,
       historySource = page.history_source ?? historySource;
       historySession = page.history_session ?? historySession;
       reconstruction = page.reconstruction ?? reconstruction;
-      all.push(...page.samples);
+      all.push(...(page.samples || []));
       pages++;
     }
-    return {samples: all.sort(ordered), partial: page.has_more, failures: page.failures,
-      historyUnavailable, historyError: null, resolution, historySource,
-      historySession, reconstruction};
+    return {samples: windowed(all).sort(ordered), partial: page.has_more,
+      failures: page.failures, historyUnavailable, historyError: null,
+      resolution, historySource, historySession, reconstruction};
   } catch (error) {
     if (error?.name === "AbortError") throw error;
     const info = historyErrorInfo(error);
+    // Preserve the last valid session/resolution/source identity so a failed
+    // poll cannot make the next incremental cursor look compatible with a
+    // restarted owner session.
+    const preserved = {resolution: previousResolution,
+      historySource: previousHistorySource, historySession: previousSession,
+      reconstruction: previousReconstruction};
+    const retained = windowed(previous).sort(ordered);
     if (info.status === 404)
-      return {samples: previous, partial: false, failures: null,
-        historyUnavailable: null, historyError: null};
-    return {samples: previous, partial: false, failures: null,
-      historyUnavailable: null, historyError: info};
+      return {samples: retained, partial: false, failures: null,
+        historyUnavailable: null, historyError: null, ...preserved};
+    return {samples: retained, partial: false, failures: null,
+      historyUnavailable: null, historyError: info, ...preserved};
   }
 }
 
@@ -1218,8 +1250,11 @@ export async function refreshHistory(force = false) {
     state.historyResolutions = new Map(result
       .filter(r => r.resolution).map(r => [r.channel, r.resolution]));
     state.historySessions = new Map(result
-      .filter(r => r.historySession && !r.historyError)
+      .filter(r => r.historySession)
       .map(r => [r.channel, r.historySession]));
+    state.historySources = new Map(result
+      .filter(r => r.historySource)
+      .map(r => [r.channel, r.historySource]));
     state.reconstructionNotes = new Map(result
       .filter(r => r.reconstruction).map(r => [r.channel, r.reconstruction]));
     for (const item of result) {
@@ -1471,7 +1506,8 @@ export function renderPlot() {
     backendCounter.intervals.filter(entry => entry.value !== null)
       .map(entry => ({time: entry.time, value: entry.value})) : [];
   const values = (incrementMode ? incrementData : counter ? counterData : visible)
-    .map(point => point.value);
+    .map(point => finiteMeasurement(point.value))
+    .filter(value => value !== null);
   const signed = !counter && (state.field === "P" || state.field === "Q" ||
     state.field === "PF" || (state.group === "battery" && state.field === "I") ||
     (persistent && ["I", "P", "DSOC", "ENET"].includes(state.field)));
@@ -1676,9 +1712,13 @@ export function renderPlot() {
         svg.append(mark);
       }
     }
-    const storedPoints = counter ? counterData :
+    const storedPoints = counter ? counterData.map(point => ({
+        time: point.time, value: finiteMeasurement(point.value),
+        sample: point.sample})) :
       (state.pages.get(s.channel) || []).sort(ordered)
-        .map(point => ({time: Date.parse(timestamp(point)), value: point.value, sample: point}));
+        .map(point => ({
+          time: Date.parse(sampleTimestamp(point)),
+          value: finiteMeasurement(point.value), sample: point}));
     const increments = counter && backendCounter ? backendCounter.intervals : [];
     const sampleAt = new Map(counterData.map(point => [point.time, point.sample]));
     const displayPoints = counter && incrementMode ?
@@ -1732,19 +1772,45 @@ export function renderPlot() {
         }
       }
     }
+    for (const point of storedPoints) {
+      const numeric = finiteMeasurement(point.value);
+      if (numeric !== null || !Number.isFinite(point.time)) continue;
+      const px = x(point.time);
+      const sample = point.sample;
+      const missingLine = node("line", {x1: px, x2: px,
+        y1: dims.plotTop - 3, y2: dims.plotBottom - 1,
+        class: "history-gap history-missing-measurement",
+        "data-series": s.channel,
+        "data-measurement-id": sample?.measurement_id ?? null,
+        "data-outcome": sample?.outcome || "missing"});
+      missingLine.setAttribute("aria-label", `${s.phase} missing measurement ` +
+        `at ${sample ? timestamp(sample) : new Date(point.time).toISOString()}` +
+        `${sample?.error_category ? ` · ${sample.error_category}` : ""}`);
+      if (sample) {
+        const target = {...sample, phase: s.phase, series_id: s.channel};
+        missingLine.style.cursor = "pointer";
+        missingLine.addEventListener("click", event => {
+          event.stopPropagation();
+          select(target).catch(console.error);
+        });
+      }
+      svg.append(missingLine);
+    }
     if (dense) {
       const values = new Float64Array(displayPoints.length * 3);
       let selected = -1;
       const selection = state.selected?.series_id === s.channel && identity(state.selected);
       for (let i = 0; i < displayPoints.length; i++) {
         const {time, value, sample} = displayPoints[i];
-        values[3*i] = time;
-        values[3*i+1] = value;
-        values[3*i+2] = sample.capability_status === "unsupported" ? 1 : 0;
-        if (state.layerSamples) {
+        const numeric = finiteMeasurement(value);
+        const validTime = Number.isFinite(time);
+        values[3*i] = validTime ? time : NaN;
+        values[3*i+1] = numeric === null ? NaN : numeric;
+        values[3*i+2] = sample?.capability_status === "unsupported" ? 1 : 0;
+        if (state.layerSamples && numeric !== null && validTime) {
           if (selection && sample.measurement_id === state.selected.measurement_id &&
               identity({...sample, series_id: s.channel}) === selection) selected = i;
-          plotModel.points.push({x: x(time), y: clamp(y(value)), target: sample, series: s});
+          plotModel.points.push({x: x(time), y: clamp(y(numeric)), target: sample, series: s});
         }
       }
       layers.push({key: JSON.stringify([state.deviceId, s.channel]), values, selected,
@@ -1779,9 +1845,11 @@ export function renderPlot() {
     }
     if (state.layerSamples) {
       for (const point of displayPoints) {
+        const numeric = finiteMeasurement(point.value);
+        if (numeric === null || !Number.isFinite(point.time)) continue;
         const px = x(point.time);
         const sample = point.sample;
-        const actualY = y(point.value), py = clamp(actualY);
+        const actualY = y(numeric), py = clamp(actualY);
         const selected = sample && state.selected &&
           identity({...sample, series_id: s.channel}) === identity(state.selected);
         const baseRadius = {l1: 2.7, l2: 3, l3: 3.5, total: 2.5}[s.phase];
@@ -2035,8 +2103,17 @@ async function hydrateLocalRawWords(pinned, selectionGeneration) {
   }
   renderLocalSelection(pinned);
 }
+function missingAwareValueText(value, name, unit) {
+  return value === null || value === undefined ? "—" :
+    `${formatValue(value, name, unit)}${unit ? ` ${unit}` : ""}`;
+}
+function missingAwareStoredText(value, unit) {
+  return value === null || value === undefined ? "—" :
+    `${value}${unit ? ` ${unit}` : ""}`;
+}
 function renderSummarySelection(pinned) {
-  const info = measurementIndicator(pinned, {valueText: `${pinned.value} ${pinned.unit}`});
+  const info = measurementIndicator(pinned, {valueText: missingAwareValueText(
+    pinned.value, pinned.name, pinned.unit)});
   const summary = element("sample-summary");
   summary.replaceChildren();
   const add = (title, value) => {
@@ -2052,7 +2129,7 @@ function renderSummarySelection(pinned) {
   measurementSpan.append(document.createTextNode("Measurement: "));
   const strong = document.createElement("strong");
   strong.className = "sample-value";
-  strong.textContent = `${formatValue(pinned.value, pinned.name, pinned.unit)} ${pinned.unit}`;
+  strong.textContent = missingAwareValueText(pinned.value, pinned.name, pinned.unit);
   measurementSpan.append(strong);
   summary.append(measurementSpan);
   add("Summary bucket start (UTC)", localRecordedAt(pinned));
@@ -2066,7 +2143,7 @@ function renderSummarySelection(pinned) {
   renderDetails(details, {
     "Recording source": "Omarchy compact summaries (read-only)",
     "Meaning": `${pinned.aggregation || "mean"} of stored samples in the ${pinned.resolution || "summary"} bucket; not an exact raw sample and never interpolated`,
-    "Value": `${pinned.value} ${pinned.unit}`,
+    "Value": missingAwareStoredText(pinned.value, pinned.unit),
     "Unit": pinned.unit,
     "Bucket start (UTC)": localRecordedAt(pinned),
     "Min": pinned.min ?? "—",
@@ -2095,7 +2172,8 @@ function renderSummarySelection(pinned) {
 }
 
 function renderReconstructedSelection(pinned) {
-  const info = measurementIndicator(pinned, {valueText: `${pinned.value} ${pinned.unit}`});
+  const info = measurementIndicator(pinned, {valueText: missingAwareValueText(
+    pinned.value, pinned.name, pinned.unit)});
   const summary = element("sample-summary");
   summary.replaceChildren();
   const add = (title, value) => {
@@ -2111,7 +2189,7 @@ function renderReconstructedSelection(pinned) {
   measurementSpan.append(document.createTextNode("Measurement: "));
   const strong = document.createElement("strong");
   strong.className = "sample-value";
-  strong.textContent = `${formatValue(pinned.value, pinned.name, pinned.unit)} ${pinned.unit}`;
+  strong.textContent = missingAwareValueText(pinned.value, pinned.name, pinned.unit);
   measurementSpan.append(strong);
   if (info.symbols) {
     const indicator = document.createElement("sup");
@@ -2140,7 +2218,7 @@ function renderReconstructedSelection(pinned) {
     "Source measurements": info.sourceText || "—",
     "Device": pinned.device_id,
     "Channel": pinned.series_id || pinned.name,
-    "Value": `${pinned.value} ${pinned.unit}`,
+    "Value": missingAwareStoredText(pinned.value, pinned.unit),
     "Unit": pinned.unit,
     "Recorded (UTC)": localRecordedAt(pinned),
     "Block capture response (UTC)": pinned.response_received_at || "—",
@@ -2180,7 +2258,8 @@ function renderLocalSelection(pinned) {
   const persistent = isPersistentHistoryGroup(state.group);
   const fieldText = persistent ?
     (PERSISTENT_FIELD_LABELS[state.field] || state.field) : state.field;
-  const info = measurementIndicator(pinned, {valueText: `${pinned.value} ${pinned.unit}`});
+  const info = measurementIndicator(pinned, {valueText: missingAwareValueText(
+    pinned.value, pinned.name, pinned.unit)});
   const summary = element("sample-summary");
   summary.replaceChildren();
   const add = (title, value) => {
@@ -2196,7 +2275,7 @@ function renderLocalSelection(pinned) {
   measurementSpan.append(document.createTextNode("Measurement: "));
   const strong = document.createElement("strong");
   strong.className = "sample-value";
-  strong.textContent = `${formatValue(pinned.value, pinned.name, pinned.unit)} ${pinned.unit}`;
+  strong.textContent = missingAwareValueText(pinned.value, pinned.name, pinned.unit);
   measurementSpan.append(strong);
   if (info.symbols) {
     const indicator = document.createElement("sup");
@@ -2227,7 +2306,7 @@ function renderLocalSelection(pinned) {
     "Source measurements": info.sourceText || "—",
     "Device": pinned.device_id,
     "Channel": pinned.series_id || pinned.name,
-    "Value": `${pinned.value} ${pinned.unit}`,
+    "Value": missingAwareStoredText(pinned.value, pinned.unit),
     "Unit": pinned.unit,
     "Original recorder unit": pinned.original_unit || pinned.unit,
     "Recorded (UTC)": localRecordedAt(pinned),
@@ -2441,7 +2520,8 @@ export async function select(item, pin = true) {
     Register: `0x${exact.raw_address.toString(16).toUpperCase()}`,
     "Original words": JSON.stringify(exact.raw_words),
     "Original stored value": `${exact.value} ${exact.unit}`,
-    "Selected value": `${pinned.value} ${pinned.unit}${pinnedInfo.symbols}`,
+    "Selected value": pinned.value === null || pinned.value === undefined ?
+      "—" : `${pinned.value} ${pinned.unit}${pinnedInfo.symbols}`,
     Derivation: (pinned.calculated || pinned.series_calculated) ?
       JSON.stringify(pinned.derivation) : "Reported decoded measurement",
     "Source measurements": pinnedInfo.sourceText || JSON.stringify(pinned.sources || [exact.measurement_id]),
@@ -2498,7 +2578,9 @@ function renderDiagnosticSelection(pinned) {
   const unresolved = spec.unit === "unresolved";
   add("Timestamp (UTC)", pinned.observed_at);
   add("Measurement", `${spec.label || state.field} · ` +
-    `${unresolved ? `raw ${pinned.value}` : `${formatValue(pinned.value, pinned.series_id, pinned.unit)} ${pinned.unit}`}`,
+    (pinned.value === null || pinned.value === undefined ? "—" :
+      unresolved ? `raw ${pinned.value}` :
+      `${formatValue(pinned.value, pinned.series_id, pinned.unit)} ${pinned.unit}`),
     diagnosticMeta, pinnedInfo);
   add("Channel", `${spec.kind}`);
   if (unresolved) add("Unit", "unresolved · raw value");
@@ -2509,7 +2591,8 @@ function renderDiagnosticSelection(pinned) {
     "Calculation eligibility": "not calculation-eligible (diagnostic stored evidence)",
     "Source kind": spec.kind, Field: spec.field, Device: state.deviceId,
     "Timestamp (UTC)": pinned.observed_at,
-    Value: pinned.value, Unit: pinned.unit || spec.unit,
+    Value: pinned.value === null || pinned.value === undefined ? "—" : pinned.value,
+    Unit: pinned.unit || spec.unit,
     "Displayed unit": unresolved ? "raw (unit unresolved)" : pinned.unit,
     "Original words": JSON.stringify(pinned.raw_words),
     Register: pinned.address == null ? "—" :

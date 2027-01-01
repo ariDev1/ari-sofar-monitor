@@ -7,6 +7,7 @@ from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
 import sqlite3
+from types import SimpleNamespace
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
@@ -509,6 +510,224 @@ def test_viewer_reconstruction_incremental_paging_and_bounded_cache(tmp_path):
         api.stop()
         owner.close()
 
+
+
+def test_raw_cache_does_not_claim_coverage_across_incremental_cursor_gap():
+    """Reproducer: cached IDs 1-11 + incremental after 20 must not make 1-30 complete."""
+
+    async def check():
+        base = datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc)
+        observations = [{
+            "raw_block_id": index,
+            "sequence": index,
+            "block_name": "ac",
+            "recorded_at": (base + timedelta(seconds=index)).isoformat(),
+            "response_received_at": (base + timedelta(seconds=index)).isoformat(),
+            "request_started_at": (base + timedelta(seconds=index)).isoformat(),
+            "outcome": "success", "fresh": True, "raw_words": [1] * 62,
+            "catalogue_id": "synthetic", "catalogue_version": "1",
+            "provenance": {"device_id": "fixture"},
+        } for index in range(1, 31)]
+        device = SimpleNamespace(
+            id="fixture", transport="shared_snapshot", address="127.0.0.1",
+            port=18082, token_file="/tmp/unused-token", firmware="V120005",
+            protocol_version="01.36")
+        interface = SimpleNamespace(
+            id="local_snapshot", address="127.0.0.1", port=18082,
+            token_file="/tmp/unused-token")
+        calls = []
+
+        async def fetch_page(_device, _interface, *, start, end, blocks,
+                             limit, after):
+            calls.append({"start": start, "end": end, "blocks": list(blocks),
+                          "limit": limit, "after": after})
+            start_dt = datetime.fromisoformat(start)
+            end_dt = datetime.fromisoformat(end)
+            rows = [
+                dict(row) for row in observations
+                if start_dt <= datetime.fromisoformat(row["recorded_at"]) <= end_dt
+                and (after is None or row["raw_block_id"] > after)
+            ]
+            page = rows[:limit]
+            has_more = len(rows) > len(page)
+            return {
+                "contract": "ari_sofar_local_acquisition_raw_history_v1",
+                "device_id": "fixture", "read_only": True,
+                "physical_write_capability": False,
+                "history_session": "session-1",
+                "catalogue_id": "synthetic", "catalogue_version": "1",
+                "raw_history_seconds": 900.0,
+                "observations": page,
+                "has_more": has_more,
+                "next_after": page[-1]["raw_block_id"] if has_more and page else None,
+                "retention": {
+                    "oldest_available_at": observations[0]["recorded_at"],
+                    "newest_available_at": observations[-1]["recorded_at"],
+                },
+                "window": {
+                    "oldest_available_at": observations[0]["recorded_at"],
+                    "newest_available_at": observations[-1]["recorded_at"],
+                    "retention_truncated": False,
+                },
+            }
+
+        start = base.isoformat()
+        first_end = (base + timedelta(seconds=11)).isoformat()
+        full_end = (base + timedelta(seconds=30)).isoformat()
+        first, first_meta = await history_reconstruction.load_raw_block_observations(
+            device, interface, "ac", start, first_end, fetch_page=fetch_page)
+        assert [row["raw_block_id"] for row in first] == list(range(1, 12))
+        assert first_meta["cache_complete_window"] is True
+        assert calls[-1]["after"] is None
+
+        incremental, incremental_meta = (
+            await history_reconstruction.load_raw_block_observations(
+                device, interface, "ac", start, full_end,
+                fetch_page=fetch_page, after=20))
+        assert [row["raw_block_id"] for row in incremental] == list(range(21, 31))
+        assert calls[-1]["after"] == 20
+        assert incremental_meta["cache_complete_window"] is False
+
+        complete, complete_meta = (
+            await history_reconstruction.load_raw_block_observations(
+                device, interface, "ac", start, full_end, fetch_page=fetch_page))
+        assert [row["raw_block_id"] for row in complete] == list(range(1, 31))
+        assert calls[-1]["after"] is None
+        assert complete_meta["cache_complete_window"] is True
+        assert len(calls) == 3
+
+        cached, cached_meta = await history_reconstruction.load_raw_block_observations(
+            device, interface, "ac", start, full_end, fetch_page=fetch_page)
+        assert [row["raw_block_id"] for row in cached] == list(range(1, 31))
+        assert cached_meta["cache_hit"] is True
+        assert cached_meta["cache_complete_window"] is True
+        assert len(calls) == 3
+        stats = history_reconstruction.raw_observation_cache().stats()
+        assert stats["entries"] <= stats["max_entries"]
+        assert all(count <= stats["max_observations"]
+                   for count in stats["observations"])
+
+    asyncio.run(check())
+
+
+def test_shared_snapshot_series_incremental_uses_owner_pagination(
+        tmp_path, monkeypatch):
+    clock = FakeClock()
+    transport = _configured_transport()
+    owner, _ = _owner(tmp_path, transport, clock)
+    api, app, device, catalogue = _viewer_service(tmp_path, owner)
+    channel = "inverter_active_power_l1"
+    base = datetime(2027, 1, 1, 12, 0, tzinfo=timezone.utc)
+    start = base.isoformat()
+    end = (base + timedelta(seconds=1000)).isoformat()
+    calls = []
+
+    def sample(index):
+        at = (base + timedelta(seconds=index)).isoformat()
+        return {
+            "device_id": "inverter_home", "measurement_id": index,
+            "sequence": index, "name": channel, "series_id": channel,
+            "value": float(index), "unit": "W", "quality": "fresh",
+            "outcome": "success", "fresh": True, "error_category": None,
+            "error": None, "source": "omarchy_summary",
+            "catalogue_id": catalogue.id,
+            "catalogue_version": catalogue.version,
+            "decoder_version": "synthetic-decoder/1",
+            "recorded_at": at, "response_received_at": at,
+            "request_started_at": None, "resolution": "minute",
+            "aggregation": "mean", "sample_count": 60,
+        }
+
+    def page_payload(rows, *, has_more, next_after):
+        return {
+            "contract": "ari_sofar_local_acquisition_history_v1",
+            "device_id": "inverter_home", "enabled": True,
+            "start": start, "end": end, "channels": [channel],
+            "limit": 5000, "after": None,
+            "samples": rows, "has_more": has_more,
+            "next_after": next_after, "next_cursor": None,
+            "resolution": "minute", "history_source": "summaries",
+            "history_session": "session-route-1",
+            "storage": {"mode": "summaries", "measurement_rows": 900},
+            "retention": {"mode": "summaries", "summary_retention_days": 7},
+            "window": {"requested_start": start, "requested_end": end,
+                       "resolution": "minute", "exact_samples": False},
+            "query_error": None, "read_only": True,
+            "physical_write_capability": False,
+        }
+
+    async def fake_fetch_local_history(
+            _device, *, start=None, end=None, channels=None, limit=1000,
+            after=None, include_raw=False):
+        calls.append({"start": start, "end": end,
+                      "channels": list(channels or []), "limit": limit,
+                      "after": after, "include_raw": include_raw})
+        if after is None:
+            # The old route fetched the complete 900-row owner window before
+            # applying the Viewer-side incremental cursor.
+            return page_payload([sample(index) for index in range(1, 901)],
+                                has_more=False, next_after=None)
+        rows = [sample(index) for index in range(after + 1, 901)]
+        page = rows[:limit]
+        has_more = len(rows) > len(page)
+        return page_payload(
+            page, has_more=has_more,
+            next_after=page[-1]["measurement_id"] if has_more and page else None)
+
+    monkeypatch.setattr(routes, "_fetch_local_history", fake_fetch_local_history)
+    try:
+        async def check():
+            async with TestClient(TestServer(app)) as client:
+                url = "/api/v1/devices/inverter_home/history/series"
+                params = {"channel": channel, "start": start, "end": end,
+                          "limit": 3}
+                first = await (await client.get(url, params=params)).json()
+                assert [row["measurement_id"] for row in first["samples"]] == [
+                    898, 899, 900]
+                assert first["has_more"] is True
+                assert first["oldest_id"] == 898 and first["newest_id"] == 900
+                assert len(calls) == 1
+                assert calls[0]["limit"] == 5000 and calls[0]["after"] is None
+
+                calls.clear()
+                before = await (await client.get(url, params={
+                    **params, "before": first["oldest_id"]})).json()
+                assert [row["measurement_id"] for row in before["samples"]] == [
+                    895, 896, 897]
+                assert before["has_more"] is True
+                assert len(calls) == 1
+                assert calls[0]["limit"] == 5000 and calls[0]["after"] is None
+
+                calls.clear()
+                incremental = await (await client.get(url, params={
+                    **params, "after": 897})).json()
+                assert [row["measurement_id"] for row in incremental["samples"]] == [
+                    898, 899, 900]
+                assert incremental["has_more"] is False
+                assert incremental["oldest_id"] == 898
+                assert incremental["newest_id"] == 900
+                assert incremental["next_after"] is None
+                # Only the three incremental rows cross the Owner boundary.
+                assert calls == [{
+                    "start": start, "end": end, "channels": [channel],
+                    "limit": 3, "after": 897, "include_raw": False}]
+                assert incremental["resolution"] == "minute"
+                assert incremental["history_source"] == "summaries"
+                assert incremental["history_session"] == "session-route-1"
+                assert incremental["retention"]["summary_retention_days"] == 7
+                assert incremental["storage"]["measurement_rows"] == 900
+                assert incremental["window"]["resolution"] == "minute"
+                assert incremental["samples"][0]["recorded_at"] == sample(898)[
+                    "recorded_at"]
+                assert incremental["samples"][0]["source"] == "omarchy_summary"
+                assert incremental["samples"][0]["catalogue_id"] == catalogue.id
+                assert incremental["samples"][0]["decoder_version"] ==                     "synthetic-decoder/1"
+                assert incremental["samples"][0]["definition_status"] ==                     "current_catalogue_identity_matches"
+
+        asyncio.run(check())
+    finally:
+        api.stop()
+        owner.close()
 
 def test_local_history_reconstructs_single_missing_channel_and_invalid_is_400(
         tmp_path, monkeypatch):

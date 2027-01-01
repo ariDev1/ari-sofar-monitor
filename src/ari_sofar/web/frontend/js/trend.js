@@ -8,11 +8,25 @@
 const DEFAULT_GAP_SECONDS = 5;
 const DEFAULT_MIN_SAMPLES = 3;
 
+function numericValue(value) {
+  if (value === null || value === undefined || value === "") return null;
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
 function normalize(points) {
-  return points
-    .map(point => ({time: Number(point.time), value: Number(point.value)}))
-    .filter(point => Number.isFinite(point.time) && Number.isFinite(point.value))
-    .sort((a, b) => a.time - b.time);
+  return (points || [])
+    .map((point, index) => ({
+      time: Number(point?.time),
+      value: numericValue(point?.value),
+      index,
+    }))
+    .filter(point => Number.isFinite(point.time))
+    .sort((a, b) => a.time - b.time || a.index - b.index);
+}
+
+function isMeasured(point) {
+  return point.value !== null && Number.isFinite(point.value);
 }
 
 function median(values) {
@@ -36,6 +50,12 @@ export function rollingTrend(points, {
   const trend = [];
   let previousTime = null;
   for (const point of ordered) {
+    if (!isMeasured(point)) {
+      // A missing measurement is a hard discontinuity: no trend crosses it.
+      buffer.length = 0;
+      previousTime = null;
+      continue;
+    }
     if (previousTime !== null && point.time - previousTime > gapMs) buffer.length = 0;
     previousTime = point.time;
     buffer.push(point);
@@ -65,7 +85,15 @@ export function stepPath(points, {
   const segments = [];
   let current = null;
   let previous = null;
+  let count = 0;
+  let missing = 0;
   for (const point of ordered) {
+    if (!isMeasured(point)) {
+      current = null;
+      previous = null;
+      missing++;
+      continue;
+    }
     const px = x(point.time), py = clamp(y(point.value));
     if (!current || (previous && point.time - previous.time > gapMs)) {
       current = [];
@@ -73,6 +101,7 @@ export function stepPath(points, {
     }
     current.push({x: px, y: py, time: point.time, value: point.value});
     previous = point;
+    count++;
   }
   const commands = [];
   let breaks = 0;
@@ -86,7 +115,7 @@ export function stepPath(points, {
     breaks += segment.length > 1 ? 1 : 0;
   }
   return {d: commands.join(" "), segments: segments.length, breaks,
-    points: ordered.length};
+    points: count, missing};
 }
 
 // Thin linear path; available for channels where a straight connection is a
@@ -99,15 +128,23 @@ export function linePath(points, {
   const commands = [];
   let previous = null;
   let segments = 0;
+  let count = 0;
+  let missing = 0;
   for (const point of ordered) {
+    if (!isMeasured(point)) {
+      previous = null;
+      missing++;
+      continue;
+    }
     const px = round(x(point.time)), py = round(clamp(y(point.value)));
     if (!previous || point.time - previous.time > gapMs) {
       commands.push(`M ${px} ${py}`);
       segments++;
     } else commands.push(`L ${px} ${py}`);
     previous = point;
+    count++;
   }
-  return {d: commands.join(" "), segments, points: ordered.length};
+  return {d: commands.join(" "), segments, points: count, missing};
 }
 
 // Monotone cubic (Fritsch-Carlson) curve through derived trend points.
@@ -124,13 +161,23 @@ export function monotonePath(points, {
   const runs = [];
   let current = [];
   let previous = null;
+  let count = 0;
+  let missing = 0;
   for (const point of ordered) {
+    if (!isMeasured(point)) {
+      if (current.length) runs.push(current);
+      current = [];
+      previous = null;
+      missing++;
+      continue;
+    }
     if (previous && point.time - previous.time > gapMs) {
       if (current.length) runs.push(current);
       current = [];
     }
     current.push(point);
     previous = point;
+    count++;
   }
   if (current.length) runs.push(current);
   const commands = [];
@@ -168,7 +215,7 @@ export function monotonePath(points, {
         `${round(x(second.time))} ${round(clamp(y(second.value)))}`);
     }
   }
-  return {d: commands.join(" "), segments: runs.length, points: ordered.length};
+  return {d: commands.join(" "), segments: runs.length, points: count, missing};
 }
 
 function seconds(later, earlier) {
@@ -182,21 +229,32 @@ export function counterIncrements(points, {gapSeconds = 900} = {}) {
   const ordered = normalize(points);
   const gapMs = Math.max(0, Number(gapSeconds)) * 1000;
   const increments = [];
-  for (let index = 1; index < ordered.length; index++) {
-    const previous = ordered[index - 1], point = ordered[index];
+  let previous = null;
+  for (const point of ordered) {
+    if (!isMeasured(point)) {
+      increments.push({time: point.time, value: null, state: "missing",
+        previous: previous ? previous.time : null});
+      previous = null;
+      continue;
+    }
+    if (!previous) {
+      previous = point;
+      continue;
+    }
     if (point.time - previous.time > gapMs) {
       increments.push({time: point.time, value: null, state: "gap",
         previous: previous.time});
-      continue;
+    } else {
+      const delta = point.value - previous.value;
+      if (delta < 0) {
+        increments.push({time: point.time, value: null, state: "reset_or_rollover",
+          previous: previous.time, delta});
+      } else {
+        increments.push({time: point.time, value: delta, state: "increment",
+          previous: previous.time});
+      }
     }
-    const delta = point.value - previous.value;
-    if (delta < 0) {
-      increments.push({time: point.time, value: null, state: "reset_or_rollover",
-        previous: previous.time, delta});
-      continue;
-    }
-    increments.push({time: point.time, value: delta, state: "increment",
-      previous: previous.time});
+    previous = point;
   }
   return increments;
 }

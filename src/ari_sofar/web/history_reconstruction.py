@@ -108,7 +108,9 @@ class BoundedRawObservationCache:
         if was_trimmed and ordered:
             oldest_kept_time = _obs_time(ordered[0][1])
             previous_start = entry_meta.get("covered_start")
-            if not previous_start or oldest_kept_time > previous_start:
+            # Never invent a coverage start when the entry had no proven
+            # coverage; only trim the start of an already-covered window.
+            if previous_start is not None and oldest_kept_time > previous_start:
                 entry_meta["covered_start"] = oldest_kept_time
         with self._lock:
             self._entries[key] = {
@@ -269,6 +271,10 @@ async def load_raw_block_observations(
                 recorded_dt = start_dt
             if start_dt <= recorded_dt <= end_dt:
                 selected.append(dict(observation))
+        retention_truncated = bool(
+            cached.get("oldest_available_at") is not None and
+            start_dt < _parse_ts(cached["oldest_available_at"]) -
+            timedelta(seconds=1))
         metadata = {
             "history_session": cached_session,
             "block_name": block_name,
@@ -280,25 +286,34 @@ async def load_raw_block_observations(
             "raw_history_seconds": cached.get("raw_history_seconds"),
             "oldest_available_at": cached.get("oldest_available_at"),
             "newest_available_at": cached.get("newest_available_at"),
-            "retention_truncated": bool(
-                cached.get("oldest_available_at") is not None and
-                start_dt < _parse_ts(cached["oldest_available_at"]) -
-                timedelta(seconds=1)),
+            "retention_truncated": retention_truncated,
             "requested_start": start_iso,
             "requested_end": end_iso,
             "cache_hit": True,
-            "cache_complete_window": True,
+            "cache_complete_window": not retention_truncated,
             "cache_entries": cache.stats()["entries"],
         }
         return selected, metadata
+    cached_coverage_valid = bool(
+        cached is not None and cached_session is not None and
+        covered_start is not None and covered_end is not None)
+    continuous_extension = False
     fetch_after: int | None = after
-    if (cached is not None and cached_session is not None and
-            covered_start is not None and start_dt >= covered_start):
-        if after is None or (isinstance(cached_oldest_id, int) and
-                             after >= cached_oldest_id):
-            if isinstance(cached_newest_id, int):
-                fetch_after = max(after or 0, cached_newest_id)
-            else:
+    if cached_coverage_valid and start_dt >= covered_start:
+        if (isinstance(cached_newest_id, int) and
+                not isinstance(cached_newest_id, bool)):
+            if after is None:
+                fetch_after = cached_newest_id
+                continuous_extension = True
+            elif (isinstance(cached_oldest_id, int) and
+                  not isinstance(cached_oldest_id, bool) and
+                  cached_oldest_id <= after <= cached_newest_id):
+                fetch_after = cached_newest_id
+                continuous_extension = True
+            elif after > cached_newest_id:
+                # Cursor beyond the cached tail leaves an unproven gap
+                # between cached_newest_id and after: fetch the requested
+                # tail but do not claim contiguous cache coverage.
                 fetch_after = after
     fetched, fetched_session, meta = await _fetch_raw_pages(
         device, interface, block_name, start_iso, end_iso,
@@ -309,6 +324,9 @@ async def load_raw_block_observations(
         cached_observations = None
         covered_start = None
         covered_end = None
+        cached_coverage_valid = False
+        continuous_extension = False
+        cached_session = fetched_session
         if fetch_after is not None:
             fetched, fetched_session, meta = await _fetch_raw_pages(
                 device, interface, block_name, start_iso, end_iso,
@@ -369,20 +387,26 @@ async def load_raw_block_observations(
     effective_end = (min(end_dt, newest_dt)
                      if newest_dt is not None else None)
     full_window_fetch = (after is None and fetch_after is None)
+    new_covered_start: datetime | None = None
+    new_covered_end: datetime | None = None
     if full_window_fetch:
-        new_covered_start: datetime | None = start_dt
-        new_covered_end: datetime | None = effective_end
-    elif cached is not None and covered_start is not None and covered_end is not None:
+        new_covered_start = start_dt
+        new_covered_end = effective_end
+    elif (continuous_extension and cached_coverage_valid and
+          cached is not None and covered_start is not None and
+          covered_end is not None and start_dt >= covered_start):
         if start_dt <= covered_end + timedelta(seconds=1):
-            new_covered_start = min(covered_start, start_dt)
+            new_covered_start = covered_start
             new_covered_end = (max(covered_end, effective_end)
                                if effective_end is not None else covered_end)
         else:
+            # Fetching after the cached newest observation is continuous for
+            # a window that starts after the cached coverage end, but the old
+            # range and the new window must not be stitched across the gap.
             new_covered_start = start_dt
             new_covered_end = effective_end
-    else:
-        new_covered_start = None
-        new_covered_end = effective_end
+    # Any other case (notably an after cursor beyond cached_newest_id) has an
+    # unproven gap; leave coverage unset and require a full fetch next time.
     metadata = {
         "history_session": session,
         "block_name": block_name,
@@ -397,8 +421,12 @@ async def load_raw_block_observations(
         "retention_truncated": retention_truncated,
         "requested_start": start_iso,
         "requested_end": end_iso,
-        "cache_hit": bool(cached is not None and fetch_after is not None and
-                          not fetched),
+        "cache_hit": bool(continuous_extension and cached is not None and
+                          fetch_after is not None and not fetched),
+        "cache_complete_window": bool(
+            not retention_truncated and new_covered_start is not None and
+            new_covered_end is not None and start_dt >= new_covered_start and
+            end_dt <= new_covered_end),
         "cache_entries": cache.stats()["entries"],
     }
     cache.store(key, session, list(merged.values()), metadata={
