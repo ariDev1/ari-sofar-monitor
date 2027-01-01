@@ -42,7 +42,7 @@ viewer interface, virtual-bench extension or Labor control was performed.
 | Mode | `0x1110/1` | 0 self-use, 3 Passive, 4 Peak Shaving; V1.41/V1.43 add 5 off-grid, 6 generator, 7 feed-in priority | `0` self-use | `0` self-use |
 | PCC sample source | `0x1060/1` | 0 not used, 1 power meter, 2 CT, 3 ARPC, 4 collector | `[1]` meter (research read; mask unsupported) | `[0]` not used (research read; mask unsupported) |
 | CT ratio | `0x1062/1` | configured current ratio | `40` | `40` |
-| EPS control | `0x1029/1` | 0 off, 1 on/prohibit cold start, 2 on/allow cold start | `0` | `1` |
+| EPS control | `0x1029/1` | 0 off, 1 on/prohibit cold start, 2 on/allow cold start | Physically confirmed enabled by operator LCD photographs 2026-12-19; exact enum pending fresh read (2026-12-14 `[0]` is historical only, not current) | 2026-12-14 digital `[1]`; fresh read pending |
 | External generation power | `0x04AE/1` | U16 ×0.01 kW = 10 W/LSB, RO, `PV-Ext Power` external power generation | `0` in every retained cycle | `0` in every retained cycle |
 | Total system load power | `0x04AF/1` | U16 ×0.01 kW = 10 W/LSB, RO, `Total load power`; cannot be negative | nonzero ~96 % cycles, mean ~77–78 W, max 280–350 W | nonzero ~20–23 % cycles, mean ~6–8 W, max 750–1300 W |
 | External meter auto-ID status | `0x7080/1` | V1.22: 0 not activated, 1 in progress, 2 success, 3 failed; bits4–15 type reserved | not acquired | not acquired |
@@ -166,11 +166,17 @@ no second meter, and `0x04AE=0` in all retained ARI/Labor cycles. It is also
 not consistent with Off-grid/DG charging (§7.3.6) or Manual Genset Mode
 (§7.3.7), because both devices are in Self-use (`0x1110=0`) and retained
 Labor states are grid-connected state 2 except the separate 14:44 EPS/fault
-episode; ARI is also Self-use with `0x1029=0` and Labor has `0x1029=1`.
+episode; ARI is also Self-use. ARI EPS is physically confirmed enabled by
+operator LCD photographs dated 2026-12-19 (the earlier 2026-12-14 digital
+`0x1029=0` reading is historical only and not current; exact enum pending
+fresh read); Labor's 2026-12-14 digital read is `0x1029=1`, pending fresh
+confirmation.
 
 Confidence is limited: SOFAR does not document internal classification of
 negative phase/load power as charging energy, and the exact reported Labor
-delta-cap transition was not captured. To reproduce the behavior at ARI
+delta-cap transition was not captured. Operator-supplied schematic (provided by the operator) places
+Emonio upstream of the experimental DC circuit supply and the CHINT inverter
+branch; this is operator-provided topology, not independently verified wiring. To reproduce the behavior at ARI
 through the existing viewer, the next controlled test should use the already
 restricted session/review/restore workflow, preserve the panel, and compare
 matched Self-use conditions (same `0x1060`/EPS/Unbalanced Support/feed-in

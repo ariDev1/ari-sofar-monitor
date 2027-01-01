@@ -32,6 +32,8 @@ visible and comparable only through an explicit offline comparison.
 | `ari_sofar.chint.comparison` | Time-aligned offline comparison, missing/stale coverage, polarity and phase mapping, integration and counter deltas. |
 | `ari_sofar.chint.registry` | Local passive meter identity registry (`meters.toml`), separate from device configuration. |
 | `ari_sofar.chint.demo` | Deterministic synthetic inverter/meter databases for offline demonstration. |
+| `ari_sofar.chint.capture` | Bounded receive-only raw byte capture to timestamped replay JSONL (O_RDONLY source, no transmit method, raw sidecar). |
+| `ari_sofar.three_source` | Offline synchronized Emonio/CHINT/SOFAR PCC comparison with explicit clock offsets, phase-mapping uncertainty, CT/PT provenance, statistics and SVG plots. |
 
 ## Passive receive-only guarantees
 

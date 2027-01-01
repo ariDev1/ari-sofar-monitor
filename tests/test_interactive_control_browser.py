@@ -1744,6 +1744,99 @@ def test_operating_mode_dependent_controls_and_restoration_availability(tmp_path
         service["stop"]()
 
 
+def test_ems_strategy_preview_only_and_authorized_local_draft(tmp_path):
+    playwright = pytest.importorskip("playwright.sync_api")
+    service = _start_control_service(tmp_path, with_template=True)
+    try:
+        with playwright.sync_playwright() as tool:
+            browser = tool.chromium.launch()
+            context = browser.new_context(viewport={"width": 1024, "height": 1024})
+            page = context.new_page()
+            errors = []
+            page.on("pageerror", lambda error: errors.append(str(error)))
+            try:
+                _open_control_workspace(page, service)
+                card = page.locator("#control-ems-strategy-card")
+                card.locator("summary").click()
+                select = page.locator("#control-ems-strategy-select")
+                power = page.locator("#control-ems-strategy-power")
+                preview = page.locator("#control-ems-strategy-preview")
+                load = page.locator("#control-ems-strategy-load")
+                note = page.locator("#control-ems-strategy-note")
+                assert select.input_value() == "manual"
+                select.select_option("autonomous")
+                assert power.is_hidden() and load.is_hidden()
+                for strategy, expected in (
+                    ("prevent_discharge", "Gdes 0 W · Blo 0 W · Bup 100 W"),
+                    ("request_charge", "Gdes 0 W · Blo 100 W · Bup 100 W"),
+                    ("prevent_charge", "Gdes 0 W · Blo -100 W · Bup 0 W"),
+                    ("request_discharge", "Gdes 0 W · Blo -100 W · Bup -100 W"),
+                ):
+                    select.select_option(strategy)
+                    assert load.is_disabled()
+                    power.fill("100")
+                    assert preview.inner_text() == expected
+                    assert load.is_disabled()
+                assert "Negative Bup" in note.inner_text()
+                power.fill("1.5")
+                assert preview.is_hidden() and load.is_disabled()
+                assert "positive integer" in note.inner_text()
+                assert service["fake_client"].writes == []
+
+                _authorize_ui(page)
+                select.select_option("prevent_discharge")
+                power.fill("100")
+                assert load.is_disabled()
+                page.locator("#control-mode-select").select_option("3")
+                assert load.is_disabled()
+                page.locator("#control-mode-apply").click()
+                page.wait_for_function(
+                    "() => !document.getElementById('control-ems-strategy-load').disabled",
+                    timeout=25000)
+                assert service["fake_client"].writes == [(0x1110, [3])]
+                assert page.locator("#control-bup-number").input_value() == "0"
+                load.click()
+                assert page.locator("#control-gdes-number").input_value() == "0"
+                assert page.locator("#control-blo-number").input_value() == "0"
+                assert page.locator("#control-bup-number").input_value() == "100"
+                assert service["fake_client"].writes == [(0x1110, [3])]
+                assert "No command sent" in page.locator("#control-message").inner_text()
+                select.select_option("request_charge")
+                power.fill("50")
+                assert page.locator("#control-blo-number").input_value() == "0"
+                assert page.locator("#control-bup-number").input_value() == "100"
+                power.fill("2147483647")
+                assert load.is_disabled()
+                assert "outside" in note.inner_text()
+                select.select_option("request_discharge")
+                power.fill("100")
+                assert load.is_disabled()
+                assert "Negative Bup" in note.inner_text()
+                assert service["fake_client"].writes == [(0x1110, [3])]
+
+                _refresh_control_evidence_timestamps(service["production"], service["home"].id)
+                page.locator("#control-restore-finish").click()
+                page.wait_for_function(
+                    """() => /restored and verified/.test(
+                        document.getElementById('control-message')?.textContent || '') &&
+                        /session finished/.test(
+                        document.getElementById('control-message')?.textContent || '')""",
+                    timeout=30000)
+                assert service["fake_client"].writes == [(0x1110, [3]), (0x1110, [0])]
+                page.locator("#device-select").select_option(service["lab"].id)
+                card.wait_for(state="hidden", timeout=15000)
+                page.locator("#device-select").select_option(service["home"].id)
+                card.wait_for(state="visible", timeout=15000)
+                assert not card.evaluate("e => e.open")
+                assert select.input_value() == "manual"
+                assert not errors, errors
+            finally:
+                context.close()
+                browser.close()
+    finally:
+        service["stop"]()
+
+
 def test_refusal_feedback_is_concise_and_diagnostics_keep_technical_evidence(tmp_path):
     playwright = pytest.importorskip("playwright.sync_api")
     service = _start_control_service(tmp_path, with_template=True)

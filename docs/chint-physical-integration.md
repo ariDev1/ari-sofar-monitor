@@ -27,6 +27,14 @@ of authorization.
 | CT/PT ratios | `0x0006` and `0x0007` must be observed; no ratio is assumed. |
 | Inverter forwarding | No documented supported forwarding path was found. Do not use the SOLARMAN logger as a meter proxy. |
 
+Existing host context (2026-12-19): ARI's Omarchy gateway owns the existing
+FTDI FT232R USB/RS485 adapter on the ARI inverter remote RS485 port
+(`inverter_1`); it is not on and must not be reused for the inverter↔CHINT meter
+bus. Labor uses only the SOLARMAN V5 network logger and has no configured
+gateway/USB-RS485 adapter. A separate isolated receive-only tap/adapter and
+capture host are required for each meter bus; see
+[PCC feedback-path commissioning plan](research/pcc-feedback-path-commissioning-plan.md).
+
 ## 2. Required interface
 
 A **galvanically isolated, receive-only RS485 listener**. Minimum properties:
@@ -101,6 +109,13 @@ follows:
    whichever comes first. Preserve each chunk with a UTC observation timestamp;
    the replay record format is:
    `{"observed_at": "...+00:00", "direction": "request|response", "hex": "..."}`.
+   The implemented bounded receive-only helper is
+   `ari-sofar --config config.toml meters capture --source ... --output ... --confirm-receive-only`
+   (hard limits `max_seconds <= 600`, `max_frames <= 500`; raw chunks preserved
+   in a companion `.raw.jsonl`; no transmit method). It accepts a read-only
+   source path, stdin/pipe or an externally captured byte stream and writes
+   replay-compatible JSONL. See
+   [CHINT capture and three-source analysis](chint-capture-and-three-source-analysis.md).
 5. Stop immediately if the inverter reports a communication alarm, the meter
    stops being polled, the bus is disturbed, or any unexpected traffic appears.
 6. Do not issue any FC03 request, write, selector change or scan from the

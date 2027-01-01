@@ -114,6 +114,39 @@ const SCHEDULE_FIELDS = [
    tooltip: "Battery Passive upper bound Bup (0x118B/2, atomic 0x1187/6 block): " +
      "maximum charging power; Blo <= Bup"},
 ];
+// EMS intent previews translate into the existing six-word draft only.
+// These are requested bounds, not guaranteed power flows or new command scopes.
+const EMS_STRATEGIES = [
+  {id: "manual", label: "Manual settings", description: "Edit Gdes / Blo / Bup directly."},
+  {id: "autonomous", label: "Autonomous operation",
+   description: "Use the existing Operating mode control or Restore & finish. No schedule is generated."},
+  {id: "prevent_discharge", label: "Prevent battery discharge",
+   description: "Permit charging while requesting zero grid exchange. Does not guarantee zero import."},
+  {id: "request_charge", label: "Request battery charging",
+   description: "Request equal positive battery bounds. This may require active grid import."},
+  {id: "prevent_charge", label: "Prevent battery charge",
+   description: "Permit discharging while requesting zero grid exchange."},
+  {id: "request_discharge", label: "Request battery discharging",
+   description: "Request equal negative battery bounds. Grid export may result; current reviewed Bup bounds prohibit this."},
+];
+
+export function previewEmsStrategy(id, powerText) {
+  const strategy = EMS_STRATEGIES.find(item => item.id === id);
+  if (!strategy) return {values: null, error: "Unknown strategy."};
+  if (["manual", "autonomous"].includes(id)) return {values: null, error: ""};
+  const power = typeof powerText === "string" && powerText.trim() !== ""
+    ? Number(powerText) : NaN;
+  if (!Number.isInteger(power) || power <= 0 || power > 2147483647)
+    return {values: null, error: "Enter a positive integer power in W."};
+  const bounds = {
+    prevent_discharge: [0, power],
+    request_charge: [power, power],
+    prevent_charge: [-power, 0],
+    request_discharge: [-power, -power],
+  }[id];
+  return {values: {gdes_w: 0, blo_w: bounds[0], bup_w: bounds[1]}, error: ""};
+}
+
 const EXTENDED_SCHEDULE_FIELDS = [
   {key: "allowed_feed_in_w", short: "allowed-feed-in", title: "Allowed feed-in power",
    semantics: "sign conflict unresolved"},
@@ -144,6 +177,8 @@ const state = {
   busy: false,
   message: "",
   scheduleDrafts: {gdes_w: null, blo_w: null, bup_w: null},
+  emsStrategy: "manual",
+  emsStrategyPower: "",
   extendedDrafts: {allowed_feed_in_w: null, allowed_grid_import_w: null},
   modeDraft: null,
   remoteDraftMode: "reactive_q",
@@ -760,6 +795,88 @@ function scheduleApplyReason(payload, manual, session, values) {
   return "";
 }
 
+// Fail closed if explicit active authorization bounds are unavailable. The
+// preview remains visible and does not change manual drafts until explicitly staged.
+function emsStrategyDraftReason(payload, manual, session, values) {
+  if (!values) return "No Passive schedule to load.";
+  if (!state.active || state.error || !payload || controlCapabilityNote(payload))
+    return "Current control state unavailable.";
+  // The reviewed six-word command never supports a negative Bup.
+  if (values.bup_w < 0) return "Negative Bup is outside the reviewed six-word control scope.";
+  const proposed = manual?.schedule_control?.bounds;
+  const active = manual?.schedule_control?.authorized_bounds;
+  for (const spec of SCHEDULE_FIELDS) {
+    const bounds = proposed?.[spec.key];
+    if (!Array.isArray(bounds) || bounds.length !== 2 ||
+        !bounds.every(Number.isInteger) || bounds[0] > bounds[1])
+      return "Explicit schedule bounds unavailable.";
+    if (values[spec.key] < bounds[0] || values[spec.key] > bounds[1])
+      return `${spec.title} is outside the reviewed bounds ${bounds[0]}..${bounds[1]} W.`;
+  }
+  if (verifiedActualMode(payload, manual) !== 3 ||
+      functionOperatingStatus(payload, "gdes") !== "applicable")
+    return "Requires verified Passive mode.";
+  const reason = scheduleApplyReason(payload, manual, session, values);
+  if (reason) return reason;
+  for (const spec of SCHEDULE_FIELDS) {
+    const bounds = active?.[spec.key];
+    if (!Array.isArray(bounds) || bounds.length !== 2 ||
+        !bounds.every(Number.isInteger) || bounds[0] > bounds[1])
+      return "Explicit active authorization bounds unavailable.";
+    if (values[spec.key] < bounds[0] || values[spec.key] > bounds[1])
+      return `${spec.title} is outside the active authorization bounds ${bounds[0]}..${bounds[1]} W.`;
+  }
+  if (state.modeDraft !== null && state.modeDraft !== 3)
+    return "Resolve the pending operating-mode draft first.";
+  return "";
+}
+
+function renderEmsStrategy(payload, manual, session) {
+  const e = state.elements;
+  e.emsStrategyCard.hidden = !payload?.control_allowed || Boolean(controlCapabilityNote(payload)) ||
+    !manual?.schedule_control;
+  e.emsStrategySelect.value = state.emsStrategy;
+  if (e.emsStrategyPower.value !== state.emsStrategyPower)
+    e.emsStrategyPower.value = state.emsStrategyPower;
+  const strategy = EMS_STRATEGIES.find(item => item.id === state.emsStrategy);
+  const usesPower = !["manual", "autonomous"].includes(state.emsStrategy);
+  e.emsStrategyPowerRow.hidden = !usesPower;
+  e.emsStrategyLoad.hidden = !usesPower;
+  sameText(e.emsStrategyDescription, strategy?.description || "");
+  const preview = previewEmsStrategy(state.emsStrategy, state.emsStrategyPower);
+  const reason = preview.error || (usesPower
+    ? emsStrategyDraftReason(payload, manual, session, preview.values) : "");
+  sameText(e.emsStrategyPreview, preview.values
+    ? `Gdes ${preview.values.gdes_w} W · Blo ${preview.values.blo_w} W · Bup ${preview.values.bup_w} W`
+    : "");
+  e.emsStrategyPreview.hidden = !preview.values;
+  sameText(e.emsStrategyNote, reason || (usesPower
+    ? "Load the preview into the manual draft, then review and use Apply schedule separately." : ""));
+  e.emsStrategyNote.hidden = !usesPower;
+  e.emsStrategyLoad.disabled = !usesPower || !preview.values || Boolean(reason) ||
+    e.emsStrategyCard.hidden;
+  e.emsStrategyLoad.title = reason || "Copy into local manual draft only; no command is sent.";
+  e.emsStrategySelect.disabled = Boolean(state.busy);
+  e.emsStrategyPower.disabled = Boolean(state.busy);
+}
+
+function loadEmsStrategyDraft() {
+  const payload = currentPayload();
+  const manual = payload?.manual_research || {};
+  const session = payload?.session || null;
+  const preview = previewEmsStrategy(state.emsStrategy, state.emsStrategyPower);
+  if (preview.error || !preview.values ||
+      emsStrategyDraftReason(payload, manual, session, preview.values)) {
+    render();
+    return;
+  }
+  // Local draft assignment only. Deliberately never invokes propose/review/apply,
+  // changes operating mode, creates authorization or modifies the restoration snapshot.
+  state.scheduleDrafts = {...preview.values};
+  state.message = "EMS strategy copied to manual schedule draft. No command sent. Review values before Apply schedule.";
+  render();
+}
+
 function scheduleChangeLabel(values, current) {
   const changed = SCHEDULE_FIELDS.filter(spec =>
     current[spec.key] === null || values[spec.key] !== current[spec.key]);
@@ -1094,6 +1211,35 @@ function mountSkeleton() {
   const scheduleHint = el("span", {className: "control-inline-hint", id: "control-schedule-hint", hidden: true}, "");
   const modeNote = el("p", {className: "control-note control-note-compact", id: "control-mode-availability", hidden: true}, "");
   settingsCard.append(modeHeading, modeRow, modeVerified, modeDescription, modeNote);
+
+  // Strategy preview is separate from the verified operating mode and manual draft.
+  const emsStrategyCard = el("details", {className: "control-card control-technical-details",
+    id: "control-ems-strategy-card", hidden: true});
+  const emsStrategyHeading = el("summary", {}, "Energy management strategy · preview");
+  const emsStrategySelect = el("select", {id: "control-ems-strategy-select",
+    "aria-label": "Energy management strategy"});
+  for (const strategy of EMS_STRATEGIES)
+    emsStrategySelect.append(el("option", {value: strategy.id}, strategy.label));
+  const emsStrategyDescription = el("p", {className: "control-target-desc",
+    id: "control-ems-strategy-description"}, "");
+  const emsStrategyPowerRow = el("label", {className: "control-field",
+    for: "control-ems-strategy-power", hidden: true});
+  const emsStrategyPower = el("input", {type: "number", min: "1", max: "2147483647",
+    step: "1", id: "control-ems-strategy-power", placeholder: "Power (W)",
+    "aria-label": "Strategy battery power in watts"});
+  emsStrategyPowerRow.append(el("span", {}, "Battery power magnitude (W)"), emsStrategyPower);
+  const emsStrategyPreview = el("p", {className: "control-note",
+    id: "control-ems-strategy-preview", "aria-live": "polite", hidden: true}, "");
+  const emsStrategyNote = el("p", {className: "control-note",
+    id: "control-ems-strategy-note", "aria-live": "polite", hidden: true}, "");
+  const emsStrategyActions = el("div", {className: "control-button-row"});
+  const emsStrategyLoad = el("button", {type: "button", id: "control-ems-strategy-load",
+    disabled: true, hidden: true}, "Load schedule draft");
+  emsStrategyActions.append(emsStrategyLoad);
+  const emsStrategySelectorRow = el("div", {className: "control-setting-row"});
+  emsStrategySelectorRow.append(emsStrategySelect);
+  emsStrategyCard.append(emsStrategyHeading, emsStrategySelectorRow, emsStrategyDescription,
+    emsStrategyPowerRow, emsStrategyPreview, emsStrategyActions, emsStrategyNote);
 
   // Grid (PCC) — Gdes Passive target and feed-in limitation share the grid
   // connection point, but remain separate commands and authorization scopes.
@@ -1462,7 +1608,7 @@ function mountSkeleton() {
     id: "control-ac-load-scope"},
     "AC LOAD / EPS: monitoring only · no independently commissioned direct power control.");
   const controlsColumn = el("div", {className: "control-controls-column"});
-  controlsColumn.append(settingsCard, gridBlock, remoteBlock, scheduleBlock,
+  controlsColumn.append(settingsCard, emsStrategyCard, gridBlock, remoteBlock, scheduleBlock,
     acLoadScopeNote);
   const observationColumn = el("div", {className: "control-observation-column"});
   observationColumn.append(experimentCard, commissioning);
@@ -1482,6 +1628,8 @@ function mountSkeleton() {
     authTechnical, authTechnicalBody, authValidityDetail,
     settingsStatus, modeHeading, modeActual: document.getElementById("control-mode-actual"),
     modeSelect, modeApply, modeVerified, modeNote, modeDescription,
+    emsStrategyCard, emsStrategySelect, emsStrategyDescription, emsStrategyPowerRow,
+    emsStrategyPower, emsStrategyPreview, emsStrategyNote, emsStrategyLoad,
     gridBlock, gridDescription, gdesGroup, feedInDescription,
     batteryDescription, scheduleAtomicNote,
     commissioningRemoteHeading, acLoadScopeNote,
@@ -1524,6 +1672,16 @@ function mountSkeleton() {
   };
 
   // Listeners
+  emsStrategySelect.addEventListener("change", () => {
+    state.emsStrategy = emsStrategySelect.value;
+    state.emsStrategyPower = "";
+    render();
+  });
+  emsStrategyPower.addEventListener("input", () => {
+    state.emsStrategyPower = emsStrategyPower.value;
+    render();
+  });
+  emsStrategyLoad.addEventListener("click", loadEmsStrategyDraft);
   for (const spec of SCHEDULE_FIELDS) {
     const row = scheduleRows[spec.key];
     row.slider.addEventListener("input", () => {
@@ -1662,6 +1820,9 @@ function resetWorkspaceForDevice(deviceId) {
   state.busy = false;
   state.message = "";
   clearScheduleDrafts();
+  state.emsStrategy = "manual";
+  state.emsStrategyPower = "";
+  if (state.elements?.emsStrategyCard) state.elements.emsStrategyCard.open = false;
   state.feedInDraftMode = null;
   state.feedInDraftPower = null;
   state.remoteOnOffDraft = null;
@@ -2649,6 +2810,7 @@ function renderSettings(payload, manual, session) {
     e.scheduleHint.hidden = true;
   }
 
+  renderEmsStrategy(payload, manual, session);
   const passiveActive = Number(verifiedMode) === 3 &&
     functionOperatingStatus(payload, "gdes") === "applicable";
   e.scheduleBlock.dataset.applicable = String(passiveActive);
@@ -3857,6 +4019,8 @@ function render() {
                        "baselineRecapture"]) {
       if (e[key]) e[key].disabled = true;
     }
+    if (e.emsStrategyCard) e.emsStrategyCard.hidden = true;
+    if (e.emsStrategyLoad) e.emsStrategyLoad.disabled = true;
     if (e.remoteValue) e.remoteValue.disabled = true;
     if (e.remoteSlider) e.remoteSlider.disabled = true;
     for (const row of Object.values(e.scheduleRows || {})) {

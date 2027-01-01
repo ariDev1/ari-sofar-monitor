@@ -470,6 +470,79 @@ def test_export_streams_original_words_and_signed_values(tmp_path):
     asyncio.run(check())
 
 
+def test_export_summary_counts_multi_device_empty_and_validation(tmp_path):
+    settings, database = fixture(tmp_path)
+    now = datetime.now(timezone.utc)
+    start = (now - timedelta(minutes=5)).isoformat()
+    end = (now + timedelta(minutes=5)).isoformat()
+
+    async def check():
+        async with TestClient(TestServer(create_app(settings, {DEVICE.id: CAT, OTHER.id: CAT},
+                                               database, start_workers=False))) as client:
+            single = await client.get("/api/v1/export/summary", params={
+                "device": DEVICE.id, "start": start, "end": end,
+                "layer": "decoded"})
+            assert single.status == 200
+            payload = await single.json()
+            assert payload["timezone"] == "UTC"
+            assert payload["layer"] == "decoded"
+            assert list(payload["devices"]) == [DEVICE.id]
+            entry = payload["devices"][DEVICE.id]
+            assert entry["sample_count"] == entry["decoded_samples"] > 0
+            assert entry["raw_blocks"] > 0
+            assert entry["sample_unit"] == "samples"
+            assert payload["total_sample_count"] == entry["sample_count"]
+            with sqlite3.connect(database) as db:
+                expected = db.execute(
+                    """SELECT count(*) FROM measurements WHERE device_id=?
+                       AND response_received_at BETWEEN ? AND ?""",
+                    (DEVICE.id, start, end)).fetchone()[0]
+                expected_raw = db.execute(
+                    """SELECT count(*) FROM blocks WHERE device_id=?
+                       AND request_started_at BETWEEN ? AND ?""",
+                    (DEVICE.id, start, end)).fetchone()[0]
+            assert entry["decoded_samples"] == expected
+            raw = await (await client.get("/api/v1/export/summary", params={
+                "device": DEVICE.id, "start": start, "end": end,
+                "layer": "raw"})).json()
+            assert raw["devices"][DEVICE.id]["sample_count"] == expected_raw
+            assert raw["devices"][DEVICE.id]["sample_unit"] == "raw blocks"
+            calculated = await (await client.get("/api/v1/export/summary", params={
+                "device": DEVICE.id, "start": start, "end": end,
+                "layer": "calculated"})).json()
+            calc_entry = calculated["devices"][DEVICE.id]
+            assert calc_entry["sample_count"] == calc_entry["calculated_source_blocks"] > 0
+            assert calc_entry["sample_unit"] == "calculated source blocks"
+
+            both = await (await client.get("/api/v1/export/summary", params=[
+                ("device", DEVICE.id), ("device", OTHER.id),
+                ("start", start), ("end", end), ("layer", "decoded")])).json()
+            assert list(both["devices"]) == [DEVICE.id, OTHER.id]
+            assert all(both["devices"][key]["sample_count"] > 0
+                       for key in (DEVICE.id, OTHER.id))
+            assert both["total_sample_count"] == sum(
+                item["sample_count"] for item in both["devices"].values())
+
+            empty = await (await client.get("/api/v1/export/summary", params={
+                "device": DEVICE.id, "start": "2020-01-01T00:00:00Z",
+                "end": "2020-01-01T00:05:00Z", "layer": "decoded"})).json()
+            assert empty["devices"][DEVICE.id]["sample_count"] == 0
+            assert empty["total_sample_count"] == 0
+
+            assert (await client.get("/api/v1/export/summary", params={
+                "device": DEVICE.id, "start": start, "end": end,
+                "layer": "bogus"})).status == 400
+            assert (await client.get("/api/v1/export/summary", params={
+                "device": DEVICE.id, "start": start, "end": end,
+                "layer": "decoded", "format": "csv"})).status == 200
+            assert (await client.get("/api/v1/export/summary", params={
+                "device": DEVICE.id, "start": "2020-01-01T00:00:00Z",
+                "end": "2040-01-01T00:00:00Z"})).status == 400
+            assert (await client.get("/api/v1/export/summary", params={
+                "device": "unknown", "start": start, "end": end})).status == 404
+    asyncio.run(check())
+
+
 def test_web_export_keeps_malformed_received_words_and_failed_request_metadata(tmp_path):
     settings, database = fixture(tmp_path)
     class Malformed:

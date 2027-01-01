@@ -83,6 +83,45 @@ def parser():
     compare_command.add_argument("--tolerance", type=float, default=2.0)
     compare_command.add_argument("--database")
     compare_command.add_argument("--registry")
+    capture_command = meters_commands.add_parser("capture")
+    capture_command.add_argument("--source", required=True,
+                                 help="read-only serial path, file/pipe, or - for stdin")
+    capture_command.add_argument("--output", required=True,
+                                 help="replay-compatible timestamped JSONL output")
+    capture_command.add_argument("--raw-output",
+                                 help="raw timestamped byte chunks JSONL (default: <output>.raw.jsonl)")
+    capture_command.add_argument("--max-seconds", type=float, default=600.0)
+    capture_command.add_argument("--max-frames", type=int, default=500)
+    capture_command.add_argument("--max-bytes", type=int, default=1024 * 1024)
+    capture_command.add_argument("--inter-frame-gap-s", type=float, default=0.02)
+    capture_command.add_argument("--read-timeout-s", type=float, default=0.2)
+    capture_command.add_argument("--baud", type=int)
+    capture_command.add_argument("--parity", choices=("N", "E", "O"))
+    capture_command.add_argument("--bytesize", type=int, choices=(5, 6, 7, 8))
+    capture_command.add_argument("--stopbits", type=int, choices=(1, 2))
+    capture_command.add_argument("--confirm-receive-only", action="store_true",
+                                 help="confirm hardware TX is disabled and source is listen-only")
+    compare_sources = meters_commands.add_parser("compare-three-source")
+    compare_sources.add_argument("--emonio-export", required=True)
+    compare_sources.add_argument("--chint-export", required=True)
+    compare_sources.add_argument("--sofar-export", required=True)
+    compare_sources.add_argument("--start")
+    compare_sources.add_argument("--end")
+    compare_sources.add_argument("--anchor", choices=("emonio", "chint", "sofar"),
+                                 default="emonio")
+    compare_sources.add_argument("--tolerance", type=float, default=2.0)
+    compare_sources.add_argument("--clock-offset-emonio-s", type=float, default=0.0)
+    compare_sources.add_argument("--clock-offset-chint-s", type=float, default=0.0)
+    compare_sources.add_argument("--clock-offset-sofar-s", type=float, default=0.0)
+    compare_sources.add_argument("--phase-map", help="JSON object mapping a/b/c/total to L1/L2/L3/total")
+    compare_sources.add_argument("--phase-mapping-status")
+    compare_sources.add_argument("--chint-meter-id")
+    compare_sources.add_argument("--sofar-device-id")
+    compare_sources.add_argument("--output", required=True,
+                                 help="comparison JSON output path")
+    compare_sources.add_argument("--analysis-dir",
+                                 help="optional directory for SVG plots and statistics CSVs")
+    compare_sources.add_argument("--max-sample-pairs", type=int, default=20)
     retention = commands.add_parser("retention")
     retention_commands = retention.add_subparsers(dest="retention_command", required=True)
     retention_commands.add_parser("status")
@@ -224,6 +263,52 @@ def _meters_command(settings, args):
     from .chint.ingest import replay_file
     from .chint.read import MeterReadQueries
     from .chint.store import MeterStore
+    if args.meters_command == "capture":
+        if not args.confirm_receive_only:
+            raise ValueError("--confirm-receive-only is required for passive capture")
+        from .chint.capture import (CaptureLimits, capture_stream,
+                                     open_read_only_source)
+        limits = CaptureLimits(
+            max_seconds=args.max_seconds, max_frames=args.max_frames,
+            max_bytes=args.max_bytes,
+            inter_frame_gap_s=args.inter_frame_gap_s,
+            read_timeout_s=args.read_timeout_s)
+        limits.validate()
+        source = open_read_only_source(
+            args.source, baud=args.baud, parity=args.parity,
+            bytesize=args.bytesize, stopbits=args.stopbits)
+        summary = capture_stream(
+            source, args.output, raw_output_path=args.raw_output,
+            limits=limits, source_label=args.source)
+        print(json.dumps(summary, indent=2, sort_keys=True))
+        return 0
+    if args.meters_command == "compare-three-source":
+        from .three_source import compare_three_sources
+        phase_map = None
+        if args.phase_map:
+            phase_map = json.loads(args.phase_map)
+            if not isinstance(phase_map, dict):
+                raise ValueError("--phase-map must be a JSON object")
+        report = compare_three_sources(
+            emonio_export=args.emonio_export,
+            chint_export=args.chint_export,
+            sofar_export=args.sofar_export,
+            start=args.start, end=args.end, anchor=args.anchor,
+            tolerance_s=args.tolerance,
+            phase_map=phase_map,
+            phase_mapping_status=args.phase_mapping_status,
+            clock_offsets_s={
+                "emonio": args.clock_offset_emonio_s,
+                "chint": args.clock_offset_chint_s,
+                "sofar": args.clock_offset_sofar_s,
+            },
+            chint_meter_id=args.chint_meter_id,
+            sofar_device_id=args.sofar_device_id,
+            output_json=args.output,
+            analysis_dir=args.analysis_dir,
+            max_sample_pairs=args.max_sample_pairs)
+        print(json.dumps(report, indent=2, sort_keys=True))
+        return 0
     registry = _meter_registry(settings, args)
     for label, reason in registry.invalid_meters:
         print(f"{label}: invalid meter configuration: {reason}", file=sys.stderr)

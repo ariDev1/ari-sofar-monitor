@@ -23,6 +23,23 @@ This document separates six evidence classes explicitly:
 Private serial numbers, network settings, credentials, raw Emonio recordings and
 unsanitized private measurement exports are deliberately excluded.
 
+### Evidence corrections — 2026-12-19
+
+* **ARI EPS is physically confirmed enabled by operator-supplied LCD
+  photographs dated 2026-12-19.** The stored digital `0x1029=[0]` value below
+  is a **2026-12-14 acquisition only** and must not be presented as current
+  configuration. The exact current enum (`1` vs `2`) requires a fresh digital
+  read. Labor's `0x1029=[1]` is likewise a 2026-12-14 observation pending fresh
+  confirmation. See
+  [PCC feedback-path commissioning plan](pcc-feedback-path-commissioning-plan.md).
+* **Operator-provided ARI topology (schematic supplied by the operator):** Emonio is
+  upstream of the experimental DC circuit supply and the CHINT inverter branch.
+  This is recorded as operator-provided topology, **not** independently verified
+  wiring; exact CT/meter points and phase orientation remain unverified.
+* Historical 2026-12-14 observations of `0x1060` (ARI `1`, Labor `0`) remain
+  attributed to that date; fresh read-only revalidation is prepared in the
+  commissioning plan.
+
 ---
 
 ## 1. Research objective
@@ -70,6 +87,7 @@ proof of a causal control difference.
 | Operating state `0x0404` | code `2` (grid-connected) in every stored state observation | code `2` in every stored state observation | Confirmed acquired evidence |
 | Unbalanced Support `0x1038` | raw `[1]` → enabled (documented enum) | raw `[1]` → enabled | Confirmed snapshot 2026-12-11; effective behaviour unproven |
 | Feed-in limitation `0x1023` | raw `[0]` → disabled | raw `[0]` → disabled | Confirmed snapshot 2026-12-11 |
+| EPS control `0x1029` | **Physically confirmed enabled by operator LCD photographs dated 2026-12-19; exact enum pending fresh read** (2026-12-14 digital `[0]` is historical only, not current) | 2026-12-14 digital `[1]` enabled/no cold start; fresh read pending | Operator-supplied physical observation + historical acquired evidence |
 | Energy storage mode `0x1110` | raw `[0]` → self-use/self-consumption | raw `[0]` → self-use/self-consumption | Confirmed snapshot 2026-12-11 |
 
 The two devices therefore share the same product family, meter model and core
@@ -91,7 +109,10 @@ converter feeding the inverter PV input, and a three-phase delta-connected
 capacitor network described by the operator as 3 × 50 µF. The PV input is not
 supplied by ordinary solar panels. Measurement boundaries between Emonio, CHINT
 and inverter terminals have not been conclusively established from digital
-evidence; they remain explicit unresolved variables.
+evidence; they remain explicit unresolved variables. Operator-supplied schematic
+(provided by the operator) places Emonio upstream of the experimental DC circuit supply and the
+CHINT inverter branch; this is recorded as **operator-provided topology, not
+independently verified wiring**.
 
 Operator-supplied ARI observations include:
 
@@ -395,9 +416,12 @@ compensation in the observed way.
     both; `0x0669` SOH 100 % both; served-pack remaining/full Ah ARI 51.5 /
     103.8 Ah (consistent), Labor 253.3 / 107.9 Ah (remaining > full, unresolved).
   * `EPS_Control 0x1029` is documented (0 off, 1 EPS on no cold start, 2 EPS on
-    with cold start) and mask-supported on both, but was **not acquired**. The
-    operator reports ARI EPS disabled during an earlier isolation experiment;
-    Labor EPS status is unknown digitally.
+    with cold start) and mask-supported on both. Historical note: it was not
+    acquired in that earlier window; the operator reported ARI EPS disabled
+    during an earlier isolation experiment. A later 2026-12-14 digital read was
+    `[0]`/`[1]`, and **operator LCD photographs dated 2026-12-19 physically
+    confirm ARI EPS enabled**; the older disabled reading is historical only
+    and fresh digital enum read is pending.
 * Datasheet/manual context: HYD 10KTL has two battery inputs (25 A + 25 A max
   per manual V13.2 §4.10) and HYD 5…8KTL has one battery input (25 A max);
   configured current limits 35 A vs 14 A are far above actual observed currents
@@ -1027,8 +1051,10 @@ behaviour and strength of evidence, **not** merely because a setting differs.
   Unbalanced Support with smart meter phase correlation; ARI `0x1060=1` and
   shows strong per-phase asymmetry under converter load; operator reported app
   enable FAIL at ARI and earlier unbalanced currents appeared on transition to
-  On Grid even with Unbalanced Support enabled/EPS disabled and external circuit
-  disconnected (operator observation).
+  On Grid even with Unbalanced Support enabled and external circuit
+  disconnected (operator observation from that earlier time; ARI EPS is now
+  physically confirmed enabled by operator LCD photographs dated 2026-12-19,
+  so the old EPS-disabled assumption is not current).
 * **Contradicting evidence:** Stored `0x1038=1` on **both** devices; no raw
   register difference; equal phase powers are not proof of activation; Labor
   also shows mixed-sign per-phase words (though small/no excitation); manual
@@ -1766,12 +1792,14 @@ semantics automatically.
 
 6. **EPS configuration (`0x1029`)**
    * Supporting: documented enum 0/1/2; EPS interplay with Unbalanced Support
-     is documented; ARI operator reported EPS disabled during earlier isolation
-     test, Labor unknown; mask supports both.
+     is documented; the 2026-12-14 digital read was ARI `0`/Labor `1`, and
+     operator LCD photographs dated 2026-12-19 physically confirm ARI EPS
+     enabled; mask supports both.
    * Contradicting: all stored operating states are grid-connected code 2;
      EPS function should not by itself imply off-grid operation, and no
      off-grid/EPS transition was stored.
-   * Uncertainty: actual `0x1029` words on both; whether EPS enable affects
+   * Uncertainty: current exact `0x1029` enum words on both (fresh read
+     pending; ARI historical `0` is not current); whether EPS enable affects
      grid-tied per-phase behavior beyond state transition.
    * Relationship: possible mode/prerequisite difference; distinguish
      configuration from actual state (never infer off-grid from enabled flag).
@@ -2034,8 +2062,11 @@ candidate.
 
 ### EPS configuration (`0x1029`)
 
-Freshly acquired and mask-supported: **ARI raw `[0]` = emergency power supply
-disabled; Labor raw `[1]` = enabled without cold start.** This is a newly
+Historical 2026-12-14 read, freshly acquired and mask-supported at that time:
+**ARI raw `[0]` = emergency power supply disabled; Labor raw `[1]` = enabled
+without cold start.** This is superseded for ARI by operator LCD photographs
+dated 2026-12-19 confirming ARI EPS enabled (fresh digital enum pending); do
+not present ARI `0x1029=0` as current. This was a newly
 confirmed configuration difference. It is not evidence that Labor is currently
 off-grid: all stored operating states remain grid-connected code 2. Because
 the manual documents interaction between EPS mode and Unbalanced Support
@@ -2102,7 +2133,10 @@ No previously observed configuration similarity changed.
 
 **Newly confirmed differences (fresh physical reads):**
 
-1. `0x1029` EPS configuration: ARI `0`, Labor `1` (enabled no cold start).
+1. `0x1029` EPS configuration (2026-12-14 digital): ARI `[0]`, Labor `[1]`
+   (enabled no cold start). **Correction 2026-12-19:** ARI EPS is physically
+   confirmed enabled by operator LCD photographs; the ARI `0` reading is
+   historical only and fresh enum is pending. Labor remains pending fresh read.
 2. `0x2005` safety/grid-profile version raw: ARI `1008`, Labor `608`.
 
 **Previously confirmed differences re-confirmed/active:**
@@ -2154,10 +2188,11 @@ settings.
    (`3328`); safety profile raw differs (`1008` vs `608`), newly confirmed.
    Mapping/encoding unresolved; possible firmware/grid-profile relevance but
    no causal link to per-phase active compensation established.
-6. **EPS configuration (`0x1029`)** — newly confirmed ARI disabled vs Labor
-   enabled/no cold start; manual links EPS and Unbalanced Support startup;
-   all stored state observations remain grid-connected, so this is a
-   configuration difference, not proof of off-grid operation. Increased
+6. **EPS configuration (`0x1029`)** — 2026-12-14 digital difference was ARI
+   `0` vs Labor `1`; **2026-12-19 operator LCD photographs confirm ARI EPS
+   enabled**, superseding ARI `0` as current (fresh enum pending). Manual links
+   EPS and Unbalanced Support startup; all stored state observations remain
+   grid-connected, so this is not proof of off-grid operation. Increased
    priority for effective-control testing; no setting changed.
 7. **Effective Unbalanced Support** — `0x1038=1` on both still; same
    prerequisite uncertainty; newly discovered EPS and PCC-mode differences
@@ -2818,12 +2853,14 @@ electrical safety and not autonomously changing wiring/settings:
      native phase P/Q/PF; verify CT ratios/orientation/phase; compare across
      capacitor-only vs converter-active states.
 
-6. **EPS configuration (pending numerical verification)**
-   * Supporting: previously confirmed ARI disabled vs Labor enabled; operator
-     manually enabled ARI; manual links EPS/Unbalanced Support startup.
-   * Contradicting/current numeric evidence: operator-reported ARI EPS enabled
-     during experiment not digitally reconfirmed (last read `[0]` disabled
-     17:13:01.724 UTC); across 5/10/15 min windows and all plausible activation
+6. **EPS configuration (pending fresh digital enum)**
+   * Supporting/corrected status: the historical 2026-12-14 digital read was
+     ARI `0` vs Labor `1`; operator LCD photographs dated 2026-12-19 physically
+     confirm ARI EPS enabled (exact enum fresh read pending); manual links
+     EPS/Unbalanced Support startup.
+   * Contradicting/current numeric evidence: ARI EPS-enabled state is confirmed
+     physically by LCD photographs but not digitally reconfirmed (last digital
+     read `[0]` historical 17:13:01.724 UTC); across 5/10/15 min windows and all plausible activation
      splits, battery current/power/energy show no sustained improvement
      (battery current medians ~0.21–0.22 A; 10-min mean 0.219→0.213 A; battery
      power 85.1→82.8 W; energy 13.46→13.51 Wh; PV +13.8 W); all stored states
@@ -2853,9 +2890,10 @@ electrical safety and not autonomously changing wiring/settings:
 
 ## E10. Remaining blockers
 
-* Fresh digital read of ARI `0x1029` after operator enable requires a separately
-  authorized service interruption using the existing probe; current digital
-  evidence still shows disabled at 17:13:01.724 UTC.
+* Fresh digital read of ARI `0x1029` requires a separately authorized
+  exclusive-ownership read-only window using the existing probe; operator LCD
+  photographs dated 2026-12-19 physically confirm EPS enabled, while the last
+  digital value was the historical 2026-12-14 `[0]`.
 * Exact EPS activation timestamp not established; operator must supply it (or
   accept bounded sensitivity analysis).
 * `0x1060`/`0x1069`/`0x106A/B` remain mask-unsupported register observations;

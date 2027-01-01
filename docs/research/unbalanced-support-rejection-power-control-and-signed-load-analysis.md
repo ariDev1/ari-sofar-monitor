@@ -9,6 +9,14 @@ retained production SQLite observations, local audit/auxiliary evidence and
 manufacturer protocol/manual documents. Physical write authorization remains
 absent.
 
+**2026-12-19 evidence correction:** ARI EPS is physically confirmed enabled by
+operator LCD photographs dated 2026-12-19. The `0x1029=0` references below are
+the historical 2026-12-14 digital observation only and must not be presented as
+current configuration; exact current enum requires fresh read-only acquisition.
+Operator-supplied schematic (provided by the operator) places Emonio upstream of the experimental
+DC circuit supply and CHINT inverter branch (operator-provided topology, not
+independently verified wiring).
+
 ## 1. Direct answers
 
 1. **Why did `0x1038: 1 -> 0` return exception `0x04`?** The request was
@@ -21,8 +29,10 @@ absent.
    supported conclusion is a **device/firmware-side refusal or configuration
    write/storage failure on ARI `V120005/01.36`**, consistent with the earlier
    operator-reported application FAIL on the same setting. Access-level
-   (“Installer”) or operating-state (grid-connected state 2, EPS disabled,
-   not standby) restrictions are plausible secondary explanations, but neither
+   (“Installer”) or operating-state (grid-connected state 2; the 2026-12-14
+   read then showed EPS disabled, later physical LCD photographs 2026-12-19
+   confirm EPS enabled, not standby) restrictions are plausible secondary
+   explanations, but neither
    is documented as a Modbus write prerequisite and neither can be distinguished
    from generic exception `0x04` without vendor information. Incorrect
    address/value/FC/grouping and transport/preflight faults are ruled out.
@@ -95,7 +105,7 @@ absent.
 | SOFAR G3 V1.22 workbook sheet 3 row 590 | Same 0/1 enum, RW | `installer`; “fixed first address 0x1038, length 1” |
 | SOFAR Modbus User Guide 7/24/2023 | Write table requires FC16 from 4152/`0x1038`, length 1 | Supports the exact frame format used |
 | V1.41 (2025-08) / V1.43 (2026-07) | `Grid unbalance support enable`, U16 0 disabled / 1 enabled, RW | No Installer label in generic table; V1.41/V1.43 exception list adds `0x06` busy and `0x80` no permission; ARI is older protocol 01.36 and returned `0x04` |
-| Manual V13.2 §3.5.7/§7.4.3 item 11 | Default disabled; with supplied three-phase smart meter and correct phase wiring, per-phase output current responds independently; setting only allowed if parallel is disabled; EPS interaction described | No Modbus password/unlock sequence. ARI has `0x1035=0` (satisfied) and `0x1029=0` EPS disabled; `0x1038` reads `1` despite EPS disabled |
+| Manual V13.2 §3.5.7/§7.4.3 item 11 | Default disabled; with supplied three-phase smart meter and correct phase wiring, per-phase output current responds independently; setting only allowed if parallel is disabled; EPS interaction described | No Modbus password/unlock sequence. ARI has `0x1035=0` (satisfied); its 2026-12-14 digital `0x1029=0` is historical only — operator LCD photographs dated 2026-12-19 confirm EPS enabled; `0x1038` reads `1` |
 
 Important distinction: “Installer” is a manufacturer documentation category,
 not a documented Modbus authentication handshake. No inspected protocol
@@ -108,7 +118,7 @@ Modbus command sequence.
 | Hypothesis | Evidence for | Evidence against / limits | Assessment |
 |---|---|---|---|
 | **Device/firmware write restriction or parameter storage failure on ARI V120005/01.36** | Correct FC16/address/length/value/CRC; generic exception `0x04` means device failure; no change/readback stays 1; fault words stay zero; operator-reported app enable FAIL on same setting | Single attempt cannot distinguish persistent refusal from transient internal failure; no V120005-specific write documentation | **Most consistent with observation (moderate confidence)**; exact internal reason unproven |
-| **Operating-state prerequisite not met (grid-connected/active rather than standby; EPS disabled)** | Manual links Unbalanced Support activation to EPS/standby sequence; V1.17 documents some installer config changes (`0x1011–0x1020`) only when inverter is not on-grid/off-grid; other SOFAR writes use async status words | No explicit protocol note says `0x1038` requires standby or EPS enabled; `0x1038=1` already stored while state 2/EPS off; no write was attempted in standby (not authorized) | **Plausible secondary cause (low-moderate confidence)** |
+| **Operating-state prerequisite not met (grid-connected/active rather than standby; historical EPS-disabled assumption)** | Manual links Unbalanced Support activation to EPS/standby sequence; V1.17 documents some installer config changes (`0x1011–0x1020`) only when inverter is not on-grid/off-grid; other SOFAR writes use async status words | No explicit protocol note says `0x1038` requires standby or EPS enabled; `0x1038=1` already stored while state 2; ARI EPS is physically confirmed enabled by LCD photographs dated 2026-12-19 (historical 2026-12-14 digital 0 not current); no write was attempted in standby (not authorized) | **Plausible secondary cause (low-moderate confidence)** |
 | **Installer/configuration authorization gate** | `0x1038` labeled Installer while `0x1105–0x110B` are End-user; newer protocol defines `0x80 No permission` | No documented Modbus auth/unlock mechanism; response was `0x04`, not `0x80`; older firmware exception list has no `0x80` so firmware could collapse denied config writes to `0x04` | **Possible but undocumented (low confidence)** |
 | **Wrong FC/address/length/value/grouping/shadow commit** | — | 2023 guide explicitly requires FC16 `0x1038` length 1; request matches exactly; value 0 is valid enum; `0x1038` is not in the `0x1035–0x1037` grouped block and has no documented shadow/control commit | **Ruled out (high confidence)** |
 | **Gateway/transport/CRC/preflight fault** | — | Inverter exception response received; CRC valid; request transmitted once; preflight READY; gateway counters consistent; no retry | **Ruled out (high confidence)** |
@@ -243,8 +253,10 @@ median 0 W, while `inv − pcc − 0x0504_signed_load` has mean −95.9 W. `0x05
 (total 170/180/160 W) is much larger and nearly constant versus `0x04AF`
 (mean 77.9 W, range 0–300 W). Thus `0x0504` and `0x04AF` must remain separate
 signals; using `0x0504` as total house load misstates the AC balance. The
-underlying physical port/boundary of `0x0504` is not proven locally (EPS
-disabled `0x1029=0` on ARI, yet the register reports a steady ~170 W).
+underlying physical port/boundary of `0x0504` is not proven locally (the
+2026-12-14 digital read was `0x1029=0`, but ARI EPS is physically confirmed
+enabled by LCD photographs dated 2026-12-19, yet the register reports a steady
+~170 W).
 
 ### 4.2 Distributions and correlations with battery/PV/inverter/PCC
 

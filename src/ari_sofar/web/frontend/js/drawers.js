@@ -1,6 +1,6 @@
 import {diagnostic, application, raw, catalogue, cycle, latest as latestSnapshot, auxiliarySnapshots,
   auxiliarySnapshot, auxiliaryComparison, auxiliaryCounterIncrements,
-  extendedDiagnostics} from "./api.js";
+  extendedDiagnostics, exportSummary} from "./api.js";
 import {displayUnit, hexWord, onlineGroups, setBitList, packLayoutText} from "./measurements.js";
 import {loadMeterDrawer} from "./meter.js";
 import {loadControlTechnicalDiagnostics} from "./inverter-control.js";
@@ -14,6 +14,7 @@ let comparisonMode = false, comparisonData = null, lastSettings = null;
 let deviceNames = new Map();
 let lastDrawerContextAt = 0, lastDrawerContextCycle = null;
 let returnFocus = null;
+let exportAutoTimer = null;
 function superseded(token, deviceId) {
   return token !== drawerRender || currentDevice?.id !== deviceId;
 }
@@ -1570,6 +1571,7 @@ function close() {
   const wasOpen = Boolean(open);
   for (const drawer of document.querySelectorAll(".drawer")) drawer.hidden = true;
   for (const button of document.querySelectorAll("[data-open]")) button.setAttribute("aria-expanded", "false");
+  if (exportAutoTimer) { clearInterval(exportAutoTimer); exportAutoTimer = null; }
   if (wasOpen && returnFocus?.isConnected) returnFocus.focus();
 }
 export function closeDrawers() {
@@ -1578,6 +1580,7 @@ export function closeDrawers() {
 export function setupDrawers() {
   updateRawCopy();
   updateSettingsActions();
+  let prepareExportDrawer = () => {};
   for (const button of document.querySelectorAll("[data-open]")) {
     button.setAttribute("aria-expanded", "false");
     button.addEventListener("click", () => {
@@ -1590,7 +1593,8 @@ export function setupDrawers() {
       drawer.hidden = false;
       button.setAttribute("aria-expanded", "true");
       drawer.querySelector("header button").focus();
-      if (currentDevice && name !== "export")
+      if (name === "export") prepareExportDrawer();
+      else if (currentDevice)
         loadDrawer(name, currentDevice.id, currentCycle).catch(showError);
     });
   }
@@ -1643,11 +1647,106 @@ export function setupDrawers() {
   });
   const exportForm = document.getElementById("export-form");
   const exportStatus = document.getElementById("export-status");
+  const exportCount = document.getElementById("export-sample-count");
+  const exportTimezone = document.getElementById("export-timezone");
+  const exportPreview = document.getElementById("export-utc-preview");
   const exportSubmit = exportForm.querySelector('button[type=submit]');
+  const quickButtons = [...exportForm.querySelectorAll("[data-export-minutes]")];
+  const MAX_EXPORT_MS = 24 * 60 * 60 * 1000;
+  let exportRangeMinutes = 15;
+  let exportRangeMode = "quick";
+  let exportCountTimer = null;
+  let exportCountSeq = 0;
   const setExportStatus = (message, tone = "") => {
     if (!exportStatus) return;
     exportStatus.textContent = message || "";
     exportStatus.dataset.tone = tone;
+  };
+  const setExportCount = (message, tone = "") => {
+    if (!exportCount) return;
+    exportCount.textContent = message || "";
+    exportCount.dataset.tone = tone;
+  };
+  const pad2 = value => String(value).padStart(2, "0");
+  const localInputValue = date =>
+    `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}T${pad2(date.getHours())}:${pad2(date.getMinutes())}`;
+  const browserTimezoneName = () => {
+    try { return Intl.DateTimeFormat().resolvedOptions().timeZone || "browser local time"; }
+    catch { return "browser local time"; }
+  };
+  const offsetLabel = date => {
+    const offset = -date.getTimezoneOffset();
+    const sign = offset >= 0 ? "+" : "-";
+    const absolute = Math.abs(offset);
+    return `UTC${sign}${pad2(Math.floor(absolute / 60))}:${pad2(absolute % 60)}`;
+  };
+  const utcLabel = date => `${date.toISOString().slice(0, 19).replace("T", " ")} UTC`;
+  const parseLocalDateTime = value => {
+    const match = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2}))?$/.exec(value || "");
+    if (!match) return {error: "Enter a valid browser-local date/time (YYYY-MM-DDTHH:MM)."};
+    const [, ys, mos, ds, hs, mins, ss = "00"] = match;
+    const year = Number(ys), month = Number(mos), day = Number(ds);
+    const hour = Number(hs), minute = Number(mins), second = Number(ss);
+    if (month < 1 || month > 12 || day < 1 || day > 31 ||
+        hour > 23 || minute > 59 || second > 59)
+      return {error: "Enter a valid browser-local date/time."};
+    const date = new Date(year, month - 1, day, hour, minute, second, 0);
+    if (date.getFullYear() !== year || date.getMonth() !== month - 1 ||
+        date.getDate() !== day || date.getHours() !== hour ||
+        date.getMinutes() !== minute || date.getSeconds() !== second)
+      return {error: "This browser-local date/time does not exist (daylight-saving transition or invalid date)."};
+    return {date};
+  };
+  const deviceLabel = id => deviceNames.get(id) || id;
+  const selectedExportDeviceIds = () => {
+    const scope = exportForm.elements.scope?.value || "selected";
+    if (scope === "all") {
+      const ids = [...deviceNames.keys()];
+      if (ids.length) return ids;
+    }
+    return currentDevice ? [currentDevice.id] : [];
+  };
+  const refreshTimezoneDisclosure = () => {
+    if (exportTimezone) {
+      exportTimezone.textContent = `Browser timezone: ${browserTimezoneName()} (${offsetLabel(new Date())}). Entered local times are converted to UTC for requests.`;
+    }
+  };
+  const updateExportPreview = () => {
+    const startValue = exportForm.elements.start.value.trim();
+    const endValue = exportForm.elements.end.value.trim();
+    const startParsed = parseLocalDateTime(startValue);
+    const endParsed = parseLocalDateTime(endValue);
+    if (startParsed.error || endParsed.error) {
+      if (exportPreview) exportPreview.textContent =
+        startParsed.error || endParsed.error;
+      return {start: null, end: null, error: startParsed.error || endParsed.error};
+    }
+    const start = startParsed.date, end = endParsed.date;
+    const zone = browserTimezoneName();
+    const startOffset = offsetLabel(start), endOffset = offsetLabel(end);
+    const offsets = startOffset === endOffset ? startOffset : `${startOffset} → ${endOffset}`;
+    let text = `Local ${startValue} (${zone}, ${offsets}) → UTC ${utcLabel(start)} – ${utcLabel(end)}`;
+    if (end <= start) text += " · Warning: To must be later than From.";
+    if (exportPreview) exportPreview.textContent = text;
+    return {start, end, error: null};
+  };
+  const setQuickButtonState = () => {
+    for (const button of quickButtons) {
+      const active = exportRangeMode === "quick" &&
+        Number(button.dataset.exportMinutes) === exportRangeMinutes;
+      button.setAttribute("aria-pressed", String(active));
+    }
+  };
+  const refreshQuickRange = (minutes = exportRangeMinutes) => {
+    exportRangeMinutes = minutes;
+    exportRangeMode = "quick";
+    const now = new Date();
+    const end = new Date(Math.ceil(now.getTime() / 60000) * 60000);
+    const start = new Date(end.getTime() - minutes * 60000);
+    exportForm.elements.start.value = localInputValue(start);
+    exportForm.elements.end.value = localInputValue(end);
+    setQuickButtonState();
+    updateExportPreview();
   };
   const syncExportFormat = () => {
     const layer = exportForm.elements.layer.value;
@@ -1663,18 +1762,130 @@ export function setupDrawers() {
       setExportStatus("Decoded measurements support CSV only; format switched to CSV.", "info");
     }
   };
+  const validateExportRange = () => {
+    const startValue = exportForm.elements.start.value.trim();
+    const endValue = exportForm.elements.end.value.trim();
+    if (!startValue || !endValue)
+      return {error: "Enter both a From and To browser-local timestamp."};
+    const startParsed = parseLocalDateTime(startValue);
+    if (startParsed.error) return {error: startParsed.error};
+    const endParsed = parseLocalDateTime(endValue);
+    if (endParsed.error) return {error: endParsed.error};
+    const start = startParsed.date, end = endParsed.date;
+    if (end <= start) return {error: "Invalid UTC range: To must be later than From."};
+    if (end.getTime() - start.getTime() > MAX_EXPORT_MS)
+      return {error: "HTTP export is limited to 24 hours per request. Use the CLI export command (ari-sofar export ...) for longer intervals."};
+    return {start, end, startValue, endValue};
+  };
+  const renderExportSummary = summary => {
+    const ids = Object.keys(summary.devices || {});
+    const layer = summary.layer || exportForm.elements.layer.value;
+    if (!ids.length) {
+      setExportCount("Available sample count: no device selected.", "warning");
+      return {emptyIds: [], allPresent: false, summary};
+    }
+    const parts = ids.map(id => {
+      const entry = summary.devices[id];
+      return `${deviceLabel(id)}: ${entry.sample_count} ${entry.sample_unit}`;
+    });
+    const emptyIds = ids.filter(id => !(summary.devices[id]?.sample_count > 0));
+    const range = `${utcLabel(new Date(summary.start))} – ${utcLabel(new Date(summary.end))}`;
+    let message = ids.length > 1
+      ? `Available before download (${layer}, identical UTC interval ${range}) — ${parts.join("; ")}.`
+      : `Available before download: ${parts[0]} in ${range}.`;
+    if (emptyIds.length) {
+      message += ` No stored data for ${emptyIds.map(deviceLabel).join(", ")} in the selected interval.`;
+    }
+    setExportCount(message, emptyIds.length ? "warning" : "ok");
+    return {emptyIds, allPresent: emptyIds.length === 0, summary};
+  };
+  const refreshExportCount = async () => {
+    const seq = ++exportCountSeq;
+    const layer = exportForm.elements.layer.value;
+    if (!["decoded", "raw", "calculated"].includes(layer)) {
+      setExportCount("Available sample count: select a supported data layer.", "warning");
+      return null;
+    }
+    const range = validateExportRange();
+    if (range.error) {
+      setExportCount(`Available sample count: ${range.error}`, "warning");
+      return null;
+    }
+    const ids = selectedExportDeviceIds();
+    if (!ids.length) {
+      setExportCount("Available sample count: no device selected.", "warning");
+      return null;
+    }
+    try {
+      const summary = await exportSummary(ids, layer,
+        range.start.toISOString(), range.end.toISOString());
+      if (seq !== exportCountSeq) return null;
+      return renderExportSummary(summary);
+    } catch (error) {
+      if (seq !== exportCountSeq) return null;
+      setExportCount(`Available sample count unavailable: ${error?.message || "local service unreachable"}.`, "warning");
+      return null;
+    }
+  };
+  const scheduleExportCount = (delay = 0) => {
+    if (exportCountTimer) clearTimeout(exportCountTimer);
+    if (delay > 0) {
+      exportCountTimer = setTimeout(() => { exportCountTimer = null; refreshExportCount(); }, delay);
+    } else {
+      exportCountTimer = null;
+      refreshExportCount();
+    }
+  };
   exportForm.elements.layer.addEventListener("change", () => {
     setExportStatus("");
     syncExportFormat();
+    scheduleExportCount(0);
   });
   exportForm.elements.format.addEventListener("change", () => setExportStatus(""));
+  exportForm.elements.scope.addEventListener("change", () => {
+    setExportStatus("");
+    scheduleExportCount(0);
+  });
+  for (const inputName of ["start", "end"]) {
+    exportForm.elements[inputName].addEventListener("input", () => {
+      exportRangeMode = "custom";
+      setQuickButtonState();
+      updateExportPreview();
+      scheduleExportCount(250);
+    });
+  }
+  for (const button of quickButtons) {
+    button.addEventListener("click", () => {
+      refreshQuickRange(Number(button.dataset.exportMinutes));
+      setExportStatus("");
+      scheduleExportCount(0);
+    });
+  }
   syncExportFormat();
+  refreshTimezoneDisclosure();
+  refreshQuickRange(exportRangeMinutes);
+  prepareExportDrawer = () => {
+    refreshTimezoneDisclosure();
+    if (exportRangeMode === "quick") refreshQuickRange(exportRangeMinutes);
+    else updateExportPreview();
+    setQuickButtonState();
+    setExportStatus("");
+    scheduleExportCount(0);
+    if (exportAutoTimer) clearInterval(exportAutoTimer);
+    exportAutoTimer = setInterval(() => {
+      if (exportRangeMode !== "quick") return;
+      if (!document.querySelector('[data-drawer="export"]:not([hidden])')) return;
+      refreshQuickRange(exportRangeMinutes);
+      scheduleExportCount(0);
+    }, 30000);
+  };
   exportForm.addEventListener("submit", async event => {
     event.preventDefault();
     if (!currentDevice) {
       setExportStatus("No device selected for export.", "error");
       return;
     }
+    if (exportRangeMode === "quick") refreshQuickRange(exportRangeMinutes);
     const fields = new FormData(exportForm);
     const layer = fields.get("layer"), format = fields.get("format");
     if (!["decoded", "raw", "calculated"].includes(layer)) {
@@ -1689,61 +1900,78 @@ export function setupDrawers() {
       setExportStatus("Select CSV or JSONL export format.", "error");
       return;
     }
-    const startValue = fields.get("start");
-    const endValue = fields.get("end");
-    if (!startValue || !endValue) {
-      setExportStatus("Enter both a From and To UTC timestamp.", "error");
+    const range = validateExportRange();
+    if (range.error) {
+      setExportStatus(range.error, "error");
       return;
     }
-    const start = new Date(`${startValue}Z`), end = new Date(`${endValue}Z`);
-    if (!Number.isFinite(start.getTime()) || !Number.isFinite(end.getTime())) {
-      setExportStatus("Invalid UTC date/time. Use valid From and To values in UTC.", "error");
+    const ids = selectedExportDeviceIds();
+    if (!ids.length) {
+      setExportStatus("No device selected for export.", "error");
       return;
     }
-    if (end <= start) {
-      setExportStatus("Invalid UTC range: To must be later than From.", "error");
-      return;
-    }
-    const maxMilliseconds = 24 * 60 * 60 * 1000;
-    if (end.getTime() - start.getTime() > maxMilliseconds) {
-      setExportStatus("HTTP export is limited to 24 hours per request. Use the CLI export command (ari-sofar export ...) for longer intervals.", "error");
-      return;
-    }
-    const query = new URLSearchParams({device: currentDevice.id, layer, format,
-      start: start.toISOString(), end: end.toISOString()});
     setExportStatus("Validating export request against the local service…", "pending");
     if (exportSubmit) exportSubmit.disabled = true;
     try {
-      let response;
+      const queries = ids.map(id => new URLSearchParams({
+        device: id, layer, format,
+        start: range.start.toISOString(), end: range.end.toISOString(),
+      }));
+      for (const query of queries) {
+        let response;
+        try {
+          response = await fetch(`/api/v1/export?${query}`, {
+            method: "HEAD", credentials: "same-origin", cache: "no-store",
+          });
+        } catch (error) {
+          throw new Error(`Local service unreachable (${error?.message || "network error"})`);
+        }
+        if (!response.ok) {
+          const detail = (await response.text().catch(() => "")).trim();
+          const reason = detail || (response.status === 400
+            ? "request rejected; check UTC range, layer/format combination and the 24-hour HTTP limit"
+            : `HTTP ${response.status}`);
+          throw new Error(reason);
+        }
+      }
+      let summary;
       try {
-        response = await fetch(`/api/v1/export?${query}`, {
-          method: "HEAD", credentials: "same-origin", cache: "no-store",
-        });
+        summary = await exportSummary(ids, layer,
+          range.start.toISOString(), range.end.toISOString());
       } catch (error) {
         throw new Error(`Local service unreachable (${error?.message || "network error"})`);
       }
-      if (!response.ok) {
-        const detail = (await response.text().catch(() => "")).trim();
-        const reason = detail || (response.status === 400
-          ? "request rejected; check UTC range, layer/format combination and the 24-hour HTTP limit"
-          : `HTTP ${response.status}`);
-        throw new Error(reason);
+      const status = renderExportSummary(summary);
+      if (!status.allPresent) {
+        const empty = status.emptyIds.map(id => {
+          const entry = summary.devices[id] || {};
+          return `${deviceLabel(id)} (${entry.sample_count ?? 0} ${entry.sample_unit || "samples"})`;
+        }).join(", ");
+        const message = `No stored data in the selected interval for ${empty} over ${utcLabel(range.start)} – ${utcLabel(range.end)}. Choose a fresher interval or check the local timezone.`;
+        setExportStatus(message, "warning");
+        setExportCount(message, "warning");
+        return;
       }
-      const anchor = document.createElement("a");
-      anchor.href = `/api/v1/export?${query}`;
-      anchor.download = `ari-sofar-${currentDevice.id}-${layer}.${format}`;
-      document.body.append(anchor);
-      anchor.click();
-      anchor.remove();
-      setExportStatus(`Download started · ari-sofar-${currentDevice.id}-${layer}.${format} (≤24 h HTTP export)`, "ok");
+      const filenames = [];
+      for (let index = 0; index < ids.length; index++) {
+        const deviceId = ids[index];
+        const query = queries[index];
+        const filename = `ari-sofar-${deviceId}-${layer}.${format}`;
+        const anchor = document.createElement("a");
+        anchor.href = `/api/v1/export?${query}`;
+        anchor.download = filename;
+        document.body.append(anchor);
+        anchor.click();
+        anchor.remove();
+        filenames.push(filename);
+        if (ids.length > 1 && index < ids.length - 1)
+          await new Promise(resolve => setTimeout(resolve, 80));
+      }
+      setExportStatus(`Download started · ${filenames.join(", ")} (≤24 h HTTP export)`, "ok");
     } catch (error) {
       setExportStatus(`Export failed: ${error?.message || "unknown error"}`, "error");
     } finally {
       if (exportSubmit) exportSubmit.disabled = false;
     }
   });
-  const now = new Date();
-  const localUtc = date => date.toISOString().slice(0, 16);
-  document.querySelector("[name=end]").value = localUtc(now);
-  document.querySelector("[name=start]").value = localUtc(new Date(now.getTime() - 600000));
 }

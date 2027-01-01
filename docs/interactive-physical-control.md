@@ -1512,3 +1512,43 @@ distinction and not-electrical-isolation limitation, and retains explicit
 `remote_on_off` opt-in authorization. Passive/other modes and all other
 devices remain fail-closed; gateway permissions and configuration were not
 changed and no additional physical write was performed during this review.
+
+## EMS strategy preview (manual, not autonomous)
+
+The collapsible **Energy management strategy** section in Inverter Control
+translates an operator's intent into proposed six-word Passive schedule values.
+It is a user-interface convenience, not a new controller, feedback loop, or
+Modbus command. The existing operating-mode control and manual Gdes/Blo/Bup
+fields remain available.
+
+| Strategy | Gdes (W) | Blo (W) | Bup (W) |
+| --- | ---: | ---: | ---: |
+| Manual settings / Autonomous operation | No schedule generated | — | — |
+| Prevent battery discharge | 0 | 0 | C |
+| Request battery charging | 0 | C | C |
+| Prevent battery charge | 0 | −D | 0 |
+| Request battery discharging | 0 | −D | −D |
+
+C and D are explicitly entered positive integer watt magnitudes. These intents
+follow the SOFAR Passive scheduling convention used by the open-source evcc
+integration; see [evcc SOFAR integration](https://github.com/evcc-io/evcc).
+The values express requests and bounds, not guaranteed measured power flows.
+Gdes=0 is a requested PCC target, not a guarantee of zero grid import.
+Requesting charge may draw additional active energy from the grid.
+
+Selecting an intent or editing its magnitude calculates a local preview only.
+**Load schedule draft** has no transport or API side effect. It copies into the
+existing manual fields only when the current device has an available write path,
+verified Passive mode, an authorized session, applicable schedule support, and
+explicit reviewed and authorized bounds covering all three values. A negative
+Bup remains outside the reviewed six-word command scope and cannot be loaded.
+A proposed operating-mode change must be resolved first. Autonomous operation
+does not automatically switch mode or restore a session; use the existing
+Operating mode and Restore & finish controls for that purpose.
+
+The separate existing **Apply schedule** action retains its authorization,
+fresh electrical/BMS/fault preflight, exact atomic write and readback checks,
+and restoration behavior. The strategy never alters protection policy, gateway
+permissions, BMS semantics, or restoration snapshots. Preview state resets on
+device change; read-only devices do not expose this control. Nothing is
+persisted or reapplied on startup through this feature.

@@ -106,6 +106,58 @@ def export_lines(db, device_id, layer="decoded", format_="csv", start=None, end=
             writer_buffer.truncate()
 
 
+def export_counts(db, device_id, layer="decoded", start=None, end=None):
+    """Count records available for an export interval without materializing rows.
+
+    Uses the same device/window/layer timestamp semantics as :func:`export_lines`.
+    Decoded rows are measurements by response timestamp; raw rows are blocks by
+    request timestamp; calculated exports are sourced from successful AC/PV
+    blocks by response timestamp (the lightweight preflight count, not a full
+    derived reconstruction). No data is modified and no synthetic rows are added.
+    """
+    if layer not in ("decoded", "raw", "calculated"):
+        raise ValueError("Unsupported export layer")
+    if (start is None) != (end is None):
+        raise ValueError("Both timestamps must be specified")
+
+    def where(column):
+        clause, params = "", [device_id]
+        if start is not None:
+            clause = f" AND {column}>=? AND {column}<=?"
+            params.extend((start, end))
+        return clause, params
+
+    decoded_clause, decoded_params = where("m.response_received_at")
+    decoded = db.execute(
+        "SELECT count(*) FROM measurements m WHERE m.device_id=?" + decoded_clause,
+        decoded_params).fetchone()[0]
+    raw_clause, raw_params = where("b.request_started_at")
+    raw = db.execute(
+        "SELECT count(*) FROM blocks b WHERE b.device_id=?" + raw_clause,
+        raw_params).fetchone()[0]
+    calc_clause, calc_params = where("b.response_received_at")
+    calculated = db.execute(
+        """SELECT count(*) FROM blocks b JOIN cycles c ON c.cycle_id=b.cycle_id
+           WHERE b.device_id=? AND b.name IN ('ac','pv') AND b.outcome='success'
+             AND b.response_received_at IS NOT NULL""" + calc_clause,
+        calc_params).fetchone()[0]
+    counts = {
+        "decoded_samples": decoded,
+        "raw_blocks": raw,
+        "calculated_source_blocks": calculated,
+    }
+    count_key = {"decoded": "decoded_samples", "raw": "raw_blocks",
+                 "calculated": "calculated_source_blocks"}[layer]
+    unit = {"decoded": "samples", "raw": "raw blocks",
+            "calculated": "calculated source blocks"}[layer]
+    return {
+        **counts,
+        "layer": layer,
+        "sample_count": counts[count_key],
+        "sample_unit": unit,
+    }
+
+
 def _calculated_csv_row(record):
     return (
         record["device_id"], record["cycle_id"], record["block_id"],

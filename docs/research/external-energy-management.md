@@ -148,7 +148,11 @@ confirmed these differences:
 * ARI: `V120005` / protocol `01.36`; Labor: `V112351` / protocol `01.08`.
 * PCC sample mode `0x1060`: ARI `1` (power meter) vs Labor `0` (not used);
   `0x1062=40` CT ratio both.
-* EPS control `0x1029`: ARI `0` disabled vs Labor `1` enabled (no cold start).
+* EPS control `0x1029`: **ARI is physically confirmed enabled by operator LCD
+  photographs dated 2026-12-19** (the earlier 2026-12-14 digital `0` reading is
+  historical only and must not be presented as current; exact enum pending
+  fresh read). Labor's 2026-12-14 digital read is `1` enabled/no cold start
+  pending fresh confirmation.
 * Safety/grid profile raw `0x2005`: ARI `1008` vs Labor `608`; country code
   raw `0x2004=3328` both (mapping unresolved).
 * Battery configuration: charge/discharge current limits 35 A vs 14 A; DOD/EOD

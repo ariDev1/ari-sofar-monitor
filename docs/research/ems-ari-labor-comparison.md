@@ -46,7 +46,7 @@ established:
 | Firmware / protocol | `V120005` / `01.36` | `V112351` / `01.08` | Read-verified; firmware-specific control behavior not proven |
 | PCC sample mode `0x1060` | `1` power meter | `0` not used | Confirmed setting difference; mode-0 nonzero PCC provenance unresolved |
 | CT ratio `0x1062` | `40` | `40` | Identical setting; physical CT scaling unverified |
-| EPS `0x1029` | disabled `0` | enabled `1` | Confirmed difference; no off-grid state or proven regulation effect observed |
+| EPS `0x1029` | Physically confirmed enabled by operator LCD photographs dated 2026-12-19; exact enum pending fresh read (2026-12-14 digital `0` is historical only, not current) | 2026-12-14 digital `1` enabled/no cold start; fresh read pending | Operator-supplied physical observation + historical acquired evidence; no off-grid state or proven regulation effect observed |
 | Unbalanced Support `0x1038` | enabled `1` | enabled `1` | Identical setting; effective behavior/app FAIL unresolved |
 | Feed-in limitation `0x1023/1024` | disabled / 0 | disabled / 0 | Identical; remote limits inactive |
 | Safety/grid profile raw `0x2005` | `1008` (`0x03F0`) | `608` (`0x0260`) | Confirmed raw difference; encoding/effect unresolved |

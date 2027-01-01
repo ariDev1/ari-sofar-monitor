@@ -34,6 +34,8 @@
 .control-controls-column, .control-observation-column {
   display: grid; gap: 4px; min-width: 0;
 }
+.control-controls-column { gap: 2px; }
+.control-controls-column > .control-card { padding-top: 1px; padding-bottom: 1px; }
 
 /* Compact single status band: one border, five distinct inline states. */
 .control-status-band {
@@ -598,6 +600,7 @@
   gap: 3px; margin: 2px 0 3px;
 }
 .control-field { display: grid; gap: 1px; color: var(--muted); font: 600 0.54rem var(--mono); }
+.control-field[hidden] { display: none; }
 .control-field input, .control-field select {
   min-height: 25px; padding: 2px 5px; width: 100%;
   background: var(--input); color: var(--text); border: 1px solid var(--border-strong);

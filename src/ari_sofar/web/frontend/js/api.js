@@ -9,6 +9,11 @@ const path = id => `/api/v1/devices/${encodeURIComponent(id)}`;
 export const version = () => get("/api/v1/version");
 export const application = () => get("/api/v1/application");
 export const storageStatus = () => get("/api/v1/storage");
+export function exportSummary(deviceIds, layer, start, end) {
+  const query = new URLSearchParams({layer, start, end});
+  for (const deviceId of deviceIds) query.append("device", deviceId);
+  return get(`/api/v1/export/summary?${query}`);
+}
 export const acquisitionState = id => get(`${path(id)}/acquisition`);
 export async function setAcquisition(id, action) {
   const response = await fetch(`${path(id)}/acquisition`, {

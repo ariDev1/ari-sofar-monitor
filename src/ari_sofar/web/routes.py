@@ -1157,6 +1157,61 @@ def _export_too_many_message():
             "Wait for an export to finish or use the CLI export command.")
 
 
+def _export_devices(request):
+    """Resolve one or more device identifiers for multi-installation summaries."""
+    values = request.query.getall("device", [])
+    values = [part.strip() for value in values for part in value.split(",")
+              if part.strip()]
+    runtime = _runtime(request)
+    if not values:
+        return list(runtime.settings.devices)
+    by_id = {device.id: device for device in runtime.settings.devices}
+    devices = []
+    seen = set()
+    for device_id in values:
+        if device_id not in by_id:
+            raise web.HTTPNotFound(text="Unknown device")
+        if device_id not in seen:
+            seen.add(device_id)
+            devices.append(by_id[device_id])
+    return devices
+
+
+async def export_summary(request):
+    """Cheap read-only preflight counts for one or all installations."""
+    layer = request.query.get("layer", "decoded")
+    if layer not in ("decoded", "raw", "calculated"):
+        raise web.HTTPBadRequest(text="Unsupported export layer")
+    try:
+        start, end = _range(request)
+    except KeyError as exc:
+        raise web.HTTPBadRequest(
+            text="start and end UTC timestamps are required") from exc
+    if datetime.fromisoformat(end) - datetime.fromisoformat(start) > HTTP_EXPORT_MAX_DURATION:
+        raise web.HTTPBadRequest(text=_export_too_long_message())
+    devices = _export_devices(request)
+    runtime = _runtime(request)
+    from ari_sofar.evidence_export import export_counts
+
+    def collect(device):
+        with runtime.queries.connect() as db:
+            return export_counts(db, device.id, layer, start, end)
+
+    results = await asyncio.gather(*(asyncio.to_thread(collect, d) for d in devices))
+    payload = {
+        "start": start,
+        "end": end,
+        "timezone": "UTC",
+        "layer": layer,
+        "devices": {
+            device.id: {"device_id": device.id, **counts}
+            for device, counts in zip(devices, results)
+        },
+        "total_sample_count": sum(item["sample_count"] for item in results),
+    }
+    return web.json_response(payload)
+
+
 async def export(request):
     device = _device(request)
     format_ = request.query.get("format", "csv")
@@ -1331,4 +1386,5 @@ def register_routes(app):
     app.router.add_get("/api/v1/meters/{meter_id}/exchanges", meter_exchanges)
     app.router.add_get("/api/v1/meters/{meter_id}/catalogue", meter_catalogue)
     app.router.add_get("/api/v1/meters/comparison", meter_comparison)
+    app.router.add_get("/api/v1/export/summary", export_summary)
     app.router.add_get("/api/v1/export", export)

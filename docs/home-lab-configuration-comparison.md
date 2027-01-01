@@ -11,7 +11,7 @@ Initial table below records **user-supplied reference information only**. Subseq
 | Unbalanced Support stored state | Locally readable | Locally readable | See private snapshot for exact words; physical-semantic applicability and app FAIL cause unknown |
 | Parallel Control | Locally read candidate | Locally read candidate | Both raw candidate values in private evidence; app equivalence unverified |
 | Energy Storage Mode | Self Use as physically inspected | Locally read candidate | Local `0x1110` read on both; exact values in private evidence, unknown firmware applicability |
-| EPS Mode | Reported, experiment-dependent | Unknown locally | No safe applicable Modbus definition confirmed; user reported EPS disabled during the isolation experiment |
+| EPS Mode | **Physically confirmed enabled by operator LCD photographs dated 2026-12-19**; exact enum pending fresh read | 2026-12-14 digital `1`; fresh read pending | ARI's earlier 2026-12-14 digital `0` is historical only and must not be presented as current configuration. Operator-supplied schematic (provided by the operator) places Emonio upstream of the experimental DC circuit supply and CHINT inverter branch (operator-provided topology, not independently verified wiring). |
 | Feed-In Limitation Mode | Disabled as physically inspected | Locally read candidate | Local `0x1023` read on both; exact values in private evidence; equivalence to app terminology unverified |
 | PCC Power Bias / Purchase Control | Unknown | Unknown | No applicable register definition located |
 | Reactive / PF settings | Locally read candidates | Locally read candidates | Remote control flags/setpoints read; not proof of all grid-profile reactive functions |

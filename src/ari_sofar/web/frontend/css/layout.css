@@ -110,6 +110,17 @@
 .export-form label { display: grid; gap: 4px; color: var(--muted); font: .62rem var(--mono); }
 .export-form input, .export-form select, .export-form button { min-height: 30px; padding: 5px 8px; }
 .export-form p { color: var(--muted); font-size: .68rem; }
+.export-quick { display: flex; flex-wrap: wrap; gap: 4px; }
+.export-quick button { flex: 1 1 auto; min-height: 26px; padding: 3px 6px; font: 600 .58rem var(--mono); }
+.export-quick button[aria-pressed="true"] { border-color: var(--accent); color: var(--accent); background: var(--accent-soft); }
+.export-timezone { overflow-wrap: anywhere; font: .60rem/1.4 var(--mono); }
+.export-count { overflow-wrap: anywhere; min-height: 1.2em; margin: 0; color: var(--muted); font: .60rem/1.45 var(--mono); }
+.export-count:empty { min-height: 0; }
+.export-count[data-tone="error"] { color: var(--danger); }
+.export-count[data-tone="ok"] { color: var(--good); }
+.export-count[data-tone="pending"] { color: var(--warning); }
+.export-count[data-tone="warning"] { color: var(--warning); }
+.export-count[data-tone="info"] { color: var(--accent); }
 
 .internal-strip { padding: 6px 9px; }
 .internal-top { margin: -6px -9px 4px; padding: 5px 10px; }
@@ -262,5 +273,6 @@
 .export-status[data-tone="error"] { color: var(--danger); }
 .export-status[data-tone="ok"] { color: var(--good); }
 .export-status[data-tone="pending"] { color: var(--warning); }
+.export-status[data-tone="warning"] { color: var(--warning); }
 .export-status[data-tone="info"] { color: var(--accent); }
 .history-navigation button:disabled { opacity: .48; cursor: default; }

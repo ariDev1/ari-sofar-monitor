@@ -198,9 +198,16 @@ and no manufacturer `RW` bit becomes an application write permission.
 Local evidence from the prior study established:
 
 * ARI: firmware `V120005`, protocol `01.36`, raw safety/profile `0x2005=1008`,
-  PCC sample mode `0x1060=1`, EPS `0x1029=0`, storage mode `0x1110=0`.
+  PCC sample mode `0x1060=1` (2026-12-14), **EPS physically confirmed enabled
+  by operator LCD photographs dated 2026-12-19** (the 2026-12-14 digital
+  `0x1029=0` reading is historical only and not current; exact enum pending
+  fresh read), storage mode `0x1110=0`.
 * Labor: firmware `V112351`, protocol `01.08`, raw safety/profile `0x2005=608`,
-  PCC sample mode `0x1060=0`, EPS `0x1029=1`, storage mode `0x1110=0`.
+  PCC sample mode `0x1060=0` (2026-12-14), historical 2026-12-14 digital
+  `0x1029=1` (fresh read pending), storage mode `0x1110=0`.
+* 2026-12-19 operator-provided topology (schematic supplied by the operator): Emonio is
+  upstream of the experimental DC circuit supply and the CHINT inverter branch;
+  this is operator-provided topology, not independently verified wiring.
 * Both had remote power-control flags `0x1105=0`, active export/import limits
   `0x1106/0x1107=[1000]` (100.0 %), reactive/PF setpoints default in readback,
   and `0x1110=0` self-use.
