@@ -2732,6 +2732,8 @@ class SummaryStore:
         self._meta_newest: str | None = None
         self._metadata_ready = False
         self._known_total_changes: int | None = None
+        self._meta_writing = False
+        self._metadata_refreshing = False
         self._closed = False
         self._last_error: str | None = None
         ensure_private_parent(self.path)
@@ -2849,26 +2851,73 @@ class SummaryStore:
         bounds = (raw_bounds[0], raw_bounds[1]) if raw_bounds else (None, None)
         return counts, bounds, sum(counts.values())
 
-    def _recompute_metadata(self) -> tuple[str | None, dict[str, int], tuple[str | None, str | None]]:
-        with self._lock:
-            try:
-                counts, bounds, _total = self._query_metadata_locked()
-            except sqlite3.Error as exc:
-                reason = "sqlite_read_only_inspection_failed"
-                self._last_error = f"{type(exc).__name__}: {exc}"
-                with self._meta_lock:
-                    self._metadata_ready = False
-                return reason, {"minute": 0, "hour": 0, "day": 0}, (None, None)
+    def _begin_metadata_write_locked(self) -> None:
+        """Mark a writer/prune transaction in progress before its first SQL."""
+        with self._meta_lock:
+            self._meta_writing = True
+
+    def _commit_metadata_write_locked(
+            self, *, counts_delta: Mapping[str, int] | None = None,
+            inserted_buckets: Iterable[str] | None = None,
+            bounds: tuple[str | None, str | None] | None = None) -> None:
+        """Apply metadata deltas only after the SQLite commit has succeeded."""
+        try:
             with self._meta_lock:
-                self._meta_counts = counts
-                self._meta_oldest = bounds[0]
-                self._meta_newest = bounds[1]
-                self._metadata_ready = True
+                if self._metadata_ready:
+                    for resolution, delta in (counts_delta or {}).items():
+                        current = self._meta_counts.get(resolution, 0)
+                        self._meta_counts[resolution] = max(
+                            0, current + int(delta))
+                    for bucket in inserted_buckets or ():
+                        self._update_bounds_meta_locked(bucket)
+                    if bounds is not None:
+                        self._meta_oldest, self._meta_newest = bounds
                 try:
                     self._known_total_changes = self.db.total_changes
                 except sqlite3.Error:
                     self._known_total_changes = None
-            return None, counts, bounds
+        finally:
+            with self._meta_lock:
+                self._meta_writing = False
+
+    def _abort_metadata_write_locked(self) -> None:
+        """Synchronize the change counter after rollback without touching metadata."""
+        with self._meta_lock:
+            try:
+                self._known_total_changes = self.db.total_changes
+            except sqlite3.Error:
+                self._known_total_changes = None
+            self._meta_writing = False
+
+    def _recompute_metadata(self) -> tuple[str | None, dict[str, int], tuple[str | None, str | None]]:
+        with self._meta_lock:
+            if self._metadata_refreshing:
+                return (None, dict(self._meta_counts),
+                        (self._meta_oldest, self._meta_newest))
+            self._metadata_refreshing = True
+        try:
+            with self._lock:
+                try:
+                    counts, bounds, _total = self._query_metadata_locked()
+                except sqlite3.Error as exc:
+                    reason = "sqlite_read_only_inspection_failed"
+                    self._last_error = f"{type(exc).__name__}: {exc}"
+                    with self._meta_lock:
+                        self._metadata_ready = False
+                    return reason, {"minute": 0, "hour": 0, "day": 0}, (None, None)
+                with self._meta_lock:
+                    self._meta_counts = counts
+                    self._meta_oldest = bounds[0]
+                    self._meta_newest = bounds[1]
+                    self._metadata_ready = True
+                    try:
+                        self._known_total_changes = self.db.total_changes
+                    except sqlite3.Error:
+                        self._known_total_changes = None
+                return None, counts, bounds
+        finally:
+            with self._meta_lock:
+                self._metadata_refreshing = False
 
     def _update_bounds_meta_locked(self, bucket_start: str | None) -> None:
         if not isinstance(bucket_start, str) or not bucket_start:
@@ -3202,6 +3251,8 @@ class SummaryStore:
         if not rows:
             return
         with self._lock:
+            self._begin_metadata_write_locked()
+            committed = False
             try:
                 pending_counts = {"minute": 0, "hour": 0, "day": 0}
                 pending_buckets: list[str] = []
@@ -3278,20 +3329,19 @@ class SummaryStore:
                     for device_id, day_start in sorted(
                             affected_days, key=lambda item: (item[0], item[1])):
                         self._rollup_day(device_id, day_start, pending=pending)
-                with self._meta_lock:
-                    if self._metadata_ready:
-                        for resolution, count in pending_counts.items():
-                            self._meta_counts[resolution] = (
-                                self._meta_counts.get(resolution, 0) + count)
-                        for bucket in pending_buckets:
-                            self._update_bounds_meta_locked(bucket)
-                    try:
-                        self._known_total_changes = self.db.total_changes
-                    except sqlite3.Error:
-                        self._known_total_changes = None
+                committed = True
+                self._commit_metadata_write_locked(
+                    counts_delta=pending_counts,
+                    inserted_buckets=pending_buckets)
                 self._last_error = None
             except sqlite3.Error as exc:
+                if not committed:
+                    self._abort_metadata_write_locked()
                 self._last_error = f"{type(exc).__name__}: {exc}"
+                raise
+            except BaseException:
+                if not committed:
+                    self._abort_metadata_write_locked()
                 raise
 
     def _rollup(self, device_id: str, channel: str, source_res: str,
@@ -3485,8 +3535,11 @@ class SummaryStore:
     def prune(self, now: datetime | None = None) -> int:
         now = now or datetime.now(timezone.utc)
         removed = 0
+        removed_committed = 0
         removed_by_resolution = {"minute": 0, "hour": 0, "day": 0}
         with self._lock:
+            self._begin_metadata_write_locked()
+            committed = False
             try:
                 for resolution, days in (
                         ("minute", self.minute_retention_days),
@@ -3499,30 +3552,32 @@ class SummaryStore:
                     deleted = max(0, cursor.rowcount)
                     removed += deleted
                     removed_by_resolution[resolution] = deleted
-                self.db.commit()
                 bounds = None
                 if removed:
                     bounds = self._recompute_bounds_after_prune_locked()
-                with self._meta_lock:
-                    if self._metadata_ready:
-                        for resolution, deleted in removed_by_resolution.items():
-                            if deleted:
-                                self._meta_counts[resolution] = max(
-                                    0, self._meta_counts.get(resolution, 0) - deleted)
-                        if bounds is not None:
-                            self._meta_oldest, self._meta_newest = bounds
-                    try:
-                        self._known_total_changes = self.db.total_changes
-                    except sqlite3.Error:
-                        self._known_total_changes = None
+                self.db.commit()
+                committed = True
+                removed_committed = removed
+                self._commit_metadata_write_locked(
+                    counts_delta={resolution: -deleted
+                                  for resolution, deleted in
+                                  removed_by_resolution.items() if deleted},
+                    bounds=bounds)
                 try:
                     self.db.execute("PRAGMA incremental_vacuum(64)")
                 except sqlite3.Error:
                     pass
                 self._last_error = None
             except sqlite3.Error as exc:
+                if not committed:
+                    try:
+                        self.db.rollback()
+                    except sqlite3.Error:
+                        pass
+                    self._abort_metadata_write_locked()
+                    removed_committed = 0
                 self._last_error = f"{type(exc).__name__}: {exc}"
-        return removed
+        return removed_committed
 
     def query(self, *, start: datetime, end: datetime,
               channels: list[str] | None, limit: int,
@@ -3726,17 +3781,22 @@ class SummaryStore:
                     f"{unavailable_reason}: WAL-mode SQLite database has no "
                     "-shm sidecar; read-only access refused without creating sidecars")
         if unavailable_reason is None:
+            refresh_needed = False
             with self._meta_lock:
                 counts = dict(self._meta_counts)
                 bounds = (self._meta_oldest, self._meta_newest)
                 ready = self._metadata_ready
-                known = self._known_total_changes
-            try:
-                current_changes = self.db.total_changes
-            except sqlite3.Error:
-                current_changes = known
-            if not ready or (current_changes is not None and
-                             current_changes != known):
+                if not self._meta_writing and not self._metadata_refreshing:
+                    known = self._known_total_changes
+                    try:
+                        current_changes = self.db.total_changes
+                    except sqlite3.Error:
+                        current_changes = known
+                    if not ready or (
+                            known is not None and current_changes is not None
+                            and current_changes != known):
+                        refresh_needed = True
+            if refresh_needed:
                 error, counts, bounds = self._recompute_metadata()
                 if error is not None:
                     unavailable_reason = error
