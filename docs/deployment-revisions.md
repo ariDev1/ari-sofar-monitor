@@ -6,9 +6,13 @@ on branch `feature/history-plot-worker`. The rejected `b598fa3` deployment
 attempt and rollback remain recorded below; the summary-metadata race was
 corrected by commits `62631c5`, `b338dc4` and `4e9adfe`, focused-tested, then
 deployed in the required order to both local acquisition owners and the
-Viewer as commit `4e9adfe3e0f1eaad232499f7420d6bd30413e2d6`. Both EMS
-controllers remain at isolated snapshot `058fa80` (PIDs unchanged) and both
-gateways are unchanged. See the
+Viewer as commit `4e9adfe3e0f1eaad232499f7420d6bd30413e2d6`. The subsequent
+History audit corrective revision `06b3c03919c67a2d7493776f2ccc3a336d8db562`
+was deployed **Viewer-only** at `11:20:30` UTC, preserving `4e9adfe` as the
+Viewer rollback target; both local acquisition owners, both EMS controllers
+(isolated snapshot `058fa80`) and both gateways were left running with their
+PIDs and configuration unchanged. See the
+[Viewer-only 06b3c03 deployment](#2027-01-01-viewer-only-06b3c03-deployment),
 [regression correction and 4e9adfe deployment](#2027-01-01-b598fa3-regression-correction-and-4e9adfe-deployment)
 and the
 [2027-01-01 deployment attempt and rollback](#2027-01-01-b598fa3-deployment-attempt-and-rollback)
@@ -29,13 +33,13 @@ earlier deployments and verification notes remain in Git history.
 
 | Component / host | User service | Executable / runtime snapshot | Verified Git revision | Deployment / process identity | Verification status |
 |---|---|---|---|---|---|
-| Workstation Viewer | `ari-sofar-monitor.service` (workstation) | Managed immutable snapshot `.ari-sofar-runtime/deployments/20270101T103744Z-4e9adfe3e0f1-c40c1d5ce18d-7deb56` via `.ari-sofar-runtime/launcher.py` and `.venv/bin/python` | `4e9adfe3e0f1eaad232499f7420d6bd30413e2d6` (`feature/history-plot-worker`; summary metadata concurrency/prune fixes + raw-block reconstruction; clean, pushed) | `deployment_id=20270101T103744Z-4e9adfe3e0f1-c40c1d5ce18d-7deb56`; listens `127.0.0.1:8788`; previous pointer `20270101T084435Z-4e4606becf26-dd1d4da5046a-847756` (`4e4606b`) preserved for rollback; rejected `b598fa3` deployment is not active and is preserved only in the backup/rollback record; pre-update pointer backup `.ari-sofar-runtime/backups/history-4e9adfe-20270101T103743Z/`; active PID `82573` | **Verified live** 2027-01-01 via `/api/v1/application` (`running_revision=4e9adfe`, deployment id matches, schema `9`, matching database identity, `running_dirty=false`) and lifecycle status (both interfaces `successful_acquisition`, empty `active_sessions`/`unresolved_restorations`/`live_errors`); exact raw reconstruction, qualified calculated channels, Labor withheld calculations and 60-minute retention disclosure verified read-only |
-| Omarchy/home EMS controller | `ari-sofar-ems-controller.service` (Omarchy) | Isolated snapshot `/home/rene/Projects/ari-sofar-ems-controller-058fa80` / per-revision venv `/home/rene/.local/venvs/ari-sofar-ems-058fa80/bin/python` | `058fa806c0d1eaf95fc93f50116eb800be44152c` (snapshot `ari-sofar-ems-controller-058fa80`; rollback snapshot `11fb23c` preserved) | Tarball snapshot + per-revision venv; active PID `2638138` unchanged through 2027-01-01 attempt; snapshot runtime-file hash matches `058fa80`; service reports `0.11.0`; unit backup `.bak-pre-058fa80` (pointing to `11fb23c`) preserved; `11fb23c` snapshot/venv and earlier baseline bundles preserved | **Unchanged / not restarted** through 2027-01-01 `4e9adfe` deployment; active_regulation, restoration_required=true, restoration_verified=false, unresolved_write=null, original snapshot digest and active profile `3/0/100/400` unchanged; `write_count_boot=15`; config/desired/original-snapshot/authorization file hashes unchanged; gateway command-write counters unchanged (`21/21/0`) |
-| Omarchy/home RS-485 gateway | `ari-sofar-gateway.service` (Omarchy) | `/home/rene/Projects/ari-sofar-gateway-73dc63c` / `/home/rene/.local/venvs/ari-sofar-gateway-73dc63c/bin/ari-sofar-gateway` | Snapshot `73dc63c134b4ca2d55f0007731affda1a27fb490` | Tarball snapshot + per-revision venv; `config.py` updated to the current autonomous-rule implementation (including mode 4 and `0x1130/4` capability support) | **Unchanged / not restarted** through both 2027-01-01 deployment attempts; active PID `2231589` unchanged; command-write counters unchanged (`21` requests/`21` acknowledged, `0` failed) |
-| Omarchy/home local acquisition owner | `ari-sofar-local-acquisition.service` (Omarchy) | Isolated snapshot `/home/rene/Projects/ari-sofar-local-acquisition-4e9adfe` / per-revision venv `/home/rene/.local/venvs/ari-sofar-local-acquisition-4e9adfe/bin/python` | `4e9adfe3e0f1eaad232499f7420d6bd30413e2d6` (isolated snapshot + venv; source hashes matched); pre-attempt snapshot/venv `/home/rene/Projects/ari-sofar-ram-first-local-20261228` + `/home/rene/.local/venvs/ari-sofar-ram-first-local-20261228` and intermediate/b598fa3 snapshots/venvs preserved inactive | Unit updated only for WorkingDirectory/ExecStart paths; backup `/home/rene/.config/ari-sofar-deployment-backups/history-4e9adfe-20270101T103223Z/`; controlled owner-only restart `10:34:08` UTC → PID `2993230`; controller PID `2638138` and gateway PID `2231589` unchanged | **Deployed and operationally verified** 2027-01-01: 136 s observation (status p95 `33.87 ms`/max `60.03 ms`, history p95 `12.46 ms`/max `49.4 ms`, no owner/summary errors, all cycles `success`/`complete_success`, fresh snapshots, two scheduled prunes completed with accurate metadata counts/bounds and no prune-driven full-table scan; owner read volume dominated by normal browser/Viewer history-series polling, while isolated status/history calls remained bounded at ~128 KiB/~549 KiB) |
-| Toshiba/Labor local acquisition owner | `ari-sofar-local-acquisition.service` (Toshiba/Labor) | Isolated snapshot `/home/rene/Projects/ari-sofar-local-acquisition-4e9adfe` / per-revision venv `/home/rene/.local/venvs/ari-sofar-local-acquisition-4e9adfe/bin/python` | `4e9adfe3e0f1eaad232499f7420d6bd30413e2d6` (isolated snapshot + venv; source hashes matched); original editable repo `fd827cc234ecb04396e8c5b593431d1c0e725b3b` and old venv `/home/rene/.local/venvs/ari-sofar-local-acquisition-local-20261228` preserved inactive for local acquisition/fallback; staged `b598fa3`/intermediate snapshots/venvs preserved inactive | Unit updated only for ExecStartPre/ExecStart paths; backup `/home/rene/.config/ari-sofar-deployment-backups/history-4e9adfe-20270101T102925Z/`; controlled owner-only restart `10:29:33` UTC → PID `94224`; controller PID `52618` and gateway PID `867` unchanged | **Deployed and operationally verified** 2027-01-01: 136 s observation (134 status polls p50 `7.31 ms`/p95 `14.51 ms`/max `28.14 ms`; 34 history polls p50 `13.98 ms`/p95 `15.66 ms`/max `17.79 ms`; no slow events/errors; fresh `success`/`complete_success`; counts/bounds accurate; two scheduled prunes at `10:30:36`/`10:31:36` with no read burst; `rchar` 47,215,332 bytes over 136 s) |
-| Toshiba/Labor EMS controller | `ari-sofar-ems-controller.service` (Toshiba/Labor) | Isolated snapshot `/home/rene/Projects/ari-sofar-ems-controller-058fa80` / per-revision venv `/home/rene/.local/venvs/ari-sofar-ems-058fa80/bin/python` | `058fa806c0d1eaf95fc93f50116eb800be44152c` (rollback snapshot `11fb23c` preserved) | Running PID `52618` unchanged through 2027-01-01 attempt; snapshot runtime-file hash matches `058fa80`; isolated from the shared editable repository; service reports `0.11.0`; unit backup `.bak-pre-058fa80` (pointing to `11fb23c`) preserved; `11fb23c` snapshot/venv preserved | **Unchanged / not restarted** through 2027-01-01 `4e9adfe` deployment; state `monitoring` (`restored_and_stopped`), `restoration_required=false`, `restoration_verified=true`, `unresolved_write=null`, `active_regulation=false`, ownership released, inverter Self-use mode `0` / schedule `0/0/0` / timeout `0/0` unchanged, `write_count_boot=14`, config/original-snapshot/authorization file hashes unchanged; gateway command-write counters unchanged (`6` requests/`6` acknowledged, `0` failed) |
-| Toshiba/Labor RS-485 gateway | `ari-sofar-gateway.service` (Toshiba/Labor) | Editable `/home/rene/ari-sofar-monitor/.venv/bin/ari-sofar-gateway` pointing at `/home/rene/ari-sofar-monitor/src` | `fd827cc234ecb04396e8c5b593431d1c0e725b3b` | Running PID `867` unchanged; editable repo deployment; `gateway.toml` includes the `0x1130/4` command rule and all five autonomous rules | **Unchanged / not restarted** through 2027-01-01 `4e9adfe` deployment; `/v1/status` reachable, command-write counters unchanged (`6/6/0`), ownership rules/authorization files unchanged, gateway command-write failures `0` |
+| Workstation Viewer | `ari-sofar-monitor.service` (workstation) | Managed immutable snapshot `.ari-sofar-runtime/deployments/20270101T112030Z-06b3c03919c6-9d2194ae3ac3-a66de1` via `.ari-sofar-runtime/launcher.py` and `.venv/bin/python` | `06b3c03919c67a2d7493776f2ccc3a336d8db562` (`feature/history-plot-worker`; Viewer-only audit corrections: missing-value rendering/trends, session recovery/window filtering, proven raw-cache coverage, bounded owner incremental pagination, plus control test wording; clean, pushed) | `deployment_id=20270101T112030Z-06b3c03919c6-9d2194ae3ac3-a66de1`; listens `127.0.0.1:8788`; previous pointer `20270101T103744Z-4e9adfe3e0f1-c40c1d5ce18d-7deb56` (`4e9adfe`) preserved for rollback; pre-update pointer/unit/manifest backup `.ari-sofar-runtime/backups/history-06b3c03-20270101T112029Z/`; active PID `106179` | **Deployed and verified live** 2027-01-01 via `/api/v1/application` (`running_revision=06b3c03`, deployment id matches, schema `9`, matching database identity, `running_dirty=false`) and lifecycle status (both interfaces `successful_acquisition`, empty `active_sessions`/`unresolved_restorations`/`live_errors`); read-only History UI rendering, incremental `after` requests, provenance inspection, exact/calculated reconstruction, retention disclosure and acquisition freshness verified for ARI and Labor; no remote owners/controllers/gateways restarted or modified |
+| Omarchy/home EMS controller | `ari-sofar-ems-controller.service` (Omarchy) | Isolated snapshot `/home/rene/Projects/ari-sofar-ems-controller-058fa80` / per-revision venv `/home/rene/.local/venvs/ari-sofar-ems-058fa80/bin/python` | `058fa806c0d1eaf95fc93f50116eb800be44152c` (snapshot `ari-sofar-ems-controller-058fa80`; rollback snapshot `11fb23c` preserved) | Tarball snapshot + per-revision venv; active PID `2638138` unchanged through 2027-01-01 attempt; snapshot runtime-file hash matches `058fa80`; service reports `0.11.0`; unit backup `.bak-pre-058fa80` (pointing to `11fb23c`) preserved; `11fb23c` snapshot/venv and earlier baseline bundles preserved | **Unchanged / not restarted** through 2027-01-01 `4e9adfe`/`06b3c03` deployments; active_regulation, restoration_required=true, restoration_verified=false, unresolved_write=null, original snapshot digest and active profile `3/0/100/400` unchanged; `write_count_boot=15`; config/desired/original-snapshot/authorization file hashes unchanged; gateway command-write counters unchanged (`21/21/0`) |
+| Omarchy/home RS-485 gateway | `ari-sofar-gateway.service` (Omarchy) | `/home/rene/Projects/ari-sofar-gateway-73dc63c` / `/home/rene/.local/venvs/ari-sofar-gateway-73dc63c/bin/ari-sofar-gateway` | Snapshot `73dc63c134b4ca2d55f0007731affda1a27fb490` | Tarball snapshot + per-revision venv; `config.py` updated to the current autonomous-rule implementation (including mode 4 and `0x1130/4` capability support) | **Unchanged / not restarted** through all 2027-01-01 deployments (including Viewer-only `06b3c03`); active PID `2231589` unchanged; command-write counters unchanged (`21` requests/`21` acknowledged, `0` failed) |
+| Omarchy/home local acquisition owner | `ari-sofar-local-acquisition.service` (Omarchy) | Isolated snapshot `/home/rene/Projects/ari-sofar-local-acquisition-4e9adfe` / per-revision venv `/home/rene/.local/venvs/ari-sofar-local-acquisition-4e9adfe/bin/python` | `4e9adfe3e0f1eaad232499f7420d6bd30413e2d6` (isolated snapshot + venv; source hashes matched); pre-attempt snapshot/venv `/home/rene/Projects/ari-sofar-ram-first-local-20261228` + `/home/rene/.local/venvs/ari-sofar-ram-first-local-20261228` and intermediate/b598fa3 snapshots/venvs preserved inactive | Unit updated only for WorkingDirectory/ExecStart paths; backup `/home/rene/.config/ari-sofar-deployment-backups/history-4e9adfe-20270101T103223Z/`; controlled owner-only restart `10:34:08` UTC → PID `2993230`; controller PID `2638138` and gateway PID `2231589` unchanged | **Deployed and operationally verified** 2027-01-01 (unchanged during Viewer-only `06b3c03`): 136 s observation (status p95 `33.87 ms`/max `60.03 ms`, history p95 `12.46 ms`/max `49.4 ms`, no owner/summary errors, all cycles `success`/`complete_success`, fresh snapshots, two scheduled prunes completed with accurate metadata counts/bounds and no prune-driven full-table scan; owner read volume dominated by normal browser/Viewer history-series polling, while isolated status/history calls remained bounded at ~128 KiB/~549 KiB) |
+| Toshiba/Labor local acquisition owner | `ari-sofar-local-acquisition.service` (Toshiba/Labor) | Isolated snapshot `/home/rene/Projects/ari-sofar-local-acquisition-4e9adfe` / per-revision venv `/home/rene/.local/venvs/ari-sofar-local-acquisition-4e9adfe/bin/python` | `4e9adfe3e0f1eaad232499f7420d6bd30413e2d6` (isolated snapshot + venv; source hashes matched); original editable repo `fd827cc234ecb04396e8c5b593431d1c0e725b3b` and old venv `/home/rene/.local/venvs/ari-sofar-local-acquisition-local-20261228` preserved inactive for local acquisition/fallback; staged `b598fa3`/intermediate snapshots/venvs preserved inactive | Unit updated only for ExecStartPre/ExecStart paths; backup `/home/rene/.config/ari-sofar-deployment-backups/history-4e9adfe-20270101T102925Z/`; controlled owner-only restart `10:29:33` UTC → PID `94224`; controller PID `52618` and gateway PID `867` unchanged | **Deployed and operationally verified** 2027-01-01 (unchanged during Viewer-only `06b3c03`): 136 s observation (134 status polls p50 `7.31 ms`/p95 `14.51 ms`/max `28.14 ms`; 34 history polls p50 `13.98 ms`/p95 `15.66 ms`/max `17.79 ms`; no slow events/errors; fresh `success`/`complete_success`; counts/bounds accurate; two scheduled prunes at `10:30:36`/`10:31:36` with no read burst; `rchar` 47,215,332 bytes over 136 s) |
+| Toshiba/Labor EMS controller | `ari-sofar-ems-controller.service` (Toshiba/Labor) | Isolated snapshot `/home/rene/Projects/ari-sofar-ems-controller-058fa80` / per-revision venv `/home/rene/.local/venvs/ari-sofar-ems-058fa80/bin/python` | `058fa806c0d1eaf95fc93f50116eb800be44152c` (rollback snapshot `11fb23c` preserved) | Running PID `52618` unchanged through 2027-01-01 attempt; snapshot runtime-file hash matches `058fa80`; isolated from the shared editable repository; service reports `0.11.0`; unit backup `.bak-pre-058fa80` (pointing to `11fb23c`) preserved; `11fb23c` snapshot/venv preserved | **Unchanged / not restarted** through 2027-01-01 `4e9adfe`/`06b3c03` deployments; state `monitoring` (`restored_and_stopped`), `restoration_required=false`, `restoration_verified=true`, `unresolved_write=null`, `active_regulation=false`, ownership released, inverter Self-use mode `0` / schedule `0/0/0` / timeout `0/0` unchanged, `write_count_boot=14`, config/original-snapshot/authorization file hashes unchanged; gateway command-write counters unchanged (`6` requests/`6` acknowledged, `0` failed) |
+| Toshiba/Labor RS-485 gateway | `ari-sofar-gateway.service` (Toshiba/Labor) | Editable `/home/rene/ari-sofar-monitor/.venv/bin/ari-sofar-gateway` pointing at `/home/rene/ari-sofar-monitor/src` | `fd827cc234ecb04396e8c5b593431d1c0e725b3b` | Running PID `867` unchanged; editable repo deployment; `gateway.toml` includes the `0x1130/4` command rule and all five autonomous rules | **Unchanged / not restarted** through 2027-01-01 `4e9adfe`/`06b3c03` deployments; `/v1/status` reachable, command-write counters unchanged (`6/6/0`), ownership rules/authorization files unchanged, gateway command-write failures `0` |
 
 ## 2027-01-01 b598fa3 deployment attempt and rollback
 
@@ -369,6 +373,117 @@ Focused validation before deployment:
   physical inverter command was changed.
 
 
+## 2027-01-01 Viewer-only 06b3c03 deployment
+
+Status: **deployed and operationally verified; no operational regression
+detected.** Target commit
+`06b3c03919c67a2d7493776f2ccc3a336d8db562` (containing corrective commit
+`6022885` and the stale control-test wording correction) was deployed only to
+the Workstation Viewer. No omaMac/Toshi local acquisition owner, EMS
+controller, gateway, inverter setting, retention setting or production
+configuration was restarted or modified.
+
+### Pre-deployment and rollback preservation
+
+- Viewer pre-state: deployment
+  `20270101T103744Z-4e9adfe3e0f1-c40c1d5ce18d-7deb56`, running revision
+  `4e9adfe`, PID `82573`, schema `9`, matching database identity, both
+  interfaces `successful_acquisition`, control `active_sessions=[]`,
+  `unresolved_restorations=[]`, `live_errors=[]`, `stale_sessions=[]`.
+- Pre-update pointer/unit/release-manifest backup preserved at
+  `.ari-sofar-runtime/backups/history-06b3c03-20270101T112029Z/` with
+  `SHA256SUMS`. The active pointer now has previous deployment
+  `20270101T103744Z-4e9adfe3e0f1-c40c1d5ce18d-7deb56` (`4e9adfe`) preserved as
+  the verified Viewer rollback target.
+- Remote prestate (read-only): Toshi owner/controller/gateway PIDs
+  `94224`/`52618`/`867`, controller `monitoring`/`write_count_boot=14`,
+  gateway command counters `6/6/0`; Omarchy/ARI owner/controller/gateway PIDs
+  `2993230`/`2638138`/`2231589`, controller `active_regulation`/
+  `write_count_boot=15`, ownership held by the same autonomous owner, gateway
+  command counters `21/21/0`.
+
+### Controlled deployment sequence (UTC)
+
+1. Viewer-only lifecycle update: `./update-sofar-monitor.sh --branch
+   feature/history-plot-worker --no-fetch` at `11:20:30` UTC → deployment
+   `20270101T112030Z-06b3c03919c6-9d2194ae3ac3-a66de1`, running revision
+   `06b3c03`, new PID `106179`, dependencies unchanged; previous preserved
+   `20270101T103744Z-4e9adfe3e0f1-c40c1d5ce18d-7deb56`. Only
+   `ari-sofar-monitor.service` was stopped/started.
+2. Live identity verified through `/api/v1/application`:
+   `running_revision=06b3c03919c67a2d7493776f2ccc3a336d8db562`,
+   `running_dirty=false`, matching deployment id, schema `9`, unchanged
+   database identity, both interfaces `successful_acquisition`; lifecycle
+   control empty; post-deployment journal shows normal service start and both
+   acquisition workers running with no errors/tracebacks.
+
+### Read-only operational acceptance
+
+- **History rendering and inspection:** headless Playwright against the live
+  Viewer rendered History for both ARI and Labor. ARI `P(t)` default plot and
+  reconstructed `U(t)`/`ac_voltage_l1` (119 circles) and Labor `U(t)`/
+  `ac_voltage_l1` (119 circles) rendered with no page errors; chart scale
+  showed `exact raw reconstructed samples (from retained blocks)`. Clicking
+  reconstructed voltage samples opened the inspector with `Exact raw
+  reconstruction on Viewer from retained Omarchy block`, raw block observation
+  ID, register `0x48D`, original words, catalogue `sofar_hyd_g3_v06@0.6.0`,
+  decoder `ari-sofar-decoder/0.1.1`, precise recorded/request/response
+  timestamps and capability/outcome evidence (ARI representative sample
+  `221.7 V`, Labor `231.3 V`).
+- **Incremental requests:** live History refresh emitted bounded
+  `/api/v1/devices/{id}/history/series?...&after=<cursor>&limit=5000` requests
+  for both devices (8 incremental requests captured in the run, all HTTP 200,
+  zero History error responses). State timestamps advanced for ARI
+  (`11:23:18.395→11:23:23.384` UTC) and Labor
+  (`11:23:24.302→11:23:29.302` UTC) with no `historyErrors`, preserving session
+  IDs (`inverter_home` `6b6bcfd...`, `inverter_lab` `8bb8281...`). Direct
+  Viewer API probes additionally confirmed initial/incremental series for
+  decoded `inverter_active_power_l1` and reconstructed `ac_voltage_l1` on both
+  devices returned IDs strictly after the requested cursor
+  (ARI decoded `93884/93916/93947 → 93979/94011/94043`, reconstructed
+  `6421/6423/6425 → 6428/6430/6432`; Labor decoded
+  `104454/104493/104526 → 104557/104590/104631`, reconstructed
+  `7994/7996/7999 → 8001/8004/8006`), preserving resolution/source/session,
+  exact timestamps and catalogue/decoder provenance. All observed browser
+  requests used `GET`; no mutating request was issued.
+- **Measurement provenance and functional reconstruction:** read-only API
+  probe confirmed 22/22 direct channels and 28/28 calculated channels on ARI,
+  22/22 direct and 19 calculated on Labor with its 9 phase-active-power-
+  dependent calculated channels explicitly withheld (unsupported source
+  evidence, never fabricated). Sixty-minute reconstructed requests for both
+  devices returned `resolution=exact_raw_reconstructed`,
+  `history_source=omarchy_raw_reconstruction`, `window.retention_truncated=true`,
+  `raw_history_seconds=900.0`, exact raw block/address/word, catalogue/decoder
+  identity and calculated formula/source provenance (ARI representative
+  `ac_voltage_l1=221.2 V`, `raw_block_id=6393`, `raw_word=2212`; calculated
+  apparent L1 `218.592 VA`, formula `S = U_RMS × I_RMS`; Labor
+  `ac_voltage_l1=231.4 V`, `raw_block_id=7967`, `raw_word=2314`; apparent L1
+  `143.468 VA`). Summary 60-minute requests returned 59 minute rows with
+  summary resolution/source distinction intact.
+- **Acquisition freshness:** both Viewer device snapshots were `fresh`,
+  `degraded=false`, `limitations=[]`, `degraded_blocks=[]`,
+  `communication_outcome=success`, `cycle_outcome=complete_success`,
+  `last_error=null`; acquisition `actual=online`, error null. Over a 2.5 s
+  wait sequences advanced ARI `671767→671770` (snapshot age `0.17 s`) and
+  Labor `424595→424597` (age `1.045 s`).
+- **Remote invariants:** post-deployment read-only captures confirmed all
+  remote service PIDs unchanged (Toshi `94224`/`52618`/`867`; Omarchy
+  `2993230`/`2638138`/`2231589`), controller execution semantic fields
+  unchanged (ARI `active_regulation`, restoration required true/verified
+  false, profile `3/0/100/400`, same ownership/lease ID; Toshi
+  `monitoring`/restored, restoration false/verified true, Self-use settings
+  unchanged), config/desired/original-snapshot/authorization hashes unchanged
+  on Toshi and unchanged except live controller timestamp/lease renewal in
+  `execution.json` on Omarchy, gateway command-write counters unchanged
+  (`21/21/0` ARI, `6/6/0` Toshi) with zero ownership rejections, and both
+  local owners continued acquiring successfully (`sequence` advanced).
+- **Pre-existing observation (not a deployment regression):** opening the
+  live browser History panel auto-selects the newest local-owner sample and
+  attempts the existing legacy `/samples/` and `/cycles/` inspection lookup,
+  producing handled 404 console resources; no page error, no History request
+  failure, and reconstructed/local sample inspection works through the shared
+  path. The same source-selection path is unchanged from `4e9adfe`.
+
 ## Deployment mechanism differences
 
 - **Omarchy/home:** tarball snapshot extracted under `/home/rene/Projects/...`
@@ -394,15 +509,15 @@ Focused validation before deployment:
 ## Rollback availability
 
 - **Workstation Viewer:** current active deployment is
-  `20270101T103744Z-4e9adfe3e0f1-c40c1d5ce18d-7deb56` (`4e9adfe`). The active
-  pointer's previous entry is the preserved `4e4606b` deployment
-  `20270101T084435Z-4e4606becf26-dd1d4da5046a-847756`; `--rollback` returns to
+  `20270101T112030Z-06b3c03919c6-9d2194ae3ac3-a66de1` (`06b3c03`). The active
+  pointer's previous entry is the preserved `4e9adfe` deployment
+  `20270101T103744Z-4e9adfe3e0f1-c40c1d5ce18d-7deb56`; `--rollback` returns to
   that verified previous deployment. The pre-update pointer/unit/manifest
-  backup is `.ari-sofar-runtime/backups/history-4e9adfe-20270101T103743Z/`;
-  the earlier pre-attempt backup
-  `.ari-sofar-runtime/backups/history-b598fa3-20270101T100818Z/` remains
-  preserved. The rejected `b598fa3` deployment is not an active target; do not
-  reactivate it. Annotated milestone tags remain at `09f65fb`/`11fb23c`.
+  backup is `.ari-sofar-runtime/backups/history-06b3c03-20270101T112029Z/`
+  (and earlier backups `history-4e9adfe-20270101T103743Z/` and
+  `history-b598fa3-20270101T100818Z/` remain preserved). The rejected
+  `b598fa3` deployment is not an active target; do not reactivate it.
+  Annotated milestone tags remain at `09f65fb`/`11fb23c`.
 - **Local acquisition owners:** active units run the isolated `4e9adfe`
   snapshot/venv on both hosts:
   `/home/rene/Projects/ari-sofar-local-acquisition-4e9adfe` +

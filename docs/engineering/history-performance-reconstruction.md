@@ -1,19 +1,23 @@
 # History summary metadata, raw-block reconstruction and performance verification
 
-Status: **implemented and focused-tested on `feature/history-plot-worker`
-(work on top of `0b10180`); the 2027-01-01 audit corrective follow-up below is
-Viewer-only and not yet deployed pending owner approval. The production
-revisions remain the `4e9adfe` deployment and `0b10180` milestone.** The first
-production deployment of `b598fa3` was rolled back on 2027-01-01 after
-operational acceptance found a concurrent writer/status metadata race causing
-intermittent full-table summary scans and high read activity. Corrective
-commits `62631c5`, `b338dc4` and `4e9adfe` resolved that race and a related
-scheduled-prune full-table scan; `4e9adfe` is deployed and verified on
-both local acquisition owners and the Viewer. See
+Status: **implemented, focused-tested, Viewer-only deployed and operationally
+verified** on `feature/history-plot-worker`. The 2027-01-01 audit corrective
+revision `06b3c03` is deployed to the Workstation Viewer as deployment
+`20270101T112030Z-06b3c03919c6-9d2194ae3ac3-a66de1`, preserving `4e9adfe` as
+the Viewer rollback target; both local acquisition owners (4e9adfe),
+controllers and gateways were left unmodified. The first production deployment
+of `b598fa3` was rolled back on 2027-01-01 after operational acceptance found
+a concurrent writer/status metadata race causing intermittent full-table
+summary scans and high read activity. Corrective commits `62631c5`, `b338dc4`
+and `4e9adfe` resolved that race and a related scheduled-prune full-table scan;
+`4e9adfe` is deployed and verified on both local acquisition owners and
+remains the Viewer rollback target. See
+[deployment revisions](../deployment-revisions.md#2027-01-01-viewer-only-06b3c03-deployment)
+for the Viewer-only deployment/acceptance record,
 [deployment revisions](../deployment-revisions.md#2027-01-01-b598fa3-regression-correction-and-4e9adfe-deployment)
-for the deployment sequence, measured production acceptance and rollback
-availability; the rejected attempt remains recorded under
-[deployment revisions](../deployment-revisions.md#2027-01-01-b598fa3-deployment-attempt-and-rollback).
+for the 4e9adfe sequence, and
+[deployment revisions](../deployment-revisions.md#2027-01-01-b598fa3-deployment-attempt-and-rollback)
+for the rejected attempt.
 The original synthetic benchmark below did not exercise concurrent status
 polling with writer/prune transactions and therefore missed the first race.
 
@@ -168,13 +172,18 @@ Controlled `4e9adfe` deployment acceptance:
   authorization/original-snapshot hashes unchanged (only expected owner unit
   path and live controller execution timestamps changed).
 
-## 2027-01-01 audit corrective follow-up (implemented/tested, not deployed)
+## 2027-01-01 audit corrective follow-up (deployed Viewer-only and verified)
 
-Status: **implemented and focused-tested; no production service was restarted
-or deployed.** Changes are confined to the Viewer/frontend and Viewer HTTP
-reconstruction paths; no owner, acquisition, Modbus, storage, schema or
-production configuration change is required, so the deployment target is a
-Viewer-only update after explicit owner approval.
+Status: **deployed Viewer-only and operationally verified** as `06b3c03`
+deployment `20270101T112030Z-06b3c03919c6-9d2194ae3ac3-a66de1` at
+`11:20:30` UTC; `4e9adfe` remains the preserved Viewer rollback target. Changes
+are confined to the Viewer/frontend and Viewer HTTP reconstruction paths; no
+owner, acquisition, Modbus, storage, schema or production configuration change
+was made, and no remote owner/controller/gateway was restarted or modified.
+Read-only live acceptance confirmed History rendering, incremental `after`
+requests, sample provenance, exact/calculated reconstruction, retention
+disclosure and fresh acquisition on both ARI and Labor; details are recorded
+in [deployment revisions](../deployment-revisions.md#2027-01-01-viewer-only-06b3c03-deployment).
 
 ### Corrected audit findings
 
@@ -251,10 +260,12 @@ services or database accessed):
   measurement-integrity files; additional targeted control/performance and
   focus-mode History checks passed; compile, JS `--check`, and
   `scripts/test.sh docs` passed.
-- **Deployment recommendation:** **GO for a Viewer-only deployment after
-  explicit owner approval**, preserving the active `4e9adfe` Viewer deployment
-  and its rollback target and making no owner/controller/gateway restart or
-  configuration change. No deployment was performed by this corrective task.
+- **Deployment outcome:** **GO was approved and the Viewer-only deployment of
+  `06b3c03` was completed and operationally verified** on 2027-01-01,
+  preserving the `4e9adfe` Viewer deployment as the verified rollback target
+  and making no owner/controller/gateway restart or configuration change.
+  Live acceptance details are in
+  [deployment revisions](../deployment-revisions.md#2027-01-01-viewer-only-06b3c03-deployment).
 
 ## Deployment recommendation and outcome
 
