@@ -296,13 +296,16 @@ hosts before enabling.
 
 ## Compact 60-minute full-resolution History implementation (2027-01-01)
 
-Status: **implemented, focused-tested and synthetically benchmarked on
-`feature/history-plot-worker`; not deployed and not operationally verified.**
+Status: **implemented, focused-tested, synthetically benchmarked, then
+deployed to both local acquisition owners and the Workstation Viewer as
+`5e4c7f1` on 2027-01-01 and operationally verified with natural 60-minute
+acceptance** (see [deployment revisions](../deployment-revisions.md#2027-01-01-compact-60-minute-history-5e4c7f1-deployment-and-controller-recovery)).
 The implementation adds no Modbus requests, acquisition-frequency change,
 summary/SQLite schema or permanent full-resolution recording, and no
-owner/controller/gateway/inverter/control/config/EMS change. Production
-services (Viewer `06b3c03`, owners `4e9adfe`, controllers and gateways) were
-not restarted or modified by this change.
+owner/controller/gateway/inverter/control/config/EMS change. The implementation
+task itself did not restart or modify production services (then Viewer
+`06b3c03`, owners `4e9adfe`, controllers and gateways); the later controlled
+deployment is recorded below and in deployment revisions.
 
 ### Implemented changes
 
@@ -394,3 +397,21 @@ additional recording or EMS change. The later controlled `4e9adfe` deployment
 and read-only acceptance (including owner restarts and no physical commands)
 are recorded above and in
 [deployment revisions](../deployment-revisions.md#2027-01-01-b598fa3-regression-correction-and-4e9adfe-deployment).
+
+### Deployed outcome (2027-01-01)
+
+`5e4c7f1` was deployed in staged order to both local acquisition owners and
+then the Workstation Viewer, preserving previous `4e9adfe` owner snapshots/venvs
+and the `06b3c03` Viewer deployment for rollback. Natural 60-minute acceptance
+confirmed complete retained-window exact raw reconstruction on both devices:
+Labor-first cold UI load rendered all four active-power L1/L2/L3/Total series
+(`3,584` samples each, 4 bounded GETs, `1.96 s`, zero errors/legacy requests)
+and ARI followed (`3,588` each, `2.10 s`); the read-only API probe returned all
+28 AC/PCC/PV/voltage channels with `exact_raw_reconstructed`,
+`omarchy_raw_reconstruction`, `retention_truncated=false` and zero failures;
+owner post-acceptance observation stayed fresh `success`/`complete_success`
+with unchanged summary counts and unchanged EMS/gateway counters/PIDs (details
+in [deployment revisions](../deployment-revisions.md#2027-01-01-compact-60-minute-history-5e4c7f1-deployment-and-controller-recovery)).
+One transient ARI controller ownership-renewal fault triggered by the owner
+restart was recovered by one approved Start EMS action; the controller
+correction (`ce30a46`) is implemented/focused-tested/pushed but not deployed.

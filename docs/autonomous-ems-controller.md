@@ -702,7 +702,9 @@ protection faults during recovery. Results: all 32 tests in
 passed; `tests/test_ems_autonomous_execution.py` autonomous
 supervision/manual-handover selection: 3 passed;
 `tests/test_gateway_command_ownership.py` crash/ownership-conflict: 1 passed;
-`tests/test_phase9b_lifecycle.py` manual-return reconnection: 1 passed);
-changed Python files compile and `git diff --check` passes. All fixtures are
+`tests/test_phase9b_lifecycle.py` manual-return reconnection: 1 passed;
+`tests/test_supervised_ems_commissioning.py`
+restart/communication-loss-no-auto-reactivation: 1 passed); changed Python
+files compile and `git diff --check` passes. All fixtures are
 in-memory/temporary synthetic state; no serial port, gateway, inverter or
 production state is accessed.
