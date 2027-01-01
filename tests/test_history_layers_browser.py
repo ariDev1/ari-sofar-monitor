@@ -701,3 +701,150 @@ def test_history_counter_summary_renders_backend_interpretation(history_service)
         assert page.locator(".history-daily-boundary").count() >= 1
         page.close()
         browser.close()
+
+
+def test_history_browser_reconciles_visibility_on_measurement_change(history_service):
+    playwright = pytest.importorskip("playwright.sync_api")
+    if history_service["layout"] != "contiguous":
+        pytest.skip("visibility state is covered by the contiguous fixture")
+    with playwright.sync_playwright() as tool:
+        browser = tool.chromium.launch()
+        page = browser.new_page(viewport={"width": 1600, "height": 1000})
+        errors = []
+        page.on("pageerror", lambda error: errors.append(str(error)))
+        open_history(page, history_service)
+        # Confirmed defect: hiding Total in P(t) must not make f(t) empty.
+        page.locator("#history-phases label[data-series=total] input").uncheck()
+        select_field(page, "f")
+        page.locator("#history-plot circle").first.wait_for(timeout=10000)
+        assert page.locator("#history-phases label[data-series=total] input").is_checked()
+        assert page.locator("#history-plot circle").count() > 0
+        assert "No stored samples" not in page.locator("#history-plot").text_content()
+        # Intentional hidden selections applicable to the next field are kept.
+        select_field(page, "P")
+        page.locator("#history-phases label[data-series=l2] input").uncheck()
+        select_field(page, "U")
+        page.wait_for_timeout(300)
+        checks = page.evaluate("""() => Object.fromEntries(
+          [...document.querySelectorAll('#history-phases label[data-series]')]
+            .map(label => [label.dataset.series, label.querySelector('input').checked]))""")
+        assert checks["l2"] is False
+        assert checks["l1"] and checks["l3"]
+        assert page.locator("#history-plot circle").count() > 0
+        # Deliberately hiding every applicable series is explicit, not "no data".
+        page.locator("#history-phases label[data-series=l1] input").uncheck()
+        page.locator("#history-phases label[data-series=l3] input").uncheck()
+        page.wait_for_timeout(100)
+        hidden_text = page.locator("#history-plot").text_content()
+        assert "All applicable series are hidden" in hidden_text
+        assert "No stored samples" not in hidden_text
+        # A measurement change cannot leave all applicable series hidden.
+        select_field(page, "f")
+        page.locator("#history-plot circle").first.wait_for(timeout=10000)
+        assert page.locator("#history-phases label[data-series=total] input").is_checked()
+        # Unsupported location/field combination stays disabled with an explanation.
+        page.locator("#history-location").select_option("pcc")
+        page.wait_for_timeout(200)
+        frequency = page.locator("#history-fields button[data-field=f]")
+        assert frequency.is_disabled()
+        assert "no separate PCC frequency channel" in (frequency.get_attribute("title") or "")
+        assert not errors, errors
+        page.close()
+        browser.close()
+
+
+def test_history_browser_distinguishes_unavailable_and_communication_errors(history_service):
+    import urllib.parse
+    playwright = pytest.importorskip("playwright.sync_api")
+    if history_service["layout"] != "contiguous":
+        pytest.skip("transport states are covered by the contiguous fixture")
+    with playwright.sync_playwright() as tool:
+        browser = tool.chromium.launch()
+        page = browser.new_page(viewport={"width": 1600, "height": 1000})
+        errors = []
+        page.on("pageerror", lambda error: errors.append(str(error)))
+        open_history(page, history_service)
+        mode = {"value": "unavailable"}
+        device_id = history_service["device"].id
+
+        def series_route(route):
+            query = urllib.parse.parse_qs(urllib.parse.urlparse(route.request.url).query)
+            channel = query.get("channel", [""])[0]
+            if mode["value"] == "unavailable":
+                payload = {
+                    "device_id": device_id, "channel": channel,
+                    "samples": [], "has_more": False, "limit": 1200,
+                    "oldest_id": None, "newest_id": None,
+                    "history_unavailable": {
+                        "category": "channel_not_recorded",
+                        "reason": "channel_not_recorded_by_local_history",
+                        "message": "This channel is not recorded by the shared "
+                                   "local-acquisition history store",
+                    },
+                    "failures": {"markers": [], "truncated": False},
+                }
+                route.fulfill(status=200, content_type="application/json",
+                              body=json.dumps(payload))
+            elif mode["value"] == "communication_error":
+                route.fulfill(
+                    status=503, content_type="application/json",
+                    body=json.dumps({
+                        "device_id": device_id, "channel": channel,
+                        "error_category": "snapshot_unavailable",
+                        "error": "snapshot request failed: synthetic offline",
+                        "samples": [],
+                    }))
+            else:
+                route.fulfill(
+                    status=200, content_type="application/json",
+                    body=json.dumps({
+                        "device_id": device_id, "channel": channel,
+                        "samples": [], "has_more": False, "limit": 1200,
+                        "oldest_id": None, "newest_id": None,
+                        "failures": {"markers": [], "truncated": False},
+                    }))
+
+        page.route("**/history/series*", series_route)
+        select_field(page, "U")
+        page.wait_for_timeout(500)
+        unavailable = page.locator("#history-plot").text_content()
+        assert "History unavailable" in unavailable
+        assert "not recorded by the shared local-acquisition history store" in unavailable
+        assert page.locator("#history-fields button[data-field=U]").is_enabled()
+        mode["value"] = "communication_error"
+        select_field(page, "I")
+        page.wait_for_timeout(500)
+        communication = page.locator("#history-plot").text_content()
+        assert "History communication error" in communication
+        assert "synthetic offline" in communication
+        assert page.locator("#history-fields button[data-field=I]").is_enabled()
+        mode["value"] = "empty"
+        select_field(page, "P")
+        page.wait_for_timeout(500)
+        empty = page.locator("#history-plot").text_content()
+        assert "No stored samples in selected time range" in empty
+        assert "History unavailable" not in empty
+        assert "communication error" not in empty.lower()
+        assert not errors, errors
+        page.close()
+        browser.close()
+
+
+def test_history_browser_persistent_unavailable_is_explicit(history_service):
+    playwright = pytest.importorskip("playwright.sync_api")
+    if history_service["layout"] != "contiguous":
+        pytest.skip("persistent availability is covered by the contiguous fixture")
+    with playwright.sync_playwright() as tool:
+        browser = tool.chromium.launch()
+        page = browser.new_page(viewport={"width": 1600, "height": 1000})
+        errors = []
+        page.on("pageerror", lambda error: errors.append(str(error)))
+        open_history(page, history_service)
+        page.locator("#history-group").select_option("omarchy")
+        page.wait_for_timeout(700)
+        message = page.locator("#history-plot").text_content()
+        assert "Persistent Omarchy history unavailable" in message
+        assert "No stored samples" not in message
+        assert not errors, errors
+        page.close()
+        browser.close()

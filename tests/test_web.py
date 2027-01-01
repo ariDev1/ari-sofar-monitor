@@ -858,3 +858,67 @@ def test_internal_status_distinguishes_state_bus_and_capability():
     assert unknown["dc_bus"]["status"] == "never_acquired"
     assert unknown["dc_bus"]["capability"] == "not_acquired"
     assert unknown["state"]["status"] == "never_acquired"
+
+
+def test_shared_snapshot_history_routes_distinguish_unavailable_and_communication(
+        tmp_path, monkeypatch):
+    from ari_sofar.devices import CommunicationInterface, Device
+    from ari_sofar.local_acquisition.client import SnapshotClientError
+    from ari_sofar.web import routes
+
+    token = tmp_path / "snapshot.token"
+    token.write_text("synthetic-token")
+    token.chmod(0o600)
+    device = Device(
+        id="inverter_home", name="ARI", transport="shared_snapshot",
+        address="127.0.0.1", port=1, token_file=str(token), use_tls=False,
+        enabled=True, catalogue="sofar_hyd_g3_v06",
+        active_interface="local_snapshot",
+        interfaces=(CommunicationInterface(
+            id="local_snapshot", name="Omarchy local snapshot",
+            transport="shared_snapshot", enabled=True, address="127.0.0.1",
+            port=1, token_file=str(token), use_tls=False,
+            network_timeout_s=4.0),))
+    database = tmp_path / "viewer.sqlite"
+    Store(database).close()
+    settings = Settings(database=str(database), catalogue_path="",
+                        devices=(device,), retention_hours=6)
+    query = {
+        "channel": "ac_voltage_l1",
+        "start": (datetime.now(timezone.utc) - timedelta(minutes=1)).isoformat(),
+        "end": (datetime.now(timezone.utc) + timedelta(minutes=1)).isoformat(),
+        "limit": 10,
+    }
+
+    async def unavailable(*_args, **_kwargs):
+        raise SnapshotClientError("invalid_history_query",
+                                  category="snapshot_invalid_request")
+
+    async def communication_error(*_args, **_kwargs):
+        raise SnapshotClientError("snapshot request failed: synthetic offline",
+                                  category="snapshot_unavailable")
+
+    async def check():
+        app = create_app(settings, {device.id: CAT}, str(database), start_workers=False)
+        async with TestClient(TestServer(app)) as client:
+            monkeypatch.setattr(routes, "_fetch_local_history", unavailable)
+            for endpoint in ("history/series", "history"):
+                response = await client.get(
+                    f"/api/v1/devices/{device.id}/{endpoint}", params=query)
+                assert response.status == 200
+                payload = await response.json()
+                assert payload["samples"] == []
+                assert payload["history_unavailable"]["category"] == \
+                    "channel_not_recorded"
+                assert "not recorded by the shared local-acquisition history" in \
+                    payload["history_unavailable"]["message"]
+            monkeypatch.setattr(routes, "_fetch_local_history", communication_error)
+            for endpoint in ("history/series", "history"):
+                response = await client.get(
+                    f"/api/v1/devices/{device.id}/{endpoint}", params=query)
+                assert response.status == 503
+                payload = await response.json()
+                assert payload["error_category"] == "snapshot_unavailable"
+                assert "synthetic offline" in payload["error"]
+
+    asyncio.run(check())

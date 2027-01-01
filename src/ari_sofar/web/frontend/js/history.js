@@ -118,6 +118,7 @@ let plotModel = {points: [], geometry: null};
 export const state = {
   deviceId: null, group: "ac", location: "inverter", field: "P",
   available: new Set(), series: [], samples: [], pages: new Map(), failures: new Map(),
+  historyErrors: new Map(), historyUnavailable: new Map(),
   visible: new Set(PHASES), paused: false, follow: true, end: null,
   generation: 0, selectionGeneration: 0, controller: null, selected: null,
   pinned: false, selectedEvidence: null,
@@ -217,6 +218,55 @@ function invalidate() {
   state.controller?.abort();
   state.controller = null;
 }
+function seriesName(series) {
+  if (series?.label) return series.label;
+  const phase = series?.phase;
+  if (state.group === "pv")
+    return {l1: "PV1", l2: "PV2", total: "Total"}[phase] || String(phase || "").toUpperCase();
+  if (state.group === "battery") return "Battery";
+  if (state.group === "internal") return "Internal";
+  return phase === "total" ? "Total" : String(phase || "").toUpperCase();
+}
+function ensureApplicableVisible(available) {
+  if (!available?.length) return;
+  if (!available.some(item => state.visible.has(item.phase)))
+    for (const item of available) state.visible.add(item.phase);
+}
+function fieldUnavailableReason(group, location, field, diagnosticSpec) {
+  if (diagnosticSpec)
+    return `unavailable on this device: no reviewed/acquired ${diagnosticSpec.kind} field evidence`;
+  if (group === "ac" && location === "pcc" && field === "f")
+    return "AC frequency is reported by the inverter; no separate PCC frequency channel is available (select Inverter location)";
+  return "required measurement channel(s) are unavailable in the device catalogue for this location";
+}
+function historyUnavailableFrom(page) {
+  if (page?.history_unavailable) return page.history_unavailable;
+  if (page?.available === false)
+    return {category: "history_store_unavailable",
+      message: page.unavailable_reason || "stored history unavailable"};
+  return null;
+}
+function historyUnavailableMessage(info) {
+  return String(info?.message || info?.reason || info?.category ||
+    "stored history unavailable");
+}
+function historyErrorInfo(error) {
+  const raw = String(error?.message || error || "request failed");
+  const matched = raw.match(/^(\d{3})\s+([\s\S]*)$/);
+  if (!matched) return {status: null, category: null, message: raw.slice(0, 180)};
+  let payload = null;
+  try { payload = JSON.parse(matched[2]); } catch { }
+  return {
+    status: Number(matched[1]),
+    category: payload?.error_category || payload?.category || null,
+    message: String(payload?.error || payload?.message || matched[2] || raw).slice(0, 180),
+  };
+}
+function assertLocalHistoryAvailable(payload) {
+  if (payload?.online === false)
+    throw new Error(payload.error || payload.error_category || "local history unavailable");
+  if (payload?.query_error) throw new Error(payload.query_error);
+}
 export function showInternalHistory(field = "BUS") {
   if (!state.deviceId) return;
   const selectedField = field === "STATE" ? "STATE" : "BUS";
@@ -297,10 +347,15 @@ export function resetHistory(deviceId, definitions = [], loadAvailability = true
   state.available = new Set(definitions.map(d => d.id));
   state.pages = new Map();
   state.failures = new Map();
+  state.historyErrors = new Map();
+  state.historyUnavailable = new Map();
   state.samples = [];
   state.selectionGeneration++;
   state.selected = state.selectedEvidence = null; state.pinned = false;
   state.group = "ac"; state.location = "inverter"; state.field = "P";
+  if (!isDiagnosticGroup(state.group) && !isCounterGroup(state.group))
+    ensureApplicableVisible(seriesFor(state.group, state.location, state.field,
+      state.available));
   state.end = null; state.follow = true; state.paused = false;
   state.energyAt = 0; state.partial = false;
   state.lastRefreshAt = 0;
@@ -374,19 +429,24 @@ function updateControls() {
     const persistent = isPersistentHistoryGroup(state.group);
     const persistentSeriesInfo = persistent ?
       seriesFor(state.group, state.location, field, state.available) : [];
+    const applicable = diagnostic ? [] :
+      seriesFor(state.group, state.location, field, state.available);
     const button = document.createElement("button");
     button.type = "button";
     button.textContent = persistent ?
       (PERSISTENT_FIELD_LABELS[field] || field) :
       spec ? spec.label : `${fieldLabel(field)}(t)`;
-    button.title = persistent ?
+    const baseTitle = persistent ?
       `${PERSISTENT_FIELD_LABELS[field] || field} · persistent Omarchy history · ` +
       persistentSeriesInfo.map(item => item.boundary).filter(Boolean).join("; ") :
       spec ? `${spec.label} · ${spec.kind} · stored diagnostic evidence` :
       `${fieldLabel(field)}(t)`;
+    const disabled = diagnostic ? !diagnosticAvailable(field) : !applicable.length;
+    button.title = disabled ?
+      `${baseTitle} · ${fieldUnavailableReason(state.group, state.location, field,
+        diagnostic ? spec : null)}` : baseTitle;
     button.dataset.field = field;
-    button.disabled = diagnostic ? !diagnosticAvailable(field) :
-      !seriesFor(state.group, state.location, field, state.available).length;
+    button.disabled = disabled;
     button.classList.toggle("is-active", field === state.field);
     button.setAttribute("aria-pressed", field === state.field ? "true" : "false");
     button.addEventListener("click", () => changeContext(() => { state.field = field; }));
@@ -403,8 +463,9 @@ function updateControls() {
         available.find(s => s.phase === phase) : null;
       if (persistent && !persistentItem) continue;
       const check = document.createElement("input");
+      const disabled = !available.some(s => s.phase === phase);
       check.type = "checkbox"; check.checked = state.visible.has(phase);
-      check.disabled = !available.some(s => s.phase === phase);
+      check.disabled = disabled;
       check.addEventListener("change", () => {
         if (check.checked) state.visible.add(phase);
         else state.visible.delete(phase);
@@ -417,10 +478,18 @@ function updateControls() {
         l.title = persistentItem.boundary || persistentItem.label || "";
         l.append(check, document.createTextNode(persistentItem.label || phase.toUpperCase()));
       } else {
-        l.append(check, document.createTextNode(
-           state.group === "pv" ? {l1: "PV1", l2: "PV2", l3: "—", total: "Total*"}[phase] :
-           state.group === "battery" ? (phase === "total" ? "Battery" : "—") :
-             phase === "total" ? "Total" : phase.toUpperCase()));
+        const phaseLabel =
+          state.group === "pv" ? {l1: "PV1", l2: "PV2", l3: "—", total: "Total*"}[phase] :
+          state.group === "battery" ? (phase === "total" ? "Battery" : "—") :
+            phase === "total" ? "Total" : phase.toUpperCase();
+        l.append(check, document.createTextNode(phaseLabel));
+        if (disabled) {
+          const reason = state.group === "ac" && state.field === "f" ?
+            `No separate ${phaseLabel} frequency channel; frequency is reported as Total` :
+            "Not applicable to this measurement for the current device/location";
+          l.title = reason;
+          check.title = reason;
+        }
       }
       controls.append(l);
     }
@@ -473,8 +542,13 @@ function changeContext(change) {
     seriesFor(state.group, state.location, field, state.available).length;
   if (!FIELDS[state.group].includes(state.field) || !usable(state.field))
     state.field = FIELDS[state.group].find(usable) || FIELDS[state.group][0];
+  if (!diagnostic && !isCounterGroup(state.group))
+    ensureApplicableVisible(seriesFor(state.group, state.location, state.field,
+      state.available));
   state.pages = new Map(); state.samples = [];
-  state.failures = new Map(); state.counterInterpretations = new Map();
+  state.failures = new Map(); state.historyErrors = new Map();
+  state.historyUnavailable = new Map();
+  state.counterInterpretations = new Map();
   state.controlEvents = []; state.controlEventsAt = 0;
   state.controlEventsDevice = null;
   state.localError = null; state.localCoverage = null;
@@ -539,48 +613,62 @@ async function loadChannel(series, start, end, incremental, signal,
       // An older running backend may not expose the diagnostic-history route.
       // Degrade to an explicit message instead of breaking the history view.
       return {samples: [], partial: false, failures: null,
-              diagnosticError: error.message};
+              diagnosticError: historyErrorInfo(error).message};
     }
   }
   const previous = state.pages.get(series.channel) || [];
-  if (incremental && previous.length) {
-    const sampleId = sample =>
-      (sample.calculated || sample.series_calculated) ? sample.block_id : sample.measurement_id;
-    const unique = new Map(previous.map(s => [identity(s), s]));
-    // Previous samples arrive chronologically; use the newest chronologically
-    // identified sample as cursor (measurement/block IDs are opaque).
-    let cursor = sampleId(previous.at(-1));
-    let hasMore = false;
-    let failures = null;
-    for (let page = 0; page < 10; page += 1) {
-      const next = await querySeries(deviceId, series.channel, start, end, 5000,
-        {after: cursor, ...(isCalculatedHistoryChannel(series.channel) ? {compact: 1} : {})}, signal);
-      failures = next.failures;
-      for (const sample of next.samples || []) unique.set(identity(sample), sample);
-      hasMore = Boolean(next.has_more);
-      const newest = (next.samples || []).at(-1);
-      if (!hasMore || !newest) break;
-      const nextCursor = sampleId(newest);
-      if (nextCursor === cursor) break;
-      cursor = nextCursor;
+  try {
+    if (incremental && previous.length) {
+      const sampleId = sample =>
+        (sample.calculated || sample.series_calculated) ? sample.block_id : sample.measurement_id;
+      const unique = new Map(previous.map(s => [identity(s), s]));
+      // Previous samples arrive chronologically; use the newest chronologically
+      // identified sample as cursor (measurement/block IDs are opaque).
+      let cursor = sampleId(previous.at(-1));
+      let hasMore = false;
+      let failures = null;
+      let historyUnavailable = null;
+      for (let page = 0; page < 10; page += 1) {
+        const next = await querySeries(deviceId, series.channel, start, end, 5000,
+          {after: cursor, ...(isCalculatedHistoryChannel(series.channel) ? {compact: 1} : {})}, signal);
+        failures = next.failures;
+        historyUnavailable = historyUnavailable || historyUnavailableFrom(next);
+        for (const sample of next.samples || []) unique.set(identity(sample), sample);
+        hasMore = Boolean(next.has_more);
+        const newest = (next.samples || []).at(-1);
+        if (!hasMore || !newest) break;
+        const nextCursor = sampleId(newest);
+        if (nextCursor === cursor) break;
+        cursor = nextCursor;
+      }
+      return {samples: [...unique.values()].filter(s =>
+        s.response_received_at >= start && s.response_received_at <= end).sort(ordered),
+        partial: hasMore, failures, historyUnavailable, historyError: null};
     }
-    return {samples: [...unique.values()].filter(s =>
-      s.response_received_at >= start && s.response_received_at <= end).sort(ordered),
-      partial: hasMore, failures};
+    let page = await querySeries(deviceId, series.channel, start, end, 1200,
+      isCalculatedHistoryChannel(series.channel) ? {compact: 1} : {}, signal);
+    const historyUnavailable = historyUnavailableFrom(page);
+    const all = [...page.samples];
+    let pages = 1;
+    while (page.has_more && page.oldest_id && pages < 12) {
+      if (deviceId !== state.deviceId || generation !== state.generation) return null;
+      page = await querySeries(deviceId, series.channel, start, end, 1200,
+        {before: page.oldest_id,
+         ...(isCalculatedHistoryChannel(series.channel) ? {compact: 1} : {})}, signal);
+      all.push(...page.samples);
+      pages++;
+    }
+    return {samples: all.sort(ordered), partial: page.has_more, failures: page.failures,
+      historyUnavailable, historyError: null};
+  } catch (error) {
+    if (error?.name === "AbortError") throw error;
+    const info = historyErrorInfo(error);
+    if (info.status === 404)
+      return {samples: previous, partial: false, failures: null,
+        historyUnavailable: null, historyError: null};
+    return {samples: previous, partial: false, failures: null,
+      historyUnavailable: null, historyError: info};
   }
-  let page = await querySeries(deviceId, series.channel, start, end, 1200,
-    isCalculatedHistoryChannel(series.channel) ? {compact: 1} : {}, signal);
-  const all = [...page.samples];
-  let pages = 1;
-  while (page.has_more && page.oldest_id && pages < 12) {
-    if (deviceId !== state.deviceId || generation !== state.generation) return null;
-    page = await querySeries(deviceId, series.channel, start, end, 1200,
-      {before: page.oldest_id,
-       ...(isCalculatedHistoryChannel(series.channel) ? {compact: 1} : {})}, signal);
-    all.push(...page.samples);
-    pages++;
-  }
-  return {samples: all.sort(ordered), partial: page.has_more, failures: page.failures};
 }
 
 function updatePersistentMeta() {
@@ -829,6 +917,7 @@ async function loadPersistentFull(field, start, end, channels, signal) {
       start, end, channels, limit: PERSISTENT_PAGE_LIMIT, after,
       includeRaw: false,
     }, signal);
+    assertLocalHistoryAvailable(payload);
     identity = localHistoryIdentity(payload, identity);
     retention = retention || payload.retention || null;
     storage = storage || payload.storage || null;
@@ -861,6 +950,7 @@ async function loadPersistentIncremental(previous, start, end, channels,
       start, end, channels, limit: PERSISTENT_INCREMENTAL_LIMIT, after,
       includeRaw: false,
     }, signal);
+    assertLocalHistoryAvailable(payload);
     const nextIdentity = localHistoryIdentity(payload, identity);
     if (localHistoryIdentityChanged(previous, nextIdentity)) {
       // Owner restart/reset or raw-RAM <-> summaries switch: numeric cursors
@@ -1026,7 +1116,7 @@ async function refreshPersistentHistory(force = false) {
     if (error.name === "AbortError") return;
     if (generation !== state.generation || deviceId !== state.deviceId) return;
     state.localCache = null;
-    state.localError = (error.message || "unavailable").slice(0, 160);
+    state.localError = (historyErrorInfo(error).message || "unavailable").slice(0, 160);
     state.localCoverage = null;
     state.pages = new Map();
     state.samples = [];
@@ -1088,6 +1178,10 @@ export async function refreshHistory(force = false) {
     }
     state.pages = new Map(result.map(r => [r.channel, r.samples]));
     state.failures = new Map(result.map(r => [r.channel, r.failures]));
+    state.historyErrors = new Map(result
+      .filter(r => r.historyError).map(r => [r.channel, r.historyError]));
+    state.historyUnavailable = new Map(result
+      .filter(r => r.historyUnavailable).map(r => [r.channel, r.historyUnavailable]));
     for (const item of result) {
       if (item.counterInterpretation !== undefined)
         state.counterInterpretations.set(item.channel, item.counterInterpretation);
@@ -1315,6 +1409,14 @@ export function renderPlot() {
   const incrementMode = counter && state.counterMode === "increment";
   const visible = diagnostic ? state.samples :
     state.samples.filter(s => state.visible.has(s.phase));
+  const plottedSeries = state.series.filter(s =>
+    state.visible.has(s.phase) || diagnostic);
+  const unavailableVisible = plottedSeries
+    .map(series => ({series, info: state.historyUnavailable.get(series.channel)}))
+    .filter(item => item.info);
+  const errorVisible = plottedSeries
+    .map(series => ({series, info: state.historyErrors.get(series.channel)}))
+    .filter(item => item.info);
   // Keep the existing vector representation for small and counter plots.
   const dense = !counter && visible.length >= 1000 &&
     (state.layerSamples || state.layerTrace || trendActive) && canPlotOffThread();
@@ -1428,7 +1530,7 @@ export function renderPlot() {
     label(svg, Math.min(dims.plotRight - 4, bx + 3), dims.plotBottom - 5,
       "baseline", "start", "history-baseline-label");
   }
-  for (const s of state.series.filter(s => state.visible.has(s.phase) || diagnostic)) {
+  for (const s of plottedSeries) {
     const reference = baseline?.values?.[s.channel];
     if (!Number.isFinite(Number(reference))) continue;
     const ry = y(Number(reference));
@@ -1465,7 +1567,7 @@ export function renderPlot() {
       `${event.created_at} · ${event.label || event.event_type}`).join("\n");
     legend.append(eventLegend);
   }
-  for (const s of state.series.filter(s => state.visible.has(s.phase) || diagnostic)) {
+  for (const s of plottedSeries) {
     const segment = document.createElement("span");
     const seriesFill = seriesColor(state.group, state.field, s.phase, s.channel);
     segment.style.color = seriesFill;
@@ -1707,6 +1809,30 @@ export function renderPlot() {
       }
     }
   }
+  if (visible.length && unavailableVisible.length) {
+    const note = document.createElement("span");
+    note.className = "history-status-note";
+    const names = [...new Set(unavailableVisible.map(item =>
+      seriesName(item.series)))].join(", ");
+    const reasons = [...new Set(unavailableVisible.map(item =>
+      historyUnavailableMessage(item.info)))].join("; ");
+    note.textContent = `History unavailable: ${names} · ${reasons}`;
+    note.title = unavailableVisible.map(item =>
+      `${item.series.channel}: ${historyUnavailableMessage(item.info)}`).join("\n");
+    legend.append(note);
+  }
+  if (visible.length && errorVisible.length) {
+    const note = document.createElement("span");
+    note.className = "history-status-note";
+    const names = [...new Set(errorVisible.map(item =>
+      seriesName(item.series)))].join(", ");
+    const reasons = [...new Set(errorVisible.map(item =>
+      item.info.message || "request failed"))].join("; ");
+    note.textContent = `History communication error: ${names} · ${reasons}`;
+    note.title = errorVisible.map(item =>
+      `${item.series.channel}: ${item.info.message || "request failed"}`).join("\n");
+    legend.append(note);
+  }
   if (dense) {
     const theme = getComputedStyle(document.documentElement);
     const frame = {dims, start, end, minimum, maximum, layers,
@@ -1720,7 +1846,14 @@ export function renderPlot() {
         "history-trend-note");
     }, renderPlot);
   }
-  if (diagnostic && state.diagnosticError && !visible.length)
+  const allApplicableHidden = !diagnostic && !counter && state.series.length > 0 &&
+    !plottedSeries.length;
+  if (allApplicableHidden && !visible.length)
+    label(svg, dims.plotLeft + dims.plotWidth / 2,
+      dims.plotTop + dims.plotHeight / 2,
+      "All applicable series are hidden · enable a series to display stored samples",
+      "middle", "history-hidden");
+  else if (diagnostic && state.diagnosticError && !visible.length)
     label(svg, dims.plotLeft + dims.plotWidth / 2,
       dims.plotTop + dims.plotHeight / 2,
       `Stored diagnostic history unavailable · ${state.diagnosticError}`,
@@ -1730,10 +1863,40 @@ export function renderPlot() {
       dims.plotTop + dims.plotHeight / 2,
       `Persistent Omarchy history unavailable · ${state.localError}`,
       "middle", "history-unavailable");
-  else if (!visible.length && !counter)
-    label(svg, dims.plotLeft + dims.plotWidth / 2,
-      dims.plotTop + dims.plotHeight / 2,
-      "No stored samples in selected time range", "middle");
+  else if (!visible.length && !counter) {
+    if (errorVisible.length) {
+      const message = [...new Set(errorVisible.map(item =>
+        item.info.message || "request failed"))].join("; ");
+      label(svg, dims.plotLeft + dims.plotWidth / 2,
+        dims.plotTop + dims.plotHeight / 2,
+        `History communication error · ${message}`,
+        "middle", "history-unavailable");
+    } else if (unavailableVisible.length &&
+               unavailableVisible.length === plottedSeries.length) {
+      const message = [...new Set(unavailableVisible.map(item =>
+        historyUnavailableMessage(item.info)))].join("; ");
+      label(svg, dims.plotLeft + dims.plotWidth / 2,
+        dims.plotTop + dims.plotHeight / 2,
+        `History unavailable · ${message}`, "middle", "history-unavailable");
+    } else if (unavailableVisible.length) {
+      const names = [...new Set(unavailableVisible.map(item =>
+        seriesName(item.series)))].join(", ");
+      label(svg, dims.plotLeft + dims.plotWidth / 2,
+        dims.plotTop + dims.plotHeight / 2,
+        `No stored samples in selected time range · History unavailable for ${names}`,
+        "middle", "history-unavailable");
+    } else if (plottedSeries.length &&
+               plottedSeries.every(s => isCalculatedHistoryChannel(s.channel))) {
+      label(svg, dims.plotLeft + dims.plotWidth / 2,
+        dims.plotTop + dims.plotHeight / 2,
+        "No stored samples in selected time range · calculated History has no persisted Viewer cycles",
+        "middle");
+    } else {
+      label(svg, dims.plotLeft + dims.plotWidth / 2,
+        dims.plotTop + dims.plotHeight / 2,
+        "No stored samples in selected time range", "middle");
+    }
+  }
   if (counter && !counterData.length)
     label(svg, dims.plotLeft + dims.plotWidth / 2,
       dims.plotTop + dims.plotHeight / 2,

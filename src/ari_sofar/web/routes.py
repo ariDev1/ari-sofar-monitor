@@ -688,9 +688,37 @@ async def history(request):
     limit = _bounded_int(request.query.get("limit", 300), "limit", 1000, 1)
     cursor = _bounded_int(request.query.get("cursor", 0), "cursor", 2**63 - 1)
     if getattr(device, "transport", None) == "shared_snapshot":
-        result = await _fetch_local_history(
-            device, start=start, end=end, channels=[channel], limit=limit,
-            after=cursor or None, include_raw=False)
+        from ari_sofar.local_acquisition.client import SnapshotClientError
+        try:
+            result = await _fetch_local_history(
+                device, start=start, end=end, channels=[channel], limit=limit,
+                after=cursor or None, include_raw=False)
+        except SnapshotClientError as exc:
+            category = getattr(exc, "category", None) or "snapshot_unavailable"
+            if category == "snapshot_invalid_request":
+                return web.json_response({
+                    "device_id": device.id, "channel": channel,
+                    "samples": [], "next_cursor": None, "limit": limit,
+                    "history_unavailable": {
+                        "category": "channel_not_recorded",
+                        "reason": "channel_not_recorded_by_local_history",
+                        "message": ("This channel is not recorded by the shared "
+                                    "local-acquisition history store"),
+                        "detail": str(exc),
+                    },
+                })
+            return web.json_response({
+                "device_id": device.id, "channel": channel,
+                "error_category": category, "error": str(exc),
+                "samples": [], "next_cursor": None, "limit": limit,
+            }, status=503)
+        if result.get("query_error"):
+            return web.json_response({
+                "device_id": device.id, "channel": channel,
+                "error_category": "snapshot_query_error",
+                "error": str(result.get("query_error")),
+                "samples": [], "next_cursor": None, "limit": limit,
+            }, status=503)
         return web.json_response({
             "device_id": device.id, "channel": channel,
             "samples": result["samples"],
@@ -727,21 +755,53 @@ async def series(request):
         if compact:
             result["response_contract"] = "calculated_series_compact_v1"
     elif getattr(device, "transport", None) == "shared_snapshot":
-        local = await _fetch_local_history(
-            device, start=start, end=end, channels=[channel], limit=limit,
-            after=cursor if after else None, include_raw=False)
-        samples = local["samples"]
-        if before is not None:
-            samples = samples[-limit:]
-        result = {
-            "device_id": device.id, "channel": channel, "samples": samples,
-            "has_more": bool(local.get("has_more")) and not before,
-            "limit": limit,
-            "oldest_id": samples[0]["measurement_id"] if samples else None,
-            "newest_id": samples[-1]["measurement_id"] if samples else None,
-            "resolution": local.get("resolution"),
-            "storage": local.get("storage"),
-        }
+        from ari_sofar.local_acquisition.client import SnapshotClientError
+        try:
+            local = await _fetch_local_history(
+                device, start=start, end=end, channels=[channel], limit=limit,
+                after=cursor if after else None, include_raw=False)
+        except SnapshotClientError as exc:
+            category = getattr(exc, "category", None) or "snapshot_unavailable"
+            if category == "snapshot_invalid_request":
+                result = {
+                    "device_id": device.id, "channel": channel,
+                    "samples": [], "has_more": False, "limit": limit,
+                    "oldest_id": None, "newest_id": None, "resolution": None,
+                    "history_unavailable": {
+                        "category": "channel_not_recorded",
+                        "reason": "channel_not_recorded_by_local_history",
+                        "message": ("This channel is not recorded by the shared "
+                                    "local-acquisition history store"),
+                        "detail": str(exc),
+                    },
+                }
+                local = None
+            else:
+                return web.json_response({
+                    "device_id": device.id, "channel": channel,
+                    "error_category": category, "error": str(exc),
+                    "samples": [], "has_more": False, "limit": limit,
+                }, status=503)
+        if local is not None:
+            if local.get("query_error"):
+                return web.json_response({
+                    "device_id": device.id, "channel": channel,
+                    "error_category": "snapshot_query_error",
+                    "error": str(local.get("query_error")),
+                    "samples": [], "has_more": False, "limit": limit,
+                }, status=503)
+            samples = local["samples"]
+            if before is not None:
+                samples = samples[-limit:]
+            result = {
+                "device_id": device.id, "channel": channel, "samples": samples,
+                "has_more": bool(local.get("has_more")) and not before,
+                "limit": limit,
+                "oldest_id": samples[0]["measurement_id"] if samples else None,
+                "newest_id": samples[-1]["measurement_id"] if samples else None,
+                "resolution": local.get("resolution"),
+                "storage": local.get("storage"),
+            }
     else:
         result = await _query(request, "series", device.id, channel, start, end, limit,
                               cursor if before else None, cursor if after else None)
