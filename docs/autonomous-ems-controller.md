@@ -695,23 +695,32 @@ authorization failure or inverter safety fault had occurred.
   `ownership_history_discontinuous` or `ownership_history_corrupted`).
   Transient history/ownership-status API transport failure stays in bounded
   `communication_lost` (`ownership_history_unavailable`).
-* Wherever available, authoritative ownership-continuity evidence is used in
-  addition to the event journal: the local owner `/v1/ownership` active lease
-  identity and the gateway command-ownership active lease identity
-  (`lease_id`, owner, mode, unchanged `acquired_at`) are compared against the
-  last verified supervision anchor. An active lease held by another owner/mode
-  yields to manual ownership (`ownership_conflict`); a changed lease identity/
-  acquisition time or missing/malformed/unverifiable continuity evidence
-  blocks terminal uncertainty
-  (`ownership_continuity_discontinuous`/`ownership_continuity_unverifiable`).
-  An expired/absent active lease is not treated as continuity proof: the
-  complete intact non-empty event journal must still verify before renewal.
-  Supervised commissioning continues to fail closed without automatic
+* Automatic communication recovery requires **proven continuity of both
+  original ownership leases** in addition to the intact non-empty event
+  journal: the local owner `/v1/ownership` active lease and the enforced
+  gateway command-ownership active lease must both remain present with the
+  last verified supervision anchor's original `lease_id`, owner, mode and
+  unchanged `acquired_at`, checked both before renewal and again after final
+  renewal immediately before reporting `active_regulation`. An active lease
+  held by another owner/mode yields to manual ownership
+  (`ownership_conflict`); a changed lease identity/acquisition time blocks
+  terminal uncertainty (`ownership_continuity_discontinuous`); a missing/
+  absent local or gateway original lease blocks terminal uncertainty
+  (`ownership_continuity_missing`); missing/malformed/unverifiable status or
+  anchor evidence blocks (`ownership_continuity_unverifiable`). **Missing
+  original leases are never accepted solely on the basis of the event
+  journal**, because the journal is not guaranteed to record every failed
+  append. Supervised commissioning continues to fail closed without automatic
   reactivation.
 * The same transport/conflict/safety classification is applied to active
   supervision lease renewal and controller-restart recovery ownership handover;
   malformed history or uncertain authority is never treated as permission to
-  activate.
+  activate. The bounded communication-recovery failure counter (`_comm_failures`)
+  is reset **only** after successful final recovery verification and the
+  transition to `active_regulation` (in `_mark_supervision_success`); failures
+  at snapshot, preflight, profile, final lease, final history/continuity or
+  activation checks do not reset it, so consecutive recovery failures continue
+  to consume `communication_loss_limit` and eventually latch terminal fault.
 
 ### Focused synthetic regressions
 
@@ -721,10 +730,12 @@ limit exhaustion, lease loss (local expiry and gateway command-lease loss),
 manual takeover history (including released takeovers), empty/incomplete/
 discontinuous/corrupted/uncertain/malformed history responses, takeover between
 last verified supervision and first communication failure, authoritative local
-and gateway lease continuity discontinuities, external configuration changes
-during outage, invalid authorization during outage, gateway ownership transport
-timeout, and confirmed BMS protection faults during recovery. Results: all 40
-tests in `tests/test_ems_transient_resilience.py` pass; targeted existing checks pass
+and gateway lease continuity discontinuities, missing original local/gateway
+leases despite an intact event journal, recovery failure-counter reset only on
+final transition to active, external configuration changes during outage,
+invalid authorization during outage, gateway ownership transport timeout, and
+confirmed BMS protection faults during recovery. Results: all 42 tests in
+`tests/test_ems_transient_resilience.py` pass; targeted existing checks pass
 (`tests/test_ems_phase8_2a.py` communication-recovery/persistence selection: 4
 passed; `tests/test_ems_autonomous_execution.py` autonomous
 supervision/manual-handover selection: 3 passed;

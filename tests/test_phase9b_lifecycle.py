@@ -206,6 +206,9 @@ class SimulatedOwnership:
             raise SnapshotClientError(
                 "simulated release failure",
                 category="ownership_release_failed")
+        if self.holder is None:
+            return {"request_status": "success",
+                    "ownership": {"released": False}}
         if self.holder != owner_id:
             raise self._conflict()
         self.history.append(("release", owner_id))
@@ -291,6 +294,9 @@ class SimulatedOwnership:
             raise SnapshotClientError(
                 "simulated release failure",
                 category="ownership_release_failed")
+        if self.holder is None:
+            return {"request_status": "success",
+                    "ownership": {"released": False}}
         if self.holder != owner_id or (
                 mode is not None and self.mode != mode):
             raise self._conflict()

@@ -86,6 +86,24 @@ class _OwnedFakeGateway(FakeAutonomousGateway):
         self.gateway_lease = None
         return {"ownership": {"released": True}}
 
+    def status(self) -> dict:
+        lease = (dict(self.gateway_lease)
+                 if isinstance(self.gateway_lease, dict) else None)
+        active_leases = [lease] if lease is not None else []
+        active = ({lease["channel"]: lease}
+                  if lease is not None and lease.get("channel")
+                  else {})
+        return {
+            "protocol": "ari-rtu-gateway/1",
+            "request_status": "success",
+            "operation": "ownership_status",
+            "ownership": {
+                "ownership_enforced": True,
+                "active_leases": active_leases,
+                "active": active,
+            },
+        }
+
 
 class _StaticSnapshotClient:
     """Fast coherent snapshot source used for EMS-03 preflight tests."""
@@ -825,7 +843,7 @@ def test_communication_recovery_yields_to_manual_takeover_and_never_activates(
         controller.close()
 
 
-def test_communication_recovery_renews_expired_lease_before_active(tmp_path):
+def test_communication_recovery_rejects_missing_original_local_lease(tmp_path):
     controller, gateway, ownership, clock = _controller(tmp_path / "ems12b")
     try:
         assert controller.start_ems()["request_status"] == "success"
@@ -838,14 +856,19 @@ def test_communication_recovery_renews_expired_lease_before_active(tmp_path):
         ownership.mode = None
         clock.advance(31.0)
         gateway.fail_read = False
-        recovered = controller.execution.supervise()
-        assert recovered["state"] == STATE_ACTIVE
-        assert recovered["active_regulation"] is True
-        assert recovered["regulation_confirmed"] is True
-        assert recovered["ownership"]["held"] is True
-        assert ownership.holder == recovered["ownership"]["owner_id"]
-        assert recovered["supervision"]["last_ownership_renewal_at"]
+        blocked = controller.execution.supervise()
+        assert blocked["state"] == STATE_FAULT
+        assert blocked["reason"] == \
+            "communication_recovery_ownership_history_uncertain"
+        assert blocked["active_regulation"] is False
+        assert blocked["regulation_confirmed"] is False
+        assert blocked["ownership"]["held"] is False
+        assert ownership.holder is None
+        assert "ownership_continuity_missing" in \
+            blocked["last_preflight_blockers"]
         assert len(gateway.write_attempts) == writes_before
+        assert blocked["restoration_required"] is True
+        assert blocked["restoration_verified"] is False
     finally:
         controller.close()
 

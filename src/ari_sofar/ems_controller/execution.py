@@ -10574,7 +10574,6 @@ class AutonomousExecutionManager:
                               ["communication_unavailable"]),
                     degraded_state=STATE_COMMUNICATION_LOST,
                     exhausted_reason="communication_lost_limit_exceeded")
-            self._comm_failures = 0
             if blockers:
                 self._state["state"] = STATE_FAULT
                 self._state["reason"] = "supervision_preflight_blocked"
@@ -10709,7 +10708,6 @@ class AutonomousExecutionManager:
                         "recovery_communication_limit_exceeded"
                         if comm_failure else
                         "recovery_evidence_limit_exceeded"))
-            self._comm_failures = 0
             self._state["state"] = STATE_RECOVERING
             self._state["reason"] = "recovery_preflight_blocked"
             self._state["last_preflight_blockers"] = blockers
@@ -10733,7 +10731,6 @@ class AutonomousExecutionManager:
                 degraded_state=STATE_RECOVERING,
                 exhausted_reason="recovery_communication_limit_exceeded")
         if blockers:
-            self._comm_failures = 0
             self._state["state"] = STATE_FAULT
             self._state["reason"] = "recovery_preflight_blocked"
             self._state["last_preflight_blockers"] = blockers
@@ -10741,7 +10738,6 @@ class AutonomousExecutionManager:
                                     best_effort=True)
             self._persist()
             return self.status()
-        self._comm_failures = 0
         profile_matches = self._profile_matches(snapshot, desired)
         if not profile_matches and \
                 getattr(self.execution_config, "write_management_mode", "per_boot_legacy") == \
@@ -11115,7 +11111,14 @@ class AutonomousExecutionManager:
 
     def _inspect_ownership_continuity_evidence(
             self, owner_id: str | None) -> tuple[str, dict[str, Any]]:
-        """Use authoritative local/gateway ownership status where available."""
+        """Require proven continuity of both original ownership leases.
+
+        Missing original leases are never accepted solely on the basis of the
+        event journal because failed event appends cannot be ruled out.  Both
+        the local owner lease and (when enforced) the gateway command lease
+        must be present in authoritative status with their original verified
+        lease identity and acquisition time unchanged.
+        """
         if not isinstance(owner_id, str) or not owner_id:
             return "uncertain", {
                 "category": "ownership_continuity_owner_unknown"}
@@ -11123,99 +11126,113 @@ class AutonomousExecutionManager:
         evidence: dict[str, Any] = {
             "local": "not_available", "gateway": "not_available"}
         status_method = getattr(self._ownership, "ownership_status", None)
-        if callable(status_method):
-            envelope = status_method()
-            if not isinstance(envelope, Mapping):
-                return "uncertain", {
-                    "category": "ownership_continuity_invalid_response",
-                    "scope": "local"}
-            status = (envelope.get("ownership")
-                      if isinstance(envelope.get("ownership"), Mapping)
-                      else envelope)
-            if not isinstance(status, Mapping):
-                return "uncertain", {
-                    "category": "ownership_continuity_invalid_response",
-                    "scope": "local"}
-            active = status.get("active")
-            lease = status.get("lease")
-            if active is not None and not isinstance(active, bool):
-                return "uncertain", {
-                    "category": "ownership_continuity_invalid_response",
-                    "scope": "local"}
-            if lease is not None and not isinstance(lease, Mapping):
-                return "uncertain", {
-                    "category": "ownership_continuity_invalid_response",
-                    "scope": "local"}
-            if active is True or lease is not None:
-                if not isinstance(lease, Mapping):
-                    return "uncertain", {
-                        "category": "ownership_continuity_invalid_response",
-                        "scope": "local"}
-                mode = lease.get("mode")
-                lease_owner = lease.get("owner_id")
-                if not isinstance(mode, str) or \
-                        not isinstance(lease_owner, str) or not mode or \
-                        not lease_owner:
-                    return "uncertain", {
-                        "category": "ownership_continuity_unverifiable",
-                        "scope": "local"}
-                if mode != AUTONOMOUS_OWNERSHIP_MODE or \
-                        lease_owner != owner_id:
-                    return "takeover", {
-                        "category": "ownership_conflict",
-                        "event": "ownership_status",
-                        "event_owner_id": lease_owner,
-                        "mode": mode,
-                    }
-                lease_id = lease.get("lease_id")
-                if not isinstance(lease_id, str) or not lease_id:
-                    return "uncertain", {
-                        "category": "ownership_continuity_unverifiable",
-                        "scope": "local",
-                    }
-                anchor_local = (
-                    anchor.get("local_lease")
-                    if isinstance(anchor, Mapping) else None)
-                if not isinstance(anchor_local, Mapping) or \
-                        not isinstance(anchor_local.get("lease_id"), str) or \
-                        not anchor_local.get("lease_id"):
-                    return "uncertain", {
-                        "category": "ownership_continuity_unverifiable",
-                        "scope": "local",
-                        "reason": "verified_local_anchor_missing",
-                    }
-                if anchor_local.get("owner_id") != owner_id or \
-                        anchor_local.get("mode") != \
-                        AUTONOMOUS_OWNERSHIP_MODE:
-                    return "uncertain", {
-                        "category": "ownership_continuity_unverifiable",
-                        "scope": "local",
-                        "reason": "verified_local_anchor_mismatch",
-                    }
-                if anchor_local.get("lease_id") != lease_id:
-                    return "uncertain", {
-                        "category": "ownership_continuity_discontinuous",
-                        "scope": "local",
-                        "anchor_lease_id": anchor_local.get("lease_id"),
-                        "current_lease_id": lease_id,
-                    }
-                anchor_acquired = anchor_local.get("acquired_at")
-                current_acquired = lease.get("acquired_at")
-                if isinstance(anchor_acquired, str) and \
-                        anchor_acquired and \
-                        isinstance(current_acquired, str) and \
-                        current_acquired and \
-                        anchor_acquired != current_acquired:
-                    return "uncertain", {
-                        "category": "ownership_continuity_discontinuous",
-                        "scope": "local",
-                        "reason": "acquired_at_changed",
-                    }
-                evidence["local"] = "continuity_verified"
-            else:
-                evidence["local"] = "no_active_lease"
+        if not callable(status_method):
+            return "uncertain", {
+                "category": "ownership_continuity_unverifiable",
+                "scope": "local",
+                "reason": "status_unavailable",
+            }
+        envelope = status_method()
+        if not isinstance(envelope, Mapping):
+            return "uncertain", {
+                "category": "ownership_continuity_invalid_response",
+                "scope": "local"}
+        status = (envelope.get("ownership")
+                  if isinstance(envelope.get("ownership"), Mapping)
+                  else envelope)
+        if not isinstance(status, Mapping):
+            return "uncertain", {
+                "category": "ownership_continuity_invalid_response",
+                "scope": "local"}
+        active = status.get("active")
+        lease = status.get("lease")
+        if active is not None and not isinstance(active, bool):
+            return "uncertain", {
+                "category": "ownership_continuity_invalid_response",
+                "scope": "local"}
+        if lease is not None and not isinstance(lease, Mapping):
+            return "uncertain", {
+                "category": "ownership_continuity_invalid_response",
+                "scope": "local"}
+        if not (active is True or lease is not None):
+            return "uncertain", {
+                "category": "ownership_continuity_missing",
+                "scope": "local",
+                "reason": "original_local_lease_absent",
+            }
+        if not isinstance(lease, Mapping):
+            return "uncertain", {
+                "category": "ownership_continuity_invalid_response",
+                "scope": "local"}
+        mode = lease.get("mode")
+        lease_owner = lease.get("owner_id")
+        if not isinstance(mode, str) or \
+                not isinstance(lease_owner, str) or not mode or \
+                not lease_owner:
+            return "uncertain", {
+                "category": "ownership_continuity_unverifiable",
+                "scope": "local"}
+        if mode != AUTONOMOUS_OWNERSHIP_MODE or \
+                lease_owner != owner_id:
+            return "takeover", {
+                "category": "ownership_conflict",
+                "event": "ownership_status",
+                "event_owner_id": lease_owner,
+                "mode": mode,
+            }
+        lease_id = lease.get("lease_id")
+        if not isinstance(lease_id, str) or not lease_id:
+            return "uncertain", {
+                "category": "ownership_continuity_unverifiable",
+                "scope": "local",
+            }
+        anchor_local = (
+            anchor.get("local_lease")
+            if isinstance(anchor, Mapping) else None)
+        if not isinstance(anchor_local, Mapping) or \
+                not isinstance(anchor_local.get("lease_id"), str) or \
+                not anchor_local.get("lease_id"):
+            return "uncertain", {
+                "category": "ownership_continuity_unverifiable",
+                "scope": "local",
+                "reason": "verified_local_anchor_missing",
+            }
+        if anchor_local.get("owner_id") != owner_id or \
+                anchor_local.get("mode") != \
+                AUTONOMOUS_OWNERSHIP_MODE:
+            return "uncertain", {
+                "category": "ownership_continuity_unverifiable",
+                "scope": "local",
+                "reason": "verified_local_anchor_mismatch",
+            }
+        if anchor_local.get("lease_id") != lease_id:
+            return "uncertain", {
+                "category": "ownership_continuity_discontinuous",
+                "scope": "local",
+                "anchor_lease_id": anchor_local.get("lease_id"),
+                "current_lease_id": lease_id,
+            }
+        anchor_acquired = anchor_local.get("acquired_at")
+        current_acquired = lease.get("acquired_at")
+        if isinstance(anchor_acquired, str) and \
+                anchor_acquired and \
+                isinstance(current_acquired, str) and \
+                current_acquired and \
+                anchor_acquired != current_acquired:
+            return "uncertain", {
+                "category": "ownership_continuity_discontinuous",
+                "scope": "local",
+                "reason": "acquired_at_changed",
+            }
+        evidence["local"] = "continuity_verified"
         writer_status = getattr(self._writer, "status", None)
-        if self._gateway_ownership_supported() and callable(writer_status):
+        if self._gateway_ownership_supported():
+            if not callable(writer_status):
+                return "uncertain", {
+                    "category": "ownership_continuity_unverifiable",
+                    "scope": "gateway",
+                    "reason": "status_unavailable",
+                }
             envelope = writer_status()
             ownership = (envelope.get("ownership")
                          if isinstance(envelope, Mapping) else None)
@@ -11263,92 +11280,76 @@ class AutonomousExecutionManager:
                 lease for lease in relevant
                 if lease.get("owner_id") == owner_id and
                 lease.get("mode") == AUTONOMOUS_OWNERSHIP_MODE]
+            if not own_leases:
+                return "uncertain", {
+                    "category": "ownership_continuity_missing",
+                    "scope": "gateway",
+                    "reason": "original_gateway_lease_absent",
+                }
             if len(own_leases) > 1:
                 return "uncertain", {
                     "category": "ownership_continuity_unverifiable",
                     "scope": "gateway",
                     "reason": "multiple_active_controller_leases",
                 }
-            if own_leases:
-                lease = own_leases[0]
-                lease_id = lease.get("lease_id")
-                if not isinstance(lease_id, str) or not lease_id:
-                    return "uncertain", {
-                        "category": "ownership_continuity_unverifiable",
-                        "scope": "gateway",
-                    }
-                anchor_gateway = (
-                    anchor.get("gateway_lease")
-                    if isinstance(anchor, Mapping) else None)
-                if not isinstance(anchor_gateway, Mapping) or \
-                        not isinstance(anchor_gateway.get("lease_id"), str) \
-                        or not anchor_gateway.get("lease_id"):
-                    return "uncertain", {
-                        "category": "ownership_continuity_unverifiable",
-                        "scope": "gateway",
-                        "reason": "verified_gateway_anchor_missing",
-                    }
-                if anchor_gateway.get("owner_id") != owner_id or \
-                        anchor_gateway.get("mode") != \
-                        AUTONOMOUS_OWNERSHIP_MODE:
-                    return "uncertain", {
-                        "category": "ownership_continuity_unverifiable",
-                        "scope": "gateway",
-                        "reason": "verified_gateway_anchor_mismatch",
-                    }
-                if anchor_gateway.get("lease_id") != lease_id:
-                    return "uncertain", {
-                        "category": "ownership_continuity_discontinuous",
-                        "scope": "gateway",
-                        "anchor_lease_id": anchor_gateway.get("lease_id"),
-                        "current_lease_id": lease_id,
-                    }
-                anchor_acquired = anchor_gateway.get("acquired_at")
-                current_acquired = lease.get("acquired_at")
-                if isinstance(anchor_acquired, str) and \
-                        anchor_acquired and \
-                        isinstance(current_acquired, str) and \
-                        current_acquired and \
-                        anchor_acquired != current_acquired:
-                    return "uncertain", {
-                        "category": "ownership_continuity_discontinuous",
-                        "scope": "gateway",
-                        "reason": "acquired_at_changed",
-                    }
-                evidence["gateway"] = "continuity_verified"
-            else:
-                evidence["gateway"] = "no_active_lease"
-        # Local evidence is required whenever an authoritative local
-        # ownership-status endpoint is available, so a missing/malformed
-        # status response cannot silently skip continuity verification.
-        if callable(status_method) and evidence["local"] == "not_available":
+            lease = own_leases[0]
+            lease_id = lease.get("lease_id")
+            if not isinstance(lease_id, str) or not lease_id:
+                return "uncertain", {
+                    "category": "ownership_continuity_unverifiable",
+                    "scope": "gateway",
+                }
+            anchor_gateway = (
+                anchor.get("gateway_lease")
+                if isinstance(anchor, Mapping) else None)
+            if not isinstance(anchor_gateway, Mapping) or \
+                    not isinstance(anchor_gateway.get("lease_id"), str) \
+                    or not anchor_gateway.get("lease_id"):
+                return "uncertain", {
+                    "category": "ownership_continuity_unverifiable",
+                    "scope": "gateway",
+                    "reason": "verified_gateway_anchor_missing",
+                }
+            if anchor_gateway.get("owner_id") != owner_id or \
+                    anchor_gateway.get("mode") != \
+                    AUTONOMOUS_OWNERSHIP_MODE:
+                return "uncertain", {
+                    "category": "ownership_continuity_unverifiable",
+                    "scope": "gateway",
+                    "reason": "verified_gateway_anchor_mismatch",
+                }
+            if anchor_gateway.get("lease_id") != lease_id:
+                return "uncertain", {
+                    "category": "ownership_continuity_discontinuous",
+                    "scope": "gateway",
+                    "anchor_lease_id": anchor_gateway.get("lease_id"),
+                    "current_lease_id": lease_id,
+                }
+            anchor_acquired = anchor_gateway.get("acquired_at")
+            current_acquired = lease.get("acquired_at")
+            if isinstance(anchor_acquired, str) and \
+                    anchor_acquired and \
+                    isinstance(current_acquired, str) and \
+                    current_acquired and \
+                    anchor_acquired != current_acquired:
+                return "uncertain", {
+                    "category": "ownership_continuity_discontinuous",
+                    "scope": "gateway",
+                    "reason": "acquired_at_changed",
+                }
+            evidence["gateway"] = "continuity_verified"
+        if evidence["local"] != "continuity_verified":
             return "uncertain", {
                 "category": "ownership_continuity_unverifiable",
                 "scope": "local",
             }
         if self._gateway_ownership_supported() and \
-                callable(writer_status) and \
-                evidence["gateway"] == "not_available":
+                evidence["gateway"] != "continuity_verified":
             return "uncertain", {
                 "category": "ownership_continuity_unverifiable",
                 "scope": "gateway",
             }
         return "clear", evidence
-
-    def _refresh_recovery_ownership_continuity(self) -> None:
-        """Update continuity baseline for our own verified recovery renewal."""
-        anchor = self._state.get("verified_ownership_continuity")
-        if not isinstance(anchor, Mapping):
-            return
-        updated = dict(anchor)
-        local = self._state.get("local_ownership_lease")
-        if isinstance(local, Mapping):
-            updated["local_lease"] = dict(local)
-        gateway = self._state.get("gateway_ownership")
-        if isinstance(gateway, Mapping):
-            updated["gateway_lease"] = dict(gateway)
-        updated["recovery_refreshed_at"] = _utc_iso(self.wall_clock)
-        self._state["verified_ownership_continuity"] = updated
 
     def _block_communication_recovery_history_uncertain(
             self, category: str, message: str) -> dict[str, Any]:
@@ -11546,7 +11547,6 @@ class AutonomousExecutionManager:
             authorization, "communication_loss_recovery")
         if failed is not None:
             return failed
-        self._refresh_recovery_ownership_continuity()
         snapshot, read_blockers, comm_failure = self._read_fresh_snapshot(
             read_client=self._readiness_read_client())
         blockers = self._preflight(
@@ -11592,7 +11592,6 @@ class AutonomousExecutionManager:
                           ["communication_unavailable"]),
                 degraded_state=STATE_COMMUNICATION_LOST,
                 exhausted_reason="communication_lost_limit_exceeded")
-        self._comm_failures = 0
         if blockers:
             self._state["state"] = STATE_FAULT
             self._state["reason"] = "communication_recovery_preflight_blocked"
@@ -11655,11 +11654,12 @@ class AutonomousExecutionManager:
                 "no_automatic_retry": True,
             })
             return self.status()
-        # Re-verify the complete ownership history through the final instant
-        # before reporting ACTIVE (covers any takeover during this recovery
-        # tick after the initial history check).
+        # Re-verify the complete ownership history and both original lease
+        # continuity through the final instant before reporting ACTIVE (covers
+        # any takeover or lease replacement during this recovery tick after
+        # the initial checks).
         failed = self._verify_communication_recovery_ownership_history(
-            authorization, verify_continuity=False)
+            authorization, verify_continuity=True)
         if failed is not None:
             return failed
         self._state["state"] = STATE_ACTIVE

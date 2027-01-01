@@ -1719,15 +1719,20 @@ def test_lease_loss_during_outage_requires_verified_ownership_before_active(
         ownership.mode = None
         ownership.unavailable = False
         clock.advance(31.0)
-        recovered = controller.execution.supervise()
-        assert recovered["state"] == STATE_ACTIVE
-        assert recovered["active_regulation"] is True
-        assert recovered["regulation_confirmed"] is True
-        assert recovered["ownership"]["held"] is True
-        assert ownership.holder == recovered["ownership"]["owner_id"]
-        assert recovered["supervision"]["last_ownership_renewal_at"]
+        blocked = controller.execution.supervise()
+        assert blocked["state"] == STATE_FAULT
+        assert blocked["reason"] == \
+            "communication_recovery_ownership_history_uncertain"
+        assert blocked["active_regulation"] is False
+        assert blocked["regulation_confirmed"] is False
+        assert blocked["ownership"]["held"] is False
+        assert ownership.holder is None
+        assert "ownership_continuity_missing" in \
+            blocked["last_preflight_blockers"]
         assert len(gateway.write_attempts) == writes_before
         assert original_path.read_bytes() == original_bytes
+        assert blocked["restoration_required"] is True
+        assert blocked["restoration_verified"] is False
     finally:
         controller.close()
 
@@ -1764,6 +1769,92 @@ def test_lease_loss_during_outage_requires_verified_ownership_before_active(
         assert failed["restoration_required"] is True
     finally:
         controller2.close()
+
+
+def test_missing_original_gateway_lease_blocks_automatic_recovery(
+        tmp_path):
+    name = "missing-gateway-lease"
+    gateway = _OwnedFakeGateway()
+    controller, gateway, ownership, clock = _outage_controller(
+        tmp_path, name, gateway=gateway)
+    original_path = tmp_path / name / "state" / "original-snapshot.json"
+    original_bytes = original_path.read_bytes()
+    try:
+        writes_before = len(gateway.write_attempts)
+        ownership.unavailable = True
+        clock.advance(1.0)
+        assert controller.execution.supervise()["state"] == \
+            STATE_COMMUNICATION_LOST
+        ownership.unavailable = False
+        # The local owner history/journal is intact and local lease continuity
+        # still matches, but the original gateway command lease is gone.
+        gateway.gateway_lease = None
+        clock.advance(1.0)
+        blocked = controller.execution.supervise()
+        assert blocked["state"] == STATE_FAULT
+        assert blocked["reason"] == \
+            "communication_recovery_ownership_history_uncertain"
+        assert blocked["active_regulation"] is False
+        assert blocked["regulation_confirmed"] is False
+        assert blocked["ownership"]["held"] is False
+        assert "ownership_continuity_missing" in \
+            blocked["last_preflight_blockers"]
+        assert len(gateway.write_attempts) == writes_before
+        assert original_path.read_bytes() == original_bytes
+        assert blocked["restoration_required"] is True
+        assert blocked["restoration_verified"] is False
+    finally:
+        controller.close()
+
+
+def test_comm_failure_counter_resets_only_on_final_recovery_active(
+        tmp_path):
+    name = "recovery-counter-final-verify"
+    controller, gateway, ownership, clock = _outage_controller(tmp_path, name)
+    original_path = tmp_path / name / "state" / "original-snapshot.json"
+    original_bytes = original_path.read_bytes()
+    try:
+        writes_before = len(gateway.write_attempts)
+        limit = controller.config.execution.communication_loss_limit
+        assert limit == 3
+        ownership.unavailable = True
+        clock.advance(1.0)
+        assert controller.execution.supervise()["state"] == \
+            STATE_COMMUNICATION_LOST
+        ownership.unavailable = False
+
+        original_events = ownership.ownership_events
+        calls = {"count": 0}
+
+        def fail_final_history(**kwargs):
+            calls["count"] += 1
+            if calls["count"] % 2 == 0:
+                raise SnapshotClientError(
+                    "snapshot unavailable: synthetic final history failure",
+                    category="snapshot_unavailable")
+            return original_events(**kwargs)
+
+        ownership.ownership_events = fail_final_history
+        clock.advance(1.0)
+        still_degraded = controller.execution.supervise()
+        assert still_degraded["state"] == STATE_COMMUNICATION_LOST
+        assert still_degraded["active_regulation"] is False
+        assert len(gateway.write_attempts) == writes_before
+        # Failures 1 (initial outage) + 2 (final history verification) consume
+        # the bounded counter without an early reset; the next final failure
+        # exhausts the configured limit and latches terminal fault.
+        clock.advance(1.0)
+        exhausted = controller.execution.supervise()
+        assert exhausted["state"] == STATE_FAULT
+        assert exhausted["reason"] == "communication_lost_limit_exceeded"
+        assert exhausted["active_regulation"] is False
+        assert exhausted["ownership"]["held"] is False
+        assert len(gateway.write_attempts) == writes_before
+        assert original_path.read_bytes() == original_bytes
+        assert exhausted["restoration_required"] is True
+        assert exhausted["restoration_verified"] is False
+    finally:
+        controller.close()
 
 
 def test_empty_ownership_history_blocks_automatic_recovery(tmp_path):

@@ -246,6 +246,9 @@ class FakeOwnership:
         if self.fail_release:
             raise SnapshotClientError(
                 "simulated release failure", category="ownership_release_failed")
+        if self.holder is None:
+            return {"request_status": "success",
+                    "ownership": {"released": False}}
         if self.holder != owner_id:
             raise SnapshotClientError(
                 "Cannot release another owner's lease",
