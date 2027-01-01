@@ -163,6 +163,9 @@ export const emsControllerConfiguration = (
   signal, headers);
 export const emsControllerControl = (signal, deviceId = null) => get(
   emsControllerUrl("/api/v1/ems-controller/control", deviceId), signal);
+export const emsControllerEmonioMeasurement = (signal, deviceId = null) => get(
+  emsControllerUrl("/api/v1/ems-controller/measurements/emonio", deviceId),
+  signal);
 export const emsControllerProfiles = (signal, deviceId = null) => get(
   emsControllerUrl("/api/v1/ems-controller/profiles", deviceId), signal);
 async function emsControllerProfileRequest(path, {

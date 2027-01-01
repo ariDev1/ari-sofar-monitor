@@ -12,6 +12,7 @@ import {renderInternal, setupInternal} from "./internal.js";
 import {setupWorkspace, updateSummaries, isPanelContentHidden, isFocusMode,
   onPanelExpanded, onFocusChange, revealPanel} from "./workspace.js";
 import {setupMeasurementPresentation} from "./measurement-presentation.js";
+import {setupExternalMeasurements} from "./external-measurements.js";
 import {setupBaseline, recordSnapshot, renderBaseline} from "./baseline.js";
 import {setupInverterControl} from "./inverter-control.js";
 import {setupEmsController} from "./ems-controller.js";
@@ -508,6 +509,7 @@ async function init() {
   setupInverterControl();
   setupEmsController();
   setupWorkspace();
+  setupExternalMeasurements();
   setupSystemLog();
   setupDrawers();
   setupControlExtensions();

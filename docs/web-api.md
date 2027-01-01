@@ -171,7 +171,13 @@ running or configured. The pre-existing generic CHINT meter API and offline
   `ari_sofar_emonio_measurement_v1` inside `ems_controller_viewer_v1` with
   signed per-phase/total values, raw register evidence, identity, quality,
   timestamps, freshness/failure state and `read_only=true`; no write or control
-  route and no fallback to a second acquisition owner.
+  route and no fallback to a second acquisition owner. A controller without this
+  endpoint returns an explicit `configured=false`/`not_supported=true` wrapper so
+  installations without an Emonio omit the Viewer panel. The Viewer
+  **External measurements** panel consumes this route only while visible and
+  expanded, shows configured sources for the selected device only, and retains
+  explicit stale/unavailable status for previously available sources (see
+  [external-emonio-viewer](external-emonio-viewer.md)).
 * `GET/PUT /api/v1/ems-controller/profiles` and
   `DELETE /api/v1/ems-controller/profiles/{name}` — named Fixed Passive
   operating-profile presets. Mutations use the separate configuration token;

@@ -242,6 +242,7 @@
 }
 .workstation[data-focus-panel] > .ac-section,
 .workstation[data-focus-panel] > .dc-grid,
+.workstation[data-focus-panel] > .external-measurements-section,
 .workstation[data-focus-panel] > .internal-strip { display: none !important; }
 .workstation[data-focus-panel] > .science-grid {
   display: block; height: 100%; min-height: 0; min-width: 0;

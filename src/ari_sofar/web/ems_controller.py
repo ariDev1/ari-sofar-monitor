@@ -600,6 +600,18 @@ class EmsControllerProxy:
             payload = self._offline_payload(exc)
             payload["measurement"] = None
             payload["read_only"] = True
+            if exc.status == 404:
+                payload.update({
+                    "configured": False,
+                    "enabled": False,
+                    "service_status": "not_supported",
+                    "not_supported": True,
+                    "error": {
+                        "category": "not_supported",
+                        "message": ("Controller does not expose the Emonio "
+                                    "measurement API"),
+                    },
+                })
             return payload
 
     def update_configuration(self, payload: Mapping[str, Any]
