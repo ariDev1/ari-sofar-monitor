@@ -1,9 +1,16 @@
 # History summary metadata, raw-block reconstruction and performance verification
 
 Status: **implemented and synthetically tested on `feature/history-plot-worker`
-(branch work on top of `85763f4`); not deployed or operationally verified on
-omaMac/Toshi and no production service, database, serial port, gateway,
-controller or hardware was touched.**
+(branch work on top of `85763f4`); production deployment of `b598fa3` was
+attempted on 2027-01-01 and rolled back after operational acceptance found a
+concurrent writer/status metadata race causing intermittent full-table summary
+scans and high read activity.** The current running Viewer/owners are the
+pre-attempt revisions; see
+[deployment revisions](../deployment-revisions.md#2027-01-01-b598fa3-deployment-attempt-and-rollback)
+for measured production acceptance, rollback evidence and the required
+follow-up regression fix. The synthetic benchmark below did not exercise
+concurrent status polling with writer/prune transactions and therefore missed
+that race.
 
 Authority: `local_acquisition/ram_first.py` (`SummaryStore`, `RamHistory`,
 `RamFirstRuntime.raw_history`), `local_acquisition/api.py`,
