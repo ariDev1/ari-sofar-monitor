@@ -132,6 +132,16 @@ in [README.md](README.md).
   applies origin/qualification symbols; themes are CSS token sets documented in
   [theme-system.md](theme-system.md). Browser code never decodes Modbus or
   writes configuration.
+- History keeps exact evidence and selection in the browser main thread.
+  For at least 1,000 visible non-counter samples, `history-renderer.js`
+  sends numeric series updates to one module worker (`history-worker.js`).
+  The worker draws samples, gap-aware step traces and optional trends on
+  OffscreenCanvas. The main thread displays the bitmap alongside SVG axes
+  and annotations. Only the newest pending frame is retained and obsolete
+  replies are discarded. Small plots, counters and browsers without worker
+  support use SVG, as does a failed or timed-out worker. Acquisition,
+  persistence, controls and exports do not depend on the plotting worker.
+  The focused synthetic test is `tests/test_history_plot_worker_browser.py`.
 
 ## Read-only acquisition / physical control / EMS research boundaries
 

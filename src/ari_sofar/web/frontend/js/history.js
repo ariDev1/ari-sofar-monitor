@@ -1,3 +1,4 @@
+import {canPlotOffThread, drawFrame, invalidateFrame} from "./history-renderer.js";
 import {series as querySeries, sample as querySample, cycle as queryCycle,
   energy as queryEnergy, diagnosticHistory as queryDiagnosticHistory,
   calculatedSample as queryCalculatedSample,
@@ -1020,8 +1021,7 @@ async function refreshPersistentHistory(force = false) {
          !state.selectedEvidence)) {
       state.lastAutoSelectAt = Date.now();
       select(visible.at(-1), false).catch(console.error);
-    }
-    renderPlot();
+    } else renderPlot();
   } catch (error) {
     if (error.name === "AbortError") return;
     if (generation !== state.generation || deviceId !== state.deviceId) return;
@@ -1116,8 +1116,7 @@ export async function refreshHistory(force = false) {
          !state.selectedEvidence)) {
       state.lastAutoSelectAt = Date.now();
       select(visible.at(-1), false).catch(console.error);
-    }
-    renderPlot();
+    } else renderPlot();
     if (measurementKind() === "counter") renderCounterSummary();
     else if (measurementKind() === "instantaneous" && state.field === "P" &&
              (!state.energyAt || Date.now() - state.energyAt > 60000))
@@ -1287,7 +1286,11 @@ function plotDimensions(svg) {
     plotWidth: plotRight - plotLeft, plotHeight: plotBottom - plotTop,
   };
 }
+let deferredPlot = false;
 export function renderPlot() {
+  invalidateFrame();
+  deferredPlot = document.visibilityState === "hidden";
+  if (deferredPlot) return;
   mode();
   // Collapsed or focus-hidden history keeps its data and selections but does
   // no plot work; revealing re-renders from the latest stored evidence.
@@ -1312,6 +1315,10 @@ export function renderPlot() {
   const incrementMode = counter && state.counterMode === "increment";
   const visible = diagnostic ? state.samples :
     state.samples.filter(s => state.visible.has(s.phase));
+  // Keep the existing vector representation for small and counter plots.
+  const dense = !counter && visible.length >= 1000 &&
+    (state.layerSamples || state.layerTrace || trendActive) && canPlotOffThread();
+  const layers = [];
   const spec = specFor();
   const unit = incrementMode ? `${spec?.unit || "kWh"} increment` :
     (visible[0]?.display_unit || visible[0]?.unit || spec?.unit ||
@@ -1321,10 +1328,8 @@ export function renderPlot() {
   const incrementData = incrementMode && backendCounter ?
     backendCounter.intervals.filter(entry => entry.value !== null)
       .map(entry => ({time: entry.time, value: entry.value})) : [];
-  const plotted = incrementMode ? incrementData :
-    (counter ? counterData : visible.map(s => ({time: Date.parse(timestamp(s)),
-      value: s.value, sample: s})));
-  const values = plotted.map(p => p.value);
+  const values = (incrementMode ? incrementData : counter ? counterData : visible)
+    .map(point => point.value);
   const signed = !counter && (state.field === "P" || state.field === "Q" ||
     state.field === "PF" || (state.group === "battery" && state.field === "I") ||
     (persistent && ["I", "P", "DSOC", "ENET"].includes(state.field)));
@@ -1462,7 +1467,8 @@ export function renderPlot() {
   }
   for (const s of state.series.filter(s => state.visible.has(s.phase) || diagnostic)) {
     const segment = document.createElement("span");
-    segment.style.color = seriesColor(state.group, state.field, s.phase, s.channel);
+    const seriesFill = seriesColor(state.group, state.field, s.phase, s.channel);
+    segment.style.color = seriesFill;
     segment.dataset.marker = s.marker || channelMarker(s.phase, state.group);
     segment.dataset.series = s.phase;
     if (s.dashed) segment.dataset.dashed = "true";
@@ -1527,7 +1533,7 @@ export function renderPlot() {
     // Step/hold trace: stored samples only, horizontal then vertical, broken at gaps.
     const diagnosticLine = !diagnostic && (state.pages.get(s.channel) || []).some(p =>
       p.capability_status === "unsupported");
-    if (state.layerTrace && displayPoints.length) {
+    if (!dense && state.layerTrace && displayPoints.length) {
       const geometry = stepPath(displayPoints, {x, y, gapSeconds, clamp});
       const path = node("path", {d: geometry.d,
         class: (counter && incrementMode ? "history-increment" : "history-signal-trace") +
@@ -1570,6 +1576,27 @@ export function renderPlot() {
         }
       }
     }
+    if (dense) {
+      const values = new Float64Array(displayPoints.length * 3);
+      let selected = -1;
+      const selection = state.selected?.series_id === s.channel && identity(state.selected);
+      for (let i = 0; i < displayPoints.length; i++) {
+        const {time, value, sample} = displayPoints[i];
+        values[3*i] = time;
+        values[3*i+1] = value;
+        values[3*i+2] = sample.capability_status === "unsupported" ? 1 : 0;
+        if (state.layerSamples) {
+          if (selection && sample.measurement_id === state.selected.measurement_id &&
+              identity({...sample, series_id: s.channel}) === selection) selected = i;
+          plotModel.points.push({x: x(time), y: clamp(y(value)), target: sample, series: s});
+        }
+      }
+      layers.push({key: JSON.stringify([state.deviceId, s.channel]), values, selected,
+        shape: segment.dataset.marker, color: seriesFill, diagnostic: diagnosticLine,
+        gapSeconds, dashed: Boolean(s.dashed),
+        radius: {l1: 2.7, l2: 3, l3: 3.5, total: 2.5}[s.phase] || 2.7});
+      continue;
+    }
     // Derived trend: rolling mean/median over contiguous stored samples only.
     if (trendActive && storedPoints.length) {
       const trend = rollingTrend(storedPoints, {windowSeconds: state.trendWindow,
@@ -1606,7 +1633,6 @@ export function renderPlot() {
         const markerName = s.marker || channelMarker(s.phase, state.group);
         const radius = selected ? (trendActive ? 5.5 : 5) :
           trendActive ? baseRadius * .62 : baseRadius;
-        const seriesFill = seriesColor(state.group, state.field, s.phase, s.channel);
         const opacity = selected ? 1 : trendActive ? .5 :
           sample?.capability_status === "unsupported" ? .35 : 1;
         const ariaLabel = `${s.phase} ${sample ? timestamp(sample) : ""} ` +
@@ -1680,6 +1706,19 @@ export function renderPlot() {
         }
       }
     }
+  }
+  if (dense) {
+    const theme = getComputedStyle(document.documentElement);
+    const frame = {dims, start, end, minimum, maximum, layers,
+      scale: window.devicePixelRatio || 1, samples: state.layerSamples, trace: state.layerTrace,
+      text: theme.getPropertyValue("--text").trim(),
+      inset: theme.getPropertyValue("--inset").trim(),
+      trend: trendActive ? {windowSeconds: state.trendWindow, method: state.trendMethod} : null};
+    drawFrame(svg, frame, ({shortTrend}) => {
+      if (shortTrend) label(svg, dims.plotLeft + 28, Math.max(14, dims.plotTop - 9),
+        `Trend needs at least 3 stored samples within ${state.trendWindow} s`, "start",
+        "history-trend-note");
+    }, renderPlot);
   }
   if (diagnostic && state.diagnosticError && !visible.length)
     label(svg, dims.plotLeft + dims.plotWidth / 2,
@@ -2150,7 +2189,11 @@ export function setupHistory() {
   element("history-plot").addEventListener("click", event => {
     if (event.target.closest?.("circle")) return;
     const nearest = nearestPlottedPoint(element("history-plot"), event);
-    if (nearest) select(nearest.target).catch(console.error);
+    if (nearest) {
+      const {target, series} = nearest;
+      select(series ? {...target, phase: series.phase, series_id: series.channel} : target)
+        .catch(console.error);
+    }
   });
   element("history-pause").addEventListener("click", () => {
     state.paused = !state.paused;
@@ -2262,6 +2305,7 @@ export function setupHistory() {
       state.controller = null;
       return;
     }
+    if (deferredPlot) renderPlot();
     if (!state.paused && state.follow && !isPanelContentHidden("history"))
       refreshHistory(true).catch(console.error);
   });
