@@ -512,7 +512,15 @@ def test_manual_to_ems_starts_stored_reference_and_keeps_transfer_explicit_brows
     proxy = _FakeEmsProxy()
     proxy.execution.state = "manual_ownership"
     proxy.execution.restoration_required = False
-    proxy.execution.active_profile = None
+    proxy.execution.active_profile = {
+        "mode": 3, "gdes_w": 0, "blo_w": 100, "bup_w": 400,
+        "timeout_s": 0, "timeout_action": 0,
+    }
+    stored_desired = {
+        "mode": 3, "gdes_w": -100, "blo_w": 150, "bup_w": 350,
+        "timeout_s": 0, "timeout_action": 0,
+    }
+    proxy.execution.desired = dict(stored_desired)
     proxy.execution.actual_profile = {
         "mode": 3, "gdes_w": -500, "blo_w": -150, "bup_w": 400,
         "timeout_s": 0, "timeout_action": 0,
@@ -547,9 +555,9 @@ def test_manual_to_ems_starts_stored_reference_and_keeps_transfer_explicit_brows
                 assert page.locator("#control-blo-verified").inner_text().strip() == (
                     "Verified -150 W")
                 stored = page.locator("#unified-stored-target").inner_text()
-                assert "Grid power target 0 W" in stored
-                assert "Battery minimum 100 W" in stored
-                assert "Maximum battery charging power 400 W" in stored
+                assert "Grid power target -100 W" in stored
+                assert "Battery minimum 150 W" in stored
+                assert "Maximum battery charging power 350 W" in stored
 
                 # Explicit Transfer & Activate remains a separate advanced
                 # action and its confirmation shows the actual manual
@@ -624,9 +632,9 @@ def test_manual_to_ems_starts_stored_reference_and_keeps_transfer_explicit_brows
                 assert "Transfer manual settings" not in confirm_text
                 assert _confirmation_destination_values(page) == {
                     "mode": "Passive (3)",
-                    "gdes_w": "0 W",
-                    "blo_w": "100 W",
-                    "bup_w": "400 W",
+                    "gdes_w": "-100 W",
+                    "blo_w": "150 W",
+                    "bup_w": "350 W",
                     "timeout_s": "0 s",
                     "timeout_action": "0",
                 }
@@ -642,10 +650,7 @@ def test_manual_to_ems_starts_stored_reference_and_keeps_transfer_explicit_brows
                 assert page.locator("#unified-ems-regulation").inner_text().strip() == (
                     "Active")
                 assert proxy.execution.state == "active_regulation"
-                assert proxy.execution.active_profile == {
-                    "mode": 3, "gdes_w": 0, "blo_w": 100, "bup_w": 400,
-                    "timeout_s": 0, "timeout_action": 0,
-                }
+                assert proxy.execution.active_profile == stored_desired
                 assert [call[0] for call in proxy.execution.calls] == ["start"]
                 assert proxy.execution.calls[0][1] == {}
                 feedback = page.locator("#unified-feedback").inner_text()

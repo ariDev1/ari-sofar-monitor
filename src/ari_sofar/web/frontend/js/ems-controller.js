@@ -1780,13 +1780,11 @@ function storedActiveProfile(controller = mergedController()) {
     Number.isFinite(Number(normalized[key]))) ? normalized : null;
 }
 
-function startTargetProfile(controller = mergedController()) {
-  const execution = controller?.execution || {};
-  const rawState = execution.current_status?.state ||
-    execution.state || "monitoring";
-  const active = storedActiveProfile(controller);
-  if (["active_regulation", "manual_ownership", "paused", "fault"]
-      .includes(rawState) && active) return active;
+function startTargetProfile() {
+  // Explicit operator EMS selection always activates the persistent stored
+  // desired reference, regardless of Local/Manual state or historical
+  // active_profile. Automatic controller recovery independently resumes the
+  // previously verified active profile.
   return configValues().desired || {};
 }
 
@@ -4252,10 +4250,10 @@ function emsActionModalOptions(controller, action, label, {
       "Fresh preflight, ownership validation and immediate FC03 readback are required before any write.",
       "Restoration obligations, authorization scope and write reserve are preserved; no automatic retry.",
     ];
-    if (pendingReferenceInfo(controller).pending &&
-        !sameProfile(target, desired)) {
-      warnings.push("Start resumes the last active applied profile; pending " +
-        "stored-reference changes remain pending until explicit Activate reference.");
+    const active = storedActiveProfile(controller);
+    if (active && !sameProfile(target, active)) {
+      warnings.push("Start activates the stored desired reference; a different " +
+        "previous active profile is replaced after fresh preflight and readback.");
     }
     if (supervised) {
       warnings.push("Single bounded supervised attempt; manual supervision and Stop & Restore remain required.");

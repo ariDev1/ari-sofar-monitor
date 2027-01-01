@@ -5173,24 +5173,14 @@ class AutonomousExecutionManager:
         return self._current_desired()
 
     def _start_target_profile(self) -> dict[str, int]:
-        """Return the profile Start EMS should target in the current state.
+        """Return the stored desired reference for explicit operator Start.
 
-        Returning from manual ownership, pause or fault resumes the last
-        explicitly activated profile; a saved-but-pending desired reference is
-        only applied by explicit Activate reference.  A fresh Start from
-        monitoring uses the stored desired reference when no active profile
-        exists.
+        Deliberate operator selection of EMS (from Local or Manual) always
+        activates the persistent stored desired reference.  Automatic
+        recovery and supervision use the previously verified active profile
+        through ``_stored_active_profile``/``_required_active_profile`` and
+        never call this operator-selection selector.
         """
-        state = self._state.get("state")
-        stored = self._stored_active_profile()
-        if state in (STATE_ACTIVE, STATE_MANUAL_OWNERSHIP, STATE_PAUSED,
-                     STATE_FAULT):
-            if stored is not None:
-                return stored
-            if self._state.get("restoration_required"):
-                raise DesiredConfigError(
-                    "active_profile_unavailable: cannot resume a pending reference "
-                    "without verified evidence of the previously active profile")
         return self._current_desired()
 
     def start_ems(self, payload: Mapping[str, Any] | None = None) -> dict[str, Any]:

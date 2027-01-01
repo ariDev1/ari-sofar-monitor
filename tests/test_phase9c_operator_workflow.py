@@ -14,11 +14,12 @@ import json
 from pathlib import Path
 from types import SimpleNamespace as NS
 
+import pytest
 from aiohttp.test_utils import TestClient, TestServer
 
 from ari_sofar.ems_controller.execution import (
-    STATE_ACTIVE, STATE_MANUAL_OWNERSHIP, STATE_MONITORING,
-    encode_schedule,
+    STATE_ACTIVE, STATE_COMMUNICATION_LOST, STATE_MANUAL_OWNERSHIP,
+    STATE_MONITORING, encode_schedule,
 )
 from test_ems_autonomous_execution import (
     FakeAutonomousGateway, _controller, _write_controller_config,
@@ -529,7 +530,11 @@ def test_recovery_without_active_or_last_verified_evidence_refuses_pending_refer
 
         started = controller.start_ems()
         assert started["request_status"] == "failure", started
-        assert started["error_category"] == "active_profile_unavailable"
+        # Deliberate operator Start now targets the stored desired reference,
+        # but in this production-shaped 7/8 + reserve 1 state it must still
+        # refuse without consuming the restoration reserve or writing.
+        assert started["error_category"] == (
+            "write_budget_reserved_for_restoration")
         assert len(fixture.gateway.write_attempts) == fixture.writes_before
 
         stopped = controller.stop_and_restore_ems()
@@ -644,7 +649,175 @@ def test_manual_return_from_differing_manual_settings_preserves_obligation(
         controller.close()
 
 
-def test_manual_return_with_pending_reference_resumes_active_without_writes(
+def test_explicit_operator_start_targets_stored_desired_while_recovery_resumes_active(
+        tmp_path):
+    """Deliberate operator Start (Local or Manual) selects the stored desired
+    reference; automatic restart/communication recovery resumes the previous
+    verified active profile. Stored desired, previous active and manual
+    profiles are all distinct, and original obligations are preserved."""
+    previous_active = _default_profile()
+    stored_desired = _changed_profile()
+    manual_profile = {
+        "mode": 3, "gdes_w": -500, "blo_w": -150, "bup_w": 400,
+        "timeout_s": 0, "timeout_action": 0,
+    }
+    assert len({tuple(sorted(profile.items())) for profile in (
+        previous_active, stored_desired, manual_profile)}) == 3
+
+    # Explicit Local -> EMS selection: stored desired differs from manual.
+    gateway = FakeAutonomousGateway()
+    gateway.blocks[0x1110] = [3]
+    gateway.set_schedule(-500, -150, 400)
+    controller, gateway, _ownership, _clock = _controller(
+        tmp_path / "explicit-local", gateway=gateway)
+    try:
+        controller.update_desired(stored_desired)
+        writes_before = len(gateway.write_attempts)
+        started = controller.start_ems()
+        assert started["request_status"] == "success", started
+        assert gateway.schedule() == {
+            "gdes_w": -50, "blo_w": 150, "bup_w": 350}
+        assert gateway.write_attempts[writes_before:] == [
+            (0x1187, encode_schedule(stored_desired))]
+        final = controller.execution_status()
+        assert final["active_profile"] == stored_desired
+        assert final["desired"] == stored_desired
+        assert final["pending_reference_change"] is False
+        assert final["restoration_required"] is True
+        original = json.loads(
+            (tmp_path / "explicit-local" / "state" /
+             "original-snapshot.json").read_text())["original"]
+        assert (original["mode"], original["gdes_w"], original["blo_w"],
+                original["bup_w"]) == (3, -500, -150, 400)
+    finally:
+        controller.close()
+
+    # Explicit Manual -> EMS selection with a different previous active
+    # profile and manual settings: Start activates stored desired, writes only
+    # the schedule change and preserves the existing original obligation.
+    gateway = FakeAutonomousGateway()
+    gateway.blocks[0x1110] = [3]
+    gateway.set_schedule(-500, -150, 400)
+    controller, gateway, ownership, _clock = _controller(
+        tmp_path / "explicit-manual", gateway=gateway)
+    try:
+        assert controller.start_ems()["request_status"] == "success"
+        assert gateway.schedule() == {
+            "gdes_w": 0, "blo_w": 100, "bup_w": 400}
+        controller.update_desired(stored_desired)
+        handover = controller.manual_control_ems()
+        assert handover["request_status"] == "success", handover
+        gateway.set_schedule(-500, -150, 400)
+        snapshot_path = tmp_path / "explicit-manual" / "state" / (
+            "original-snapshot.json")
+        original_bytes = snapshot_path.read_bytes()
+        original_digest = controller.execution_status()[
+            "original_snapshot"]["digest"]
+        writes_before = len(gateway.write_attempts)
+        started = controller.start_ems()
+        assert started["request_status"] == "success", started
+        assert gateway.schedule() == {
+            "gdes_w": -50, "blo_w": 150, "bup_w": 350}
+        assert gateway.write_attempts[writes_before:] == [
+            (0x1187, encode_schedule(stored_desired))]
+        final = controller.execution_status()
+        assert final["state"] == STATE_ACTIVE
+        assert final["active_profile"] == stored_desired
+        assert final["desired"] == stored_desired
+        assert final["pending_reference_change"] is False
+        assert final["restoration_required"] is True
+        assert final["original_snapshot"]["digest"] == original_digest
+        assert snapshot_path.read_bytes() == original_bytes
+        assert ownership.holder is not None
+    finally:
+        controller.close()
+
+    # Automatic controller-restart recovery resumes the previous verified
+    # active profile, never the pending stored desired or manual settings.
+    gateway = FakeAutonomousGateway()
+    gateway.blocks[0x1110] = [3]
+    gateway.set_schedule(-500, -150, 400)
+    controller, gateway, ownership, clock = _controller(
+        tmp_path / "auto-restart", gateway=gateway)
+    restart_original_path = tmp_path / "auto-restart" / "state" / (
+        "original-snapshot.json")
+    try:
+        assert controller.start_ems()["request_status"] == "success"
+        controller.update_desired(stored_desired)
+        restart_original_bytes = restart_original_path.read_bytes()
+        restart_original_digest = controller.execution_status()[
+            "original_snapshot"]["digest"]
+        config = controller.config
+        controller.close()
+        # Simulate manual settings present while the controller was down.
+        gateway.set_schedule(-500, -150, 400)
+        writes_before = len(gateway.write_attempts)
+        from ari_sofar.ems_controller.controller import ShadowController
+        from test_ems_controller import ReadOnlyFakeTransport
+        restarted = ShadowController(
+            config, transport=ReadOnlyFakeTransport(),
+            execution_reader=gateway, execution_writer=gateway,
+            execution_ownership=ownership, clock=clock.monotonic,
+            wall_clock=clock.wall)
+        try:
+            recovered = restarted.execution.recover_on_start()
+            assert recovered["state"] == STATE_ACTIVE, recovered
+            assert gateway.schedule() == {
+                "gdes_w": 0, "blo_w": 100, "bup_w": 400}
+            assert gateway.write_attempts[writes_before:] == [
+                (0x1187, encode_schedule(previous_active))]
+            status = restarted.execution_status()
+            assert status["active_profile"] == previous_active
+            assert status["desired"] == stored_desired
+            assert status["pending_reference_change"] is True
+            assert status["restoration_required"] is True
+            assert status["original_snapshot"]["digest"] == (
+                restart_original_digest)
+            assert restart_original_path.read_bytes() == restart_original_bytes
+        finally:
+            restarted.close()
+    except Exception:
+        try:
+            controller.close()
+        except Exception:
+            pass
+        raise
+
+    # Automatic communication-interruption recovery also resumes the previous
+    # verified active profile and leaves the stored desired pending.
+    from test_ems_transient_resilience import _outage_controller
+    name = "auto-comm"
+    controller, gateway, ownership, clock = _outage_controller(
+        tmp_path, name)
+    original_path = tmp_path / name / "state" / "original-snapshot.json"
+    try:
+        original_bytes = original_path.read_bytes()
+        original_digest = controller.execution_status()[
+            "original_snapshot"]["digest"]
+        controller.update_desired(stored_desired)
+        writes_before = len(gateway.write_attempts)
+        ownership.unavailable = True
+        clock.advance(1.0)
+        degraded = controller.execution.supervise()
+        assert degraded["state"] == STATE_COMMUNICATION_LOST, degraded
+        ownership.unavailable = False
+        clock.advance(1.0)
+        recovered = controller.execution.supervise()
+        assert recovered["state"] == STATE_ACTIVE, recovered
+        assert gateway.schedule() == {
+            "gdes_w": 0, "blo_w": 100, "bup_w": 400}
+        assert len(gateway.write_attempts) == writes_before
+        assert recovered["active_profile"] == previous_active
+        assert recovered["desired"] == stored_desired
+        assert recovered["pending_reference_change"] is True
+        assert recovered["restoration_required"] is True
+        assert recovered["original_snapshot"]["digest"] == original_digest
+        assert original_path.read_bytes() == original_bytes
+    finally:
+        controller.close()
+
+
+def test_manual_return_with_pending_reference_preserves_reserve_without_writes(
         tmp_path, monkeypatch):
     h, snapshot_path, original_bytes = _exact_ari_harness(
         tmp_path / "return-pending-reference", monkeypatch)
@@ -656,15 +829,16 @@ def test_manual_return_with_pending_reference_resumes_active_without_writes(
         h.sync()
         writes_before = len(h.gateway.write_attempts)
 
-        returned = h.proxy.execution_action("start", {})
-        assert returned["request_status"] == "success", returned
-        assert returned.get("no_change") is True
-        assert returned.get("physical_transmission") is False
+        from ari_sofar.web.ems_controller import EmsControllerProxyError
+        with pytest.raises(EmsControllerProxyError) as exc_info:
+            h.proxy.execution_action("start", {})
+        assert "restoration reserve" in str(exc_info.value)
+        assert "no write sent" in str(exc_info.value)
         assert len(h.gateway.write_attempts) == writes_before
         assert h.gateway.schedule() == {
             "gdes_w": 0, "blo_w": 100, "bup_w": 400}
         status = h.controller.execution_status()
-        assert status["state"] == "active_regulation"
+        assert status["state"] == STATE_MANUAL_OWNERSHIP
         assert status["active_profile"] == _default_profile()
         assert status["desired"] == desired
         assert status["pending_reference_change"] is True
@@ -674,7 +848,7 @@ def test_manual_return_with_pending_reference_resumes_active_without_writes(
         assert snapshot_path.read_bytes() == original_bytes
 
         monitored = h.controller.execution.supervise()
-        assert monitored["state"] == "active_regulation", monitored
+        assert monitored["state"] == STATE_MANUAL_OWNERSHIP, monitored
         assert len(h.gateway.write_attempts) == writes_before
         assert monitored["active_profile"] == _default_profile()
         assert monitored["pending_reference_change"] is True

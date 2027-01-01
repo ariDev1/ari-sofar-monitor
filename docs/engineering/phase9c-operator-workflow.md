@@ -101,26 +101,32 @@ Observed running state on the deployed `65374f8` revision:
    - Active supervision and snapshot eligibility use the active applied
      profile; a pending reference (for example a higher Bup) cannot change or
      block active BMS supervision until explicit activation.
-   - Manual return-to-autonomous (`Start EMS` / **Return to autonomous
-     regulation**) targets the last explicitly active profile and leaves any
-     saved pending reference pending for explicit Activate reference. A
-     zero-write return remains possible even with zero normal headroom when
-     current settings already match that active profile. After a verified
-     `Stop & Restore` clears `active_profile` and the restoration obligation,
-     a later Manual handover does not treat the restored/manual
-     `last_verified_actual` values as an activated EMS target: Start uses the
-     stored desired reference, while legacy last-verified fallback remains
-     limited to states that still carry the original restoration obligation
-     without the additive `active_profile` field.
+   - Deliberate operator mode selection (`Start EMS` / **Return to autonomous
+     regulation** from Local or Manual) always activates the persistent stored
+     desired reference, never the current manual settings or a different
+     historical active profile. It uses fresh preflight, change-only writes,
+     updates `active_profile`, clears pending-reference status and preserves
+     any existing original restoration obligation and reserve. After a
+     verified `Stop & Restore` clears `active_profile` and the restoration
+     obligation, a later Manual handover does not treat the restored/manual
+     `last_verified_actual` values as an activated EMS target.
+   - Automatic supervision and restart/communication recovery are distinct
+     from deliberate operator selection: they resume the previously verified
+     active profile (`active_profile`, with legacy `last_verified_actual`
+     compatibility only while an original restoration obligation exists) and
+     leave a pending stored desired reference pending. Legacy last-verified
+     fallback never applies after Stop & Restore clears the obligation.
    - `Start EMS` cannot accept a request-body `desired` profile that differs
-     from the selected resume/stored target; it is refused with
+     from the current stored desired target; it is refused with
      `start_target_mismatch` without state mutation or writes.
-   - If an active process (manual ownership, paused, fault or recovery) has a
-     restoration obligation but no verified active-profile evidence (neither
-     persisted `active_profile` nor valid `last_verified_actual`), Start and
-     recovery fail closed with `active_profile_unavailable`; the pending stored
-     reference is never adopted silently. Supervision, communication recovery
-     and activation use the same required active-profile guard.
+   - If an automatic recovery or supervision path has a restoration obligation
+     but no verified active-profile evidence (neither persisted
+     `active_profile` nor valid legacy `last_verified_actual`), it fails closed
+     with `active_profile_unavailable` and never adopts the pending stored
+     reference silently. Deliberate operator Start instead targets the stored
+     desired reference and preserves the existing restoration obligation.
+     Supervision, communication recovery and restart recovery use the required
+     active-profile guard.
    - Legacy production states without the additive `active_profile` field are
      compatible when `last_verified_actual` contains a complete reviewed Fixed
      Passive profile: restart recovery migrates that verified profile while
@@ -196,7 +202,7 @@ Observed running state on the deployed `65374f8` revision:
 | Edit/save EMS desired reference | Working | EMS Controller editor saves validated stored reference; no inverter write; pending state shown. |
 | Activate changed EMS reference | Corrected / working (synthetic, budget-limited in production) | Explicit **Activate reference** sends current `expected_desired`; missing/outdated values fail closed with `reference_confirmation_mismatch`. Applies change-only while active through fresh preflight/readback and bidirectional authorization planning. In current production 7/8 + reserve 1 + headroom 0, it is unavailable with `write_budget_reserved_for_restoration`; no counter/reserve bypass is added. |
 | Stop & Restore autonomous original | Working | Ordered fresh-preflight restoration (mode/schedule sequencing), consumes only reserved slots, retains access to its reserved write even when a saved draft equals the original, clears obligation after verified readback. |
-| Return to autonomous with pending reference | Corrected; synthetically verified | Targets the previously active profile, not the pending stored reference; zero-write when current settings match active profile, and pending reference remains pending for explicit Activate reference. |
+| Return to autonomous with pending reference | Corrected; synthetically verified | Deliberate operator Start activates the stored desired reference through fresh preflight/change-only/readback while preserving the original obligation and reserve; if budget prevents it, fails closed without writes. Automatic restart/communication recovery instead resumes the previously verified active profile and leaves the pending reference pending. |
 | Unsupported settings/scope | Unsupported / disabled | Modes 1/2/other uncommissioned functions, timeout/action writes, ten-word extended Passive semantics and generic register writes are not exposed or authorized; each disabled control explains why. |
 | Live active-reference activation after budget renewal | Requires operator-reviewed budget lifecycle | Current production has no normal headroom; activation requires a separately reviewed operator/maintenance lifecycle and fresh verification, not an automatic reset. |
 | Physical verification of any new setting | Requires physical verification | Software/synthetic verification is not a physical claim; supervise any physical change with the documented preflight/readback/restoration and independent shutdown readiness. |

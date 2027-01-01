@@ -162,12 +162,11 @@ class ProfileScopeTest(unittest.TestCase):
         manager._blocked_result = lambda category, *args: category
         manager._persist = lambda: self.fail("attempted to change durable state")
         before = dict(manager._state)
-        self.assertEqual(manager.start_ems({"desired": dict(self.original)}),
+        self.assertEqual(manager.start_ems({"desired": dict(FIXED_PASSIVE)}),
                          "start_target_mismatch")
         self.assertEqual(manager._state, before)
 
-    def test_resume_without_target_cannot_adopt_pending_reference(self):
-        from ari_sofar.ems_controller.desired import DesiredConfigError
+    def test_explicit_start_uses_stored_desired_without_active_evidence(self):
         self.active_with_draft()
         manager = self.manager
         manager._state.pop("active_profile")
@@ -175,14 +174,15 @@ class ProfileScopeTest(unittest.TestCase):
         for state in ("manual_ownership", "paused", "fault"):
             with self.subTest(state=state):
                 manager._state["state"] = state
-                with self.assertRaises(DesiredConfigError):
-                    manager._start_target_profile()
+                self.assertEqual(self.manager._start_target_profile(),
+                                 dict(self.original))
 
-    def test_normal_resume_preserves_active_target(self):
+    def test_explicit_start_uses_stored_desired_not_previous_active(self):
         self.active_with_draft()
         for state in ("manual_ownership", "paused", "fault"):
             self.manager._state["state"] = state
-            self.assertEqual(self.manager._start_target_profile(), FIXED_PASSIVE)
+            self.assertEqual(self.manager._start_target_profile(),
+                             dict(self.original))
 
     def test_recovery_without_target_never_uses_draft(self):
         self.active_with_draft()

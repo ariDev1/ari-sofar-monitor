@@ -189,10 +189,13 @@ configuration, profile, transfer and execution-action APIs through the Viewer
 proxy. The Viewer never opens a serial port or executes a generic register
 write. Supervised commissioning remains bounded to a single explicit attempt;
 ordinary autonomous monitoring performs no writes until an explicit Start or
-Transfer & Activate action is confirmed. Selecting EMS from Manual invokes the
-guarded Start/ownership return for the stored reference; transferring current
-manual settings into EMS is a separate explicit action and never an implicit
-consequence of mode selection.
+Transfer & Activate action is confirmed. Selecting EMS from Local or Manual
+invokes the guarded Start/ownership return for the persistent stored desired
+reference; transferring current manual settings into EMS is a separate explicit
+action and never an implicit consequence of mode selection. Automatic
+controller restart/communication recovery remains distinct: it resumes the
+previously verified active profile and does not adopt pending desired-reference
+changes.
 
 ## Supported transitions and restoration behavior
 
@@ -201,12 +204,12 @@ consequence of mode selection.
 | Local → Manual | Explicit Manual selection requests controller handover/ownership where configured, opens the authorization/session workflow, and requires on-site acknowledgment and authorization before any physical command. A manual session captures the original configuration before edits. |
 | Manual → Local (idle ownership) | Releasing idle manual ownership returns to clean Local monitoring without an inverter write. |
 | Manual → Local (active session) | Requires exact captured-destination restoration and session finish/authorization handling. The confirmation shows current versus destination settings; restoration is verified by readback and never retried automatically. |
-| Local → EMS | Start external EMS is a confirmed action with fresh preflight, ownership acquisition, change-only fixed-profile writes, immediate readback verification and restoration-obligation capture. Failure/refusal leaves the previous state/obligations intact. |
+| Local → EMS | Explicit EMS selection uses guarded Start with fresh preflight, ownership acquisition, change-only writes to the persistent stored desired reference, immediate readback verification and restoration-obligation capture. It never activates a historical active profile or manual values implicitly. Failure/refusal leaves the previous state/obligations intact. |
 | EMS → Manual | Explicit Manual control stops autonomous writes, releases ownership to `manual_ownership` and preserves the original restoration obligation. Starting EMS is blocked while an active manual session remains unfinished. |
-| Manual → EMS | Selecting EMS uses the existing guarded Start/ownership return to resume the stored Fixed Passive reference (the last explicitly activated profile, or the stored desired reference when no active profile exists) with fresh preflight and immediate readback; it never activates the current manual profile implicitly. Transferring current manual settings into EMS remains a separate explicit operator action (**Save current settings to EMS** for the stored reference, or explicit **Transfer & Activate** with its own confirmation and destination review). Existing original restoration obligations and the write reserve are preserved. |
+| Manual → EMS | Selecting EMS uses the existing guarded Start/ownership return to activate the persistent stored desired reference with fresh preflight and immediate readback; it never activates the current manual profile or a different historical active profile. Transferring current manual settings into EMS remains a separate explicit operator action (**Save current settings to EMS** for the stored reference, or explicit **Transfer & Activate** with its own confirmation and destination review). Existing original restoration obligations and the write reserve are preserved. |
 | EMS → Local / Stop & Restore | Explicit Stop & Restore presents the captured original destination, ordered restoration steps and snapshot digest before confirmation. It revalidates authorization, ownership, snapshot and fresh preflight live, restores the exact captured original in order with immediate readback, verifies the final state, ends EMS regulation and returns to Local control. The emergency path remains available with live validation when the displayed status is stale. |
 | Pause / Reconcile / Activate reference | Pause suspends automatic regulation while preserving settings/obligations. Reconcile is read-only and never writes. Activate reference applies the stored desired reference only after explicit review with an exact expected reference/digest and change-only preflight/readback. |
-| Recovery / blocked states | Unresolved writes, restoration failure, corrupted/unpersisted state, fault/recovery requirements or restoration obligations block clean Local/EMS transitions until read-only reconciliation or explicit restoration resolves them. The summary preserves truthful `Blocked`/`Unavailable`/`Transitional` states and visible critical warnings. |
+| Recovery / blocked states | Unresolved writes, restoration failure, corrupted/unpersisted state, fault/recovery requirements or restoration obligations block clean Local/EMS transitions until read-only reconciliation or explicit restoration resolves them. Automatic restart and communication recovery resume the previously verified active profile and leave a pending stored desired reference pending; deliberate operator Start selects the stored desired reference. The summary preserves truthful `Blocked`/`Unavailable`/`Transitional` states and visible critical warnings. |
 
 Restoration captures the immutable original profile/snapshot (mode, schedule,
 timeout/action and commissioned command families where used) with a digest.

@@ -180,9 +180,10 @@ value authorization before the first physical write. A changed reference that
 would consume the reserve is unavailable/refused before dispatch with
 `write_budget_reserved_for_restoration`. Invalid fields/bounds/order are
 rejected without changing persisted values. Pending references never alter
-active supervision/BMS eligibility; manual return to autonomous resumes the
-previously active profile and leaves pending changes pending for explicit
-Activate reference. Mixed-version behavior is fail-closed as documented in
+active supervision/BMS eligibility; deliberate operator Start/return to
+autonomous activates the stored desired reference, while automatic
+restart/communication recovery resumes the previously verified active profile
+and leaves pending changes pending. Mixed-version behavior is fail-closed as documented in
 [Phase 9C operator workflow](engineering/phase9c-operator-workflow.md).
 
 ## Verified manual settings transfer to EMS
@@ -249,7 +250,8 @@ write budget/reserve state and original snapshot are preserved, and
 `fault`/`recovery_required` remain fail-closed.
 When manual ownership is active and no manual session is running, **Return to
 autonomous regulation** provides an explicit return through the controller's
-fresh-preflight Start path. Restore & finish remains the required session
+fresh-preflight Start path, targeting the persistent stored desired reference
+and preserving the original restoration obligation. Restore & finish remains the required session
 restoration; signed Passive Gdes/Blo numeric entry preserves intermediate
 negative-entry text and strict integer/bounds validation remains unchanged.
 See [Phase 9C operator workflow](engineering/phase9c-operator-workflow.md). Capability resolution reports the physical gateway
