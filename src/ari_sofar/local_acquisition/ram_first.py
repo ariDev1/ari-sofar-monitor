@@ -2861,32 +2861,32 @@ class SummaryStore:
             inserted_buckets: Iterable[str] | None = None,
             bounds: tuple[str | None, str | None] | None = None) -> None:
         """Apply metadata deltas only after the SQLite commit has succeeded."""
-        try:
-            with self._meta_lock:
-                if self._metadata_ready:
-                    for resolution, delta in (counts_delta or {}).items():
-                        current = self._meta_counts.get(resolution, 0)
-                        self._meta_counts[resolution] = max(
-                            0, current + int(delta))
-                    for bucket in inserted_buckets or ():
-                        self._update_bounds_meta_locked(bucket)
-                    if bounds is not None:
-                        self._meta_oldest, self._meta_newest = bounds
-                try:
-                    self._known_total_changes = self.db.total_changes
-                except sqlite3.Error:
-                    self._known_total_changes = None
-        finally:
-            with self._meta_lock:
-                self._meta_writing = False
+        with self._meta_lock:
+            if self._metadata_ready:
+                for resolution, delta in (counts_delta or {}).items():
+                    current = self._meta_counts.get(resolution, 0)
+                    self._meta_counts[resolution] = max(
+                        0, current + int(delta))
+                for bucket in inserted_buckets or ():
+                    self._update_bounds_meta_locked(bucket)
+                if bounds is not None:
+                    self._meta_oldest, self._meta_newest = bounds
+            self._sync_metadata_change_counter_locked()
 
     def _abort_metadata_write_locked(self) -> None:
         """Synchronize the change counter after rollback without touching metadata."""
         with self._meta_lock:
-            try:
-                self._known_total_changes = self.db.total_changes
-            except sqlite3.Error:
-                self._known_total_changes = None
+            self._sync_metadata_change_counter_locked()
+
+    def _sync_metadata_change_counter_locked(self) -> None:
+        try:
+            self._known_total_changes = self.db.total_changes
+        except sqlite3.Error:
+            self._known_total_changes = None
+
+    def _end_metadata_write_locked(self) -> None:
+        with self._meta_lock:
+            self._sync_metadata_change_counter_locked()
             self._meta_writing = False
 
     def _recompute_metadata(self) -> tuple[str | None, dict[str, int], tuple[str | None, str | None]]:
@@ -3252,8 +3252,8 @@ class SummaryStore:
             return
         with self._lock:
             self._begin_metadata_write_locked()
-            committed = False
             try:
+                committed = False
                 pending_counts = {"minute": 0, "hour": 0, "day": 0}
                 pending_buckets: list[str] = []
                 pending = (pending_counts, pending_buckets)
@@ -3343,6 +3343,8 @@ class SummaryStore:
                 if not committed:
                     self._abort_metadata_write_locked()
                 raise
+            finally:
+                self._end_metadata_write_locked()
 
     def _rollup(self, device_id: str, channel: str, source_res: str,
                 target_res: str, bucket_start: datetime, *, pending=None) -> None:
@@ -3539,44 +3541,55 @@ class SummaryStore:
         removed_by_resolution = {"minute": 0, "hour": 0, "day": 0}
         with self._lock:
             self._begin_metadata_write_locked()
-            committed = False
             try:
-                for resolution, days in (
-                        ("minute", self.minute_retention_days),
-                        ("hour", self.hour_retention_days),
-                        ("day", self.day_retention_days)):
-                    cutoff = now - timedelta(days=days)
-                    cursor = self.db.execute("""DELETE FROM summary_rows
-                        WHERE resolution=? AND bucket_start<?""",
-                        (resolution, _iso(cutoff)))
-                    deleted = max(0, cursor.rowcount)
-                    removed += deleted
-                    removed_by_resolution[resolution] = deleted
-                bounds = None
-                if removed:
-                    bounds = self._recompute_bounds_after_prune_locked()
-                self.db.commit()
-                committed = True
-                removed_committed = removed
-                self._commit_metadata_write_locked(
-                    counts_delta={resolution: -deleted
-                                  for resolution, deleted in
-                                  removed_by_resolution.items() if deleted},
-                    bounds=bounds)
+                committed = False
                 try:
-                    self.db.execute("PRAGMA incremental_vacuum(64)")
-                except sqlite3.Error:
-                    pass
-                self._last_error = None
-            except sqlite3.Error as exc:
-                if not committed:
+                    for resolution, days in (
+                            ("minute", self.minute_retention_days),
+                            ("hour", self.hour_retention_days),
+                            ("day", self.day_retention_days)):
+                        cutoff = now - timedelta(days=days)
+                        cursor = self.db.execute("""DELETE FROM summary_rows
+                            WHERE resolution=? AND bucket_start<?""",
+                            (resolution, _iso(cutoff)))
+                        deleted = max(0, cursor.rowcount)
+                        removed += deleted
+                        removed_by_resolution[resolution] = deleted
+                    bounds = None
+                    if removed:
+                        bounds = self._recompute_bounds_after_prune_locked()
+                    self.db.commit()
+                    committed = True
+                    removed_committed = removed
+                    self._commit_metadata_write_locked(
+                        counts_delta={resolution: -deleted
+                                      for resolution, deleted in
+                                      removed_by_resolution.items() if deleted},
+                        bounds=bounds)
                     try:
-                        self.db.rollback()
+                        self.db.execute("PRAGMA incremental_vacuum(64)")
                     except sqlite3.Error:
                         pass
-                    self._abort_metadata_write_locked()
-                    removed_committed = 0
-                self._last_error = f"{type(exc).__name__}: {exc}"
+                    self._last_error = None
+                except sqlite3.Error as exc:
+                    if not committed:
+                        try:
+                            self.db.rollback()
+                        except sqlite3.Error:
+                            pass
+                        self._abort_metadata_write_locked()
+                        removed_committed = 0
+                    self._last_error = f"{type(exc).__name__}: {exc}"
+                except BaseException:
+                    if not committed:
+                        try:
+                            self.db.rollback()
+                        except sqlite3.Error:
+                            pass
+                        self._abort_metadata_write_locked()
+                    raise
+            finally:
+                self._end_metadata_write_locked()
         return removed_committed
 
     def query(self, *, start: datetime, end: datetime,

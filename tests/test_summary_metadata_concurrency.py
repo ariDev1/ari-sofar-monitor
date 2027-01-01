@@ -253,6 +253,26 @@ def test_status_polling_is_synced_with_insert_commit_and_prune_without_scans(
         assert status["newest_recorded_at"] == hour_start.isoformat()
         assert trace.metadata_scans == []
 
+        # 3c. Unexpected non-SQLite prune failure still rolls back and releases
+        # the metadata writer marker (so later status validation is not muted).
+        def exploding_bounds():
+            raise RuntimeError("synthetic unexpected prune failure")
+
+        store._recompute_bounds_after_prune_locked = exploding_bounds
+        with pytest.raises(RuntimeError):
+            store.prune(base + timedelta(days=11))
+        del store._recompute_bounds_after_prune_locked
+        remaining = store.db.execute(
+            "SELECT COUNT(*) FROM summary_rows").fetchone()[0]
+        assert remaining == 32
+        assert store._meta_writing is False
+        status = store.status()
+        assert status["counts"] == {
+            "minute": 0, "hour": 16, "day": 16}
+        assert status["oldest_recorded_at"] == day_start.isoformat()
+        assert status["newest_recorded_at"] == hour_start.isoformat()
+        assert trace.metadata_scans == []
+
         # 4. Failed write transaction leaves metadata/counter synchronized.
         original_rollup = store._rollup
 
