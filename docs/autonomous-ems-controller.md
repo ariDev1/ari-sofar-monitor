@@ -672,17 +672,42 @@ authorization failure or inverter safety fault had occurred.
   generation with clean preflight, unchanged inverter settings/profile,
   verified local and gateway command ownership leases, and immediate
   validation before reporting active.
-* Communication recovery verifies the local owner's retained control-ownership
-  event history since the degradation started (`communication_degraded_since`)
-  before renewing leases or reading. Any manual/conflicting control ownership
-  acquisition/release or yield event during the outage yields to
+* Communication recovery derives the required history coverage interval from
+  the **last verified supervision** anchor (the conservative earliest valid
+  `last_successful_supervision_at`/`last_execution_verified_at`; missing,
+  future or invalid anchors are unverifiable), not merely from the first
+  detected communication failure. It verifies the complete local owner
+  hash-chained control-ownership event journal from that anchor through the
+  current retained head before renewing leases or reading and again
+  immediately before reporting `active_regulation`: the response must declare
+  the expected contract/read-only state and matching count, every row must
+  have matching contract, positive sequence, valid timestamp/details and a
+  recomputed valid hash/`prev_hash`, and sequences/hash links must be strictly
+  contiguous within and across pages until a row at or before the verified
+  supervision anchor. Any manual/conflicting control ownership
+  acquisition/release or yield event in that interval yields to
   `manual_ownership` (`ownership_conflict_history`) and never auto-activates.
-  Transient history API transport failure stays in bounded
-  `communication_lost` (`ownership_history_unavailable`); malformed,
-  truncated, pagination-exhausted or otherwise unverifiable history remains
-  blocked as terminal
-  `communication_recovery_ownership_history_uncertain`. Supervised
-  commissioning continues to fail closed without automatic reactivation.
+  **Empty, incomplete, discontinuous, corrupted, pagination-exhausted or
+  otherwise unverifiable ownership history never authorizes automatic
+  recovery** and remains blocked as terminal
+  `communication_recovery_ownership_history_uncertain` (with the specific
+  category such as `ownership_history_empty`, `ownership_history_incomplete`,
+  `ownership_history_discontinuous` or `ownership_history_corrupted`).
+  Transient history/ownership-status API transport failure stays in bounded
+  `communication_lost` (`ownership_history_unavailable`).
+* Wherever available, authoritative ownership-continuity evidence is used in
+  addition to the event journal: the local owner `/v1/ownership` active lease
+  identity and the gateway command-ownership active lease identity
+  (`lease_id`, owner, mode, unchanged `acquired_at`) are compared against the
+  last verified supervision anchor. An active lease held by another owner/mode
+  yields to manual ownership (`ownership_conflict`); a changed lease identity/
+  acquisition time or missing/malformed/unverifiable continuity evidence
+  blocks terminal uncertainty
+  (`ownership_continuity_discontinuous`/`ownership_continuity_unverifiable`).
+  An expired/absent active lease is not treated as continuity proof: the
+  complete intact non-empty event journal must still verify before renewal.
+  Supervised commissioning continues to fail closed without automatic
+  reactivation.
 * The same transport/conflict/safety classification is applied to active
   supervision lease renewal and controller-restart recovery ownership handover;
   malformed history or uncertain authority is never treated as permission to
@@ -693,11 +718,13 @@ authorization failure or inverter safety fault had occurred.
 `tests/test_ems_transient_resilience.py` covers short owner API outages,
 owner-restart combined history/lease transport failures, prolonged outage
 limit exhaustion, lease loss (local expiry and gateway command-lease loss),
-manual takeover history (including released takeovers), uncertain/invalid
-history, external configuration changes during outage, invalid authorization
-during outage, gateway ownership transport timeout, and confirmed BMS
-protection faults during recovery. Results: all 32 tests in
-`tests/test_ems_transient_resilience.py` pass; targeted existing checks pass
+manual takeover history (including released takeovers), empty/incomplete/
+discontinuous/corrupted/uncertain/malformed history responses, takeover between
+last verified supervision and first communication failure, authoritative local
+and gateway lease continuity discontinuities, external configuration changes
+during outage, invalid authorization during outage, gateway ownership transport
+timeout, and confirmed BMS protection faults during recovery. Results: all 40
+tests in `tests/test_ems_transient_resilience.py` pass; targeted existing checks pass
 (`tests/test_ems_phase8_2a.py` communication-recovery/persistence selection: 4
 passed; `tests/test_ems_autonomous_execution.py` autonomous
 supervision/manual-handover selection: 3 passed;

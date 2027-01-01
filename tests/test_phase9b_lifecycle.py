@@ -34,7 +34,7 @@ from test_commissioning_baseline import (
     _control_service, _phase2c_bound_apply_post,
 )
 from test_ems_autonomous_execution import (
-    FakeAutonomousGateway, _controller,
+    FakeAutonomousGateway, _controller, make_ownership_event_row,
 )
 from test_shared_acquisition import (
     FakeClock, FakeReadTransport, ROOT, _owner,
@@ -170,6 +170,12 @@ class SimulatedOwnership:
         self.history: list[tuple] = []
         self.fail_release = False
         self.fail_acquire = False
+        self.lease_id: str | None = None
+        self._lease_counter = 0
+        self.ownership_history_anchor = make_ownership_event_row(
+            1, "2000-01-01T00:00:00+00:00", "local_acquisition_started",
+            {"source": "synthetic_anchor"}, prev_hash="0" * 64)
+        self.ownership_event_rows = [dict(self.ownership_history_anchor)]
 
     def _conflict(self):
         return SnapshotClientError(
@@ -185,12 +191,15 @@ class SimulatedOwnership:
                 self.holder != owner_id or self.mode != "autonomous_control"):
             self.history.append(("conflict", owner_id, self.holder, self.mode))
             raise self._conflict()
+        if self.holder is None:
+            self._lease_counter += 1
+            self.lease_id = f"simulated-lease-{self._lease_counter}"
         self.holder = owner_id
         self.mode = "autonomous_control"
         self.history.append(("acquire", owner_id, ttl_s, reason))
         return {"request_status": "success", "ownership": {
-            "lease": {"mode": self.mode, "owner_id": owner_id,
-                      "write_authority": False}}}
+            "lease": {"lease_id": self.lease_id, "mode": self.mode,
+                      "owner_id": owner_id, "write_authority": False}}}
 
     def release(self, owner_id: str) -> dict:
         if self.fail_release:
@@ -202,13 +211,40 @@ class SimulatedOwnership:
         self.history.append(("release", owner_id))
         self.holder = None
         self.mode = None
+        self.lease_id = None
         return {"request_status": "success", "ownership": {"released": True}}
+
+    def ownership_status(self) -> dict:
+        lease = None
+        if self.holder is not None:
+            lease = {
+                "lease_id": self.lease_id,
+                "mode": self.mode,
+                "owner_id": self.holder,
+                "write_authority": False,
+            }
+        return {"ownership": {
+            "active": lease is not None,
+            "lease": lease,
+        }}
 
     def ownership_events(self, *, limit: int = 1000,
                          after_sequence: int | None = None,
                          before_sequence: int | None = None,
                          newest_first: bool = True) -> dict:
-        return {"events": []}
+        rows = [dict(row) for row in self.ownership_event_rows]
+        if before_sequence is not None:
+            rows = [row for row in rows
+                    if int(row.get("sequence", 0)) < before_sequence]
+        if newest_first:
+            rows.reverse()
+        selected = rows[:max(1, int(limit))]
+        return {
+            "contract": "ari_sofar_local_acquisition_snapshot_v1",
+            "read_only": True,
+            "count": len(selected),
+            "events": selected,
+        }
 
     def pause_for_command(self, owner_id: str, *, ttl_s: float, reason: str,
                           wait_timeout_s: float = 3.0) -> dict:
@@ -240,12 +276,14 @@ class SimulatedOwnership:
         if self.holder is not None:
             self.history.append(("conflict", owner_id, self.holder, self.mode))
             raise self._conflict()
+        self._lease_counter += 1
+        self.lease_id = f"simulated-lease-{self._lease_counter}"
         self.holder = owner_id
         self.mode = mode
         self.history.append(("acquire_ownership", mode, owner_id, ttl_s, reason))
         return {"request_status": "success", "ownership": {
-            "lease": {"mode": mode, "owner_id": owner_id,
-                      "write_authority": False}}}
+            "lease": {"lease_id": self.lease_id, "mode": mode,
+                      "owner_id": owner_id, "write_authority": False}}}
 
     def release_ownership(self, owner_id: str,
                           mode: str | None = None) -> dict:
@@ -259,12 +297,8 @@ class SimulatedOwnership:
         self.history.append(("release_ownership", mode, owner_id))
         self.holder = None
         self.mode = None
+        self.lease_id = None
         return {"request_status": "success", "ownership": {"released": True}}
-
-    def ownership_status(self) -> dict:
-        return {"ownership": {"active": self.holder is not None,
-                              "lease": (None if self.holder is None else {
-                                  "mode": self.mode, "owner_id": self.holder})}}
 
     def close(self) -> None:
         pass

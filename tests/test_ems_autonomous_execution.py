@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+import hashlib
 import json
 from pathlib import Path
 import stat
@@ -134,19 +135,63 @@ class FakeAutonomousGateway:
             {"gdes_w": gdes, "blo_w": blo, "bup_w": bup})
 
 
+def make_ownership_event_row(sequence: int, timestamp: str, event: str,
+                             details: dict | None = None, *,
+                             prev_hash: str = "0" * 64,
+                             severity: str = "info",
+                             monotonic_s: float = 0.0) -> dict:
+    """Build one hash-chained owner event row matching EventLog semantics."""
+    from ari_sofar.ems_controller import CONTROLLER_CONTRACT, VERSION
+    base = {
+        "contract": CONTROLLER_CONTRACT,
+        "service_version": VERSION,
+        "sequence": int(sequence),
+        "timestamp": str(timestamp),
+        "monotonic_s": round(float(monotonic_s), 6),
+        "event": str(event),
+        "severity": str(severity),
+        "details": dict(details or {}),
+        "prev_hash": str(prev_hash),
+    }
+    digest = hashlib.sha256(json.dumps(
+        base, sort_keys=True, separators=(",", ":"),
+        ensure_ascii=True).encode("utf-8")).hexdigest()
+    return {**base, "hash": digest}
+
+
 class FakeOwnership:
     def __init__(self):
         self.holder: str | None = None
         self.mode: str | None = None
         self.history: list[tuple] = []
         self.fail_release = False
-        self.ownership_event_rows: list[dict] = []
+        self.ownership_history_empty = False
+        self.lease_id: str | None = None
+        self._lease_counter = 0
+        self.ownership_history_anchor = make_ownership_event_row(
+            1, "2000-01-01T00:00:00+00:00", "local_acquisition_started",
+            {"source": "synthetic_anchor"}, prev_hash="0" * 64)
+        self.ownership_event_rows: list[dict] = [
+            dict(self.ownership_history_anchor)]
+
+    def add_ownership_event(self, timestamp: str, event: str,
+                            details: dict | None = None) -> None:
+        if not self.ownership_event_rows:
+            self.ownership_event_rows.append(
+                dict(self.ownership_history_anchor))
+        previous = self.ownership_event_rows[-1]
+        self.ownership_event_rows.append(make_ownership_event_row(
+            int(previous["sequence"]) + 1, timestamp, event, details,
+            prev_hash=previous["hash"]))
 
     def ownership_events(self, *, limit: int = 1000,
                          after_sequence: int | None = None,
                          before_sequence: int | None = None,
                          newest_first: bool = True) -> dict:
-        rows = [dict(row) for row in self.ownership_event_rows]
+        if self.ownership_history_empty:
+            rows = []
+        else:
+            rows = [dict(row) for row in self.ownership_event_rows]
         if after_sequence is not None:
             rows = [row for row in rows
                     if int(row.get("sequence", 0)) > after_sequence]
@@ -155,8 +200,29 @@ class FakeOwnership:
                     if int(row.get("sequence", 0)) < before_sequence]
         if newest_first:
             rows.reverse()
-            return {"events": rows[:max(1, int(limit))]}
-        return {"events": rows[-max(1, int(limit)):]}
+            selected = rows[:max(1, int(limit))]
+        else:
+            selected = rows[-max(1, int(limit)):]
+        return {
+            "contract": "ari_sofar_local_acquisition_snapshot_v1",
+            "read_only": True,
+            "count": len(selected),
+            "events": selected,
+        }
+
+    def ownership_status(self) -> dict:
+        lease = None
+        if self.holder is not None:
+            lease = {
+                "lease_id": self.lease_id,
+                "mode": self.mode,
+                "owner_id": self.holder,
+                "write_authority": False,
+            }
+        return {"ownership": {
+            "active": lease is not None,
+            "lease": lease,
+        }}
 
     def acquire(self, owner_id: str, *, ttl_s: float, reason: str) -> dict:
         if self.holder is not None and (
@@ -166,12 +232,15 @@ class FakeOwnership:
                 "Active acquisition ownership lease held by "
                 f"{self.mode}:{self.holder}",
                 category="ownership_conflict")
+        if self.holder is None:
+            self._lease_counter += 1
+            self.lease_id = f"local-lease-{self._lease_counter}"
         self.holder = owner_id
         self.mode = "autonomous_control"
         self.history.append(("acquire", owner_id, ttl_s, reason))
         return {"request_status": "success", "ownership": {
-            "lease": {"mode": self.mode, "owner_id": owner_id,
-                      "write_authority": False}}}
+            "lease": {"lease_id": self.lease_id, "mode": self.mode,
+                      "owner_id": owner_id, "write_authority": False}}}
 
     def release(self, owner_id: str) -> dict:
         if self.fail_release:
@@ -184,6 +253,7 @@ class FakeOwnership:
         self.history.append(("release", owner_id))
         self.holder = None
         self.mode = None
+        self.lease_id = None
         return {"request_status": "success", "ownership": {"released": True}}
 
     def close(self) -> None:
