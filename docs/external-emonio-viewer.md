@@ -1,10 +1,14 @@
 # External Emonio measurements in the SOFAR Viewer
 
-Status: **implemented and focused-tested on branch
-`feature/external-emonio-viewer`; read-only Viewer visualization only.** The
-autonomous EMS controller remains the sole Emonio P3 acquisition owner. No
-device communication originates in the Viewer, no measurements are stored in a
-new database/history, and no battery/external-power regulation is introduced.
+Status: **implemented, focused-tested, deployed Viewer-only and operationally
+verified on the Workstation Viewer at revision `976dbb5` (deployment
+`20270101T221100Z-976dbb5e0d89-017d4556ad53-9219ac`); read-only Viewer
+visualization only.** The previous `b1cb789` Viewer deployment
+(`20270101T200134Z-b1cb789fc62f-5f4674a9c203-1e0f98`) is preserved as the
+rollback target. The autonomous EMS controller remains the sole Emonio P3
+acquisition owner. No device communication originates in the Viewer, no
+measurements are stored in a new database/history, and no
+battery/external-power regulation is introduced.
 
 ## Data source and boundary
 
@@ -122,3 +126,73 @@ values are independent of SOFAR/CHINT with no combined energy balance.
 Affected existing workspace/focus/theme/accessibility/performance/backend tests
 were run focused; no production or physical-device test was performed during
 implementation.
+
+## Deployment and live operational acceptance (2027-01-01 UTC)
+
+- **Viewer-only deployment:** `./update-sofar-monitor.sh --branch
+  feature/external-emonio-viewer --no-fetch` at `22:11:00` UTC updated only the
+  Workstation Viewer to immutable deployment
+  `20270101T221100Z-976dbb5e0d89-017d4556ad53-9219ac` (revision
+  `976dbb5e0d8921ee825cf6f25885a826a5d7fc96`, clean, pushed). Dependencies were
+  unchanged and only `ari-sofar-monitor.service` restarted (PID `9095→50480`).
+  Pre-update pointer/unit backup:
+  `.ari-sofar-runtime/backups/external-emonio-viewer-20270101T221054Z/`
+  (owner-only). Previous `b1cb789` deployment is preserved as rollback target;
+  the older `5e4c7f1` deployment/backups remain preserved historically.
+- **Application identity:** `/api/v1/application` reported `running_revision`
+  `976dbb5e0d8921ee825cf6f25885a826a5d7fc96`, matching `deployment_id`,
+  version `0.11.0`, `running_dirty=false`, schema `9`, and matching database
+  identity `edd1edfc...`.
+- **Live data match:** authenticated Viewer proxy returned contract
+  `ari_sofar_emonio_measurement_v1`, assigned device `emonio-d07770`,
+  measurement point `heat_pump_feeder_branch_b` rendered as
+  `Heat pump · Branch B`, state `ONLINE`/fresh/not stale, quality `VALID`,
+  warnings `[]`, sample age `< 1 s`; cycle `611`
+  (`2027-01-01T22:14:07.824352+00:00`) displayed totals
+  `P=+1631 W`, `Q=-178 var`, `S=1642.4 VA`, `PF=+0.993` and phase P/Q
+  A/B/C `+429/+595/+606 W`, `-44/-36/-98 var` matched the API values and
+  meter-native signs exactly.
+- **Details/raw evidence:** operator-declared provenance, phase mapping
+  (`A=L1,B=L2,C=L3`, unvalidated), meter-native sign convention, register map
+  `P3-3.0.79-verified`/word order `CDAB`, calculated Σ/Δ residuals marked
+  separately `*`, cycle/block timestamps, and 16 raw words per A/B/C/TOTAL block
+  (hex matched API words) were verified live.
+- **Device isolation:** switching the Viewer to `inverter_lab` (Labor, old
+  controller without the endpoint) removed the external panel and left zero
+  `emonio-d07770` text; switching back to `inverter_home` restored the panel
+  with fresh `ONLINE`/`VALID` values.
+- **Performance/visibility:** elapsed request cadence was `2.0 s` with maximum
+  one in-flight request; collapsed panel made `0` requests over a 2.8 s sample
+  with persisted collapsed state and a populated summary; hidden tab made `0`
+  requests and reconciled once on return.
+- **Themes/responsive:** Dark→Light background changed and the panel remained
+  visible; at `1665×895`, `1024×900`, `768×1024` and `390×844` the panel stayed
+  within the viewport with no document overflow, internal table scrolling and
+  no page/console errors.
+- **Existing Viewer unaffected:** 3 AC matrices, 9 battery rows, History plot
+  (476 circles/4 paths) and History series (`exact_raw_reconstructed` /
+  `omarchy_raw_reconstruction`, 20 samples) remained healthy. A pre-existing
+  History sample-inspector `.sample-value` long source text can widen the
+  document on initial selection; this predates the panel and was left unchanged
+  to preserve History code/scope. The new panel itself caused no overflow.
+- **Autonomous EMS unchanged:** with no Viewer page open, the controller's
+  Emonio cycle advanced independently (`548→570→591→611→625`) while
+  `/v1/status` remained `overall_status=matches`, `state=active_regulation`,
+  `active_regulation=true`, `restoration_required=true` /
+  `restoration_verified=false` preserved, `write_count_boot=17` unchanged.
+  No controller/EMS, gateway, local acquisition owner, Emonio Viewer,
+  Toshi/Labor service, database or physical-write change was performed.
+
+### Viewer rollback procedure (documented, not executed)
+
+Only the Workstation Viewer is rolled back; the controller, Emonio Viewer,
+gateways, acquisition owners and Toshi/Labor are unaffected. Either run
+`./update-sofar-monitor.sh --rollback` to return to the preserved previous
+`b1cb789` deployment
+(`20270101T200134Z-b1cb789fc62f-5f4674a9c203-1e0f98`), or restore
+`.ari-sofar-runtime/backups/external-emonio-viewer-20270101T221054Z/active.json`
+and the unit copy if the pointer/unit itself must be restored, then restart
+only `ari-sofar-monitor.service`. The External measurements panel is hidden
+automatically on controllers without the endpoint; rolling the Viewer back to
+`b1cb789` returns to the previous UI without touching the Stage 1 controller
+measurement.
