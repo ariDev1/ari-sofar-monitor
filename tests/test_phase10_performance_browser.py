@@ -321,7 +321,7 @@ def test_visibility_change_during_inflight_apply_does_not_duplicate_or_cancel(
                 assert len(posts) == 1
                 release.set()
                 page.wait_for_function(
-                    """() => /Mode 3 · Passive applied and verified/.test(
+                    """() => /Operating mode Passive \\(3\\) applied and verified/.test(
                         document.getElementById('control-message')
                         ?.textContent || '')""",
                     timeout=15000)
