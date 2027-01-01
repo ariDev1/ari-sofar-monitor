@@ -5132,6 +5132,13 @@ class AutonomousExecutionManager:
         stored = self._validated_profile(self._state.get("active_profile"))
         if stored is not None:
             return stored
+        if not self._state.get("restoration_required"):
+            # A verified last-actual observation is only compatibility
+            # evidence for a legacy active process that still owns an
+            # original restoration obligation.  After Stop & Restore clears
+            # the obligation and active_profile, last_verified_actual is the
+            # restored/manual physical state, not an activated EMS target.
+            return None
         state = self._state.get("state")
         if state in (
                 STATE_ACTIVE, STATE_RECOVERING, STATE_COMMUNICATION_LOST,

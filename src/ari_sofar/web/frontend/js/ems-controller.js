@@ -937,6 +937,13 @@ async function runExecutionAction(action, label, {
     if (!confirmed) return false;
   }
   state.actionBusy = true;
+  if (["start", "transfer-activate", "manual-control", "stop-restore",
+       "release-manual-ownership"].includes(action) &&
+      typeof window !== "undefined") {
+    window.dispatchEvent(new CustomEvent("ari:control-mode-transition", {
+      detail: {action, deviceId: state.deviceId},
+    }));
+  }
   state.message = "";
   state.error = "";
   state.feedback = {tone: "pending", text: `${label}…`};
@@ -1762,6 +1769,54 @@ function selectedModeForOverview(controller) {
     selected,
     pending: actual !== null && selected !== null && selected !== actual,
   };
+}
+
+function storedActiveProfile(controller = mergedController()) {
+  const profile = controller?.execution?.active_profile;
+  if (!profile || typeof profile !== "object") return null;
+  const normalized = normalizeProfileForModal(profile);
+  return PROFILE_FIELDS.every(key =>
+    normalized[key] !== null && normalized[key] !== undefined &&
+    Number.isFinite(Number(normalized[key]))) ? normalized : null;
+}
+
+function startTargetProfile(controller = mergedController()) {
+  const execution = controller?.execution || {};
+  const rawState = execution.current_status?.state ||
+    execution.state || "monitoring";
+  const active = storedActiveProfile(controller);
+  if (["active_regulation", "manual_ownership", "paused", "fault"]
+      .includes(rawState) && active) return active;
+  return configValues().desired || {};
+}
+
+function verifiedManualProfileForTransfer() {
+  const {payload, manual, session} = manualRuntime();
+  const sessionValues = session?.current_verified_values || {};
+  const control = manual.schedule_control?.current_verified || {};
+  const readback = authoritativeScheduleReadback(
+    payload, manual, session).values || {};
+  const modeControl = manual.mode_control || {};
+  const pick = (...values) => {
+    for (const value of values) {
+      if (Number.isInteger(value) && !Number.isNaN(value)) return value;
+    }
+    return null;
+  };
+  const profile = {
+    mode: pick(sessionValues.energy_storage_mode,
+      modeControl.current_verified_mode,
+      modeControl.actual_physical_mode),
+    gdes_w: pick(sessionValues.gdes_w, control.gdes_w, readback.gdes_w),
+    blo_w: pick(sessionValues.blo_w, control.blo_w, readback.blo_w),
+    bup_w: pick(sessionValues.bup_w, control.bup_w, readback.bup_w),
+    timeout_s: pick(sessionValues.timeout_s, control.timeout_s,
+      readback.timeout_s),
+    timeout_action: pick(sessionValues.timeout_action, control.timeout_action,
+      readback.timeout_action),
+  };
+  return PROFILE_FIELDS.every(key => Number.isInteger(profile[key]))
+    ? profile : null;
 }
 
 function appliedProfileForOverview(controller) {
@@ -2828,9 +2883,11 @@ function renderOverview() {
   if (e.feedback) {
     const configured = Boolean(state.status?.configured ??
       state.controlEnvelope?.configured ?? false);
+    const manualMessage = controlSummary.code === "manual"
+      ? (manualState.message || "") : "";
     const text = state.feedback.text || state.message ||
       (configured && state.error ? state.error : "") ||
-      manualState.message || "";
+      manualMessage;
     const tone = state.feedback.tone ||
       (state.error ? "error" :
         (state.actionBusy || state.profileBusy || state.reconciling ? "pending" :
@@ -4185,7 +4242,8 @@ function emsActionModalOptions(controller, action, label, {
     message = "Start autonomous Fixed Passive EMS control? Exclusive ownership " +
       "is acquired and only differing settings are written after fresh preflight " +
       "and immediate readback verification.";
-    table = profileComparisonTable(current, desired, {
+    const target = startTargetProfile(controller);
+    table = profileComparisonTable(current, target, {
       currentLabel: "Current verified",
       destinationLabel: "EMS stored profile",
       title: "Current settings vs EMS stored profile",
@@ -4194,6 +4252,11 @@ function emsActionModalOptions(controller, action, label, {
       "Fresh preflight, ownership validation and immediate FC03 readback are required before any write.",
       "Restoration obligations, authorization scope and write reserve are preserved; no automatic retry.",
     ];
+    if (pendingReferenceInfo(controller).pending &&
+        !sameProfile(target, desired)) {
+      warnings.push("Start resumes the last active applied profile; pending " +
+        "stored-reference changes remain pending until explicit Activate reference.");
+    }
     if (supervised) {
       warnings.push("Single bounded supervised attempt; manual supervision and Stop & Restore remain required.");
     } else {
@@ -4202,13 +4265,19 @@ function emsActionModalOptions(controller, action, label, {
   } else if (action === "transfer-activate") {
     title = "Transfer manual settings and activate EMS?";
     actionLabel = "Transfer & activate EMS";
-    message = "Transfer the stored EMS profile and verified manual settings to " +
-      "autonomous EMS regulation? Existing restoration obligations are preserved; " +
-      "fresh preflight and immediate readback remain required.";
-    table = profileComparisonTable(current, desired, {
-      currentLabel: "Current manual settings",
-      destinationLabel: "EMS stored profile",
-      title: "Current manual settings vs EMS stored profile",
+    message = "Transfer the verified current manual settings into autonomous EMS " +
+      "regulation? This separate explicit action preserves existing restoration " +
+      "obligations and requires fresh preflight and immediate readback.";
+    const manualDestination = verifiedManualProfileForTransfer();
+    const destination = manualDestination || desired;
+    const active = activeProfile(controller) || current;
+    table = profileComparisonTable(active, destination, {
+      currentLabel: "Current EMS applied profile",
+      destinationLabel: manualDestination
+        ? "Manual settings to transfer" : "EMS stored profile",
+      title: manualDestination
+        ? "Current EMS profile vs verified manual settings to transfer"
+        : "Current EMS profile vs EMS stored profile",
     });
     warnings = [
       "No intermediate restoration is performed; settings and ownership transfer explicitly.",
@@ -4289,7 +4358,6 @@ function renderPrimaryOperatorControls({controller, configured, staleControls}) 
   });
   const startAvailability = actionAvailability(execution, "start");
   const manualControlAvailability = actionAvailability(execution, "manual-control");
-  const transferActivateAvailability = actionAvailability(execution, "transfer-activate");
   const releaseAvailability = execution.actions &&
       Object.prototype.hasOwnProperty.call(execution.actions,
         "release-manual-ownership")
@@ -4403,17 +4471,13 @@ function renderPrimaryOperatorControls({controller, configured, staleControls}) 
     if (selected === "manual") {
       if (manualSessionActive) {
         return {available: false, action: "blocked",
-          reason: "Restore & finish the active manual session before transferring to EMS."};
-      }
-      if (transferActivateAvailability.available) {
-        return {available: true, reason: "", action: "transfer_activate"};
+          reason: "Restore & finish the active manual session before returning to EMS."};
       }
       if (startAvailability.available) {
         return {available: true, reason: "", action: "start"};
       }
       return {available: false, action: "blocked",
-        reason: startAvailability.reason || transferActivateAvailability.reason ||
-          "EMS handover unavailable."};
+        reason: startAvailability.reason || "EMS start unavailable."};
     }
     if (startAvailability.available) {
       return {available: true, reason: "", action: "start"};
@@ -4532,13 +4596,6 @@ function renderPrimaryOperatorControls({controller, configured, staleControls}) 
     const action = emsTransition.action;
     if (action === "none") return;
     state.controlModeOverride = null;
-    if (action === "transfer_activate") {
-      const options = emsActionModalOptions(
-        controller, "transfer-activate", "Transfer settings to EMS");
-      runExecutionAction("transfer-activate", "Transfer settings to EMS",
-        options).catch(console.error);
-      return;
-    }
     if (action === "start") {
       const supervised = Boolean(execution.supervised_commissioning ||
         execution.execution_mode === "supervised_commissioning");
@@ -5216,11 +5273,16 @@ function renderPanel() {
           : "Load stored Fixed Passive profile, capture original obligation and start"),
       ...startModal,
     });
+  const transferAvailability = manualSessionActive
+    ? {available: false, reason: "Restore & finish the active manual session " +
+        "before transferring settings to EMS."}
+    : actionAvailability(execution, "transfer-activate");
   const transferModal = emsActionModalOptions(
     controller, "transfer-activate", "Transfer & Activate");
   const transferActivate = actionButton("transfer-activate", "Transfer & Activate",
     "ems-transfer-activate", {
       title: "Transfer verified manual settings/ownership without intermediate restoration",
+      availabilityOverride: transferAvailability,
       ...transferModal,
     });
   const pauseButton = actionButton("pause", "Pause external EMS", "ems-pause-ems", {

@@ -56,6 +56,7 @@ export function createRefreshScheduler({
   let inFlight = false;
   let pending = false;
   let pendingVisible = false;
+  let pendingWaiters = [];
   let controller = null;
   let lastRunAt = 0;
   let disposed = false;
@@ -64,6 +65,12 @@ export function createRefreshScheduler({
 
   function visibleAndAllowed() {
     return !disposed && !pageHidden() && Boolean(shouldRun());
+  }
+
+  function settleWaiters(waiters, result) {
+    for (const resolve of waiters) {
+      try { resolve(Boolean(result)); } catch (error) { console.error(error); }
+    }
   }
 
   async function run({force = false, fromVisible = false} = {}) {
@@ -96,11 +103,22 @@ export function createRefreshScheduler({
           try { onVisibleDone?.(); } catch (error) { console.error(error); }
         }
       }
+      const queuedWaiters = pendingWaiters;
+      pendingWaiters = [];
       if (pending && !disposed) {
         pending = false;
         if (visibleAndAllowed()) {
-          queueMicrotask(() => { run({force: true}).catch(() => {}); });
+          queueMicrotask(async () => {
+            let result = false;
+            try { result = await run({force: true}); }
+            catch (error) { console.error(error); }
+            settleWaiters(queuedWaiters, result);
+          });
+        } else {
+          settleWaiters(queuedWaiters, false);
         }
+      } else if (queuedWaiters.length) {
+        settleWaiters(queuedWaiters, true);
       }
     }
   }
@@ -108,6 +126,9 @@ export function createRefreshScheduler({
   function abort() {
     pending = false;
     pendingVisible = false;
+    const waiters = pendingWaiters;
+    pendingWaiters = [];
+    settleWaiters(waiters, false);
     if (controller) {
       const current = controller;
       controller = null;
@@ -159,7 +180,7 @@ export function createRefreshScheduler({
       if (!visibleAndAllowed()) return Promise.resolve(false);
       if (inFlight) {
         pending = true;
-        return Promise.resolve(false);
+        return new Promise(resolve => pendingWaiters.push(resolve));
       }
       return run({force});
     },

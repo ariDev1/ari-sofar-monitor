@@ -31,6 +31,7 @@ class _FakeEmsExecution:
             "mode": 3, "gdes_w": 0, "blo_w": 100, "bup_w": 400,
             "timeout_s": 0, "timeout_action": 0,
         }
+        self.actual_profile = dict(self.active_profile)
         self.desired = dict(self.active_profile)
         self.restoration_required = True
         self.calls = []
@@ -40,7 +41,7 @@ class _FakeEmsExecution:
             "mode": 0, "gdes_w": 0, "blo_w": 0, "bup_w": 0,
             "timeout_s": 0, "timeout_action": 0,
         }
-        current = dict(self.active_profile)
+        current = dict(self.active_profile or self.actual_profile or {})
         changes = [
             {"field": key, "current": current.get(key),
              "target": destination[key]}
@@ -90,6 +91,15 @@ class _FakeEmsExecution:
 
     def execution_payload(self):
         active = self.state == "active_regulation"
+        active_profile = (
+            dict(self.active_profile)
+            if isinstance(self.active_profile, dict) else None)
+        pending_fields = [
+            key for key in ("mode", "gdes_w", "blo_w", "bup_w",
+                            "timeout_s", "timeout_action")
+            if active_profile is not None and
+            self.desired.get(key) != active_profile.get(key)
+        ]
         return {
             "configured": True,
             "enabled": True,
@@ -116,13 +126,9 @@ class _FakeEmsExecution:
             "execution_state_corrupt": False,
             "recovery_required": False,
             "desired": dict(self.desired),
-            "active_profile": dict(self.active_profile),
-            "pending_reference_change": self.desired != self.active_profile,
-            "pending_reference_change_fields": [
-                key for key in ("mode", "gdes_w", "blo_w", "bup_w",
-                                "timeout_s", "timeout_action")
-                if self.desired.get(key) != self.active_profile.get(key)
-            ],
+            "active_profile": active_profile,
+            "pending_reference_change": bool(pending_fields),
+            "pending_reference_change_fields": pending_fields,
             "normal_write_headroom": 0,
             "write_management": self.write_management(),
             "restoration_preview": self.restoration_preview(),
@@ -152,9 +158,8 @@ class _FakeEmsExecution:
                     else "already_active",
                 },
                 "activate-reference": {
-                    "available": active and self.desired != self.active_profile,
-                    "reason": None if active and
-                    self.desired != self.active_profile else
+                    "available": bool(active and pending_fields),
+                    "reason": None if active and pending_fields else
                     ("no_pending_reference_change" if active else "not_active"),
                 },
                 "pause": {"available": active, "reason": None},
@@ -200,6 +205,21 @@ class _FakeEmsProxy:
             return self.execution.execution_payload()
         raise AssertionError(f"unexpected controller request {method} {path}")
 
+    def emonio_measurement_payload(self):
+        return {
+            "contract": "ems_controller_viewer_v1",
+            "configured": False,
+            "enabled": False,
+            "online": False,
+            "service_status": "not_supported",
+            "not_supported": True,
+            "error": {"category": "not_configured",
+                      "message": "synthetic EMS proxy has no Emonio measurement"},
+            "measurement": None,
+            "physical_write_capability": False,
+            "read_only": True,
+        }
+
     @staticmethod
     def _profile_digest(name, desired):
         payload = {"name": name, "profile": "fixed_passive",
@@ -233,6 +253,8 @@ class _FakeEmsProxy:
         if action == "start":
             self.execution.state = "active_regulation"
             self.execution.restoration_required = True
+            self.execution.active_profile = dict(self.execution.desired)
+            self.execution.actual_profile = dict(self.execution.desired)
             return {
                 "request_status": "success",
                 "message": "EMS started; Fixed Passive profile active and verified",
@@ -271,6 +293,9 @@ class _FakeEmsProxy:
         if action == "transfer-activate":
             self.execution.state = "active_regulation"
             self.execution.restoration_required = True
+            target = dict(payload.get("desired") or self.execution.desired)
+            self.execution.active_profile = dict(target)
+            self.execution.actual_profile = dict(target)
             return {
                 "request_status": "success",
                 "message": "Manual settings transferred and autonomous regulation active",
@@ -508,12 +533,13 @@ class _FakeEmsProxy:
             "mode", "gdes_w", "blo_w", "bup_w", "timeout_s",
             "timeout_action",
         )
+        actual = (self.execution.active_profile or
+                  self.execution.actual_profile or {})
         return [
-            {"field": key, "actual": self.execution.active_profile.get(key),
+            {"field": key, "actual": actual.get(key),
              "desired": self.execution.desired.get(key)}
             for key in fields
-            if self.execution.active_profile.get(key) !=
-            self.execution.desired.get(key)
+            if actual.get(key) != self.execution.desired.get(key)
         ]
 
     def status_payload(self, *, events_limit=50):
@@ -540,7 +566,9 @@ class _FakeEmsProxy:
                     "age_s": 0.2, "max_age_s": 15.0, "stale": False,
                 },
                 "configuration": {
-                    "actual": dict(self.execution.active_profile),
+                    "actual": dict(
+                        self.execution.active_profile or
+                        self.execution.actual_profile or {}),
                     "desired": dict(self.execution.desired),
                     "differences": differences,
                     "status": configuration_status,
@@ -573,7 +601,9 @@ class _FakeEmsProxy:
             "error": None,
             "configuration": {
                 "desired": dict(self.execution.desired),
-                "actual": dict(self.execution.active_profile),
+                "actual": dict(
+                    self.execution.active_profile or
+                    self.execution.actual_profile or {}),
                 "differences": differences,
                 "comparison_status": "differs" if differences else "matches",
                 "editable_bounds": {

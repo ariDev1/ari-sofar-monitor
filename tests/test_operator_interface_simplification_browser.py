@@ -11,8 +11,8 @@ from pathlib import Path
 import pytest
 
 from test_interactive_control_browser import (
-    _authorize_ui, _open_control_workspace, _refresh_control_evidence_timestamps,
-    _select_mode, _start_control_service,
+    _authorize_ui, _open_control_details, _open_control_workspace,
+    _refresh_control_evidence_timestamps, _select_mode, _start_control_service,
 )
 from test_phase9c_operator_workflow_browser import _FakeEmsProxy
 from test_unbalanced_support_physical import (
@@ -436,7 +436,8 @@ def test_three_mode_selector_all_six_transitions_with_existing_workflows(tmp_pat
                 assert "original settings restored" in end_feedback
                 assert "EMS stopped" not in end_feedback
 
-                # Local -> Manual -> EMS (transfer saved/verified settings).
+                # Local -> Manual -> EMS (guarded stored-reference Start, not
+                # an implicit manual-settings transfer).
                 page.locator("#ems-manual-control-open").click()
                 _wait_mode(page, "manual")
                 page.locator("#control-auth-modal").wait_for(
@@ -445,25 +446,28 @@ def test_three_mode_selector_all_six_transitions_with_existing_workflows(tmp_pat
                 page.locator("#control-ems-return").click()
                 confirm = page.locator("#control-confirm-modal")
                 confirm.wait_for(state="visible", timeout=5000)
-                assert "Transfer manual settings and activate EMS?" in (
-                    confirm.inner_text())
+                confirm_text = confirm.inner_text()
+                assert "Start external EMS regulation?" in confirm_text
+                assert "Transfer manual settings" not in confirm_text
+                assert "ems stored profile" in confirm_text.lower()
                 assert proxy.execution.calls[-1][0] != "transfer-activate"
                 page.locator("#control-confirm-action").click()
                 confirm.wait_for(state="hidden", timeout=5000)
                 _wait_mode(page, "ems")
                 assert proxy.execution.state == "active_regulation"
-                assert proxy.execution.calls[-1][0] == "transfer-activate"
+                assert proxy.execution.calls[-1][0] == "start"
+                assert proxy.execution.calls[-1][1] == {}
                 assert page.locator("#unified-ownership").inner_text().strip() == (
                     "EMS")
                 assert page.locator("#unified-ems-regulation").inner_text().strip() == (
                     "Active")
                 page.wait_for_function(
-                    "() => /Manual settings transferred — EMS regulation active/.test("
+                    "() => /EMS regulation active — Fixed Passive profile verified/.test("
                     "document.getElementById('unified-feedback')?.textContent || '')",
                     timeout=5000)
                 transfer_feedback = page.locator("#unified-feedback").inner_text()
-                assert "Manual settings transferred — EMS regulation active" in (
-                    transfer_feedback)
+                assert "restoration obligation preserved" in transfer_feedback
+                assert "Manual settings transferred" not in transfer_feedback
 
                 # EMS -> Manual preserves EMS obligation, then Manual -> Local
                 # resolves the obligation explicitly through Stop & Restore.
@@ -482,6 +486,172 @@ def test_three_mode_selector_all_six_transitions_with_existing_workflows(tmp_pat
                 modal.wait_for(state="hidden", timeout=10000)
                 _wait_mode(page, "local", clean=True)
                 assert proxy.execution.restoration_required is False
+                assert not errors, errors
+            finally:
+                page.close()
+                browser.close()
+    finally:
+        service["stop"]()
+
+
+def _confirmation_destination_values(page):
+    return page.evaluate("""() => Object.fromEntries(
+      [...document.querySelectorAll(
+        '#control-confirm-body .control-modal-table ' +
+        '.control-transfer-row[data-field]')].map(row => {
+        const cells = [...row.querySelectorAll('strong')];
+        return [row.dataset.field,
+          cells.length > 1 ? cells[1].textContent.trim() : ''];
+      }))""")
+
+
+def test_manual_to_ems_starts_stored_reference_and_keeps_transfer_explicit_browser(
+        tmp_path):
+    playwright = pytest.importorskip("playwright.sync_api")
+    service = _start_control_service(tmp_path, with_template=True)
+    proxy = _FakeEmsProxy()
+    proxy.execution.state = "manual_ownership"
+    proxy.execution.restoration_required = False
+    proxy.execution.active_profile = None
+    proxy.execution.actual_profile = {
+        "mode": 3, "gdes_w": -500, "blo_w": -150, "bup_w": 400,
+        "timeout_s": 0, "timeout_action": 0,
+    }
+    service["runtime"].ems_controller_proxy = proxy
+    _seed_energy_storage_mode(service["production"], service["home"].id, 3)
+    _seed_zero_schedule(service["production"], service["home"].id,
+                        gdes=-500, blo=-150, bup=400)
+    _refresh_control_evidence_timestamps(service["production"],
+                                         service["home"].id)
+    from ari_sofar.ems.simulator import encode_passive_setpoints
+    service["fake_client"].registers[0x1110] = [3]
+    service["fake_client"].registers[0x1187] = list(
+        encode_passive_setpoints(-500, -150, 400))
+    try:
+        with playwright.sync_playwright() as tool:
+            browser = tool.chromium.launch()
+            page = browser.new_page(viewport={"width": 1440, "height": 1024})
+            errors = []
+            page.on("pageerror", lambda error: errors.append(str(error)))
+            page.on("console", lambda message: errors.append(message.text)
+                    if message.type == "error" else None)
+            try:
+                _open_control_workspace(page, service)
+                page.wait_for_function(
+                    "() => document.getElementById('unified-ownership')"
+                    "?.dataset.ownership === 'manual'", timeout=15000)
+                _wait_mode(page, "manual")
+                page.wait_for_function(
+                    "() => document.getElementById('control-gdes-verified')"
+                    "?.textContent?.trim() === 'Verified -500 W'", timeout=10000)
+                assert page.locator("#control-blo-verified").inner_text().strip() == (
+                    "Verified -150 W")
+                stored = page.locator("#unified-stored-target").inner_text()
+                assert "Grid power target 0 W" in stored
+                assert "Battery minimum 100 W" in stored
+                assert "Maximum battery charging power 400 W" in stored
+
+                # Explicit Transfer & Activate remains a separate advanced
+                # action and its confirmation shows the actual manual
+                # destination that the Viewer will transfer.
+                _open_control_details(page)
+                transfer = page.locator("#ems-transfer-activate")
+                assert transfer.is_visible() and transfer.is_enabled()
+                transfer.click()
+                confirm = page.locator("#control-confirm-modal")
+                confirm.wait_for(state="visible", timeout=5000)
+                assert "Transfer manual settings and activate EMS?" in (
+                    confirm.inner_text())
+                assert _confirmation_destination_values(page) == {
+                    "mode": "Passive (3)",
+                    "gdes_w": "-500 W",
+                    "blo_w": "-150 W",
+                    "bup_w": "400 W",
+                    "timeout_s": "0 s",
+                    "timeout_action": "0",
+                }
+                page.locator("#control-confirm-cancel").click()
+                confirm.wait_for(state="hidden", timeout=5000)
+                assert proxy.execution.calls == []
+
+                # Complete a manual session without changing settings so a
+                # manual-session success message is present before the mode
+                # transition; feedback must not remain stale in EMS mode.
+                _authorize_ui(page)
+                page.wait_for_function(
+                    "() => /Session active — original configuration captured/.test("
+                    "document.getElementById('control-message')?.textContent || '')",
+                    timeout=5000)
+                _refresh_control_evidence_timestamps(
+                    service["production"], service["home"].id)
+                page.locator("#control-restore-finish").click()
+                page.wait_for_function(
+                    "() => /session finished/.test("
+                    "document.getElementById('control-message')?.textContent || '')",
+                    timeout=30000)
+                assert proxy.execution.calls == []
+                _wait_mode(page, "manual")
+
+                # Force an in-flight background refresh before the mode
+                # transition. Post-action refresh must wait for a coherent
+                # fresh manual+EMS refresh before reporting success, without
+                # replaying the action.
+                page.evaluate("""() => {
+                  const originalFetch = window.fetch.bind(window);
+                  let delayed = false;
+                  window.fetch = async (...args) => {
+                    const url = String(args[0] ?? '');
+                    if (!delayed &&
+                        url.includes('/api/v1/ems/devices/inverter_home/control') &&
+                        !url.includes('/control/')) {
+                      delayed = true;
+                      await new Promise(resolve => setTimeout(resolve, 900));
+                    }
+                    return originalFetch(...args);
+                  };
+                  window.dispatchEvent(new CustomEvent(
+                    'ari:ems-controller-updated'));
+                }""")
+                page.wait_for_timeout(80)
+
+                # Selecting EMS activates the persistent stored reference via
+                # the guarded Start action, never the manual profile/transfer.
+                page.locator("#control-ems-return").click()
+                confirm = page.locator("#control-confirm-modal")
+                confirm.wait_for(state="visible", timeout=5000)
+                confirm_text = confirm.inner_text()
+                assert "Start external EMS regulation?" in confirm_text
+                assert "Transfer manual settings" not in confirm_text
+                assert _confirmation_destination_values(page) == {
+                    "mode": "Passive (3)",
+                    "gdes_w": "0 W",
+                    "blo_w": "100 W",
+                    "bup_w": "400 W",
+                    "timeout_s": "0 s",
+                    "timeout_action": "0",
+                }
+                page.locator("#control-confirm-action").click()
+                confirm.wait_for(state="hidden", timeout=5000)
+                page.wait_for_function(
+                    "() => /EMS regulation active — Fixed Passive profile verified/.test("
+                    "document.getElementById('unified-feedback')?.textContent || '')",
+                    timeout=5000)
+                assert page.locator("#control-body").get_attribute(
+                    "data-control-mode") == "ems"
+                assert page.locator("#unified-ownership").inner_text().strip() == "EMS"
+                assert page.locator("#unified-ems-regulation").inner_text().strip() == (
+                    "Active")
+                assert proxy.execution.state == "active_regulation"
+                assert proxy.execution.active_profile == {
+                    "mode": 3, "gdes_w": 0, "blo_w": 100, "bup_w": 400,
+                    "timeout_s": 0, "timeout_action": 0,
+                }
+                assert [call[0] for call in proxy.execution.calls] == ["start"]
+                assert proxy.execution.calls[0][1] == {}
+                feedback = page.locator("#unified-feedback").inner_text()
+                assert "restoration obligation preserved" in feedback
+                assert "Session active" not in feedback
+                assert page.locator("#control-message").inner_text().strip() == ""
                 assert not errors, errors
             finally:
                 page.close()

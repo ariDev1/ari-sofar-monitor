@@ -115,6 +115,72 @@ def test_shared_refresh_scheduler_visibility_overlap_abort_and_backoff(tmp_path)
         service["stop"]()
 
 
+def test_shared_refresh_scheduler_trigger_waits_for_queued_forced_refresh(
+        tmp_path):
+    playwright = pytest.importorskip("playwright.sync_api")
+    service = _start_control_service(tmp_path)
+    try:
+        with playwright.sync_playwright() as tool:
+            browser = tool.chromium.launch()
+            page = browser.new_page()
+            try:
+                page.goto(service["url"])
+                result = page.evaluate(
+                    """async () => {
+                      const mod = await import('/static/js/refresh-scheduler.js');
+                      let calls = 0;
+                      const waitChecks = [];
+                      const releases = [];
+                      const notify = () => {
+                        for (const check of waitChecks.splice(0)) check();
+                      };
+                      const waitCalls = n => new Promise(resolve => {
+                        const check = () => {
+                          if (calls >= n) resolve();
+                          else waitChecks.push(check);
+                        };
+                        check();
+                      });
+                      const scheduler = mod.createRefreshScheduler({
+                        intervalMs: 600000,
+                        refresh: async () => {
+                          calls += 1;
+                          notify();
+                          await new Promise(resolve => releases.push(resolve));
+                        },
+                        shouldRun: () => true,
+                      });
+                      const first = scheduler.trigger({force: true});
+                      await waitCalls(1);
+                      const second = scheduler.trigger({force: true});
+                      let secondSettled = null;
+                      second.then(value => { secondSettled = value; });
+                      await new Promise(resolve => setTimeout(resolve, 20));
+                      const duringFirst = secondSettled;
+                      releases.shift()();
+                      await first;
+                      await waitCalls(2);
+                      await new Promise(resolve => setTimeout(resolve, 20));
+                      const duringSecond = secondSettled;
+                      releases.shift()();
+                      const secondResult = await second;
+                      scheduler.destroy();
+                      return {
+                        calls, duringFirst, duringSecond, secondResult,
+                      };
+                    }"""
+                )
+                assert result["calls"] == 2
+                assert result["duringFirst"] is None
+                assert result["duringSecond"] is None
+                assert result["secondResult"] is True
+            finally:
+                page.close()
+                browser.close()
+    finally:
+        service["stop"]()
+
+
 def test_hidden_tab_pauses_polling_and_visible_tab_reconciles_immediately(
         tmp_path):
     playwright = pytest.importorskip("playwright.sync_api")

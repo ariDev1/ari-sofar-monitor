@@ -16,8 +16,13 @@ from types import SimpleNamespace as NS
 
 from aiohttp.test_utils import TestClient, TestServer
 
-from ari_sofar.ems_controller.execution import encode_schedule
-from test_ems_autonomous_execution import _controller, _write_controller_config
+from ari_sofar.ems_controller.execution import (
+    STATE_ACTIVE, STATE_MANUAL_OWNERSHIP, STATE_MONITORING,
+    encode_schedule,
+)
+from test_ems_autonomous_execution import (
+    FakeAutonomousGateway, _controller, _write_controller_config,
+)
 from test_phase9b_lifecycle import (
     _exact_ari_harness, _integrated, _post,
 )
@@ -539,6 +544,102 @@ def test_recovery_without_active_or_last_verified_evidence_refuses_pending_refer
         assert final["restoration_required"] is False
         assert final["restoration_verified"] is True
         assert fixture.snapshot_path.read_bytes() == fixture.original_bytes
+    finally:
+        controller.close()
+
+
+def test_manual_return_after_stop_restore_uses_stored_reference_not_manual(
+        tmp_path):
+    """After Stop & Restore clears active_profile, a Manual handover must not
+    resurrect last_verified_actual as the active target. Start must apply the
+    stored desired reference and capture the pre-start manual state as the new
+    restoration original."""
+    gateway = FakeAutonomousGateway()
+    gateway.blocks[0x1110] = [3]
+    gateway.set_schedule(-500, -150, 400)
+    controller, gateway, _ownership, _clock = _controller(
+        tmp_path / "manual-return-stored", gateway=gateway)
+    try:
+        assert controller.start_ems()["request_status"] == "success"
+        assert gateway.schedule() == {"gdes_w": 0, "blo_w": 100, "bup_w": 400}
+        stopped = controller.stop_and_restore_ems()
+        assert stopped["request_status"] == "success", stopped
+        restored = controller.execution_status()
+        assert restored["state"] == STATE_MONITORING
+        assert restored["active_profile"] is None
+        assert restored["restoration_required"] is False
+        assert gateway.mode() == 3
+        assert gateway.schedule() == {
+            "gdes_w": -500, "blo_w": -150, "bup_w": 400}
+
+        handover = controller.manual_control_ems()
+        assert handover["request_status"] == "success", handover
+        handed_over = controller.execution_status()
+        assert handed_over["state"] == STATE_MANUAL_OWNERSHIP
+        assert handed_over["active_profile"] is None
+        assert handed_over["restoration_required"] is False
+        assert handed_over["desired"] == _default_profile()
+        assert gateway.schedule() == {
+            "gdes_w": -500, "blo_w": -150, "bup_w": 400}
+        writes_before = len(gateway.write_attempts)
+
+        started = controller.start_ems()
+        assert started["request_status"] == "success", started
+        assert gateway.schedule() == {
+            "gdes_w": 0, "blo_w": 100, "bup_w": 400}
+        assert gateway.write_attempts[writes_before:] == [
+            (0x1187, encode_schedule(_default_profile()))]
+        final = controller.execution_status()
+        assert final["state"] == STATE_ACTIVE
+        assert final["active_profile"] == _default_profile()
+        assert final["desired"] == _default_profile()
+        assert final["restoration_required"] is True
+        original = json.loads(
+            (tmp_path / "manual-return-stored" / "state" /
+             "original-snapshot.json").read_text())["original"]
+        # No prior obligation was active after Stop & Restore; the fresh
+        # original is the current manual state immediately before Start.
+        assert original["mode"] == 3
+        assert original["gdes_w"] == -500
+        assert original["blo_w"] == -150
+        assert original["bup_w"] == 400
+    finally:
+        controller.close()
+
+
+def test_manual_return_from_differing_manual_settings_preserves_obligation(
+        tmp_path):
+    """Returning from Manual resumes the stored active reference, writes only
+    the differing schedule, and preserves the existing original obligation."""
+    controller, gateway, ownership, _clock = _controller(
+        tmp_path / "manual-return-preserve")
+    try:
+        assert controller.start_ems()["request_status"] == "success"
+        snapshot_path = tmp_path / "manual-return-preserve" / "state" / (
+            "original-snapshot.json")
+        original_bytes = snapshot_path.read_bytes()
+        original_digest = controller.execution_status()[
+            "original_snapshot"]["digest"]
+        handover = controller.manual_control_ems()
+        assert handover["request_status"] == "success", handover
+        # Simulate manual edits after takeover: current manual values differ
+        # from the stored active EMS reference.
+        gateway.set_schedule(-200, 50, 300)
+        writes_before = len(gateway.write_attempts)
+
+        started = controller.start_ems()
+        assert started["request_status"] == "success", started
+        assert gateway.schedule() == {
+            "gdes_w": 0, "blo_w": 100, "bup_w": 400}
+        assert gateway.write_attempts[writes_before:] == [
+            (0x1187, encode_schedule(_default_profile()))]
+        final = controller.execution_status()
+        assert final["state"] == STATE_ACTIVE
+        assert final["active_profile"] == _default_profile()
+        assert final["restoration_required"] is True
+        assert final["original_snapshot"]["digest"] == original_digest
+        assert snapshot_path.read_bytes() == original_bytes
+        assert ownership.holder is not None
     finally:
         controller.close()
 

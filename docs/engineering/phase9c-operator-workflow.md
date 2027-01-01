@@ -105,7 +105,13 @@ Observed running state on the deployed `65374f8` revision:
      regulation**) targets the last explicitly active profile and leaves any
      saved pending reference pending for explicit Activate reference. A
      zero-write return remains possible even with zero normal headroom when
-     current settings already match that active profile.
+     current settings already match that active profile. After a verified
+     `Stop & Restore` clears `active_profile` and the restoration obligation,
+     a later Manual handover does not treat the restored/manual
+     `last_verified_actual` values as an activated EMS target: Start uses the
+     stored desired reference, while legacy last-verified fallback remains
+     limited to states that still carry the original restoration obligation
+     without the additive `active_profile` field.
    - `Start EMS` cannot accept a request-body `desired` profile that differs
      from the selected resume/stored target; it is refused with
      `start_target_mismatch` without state mutation or writes.

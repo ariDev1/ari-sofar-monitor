@@ -3511,7 +3511,8 @@ function renderStatus(payload, manual, session) {
   const restorePermission = permission.restore || {};
   const latestCommand = manual.latest_command || {};
   const operator = manual.operator_status || {};
-  if (!session && /^Session active\b/i.test(String(state.message || ""))) {
+  if (!session && /^(Session active\b|Restoration-only authorization confirmed\b)/i
+      .test(String(state.message || ""))) {
     state.message = "";
   }
   const allowed = Boolean(payload.control_allowed);
@@ -8302,6 +8303,12 @@ if (typeof window !== "undefined") {
     if (panel?.hidden) document.getElementById("control-open")?.click();
     window.setTimeout(() => openEmsTransfer().catch(console.error), 160);
   });
+  window.addEventListener("ari:control-mode-transition", () => {
+    if (!state.active) return;
+    state.message = "";
+    state.messageSeverity = "info";
+    render();
+  });
 }
 
 function ensureRefreshScheduler() {
@@ -8309,12 +8316,14 @@ function ensureRefreshScheduler() {
   refreshScheduler = createRefreshScheduler({
     intervalMs: REFRESH_MS,
     refresh: async ({signal, force}) => {
-      const results = await Promise.allSettled([
+      const [manualResult, unifiedResult] = await Promise.all([
         refresh({signal, forceFull: force}),
         refreshUnifiedControl({signal, force: Boolean(force)}),
       ]);
-      const failed = results.find(item => item.status === "rejected");
-      if (failed) throw failed.reason;
+      if (signal?.aborted) return;
+      if (!manualResult || !unifiedResult) {
+        throw new Error("Control refresh did not complete for all panels");
+      }
     },
     shouldRun: () => state.active && !activeProgress(),
     onHidden: () => {
