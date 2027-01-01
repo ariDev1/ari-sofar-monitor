@@ -1,6 +1,7 @@
 """Bounded Viewer-side cache and orchestration for raw-block reconstruction."""
 from __future__ import annotations
 
+import asyncio
 from collections import OrderedDict
 from datetime import datetime, timedelta, timezone
 import threading
@@ -13,8 +14,10 @@ from ari_sofar.reconstruction import (
 )
 
 RAW_CACHE_MAX_ENTRIES = 8
-RAW_CACHE_MAX_OBSERVATIONS = 1024
-RAW_FETCH_PAGE_LIMIT = 1000
+# Covers a complete 60-minute 1 Hz raw block (3,600 observations plus boundary
+# and safety margin) while remaining bounded; a 15-minute subset still fits.
+RAW_CACHE_MAX_OBSERVATIONS = 4096
+RAW_FETCH_PAGE_LIMIT = 5000
 RAW_FETCH_MAX_PAGES = 40
 
 
@@ -136,6 +139,34 @@ class BoundedRawObservationCache:
 
 
 _RAW_OBSERVATION_CACHE = BoundedRawObservationCache()
+# Per-key asyncio locks coalesce simultaneous initial raw requests for the
+# same device/block (for example the four AC/PV History series).  Locks are
+# rebound when a new event loop is used (test/client isolation) and cleared
+# with the raw observation cache.
+_RAW_FETCH_LOCKS: dict[Any, tuple[Any, asyncio.Lock]] = {}
+_RAW_FETCH_LOCKS_GUARD = threading.Lock()
+
+
+def _raw_fetch_lock(key: Any) -> asyncio.Lock:
+    loop = asyncio.get_running_loop()
+    with _RAW_FETCH_LOCKS_GUARD:
+        entry = _RAW_FETCH_LOCKS.get(key)
+        if entry is None or entry[0] is not loop:
+            lock = asyncio.Lock()
+            _RAW_FETCH_LOCKS[key] = (loop, lock)
+        else:
+            lock = entry[1]
+    return lock
+
+
+def _clear_raw_fetch_locks(device_id: str | None = None) -> None:
+    with _RAW_FETCH_LOCKS_GUARD:
+        if device_id is None:
+            _RAW_FETCH_LOCKS.clear()
+            return
+        for key in [item for item in _RAW_FETCH_LOCKS
+                    if item and str(item[0]) == device_id]:
+            _RAW_FETCH_LOCKS.pop(key, None)
 
 
 def raw_observation_cache() -> BoundedRawObservationCache:
@@ -143,14 +174,16 @@ def raw_observation_cache() -> BoundedRawObservationCache:
 
 
 def reset_raw_observation_cache() -> int:
+    _clear_raw_fetch_locks()
     return _RAW_OBSERVATION_CACHE.clear()
 
 
 def close_raw_observation_cache_for_devices(devices) -> int:
     count = 0
     for device in devices:
-        count += _RAW_OBSERVATION_CACHE.close_device(
-            str(getattr(device, "id", "")))
+        device_id = str(getattr(device, "id", ""))
+        count += _RAW_OBSERVATION_CACHE.close_device(device_id)
+        _clear_raw_fetch_locks(device_id)
     return count
 
 
@@ -167,9 +200,11 @@ def _interface_cache_key(device, interface) -> tuple[Any, ...]:
 async def _fetch_raw_pages(
         device, interface, block_name: str, start_iso: str, end_iso: str, *,
         after: int | None, fetch_page: Callable[..., Awaitable[dict[str, Any]]],
-        page_limit: int = RAW_FETCH_PAGE_LIMIT,
-        max_pages: int = RAW_FETCH_MAX_PAGES,
+        page_limit: int | None = None,
+        max_pages: int | None = None,
         ) -> tuple[list[dict[str, Any]], str | None, dict[str, Any]]:
+    page_limit = RAW_FETCH_PAGE_LIMIT if page_limit is None else page_limit
+    max_pages = RAW_FETCH_MAX_PAGES if max_pages is None else max_pages
     observations: list[dict[str, Any]] = []
     seen_ids: set[int] = set()
     cursor = after
@@ -228,14 +263,27 @@ async def load_raw_block_observations(
 
     A cache hit/partial cache is used only when its session and cursor
     continuity are proven; otherwise the requested window (or missing tail) is
-    fetched from the owner.  Returned observations always cover the full
-    requested window (or explicit owner-retention metadata).
+    fetched from the owner.  Simultaneous requests for the same block are
+    serialized so the full retained window is downloaded once and the
+    remaining callers reuse the cache.  Returned observations always cover the
+    full requested window (or explicit owner-retention metadata).
     """
+    key = (*_interface_cache_key(device, interface), block_name)
+    async with _raw_fetch_lock(key):
+        return await _load_raw_block_observations_locked(
+            device, interface, block_name, start, end,
+            fetch_page=fetch_page, after=after, key=key)
+
+
+async def _load_raw_block_observations_locked(
+        device, interface, block_name: str, start: Any, end: Any, *,
+        fetch_page: Callable[..., Awaitable[dict[str, Any]]],
+        after: int | None, key: tuple[Any, ...],
+        ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     start_dt = _parse_ts(start)
     end_dt = _parse_ts(end)
     start_iso = start_dt.isoformat()
     end_iso = end_dt.isoformat()
-    key = (*_interface_cache_key(device, interface), block_name)
     cache = raw_observation_cache()
     cached = cache.snapshot(key)
     cached_session = cached.get("session") if cached else None
@@ -258,11 +306,12 @@ async def load_raw_block_observations(
     # A cache entry can answer with zero owner I/O only when its recorded
     # coverage spans the whole requested window.
     if (cached is not None and cached_session is not None and
-            after is None and covered_start is not None and
-            covered_end is not None and start_dt >= covered_start and
-            end_dt <= covered_end):
+            covered_start is not None and covered_end is not None and
+            start_dt >= covered_start and end_dt <= covered_end):
         selected = []
         for observation in cached_observations or []:
+            if after is not None and _obs_id(observation) <= after:
+                continue
             recorded = observation.get("recorded_at") or observation.get(
                 "response_received_at")
             try:
@@ -344,8 +393,11 @@ async def load_raw_block_observations(
         if raw_id > 0:
             merged[raw_id] = observation
     selected: list[dict[str, Any]] = []
+    candidate_items = (
+        [(raw_id, observation) for raw_id, observation in merged.items()
+         if raw_id > after] if after is not None else list(merged.items()))
     for raw_id, observation in sorted(
-            merged.items(), key=lambda item: (_obs_time(item[1]), item[0])):
+            candidate_items, key=lambda item: (_obs_time(item[1]), item[0])):
         recorded = observation.get("recorded_at") or observation.get(
             "response_received_at")
         try:
@@ -353,8 +405,6 @@ async def load_raw_block_observations(
         except (TypeError, ValueError):
             recorded_dt = start_dt
         if recorded_dt < start_dt or recorded_dt > end_dt:
-            continue
-        if after is not None and raw_id <= after:
             continue
         selected.append(dict(observation))
     session = fetched_session or cached_session

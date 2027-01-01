@@ -60,7 +60,13 @@ MISSING_AC_FIELDS: tuple[tuple[str, int, str, float, str, str, str], ...] = (
     ("power_factor_total_reported", 61, "I16", 0.001, "1", "provisional",
      "unvalidated_preserved"),
 )
-DIRECT_RECONSTRUCTABLE_CHANNELS = frozenset(row[0] for row in MISSING_AC_FIELDS)
+_AC_BLOCK_DIRECT_CHANNELS = frozenset(
+    row[0] for row in BLOCK_FIELDS["ac"]["fields"])
+_PV_BLOCK_DIRECT_CHANNELS = frozenset(
+    row[0] for row in BLOCK_FIELDS["pv"]["fields"])
+DIRECT_RECONSTRUCTABLE_CHANNELS = frozenset(
+    row[0] for row in MISSING_AC_FIELDS
+) | _AC_BLOCK_DIRECT_CHANNELS | _PV_BLOCK_DIRECT_CHANNELS
 CALCULATED_RECONSTRUCTABLE_CHANNELS = frozenset(
     [*(f"inverter_apparent_power_{p}" for p in ("l1", "l2", "l3")),
      *(f"inverter_calculated_pf_{p}" for p in ("l1", "l2", "l3")),
@@ -83,7 +89,8 @@ def is_reconstructable_channel(name: str | None) -> bool:
 
 
 def channel_source_block(channel: str) -> str:
-    if channel == "pv_interface_combined_power":
+    if (channel == "pv_interface_combined_power" or
+            channel in _PV_BLOCK_DIRECT_CHANNELS):
         return "pv"
     return "ac"
 
@@ -110,8 +117,10 @@ def source_fields_for_channel(channel: str) -> tuple[str, ...]:
 
 
 def channel_needs_operating_state(channel: str) -> bool:
-    return (channel.startswith("pcc_") and
-            channel != "pv_interface_combined_power")
+    # Direct PCC measurements decode from their own AC block; only calculated
+    # PCC estimates use the operating-state topology timeline.
+    return bool(is_calculated_channel(channel) and
+                channel.startswith("pcc_"))
 
 
 def _block_fields(block_name: str) -> dict[str, tuple[str, int, str, float, str, str, str]]:

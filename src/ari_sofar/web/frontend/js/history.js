@@ -691,7 +691,7 @@ async function loadChannel(series, start, end, incremental, signal,
         partial: hasMore, failures, historyUnavailable, historyError: null,
         resolution, historySource, historySession, reconstruction};
     }
-    let page = await querySeries(deviceId, series.channel, start, end, 1200,
+    let page = await querySeries(deviceId, series.channel, start, end, 5000,
       isCalculatedHistoryChannel(series.channel) ? {compact: 1} : {}, signal);
     resolution = page.resolution ?? resolution;
     historySource = page.history_source ?? historySource;
@@ -702,7 +702,7 @@ async function loadChannel(series, start, end, incremental, signal,
     let pages = 1;
     while (page.has_more && page.oldest_id && pages < 12) {
       if (deviceId !== state.deviceId || generation !== state.generation) return null;
-      page = await querySeries(deviceId, series.channel, start, end, 1200,
+      page = await querySeries(deviceId, series.channel, start, end, 5000,
         {before: page.oldest_id,
          ...(isCalculatedHistoryChannel(series.channel) ? {compact: 1} : {})}, signal);
       resolution = page.resolution ?? resolution;
@@ -1415,6 +1415,22 @@ async function refreshEnergy(force = false) {
   setEnergyHeading("instantaneous");
   renderEnergy(results);
 }
+function resolutionInfo(resolution) {
+  if (resolution == null || resolution === "") return null;
+  const text = String(resolution);
+  if (["minute", "hour", "day"].includes(text)) {
+    return {category: "summary", tag: `${text} summary`,
+      text: `${text} summary means (min/max, coverage; not raw samples)`};
+  }
+  if (text.includes("reconstruct")) {
+    return {category: "reconstructed", tag: "raw reconstructed",
+      text: "exact raw reconstructed samples (from retained blocks)"};
+  }
+  if (text.includes("raw")) {
+    return {category: "raw", tag: "raw samples", text: "exact raw samples"};
+  }
+  return {category: "other", tag: text, text};
+}
 function seriesGapSeconds(series) {
   if (isDiagnosticGroup(state.group)) {
     const interval = state.diagnosticIntervals.get(series.kind) || 300;
@@ -1618,20 +1634,24 @@ export function renderPlot() {
   element("chart-title").textContent = groupTitle() + (incrementMode ? " · derived increment" : "");
   const diagnosticPower = state.group === "ac" && state.field === "P" &&
     state.samples.some(s => s.capability_status === "unsupported");
-  const resolutions = persistent ? [state.localResolution] :
-    [...new Set((plottedSeries || []).map(series =>
-      state.historyResolutions.get(series.channel)).filter(Boolean))];
-  const summaryResolution = resolutions.find(value =>
-    ["minute", "hour", "day"].includes(value)) || null;
-  const reconstructedResolution = resolutions.find(value =>
-    typeof value === "string" && value.includes("reconstruct")) || null;
-  const resolutionText = summaryResolution ?
-    ` · ${summaryResolution} summary means (min/max, coverage; not raw samples)` :
-    reconstructedResolution ?
-      " · exact raw reconstructed samples (from retained blocks)" :
-      resolutions.some(value => typeof value === "string" && value.includes("raw")) ?
-        " · exact raw samples" :
-        (persistent ? " · Omarchy persistent SQLite/RAM-first summaries" : "");
+  const resolutionEntries = plottedSeries.map(series => {
+    const resolution = persistent ? state.localResolution :
+      state.historyResolutions.get(series.channel);
+    return {series, resolution, info: resolutionInfo(resolution)};
+  });
+  const knownResolutionEntries = resolutionEntries.filter(entry => entry.info);
+  const resolutionKinds = new Set(knownResolutionEntries.map(
+    entry => entry.info.category));
+  const mixedResolution = !persistent && resolutionKinds.size > 1;
+  let resolutionText = "";
+  if (mixedResolution) {
+    resolutionText = " · mixed resolution: " + knownResolutionEntries.map(entry =>
+      `${seriesName(entry.series)} ${entry.info.text}`).join("; ");
+  } else if (knownResolutionEntries.length) {
+    resolutionText = ` · ${knownResolutionEntries[0].info.text}`;
+  } else if (persistent) {
+    resolutionText = " · Omarchy persistent SQLite/RAM-first summaries";
+  }
   element("chart-scale").textContent = `${unit} · ${signed ? "Signed" : "Observed"} · ` +
     layersText() + resolutionText +
     (state.partial ? " · More samples available" : "") +
@@ -1687,6 +1707,21 @@ export function renderPlot() {
       segment.append(seriesIndicator);
       applyMeasurementIndicator(segment, seriesMeta, {
         indicator: seriesIndicator, info: seriesInfo});
+    }
+    const seriesResolutionEntry = resolutionEntries.find(
+      entry => entry.series.channel === s.channel) || null;
+    const seriesResolution = seriesResolutionEntry?.resolution;
+    const seriesResolutionInfo = seriesResolutionEntry?.info || null;
+    if (seriesResolution != null) {
+      segment.dataset.resolution = String(seriesResolution);
+      segment.dataset.resolutionKind = seriesResolutionInfo?.category || "";
+    }
+    if (mixedResolution && seriesResolutionInfo) {
+      const resolutionTag = document.createElement("small");
+      resolutionTag.className = "history-resolution-tag";
+      resolutionTag.textContent = seriesResolutionInfo.tag;
+      resolutionTag.title = seriesResolutionInfo.text;
+      segment.append(document.createTextNode(" "), resolutionTag);
     }
     const unsupported = (state.pages.get(s.channel) || []).some(p =>
       p.capability_status === "unsupported");
@@ -2295,8 +2330,11 @@ function renderLocalSelection(pinned) {
   add("Field", fieldText);
   const details = element("sample-details");
   details.replaceChildren();
+  const ownerRam = pinned.source === "local_acquisition";
   renderDetails(details, {
-    "Recording source": "Persistent Omarchy local acquisition SQLite (read-only) · RAM-first 15 min + compact summaries",
+    "Recording source": ownerRam ?
+      "Omarchy shared local-acquisition RAM ring (read-only) · exact retained owner sample" :
+      "Persistent Omarchy local acquisition SQLite (read-only) · RAM-first 15 min + compact summaries",
     "Measurement origin": info.originLabel,
     "Qualification": info.qualificationText || "None",
     "Formula": info.formula || "—",
@@ -2355,10 +2393,12 @@ export async function select(item, pin = true) {
     renderSummarySelection(pinned);
     return;
   }
-  if (pinned.source === "local_acquisition_history" ||
+  if (pinned.source === "local_acquisition" ||
+      pinned.source === "local_acquisition_history" ||
       pinned.source === "local_acquisition_integration") {
     renderLocalSelection(pinned);
-    if (pinned.source === "local_acquisition_history" &&
+    if ((pinned.source === "local_acquisition" ||
+         pinned.source === "local_acquisition_history") &&
         !pinned.derived_local && pinned.raw_words === undefined) {
       hydrateLocalRawWords(pinned, state.selectionGeneration).catch(() => {});
     }

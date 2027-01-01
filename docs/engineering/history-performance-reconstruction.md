@@ -1,7 +1,11 @@
 # History summary metadata, raw-block reconstruction and performance verification
 
-Status: **implemented, focused-tested, Viewer-only deployed and operationally
-verified** on `feature/history-plot-worker`. The 2027-01-01 audit corrective
+Status: **the compact 60-minute full-resolution History implementation is
+implemented, focused-tested and synthetically benchmarked, not yet deployed or
+operationally verified**. Production remains on the verified Viewer-only
+`06b3c03` deployment below; no owner/controller/gateway/Viewer deployment or
+restart was performed for the compact 60-minute change. The preceding
+2027-01-01 audit corrective
 revision `06b3c03` is deployed to the Workstation Viewer as deployment
 `20270101T112030Z-06b3c03919c6-9d2194ae3ac3-a66de1`, preserving `4e9adfe` as
 the Viewer rollback target; both local acquisition owners (4e9adfe),
@@ -289,6 +293,100 @@ required, using bounded pagination, the Viewer raw-observation cache and
 incremental `after` requests; the prototype shows ~10.8× record-size reduction
 but requires production implementation/benchmark verification on the older
 hosts before enabling.
+
+## Compact 60-minute full-resolution History implementation (2027-01-01)
+
+Status: **implemented, focused-tested and synthetically benchmarked on
+`feature/history-plot-worker`; not deployed and not operationally verified.**
+The implementation adds no Modbus requests, acquisition-frequency change,
+summary/SQLite schema or permanent full-resolution recording, and no
+owner/controller/gateway/inverter/control/config/EMS change. Production
+services (Viewer `06b3c03`, owners `4e9adfe`, controllers and gateways) were
+not restarted or modified by this change.
+
+### Implemented changes
+
+1. **Compact 60-minute raw observation store.** `local_acquisition/compact_raw.py`
+   and `RamHistory` retain raw AC/PV/state observations for 60 minutes by an
+   explicit time bound (`raw_history_seconds=3600`) and safety cycle bound
+   (`max_raw_cycles=3660`), independently of the decoded samples'
+   `history_seconds=900`. Raw 16-bit words are packed as bytes; provenance and
+   extra fields are frozen/shared per cycle; observation metadata, exact
+   timestamps, outcome/freshness/errors, catalogue identity and provenance are
+   reconstructed lazily on API output. Non-special block raw words used by
+   `include_raw` are compacted too. Returned dicts/lists/provenance are fresh
+   independent copies; missing raw words remain explicit `null`, and both
+   time and cycle eviction are enforced without changing summary retention or
+   configuration.
+2. **Complete AC/PCC/PV exact reconstruction.** `reconstruction.py` expands the
+   direct raw-reconstructable set to all recorded AC and PV block fields
+   (phase/total active/reactive/reported apparent/frequency/voltage/current/
+   power/PF fields) plus existing calculated inverter/PCC/PV channels,
+   reusing the existing decoder, mask annotation and `derived()` code with
+   exactly the same timestamps, provenance, capability restrictions,
+   null/missing evidence and withheld-calculation semantics. Direct PCC
+   channels no longer fetch the operating-state timeline; only calculated PCC
+   estimates do. Owner `/v1/history/blocks` reports 60-minute raw retention
+   (`decoded_history_seconds=900` separately) and explicit retention windows.
+3. **Bounded Viewer cache and incremental/concurrent retrieval.** The Viewer
+   raw-observation LRU remains bounded (8 entries, max 4,096 observations per
+   entry, 5,000-row pages, max 40 pages) and now holds a complete 60-minute 1 Hz
+   block. A per-device/block asyncio lock coalesces simultaneous series
+   requests (for example L1/L2/L3/Total) so the full retained window is
+   downloaded once; subsequent requests use proven cache coverage; `after`
+   cursors still transfer only new tail observations and session/reset/cursor
+   gap rules are preserved. No decoded series/derived results are cached.
+4. **History UI retrieval, mixed-resolution labels and owner inspection.**
+   History initial series pages use the bounded 5,000-row limit so a
+   3,600-sample 60-minute series loads in one request (still bounded
+   pagination). `#chart-scale` and per-series legend tags/`data-resolution`
+   attributes identify mixed exact-raw/reconstructed and minute-summary
+   series per series rather than labeling the whole chart globally. Owner
+   RAM samples (`source="local_acquisition"`) inspect as retained shared
+   local-acquisition RAM evidence without querying legacy Viewer
+   `/samples/`/`/cycles/` rows or falsely reporting “no longer retained”;
+   genuine deleted legacy Viewer samples retain their existing explicit 404
+   behavior and narrow raw-word hydration is preserved.
+
+### Focused tests and synthetic benchmark measurements
+
+Focused synthetic regressions added/updated in
+`tests/test_history_reconstruction.py` (compact 60-minute store semantics and
+independent time/cycle bounds, failed/null raw evidence, owner retention
+metadata, 4-series 14,400-sample exact retrieval and coalescing, incremental
+tail, bounded pagination/cache) and
+`tests/test_history_corrective_audit_browser.py` (mixed per-series resolution
+identification and owner RAM sample inspection with zero legacy requests).
+The reproducible synthetic benchmark is
+`tools/benchmarks/bench_history_compact_60.py`; all runs used isolated
+temporary state and loopback/synthetic fixtures under `/tmp/opencode` with no
+production database, service or hardware access.
+
+| Check (synthetic, isolated child processes where RSS is measured) | 15-minute baseline / comparison | Compact 60-minute | Interpretation |
+|---|---|---|---|
+| Owner 3,600 acquisition cycles (same 1 Hz fake transport/clock) | Cycle avg **4.926 ms**, p50 4.421 ms, p95 7.367 ms, max 16.037 ms; CPU 21,123 ms; RSS +52,068 KiB; 1,024 raw cycles | Cycle avg **4.946 ms**, p50 4.435 ms, p95 7.302 ms, max 20.004 ms; CPU 21,130 ms; RSS +56,632 KiB; 3,600 raw cycles | Cycle timing/CPU unchanged within noise; RSS delta only **+4,564 KiB (~4.5 MiB)** for the extra 45 minutes of compact raw retention. |
+| Retained raw-buffer object graph (deep size, shared objects counted once) | Compact 15-min store **1.94 MB** vs materialized legacy full-dict store **4.31 MB** (2.22×) | Compact 60-min store **6.68 MB** vs materialized legacy full-dict store **15.16 MB** (2.27×) | Compact storage avoids full Python dict/list/provenance duplication; decoded ring sample rows (29,341), summary rows (4,270) and state/disk writes are unchanged. |
+| Raw block query latency/transfer (`/v1/history/blocks`) | 15-min full AC+PV: 1,802 obs, **1.60 MB**, 1 page, 25.7 ms first / 12.75 ms median repeat; 60-min request on old 1,024-cycle ring truncated to 2,048 obs | 15-min: 1,802 obs, 1.60 MB, 1 page, 25.7 ms first / 12.75 ms median; 60-min complete: **7,200 obs, 6.40 MB, 2 pages, 87.3 ms total / 27.8 ms median first page**, `retention_truncated=false` | Complete 60-minute raw transfer is bounded and paginated; 15-minute query cost changed slightly only from the wider compact scan. |
+| Viewer 4-series exact 60-minute History (14,400 samples) | 15-min 4-series (3,604 samples) cached response **97.5 ms / 3.83 MB** | 60-min initial **542.4 ms / 15.25 MB**; one owner raw fetch (**3,600 rows / 2.62 MB**), cache 1 entry/3,600 obs (max 4,096); rolling 4-series incremental **14.7 ms / 12.6 KB total**, owner tail **1 row / 1.9 KB** | Avoids repeated full-window downloads: four concurrent series share one owner transfer; live rolling updates are small and fast. |
+| Viewer OffscreenCanvas rendering, 4 series (Chromium, isolated static frontend) | 15-min 3,604 samples: initial sync 11.4 ms/ready 30.9 ms; 20 rolling updates median 5.9 ms/ready 21.2 ms; heap +134.7 KB, DOM growth +4; select 9.8 ms | 60-min 14,400 samples: initial sync **24.1 ms**/ready **77.0 ms**; 20 rolling updates median **11.5 ms**/ready **54.2 ms** (max 23.9/71.5); longtasks 0; heap +**155.7 KB** after updates, DOM growth **0**; 1 worker; select **26.3 ms**; zero legacy requests | Dense OffscreenCanvas worker and bounded DOM/resource accumulation preserved; 60-minute data increases JS heap by ~1.5 MB but does not leak across rolling updates or create DOM growth. |
+| Simultaneous owner acquisition + continuous Viewer query/load (child query process, 300 cycles) | No load: avg **4.810 ms**, p95 6.853 ms, CPU 1,551.8 ms. 15-min rolling load (p50 44.9 ms/query): avg 5.282 ms (+9.8%), CPU 1,707.6 ms; initial 0.79 MB | Compact-60 rolling load (p50 **46.5 ms**/query, p95 48.5 ms, 34 queries, incremental tails): avg **5.612 ms** (+16.7%, +0.80 ms/cycle), p95 9.031 ms, CPU **1,817.1 ms** (+265 ms over no-load); initial 2.41 MB / 3,300 rows + 2.5 MB total including tails; no errors | Load impact is modest relative to the 1 Hz cycle cadence and measured omaMac/Toshi headroom (~750–800 ms cycle duration at 1 Hz); no acquisition failures or summary growth. |
+
+### Deployment recommendation (2027-01-01)
+
+**GO — for a controlled, explicitly operator-approved deployment** of the
+compact 60-minute implementation within the measured omaMac/Toshi performance
+envelope: synthetic 60-minute retention adds ~4.5 MiB owner RSS over the
+15-minute baseline, leaves cycle timing/CPU/summary storage/disk writes
+effectively unchanged, keeps Viewer initial transfer bounded/paginated and
+rolling updates incremental, and needs no additional Modbus or permanent
+recording work. **NO-GO for deployment without explicit operator approval**:
+production remains on Viewer `06b3c03` / owners `4e9adfe`; no owner, controller,
+gateway, Viewer or production service was restarted or modified by this
+change. A future deployment must follow the approved maintenance procedure
+with post-deploy read-only verification of cycle timing/RSS on both owners,
+60-minute exact 4-series History, incremental tails, retention-boundary
+disclosure and unchanged EMS/gateway/control counters; **NO-GO** for permanent
+full-resolution SQLite recording or unbounded raw retention.
 
 The initial feature implementation task made no production deployment,
 service restart, hardware/Modbus command, summary schema change, permanent

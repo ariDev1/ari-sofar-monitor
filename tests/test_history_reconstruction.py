@@ -16,9 +16,9 @@ from ari_sofar.catalogue import load_catalogue
 from ari_sofar.devices import CommunicationInterface, Device, Settings
 from ari_sofar.local_acquisition.api import LocalAcquisitionApi
 from ari_sofar.local_acquisition.client import SnapshotClient, SnapshotClientError
-from ari_sofar.local_acquisition.ram_first import SummaryStore
+from ari_sofar.local_acquisition.ram_first import RamHistory, SummaryStore
 from ari_sofar.reconstruction import (
-    MISSING_AC_FIELDS, reconstruct_series,
+    MISSING_AC_FIELDS, is_reconstructable_channel, reconstruct_series,
 )
 from ari_sofar.storage import Store
 from ari_sofar.web import history_reconstruction, routes, snapshot_views
@@ -616,7 +616,9 @@ def test_shared_snapshot_series_incremental_uses_owner_pagination(
     transport = _configured_transport()
     owner, _ = _owner(tmp_path, transport, clock)
     api, app, device, catalogue = _viewer_service(tmp_path, owner)
-    channel = "inverter_active_power_l1"
+    # battery1_power remains on the ordinary owner history/summary path;
+    # AC/PV channels now reconstruct from retained raw blocks.
+    channel = "battery1_power"
     base = datetime(2027, 1, 1, 12, 0, tzinfo=timezone.utc)
     start = base.isoformat()
     end = (base + timedelta(seconds=1000)).isoformat()
@@ -789,3 +791,426 @@ def test_local_history_reconstructs_single_missing_channel_and_invalid_is_400(
     finally:
         api.stop()
         owner.close()
+
+
+# ---------------------------------------------------------------------------
+# Compact 60-minute raw-block storage and 4-series exact retrieval
+# ---------------------------------------------------------------------------
+
+def _raw_ac_words(index=0, active_w=100):
+    words = [0] * 62
+    words[0:4] = [0xFFFF] * 4
+    words[4] = 5000              # ac_frequency = 50 Hz
+    words[5] = active_w          # inverter_active_power_total = active_w * 10 W
+    words[8] = (-20) & 0xFFFF    # pcc_active_power_total = -200 W
+    words[13] = 2300             # ac_voltage_l1 = 230 V
+    words[14] = 100              # inverter_current_l1 = 1 A
+    words[15] = active_w         # inverter_active_power_l1 = active_w * 10 W
+    words[18] = 200              # pcc_current_l1 = 2 A
+    words[19] = (-30) & 0xFFFF   # pcc_active_power_l1 = -300 W
+    return words
+
+
+def _synthetic_cycle(index, at, *, catalogue_id="sofar_hyd_g3_v06",
+                     catalogue_version="0.6.0"):
+    stamp = at.isoformat()
+    provenance = {
+        "source": "local_acquisition", "device_id": "inverter_home",
+        "owner_id": "synthetic-owner", "acquisition_sequence": index + 1,
+        "catalogue_id": catalogue_id, "catalogue_version": catalogue_version,
+        "write_capability": False,
+    }
+    def block(name, words, outcome="success", fresh=True,
+              error_category=None, error=None):
+        return {
+            "block_name": name, "raw_words": words, "outcome": outcome,
+            "fresh": fresh, "error_category": error_category, "error": error,
+            "request_started_at": stamp, "response_received_at": stamp,
+            "recorded_at": stamp, "observed_sequence": index + 1,
+            "catalogue_id": catalogue_id,
+            "catalogue_version": catalogue_version,
+            "provenance": dict(provenance),
+        }
+    blocks = {
+        "ac": block("ac", _raw_ac_words(index, 100 + (index % 10))),
+        "pv": block("pv", [2300, 100, 100, 2295, 100, 40]),
+        # Non-special blocks retain only packed raw words for include_raw.
+        "battery": [100],
+    }
+    if index % 5 == 0:
+        blocks["state"] = block("state", [2])
+    samples = [{
+        "name": "battery1_power", "value": 100.0, "unit": "W",
+        "quality": "fresh_success", "outcome": "success", "fresh": True,
+        "error_category": None, "error": None,
+        "semantic_status": "provisional", "sign_status": "unvalidated_preserved",
+        "catalogue_id": catalogue_id, "catalogue_version": catalogue_version,
+        "decoder_version": "synthetic-decoder/1",
+        "source": "local_acquisition", "block_name": "battery",
+        "observed_sequence": index + 1, "request_started_at": stamp,
+        "response_received_at": stamp, "recorded_at": stamp,
+    }]
+    return blocks, samples
+
+
+def test_compact_raw_store_retains_60_minutes_with_exact_semantics():
+    ring = RamHistory()
+    assert ring.history_seconds == 900.0
+    assert ring.raw_history_seconds == 3600.0
+    assert ring.max_raw_cycles == 3660
+    base = datetime(2027, 1, 1, 0, 0, tzinfo=timezone.utc)
+    for index in range(3600):
+        at = base + timedelta(seconds=index)
+        blocks, samples = _synthetic_cycle(index, at)
+        ring.add_snapshot({"sequence": index + 1, "device_id": "inverter_home"},
+                          samples, at, blocks)
+    end = base + timedelta(seconds=3599)
+    raw = ring.query_raw_blocks(blocks=["ac"], start=base, end=end, limit=5000,
+                                after=None)
+    assert raw["available_observations"] == 3600
+    assert raw["has_more"] is False
+    assert len(raw["observations"]) == 3600
+    assert raw["oldest_available_at"] == base.isoformat()
+    assert raw["newest_available_at"] == end.isoformat()
+    observations = raw["observations"]
+    ids = [item["raw_block_id"] for item in observations]
+    assert ids == sorted(ids) and len(set(ids)) == 3600
+    first = observations[0]
+    assert first["block_name"] == "ac"
+    assert first["outcome"] == "success" and first["fresh"] is True
+    assert first["recorded_at"] == base.isoformat()
+    assert first["observed_sequence"] == 1
+    assert first["catalogue_id"] == "sofar_hyd_g3_v06"
+    assert first["catalogue_version"] == "0.6.0"
+    assert first["raw_words"] == _raw_ac_words(0, 100)
+    assert first["provenance"]["acquisition_sequence"] == 1
+    assert first["provenance"]["write_capability"] is False
+    assert "raw_words" in first and "provenance" in first
+    # Returned observations/provenance are independent of the compact store.
+    first["raw_words"][13] = 1
+    first["provenance"]["device_id"] = "mutated"
+    again = ring.query_raw_blocks(blocks=["ac"], start=base, end=end, limit=1,
+                                  after=None)
+    assert again["observations"][0]["raw_words"][13] == 2300
+    assert again["observations"][0]["provenance"]["device_id"] == "inverter_home"
+    # State observations retain their own timestamps (720 = 3600 / 5).
+    state = ring.query_raw_blocks(blocks=["state"], start=base, end=end,
+                                  limit=5000, after=None)
+    assert state["available_observations"] == 720
+    assert all(item["raw_words"] == [2] for item in state["observations"])
+    # Decoded ring still follows its 15-minute retention while include_raw
+    # resolves packed non-special raw words exactly.
+    decoded = ring.query(start=base, end=end, channels=["battery1_power"],
+                         limit=5000, after=None, include_raw=True)
+    assert 900 <= len(decoded["samples"]) <= 901
+    assert decoded["samples"][0]["recorded_at"] >= (
+        base + timedelta(seconds=2699)).isoformat()
+    assert decoded["samples"][-1]["raw_words"] == [100]
+    # Four active-power series over 60 minutes: 14,400 exact samples.
+    total_samples = 0
+    for channel, expected in (
+            ("inverter_active_power_total", 1000.0 + (3599 % 10) * 10.0),
+            ("inverter_active_power_l1", 1000.0 + (3599 % 10) * 10.0),
+            ("inverter_active_power_l2", 0.0),
+            ("inverter_active_power_l3", 0.0)):
+        samples, meta = reconstruct_series(
+            channel, observations, device_id="inverter_home",
+            catalogue_id="sofar_hyd_g3_v06", catalogue_version="0.6.0")
+        assert len(samples) == 3600
+        assert meta["observations"] == 3600
+        assert samples[0]["recorded_at"] == base.isoformat()
+        assert samples[-1]["recorded_at"] == end.isoformat()
+        assert samples[-1]["value"] == pytest.approx(expected)
+        assert all(sample["resolution"] == "exact_raw_reconstructed"
+                   for sample in samples)
+        total_samples += len(samples)
+    assert total_samples == 14400
+    # Calculated PCC channel also reconstructs the full 60-minute window from
+    # compact AC observations and the retained state timeline.
+    pcc_samples, pcc_meta = reconstruct_series(
+        "pcc_apparent_power_l1", observations, device_id="inverter_home",
+        catalogue_id="sofar_hyd_g3_v06", catalogue_version="0.6.0",
+        state_observations=state["observations"])
+    assert len(pcc_samples) == 3600
+    assert pcc_meta["withheld_samples"] == 0
+    assert pcc_samples[-1]["value"] == pytest.approx(230.0 * 2.0)
+    assert pcc_samples[-1]["estimated"] is True
+    # Retention is bounded by time: oldest cycles age out while the inclusive
+    # 3600 s span retains 3601 1 Hz cycles (+1 s makes 3602 before eviction).
+    for index in (3600, 3601, 3602):
+        at = base + timedelta(seconds=index)
+        blocks, samples = _synthetic_cycle(index, at)
+        ring.add_snapshot({"sequence": index + 1, "device_id": "inverter_home"},
+                          samples, at, blocks)
+    retained = ring.query_raw_blocks(
+        blocks=["ac"], start=base, end=base + timedelta(seconds=3602),
+        limit=5000, after=None)
+    assert retained["available_observations"] == 3601
+    assert retained["oldest_available_at"] == (
+        base + timedelta(seconds=2)).isoformat()
+    assert retained["newest_available_at"] == (
+        base + timedelta(seconds=3602)).isoformat()
+    # Independent cycle-count bound and explicit missing/failed raw evidence.
+    capped = RamHistory(history_seconds=30.0, raw_history_seconds=10000.0,
+                        max_raw_cycles=3)
+    for index in range(5):
+        at = base + timedelta(seconds=index)
+        blocks, samples = _synthetic_cycle(index, at)
+        capped.add_snapshot({"sequence": index + 1,
+                             "device_id": "inverter_home"},
+                            samples, at, blocks)
+    capped_raw = capped.query_raw_blocks(
+        blocks=["ac"], start=base, end=base + timedelta(seconds=4),
+        limit=10, after=None)
+    assert capped_raw["available_observations"] == 3
+    assert capped_raw["oldest_available_at"] == (
+        base + timedelta(seconds=2)).isoformat()
+    capped_decoded = capped.query(
+        start=base, end=base + timedelta(seconds=4), channels=["battery1_power"],
+        limit=10, after=None, include_raw=False)
+    assert len(capped_decoded["samples"]) == 5
+    failed_ring = RamHistory()
+    failed_at = base + timedelta(seconds=10)
+    failed_record = {
+        "block_name": "ac", "raw_words": None, "outcome": "communication_error",
+        "fresh": False, "error_category": "transport_timeout",
+        "error": "synthetic timeout",
+        "request_started_at": failed_at.isoformat(),
+        "response_received_at": failed_at.isoformat(),
+        "recorded_at": failed_at.isoformat(), "observed_sequence": 99,
+        "catalogue_id": "sofar_hyd_g3_v06", "catalogue_version": "0.6.0",
+        "provenance": {"source": "local_acquisition", "attempt": 2},
+    }
+    failed_ring.add_snapshot({"sequence": 99, "device_id": "inverter_home"},
+                             [], failed_at, {"ac": failed_record})
+    failed = failed_ring.query_raw_blocks(
+        blocks=["ac"], start=failed_at, end=failed_at, limit=10, after=None)
+    item = failed["observations"][0]
+    assert item["raw_words"] is None
+    assert item["outcome"] == "communication_error"
+    assert item["fresh"] is False
+    assert item["error_category"] == "transport_timeout"
+    assert item["error"] == "synthetic timeout"
+    assert item["provenance"] == {"source": "local_acquisition", "attempt": 2}
+    assert item["raw_block_id"] == 1
+
+
+def test_owner_raw_history_reports_compact_60_minute_retention(tmp_path):
+    clock = FakeClock()
+    transport = _configured_transport()
+    owner, _ = _owner(tmp_path, transport, clock)
+    api = LocalAcquisitionApi(replace(owner.config.api, port=0), owner).start()
+    try:
+        _run_cycles(owner, clock, transport, cycles=3)
+        start = clock.base.isoformat()
+        end = (clock.base + timedelta(seconds=5)).isoformat()
+        result = owner.raw_history(start=start, end=end, blocks=["ac"],
+                                   limit=10)
+        assert result["raw_history_seconds"] == 3600.0
+        assert result["retention"]["history_seconds"] == 3600.0
+        assert result["retention"]["decoded_history_seconds"] == 900.0
+        assert result["retention"]["maximum_raw_cycles"] == 3660
+        assert result["window"]["retention_truncated"] is False
+        status = owner.runtime.status()
+        assert status["ram_history"]["history_seconds"] == 900.0
+    finally:
+        api.stop()
+        owner.close()
+
+
+def test_viewer_history_series_reconstructs_60_minutes_14400_samples(
+        tmp_path, monkeypatch):
+    clock = FakeClock()
+    transport = _configured_transport()
+    owner, _ = _owner(tmp_path, transport, clock)
+    api, app, device, catalogue = _viewer_service(tmp_path, owner)
+    base = datetime(2027, 1, 1, 0, 0, tzinfo=timezone.utc)
+    try:
+        for index in range(3600):
+            at = base + timedelta(seconds=index)
+            blocks, _samples = _synthetic_cycle(
+                index, at, catalogue_id=catalogue.id,
+                catalogue_version=catalogue.version)
+            owner.runtime.ring.add_snapshot(
+                {"sequence": index + 1, "device_id": "inverter_home"},
+                [], at, blocks)
+        end = base + timedelta(seconds=3599)
+        original_fetch = routes._fetch_local_raw_history
+        fetch_calls = []
+
+        async def counted_fetch(device_arg, **kwargs):
+            page = await original_fetch(device_arg, **kwargs)
+            fetch_calls.append({
+                "blocks": list(kwargs.get("blocks") or []),
+                "after": kwargs.get("after"),
+                "limit": kwargs.get("limit"),
+                "count": page.get("count"),
+                "observations": len(page.get("observations") or []),
+            })
+            return page
+
+        monkeypatch.setattr(routes, "_fetch_local_raw_history", counted_fetch)
+        channels = [
+            "inverter_active_power_l1", "inverter_active_power_l2",
+            "inverter_active_power_l3", "inverter_active_power_total",
+        ]
+
+        async def check():
+            async with TestClient(TestServer(app)) as client:
+                url = "/api/v1/devices/inverter_home/history/series"
+                params = {"start": base.isoformat(), "end": end.isoformat(),
+                          "limit": 5000}
+                responses = await asyncio.gather(*[
+                    client.get(url, params={"channel": channel, **params})
+                    for channel in channels
+                ])
+                total = 0
+                payloads = {}
+                for channel, response in zip(channels, responses):
+                    assert response.status == 200
+                    payload = await response.json()
+                    assert payload["resolution"] == "exact_raw_reconstructed"
+                    assert payload["history_source"] == \
+                        "omarchy_raw_reconstruction"
+                    assert payload["exact_samples"] is True
+                    assert payload["window"]["retention_truncated"] is False
+                    assert payload["retention"]["raw_history_seconds"] == 3600
+                    samples = payload["samples"]
+                    assert len(samples) == 3600
+                    assert samples[0]["recorded_at"] == base.isoformat()
+                    assert samples[-1]["recorded_at"] == end.isoformat()
+                    assert samples[0]["raw_block_id"] > 0
+                    total += len(samples)
+                    payloads[channel] = payload
+                assert total == 14400
+                # Four concurrent series share one full retained AC raw page
+                # (no repeated full-window owner downloads).
+                assert len(fetch_calls) == 1
+                assert fetch_calls[0]["blocks"] == ["ac"]
+                assert fetch_calls[0]["after"] is None
+                assert fetch_calls[0]["observations"] == 3600
+                stats = history_reconstruction.raw_observation_cache().stats()
+                assert stats["max_observations"] == 4096
+                assert stats["observations"] == [3600]
+                # A subsequent full-window request is served entirely from
+                # the bounded raw-observation cache.
+                cached = await (await client.get(url, params={
+                    "channel": "pcc_active_power_total", **params})).json()
+                assert len(cached["samples"]) == 3600
+                assert len(fetch_calls) == 1
+                # One new cycle arrives: the incremental cursor transfers only
+                # the new raw observation and returns the new exact sample.
+                extra_at = base + timedelta(seconds=3600)
+                extra_blocks, _extra_samples = _synthetic_cycle(
+                    3600, extra_at, catalogue_id=catalogue.id,
+                    catalogue_version=catalogue.version)
+                owner.runtime.ring.add_snapshot(
+                    {"sequence": 3601, "device_id": "inverter_home"},
+                    [], extra_at, extra_blocks)
+                cursor = payloads["inverter_active_power_l1"]["newest_id"]
+                incremental = await (await client.get(url, params={
+                    "channel": "inverter_active_power_l1",
+                    "start": base.isoformat(), "end": extra_at.isoformat(),
+                    "limit": 5000, "after": cursor})).json()
+                assert len(incremental["samples"]) == 1
+                assert incremental["samples"][0]["recorded_at"] == \
+                    extra_at.isoformat()
+                assert incremental["samples"][0]["measurement_id"] > cursor
+                assert len(fetch_calls) == 2
+                assert fetch_calls[1]["after"] == cursor
+                assert fetch_calls[1]["observations"] == 1
+
+        asyncio.run(check())
+    finally:
+        api.stop()
+        owner.close()
+
+
+def test_raw_cache_pagination_bound_and_60_minute_coalescing(monkeypatch):
+    base = datetime(2027, 1, 1, 0, 0, tzinfo=timezone.utc)
+    end = base + timedelta(seconds=3599)
+    observations = [{
+        "raw_block_id": index + 1,
+        "sequence": index + 1,
+        "block_name": "ac",
+        "recorded_at": (base + timedelta(seconds=index)).isoformat(),
+        "response_received_at": (base + timedelta(seconds=index)).isoformat(),
+        "request_started_at": (base + timedelta(seconds=index)).isoformat(),
+        "outcome": "success", "fresh": True,
+        "raw_words": _raw_ac_words(index, 100),
+        "catalogue_id": "synthetic", "catalogue_version": "1",
+        "provenance": {"device_id": "fixture", "acquisition_sequence": index + 1},
+    } for index in range(3600)]
+    device = SimpleNamespace(
+        id="fixture", transport="shared_snapshot", address="127.0.0.1",
+        port=18082, token_file="/tmp/unused-token", firmware="V120005",
+        protocol_version="01.36")
+    interface = SimpleNamespace(
+        id="local_snapshot", address="127.0.0.1", port=18082,
+        token_file="/tmp/unused-token")
+    calls = []
+
+    async def fetch_page(_device, _interface, *, start, end, blocks,
+                         limit, after):
+        start_dt = datetime.fromisoformat(start)
+        end_dt = datetime.fromisoformat(end)
+        calls.append({"limit": limit, "after": after})
+        rows = [
+            dict(row) for row in observations
+            if start_dt <= datetime.fromisoformat(row["recorded_at"]) <= end_dt
+            and (after is None or row["raw_block_id"] > after)
+        ]
+        page = rows[:limit]
+        has_more = len(rows) > len(page)
+        return {
+            "contract": "ari_sofar_local_acquisition_raw_history_v1",
+            "device_id": "fixture", "read_only": True,
+            "physical_write_capability": False,
+            "history_session": "session-60",
+            "catalogue_id": "synthetic", "catalogue_version": "1",
+            "raw_history_seconds": 3600.0,
+            "observations": page,
+            "has_more": has_more,
+            "next_after": page[-1]["raw_block_id"] if has_more and page else None,
+            "retention": {
+                "oldest_available_at": observations[0]["recorded_at"],
+                "newest_available_at": observations[-1]["recorded_at"],
+            },
+            "window": {
+                "oldest_available_at": observations[0]["recorded_at"],
+                "newest_available_at": observations[-1]["recorded_at"],
+                "retention_truncated": False,
+            },
+        }
+
+    async def check():
+        results = await asyncio.gather(*[
+            history_reconstruction.reconstruct_channel_series(
+                device, interface, channel, base, end, fetch_page=fetch_page)
+            for channel in (
+                "inverter_active_power_l1", "inverter_active_power_l2",
+                "inverter_active_power_l3", "inverter_active_power_total")
+        ])
+        assert sum(len(samples) for samples, _meta in results) == 14400
+        assert all(len(samples) == 3600 for samples, _meta in results)
+        assert len(calls) == 1
+        assert calls[0] == {"limit": 5000, "after": None}
+        stats = history_reconstruction.raw_observation_cache().stats()
+        assert stats["observations"] == [3600]
+        assert all(count <= stats["max_observations"]
+                   for count in stats["observations"])
+        # Bounded pagination still works when the page limit is lower.
+        history_reconstruction.reset_raw_observation_cache()
+        calls.clear()
+        monkeypatch.setattr(history_reconstruction,
+                            "RAW_FETCH_PAGE_LIMIT", 500)
+        loaded, metadata = await history_reconstruction.load_raw_block_observations(
+            device, interface, "ac", base, end, fetch_page=fetch_page)
+        assert len(loaded) == 3600
+        assert metadata["cache_complete_window"] is True
+        assert metadata["history_session"] == "session-60"
+        assert len(calls) == 8
+        assert calls[0] == {"limit": 500, "after": None}
+        assert all(call["limit"] == 500 for call in calls)
+
+    asyncio.run(check())

@@ -45,6 +45,10 @@ from ..energy_accounting import (
     SOURCE_CONVENTIONS, directional_metadata, segment_directional_energy_wh,
     source_convention,
 )
+from .compact_raw import (
+    CompactRawCycle, CompactRawObservation, compact_observation,
+    pack_raw_words, unpack_raw_words,
+)
 from .recorder import (
     ALL_CHANNELS, BLOCK_FIELDS, DEFAULT_HISTORY_LIMIT, DERIVED_COUNTER_NAMES,
     DERIVED_ENERGY_COUNTERS, DIRECTIONAL_ENERGY_COUNTER_SPECS,
@@ -56,6 +60,7 @@ from .recorder import (
 
 SUMMARY_CONTRACT = "ari_sofar_compact_summaries_v1"
 DEFAULT_HISTORY_SECONDS = 900.0
+DEFAULT_RAW_HISTORY_SECONDS = 3600.0
 DEFAULT_MINUTE_RETENTION_DAYS = 7
 DEFAULT_HOUR_RETENTION_DAYS = 730
 DEFAULT_DAY_RETENTION_DAYS = 3650
@@ -116,7 +121,7 @@ _NOTABLE_RAW_BLOCKS = frozenset({
     "bms_system_mask", "remote_control_mask", "remote3_mask",
 })
 
-_MAX_RING_RAW_CYCLES = 1024  # covers a 15-minute 1 Hz ring including raw provenance
+_MAX_RING_RAW_CYCLES = 3660  # safety cap for 60-minute 1 Hz raw retention (+1 min margin)
 _ESSENTIAL_BLOCK_NAMES = frozenset({
     "ac", "pv", "battery", "load_mask", "load_total", "load_l1", "load_l2",
     "load_l3",
@@ -280,20 +285,38 @@ def _validate_raw_history_args(*, start: Any = None, end: Any = None,
 
 
 class RamHistory:
-    """Bounded 15-minute decoded history plus latest raw block provenance."""
+    """Bounded decoded history plus compact 60-minute raw block provenance."""
 
     def __init__(self, *, history_seconds: float = DEFAULT_HISTORY_SECONDS,
+                 raw_history_seconds: float = DEFAULT_RAW_HISTORY_SECONDS,
+                 max_raw_cycles: int = _MAX_RING_RAW_CYCLES,
                  max_samples: int = 250_000):
         self.history_seconds = float(history_seconds)
+        self.raw_history_seconds = float(raw_history_seconds)
+        self.max_raw_cycles = max(1, int(max_raw_cycles))
         self.max_samples = int(max_samples)
         self._lock = threading.RLock()
         self._cycles: deque[dict[str, Any]] = deque()
-        self._raw_blocks: dict[int, dict[str, Any]] = {}
+        # sequence -> CompactRawCycle(records, generated_at_epoch)
+        self._raw_blocks: dict[int, CompactRawCycle] = {}
         self._raw_order: deque[int] = deque()
         self._next_measurement_id = 1
         self._next_raw_block_id = 1
         self._sample_count = 0
         self._block_count = 0
+
+    def _evict_raw_cycles(self, cutoff_epoch: float) -> None:
+        while self._raw_order:
+            over_count = len(self._raw_order) > self.max_raw_cycles
+            old = self._raw_order[0]
+            cycle = self._raw_blocks.get(old)
+            too_old = cycle is not None and cycle.generated_at < cutoff_epoch
+            if not (over_count or too_old):
+                break
+            self._raw_order.popleft()
+            evicted = self._raw_blocks.pop(old, None)
+            if evicted is not None:
+                self._block_count -= len(evicted.records)
 
     def add_snapshot(self, snapshot: Mapping[str, Any],
                      samples: list[dict[str, Any]],
@@ -329,28 +352,33 @@ class RamHistory:
             self._block_count += len(blocks_raw)
             if blocks_raw:
                 raw_records: dict[str, Any] = {}
+                provenance_pool: dict[Any, Any] = {}
+                string_pool: dict[str, str] = {}
                 for name, value in blocks_raw.items():
                     if isinstance(value, Mapping):
-                        record = dict(value)
-                        record.setdefault("block_name", name)
-                        raw_words = record.get("raw_words")
-                        record["raw_words"] = (
-                            raw_words if isinstance(raw_words, list) else None)
-                        record["raw_block_id"] = self._next_raw_block_id
+                        raw_id = self._next_raw_block_id
                         self._next_raw_block_id += 1
-                        raw_records[name] = record
+                        recorded_raw = (
+                            value.get("recorded_at") or
+                            value.get("response_received_at") or
+                            value.get("request_started_at"))
+                        recorded_at = _maybe_ts(recorded_raw)
+                        time_iso = _iso(recorded_at) if recorded_at else None
+                        raw_records[name] = compact_observation(
+                            name, value, raw_block_id=raw_id,
+                            time_iso=time_iso,
+                            provenance_pool=provenance_pool,
+                            string_pool=string_pool)
                     else:
-                        # Non-AC/PV/state blocks retain the compact legacy list
-                        # representation used by include_raw provenance.
-                        raw_records[name] = (
-                            list(value) if isinstance(value, list) else None)
-                self._raw_blocks[sequence] = raw_records
+                        # Non-AC/PV/state blocks retain only packed raw words
+                        # for include_raw provenance.
+                        raw_records[name] = pack_raw_words(
+                            value if isinstance(value, list) else None)
+                self._raw_blocks[sequence] = CompactRawCycle(
+                    raw_records, _utc(generated).timestamp())
                 self._raw_order.append(sequence)
-                while len(self._raw_order) > _MAX_RING_RAW_CYCLES:
-                    old = self._raw_order.popleft()
-                    evicted = self._raw_blocks.pop(old, None)
-                    if evicted is not None:
-                        self._block_count -= len(evicted)
+            self._evict_raw_cycles(
+                _utc(generated).timestamp() - self.raw_history_seconds)
             cutoff = generated - timedelta(seconds=self.history_seconds)
             while self._cycles and (self._cycles[0]["at"] < cutoff or
                                     self._sample_count > self.max_samples):
@@ -384,11 +412,15 @@ class RamHistory:
                         continue
                 item = dict(sample)
                 if include_raw:
-                    block = self._raw_blocks.get(item.get("sequence"), {}).get(
-                        item.get("block_name"))
-                    if isinstance(block, Mapping):
-                        block = block.get("raw_words")
-                    item["raw_words"] = block
+                    cycle = self._raw_blocks.get(item.get("sequence"))
+                    record = (cycle.records.get(item.get("block_name"))
+                              if cycle is not None else None)
+                    if isinstance(record, CompactRawObservation):
+                        item["raw_words"] = unpack_raw_words(record.raw_words)
+                    elif isinstance(record, (bytes, tuple, list)):
+                        item["raw_words"] = unpack_raw_words(record)
+                    else:
+                        item["raw_words"] = None
                 else:
                     item.pop("raw_words", None)
                 rows.append((recorded, measurement_id, item))
@@ -412,43 +444,44 @@ class RamHistory:
         sample ring is essential when raw retention and decoded retention
         differ.  Every observation keeps its block timestamp, outcome,
         catalogue/provenance metadata and original raw words or explicit
-        missingness.  Locking is limited to collecting references; copying and
-        serialization happen outside the ring/acquisition locks.
+        missingness.  Locking is limited to collecting references; materialising
+        page dicts and serialization happen outside the ring/acquisition locks.
         """
         block_set = set(blocks)
+        start_iso = _iso(start)
+        end_iso = _iso(end)
         with self._lock:
-            selected: list[tuple[datetime, int, Mapping[str, Any]]] = []
-            oldest_at: datetime | None = None
-            newest_at: datetime | None = None
+            selected: list[tuple[str, int, CompactRawObservation]] = []
+            oldest_iso: str | None = None
+            newest_iso: str | None = None
             total = 0
             for sequence in self._raw_order:
-                records = self._raw_blocks.get(sequence, {})
-                for name, record in records.items():
-                    if name not in block_set or not isinstance(record, Mapping):
+                cycle = self._raw_blocks.get(sequence)
+                if cycle is None:
+                    continue
+                for name, record in cycle.records.items():
+                    if name not in block_set or not isinstance(
+                            record, CompactRawObservation):
                         continue
                     total += 1
-                    recorded_raw = record.get("recorded_at") or record.get(
-                        "response_received_at") or record.get("request_started_at")
-                    recorded = _maybe_ts(recorded_raw)
-                    if recorded is None:
-                        recorded = start
-                    if oldest_at is None or recorded < oldest_at:
-                        oldest_at = recorded
-                    if newest_at is None or recorded > newest_at:
-                        newest_at = recorded
-                    raw_id = record.get("raw_block_id")
+                    recorded = record.recorded_time_key() or start_iso
+                    if oldest_iso is None or recorded < oldest_iso:
+                        oldest_iso = recorded
+                    if newest_iso is None or recorded > newest_iso:
+                        newest_iso = recorded
+                    raw_id = record.raw_block_id
                     if not isinstance(raw_id, int) or isinstance(raw_id, bool):
                         raw_id = 0
                     if after is not None and raw_id <= after:
                         continue
-                    if recorded < start or recorded > end:
+                    if recorded < start_iso or recorded > end_iso:
                         continue
                     selected.append((recorded, raw_id, record))
             selected.sort(key=lambda item: (item[0], item[1]))
             page_items = selected[:limit + 1]
             has_more = len(page_items) > limit
             page_items = page_items[:limit]
-            observations = [dict(record) for _recorded, _raw_id, record in page_items]
+        observations = [record.as_dict() for _recorded, _raw_id, record in page_items]
         return {
             "observations": observations,
             "has_more": has_more,
@@ -456,10 +489,10 @@ class RamHistory:
             "newest_id": observations[-1]["raw_block_id"] if observations else None,
             "next_after": (observations[-1]["raw_block_id"]
                            if has_more and observations else None),
-            "oldest_available_at": _iso(oldest_at) if oldest_at else None,
-            "newest_available_at": _iso(newest_at) if newest_at else None,
+            "oldest_available_at": oldest_iso,
+            "newest_available_at": newest_iso,
             "available_observations": total,
-            "maximum_raw_cycles": _MAX_RING_RAW_CYCLES,
+            "maximum_raw_cycles": self.max_raw_cycles,
         }
 
     def status(self, now: datetime | None = None) -> dict[str, Any]:
@@ -4664,9 +4697,10 @@ class RamFirstRuntime:
             "history_session": self.history_session_id,
             "resolution": "exact_raw_block_observation",
             "exact_samples": True,
-            "raw_history_seconds": ring.history_seconds,
+            "raw_history_seconds": ring.raw_history_seconds,
             "retention": {
-                "history_seconds": ring.history_seconds,
+                "history_seconds": ring.raw_history_seconds,
+                "decoded_history_seconds": ring.history_seconds,
                 "maximum_raw_cycles": result.get("maximum_raw_cycles"),
                 "oldest_available_at": result.get("oldest_available_at"),
                 "newest_available_at": result.get("newest_available_at"),

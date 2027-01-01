@@ -402,3 +402,215 @@ def test_history_browser_preserves_session_through_failure_and_resets_cursor(
             assert not errors, errors
         finally:
             browser.close()
+
+
+def test_history_mixed_resolution_is_identified_per_series():
+    playwright = pytest.importorskip("playwright.sync_api")
+    with playwright.sync_playwright() as tool:
+        browser = tool.chromium.launch(executable_path=os.getenv("CHROMIUM_PATH"))
+        page = browser.new_page(viewport={"width": 1400, "height": 900})
+        errors = []
+        legacy_requests = []
+        page.on("pageerror", lambda error: errors.append(str(error)))
+        page.on("request", lambda request: legacy_requests.append(request.url)
+                if "/samples/" in request.url or "/cycles/" in request.url else None)
+        page.route("**/*", _serve_frontend)
+        try:
+            page.goto("http://localhost/")
+            result = page.evaluate("""async () => {
+              const history = await import('/static/js/history.js');
+              history.setupHistory();
+              const {state} = history;
+              const epoch = Date.UTC(2027, 0, 1);
+              document.getElementById('history-window').value = '3600';
+              state.deviceId = 'fixture'; state.group = 'ac';
+              state.location = 'inverter'; state.field = 'P';
+              state.series = [
+                {phase: 'l1', channel: 'inverter_active_power_l1', unit: 'W'},
+                {phase: 'total', channel: 'inverter_active_power_total', unit: 'W'},
+              ];
+              state.visible = new Set(['l1', 'total']);
+              state.paused = false; state.follow = false; state.pinned = false;
+              state.end = new Date(epoch + 3600 * 1000).toISOString();
+              state.pollInterval = 1;
+              state.layerSamples = true; state.layerTrace = true;
+              state.layerTrend = false;
+              state.failures = new Map(); state.historyErrors = new Map();
+              state.historyUnavailable = new Map();
+              state.historyResolutions = new Map([
+                ['inverter_active_power_l1', 'exact_raw_reconstructed'],
+                ['inverter_active_power_total', 'minute'],
+              ]);
+              state.historySessions = new Map([
+                ['inverter_active_power_l1', 'owner-session-1'],
+                ['inverter_active_power_total', 'owner-session-1'],
+              ]);
+              state.historySources = new Map([
+                ['inverter_active_power_l1', 'omarchy_raw_reconstruction'],
+                ['inverter_active_power_total', 'summaries'],
+              ]);
+              state.reconstructionNotes = new Map();
+              state.selected = null; state.selectedEvidence = null;
+              const raw = Array.from({length: 3}, (_, index) => {
+                const at = new Date(epoch + (index + 1) * 1000).toISOString();
+                return {
+                  device_id: 'fixture', measurement_id: 10 + index,
+                  sequence: 10 + index, block_id: 10 + index,
+                  raw_block_id: 10 + index, cycle_id: 10 + index,
+                  name: 'inverter_active_power_l1',
+                  series_id: 'inverter_active_power_l1', phase: 'l1',
+                  unit: 'W', value: 100 + index,
+                  quality: 'fresh_success', outcome: 'success', fresh: true,
+                  error_category: null, error: null,
+                  capability_status: 'supported',
+                  response_received_at: at, recorded_at: at,
+                  source: 'omarchy_raw_reconstruction',
+                  resolution: 'exact_raw_reconstructed',
+                  aggregation: 'raw_sample',
+                  catalogue_id: 'synthetic', catalogue_version: '1',
+                  decoder_version: 'fixture-decoder/1', block_name: 'ac',
+                  raw_address: 0x48F, raw_words: [100 + index],
+                  semantic_status: 'provisional',
+                  sign_status: 'unvalidated_preserved',
+                };
+              });
+              const summary = Array.from({length: 3}, (_, index) => {
+                const at = new Date(epoch + (index + 60) * 1000).toISOString();
+                return {
+                  device_id: 'fixture', measurement_id: 100 + index,
+                  sequence: index, block_id: 0,
+                  name: 'inverter_active_power_total',
+                  series_id: 'inverter_active_power_total', phase: 'total',
+                  unit: 'W', value: 300 + index,
+                  quality: 'summary_complete', outcome: 'success', fresh: true,
+                  error_category: null, error: null,
+                  response_received_at: at, recorded_at: at,
+                  source: 'omarchy_summary', resolution: 'minute',
+                  aggregation: 'mean', sample_count: 60,
+                  catalogue_id: 'synthetic', catalogue_version: '1',
+                  decoder_version: 'summary/2',
+                  semantic_status: 'summary', sign_status: 'summary',
+                };
+              });
+              state.pages = new Map([
+                ['inverter_active_power_l1', raw],
+                ['inverter_active_power_total', summary],
+              ]);
+              state.samples = [...raw, ...summary];
+              state.generation += 1;
+              history.renderPlot();
+              const scale = document.getElementById('chart-scale').innerText;
+              const l1 = document.querySelector(
+                '#history-legend span[data-series="l1"]');
+              const total = document.querySelector(
+                '#history-legend span[data-series="total"]');
+              const legend = {
+                l1Resolution: l1?.dataset.resolution || null,
+                l1Kind: l1?.dataset.resolutionKind || null,
+                l1Text: l1?.innerText || '',
+                totalResolution: total?.dataset.resolution || null,
+                totalKind: total?.dataset.resolutionKind || null,
+                totalText: total?.innerText || '',
+              };
+              await history.select(raw[0], true);
+              const rawSummary = document.getElementById('sample-summary').innerText;
+              await history.select(summary[0], true);
+              const summarySummary = document.getElementById('sample-summary').innerText;
+              const details = document.getElementById('sample-details').textContent;
+              return {scale, legend, rawSummary, summarySummary, details};
+            }""")
+            scale = result["scale"]
+            assert "mixed resolution" in scale
+            assert "L1 exact raw reconstructed samples" in scale
+            assert "Total minute summary means" in scale
+            assert "not raw samples" in scale
+            assert result["legend"]["l1Resolution"] == "exact_raw_reconstructed"
+            assert result["legend"]["l1Kind"] == "reconstructed"
+            assert "raw reconstructed" in result["legend"]["l1Text"]
+            assert result["legend"]["totalResolution"] == "minute"
+            assert result["legend"]["totalKind"] == "summary"
+            assert "minute summary" in result["legend"]["totalText"]
+            assert "Exact raw reconstruction on Viewer" in result["rawSummary"]
+            assert "Resolution: minute" in result["summarySummary"]
+            assert "not a raw sample" in result["summarySummary"]
+            assert "mean" in result["details"].lower()
+            assert legacy_requests == []
+            assert not errors, errors
+        finally:
+            browser.close()
+
+
+def test_history_owner_ram_sample_inspection_avoids_legacy_lookup():
+    playwright = pytest.importorskip("playwright.sync_api")
+    with playwright.sync_playwright() as tool:
+        browser = tool.chromium.launch(executable_path=os.getenv("CHROMIUM_PATH"))
+        page = browser.new_page(viewport={"width": 1400, "height": 900})
+        errors = []
+        legacy_requests = []
+        page.on("pageerror", lambda error: errors.append(str(error)))
+        page.on("console", lambda message: errors.append(message.text)
+                if message.type == "error" else None)
+        page.on("request", lambda request: legacy_requests.append(request.url)
+                if "/samples/" in request.url or "/cycles/" in request.url else None)
+        page.route("**/*", _serve_frontend)
+        try:
+            page.goto("http://localhost/")
+            result = page.evaluate("""async () => {
+              const history = await import('/static/js/history.js');
+              history.setupHistory();
+              const {state} = history;
+              const epoch = Date.UTC(2026, 11, 31, 23, 59, 0);
+              document.getElementById('history-window').value = '3600';
+              state.deviceId = 'fixture'; state.group = 'battery';
+              state.location = 'inverter'; state.field = 'P';
+              state.series = [
+                {phase: 'total', channel: 'battery1_power', unit: 'W'}];
+              state.visible = new Set(['total']);
+              state.paused = false; state.follow = false; state.pinned = false;
+              state.end = new Date(epoch + 3600 * 1000).toISOString();
+              state.pollInterval = 1;
+              state.failures = new Map(); state.historyErrors = new Map();
+              state.historyUnavailable = new Map();
+              state.historyResolutions = new Map([['battery1_power', 'raw_ram']]);
+              state.historySessions = new Map([['battery1_power', 'owner-1']]);
+              state.historySources = new Map([['battery1_power', 'raw_ram']]);
+              state.reconstructionNotes = new Map();
+              state.selected = null; state.selectedEvidence = null;
+              const at = new Date(epoch + 60 * 1000).toISOString();
+              const sample = {
+                device_id: 'fixture', name: 'battery1_power',
+                series_id: 'battery1_power', phase: 'total',
+                value: 123.0, unit: 'W', quality: 'fresh_success',
+                outcome: 'success', fresh: true, error_category: null,
+                error: null, semantic_status: 'provisional',
+                sign_status: 'unvalidated_preserved',
+                catalogue_id: 'synthetic', catalogue_version: '1',
+                decoder_version: 'fixture-decoder/1',
+                source: 'local_acquisition', resolution: 'raw_ram',
+                aggregation: 'raw_sample', measurement_id: 42,
+                sequence: 7, cycle_id: 7, observed_sequence: 7,
+                block_name: 'battery',
+                request_started_at: new Date(epoch + 1100).toISOString(),
+                response_received_at: at, recorded_at: at,
+                raw_words: null,
+              };
+              state.pages = new Map([['battery1_power', [sample]]]);
+              state.samples = [sample];
+              state.generation += 1;
+              history.renderPlot();
+              await history.select(sample, true);
+              return {
+                summary: document.getElementById('sample-summary').innerText,
+                details: document.getElementById('sample-details').textContent,
+                selectedSource: history.state.selected?.source,
+              };
+            }""")
+            assert result["selectedSource"] == "local_acquisition"
+            assert "Recorded timestamp (UTC)" in result["summary"]
+            assert "no longer retained" not in result["summary"].lower()
+            assert "shared local-acquisition RAM ring" in result["details"]
+            assert "Measurement ID" in result["details"]
+            assert legacy_requests == []
+            assert not errors, errors
+        finally:
+            browser.close()
