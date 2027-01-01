@@ -13,12 +13,16 @@ Viewer rollback target. The compact 60-minute History revision
 `5e4c7f1802cdc5fd0abfa28f4bee316cb92e3326` (`5e4c7f1`) was then deployed in
 the required order to both local acquisition owners and the Workstation
 Viewer, preserving the previous `4e9adfe` owner snapshots/venvs and the
-`06b3c03` Viewer deployment for rollback. Both EMS controllers remain on
-isolated `058fa80` and both gateways were left unchanged; the ARI controller
-experienced a transient ownership-API outage fault during the owner restart
-and was resumed by one operator-approved Start EMS action (documented below;
-the controller correction `ce30a46` is implemented/tested/pushed but **not
-deployed**). See the
+`06b3c03` Viewer deployment for rollback. Both EMS controllers were left on
+isolated `058fa80` during the `5e4c7f1` work and both gateways were unchanged;
+the ARI controller experienced a transient ownership-API outage fault during
+the owner restart and was resumed by one operator-approved Start EMS action.
+The controller correction series `ce30a46`/`4d93c5b`/`7d454ed` was then
+deployed to the **Toshiba/Labor EMS controller only** as `7d454ed` at
+`15:47:49` UTC, preserving `058fa80` as its rollback target; the Omarchy/ARI
+controller remains on `058fa80` and awaits explicit approval of the documented
+maintenance procedure before any update. See the
+[Toshi EMS controller 7d454ed deployment and pending ARI maintenance](#2027-01-01-toshi-ems-controller-7d454ed-deployment-and-pending-ari-maintenance-approval),
 [compact 60-minute History 5e4c7f1 deployment](#2027-01-01-compact-60-minute-history-5e4c7f1-deployment-and-controller-recovery),
 [Viewer-only 06b3c03 deployment](#2027-01-01-viewer-only-06b3c03-deployment),
 [regression correction and 4e9adfe deployment](#2027-01-01-b598fa3-regression-correction-and-4e9adfe-deployment)
@@ -42,12 +46,12 @@ earlier deployments and verification notes remain in Git history.
 | Component / host | User service | Executable / runtime snapshot | Verified Git revision | Deployment / process identity | Verification status |
 |---|---|---|---|---|---|
 | Workstation Viewer | `ari-sofar-monitor.service` (workstation) | Managed immutable snapshot `.ari-sofar-runtime/deployments/20270101T133532Z-5e4c7f1802cd-5b79fa8fefb8-f9cd77` via `.ari-sofar-runtime/launcher.py` and `.venv/bin/python` | `5e4c7f1802cdc5fd0abfa28f4bee316cb92e3326` (`feature/history-plot-worker`; compact 60-minute raw retention and exact AC/PCC/PV plots; clean, pushed) | `deployment_id=20270101T133532Z-5e4c7f1802cd-5b79fa8fefb8-f9cd77`; listens `127.0.0.1:8788`; previous pointer `20270101T112030Z-06b3c03919c6-9d2194ae3ac3-a66de1` (`06b3c03`) preserved for rollback; pre-update pointer/unit/manifest backup `.ari-sofar-runtime/backups/history-5e4c7f1-20270101T133528Z/`; active PID `151452` | **Deployed and operationally verified** 2027-01-01 via `/api/v1/application` (`running_revision=5e4c7f1`, deployment id matches, schema `9`, matching database identity, `running_dirty=false`); fresh acquisition for both interfaces, mixed-resolution labels, shared owner RAM ring inspection and zero legacy sample/cycle requests verified; natural 60-minute full L1/L2/L3/Total UI and API acceptance results recorded below |
-| Omarchy/home EMS controller | `ari-sofar-ems-controller.service` (Omarchy) | Isolated snapshot `/home/rene/Projects/ari-sofar-ems-controller-058fa80` / per-revision venv `/home/rene/.local/venvs/ari-sofar-ems-058fa80/bin/python` | `058fa806c0d1eaf95fc93f50116eb800be44152c` (snapshot `ari-sofar-ems-controller-058fa80`; rollback snapshot `11fb23c` preserved; correction `ce30a46` **not deployed**) | Tarball snapshot + per-revision venv; active PID `2638138` unchanged through 2027-01-01 deployments; snapshot runtime-file hash matches `058fa80`; service reports `0.11.0`; unit backup `.bak-pre-058fa80` (pointing to `11fb23c`) preserved; `11fb23c` snapshot/venv and earlier baseline bundles preserved | **Unchanged revision / not restarted** through `4e9adfe`/`06b3c03`/`5e4c7f1`; controller briefly faulted `communication_recovery_ownership_renewal_failed` when the owner restarted at `13:32:15` UTC, then resumed `active_regulation` via one operator-approved Start EMS action at `13:44:31` UTC; post-check healthy/fresh with restoration_required=true, restoration_verified=false, unresolved_write=null, original snapshot digest and active profile `3/0/100/400` unchanged, `write_count_boot=15`, config/desired/original-snapshot/authorization hashes unchanged, gateway command-write counters unchanged (`21/21/0`) |
-| Omarchy/home RS-485 gateway | `ari-sofar-gateway.service` (Omarchy) | `/home/rene/Projects/ari-sofar-gateway-73dc63c` / `/home/rene/.local/venvs/ari-sofar-gateway-73dc63c/bin/ari-sofar-gateway` | Snapshot `73dc63c134b4ca2d55f0007731affda1a27fb490` | Tarball snapshot + per-revision venv; `config.py` updated to the current autonomous-rule implementation (including mode 4 and `0x1130/4` capability support) | **Unchanged / not restarted** through all 2027-01-01 deployments (including Viewer-only `06b3c03` and `5e4c7f1`); active PID `2231589` unchanged; command-write counters unchanged (`21` requests/`21` acknowledged, `0` failed) |
+| Omarchy/home EMS controller | `ari-sofar-ems-controller.service` (Omarchy) | Isolated snapshot `/home/rene/Projects/ari-sofar-ems-controller-058fa80` / per-revision venv `/home/rene/.local/venvs/ari-sofar-ems-058fa80/bin/python` | `058fa806c0d1eaf95fc93f50116eb800be44152c` (snapshot `ari-sofar-ems-controller-058fa80`; rollback snapshot `11fb23c` preserved; correction series `ce30a46`/`4d93c5b`/`7d454ed` **not deployed on ARI pending maintenance approval**) | Tarball snapshot + per-revision venv; active PID `2638138` unchanged; snapshot runtime-file hash matches `058fa80`; service reports `0.11.0`; unit backup `.bak-pre-058fa80` (pointing to `11fb23c`) preserved; `11fb23c` snapshot/venv and earlier baseline bundles preserved | **Unchanged revision / not restarted** through `4e9adfe`/`06b3c03`/`5e4c7f1`; earlier fault/resume through one approved Start EMS action documented below; current observed state before maintenance is `monitoring` (`restored_and_stopped`) after an externally observed operator Stop & Restore at `15:46:29–34` UTC: actual mode `3` / schedule `0/0/0` / timeout `0/0`, controller ownership released, restoration_required=false/restoration_verified=true, original snapshot digest `a38a081...` and file hash unchanged, authorization valid, `write_count_boot=16`, gateway command-write counters `22/22/0`; ARI maintenance procedure documented below and awaiting explicit approval |
+| Omarchy/home RS-485 gateway | `ari-sofar-gateway.service` (Omarchy) | `/home/rene/Projects/ari-sofar-gateway-73dc63c` / `/home/rene/.local/venvs/ari-sofar-gateway-73dc63c/bin/ari-sofar-gateway` | Snapshot `73dc63c134b4ca2d55f0007731affda1a27fb490` | Tarball snapshot + per-revision venv; `config.py` updated to the current autonomous-rule implementation (including mode 4 and `0x1130/4` capability support) | **Unchanged / not restarted** through all 2027-01-01 deployments including `5e4c7f1` and the Toshi controller update; active PID `2231589` unchanged; current command-write counters `22/22/0` (one externally observed operator restoration write at `15:46:30` UTC; unchanged by controller deployment) |
 | Omarchy/home local acquisition owner | `ari-sofar-local-acquisition.service` (Omarchy) | Isolated snapshot `/home/rene/Projects/ari-sofar-local-acquisition-5e4c7f1` / per-revision venv `/home/rene/.local/venvs/ari-sofar-local-acquisition-5e4c7f1/bin/python` | `5e4c7f1802cdc5fd0abfa28f4bee316cb92e3326` (isolated snapshot + venv); previous `4e9adfe` snapshot/venv `/home/rene/Projects/ari-sofar-local-acquisition-4e9adfe` + `/home/rene/.local/venvs/ari-sofar-local-acquisition-4e9adfe` preserved inactive | Unit updated only for WorkingDirectory/ExecStart paths; backup `/home/rene/.config/ari-sofar-deployment-backups/history-5e4c7f1-20270101T133209Z/`; controlled owner-only restart `13:32:14` UTC → PID `3053679`; controller PID `2638138` and gateway PID `2231589` unchanged | **Deployed and operationally verified** 2027-01-01: fresh successful acquisition with compact 60-minute raw retention; full 60-minute owner/UI/API acceptance results recorded below |
 | Toshiba/Labor local acquisition owner | `ari-sofar-local-acquisition.service` (Toshiba/Labor) | Isolated snapshot `/home/rene/Projects/ari-sofar-local-acquisition-5e4c7f1` / per-revision venv `/home/rene/.local/venvs/ari-sofar-local-acquisition-5e4c7f1/bin/python` | `5e4c7f1802cdc5fd0abfa28f4bee316cb92e3326` (isolated snapshot + venv); original editable repo `fd827cc234ecb04396e8c5b593431d1c0e725b3b` and previous `4e9adfe` snapshot/venv preserved inactive for local acquisition/fallback | Unit updated only for ExecStartPre/ExecStart paths; backup `/home/rene/.config/ari-sofar-deployment-backups/history-5e4c7f1-20270101T133032Z/`; controlled owner-only restart `13:30:38` UTC → PID `102094`; controller PID `52618` and gateway PID `867` unchanged | **Deployed and operationally verified** 2027-01-01: fresh successful acquisition with compact 60-minute raw retention; full 60-minute owner/UI/API acceptance results recorded below |
-| Toshiba/Labor EMS controller | `ari-sofar-ems-controller.service` (Toshiba/Labor) | Isolated snapshot `/home/rene/Projects/ari-sofar-ems-controller-058fa80` / per-revision venv `/home/rene/.local/venvs/ari-sofar-ems-058fa80/bin/python` | `058fa806c0d1eaf95fc93f50116eb800be44152c` (rollback snapshot `11fb23c` preserved; correction `ce30a46` **not deployed**) | Running PID `52618` unchanged through 2027-01-01 deployments; snapshot runtime-file hash matches `058fa80`; isolated from the shared editable repository; service reports `0.11.0`; unit backup `.bak-pre-058fa80` (pointing to `11fb23c`) preserved; `11fb23c` snapshot/venv preserved | **Unchanged / not restarted** through 2027-01-01 `4e9adfe`/`06b3c03`/`5e4c7f1` deployments; state `monitoring` (`restored_and_stopped`), `restoration_required=false`, `restoration_verified=true`, `unresolved_write=null`, `active_regulation=false`, ownership released, inverter Self-use mode `0` / schedule `0/0/0` / timeout `0/0` unchanged, `write_count_boot=14`, config/original-snapshot/authorization file hashes unchanged; gateway command-write counters unchanged (`6` requests/`6` acknowledged, `0` failed) |
-| Toshiba/Labor RS-485 gateway | `ari-sofar-gateway.service` (Toshiba/Labor) | Editable `/home/rene/ari-sofar-monitor/.venv/bin/ari-sofar-gateway` pointing at `/home/rene/ari-sofar-monitor/src` | `fd827cc234ecb04396e8c5b593431d1c0e725b3b` | Running PID `867` unchanged; editable repo deployment; `gateway.toml` includes the `0x1130/4` command rule and all five autonomous rules | **Unchanged / not restarted** through 2027-01-01 `4e9adfe`/`06b3c03`/`5e4c7f1` deployments; `/v1/status` reachable, command-write counters unchanged (`6/6/0`), ownership rules/authorization files unchanged, gateway command-write failures `0` |
+| Toshiba/Labor EMS controller | `ari-sofar-ems-controller.service` (Toshiba/Labor) | Isolated snapshot `/home/rene/Projects/ari-sofar-ems-controller-7d454ed` / per-revision venv `/home/rene/.local/venvs/ari-sofar-ems-7d454ed/bin/python` | `7d454edb786af5e074454f9841100c998c7f72bc` (`feature/history-plot-worker`; controller ownership-history and continuity correction; rollback target `058fa80` snapshot/venv preserved) | Tarball snapshot + per-revision venv; unit updated only for `WorkingDirectory`/`ExecStartPre`/`ExecStart` paths; backup directory `/home/rene/.config/ari-sofar-deployment-backups/ems-controller-7d454ed-20270101T154732Z/` and unit backup `.bak-pre-7d454ed` pointing to `058fa80`; controlled controller-only restart `15:47:49` UTC → PID `52618→108214`; owner PID `102094` and gateway PID `867` unchanged; service reports `0.11.0` | **Deployed and operationally verified** 2027-01-01: state `monitoring` (`restored_and_stopped`), unchanged Self-use settings `0/0/0/0/0/0`, controller ownership released, authorization valid, `write_count_boot=14`, gateway counters unchanged `6/6/0`, config/authorization/original-snapshot hashes unchanged, fresh owner acquisition (`sequence 440515→440518`, snapshot age `0.22 s`, `success`/`complete_success`); persisted ownership-continuity anchor remains null/absent while monitoring/no active supervision; rollback `058fa80` `--check` verified; no outage-recovery simulation or physical write performed |
+| Toshiba/Labor RS-485 gateway | `ari-sofar-gateway.service` (Toshiba/Labor) | Editable `/home/rene/ari-sofar-monitor/.venv/bin/ari-sofar-gateway` pointing at `/home/rene/ari-sofar-monitor/src` | `fd827cc234ecb04396e8c5b593431d1c0e725b3b` | Running PID `867` unchanged; editable repo deployment; `gateway.toml` includes the `0x1130/4` command rule and all five autonomous rules | **Unchanged / not restarted** through 2027-01-01 `4e9adfe`/`06b3c03`/`5e4c7f1` deployments and Toshi controller update; `/v1/status` reachable, command-write counters unchanged (`6/6/0`), ownership rules/authorization files unchanged, gateway command-write failures `0` |
 
 ## 2027-01-01 b598fa3 deployment attempt and rollback
 
@@ -666,6 +670,136 @@ nominal 3,600 is existing cycle overhead/jitter, not fabricated or hidden.
   physical command, restoration, controller/gateway restart or synthetic
   prolonged test was performed during acceptance.
 
+## 2027-01-01 Toshi EMS controller 7d454ed deployment and pending ARI maintenance approval
+
+Status: **Toshiba/Labor EMS controller `7d454ed` deployed and operationally
+verified; Omarchy/ARI EMS controller not updated and awaiting explicit approval
+of the maintenance procedure below.** No physical write, profile reset,
+acquisition interruption, outage-recovery demonstration, gateway restart or
+owner restart was performed by this deployment.
+
+### Pre-deployment and rollback preservation
+
+- Release archive `ari-sofar-7d454ed.tar.gz` SHA-256
+  `083d04f2e1d4aa8b5c5b4dfd17010dcd32b2af696fffe232e5c6d6a64870c886`
+  from commit `7d454edb786af5e074454f9841100c998c7f72bc`; isolated snapshot
+  `/home/rene/Projects/ari-sofar-ems-controller-7d454ed` and per-revision venv
+  `/home/rene/.local/venvs/ari-sofar-ems-7d454ed` staged and `--check`
+  validated before unit switch. Staged runtime `execution.py` SHA-256 matched
+  the committed file (`82f8b2ca...`).
+- Unit/config/state-hash backup preserved at
+  `/home/rene/.config/ari-sofar-deployment-backups/ems-controller-7d454ed-20270101T154732Z/`
+  with `units/ari-sofar-ems-controller.service` and `SHA256SUMS`; current unit
+  saved as `ari-sofar-ems-controller.service.bak-pre-7d454ed` pointing to
+  `058fa80`. Rollback target `058fa80` snapshot/venv
+  (`/home/rene/Projects/ari-sofar-ems-controller-058fa80` +
+  `/home/rene/.local/venvs/ari-sofar-ems-058fa80`) and `11fb23c` artifacts
+  remained untouched; old `058fa80` `--check` passed.
+- Pre-deployment Toshi controller was `058fa80`, PID `52618`, state
+  `monitoring` (`restored_and_stopped`), `restoration_required=false`,
+  `restoration_verified=true`, ownership released, actual Settings Self-use
+  mode `0` / schedule `0/0/0` / timeout `0/0`, `write_count_boot=14`, gateway
+  counters `6/6/0`, owner PID `102094` fresh (`success`/`complete_success`).
+
+### Controlled deployment sequence (UTC)
+
+1. Verified staged snapshot/venv package path and new controller markers,
+   then updated only `WorkingDirectory`, `ExecStartPre` and `ExecStart` in
+   `ari-sofar-ems-controller.service` from `058fa80` to `7d454ed` paths;
+   `systemctl --user daemon-reload`.
+2. Restarted only `ari-sofar-ems-controller.service` at `15:47:49` UTC →
+   PID `52618→108214`; owner PID `102094` and gateway PID `867` unchanged.
+   Journal showed normal `controller_started`, config validation and
+   `ari-sofar-ems-controller 0.11.0 shadow active: device=inverter_lab
+   profile=fixed_passive poll=10s physical_write_capability=false`.
+
+### Post-deployment verification
+
+- **Controller/process:** unit active pointing to
+  `/home/rene/Projects/ari-sofar-ems-controller-7d454ed` and
+  `/home/rene/.local/venvs/ari-sofar-ems-7d454ed/bin/python`, PID `108214`,
+  version `0.11.0`, no restarts.
+- **State/settings:** `monitoring` (`restored_and_stopped`),
+  `active_regulation=false`, `unresolved_write=null`, desired Fixed Passive
+  unchanged (`3/0/100/400`), actual Self-use settings unchanged mode `0` /
+  `Gdes 0 / Blo 0 / Bup 0` / timeout `0/0`; original snapshot present, digest
+  `dcacb42f...` and file hash unchanged; restoration_required=false and
+  restoration_verified=true preserved.
+- **Ownership/authorization/write counters:** controller ownership held false,
+  gateway command lease null; owner local-acquisition lease active
+  (`toshi-local-acquisition`, fresh `renewed_at`); authorization valid
+  (`permanent_autonomous`, SHA-256 `e51f42...`); `write_count_boot=14`;
+  gateway command-write counters unchanged `6/6/0`; config/original-snapshot/
+  authorization hashes unchanged. `execution.json` changed only at restart
+  stop-close metadata (`updated_at`); all semantic state fields unchanged.
+- **Acquisition freshness:** owner `/v1/status` sequence advanced
+  `440515→440518` over a 2.5 s read-only check, both `success` /
+  `complete_success`, last error null; snapshot `generated_at` age `0.22 s`,
+  `paused_for_ownership=false`.
+- **Persisted ownership-continuity anchor:** while monitoring with no active
+  controller lease/supervision, no active continuity anchor is expected.
+  `execution.json` retains the existing schema-v2 state (no stale
+  `verified_ownership_continuity`/`local_ownership_lease` anchor; new-code
+  defaults are null on load because no active supervision has run after
+  deployment). No active anchor was fabricated.
+- **Rollback capability:** `.bak-pre-7d454ed` points to the preserved
+  `058fa80` snapshot/venv; rollback `058fa80` `--check` passed; active
+  `7d454ed` `--check` passed; `11fb23c` and `.bak-pre-058fa80` remain
+  preserved. Unit hashes: active `7d454ed` unit
+  `2befaf5a...`, `.bak-pre-7d454ed` `f1bf7e35...`, `.bak-pre-058fa80`
+  `5e3dac1f...`.
+
+### Pending Omarchy/ARI maintenance procedure (approval required — not executed)
+
+Observed read-only ARI state before maintenance: controller PID `2638138` on
+`058fa80`, state `monitoring` (`restored_and_stopped`), ownership held false
+and gateway lease null; actual settings mode `3` Passive / schedule
+`Gdes 0 / Blo 0 / Bup 0` / timeout `0/0`; original snapshot digest
+`a38a081f7dbfac6bc043d41a30da5634c925c3b33392e274332b380fc6f679ed` and file
+hash preserved; restoration_required=false / restoration_verified=true;
+authorization valid (`9b8de71b...`); `write_count_boot=16`; gateway counters
+`22/22/0`; owner PID `3053679`, gateway PID `2231589`. The controller event
+journal records an externally observed operator Stop & Restore at
+`15:46:29–34` UTC immediately before this maintenance capture (not executed
+by this task): one physical schedule write (`0x1187`) was acknowledged and
+verified, `0x1187` now reads `0/0/0`, original mode `3` unchanged, and
+restoration_verified=true. No physical write or profile reset will be
+performed by the maintenance itself.
+
+Proposed ARI maintenance procedure requiring explicit operator approval:
+
+1. **Pre-checks (read-only):** confirm Toshi `7d454ed` healthy above; ARI
+   controller `monitoring`/`restored_and_stopped` (or if state changed, abort
+   and re-plan), no active regulation/ownership, no manual session, no
+   unresolved/inflight write, no `restoration_failed`; record actual settings,
+   authorization status/hash, original snapshot digest/file hash, restoration
+   flags, `write_count_boot`, gateway counters (`22/22/0`), owner/gateway/
+   controller PIDs, config/desired/original hashes and owner acquisition
+   freshness.
+2. **Stage only:** build/extract `7d454ed` isolated snapshot/venv on Omarchy,
+   validate `--check` and source hash, and back up the current `058fa80` unit
+   as `.bak-pre-7d454ed` plus a deployment-backup directory with unit and
+   hashes; leave `058fa80` snapshot/venv and `11fb23c` preserved unchanged.
+3. **Code-only switch:** change only the Omarchy
+   `ari-sofar-ems-controller.service` `WorkingDirectory`/`ExecStartPre`/
+   `ExecStart` paths to `7d454ed`; `daemon-reload`; restart only the EMS
+   controller service. Do not call Start EMS, Pause, Stop & Restore, manual
+   handover, Viewer control action, gateway action or physical command; do not
+   reset or rewrite desired/active profile, original snapshot, authorization
+   or ownership leases.
+4. **Post-checks:** verify new PID/unit/version and state remains
+   `monitoring` (`restored_and_stopped`) with actual inverter settings
+   unchanged, original snapshot file hash and digest unchanged, restoration
+   flags preserved, authorization hash unchanged, write counters unchanged
+   (`write_count_boot=16`, gateway `22/22/0`), controller ownership released,
+   owner/gateway PIDs unchanged, owner acquisition fresh/success, and
+   persisted ownership-continuity anchor remains null/absent while monitoring
+   (no stale anchor). Verify rollback `058fa80` `--check` still passes.
+5. **Rollback:** restore the Omarchy controller unit from
+   `.bak-pre-7d454ed` (or backup dir copy), `daemon-reload`, restart only the
+   EMS controller service, and re-verify state/settings/snapshot hashes; no
+   physical write or restoration action.
+
 ## Deployment mechanism differences
 
 - **Omarchy/home:** tarball snapshot extracted under `/home/rene/Projects/...`
@@ -719,22 +853,30 @@ nominal 3,600 is existing cycle overhead/jitter, not fabricated or hidden.
   snapshots/venvs remain owner-only for rollback; restoring an older unit
   backup plus `systemctl --user daemon-reload` and owner-only restart reverts
   the owner.
-- **Omarchy/home EMS controller:** restore
+- **Omarchy/home EMS controller:** current active revision remains `058fa80`
+  (`/home/rene/Projects/ari-sofar-ems-controller-058fa80` + venv). Pending
+  approved maintenance would create `.bak-pre-7d454ed` pointing to `058fa80`
+  and preserve the `058fa80` snapshot/venv as the controller rollback target;
+  `11fb23c` snapshot/venv and `.bak-pre-058fa80` remain preserved. For a
+  rollback from a future `7d454ed` deployment, restore the unit from
+  `.bak-pre-7d454ed`, then `systemctl --user daemon-reload` and restart only
+  the EMS controller service. Restoration snapshot, obligations, authorization
+  files, ownership leases and inverter settings are preserved untouched.
+- **Toshiba/Labor EMS controller:** current active revision is `7d454ed`
+  (`/home/rene/Projects/ari-sofar-ems-controller-7d454ed` + venv). Rollback
+  target `058fa80` is preserved at
+  `/home/rene/Projects/ari-sofar-ems-controller-058fa80` +
+  `/home/rene/.local/venvs/ari-sofar-ems-058fa80` and verified with `--check`.
+  To roll back, restore
   `/home/rene/.config/systemd/user/ari-sofar-ems-controller.service` from
-  `ari-sofar-ems-controller.service.bak-pre-058fa80` (which points to
-  `/home/rene/Projects/ari-sofar-ems-controller-11fb23c` and
-  `/home/rene/.local/venvs/ari-sofar-ems-11fb23c/bin/python`), then
-  `systemctl --user daemon-reload` and restart only the EMS controller service.
-  The `11fb23c` snapshot/venv are preserved and no state migration was introduced.
-- **Toshiba/Labor EMS controller:** restore its unit from
-  `ari-sofar-ems-controller.service.bak-pre-058fa80` (same `11fb23c` snapshot/venv
-  paths), then `systemctl --user daemon-reload` and restart only the EMS
-  controller service. The shared repo at `fd827cc`, gateway, local acquisition
-  and gateway/local-acquisition PIDs were never changed; the isolated `11fb23c`
-  snapshot/venv remain available if needed. For the older pre-11fb23c rollback
-  targets, `.bak-pre-11fb23c` and the recorded baseline bundles remain preserved.
-  Restoration obligations, authorization files, ownership leases and inverter
-  settings are preserved untouched by these rollback steps.
+  `ari-sofar-ems-controller.service.bak-pre-7d454ed` (or
+  `/home/rene/.config/ari-sofar-deployment-backups/ems-controller-7d454ed-20270101T154732Z/units/ari-sofar-ems-controller.service`),
+  then `systemctl --user daemon-reload` and restart only the EMS controller
+  service. The older `.bak-pre-058fa80` (pointing to `11fb23c`) and preserved
+  `11fb23c` snapshot/venv remain untouched. The shared repo at `fd827cc`,
+  gateway PID `867`, local acquisition PID `102094` and gateway/local
+  acquisition PIDs were never changed; restoration files, authorization files,
+  ownership leases and inverter settings remain untouched by rollback.
 
 ## Toshi authorization symmetry
 
@@ -769,16 +911,20 @@ code expose the corresponding autonomous rules. See
   and [labor-operational-baseline-20261231](labor-operational-baseline-20261231.md).
 - Both local acquisition owners now run `5e4c7f1` isolated snapshots/venvs;
   the previous `4e9adfe` owner snapshots/venvs remain preserved inactive for
-  rollback. Home and Toshi EMS controllers remain on isolated `058fa80` with
-  unchanged config/authorization/original-snapshot hashes; Toshi stayed
-  `monitoring`/`restored_and_stopped` (`write_count_boot=14`), while Omarchy
-  resumed `active_regulation` via one approved Start EMS action after the owner
-  restart transiently exposed the deployed ownership-renewal fault
-  (`write_count_boot=15`, restoration required true/verified false, original
-  digest unchanged). The controller correction `ce30a46` is implemented,
-  focused-tested and pushed but **not deployed**; `.bak-pre-058fa80` and
-  `11fb23c` rollback artifacts remain preserved. Gateways were not restarted
-  and command-write counters stayed `21/21/0` (ARI) and `6/6/0` (Toshi).
+  rollback. Toshi EMS controller runs `7d454ed` isolated snapshot/venv with
+  `058fa80` preserved as its verified rollback target (`.bak-pre-7d454ed` and
+  backup directory); it remains `monitoring`/`restored_and_stopped`
+  (`write_count_boot=14`, gateway `6/6/0`) with unchanged settings,
+  authorization/original snapshot hashes and fresh acquisition. Omarchy/ARI
+  EMS controller remains on `058fa80` pending explicit approval of the
+  documented maintenance procedure; its original snapshot and restoration
+  state are preserved, current `monitoring`/`restored_and_stopped` state
+  follows an externally observed operator Stop & Restore, `write_count_boot=16`
+  and gateway counters `22/22/0`. The controller correction series
+  `ce30a46`/`4d93c5b`/`7d454ed` is deployed on Toshi only; `.bak-pre-058fa80`
+  and `11fb23c` rollback artifacts remain preserved. Gateways were not
+  restarted; ARI gateway counter increase from `21/21/0` to `22/22/0` is the
+  externally observed operator restore write, not a deployment action.
 - Post-deployment Viewer capability checks recorded under the earlier
   `058fa80` Viewer remain preserved; the `5e4c7f1` Viewer retains the verified
   ARI/Labor capability, authorization-setup and guarded EMS functions behavior
