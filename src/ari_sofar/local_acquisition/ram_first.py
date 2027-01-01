@@ -3550,8 +3550,9 @@ class SummaryStore:
                             ("day", self.day_retention_days)):
                         cutoff = now - timedelta(days=days)
                         cursor = self.db.execute("""DELETE FROM summary_rows
-                            WHERE resolution=? AND bucket_start<?""",
-                            (resolution, _iso(cutoff)))
+                            WHERE device_id=? AND resolution=?
+                              AND bucket_start<?""",
+                            (self.device_id, resolution, _iso(cutoff)))
                         deleted = max(0, cursor.rowcount)
                         removed += deleted
                         removed_by_resolution[resolution] = deleted

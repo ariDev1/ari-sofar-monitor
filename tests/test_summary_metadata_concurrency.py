@@ -93,6 +93,37 @@ def _concurrent_status(store, *, workers=4, iterations=20):
     return results, elapsed
 
 
+def test_prune_uses_bucket_index_not_full_table_scan(tmp_path):
+    path = tmp_path / "summaries.sqlite3"
+    store = SummaryStore(path, device_id="inverter_home",
+                         minute_retention_days=1, hour_retention_days=1,
+                         day_retention_days=1)
+    base = datetime(2026, 1, 1, 0, 0, tzinfo=timezone.utc)
+    try:
+        store.write_minute([
+            _row(base - timedelta(days=2), "old"),
+            _row(base, "current"),
+        ])
+        plan = store.db.execute(
+            """EXPLAIN QUERY PLAN DELETE FROM summary_rows
+               WHERE device_id=? AND resolution=? AND bucket_start<?""",
+            ("inverter_home", "minute", base.isoformat())).fetchall()
+        plan_text = " ".join(str(row[3]) for row in plan)
+        assert "SCAN summary_rows" not in plan_text
+        assert "SEARCH summary_rows" in plan_text
+        removed = store.prune(base + timedelta(days=1))
+        # Old minute/hour/day rows are removed; current rows remain and
+        # metadata matches.
+        assert removed == 3
+        status = store.status()
+        assert status["counts"] == {
+            "minute": 1, "hour": 1, "day": 1}
+        assert status["oldest_recorded_at"] == base.isoformat()
+        assert status["newest_recorded_at"] == base.isoformat()
+    finally:
+        store.close()
+
+
 def test_status_polling_is_synced_with_insert_commit_and_prune_without_scans(
         tmp_path):
     path = tmp_path / "summaries.sqlite3"
