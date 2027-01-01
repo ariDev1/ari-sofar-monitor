@@ -119,6 +119,9 @@ export const state = {
   deviceId: null, group: "ac", location: "inverter", field: "P",
   available: new Set(), series: [], samples: [], pages: new Map(), failures: new Map(),
   historyErrors: new Map(), historyUnavailable: new Map(),
+  historyResolutions: new Map(), historySessions: new Map(),
+  localResolution: null, localHistorySource: null,
+  reconstructionNotes: new Map(),
   visible: new Set(PHASES), paused: false, follow: true, end: null,
   generation: 0, selectionGeneration: 0, controller: null, selected: null,
   pinned: false, selectedEvidence: null,
@@ -349,6 +352,10 @@ export function resetHistory(deviceId, definitions = [], loadAvailability = true
   state.failures = new Map();
   state.historyErrors = new Map();
   state.historyUnavailable = new Map();
+  state.historyResolutions = new Map();
+  state.historySessions = new Map();
+  state.localResolution = null; state.localHistorySource = null;
+  state.reconstructionNotes = new Map();
   state.samples = [];
   state.selectionGeneration++;
   state.selected = state.selectedEvidence = null; state.pinned = false;
@@ -548,6 +555,9 @@ function changeContext(change) {
   state.pages = new Map(); state.samples = [];
   state.failures = new Map(); state.historyErrors = new Map();
   state.historyUnavailable = new Map();
+  state.historyResolutions = new Map();
+  state.historySessions = new Map();
+  state.reconstructionNotes = new Map();
   state.counterInterpretations = new Map();
   state.controlEvents = []; state.controlEventsAt = 0;
   state.controlEventsDevice = null;
@@ -617,6 +627,8 @@ async function loadChannel(series, start, end, incremental, signal,
     }
   }
   const previous = state.pages.get(series.channel) || [];
+  let resolution = null, historySource = null, historySession = null, reconstruction = null;
+  const previousSession = state.historySessions.get(series.channel) || null;
   try {
     if (incremental && previous.length) {
       const sampleId = sample =>
@@ -632,6 +644,14 @@ async function loadChannel(series, start, end, incremental, signal,
         const next = await querySeries(deviceId, series.channel, start, end, 5000,
           {after: cursor, ...(isCalculatedHistoryChannel(series.channel) ? {compact: 1} : {})}, signal);
         failures = next.failures;
+        resolution = next.resolution ?? resolution;
+        historySource = next.history_source ?? historySource;
+        historySession = next.history_session ?? historySession;
+        reconstruction = next.reconstruction ?? reconstruction;
+        if (previousSession && historySession && previousSession !== historySession) {
+          return await loadChannel(series, start, end, false, signal,
+            deviceId, generation);
+        }
         historyUnavailable = historyUnavailable || historyUnavailableFrom(next);
         for (const sample of next.samples || []) unique.set(identity(sample), sample);
         hasMore = Boolean(next.has_more);
@@ -643,10 +663,15 @@ async function loadChannel(series, start, end, incremental, signal,
       }
       return {samples: [...unique.values()].filter(s =>
         s.response_received_at >= start && s.response_received_at <= end).sort(ordered),
-        partial: hasMore, failures, historyUnavailable, historyError: null};
+        partial: hasMore, failures, historyUnavailable, historyError: null,
+        resolution, historySource, historySession, reconstruction};
     }
     let page = await querySeries(deviceId, series.channel, start, end, 1200,
       isCalculatedHistoryChannel(series.channel) ? {compact: 1} : {}, signal);
+    resolution = page.resolution ?? resolution;
+    historySource = page.history_source ?? historySource;
+    historySession = page.history_session ?? historySession;
+    reconstruction = page.reconstruction ?? reconstruction;
     const historyUnavailable = historyUnavailableFrom(page);
     const all = [...page.samples];
     let pages = 1;
@@ -655,11 +680,16 @@ async function loadChannel(series, start, end, incremental, signal,
       page = await querySeries(deviceId, series.channel, start, end, 1200,
         {before: page.oldest_id,
          ...(isCalculatedHistoryChannel(series.channel) ? {compact: 1} : {})}, signal);
+      resolution = page.resolution ?? resolution;
+      historySource = page.history_source ?? historySource;
+      historySession = page.history_session ?? historySession;
+      reconstruction = page.reconstruction ?? reconstruction;
       all.push(...page.samples);
       pages++;
     }
     return {samples: all.sort(ordered), partial: page.has_more, failures: page.failures,
-      historyUnavailable, historyError: null};
+      historyUnavailable, historyError: null, resolution, historySource,
+      historySession, reconstruction};
   } catch (error) {
     if (error?.name === "AbortError") throw error;
     const info = historyErrorInfo(error);
@@ -708,6 +738,7 @@ function updatePersistentMeta() {
     if (r.prune_interval_s != null) pieces.push(`prune ${r.prune_interval_s} s`);
     if (r.mode) pieces.push(`mode ${r.mode}`);
     if (r.summary_retention_days != null) pieces.push(`summaries ${r.summary_retention_days} d`);
+    if (state.localResolution) pieces.push(`display ${state.localResolution}`);
     if (s.measurement_rows != null) pieces.push(`${Number(s.measurement_rows).toLocaleString("en-GB")} stored rows`);
     if (s.db_bytes != null) pieces.push(`${(Number(s.db_bytes) / 1048576).toFixed(1)} MiB DB`);
     retention.textContent = pieces.length ? pieces.join(" · ") : "—";
@@ -878,7 +909,7 @@ function filterLocalWindow(rawByChannel, startISO, endISO) {
       const at = Date.parse(localRecordedAt(sample));
       if (!Number.isFinite(at) || at < startMs || at > endMs) entries.delete(key);
     }
-    if (!entries.size) rawByChannel.set(channel, entries);
+    if (!entries.size) rawByChannel.delete(channel);
   }
 }
 function sortedRawByChannel(collected) {
@@ -1079,6 +1110,8 @@ async function refreshPersistentHistory(force = false) {
     state.localError = null;
     state.localRetention = loaded.retention;
     state.localStorageInfo = loaded.storage;
+    state.localResolution = loaded.resolution;
+    state.localHistorySource = loaded.historySource;
     const primarySeries = state.series[0] || null;
     const primary = primarySeries ? (pages.get(primarySeries.channel) || []) : [];
     const times = primary.map(item => Date.parse(localRecordedAt(item)))
@@ -1182,6 +1215,13 @@ export async function refreshHistory(force = false) {
       .filter(r => r.historyError).map(r => [r.channel, r.historyError]));
     state.historyUnavailable = new Map(result
       .filter(r => r.historyUnavailable).map(r => [r.channel, r.historyUnavailable]));
+    state.historyResolutions = new Map(result
+      .filter(r => r.resolution).map(r => [r.channel, r.resolution]));
+    state.historySessions = new Map(result
+      .filter(r => r.historySession && !r.historyError)
+      .map(r => [r.channel, r.historySession]));
+    state.reconstructionNotes = new Map(result
+      .filter(r => r.reconstruction).map(r => [r.channel, r.reconstruction]));
     for (const item of result) {
       if (item.counterInterpretation !== undefined)
         state.counterInterpretations.set(item.channel, item.counterInterpretation);
@@ -1542,8 +1582,22 @@ export function renderPlot() {
   element("chart-title").textContent = groupTitle() + (incrementMode ? " · derived increment" : "");
   const diagnosticPower = state.group === "ac" && state.field === "P" &&
     state.samples.some(s => s.capability_status === "unsupported");
+  const resolutions = persistent ? [state.localResolution] :
+    [...new Set((plottedSeries || []).map(series =>
+      state.historyResolutions.get(series.channel)).filter(Boolean))];
+  const summaryResolution = resolutions.find(value =>
+    ["minute", "hour", "day"].includes(value)) || null;
+  const reconstructedResolution = resolutions.find(value =>
+    typeof value === "string" && value.includes("reconstruct")) || null;
+  const resolutionText = summaryResolution ?
+    ` · ${summaryResolution} summary means (min/max, coverage; not raw samples)` :
+    reconstructedResolution ?
+      " · exact raw reconstructed samples (from retained blocks)" :
+      resolutions.some(value => typeof value === "string" && value.includes("raw")) ?
+        " · exact raw samples" :
+        (persistent ? " · Omarchy persistent SQLite/RAM-first summaries" : "");
   element("chart-scale").textContent = `${unit} · ${signed ? "Signed" : "Observed"} · ` +
-    layersText() + (persistent ? " · Omarchy persistent SQLite/RAM-first summaries" : "") +
+    layersText() + resolutionText +
     (state.partial ? " · More samples available" : "") +
     (diagnosticPower ? " · † diagnostic source (mask-unsupported phase P)" : "") +
     (state.field === "PF" && values.some(v => Math.abs(v) > 1) ?
@@ -1981,6 +2035,147 @@ async function hydrateLocalRawWords(pinned, selectionGeneration) {
   }
   renderLocalSelection(pinned);
 }
+function renderSummarySelection(pinned) {
+  const info = measurementIndicator(pinned, {valueText: `${pinned.value} ${pinned.unit}`});
+  const summary = element("sample-summary");
+  summary.replaceChildren();
+  const add = (title, value) => {
+    const span = document.createElement("span");
+    span.appendChild(document.createTextNode(`${title}: `));
+    const strong = document.createElement("strong");
+    strong.className = "sample-value";
+    strong.textContent = String(value);
+    span.append(strong);
+    summary.append(span);
+  };
+  const measurementSpan = document.createElement("span");
+  measurementSpan.append(document.createTextNode("Measurement: "));
+  const strong = document.createElement("strong");
+  strong.className = "sample-value";
+  strong.textContent = `${formatValue(pinned.value, pinned.name, pinned.unit)} ${pinned.unit}`;
+  measurementSpan.append(strong);
+  summary.append(measurementSpan);
+  add("Summary bucket start (UTC)", localRecordedAt(pinned));
+  add("Channel", pinned.name);
+  add("Resolution", pinned.resolution || "summary");
+  add("Aggregation", pinned.aggregation || "mean");
+  add("Quality / outcome", `${pinned.quality || "—"} / ${pinned.outcome || "—"}`);
+  add("Source", "Compact Omarchy minute/hour/day summary · not a raw sample");
+  const details = element("sample-details");
+  details.replaceChildren();
+  renderDetails(details, {
+    "Recording source": "Omarchy compact summaries (read-only)",
+    "Meaning": `${pinned.aggregation || "mean"} of stored samples in the ${pinned.resolution || "summary"} bucket; not an exact raw sample and never interpolated`,
+    "Value": `${pinned.value} ${pinned.unit}`,
+    "Unit": pinned.unit,
+    "Bucket start (UTC)": localRecordedAt(pinned),
+    "Min": pinned.min ?? "—",
+    "Max": pinned.max ?? "—",
+    "First": pinned.first ?? "—",
+    "Last": pinned.last ?? "—",
+    "Sample count": pinned.sample_count ?? "—",
+    "Covered seconds": pinned.covered_seconds ?? "—",
+    "Expected seconds": pinned.expected_seconds ?? "—",
+    "Gap count": pinned.gap_count ?? "—",
+    "Quality": pinned.quality || "—",
+    "Quality details": pinned.quality_details ? JSON.stringify(pinned.quality_details) : "—",
+    "Integration basis": pinned.integration_basis || "—",
+    "Delta Wh": pinned.delta_wh ?? "—",
+    "Interval start (UTC)": pinned.delta_start_at || "—",
+    "Interval end (UTC)": pinned.delta_end_at || "—",
+    "Semantic status": pinned.semantic_status || "—",
+    "Sign status": pinned.sign_status || "—",
+    "Catalogue": pinned.catalogue_id ? `${pinned.catalogue_id}@${pinned.catalogue_version}` : "—",
+    "Decoder": pinned.decoder_version || "—",
+    "Source": pinned.source || "omarchy_summary",
+    "Measurement ID": pinned.measurement_id ?? "—",
+    "Series ID": identity(pinned),
+  });
+  state.selectedEvidence = {selected: pinned, summary: true};
+}
+
+function renderReconstructedSelection(pinned) {
+  const info = measurementIndicator(pinned, {valueText: `${pinned.value} ${pinned.unit}`});
+  const summary = element("sample-summary");
+  summary.replaceChildren();
+  const add = (title, value) => {
+    const span = document.createElement("span");
+    span.appendChild(document.createTextNode(`${title}: `));
+    const strong = document.createElement("strong");
+    strong.className = "sample-value";
+    strong.textContent = String(value);
+    span.append(strong);
+    summary.append(span);
+  };
+  const measurementSpan = document.createElement("span");
+  measurementSpan.append(document.createTextNode("Measurement: "));
+  const strong = document.createElement("strong");
+  strong.className = "sample-value";
+  strong.textContent = `${formatValue(pinned.value, pinned.name, pinned.unit)} ${pinned.unit}`;
+  measurementSpan.append(strong);
+  if (info.symbols) {
+    const indicator = document.createElement("sup");
+    indicator.className = "measurement-indicator";
+    measurementSpan.append(indicator);
+    applyMeasurementIndicator(measurementSpan, pinned, {
+      indicator, info, prefix: measurementSpan.textContent});
+  }
+  summary.append(measurementSpan);
+  add("Timestamp (UTC)", localRecordedAt(pinned));
+  add("Channel", pinned.series_id || pinned.name);
+  add("Snapshot sequence", pinned.sequence ?? "—");
+  add("Quality / outcome", `${pinned.quality || "—"} / ${pinned.outcome || "—"}`);
+  add("Fresh", pinned.fresh === true ? "yes" : "no");
+  add("Source", "Exact raw reconstruction on Viewer from retained Omarchy block");
+  const details = element("sample-details");
+  details.replaceChildren();
+  const derivation = pinned.derivation || null;
+  renderDetails(details, {
+    "Recording source": "Omarchy retained raw AC/PV block (read-only); decoded and derived on the Viewer workstation",
+    "Measurement origin": info.originLabel,
+    "Qualification": info.qualificationText || "None",
+    "Formula": info.formula || (derivation && derivation.formula) || "—",
+    "Assumption": info.assumption || (derivation && derivation.assumption) || "—",
+    "Source location": info.sourceLocation || (derivation && derivation.source_location) || "—",
+    "Source measurements": info.sourceText || "—",
+    "Device": pinned.device_id,
+    "Channel": pinned.series_id || pinned.name,
+    "Value": `${pinned.value} ${pinned.unit}`,
+    "Unit": pinned.unit,
+    "Recorded (UTC)": localRecordedAt(pinned),
+    "Block capture response (UTC)": pinned.response_received_at || "—",
+    "Block request (UTC)": pinned.request_started_at || "—",
+    "Snapshot sequence": pinned.sequence ?? "—",
+    "Block": pinned.block_name || "—",
+    "Raw block observation ID": pinned.raw_block_id ?? pinned.measurement_id ?? "—",
+    "Measurement ID": pinned.measurement_id ?? "—",
+    "Quality": pinned.quality || "—",
+    "Outcome": pinned.outcome || "—",
+    "Fresh": pinned.fresh === true ? "yes" : "no",
+    "Error category": pinned.error_category || "—",
+    "Error": pinned.error || "—",
+    "Semantic status": pinned.semantic_status || "—",
+    "Sign status": pinned.sign_status || "—",
+    "Capability": pinned.capability_status || "unknown",
+    "Register": pinned.raw_address != null ?
+      `0x${Number(pinned.raw_address).toString(16).toUpperCase()}` : "—",
+    "Original words": pinned.raw_words == null ? "—" : JSON.stringify(pinned.raw_words),
+    "Catalogue": pinned.catalogue_id ?
+      `${pinned.catalogue_id}@${pinned.catalogue_version}` : "—",
+    "Block catalogue": pinned.block_catalogue_id ?
+      `${pinned.block_catalogue_id}@${pinned.block_catalogue_version}` : "—",
+    "Decoder": pinned.decoder_version || "—",
+    "Resolution / aggregation": `${pinned.resolution || "—"} / ${pinned.aggregation || "—"}`,
+    "Reconstruction basis": pinned.reconstruction_basis || "—",
+    "Derivation": pinned.derived_local ? null :
+      ((pinned.calculated || pinned.series_calculated) ? JSON.stringify(pinned.derivation) : "Decoded reconstructed measurement"),
+    "Original block words count": pinned.raw_block_word_count ?? "—",
+    "Series ID": identity(pinned),
+  });
+  state.selectedEvidence = {selected: pinned, reconstructed_local: true,
+    history_source: "omarchy_raw_reconstruction"};
+}
+
 function renderLocalSelection(pinned) {
   const persistent = isPersistentHistoryGroup(state.group);
   const fieldText = persistent ?
@@ -2072,6 +2267,15 @@ export async function select(item, pin = true) {
   clearCopyFeedback();
   mode();
   renderPlot();
+  if (pinned.source === "omarchy_raw_reconstruction") {
+    renderReconstructedSelection(pinned);
+    return;
+  }
+  if (pinned.source === "omarchy_summary" ||
+      ["minute", "hour", "day"].includes(pinned.resolution)) {
+    renderSummarySelection(pinned);
+    return;
+  }
   if (pinned.source === "local_acquisition_history" ||
       pinned.source === "local_acquisition_integration") {
     renderLocalSelection(pinned);

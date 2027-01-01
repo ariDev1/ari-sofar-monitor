@@ -87,12 +87,15 @@ configuration (`[recording] mode = "legacy"`, `retention_hours = 48.0`,
 `state_dir/measurements.sqlite3`) remains available only as an explicit
 rollback checkpoint; raw-before-decode and quality/outcome semantics are
 unchanged in that mode and in explicit operator sessions.
-Recorded channels include battery voltage/signed current/signed power/SOC/SOH/
-temperature, BMS SOC/capacity/SOH/voltage/current/protection, PV voltage/
-current/power, PCC active/reactive/apparent power and phases, inverter AC
-power/phases/frequency, LOAD/EPS active power/phases and system load,
-operating state, DC-bus voltage, and the twelve device energy counters when the
-reviewed `energy_statistics` block is present. Local integrated counters
+Recorded decoded channels include battery voltage/signed current/signed power/
+SOC/SOH/temperature, BMS SOC/capacity/SOH/voltage/current/protection, PV
+voltage/current/power, PCC active/reactive/apparent power totals and active
+phases (AC voltage/phase current/phase reactive/phase PF fields are not
+duplicated as decoded rows; they are reconstructed on demand on the Viewer
+from the retained raw AC/PV blocks), inverter AC power/phases/frequency,
+LOAD/EPS active power/phases and system load, operating state, DC-bus voltage,
+and the twelve device energy counters when the reviewed `energy_statistics`
+block is present. Local integrated counters
 (`integrated_battery_charge_wh`, `integrated_battery_discharge_wh`,
 `integrated_battery_net_wh`, `integrated_pv_wh`, `integrated_inverter_ac_wh`,
 `integrated_pcc_import_wh`, `integrated_pcc_export_wh`, `integrated_load_wh`)
@@ -107,7 +110,14 @@ Authenticated `GET /v1/history` returns `ari_sofar_local_acquisition_history_v1`
 with bounded `start`/`end`, optional `channel`/`channels` allowlist, `limit`
 (1–5000), `after` measurement-ID cursor and optional `include_raw`; failed/
 stale rows carry null values and explicit quality, and missing intervals are
-not interpolated. The Viewer exposes the same read-only authenticated history
+not interpolated. Authenticated `GET /v1/history/blocks` returns the bounded
+retained raw AC/PV/state observations directly (initial/`after` incremental
+cursors, exact block timestamps/provenance/outcomes and window retention
+facts) without duplicating decoded channel storage on the acquisition host.
+The Viewer reconstructs supported missing AC/PV electrical and calculated
+channels on demand from those blocks using the existing decoder/calculation
+functions, with a bounded per-device raw observation cache and incremental
+tail requests. The Viewer exposes the same read-only authenticated history
 through `GET /api/v1/devices/{device_id}/local-history` (alias
 `/api/v1/devices/{device_id}/omarchy-history`) for both configured devices,
 using the configured `shared_snapshot` endpoint/token after Workstation

@@ -689,24 +689,79 @@ async def history(request):
     cursor = _bounded_int(request.query.get("cursor", 0), "cursor", 2**63 - 1)
     if getattr(device, "transport", None) == "shared_snapshot":
         from ari_sofar.local_acquisition.client import SnapshotClientError
+        from ari_sofar.reconstruction import is_reconstructable_channel
+        if is_reconstructable_channel(channel):
+            try:
+                samples, reconstruction = await _reconstruct_local_channel(
+                    device, channel, start=start, end=end,
+                    after=cursor or None)
+            except SnapshotClientError as exc:
+                kind, category = _history_error_kind(exc)
+                if kind == "channel_not_recorded":
+                    return web.json_response(_history_unavailable_payload(
+                        device, channel, detail=str(exc),
+                        limit=limit, next_cursor=None))
+                if kind == "invalid_request":
+                    return web.json_response(_invalid_history_payload(
+                        device, channel, error=str(exc), category=category,
+                        limit=limit, next_cursor=None), status=400)
+                return web.json_response({
+                    "device_id": device.id, "channel": channel,
+                    "error_category": category, "error": str(exc),
+                    "samples": [], "next_cursor": None, "limit": limit,
+                }, status=503)
+            page = samples[:limit]
+            has_more = len(samples) > limit
+            return web.json_response({
+                "device_id": device.id, "channel": channel,
+                "samples": page,
+                "next_cursor": (page[-1]["measurement_id"]
+                                if has_more and page else None),
+                "next_after": (page[-1]["measurement_id"]
+                               if has_more and page else None),
+                "has_more": has_more,
+                "limit": limit,
+                "resolution": "exact_raw_reconstructed",
+                "history_source": "omarchy_raw_reconstruction",
+                "history_session": reconstruction.get("history_session"),
+                "exact_samples": True,
+                "reconstruction": reconstruction,
+                "retention": {
+                    "raw_history_seconds": reconstruction.get(
+                        "raw_history_seconds"),
+                    "oldest_available_at": reconstruction.get(
+                        "oldest_available_at"),
+                    "newest_available_at": reconstruction.get(
+                        "newest_available_at"),
+                },
+                "window": {
+                    "requested_start": reconstruction.get("requested_start"),
+                    "requested_end": reconstruction.get("requested_end"),
+                    "exact_samples": True,
+                    "resolution": "exact_raw_reconstructed",
+                    "retention_truncated": bool(reconstruction.get(
+                        "retention_truncated")),
+                    "oldest_available_at": reconstruction.get(
+                        "oldest_available_at"),
+                    "newest_available_at": reconstruction.get(
+                        "newest_available_at"),
+                },
+                "read_only_source": True,
+            })
         try:
             result = await _fetch_local_history(
                 device, start=start, end=end, channels=[channel], limit=limit,
                 after=cursor or None, include_raw=False)
         except SnapshotClientError as exc:
-            category = getattr(exc, "category", None) or "snapshot_unavailable"
-            if category == "snapshot_invalid_request":
-                return web.json_response({
-                    "device_id": device.id, "channel": channel,
-                    "samples": [], "next_cursor": None, "limit": limit,
-                    "history_unavailable": {
-                        "category": "channel_not_recorded",
-                        "reason": "channel_not_recorded_by_local_history",
-                        "message": ("This channel is not recorded by the shared "
-                                    "local-acquisition history store"),
-                        "detail": str(exc),
-                    },
-                })
+            kind, category = _history_error_kind(exc)
+            if kind == "channel_not_recorded":
+                return web.json_response(_history_unavailable_payload(
+                    device, channel, detail=str(exc),
+                    limit=limit, next_cursor=None))
+            if kind == "invalid_request":
+                return web.json_response(_invalid_history_payload(
+                    device, channel, error=str(exc), category=category,
+                    limit=limit, next_cursor=None), status=400)
             return web.json_response({
                 "device_id": device.id, "channel": channel,
                 "error_category": category, "error": str(exc),
@@ -724,6 +779,12 @@ async def history(request):
             "samples": result["samples"],
             "next_cursor": result.get("next_after"),
             "limit": limit,
+            "resolution": result.get("resolution"),
+            "history_source": result.get("history_source"),
+            "window": result.get("window"),
+            "retention": result.get("retention"),
+            "storage": result.get("storage"),
+            "history_session": result.get("history_session"),
         })
     return web.json_response(await _query(request, "history", device.id, channel,
                                            start, end, limit, cursor))
@@ -734,6 +795,10 @@ async def series(request):
     channel = request.query.get("channel")
     catalogue = _runtime(request).catalogues.get(device.id)
     from ari_sofar.derived import is_calculated_channel
+    from ari_sofar.reconstruction import (
+        is_reconstructable_channel,
+        compact_reconstructed_calculated_sample,
+    )
     calculated = is_calculated_channel(channel)
     if not catalogue or (channel not in {d.id for d in catalogue.definitions} and not calculated):
         raise web.HTTPBadRequest(text="Unknown measurement channel")
@@ -747,42 +812,114 @@ async def series(request):
         raise web.HTTPBadRequest(text="Choose before or after")
     cursor = _bounded_int(before or after, "cursor", 2**63 - 1, 1) if before or after else None
     compact = request.query.get("compact", "").lower() in ("1", "true", "yes")
-    if calculated:
+    shared_snapshot = getattr(device, "transport", None) == "shared_snapshot"
+    reconstructed = bool(shared_snapshot and is_reconstructable_channel(channel))
+    if calculated and not shared_snapshot:
         result = await _query(request, "calculated_series", device.id, channel,
                               start, end, limit, cursor if before else None,
                               cursor if after else None, catalogue.id,
                               catalogue.version, compact)
         if compact:
             result["response_contract"] = "calculated_series_compact_v1"
-    elif getattr(device, "transport", None) == "shared_snapshot":
+    elif reconstructed:
         from ari_sofar.local_acquisition.client import SnapshotClientError
+        from ari_sofar.web.history_reconstruction import slice_series_page
         try:
-            local = await _fetch_local_history(
-                device, start=start, end=end, channels=[channel], limit=limit,
-                after=cursor if after else None, include_raw=False)
+            samples, reconstruction = await _reconstruct_local_channel(
+                device, channel, start=start, end=end,
+                after=cursor if after else None)
         except SnapshotClientError as exc:
-            category = getattr(exc, "category", None) or "snapshot_unavailable"
-            if category == "snapshot_invalid_request":
-                result = {
-                    "device_id": device.id, "channel": channel,
-                    "samples": [], "has_more": False, "limit": limit,
-                    "oldest_id": None, "newest_id": None, "resolution": None,
-                    "history_unavailable": {
-                        "category": "channel_not_recorded",
-                        "reason": "channel_not_recorded_by_local_history",
-                        "message": ("This channel is not recorded by the shared "
-                                    "local-acquisition history store"),
-                        "detail": str(exc),
-                    },
-                }
-                local = None
+            kind, category = _history_error_kind(exc)
+            if kind == "channel_not_recorded":
+                return web.json_response(_history_unavailable_payload(
+                    device, channel, detail=str(exc), has_more=False,
+                    limit=limit, oldest_id=None, newest_id=None,
+                    resolution=None))
+            if kind == "invalid_request":
+                return web.json_response(_invalid_history_payload(
+                    device, channel, error=str(exc), category=category,
+                    has_more=False, limit=limit), status=400)
+            return web.json_response({
+                "device_id": device.id, "channel": channel,
+                "error_category": category, "error": str(exc),
+                "samples": [], "has_more": False, "limit": limit,
+            }, status=503)
+        sliced = slice_series_page(
+            samples, limit=limit,
+            before=cursor if before is not None else None,
+            after=cursor if after is not None else None)
+        page_samples = sliced["samples"]
+        if calculated and compact:
+            page_samples = [compact_reconstructed_calculated_sample(
+                sample, device.id, channel) for sample in page_samples]
+        result = {
+            "device_id": device.id, "channel": channel,
+            "samples": page_samples,
+            "has_more": sliced["has_more"],
+            "limit": limit,
+            "oldest_id": sliced.get("oldest_id"),
+            "newest_id": sliced.get("newest_id"),
+            "next_after": sliced.get("next_after"),
+            "resolution": "exact_raw_reconstructed",
+            "history_source": "omarchy_raw_reconstruction",
+            "history_session": reconstruction.get("history_session"),
+            "exact_samples": True,
+            "reconstruction": reconstruction,
+            "retention": {
+                "raw_history_seconds": reconstruction.get(
+                    "raw_history_seconds"),
+                "oldest_available_at": reconstruction.get(
+                    "oldest_available_at"),
+                "newest_available_at": reconstruction.get(
+                    "newest_available_at"),
+            },
+            "window": {
+                "requested_start": reconstruction.get("requested_start"),
+                "requested_end": reconstruction.get("requested_end"),
+                "exact_samples": True,
+                "resolution": "exact_raw_reconstructed",
+                "retention_truncated": bool(reconstruction.get(
+                    "retention_truncated")),
+                "oldest_available_at": reconstruction.get(
+                    "oldest_available_at"),
+                "newest_available_at": reconstruction.get(
+                    "newest_available_at"),
+            },
+            "storage": {
+                "mode": "raw_ram",
+                "raw_block_rows": reconstruction.get("observations"),
+                "cache_entries": reconstruction.get("cache_entries"),
+            },
+        }
+        if calculated:
+            result["response_contract"] = (
+                "calculated_series_compact_v1" if compact
+                else "calculated_series_full_v1")
+    elif shared_snapshot:
+        from ari_sofar.local_acquisition.client import SnapshotClientError
+        from ari_sofar.web.history_reconstruction import slice_series_page
+        try:
+            local = await _fetch_owner_history_window(
+                device, start=start, end=end, channel=channel,
+                include_raw=False)
+        except SnapshotClientError as exc:
+            kind, category = _history_error_kind(exc)
+            if kind == "channel_not_recorded":
+                result = _history_unavailable_payload(
+                    device, channel, detail=str(exc), has_more=False,
+                    limit=limit, oldest_id=None, newest_id=None,
+                    resolution=None)
+            elif kind == "invalid_request":
+                return web.json_response(_invalid_history_payload(
+                    device, channel, error=str(exc), category=category,
+                    has_more=False, limit=limit), status=400)
             else:
                 return web.json_response({
                     "device_id": device.id, "channel": channel,
                     "error_category": category, "error": str(exc),
                     "samples": [], "has_more": False, "limit": limit,
                 }, status=503)
-        if local is not None:
+        else:
             if local.get("query_error"):
                 return web.json_response({
                     "device_id": device.id, "channel": channel,
@@ -790,22 +927,31 @@ async def series(request):
                     "error": str(local.get("query_error")),
                     "samples": [], "has_more": False, "limit": limit,
                 }, status=503)
-            samples = local["samples"]
-            if before is not None:
-                samples = samples[-limit:]
+            page = local.get("page") or {}
+            sliced = slice_series_page(
+                local["samples"], limit=limit,
+                before=cursor if before is not None else None,
+                after=cursor if after is not None else None)
+            samples = sliced["samples"]
             result = {
-                "device_id": device.id, "channel": channel, "samples": samples,
-                "has_more": bool(local.get("has_more")) and not before,
+                "device_id": device.id, "channel": channel,
+                "samples": samples,
+                "has_more": bool(sliced["has_more"]),
                 "limit": limit,
-                "oldest_id": samples[0]["measurement_id"] if samples else None,
-                "newest_id": samples[-1]["measurement_id"] if samples else None,
-                "resolution": local.get("resolution"),
-                "storage": local.get("storage"),
+                "oldest_id": sliced.get("oldest_id"),
+                "newest_id": sliced.get("newest_id"),
+                "next_after": sliced.get("next_after"),
+                "resolution": page.get("resolution"),
+                "history_source": page.get("history_source"),
+                "history_session": page.get("history_session"),
+                "storage": page.get("storage"),
+                "retention": page.get("retention"),
+                "window": page.get("window"),
             }
     else:
         result = await _query(request, "series", device.id, channel, start, end, limit,
                               cursor if before else None, cursor if after else None)
-    if getattr(device, "transport", None) == "shared_snapshot" and not calculated:
+    if shared_snapshot:
         result["failures"] = {"markers": [], "truncated": False,
                               "source": "omarchy_ram_first"}
     else:
@@ -828,7 +974,7 @@ async def series(request):
                 "current_catalogue_identity_matches" if identity_matches
                 else "historical_catalogue_identity_preserved")
             continue
-        if (measurement["catalogue_id"], measurement["catalogue_version"]) == (
+        if (measurement.get("catalogue_id"), measurement.get("catalogue_version")) == (
                 catalogue.id, catalogue.version):
             definition = next((d for d in catalogue.definitions if d.id == channel), None)
             measurement["location"] = definition.location if definition else None
@@ -837,7 +983,6 @@ async def series(request):
             measurement["location"] = None
             measurement["definition_status"] = "historical_definition_unavailable"
     return web.json_response(result)
-
 
 async def calculated_sample(request):
     device = _device(request)
@@ -1164,6 +1309,130 @@ async def _fetch_local_history(device, *, start=None, end=None,
         limit=limit, after=after, include_raw=include_raw)
 
 
+def _local_raw_history_interface(device):
+    from ari_sofar.local_acquisition.client import SnapshotClientError
+    interfaces = configured_interfaces(device)
+    active = active_communication_interface(device)
+    interface = (active if active is not None and
+                 active.transport == "shared_snapshot" else
+                 next((item for item in interfaces
+                       if item.enabled and item.transport == "shared_snapshot"),
+                      None))
+    if interface is None or not getattr(interface, "token_file", None):
+        raise SnapshotClientError(
+            "local snapshot interface has no owner-only token configured",
+            category="configuration_error")
+    return interface
+
+
+async def _fetch_local_raw_history(device, *, start=None, end=None,
+                                   blocks=None, limit=1000, after=None,
+                                   interface=None):
+    from ari_sofar.web.snapshot_views import fetch_local_raw_history_for_device
+    interface = interface or _local_raw_history_interface(device)
+    return await fetch_local_raw_history_for_device(
+        device, interface, start=start, end=end, blocks=blocks,
+        limit=limit, after=after)
+
+
+async def _reconstruct_local_channel(device, channel, *, start, end,
+                                     after=None):
+    from ari_sofar.web.history_reconstruction import reconstruct_channel_series
+    interface = _local_raw_history_interface(device)
+
+    async def fetch_page(dev, iface, **kwargs):
+        return await _fetch_local_raw_history(
+            dev, interface=iface, **kwargs)
+
+    return await reconstruct_channel_series(
+        device, interface, channel, start, end,
+        fetch_page=fetch_page, after=after)
+
+
+def _history_error_kind(exc):
+    category = str(getattr(exc, "category", "") or "snapshot_unavailable")
+    message = str(exc)
+    if category == "history_channel_not_recorded" or (
+            category == "snapshot_invalid_request" and
+            "unknown channel" in message.lower()):
+        return "channel_not_recorded", category
+    if category in ("invalid_history_query", "invalid_raw_history_query",
+                    "snapshot_invalid_request"):
+        return "invalid_request", category
+    return "communication", category
+
+
+def _history_unavailable_payload(device, channel, *, detail, **extra):
+    return {
+        "device_id": device.id, "channel": channel,
+        "samples": [], **extra,
+        "history_unavailable": {
+            "category": "channel_not_recorded",
+            "reason": "channel_not_recorded_by_local_history",
+            "message": ("This channel is not recorded by the shared "
+                        "local-acquisition history store"),
+            "detail": detail,
+        },
+    }
+
+
+def _invalid_history_payload(device, channel, *, error, category, **extra):
+    return {
+        "device_id": device.id, "channel": channel,
+        "error_category": "invalid_history_request",
+        "detail_category": category,
+        "error": error,
+        "samples": [], **extra,
+    }
+
+
+async def _fetch_owner_history_window(device, *, start, end, channel,
+                                      include_raw=False):
+    """Fetch all owner history pages in the bounded window before slicing."""
+    from ari_sofar.local_acquisition.client import SnapshotClientError
+    samples: list[dict[str, Any]] = []
+    seen_cursors: set[int] = set()
+    after = None
+    pages = 0
+    last: dict[str, Any] = {}
+    by_id: dict[Any, dict[str, Any]] = {}
+    while True:
+        page = await _fetch_local_history(
+            device, start=start, end=end, channels=[channel],
+            limit=5000, after=after, include_raw=include_raw)
+        pages += 1
+        last = page if isinstance(page, Mapping) else {}
+        if last.get("query_error"):
+            return {"samples": [], "query_error": last.get("query_error"),
+                    "page": last}
+        for sample in last.get("samples") or []:
+            if not isinstance(sample, Mapping):
+                continue
+            key = (sample.get("measurement_id"), sample.get("name"),
+                   sample.get("recorded_at"), sample.get("sequence"))
+            by_id[key] = dict(sample)
+        if not last.get("has_more"):
+            break
+        next_after = last.get("next_after")
+        if (not isinstance(next_after, int) or isinstance(next_after, bool)
+                or next_after in seen_cursors or next_after == after):
+            raise SnapshotClientError(
+                "history pagination cursor missing or repeated",
+                category="snapshot_invalid_response")
+        if pages >= LOCAL_HISTORY_MAX_PAGES:
+            raise SnapshotClientError(
+                "history pagination exceeded bounded page count",
+                category="snapshot_unavailable")
+        seen_cursors.add(next_after)
+        after = next_after
+    samples = list(by_id.values())
+    samples.sort(key=lambda item: (
+        str(item.get("recorded_at") or item.get("response_received_at") or ""),
+        item.get("measurement_id") or 0))
+    return {"samples": samples, "query_error": None, "page": last,
+            "pages": pages}
+
+
 def _apply_bms_firmware_scaling(device, samples):
     """Correct firmware-specific BMS telemetry at the Viewer history boundary.
 
@@ -1326,6 +1595,72 @@ async def local_history(request):
         for part in value.split(","):
             if part.strip() and part.strip() not in channels:
                 channels.append(part.strip())
+    from ari_sofar.reconstruction import is_reconstructable_channel
+    if len(channels) == 1 and is_reconstructable_channel(channels[0]):
+        from ari_sofar.local_acquisition.client import SnapshotClientError
+        try:
+            samples, reconstruction = await _reconstruct_local_channel(
+                device, channels[0], start=start, end=end, after=after)
+        except SnapshotClientError as exc:
+            kind, category = _history_error_kind(exc)
+            if kind == "invalid_request":
+                return web.json_response(_invalid_history_payload(
+                    device, channels[0], error=str(exc), category=category,
+                    limit=limit), status=400)
+            return web.json_response({
+                "contract": HISTORY_CONTRACT, "read_only": True,
+                "physical_write_capability": False, "online": False,
+                "error_category": category, "error": str(exc),
+                "samples": [],
+            }, status=503)
+        page = samples[:limit]
+        has_more = len(samples) > len(page)
+        next_after = page[-1]["measurement_id"] if has_more and page else None
+        recorded = ((page[-1].get("recorded_at") or
+                     page[-1].get("response_received_at")) if page else None)
+        next_cursor = (f"{recorded}|{next_after}"
+                       if has_more and next_after is not None else None)
+        return web.json_response({
+            "contract": HISTORY_CONTRACT, "read_only": True,
+            "physical_write_capability": False, "device_id": device.id,
+            "enabled": True, "start": start, "end": end,
+            "channels": channels, "limit": limit, "after": after,
+            "next_after": next_after, "next_cursor": next_cursor,
+            "has_more": has_more, "count": len(page), "samples": page,
+            "resolution": "exact_raw_reconstructed",
+            "history_source": "omarchy_raw_reconstruction",
+            "history_session": reconstruction.get("history_session"),
+            "exact_samples": True,
+            "reconstruction": reconstruction,
+            "retention": {
+                "raw_history_seconds": reconstruction.get(
+                    "raw_history_seconds"),
+                "oldest_available_at": reconstruction.get(
+                    "oldest_available_at"),
+                "newest_available_at": reconstruction.get(
+                    "newest_available_at"),
+                "retention_hours": reconstruction.get("raw_history_seconds"),
+            },
+            "window": {
+                "requested_start": reconstruction.get("requested_start"),
+                "requested_end": reconstruction.get("requested_end"),
+                "exact_samples": True,
+                "resolution": "exact_raw_reconstructed",
+                "retention_truncated": bool(reconstruction.get(
+                    "retention_truncated")),
+                "oldest_available_at": reconstruction.get(
+                    "oldest_available_at"),
+                "newest_available_at": reconstruction.get(
+                    "newest_available_at"),
+            },
+            "storage": {
+                "mode": "raw_ram",
+                "raw_block_rows": reconstruction.get("observations"),
+            },
+            "incremental": after is not None,
+            "viewer_source": "local_history_raw_reconstruction",
+            "online": True,
+        })
     try:
         result = await _fetch_local_history(
             device, start=start, end=end, channels=channels or None,
@@ -1379,10 +1714,31 @@ async def local_history(request):
         result["online"] = True
         return web.json_response(result)
     except SnapshotClientError as exc:
+        kind, category = _history_error_kind(exc)
+        if kind == "invalid_request":
+            return web.json_response({
+                "contract": HISTORY_CONTRACT, "read_only": True,
+                "physical_write_capability": False, "online": True,
+                "device_id": device.id, "error_category": "invalid_history_request",
+                "detail_category": category, "error": str(exc), "samples": [],
+            }, status=400)
+        if kind == "channel_not_recorded":
+            return web.json_response({
+                "contract": HISTORY_CONTRACT, "read_only": True,
+                "physical_write_capability": False, "online": True,
+                "device_id": device.id, "samples": [],
+                "history_unavailable": {
+                    "category": "channel_not_recorded",
+                    "reason": "channel_not_recorded_by_local_history",
+                    "message": ("This channel is not recorded by the shared "
+                                "local-acquisition history store"),
+                    "detail": str(exc),
+                },
+            })
         return web.json_response({
             "contract": HISTORY_CONTRACT, "read_only": True,
             "physical_write_capability": False, "online": False,
-            "error_category": exc.category, "error": str(exc), "samples": [],
+            "error_category": category, "error": str(exc), "samples": [],
         }, status=503)
     except ValueError as exc:
         raise web.HTTPBadRequest(text=str(exc)) from exc

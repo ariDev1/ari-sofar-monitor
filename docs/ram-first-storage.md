@@ -17,7 +17,7 @@ not migrated by this contract.
 | Live acquisition | Omarchy local owner, immutable RAM snapshot with original raw words, timestamps, freshness and provenance | Last-known protection/control raw state on change; no continuous cycle history |
 | Live visualization | Viewer consumes the authenticated Omarchy snapshot API | None on Workstation |
 | Regulation | Existing autonomous controller and safety/authorization gates | Existing atomic state, desired/reference, restoration snapshot, recovery and immutable command audit |
-| Recent history | Omarchy RAM ring (`history_seconds`, default 900 s / 15 min) | RAM only; bounded sample/raw-provenance counts |
+| Recent history | Omarchy RAM ring (`history_seconds`, default 900 s / 15 min) plus bounded raw AC/PV/state block history enumerated independently of the decoded ring | RAM only; bounded sample/raw-provenance counts; Viewer on-demand reconstruction from raw blocks without duplicate decoded storage |
 | Energy/statistics | Continuous in-RAM integration from snapshot power | Compact minute/hour/day summaries with coverage, quality, gaps and separately labelled device counters |
 | Events | Change-based detector in the Omarchy owner | Existing bounded rotating event journal; no per-poll or unchanged-value events |
 | Research/Diagnostics | Explicit operator-started session | Isolated SQLite capture with selected channels, duration and byte quota; raw-before-decode preserved |
@@ -90,6 +90,16 @@ Local owner state files:
   API; the Viewer proxies these as
   `/api/v1/devices/inverter_home/recording-sessions[/start|stop]`.
 * `GET /v1/sessions/{id}/history` — bounded read-only session history.
+* `GET /v1/history/blocks` — bounded read-only retained raw AC/PV/state block
+  observations with incremental `after` cursor, exact block timestamps,
+  provenance/outcome and window retention facts; used by the Viewer to
+  reconstruct missing supported electrical/calculated measurements without
+  decoded duplication or additional Modbus requests.
+* Summary storage status/counts/bounds are cached and incrementally maintained
+  on summary writes/prunes (with a one-time initialization and consistency
+  refresh for manual SQL) so History and `/v1/status` do not scan the summary
+  table on every request; missing WAL/SHM sidecars remain explicit unavailable
+  without side effects.
 * Settings reuses the existing measurement-storage section: it shows RAM ring,
   compact summary counts and an explicit Research/Diagnostics capture control.
   It does not add a new workspace or continuous-research UI.
@@ -168,4 +178,10 @@ At 1 Hz, legacy continuous ARI history is millions of measurement rows/day and
 hundreds of MB to >1 GB/day per device. The RAM-first normal path instead keeps
 a bounded 15-minute RAM ring (typically a few MB), compact summaries (tens of
 MB per bounded retention window), a small event journal and a <1 MB atomic
-checkpoint. Detailed capture is limited to explicit session quotas.
+checkpoint. Detailed capture is limited to explicit session quotas. Retained
+raw AC/PV/state block observations add only small bounded RAM metadata; the
+Viewer decodes/derives missing supported measurements on demand and caches
+bounded raw observations locally. See
+[history performance and reconstruction](engineering/history-performance-reconstruction.md)
+for synthetic/host-baseline measurements and the conditional 60-minute
+compact raw-block buffer investigation.

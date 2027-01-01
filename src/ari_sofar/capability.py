@@ -34,6 +34,40 @@ def ac_mask_applicable(item) -> bool:
             and AC_MASK_ADDRESS <= address < AC_MASK_ADDRESS + AC_MASK_SPAN)
 
 
+def annotate_ac_measurement_from_raw(item, raw_words, *, name=None):
+    """Annotate one AC item from its own raw AC block words.
+
+    Used by on-demand Viewer reconstruction from retained raw blocks (no
+    database row is required).  Same mask span/bit rule and diagnostic
+    presentation rule as :func:`annotate_ac_measurements`.
+    """
+    name = name or item.get("name")
+    address = item.get("raw_address")
+    item["capability_status"] = "unknown"
+    item.pop("diagnostic_display", None)
+    item.pop("diagnostic_reason", None)
+    if not (isinstance(address, int) and not isinstance(address, bool) and
+            AC_MASK_ADDRESS <= address < AC_MASK_ADDRESS + AC_MASK_SPAN):
+        return item
+    if not isinstance(raw_words, (list, tuple)) or \
+            len(raw_words) < AC_MASK_WORDS:
+        return item
+    mask_words = list(raw_words[:AC_MASK_WORDS])
+    if not _valid_mask_words(mask_words):
+        return item
+    try:
+        supported = mask_supports(tuple(mask_words), AC_MASK_ADDRESS, address)
+    except (TypeError, ValueError):
+        return item
+    item["capability_status"] = "supported" if supported else "unsupported"
+    if not supported and name in DIAGNOSTIC_PHASE_ACTIVE_POWER_NAMES:
+        item["diagnostic_display"] = True
+        item["diagnostic_reason"] = (
+            "mask_unsupported_phase_active_power; diagnostic arithmetic only, "
+            "not independently validated")
+    return item
+
+
 def annotate_ac_measurements(db, items):
     """One authoritative capability/diagnostic annotation for stored rows.
 

@@ -21,7 +21,7 @@ from ..gateway.security import TokenFileError, load_owner_only_token
 from ..transport.channel import is_loopback_host
 from ..compatibility import check_component_identity
 from . import SNAPSHOT_CONTRACT
-from .recorder import HISTORY_CONTRACT
+from .recorder import HISTORY_CONTRACT, RAW_HISTORY_CONTRACT
 
 MAX_RESPONSE_BYTES = 4 * 1024 * 1024
 DEFAULT_MAX_CONNECTIONS = 4
@@ -545,6 +545,46 @@ class SnapshotClient:
                 parsed.get("physical_write_capability") is not False:
             raise SnapshotClientError(
                 "history response does not declare read-only/no-write capability",
+                category="snapshot_invalid_response")
+        return parsed
+
+    def fetch_raw_history(self, *, start: str | None = None,
+                          end: str | None = None,
+                          blocks: Iterable[str] | str | None = None,
+                          limit: int = 1000, after: int | None = None
+                          ) -> dict[str, Any]:
+        params: list[tuple[str, str]] = [("limit", str(int(limit)))]
+        if start is not None:
+            params.append(("start", str(start)))
+        if end is not None:
+            params.append(("end", str(end)))
+        if blocks is not None:
+            if isinstance(blocks, str):
+                blocks = [blocks]
+            for block in blocks:
+                params.append(("block", str(block)))
+        if after is not None:
+            params.append(("after", str(int(after))))
+        path = "/v1/history/blocks"
+        if params:
+            path += "?" + urlencode(params)
+        parsed = self._request("GET", path)
+        if parsed.get("contract") != RAW_HISTORY_CONTRACT:
+            raise SnapshotClientError(
+                "raw history response contract mismatch",
+                category="snapshot_invalid_response")
+        if "device_id" in parsed and parsed.get("device_id") != self.expected_device_id:
+            raise SnapshotClientError(
+                "raw history device identity mismatch",
+                category="snapshot_identity_mismatch")
+        if not isinstance(parsed.get("observations"), list):
+            raise SnapshotClientError(
+                "raw history response missing observations",
+                category="snapshot_invalid_response")
+        if parsed.get("read_only") is not True or \
+                parsed.get("physical_write_capability") is not False:
+            raise SnapshotClientError(
+                "raw history response does not declare read-only/no-write capability",
                 category="snapshot_invalid_response")
         return parsed
 

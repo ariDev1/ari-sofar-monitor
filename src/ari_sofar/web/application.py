@@ -1215,6 +1215,13 @@ class MonitorRuntime:
                 close_snapshot_cache_for_devices, self.settings.devices)
         except Exception:
             pass
+        try:
+            from .history_reconstruction import (
+                close_raw_observation_cache_for_devices)
+            await asyncio.to_thread(
+                close_raw_observation_cache_for_devices, self.settings.devices)
+        except Exception:
+            pass
         if self._system_log_app_started:
             self.record_system_event(
                 event_type="application_stopped", message="Monitoring service stopped",

@@ -24,6 +24,7 @@ from typing import Any, Callable, Iterable, Mapping
 
 from ..storage_support import (
     ReadOnlySqliteUnavailable, open_sqlite_readonly,
+    read_only_sqlite_unavailable_reason,
 )
 from ..private_fs import (ensure_private_dir, ensure_private_parent,
                           secure_sqlite_files)
@@ -47,10 +48,10 @@ from ..energy_accounting import (
 from .recorder import (
     ALL_CHANNELS, BLOCK_FIELDS, DEFAULT_HISTORY_LIMIT, DERIVED_COUNTER_NAMES,
     DERIVED_ENERGY_COUNTERS, DIRECTIONAL_ENERGY_COUNTER_SPECS,
-    HISTORY_CONTRACT, MAX_HISTORY_LIMIT, LocalAcquisitionRecorder,
-    PCU_ENERGY_KINDS, decode_block_fields, is_known_channel,
-    null_block_fields, pcu_attribution_withheld_reason, pcu_energy_channel,
-    pcu_energy_module_id,
+    HISTORY_CONTRACT, MAX_HISTORY_LIMIT, RAW_HISTORY_CONTRACT,
+    LocalAcquisitionRecorder, PCU_ENERGY_KINDS, decode_block_fields,
+    is_known_channel, null_block_fields, pcu_attribution_withheld_reason,
+    pcu_energy_channel, pcu_energy_module_id,
 )
 
 SUMMARY_CONTRACT = "ari_sofar_compact_summaries_v1"
@@ -120,6 +121,8 @@ _ESSENTIAL_BLOCK_NAMES = frozenset({
     "ac", "pv", "battery", "load_mask", "load_total", "load_l1", "load_l2",
     "load_l3",
 })
+_RAW_HISTORY_BLOCK_NAMES = frozenset({"ac", "pv", "state"})
+_RAW_HISTORY_BLOCKS = _RAW_HISTORY_BLOCK_NAMES
 
 
 def _utc(value: datetime) -> datetime:
@@ -239,6 +242,43 @@ def _validate_history_args(*, start: Any = None, end: Any = None,
     return start_dt, end_dt, channel_list, after
 
 
+def _validate_raw_history_args(*, start: Any = None, end: Any = None,
+                               blocks: Any = None,
+                               limit: int = DEFAULT_HISTORY_LIMIT,
+                               after: int | None = None):
+    if limit < 1 or limit > MAX_HISTORY_LIMIT:
+        raise ValueError(f"limit must be 1..{MAX_HISTORY_LIMIT}")
+    end_dt = _parse_ts(end) if end is not None else datetime.now(timezone.utc)
+    start_dt = _parse_ts(start) if start is not None else end_dt - timedelta(hours=1)
+    if start_dt > end_dt:
+        raise ValueError("start must not exceed end")
+    if end_dt - start_dt > timedelta(seconds=3660):
+        raise ValueError("raw history window must be no longer than 60 minutes")
+    if blocks is None:
+        block_list = ["ac", "pv"]
+    else:
+        if isinstance(blocks, str):
+            blocks = [blocks]
+        block_list = []
+        for item in blocks:
+            if not isinstance(item, str) or not item.strip():
+                raise ValueError("block must be a non-empty string")
+            for part in item.split(","):
+                name = part.strip()
+                if not name:
+                    continue
+                if name not in _RAW_HISTORY_BLOCKS:
+                    raise ValueError(f"unknown raw history block: {name}")
+                if name not in block_list:
+                    block_list.append(name)
+        if not block_list:
+            raise ValueError("at least one raw history block is required")
+    if after is not None and (isinstance(after, bool) or not isinstance(after, int)
+                              or after < 0):
+        raise ValueError("after must be a non-negative integer")
+    return start_dt, end_dt, block_list, after
+
+
 class RamHistory:
     """Bounded 15-minute decoded history plus latest raw block provenance."""
 
@@ -251,6 +291,7 @@ class RamHistory:
         self._raw_blocks: dict[int, dict[str, Any]] = {}
         self._raw_order: deque[int] = deque()
         self._next_measurement_id = 1
+        self._next_raw_block_id = 1
         self._sample_count = 0
         self._block_count = 0
 
@@ -287,7 +328,23 @@ class RamHistory:
                 self._sample_count += len(new_entries)
             self._block_count += len(blocks_raw)
             if blocks_raw:
-                self._raw_blocks[sequence] = dict(blocks_raw)
+                raw_records: dict[str, Any] = {}
+                for name, value in blocks_raw.items():
+                    if isinstance(value, Mapping):
+                        record = dict(value)
+                        record.setdefault("block_name", name)
+                        raw_words = record.get("raw_words")
+                        record["raw_words"] = (
+                            raw_words if isinstance(raw_words, list) else None)
+                        record["raw_block_id"] = self._next_raw_block_id
+                        self._next_raw_block_id += 1
+                        raw_records[name] = record
+                    else:
+                        # Non-AC/PV/state blocks retain the compact legacy list
+                        # representation used by include_raw provenance.
+                        raw_records[name] = (
+                            list(value) if isinstance(value, list) else None)
+                self._raw_blocks[sequence] = raw_records
                 self._raw_order.append(sequence)
                 while len(self._raw_order) > _MAX_RING_RAW_CYCLES:
                     old = self._raw_order.popleft()
@@ -329,6 +386,8 @@ class RamHistory:
                 if include_raw:
                     block = self._raw_blocks.get(item.get("sequence"), {}).get(
                         item.get("block_name"))
+                    if isinstance(block, Mapping):
+                        block = block.get("raw_words")
                     item["raw_words"] = block
                 else:
                     item.pop("raw_words", None)
@@ -344,17 +403,77 @@ class RamHistory:
             "next_after": page[-1]["measurement_id"] if has_more and page else None,
         }
 
+    def query_raw_blocks(self, *, blocks: list[str], start: datetime,
+                         end: datetime, limit: int,
+                         after: int | None) -> dict[str, Any]:
+        """Page retained raw block observations directly (not decoded cycles).
+
+        Enumerating the compact raw-block chronology rather than the decoded
+        sample ring is essential when raw retention and decoded retention
+        differ.  Every observation keeps its block timestamp, outcome,
+        catalogue/provenance metadata and original raw words or explicit
+        missingness.  Locking is limited to collecting references; copying and
+        serialization happen outside the ring/acquisition locks.
+        """
+        block_set = set(blocks)
+        with self._lock:
+            selected: list[tuple[datetime, int, Mapping[str, Any]]] = []
+            oldest_at: datetime | None = None
+            newest_at: datetime | None = None
+            total = 0
+            for sequence in self._raw_order:
+                records = self._raw_blocks.get(sequence, {})
+                for name, record in records.items():
+                    if name not in block_set or not isinstance(record, Mapping):
+                        continue
+                    total += 1
+                    recorded_raw = record.get("recorded_at") or record.get(
+                        "response_received_at") or record.get("request_started_at")
+                    recorded = _maybe_ts(recorded_raw)
+                    if recorded is None:
+                        recorded = start
+                    if oldest_at is None or recorded < oldest_at:
+                        oldest_at = recorded
+                    if newest_at is None or recorded > newest_at:
+                        newest_at = recorded
+                    raw_id = record.get("raw_block_id")
+                    if not isinstance(raw_id, int) or isinstance(raw_id, bool):
+                        raw_id = 0
+                    if after is not None and raw_id <= after:
+                        continue
+                    if recorded < start or recorded > end:
+                        continue
+                    selected.append((recorded, raw_id, record))
+            selected.sort(key=lambda item: (item[0], item[1]))
+            page_items = selected[:limit + 1]
+            has_more = len(page_items) > limit
+            page_items = page_items[:limit]
+            observations = [dict(record) for _recorded, _raw_id, record in page_items]
+        return {
+            "observations": observations,
+            "has_more": has_more,
+            "oldest_id": observations[0]["raw_block_id"] if observations else None,
+            "newest_id": observations[-1]["raw_block_id"] if observations else None,
+            "next_after": (observations[-1]["raw_block_id"]
+                           if has_more and observations else None),
+            "oldest_available_at": _iso(oldest_at) if oldest_at else None,
+            "newest_available_at": _iso(newest_at) if newest_at else None,
+            "available_observations": total,
+            "maximum_raw_cycles": _MAX_RING_RAW_CYCLES,
+        }
+
     def status(self, now: datetime | None = None) -> dict[str, Any]:
         now = now or datetime.now(timezone.utc)
         with self._lock:
-            times = [entry["at"] for entry in self._cycles]
+            oldest = self._cycles[0]["at"] if self._cycles else None
+            newest = self._cycles[-1]["at"] if self._cycles else None
             return {
                 "enabled": True,
                 "history_seconds": self.history_seconds,
                 "measurement_rows": self._sample_count,
                 "block_rows": self._block_count,
-                "oldest_recorded_at": _iso(min(times)) if times else None,
-                "newest_recorded_at": _iso(max(times)) if times else None,
+                "oldest_recorded_at": _iso(oldest) if oldest is not None else None,
+                "newest_recorded_at": _iso(newest) if newest is not None else None,
                 "db_bytes": 0,
                 "in_memory": True,
             }
@@ -2606,6 +2725,14 @@ class SummaryStore:
         self.hour_retention_days = int(hour_retention_days)
         self.day_retention_days = int(day_retention_days)
         self._lock = threading.RLock()
+        self._meta_lock = threading.RLock()
+        self._meta_counts: dict[str, int] = {
+            "minute": 0, "hour": 0, "day": 0}
+        self._meta_oldest: str | None = None
+        self._meta_newest: str | None = None
+        self._metadata_ready = False
+        self._known_total_changes: int | None = None
+        self._closed = False
         self._last_error: str | None = None
         ensure_private_parent(self.path)
         ensure_private_dir(self.path.parent)
@@ -2667,8 +2794,7 @@ class SummaryStore:
                 for row in self.db.execute(
                     "SELECT key, value FROM summary_meta").fetchall()
             }
-            existing_rows = int(self.db.execute(
-                "SELECT COUNT(*) FROM summary_rows").fetchone()[0])
+            counts, bounds, existing_rows = self._query_metadata_locked()
             had_per_row_bms_provenance = (
                 "bms_scaling_profile" in existing and
                 "bms_scaling_provenance" in existing)
@@ -2702,6 +2828,77 @@ class SummaryStore:
                     (SUMMARY_BMS_NULL_PROVENANCE_KEY, legacy_null))
             self._legacy_null_provenance = str(legacy_null)
             self.db.commit()
+            with self._meta_lock:
+                self._meta_counts = counts
+                self._meta_oldest = bounds[0]
+                self._meta_newest = bounds[1]
+                self._metadata_ready = True
+                self._known_total_changes = self.db.total_changes
+
+    def _query_metadata_locked(self) -> tuple[dict[str, int], tuple[str | None, str | None], int]:
+        """One-time/on-demand metadata refresh; never used on the status hot path."""
+        counts = {"minute": 0, "hour": 0, "day": 0}
+        for row in self.db.execute(
+                "SELECT resolution, COUNT(*) FROM summary_rows GROUP BY resolution"):
+            resolution = str(row[0])
+            if resolution in counts:
+                counts[resolution] = int(row[1])
+        raw_bounds = self.db.execute(
+            "SELECT MIN(bucket_start), MAX(bucket_start) FROM summary_rows"
+        ).fetchone()
+        bounds = (raw_bounds[0], raw_bounds[1]) if raw_bounds else (None, None)
+        return counts, bounds, sum(counts.values())
+
+    def _recompute_metadata(self) -> tuple[str | None, dict[str, int], tuple[str | None, str | None]]:
+        with self._lock:
+            try:
+                counts, bounds, _total = self._query_metadata_locked()
+            except sqlite3.Error as exc:
+                reason = "sqlite_read_only_inspection_failed"
+                self._last_error = f"{type(exc).__name__}: {exc}"
+                with self._meta_lock:
+                    self._metadata_ready = False
+                return reason, {"minute": 0, "hour": 0, "day": 0}, (None, None)
+            with self._meta_lock:
+                self._meta_counts = counts
+                self._meta_oldest = bounds[0]
+                self._meta_newest = bounds[1]
+                self._metadata_ready = True
+                try:
+                    self._known_total_changes = self.db.total_changes
+                except sqlite3.Error:
+                    self._known_total_changes = None
+            return None, counts, bounds
+
+    def _update_bounds_meta_locked(self, bucket_start: str | None) -> None:
+        if not isinstance(bucket_start, str) or not bucket_start:
+            return
+        if self._meta_oldest is None or bucket_start < self._meta_oldest:
+            self._meta_oldest = bucket_start
+        if self._meta_newest is None or bucket_start > self._meta_newest:
+            self._meta_newest = bucket_start
+
+    def _recompute_bounds_after_prune_locked(self) -> tuple[str | None, str | None]:
+        mins: list[str] = []
+        maxs: list[str] = []
+        for resolution in ("minute", "hour", "day"):
+            first = self.db.execute(
+                """SELECT bucket_start FROM summary_rows
+                   INDEXED BY summary_bucket
+                   WHERE device_id=? AND resolution=?
+                   ORDER BY bucket_start ASC LIMIT 1""",
+                (self.device_id, resolution)).fetchone()
+            last = self.db.execute(
+                """SELECT bucket_start FROM summary_rows
+                   INDEXED BY summary_bucket
+                   WHERE device_id=? AND resolution=?
+                   ORDER BY bucket_start DESC LIMIT 1""",
+                (self.device_id, resolution)).fetchone()
+            if first is not None:
+                mins.append(str(first[0]))
+            if last is not None:
+                maxs.append(str(last[0]))
+        return (min(mins) if mins else None, max(maxs) if maxs else None)
 
     @staticmethod
     def _bucket(dt: datetime, resolution: str) -> datetime:
@@ -3006,6 +3203,9 @@ class SummaryStore:
             return
         with self._lock:
             try:
+                pending_counts = {"minute": 0, "hour": 0, "day": 0}
+                pending_buckets: list[str] = []
+                pending = (pending_counts, pending_buckets)
                 with self.db:
                     affected_hours: set[tuple[str, str, datetime]] = set()
                     affected_days: set[tuple[str, datetime]] = set()
@@ -3024,6 +3224,8 @@ class SummaryStore:
                              incoming["channel"])).fetchone()
                         if existing_row is None:
                             self._insert_minute_row(incoming)
+                            pending_counts["minute"] += 1
+                            pending_buckets.append(str(incoming["bucket_start"]))
                             merged = incoming
                         else:
                             existing = self._row_dict(existing_row)
@@ -3072,17 +3274,28 @@ class SummaryStore:
                     for device_id, channel, hour_start in sorted(
                             affected_hours, key=lambda item: (item[1], item[2])):
                         self._rollup(device_id, channel, "minute",
-                                     "hour", hour_start)
+                                     "hour", hour_start, pending=pending)
                     for device_id, day_start in sorted(
                             affected_days, key=lambda item: (item[0], item[1])):
-                        self._rollup_day(device_id, day_start)
+                        self._rollup_day(device_id, day_start, pending=pending)
+                with self._meta_lock:
+                    if self._metadata_ready:
+                        for resolution, count in pending_counts.items():
+                            self._meta_counts[resolution] = (
+                                self._meta_counts.get(resolution, 0) + count)
+                        for bucket in pending_buckets:
+                            self._update_bounds_meta_locked(bucket)
+                    try:
+                        self._known_total_changes = self.db.total_changes
+                    except sqlite3.Error:
+                        self._known_total_changes = None
                 self._last_error = None
             except sqlite3.Error as exc:
                 self._last_error = f"{type(exc).__name__}: {exc}"
                 raise
 
     def _rollup(self, device_id: str, channel: str, source_res: str,
-                target_res: str, bucket_start: datetime) -> None:
+                target_res: str, bucket_start: datetime, *, pending=None) -> None:
         end = bucket_start + (timedelta(hours=1) if target_res == "hour"
                               else timedelta(days=1))
         rows = self.db.execute("""SELECT * FROM summary_rows
@@ -3091,9 +3304,11 @@ class SummaryStore:
             ORDER BY bucket_start, summary_id""",
             (device_id, channel, source_res, _iso(bucket_start),
              _iso(end))).fetchall()
-        self._write_rollup(device_id, channel, target_res, bucket_start, rows)
+        self._write_rollup(device_id, channel, target_res, bucket_start,
+                           rows, pending=pending)
 
-    def _rollup_day(self, device_id: str, day_start: datetime) -> None:
+    def _rollup_day(self, device_id: str, day_start: datetime, *,
+                    pending=None) -> None:
         end = day_start + timedelta(days=1)
         channels = [row[0] for row in self.db.execute(
             """SELECT DISTINCT channel FROM summary_rows
@@ -3105,10 +3320,12 @@ class SummaryStore:
                   AND bucket_start>=? AND bucket_start<?
                 ORDER BY bucket_start, summary_id""",
                 (device_id, channel, _iso(day_start), _iso(end))).fetchall()
-            self._write_rollup(device_id, channel, "day", day_start, rows)
+            self._write_rollup(device_id, channel, "day", day_start, rows,
+                               pending=pending)
 
     def _write_rollup(self, device_id: str, channel: str, resolution: str,
-                      bucket_start: datetime, rows: list[sqlite3.Row]) -> None:
+                      bucket_start: datetime, rows: list[sqlite3.Row], *,
+                      pending=None) -> None:
         if not rows:
             return
         expected_seconds = 3600.0 if resolution == "hour" else 86400.0
@@ -3209,6 +3426,10 @@ class SummaryStore:
                 else:
                     rollup_provenance = \
                         BMS_SCALING_PROVENANCE_AMBIGUOUS_MIXED
+        existing_rollup = self.db.execute(
+            """SELECT 1 FROM summary_rows
+               WHERE device_id=? AND resolution=? AND bucket_start=? AND channel=?""",
+            (device_id, resolution, _iso(bucket_start), channel)).fetchone()
         details = {
             "expected_seconds": expected_seconds,
             "covered_seconds": valid_covered,
@@ -3256,10 +3477,15 @@ class SummaryStore:
              delta_start, delta_end, integration_basis,
              json.dumps(details, sort_keys=True, separators=(",", ":")),
              max_gap_s, rollup_profile, rollup_provenance))
+        if pending is not None and existing_rollup is None:
+            pending_counts, pending_buckets = pending
+            pending_counts[resolution] += 1
+            pending_buckets.append(_iso(bucket_start))
 
     def prune(self, now: datetime | None = None) -> int:
         now = now or datetime.now(timezone.utc)
         removed = 0
+        removed_by_resolution = {"minute": 0, "hour": 0, "day": 0}
         with self._lock:
             try:
                 for resolution, days in (
@@ -3270,8 +3496,25 @@ class SummaryStore:
                     cursor = self.db.execute("""DELETE FROM summary_rows
                         WHERE resolution=? AND bucket_start<?""",
                         (resolution, _iso(cutoff)))
-                    removed += max(0, cursor.rowcount)
+                    deleted = max(0, cursor.rowcount)
+                    removed += deleted
+                    removed_by_resolution[resolution] = deleted
                 self.db.commit()
+                bounds = None
+                if removed:
+                    bounds = self._recompute_bounds_after_prune_locked()
+                with self._meta_lock:
+                    if self._metadata_ready:
+                        for resolution, deleted in removed_by_resolution.items():
+                            if deleted:
+                                self._meta_counts[resolution] = max(
+                                    0, self._meta_counts.get(resolution, 0) - deleted)
+                        if bounds is not None:
+                            self._meta_oldest, self._meta_newest = bounds
+                    try:
+                        self._known_total_changes = self.db.total_changes
+                    except sqlite3.Error:
+                        self._known_total_changes = None
                 try:
                     self.db.execute("PRAGMA incremental_vacuum(64)")
                 except sqlite3.Error:
@@ -3460,30 +3703,45 @@ class SummaryStore:
         }
 
     def status(self) -> dict[str, Any]:
+        """Return cached/incrementally maintained summary storage metadata.
+
+        The status/history hot path must not execute COUNT(*) or MIN/MAX scans
+        over summary_rows.  Counts and bounds are initialized once in
+        __init__, maintained transactionally on write/prune, and verified
+        against the connection change counter so direct/manual SQL edits still
+        refresh accurately.  Missing WAL sidecars preserve the read-only
+        no-side-effect guard.
+        """
         unavailable_reason = None
-        try:
-            db = open_sqlite_readonly(
-                self.path, timeout=5, busy_timeout_ms=5000,
-                allow_clean_closed_immutable=False)
-            try:
-                counts = {res: db.execute(
-                    """SELECT COUNT(*) FROM summary_rows WHERE resolution=?""",
-                    (res,)).fetchone()[0] for res in ("minute", "hour", "day")}
-                bounds = db.execute(
-                    "SELECT MIN(bucket_start),MAX(bucket_start) FROM summary_rows"
-                ).fetchone()
-            finally:
-                db.close()
-        except ReadOnlySqliteUnavailable as exc:
-            counts = {"minute": 0, "hour": 0, "day": 0}
-            bounds = (None, None)
-            unavailable_reason = exc.reason
-            self._last_error = f"{exc.reason}: {exc}"
-        except sqlite3.Error as exc:
-            counts = {"minute": 0, "hour": 0, "day": 0}
-            bounds = (None, None)
+        counts = {"minute": 0, "hour": 0, "day": 0}
+        bounds: tuple[str | None, str | None] = (None, None)
+        if not self.path.is_file():
             unavailable_reason = "sqlite_read_only_inspection_failed"
-            self._last_error = f"{type(exc).__name__}: {exc}"
+            self._last_error = f"{unavailable_reason}: summary database missing"
+        else:
+            unavailable_reason = read_only_sqlite_unavailable_reason(
+                self.path, allow_clean_closed_immutable=False)
+            if unavailable_reason is not None:
+                self._last_error = (
+                    f"{unavailable_reason}: WAL-mode SQLite database has no "
+                    "-shm sidecar; read-only access refused without creating sidecars")
+        if unavailable_reason is None:
+            with self._meta_lock:
+                counts = dict(self._meta_counts)
+                bounds = (self._meta_oldest, self._meta_newest)
+                ready = self._metadata_ready
+                known = self._known_total_changes
+            try:
+                current_changes = self.db.total_changes
+            except sqlite3.Error:
+                current_changes = known
+            if not ready or (current_changes is not None and
+                             current_changes != known):
+                error, counts, bounds = self._recompute_metadata()
+                if error is not None:
+                    unavailable_reason = error
+                    counts = {"minute": 0, "hour": 0, "day": 0}
+                    bounds = (None, None)
         total = 0
         for suffix in ("", "-wal", "-shm"):
             try:
@@ -3510,6 +3768,7 @@ class SummaryStore:
 
     def close(self) -> None:
         with self._lock:
+            self._closed = True
             try:
                 self.db.commit()
             except sqlite3.Error:
@@ -4092,7 +4351,40 @@ class RamFirstRuntime:
             raw_list = block.get("raw_words")
             if not isinstance(raw_list, list):
                 raw_list = block.get("withheld_raw_words")
-            raw_blocks[name] = list(raw_list) if isinstance(raw_list, list) else None
+            outcome = str(block.get("outcome") or "unavailable")
+            fresh = bool(block.get("fresh"))
+            capture_time = _block_capture_time(block)
+            sample_time = (capture_time
+                           if outcome == "success" and fresh and
+                           capture_time is not None else generated)
+            raw_words = list(raw_list) if isinstance(raw_list, list) else None
+            if name not in _RAW_HISTORY_BLOCK_NAMES:
+                raw_blocks[name] = raw_words
+                continue
+            provenance = block.get("provenance")
+            provenance_copy = (dict(provenance)
+                               if isinstance(provenance, Mapping) else None)
+            catalogue_id = snapshot.get("catalogue_id")
+            catalogue_version = snapshot.get("catalogue_version")
+            if isinstance(provenance, Mapping):
+                catalogue_id = provenance.get("catalogue_id") or catalogue_id
+                catalogue_version = (provenance.get("catalogue_version") or
+                                     catalogue_version)
+            raw_blocks[name] = {
+                "block_name": name,
+                "raw_words": raw_words,
+                "outcome": outcome,
+                "fresh": fresh,
+                "error_category": block.get("error_category"),
+                "error": block.get("error"),
+                "request_started_at": block.get("request_started_at"),
+                "response_received_at": block.get("response_received_at"),
+                "recorded_at": _iso(sample_time),
+                "observed_sequence": block.get("observed_sequence"),
+                "catalogue_id": catalogue_id,
+                "catalogue_version": catalogue_version,
+                "provenance": provenance_copy,
+            }
         new_samples = [
             sample for sample in samples
             if sample.get("block_name") in changed_blocks]
@@ -4263,6 +4555,67 @@ class RamFirstRuntime:
         if self._stop.is_set() and self._queue.empty():
             return
 
+    def raw_history(self, *, start: Any = None, end: Any = None,
+                    blocks: Any = None, limit: int = DEFAULT_HISTORY_LIMIT,
+                    after: int | None = None) -> dict[str, Any]:
+        start_dt, end_dt, block_list, after = _validate_raw_history_args(
+            start=start, end=end, blocks=blocks, limit=limit, after=after)
+        with self._lock:
+            ring = self.ring
+        result = ring.query_raw_blocks(
+            blocks=block_list, start=start_dt, end=end_dt,
+            limit=limit, after=after)
+        oldest_available = _maybe_ts(result.get("oldest_available_at"))
+        newest_available = _maybe_ts(result.get("newest_available_at"))
+        retention_truncated = bool(
+            oldest_available is not None and
+            start_dt < oldest_available - timedelta(seconds=1))
+        return {
+            "contract": RAW_HISTORY_CONTRACT,
+            "read_only": True,
+            "physical_write_capability": False,
+            "device_id": self.device_id,
+            "enabled": True,
+            "start": _iso(start_dt),
+            "end": _iso(end_dt),
+            "blocks": block_list,
+            "limit": limit,
+            "after": after,
+            "next_after": result.get("next_after"),
+            "has_more": bool(result.get("has_more")),
+            "count": len(result["observations"]),
+            "observations": result["observations"],
+            "catalogue_id": self.catalogue_id,
+            "catalogue_version": self.catalogue_version,
+            "history_session": self.history_session_id,
+            "resolution": "exact_raw_block_observation",
+            "exact_samples": True,
+            "raw_history_seconds": ring.history_seconds,
+            "retention": {
+                "history_seconds": ring.history_seconds,
+                "maximum_raw_cycles": result.get("maximum_raw_cycles"),
+                "oldest_available_at": result.get("oldest_available_at"),
+                "newest_available_at": result.get("newest_available_at"),
+                "available_observations": result.get(
+                    "available_observations", 0),
+                "exact_raw_samples": True,
+            },
+            "window": {
+                "requested_start": _iso(start_dt),
+                "requested_end": _iso(end_dt),
+                "exact_samples": True,
+                "resolution": "exact_raw_block_observation",
+                "oldest_available_at": result.get("oldest_available_at"),
+                "newest_available_at": result.get("newest_available_at"),
+                "retention_truncated": retention_truncated,
+                "older_than_retained_raw_blocks": bool(
+                    oldest_available is not None and
+                    end_dt < oldest_available - timedelta(seconds=1)),
+            },
+            "additional_modbus_requests": False,
+            "reconstruction_basis": "retained_raw_acquisition_blocks",
+        }
+
     def history(self, *, start: Any = None, end: Any = None,
                 channels: Any = None, limit: int = DEFAULT_HISTORY_LIMIT,
                 after: int | None = None, include_raw: bool = False) -> dict[str, Any]:
@@ -4337,69 +4690,105 @@ class RamFirstRuntime:
                 "db_bytes": summary_status.get("db_bytes") or 0,
                 "measurement_rows": ring_status.get("measurement_rows", 0),
             },
+            "window": {
+                "requested_start": _iso(start_dt),
+                "requested_end": _iso(end_dt),
+                "resolution": resolution,
+                "exact_samples": resolution == "raw_ram",
+                "raw_retention_started_at": ring_status.get(
+                    "oldest_recorded_at"),
+                "raw_retention_ended_at": ring_status.get(
+                    "newest_recorded_at"),
+                "requested_before_raw_retention": bool(
+                    ring_oldest is not None and
+                    start_dt < ring_oldest - timedelta(seconds=1)),
+                "raw_window_truncated": bool(
+                    resolution == "raw_ram" and ring_oldest is not None and
+                    start_dt < ring_oldest - timedelta(seconds=1)),
+            },
             "read_only_source": True,
         }
 
     def status(self) -> dict[str, Any]:
+        # Capture only cheap in-memory values under the acquisition lock.
+        # Ring/summary/session inspection and file stat happen outside it so a
+        # status/history poll never stalls acquisition or control cycles.
+        now = _utc(self._wall_clock())
         with self._lock:
-            ring = self.ring.status(_utc(self._wall_clock()))
-            summaries = (self.store.status() if self.store is not None else
-                         {"enabled": False, "measurement_rows": 0, "db_bytes": 0})
-            result = {
-                "enabled": self.config.recording.enabled,
-                "mode": self.config.recording.mode,
-                "closed": self._closed,
-                "path_name": "summaries.sqlite3",
-                "ram_history": ring,
-                "summaries": summaries,
-                "energy": {
-                    "updated_at": _iso(self._wall_clock()),
-                    "counters": {name: {
-                        "value_wh": item["value_wh"],
-                        "last_sample_at": item["last_sample_at"],
-                    } for name, item in self.energy.counters.items()},
-                    "persisted_checkpoint": self._checkpoint_path.name,
-                    "checkpoint_schema": ENERGY_CHECKPOINT_SCHEMA_V2,
-                    "checkpoint_schema_loaded": self.energy.checkpoint_schema_loaded,
-                    "checkpoint_recovery": self._checkpoint_recovery,
-                    "max_uncheckpointed_loss_s":
-                        self.energy.checkpoint_interval_s,
-                    "max_uncheckpointed_loss_basis": (
-                        "energy checkpoint interval; crash may lose at most "
-                        "one uncheckpointed interval with explicit continuity reset"),
-                    "interval_semantics": INTERVAL_SEMANTICS,
-                    "directional_definition": dict(DIRECTIONAL_DEFINITION),
-                    "source_conventions": {
-                        channel: source_convention(channel)
-                        for channel in sorted(SOURCE_CONVENTIONS)
-                    },
+            enabled = self.config.recording.enabled
+            mode = self.config.recording.mode
+            closed = self._closed
+            energy_updated_at = _iso(self._wall_clock())
+            energy_counters = {name: {
+                "value_wh": item["value_wh"],
+                "last_sample_at": item["last_sample_at"],
+            } for name, item in self.energy.counters.items()}
+            checkpoint_schema_loaded = self.energy.checkpoint_schema_loaded
+            checkpoint_interval_s = self.energy.checkpoint_interval_s
+            checkpoint_recovery = copy.deepcopy(self._checkpoint_recovery)
+            event_queue_dropped = self._dropped_tasks
+            summary_batches_dropped = self._dropped_summaries
+            last_prune_at = self._last_prune_at
+            last_error = self._last_error
+            ring_obj = self.ring
+            store_obj = self.store
+            protection_path = self._protection_path
+        ring = ring_obj.status(now)
+        summaries = (store_obj.status() if store_obj is not None else
+                     {"enabled": False, "measurement_rows": 0, "db_bytes": 0})
+        sessions = self.sessions.status()
+        retention_hours = ring_obj.history_seconds / 3600.0
+        max_rows = ring_obj.max_samples
+        return {
+            "enabled": enabled,
+            "mode": mode,
+            "closed": closed,
+            "path_name": "summaries.sqlite3",
+            "ram_history": ring,
+            "summaries": summaries,
+            "energy": {
+                "updated_at": energy_updated_at,
+                "counters": energy_counters,
+                "persisted_checkpoint": self._checkpoint_path.name,
+                "checkpoint_schema": ENERGY_CHECKPOINT_SCHEMA_V2,
+                "checkpoint_schema_loaded": checkpoint_schema_loaded,
+                "checkpoint_recovery": checkpoint_recovery,
+                "max_uncheckpointed_loss_s": checkpoint_interval_s,
+                "max_uncheckpointed_loss_basis": (
+                    "energy checkpoint interval; crash may lose at most "
+                    "one uncheckpointed interval with explicit continuity reset"),
+                "interval_semantics": INTERVAL_SEMANTICS,
+                "directional_definition": dict(DIRECTIONAL_DEFINITION),
+                "source_conventions": {
+                    channel: source_convention(channel)
+                    for channel in sorted(SOURCE_CONVENTIONS)
                 },
-                "event_queue_dropped": self._dropped_tasks,
-                "summary_batches_dropped": self._dropped_summaries,
-                "last_prune_at": self._last_prune_at,
-                "sessions": self.sessions.status(),
-                "protection_state": {
-                    "path_name": self._protection_path.name,
-                    "exists": self._protection_path.is_file(),
-                    "last_known_not_current_after_restart": True,
-                    "change_based_persistence": True,
-                },
-                "last_error": self._last_error,
-                "retention_hours": self.ring.history_seconds / 3600.0,
-                "max_rows": self.ring.max_samples,
-                "measurement_rows": ring["measurement_rows"] + int(
-                    summaries.get("measurement_rows") or 0),
-                "block_rows": ring["block_rows"],
-                "cycle_rows": ring["measurement_rows"],
-                "db_bytes": summaries.get("db_bytes") or 0,
-                "oldest_recorded_at": ring.get("oldest_recorded_at"),
-                "newest_recorded_at": ring.get("newest_recorded_at"),
-                "source": "existing_local_acquisition_snapshots",
-                "additional_modbus_requests": False,
-                "read_only_source": True,
-                "physical_write_capability": False,
-            }
-        return result
+            },
+            "event_queue_dropped": event_queue_dropped,
+            "summary_batches_dropped": summary_batches_dropped,
+            "last_prune_at": last_prune_at,
+            "sessions": sessions,
+            "protection_state": {
+                "path_name": protection_path.name,
+                "exists": protection_path.is_file(),
+                "last_known_not_current_after_restart": True,
+                "change_based_persistence": True,
+            },
+            "last_error": last_error,
+            "retention_hours": retention_hours,
+            "max_rows": max_rows,
+            "measurement_rows": ring["measurement_rows"] + int(
+                summaries.get("measurement_rows") or 0),
+            "block_rows": ring["block_rows"],
+            "cycle_rows": ring["measurement_rows"],
+            "db_bytes": summaries.get("db_bytes") or 0,
+            "oldest_recorded_at": ring.get("oldest_recorded_at"),
+            "newest_recorded_at": ring.get("newest_recorded_at"),
+            "source": "existing_local_acquisition_snapshots",
+            "additional_modbus_requests": False,
+            "read_only_source": True,
+            "physical_write_capability": False,
+        }
 
     def flush(self, timeout: float = 2.0) -> bool:
         """Wait for queued background writes (test/diagnostic convenience)."""

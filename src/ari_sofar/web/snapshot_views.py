@@ -259,6 +259,15 @@ class _DeviceSnapshotCache:
             client = self._history_client
         return client.fetch_history(**dict(kwargs))
 
+    def fetch_raw_history_sync(self, interface, kwargs: Mapping[str, Any]
+                               ) -> dict[str, Any]:
+        with self._lock:
+            if self._history_client is None:
+                self._history_client = snapshot_client_for_interface(
+                    interface, expected_device_id=self.device_id)
+            client = self._history_client
+        return client.fetch_raw_history(**dict(kwargs))
+
     def clear(self) -> None:
         with self._lock:
             self._snapshot = None
@@ -532,6 +541,26 @@ async def fetch_local_history_for_device(
     try:
         return await asyncio.to_thread(
             entry.fetch_history_sync, interface, kwargs)
+    except Exception as exc:
+        category = (str(getattr(exc, "category", "") or "")
+                    or "snapshot_unavailable")
+        if category in _DROP_CLIENT_CATEGORIES:
+            await asyncio.to_thread(entry.discard_history_client)
+        raise
+
+
+async def fetch_local_raw_history_for_device(
+        device, interface, *, start=None, end=None, blocks=None,
+        limit=1000, after=None) -> dict[str, Any]:
+    """Fetch one retained raw-block page through the persistent client."""
+    entry = _entry_for_interface(device, interface)
+    kwargs = {
+        "start": start, "end": end, "blocks": blocks,
+        "limit": limit, "after": after,
+    }
+    try:
+        return await asyncio.to_thread(
+            entry.fetch_raw_history_sync, interface, kwargs)
     except Exception as exc:
         category = (str(getattr(exc, "category", "") or "")
                     or "snapshot_unavailable")

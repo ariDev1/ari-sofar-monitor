@@ -25,6 +25,7 @@ from .pcu_commissioning import (
 )
 from .recorder import (
     DEFAULT_HISTORY_LIMIT, HISTORY_CONTRACT, MAX_HISTORY_LIMIT,
+    RAW_HISTORY_CONTRACT,
 )
 
 MAX_REQUEST_BYTES = 4096
@@ -268,6 +269,43 @@ def _history_query(parsed, query: dict[str, list[str]]) -> dict[str, Any]:
     }
 
 
+def _raw_history_query(parsed, query: dict[str, list[str]]) -> dict[str, Any]:
+    start = end = None
+    if "start" in query:
+        start = _history_time(query["start"][0], "start")
+    if "end" in query:
+        end = _history_time(query["end"][0], "end")
+    blocks: list[str] = []
+    for key in ("block", "blocks"):
+        for raw_value in query.get(key, []):
+            for part in raw_value.split(","):
+                if part.strip() and part.strip() not in blocks:
+                    blocks.append(part.strip())
+    raw_limit = (query.get("limit") or [str(DEFAULT_HISTORY_LIMIT)])[0]
+    try:
+        limit = int(raw_limit)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("invalid limit") from exc
+    if not 1 <= limit <= MAX_HISTORY_LIMIT:
+        raise ValueError(f"limit must be 1..{MAX_HISTORY_LIMIT}")
+    after = None
+    if "after" in query:
+        try:
+            after = int(query["after"][0])
+        except (TypeError, ValueError) as exc:
+            raise ValueError("invalid after cursor") from exc
+        if after < 0:
+            raise ValueError("after must be non-negative")
+    allowed = {"start", "end", "block", "blocks", "limit", "after"}
+    unknown = sorted(set(query) - allowed)
+    if unknown:
+        raise ValueError("unsupported query field(s): " + ", ".join(unknown))
+    return {
+        "start": start, "end": end, "blocks": blocks or None,
+        "limit": limit, "after": after,
+    }
+
+
 class LocalApiError(ValueError):
     pass
 
@@ -446,10 +484,30 @@ class _LocalHandler(BaseHTTPRequestHandler):
                 kwargs = _history_query(parsed, query)
                 result = owner.history(**kwargs)
             except (TypeError, ValueError) as exc:
+                message = str(exc)
+                category = ("history_channel_not_recorded"
+                            if message.startswith("unknown channel:")
+                            else "invalid_history_query")
                 self._json(400, {"contract": HISTORY_CONTRACT,
                                  "read_only": True,
                                  "physical_write_capability": False,
                                  "error": "invalid_history_query",
+                                 "error_category": category,
+                                 "message": message})
+                return
+            self._json(200, result)
+            return
+        if parsed.path == "/v1/history/blocks":
+            query = parse_qs(parsed.query, keep_blank_values=False)
+            try:
+                kwargs = _raw_history_query(parsed, query)
+                result = owner.raw_history(**kwargs)
+            except (TypeError, ValueError) as exc:
+                self._json(400, {"contract": RAW_HISTORY_CONTRACT,
+                                 "read_only": True,
+                                 "physical_write_capability": False,
+                                 "error": "invalid_raw_history_query",
+                                 "error_category": "invalid_raw_history_query",
                                  "message": str(exc)})
                 return
             self._json(200, result)

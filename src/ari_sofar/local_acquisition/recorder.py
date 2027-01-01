@@ -32,6 +32,7 @@ from ..private_fs import (ensure_private_dir, ensure_private_parent,
                           secure_sqlite_files)
 
 HISTORY_CONTRACT = "ari_sofar_local_acquisition_history_v1"
+RAW_HISTORY_CONTRACT = "ari_sofar_local_acquisition_raw_history_v1"
 HISTORY_SCHEMA = "ari_sofar_local_acquisition_history_schema_v1"
 MAX_HISTORY_LIMIT = 5000
 DEFAULT_HISTORY_LIMIT = 1000

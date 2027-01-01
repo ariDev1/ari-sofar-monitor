@@ -884,15 +884,20 @@ def test_shared_snapshot_history_routes_distinguish_unavailable_and_communicatio
     settings = Settings(database=str(database), catalogue_path="",
                         devices=(device,), retention_hours=6)
     query = {
-        "channel": "ac_voltage_l1",
+        "channel": "energy_counter_candidate_0684",
         "start": (datetime.now(timezone.utc) - timedelta(minutes=1)).isoformat(),
         "end": (datetime.now(timezone.utc) + timedelta(minutes=1)).isoformat(),
         "limit": 10,
     }
 
     async def unavailable(*_args, **_kwargs):
-        raise SnapshotClientError("invalid_history_query",
-                                  category="snapshot_invalid_request")
+        raise SnapshotClientError(
+            "unknown channel: energy_counter_candidate_0684",
+            category="history_channel_not_recorded")
+
+    async def invalid_request(*_args, **_kwargs):
+        raise SnapshotClientError("invalid after cursor",
+                                  category="invalid_history_query")
 
     async def communication_error(*_args, **_kwargs):
         raise SnapshotClientError("snapshot request failed: synthetic offline",
@@ -912,6 +917,15 @@ def test_shared_snapshot_history_routes_distinguish_unavailable_and_communicatio
                     "channel_not_recorded"
                 assert "not recorded by the shared local-acquisition history" in \
                     payload["history_unavailable"]["message"]
+            monkeypatch.setattr(routes, "_fetch_local_history", invalid_request)
+            for endpoint in ("history/series", "history"):
+                response = await client.get(
+                    f"/api/v1/devices/{device.id}/{endpoint}", params=query)
+                assert response.status == 400
+                payload = await response.json()
+                assert payload["error_category"] == "invalid_history_request"
+                assert "invalid after cursor" in payload["error"]
+                assert "history_unavailable" not in payload
             monkeypatch.setattr(routes, "_fetch_local_history", communication_error)
             for endpoint in ("history/series", "history"):
                 response = await client.get(

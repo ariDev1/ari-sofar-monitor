@@ -4379,6 +4379,14 @@ class LocalAcquisitionOwner:
             raise ValueError("operator recording sessions require RAM-first mode")
         return self.runtime.session_history(session_id, **kwargs)
 
+    def raw_history(self, *, start: Any = None, end: Any = None,
+                    blocks: Any = None, limit: int = DEFAULT_HISTORY_LIMIT,
+                    after: int | None = None) -> dict[str, Any]:
+        if self.runtime is not None and self.recorder is None:
+            return self.runtime.raw_history(
+                start=start, end=end, blocks=blocks, limit=limit, after=after)
+        raise ValueError("raw block history requires RAM-first mode")
+
     def history(self, *, start: Any = None, end: Any = None,
                 channels: Any = None, limit: int = DEFAULT_HISTORY_LIMIT,
                 after: int | None = None,
