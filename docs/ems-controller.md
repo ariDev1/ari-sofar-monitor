@@ -10,6 +10,13 @@
 > The separate controller remains architecturally distinct from read-only
 > acquisition and has no serial access or generic write endpoint; the original
 > "no write path" statements below describe the historical shadow phase only.
+>
+> **Stage 1 Emonio measurement addition:** the controller now also supports an
+> optional, disabled-by-default read-only Emonio P3 measurement source
+> (`[measurement.emonio]`, `POST`/write capabilities absent, exposed at
+> `GET /v1/measurements/emonio`). It is isolated from Fixed Passive
+> acquisition/control and adds no closed-loop regulation; see
+> [emonio-measurement-integration](emonio-measurement-integration.md).
 
 Status: 2026-12-24, branch `feature/autonomous-ems-controller`. This is the
 implemented read-only shadow service described by
@@ -21,11 +28,12 @@ dependency**; it does not correct inverter settings.
 
 | Path | Purpose |
 |---|---|
-| `src/ari_sofar/ems_controller/` | Standalone daemon library: config, FC03 read-only gateway client, fixed plan/decoders, freshness/status comparison, persistent state, bounded hash-chained event journal, loopback status API and CLI |
-| `config.ems-controller.example.toml` | Sanitized human-readable configuration example; disabled by default and Fixed Passive only |
+| `src/ari_sofar/ems_controller/` | Standalone daemon library: config, FC03 read-only gateway client, fixed plan/decoders, freshness/status comparison, persistent state, bounded hash-chained event journal, loopback status API and CLI; optional read-only Emonio measurement module `emonio.py` |
+| `config.ems-controller.example.toml` | Sanitized human-readable configuration example; disabled by default and Fixed Passive only, with disabled `[measurement.emonio]` example |
 | `docs/ari-sofar-ems-controller.service.example` | Hardened systemd template; no serial group and no command token |
 | `ari-sofar-ems-controller` console script | `--config`, `--check`, `--once`, `--version` |
 | `tests/test_ems_controller.py` | Focused synthetic tests: matches/differs/cannot_verify, missing/stale/unsupported evidence, communication loss/backoff/recovery, restart/persistence, bounded log rotation, authenticated loopback API, loopback gateway FC03 end-to-end and static zero-write checks |
+| `tests/test_ems_emonio_measurement.py` | Focused synthetic tests for optional read-only Emonio config compatibility, signed decoding, loopback FC03 read-only communication, stale/failure/reconnection, failure isolation and bounded resources |
 
 ## Fixed shadow profile and read plan
 

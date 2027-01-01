@@ -16,6 +16,7 @@ from typing import Any, Mapping
 
 from ..devices import expand_portable_path, resolve_config_path
 from ..transport.channel import is_loopback_host
+from .emonio import EMONIO_REGISTER_MAP_ID
 
 FIXED_PASSIVE_PROFILE = "fixed_passive"
 FIXED_PASSIVE = {
@@ -154,6 +155,47 @@ class SnapshotSourceConfig:
 
 
 @dataclass(frozen=True)
+class EmonioMeasurementConfig:
+    """Optional single read-only Emonio P3 Modbus/TCP measurement source."""
+    enabled: bool = False
+    id: str = "emonio_p3"
+    address: str = ""
+    port: int = 502
+    unit_id: int = 1
+    poll_interval_s: float = 2.0
+    timeout_s: float = 1.0
+    max_age_s: float = 6.0
+    reconnect_backoff_s: tuple[float, ...] = (1.0, 2.0, 5.0, 10.0, 30.0)
+    register_map: str = EMONIO_REGISTER_MAP_ID
+    firmware_version: str = "unknown"
+    measurement_point: str = "unspecified"
+    phase_mapping: str = "unspecified"
+    sign_convention: str = "meter_native"
+
+    def public_dict(self) -> dict[str, Any]:
+        return {
+            "enabled": self.enabled,
+            "id": self.id,
+            "address": self.address or None,
+            "port": self.port,
+            "unit_id": self.unit_id,
+            "poll_interval_s": self.poll_interval_s,
+            "timeout_s": self.timeout_s,
+            "max_age_s": self.max_age_s,
+            "reconnect_backoff_s": list(self.reconnect_backoff_s),
+            "register_map": self.register_map,
+            "firmware_version": self.firmware_version,
+            "measurement_point": self.measurement_point,
+            "phase_mapping": self.phase_mapping,
+            "sign_convention": self.sign_convention,
+            "transport": "modbus_tcp_fc03",
+            "read_only": True,
+            "write_capability": False,
+            "single_assigned_device": True,
+        }
+
+
+@dataclass(frozen=True)
 class ApiConfig:
     enabled: bool = False
     bind_address: str = "127.0.0.1"
@@ -262,6 +304,7 @@ class EmsControllerConfig:
     event_log: EventLogConfig = field(default_factory=EventLogConfig)
     source: str = "gateway"
     snapshot: SnapshotSourceConfig | None = None
+    measurement_emonio: EmonioMeasurementConfig | None = None
     execution: ExecutionConfig = field(default_factory=ExecutionConfig)
     config_path: str | None = None
     config_digest: str | None = None
@@ -320,6 +363,10 @@ class EmsControllerConfig:
             "gateway": self.gateway.public_dict(),
             "snapshot": (self.snapshot.public_dict()
                          if self.snapshot is not None else None),
+            "measurement": {
+                "emonio": (self.measurement_emonio.public_dict()
+                           if self.measurement_emonio is not None else None),
+            },
             "api": self.api.public_dict(),
             "configuration_endpoint": "/v1/configuration",
             "configuration_endpoint_authentication": (
@@ -429,6 +476,91 @@ def _load_snapshot_source(data: Mapping[str, Any], config_path: Path) -> Snapsho
     return SnapshotSourceConfig(
         address=address, port=port, token_file=token_file, use_tls=use_tls,
         ca_file=ca_file, network_timeout_s=timeout)
+
+
+def _load_emonio_measurement(
+        data: Mapping[str, Any]) -> EmonioMeasurementConfig | None:
+    if "measurement" not in data:
+        return None
+    measurement = _table(data, "measurement")
+    _reject_unknown(measurement, {"emonio"}, "measurement")
+    if "emonio" not in measurement:
+        raise ControllerConfigError(
+            "measurement must contain an [measurement.emonio] table")
+    raw = measurement["emonio"]
+    if not isinstance(raw, Mapping):
+        raise ControllerConfigError(
+            "measurement.emonio must be a TOML table")
+    _reject_unknown(raw, {
+        "enabled", "id", "address", "port", "unit_id", "poll_interval_s",
+        "timeout_s", "max_age_s", "reconnect_backoff_s", "register_map",
+        "firmware_version", "measurement_point", "phase_mapping",
+        "sign_convention"}, "measurement.emonio")
+    enabled = _boolean(raw.get("enabled", False),
+                       "measurement.emonio.enabled")
+    device_id = _string(raw.get("id", "emonio_p3"),
+                        "measurement.emonio.id")
+    address = _string(raw.get("address", ""),
+                      "measurement.emonio.address", allow_empty=True)
+    if enabled and not address.strip():
+        raise ControllerConfigError(
+            "measurement.emonio.address is required when enabled is true")
+    port = _integer(raw.get("port", 502), "measurement.emonio.port",
+                    minimum=1, maximum=65535)
+    unit_id = _integer(raw.get("unit_id", 1), "measurement.emonio.unit_id",
+                       minimum=0, maximum=255)
+    poll = _finite(raw.get("poll_interval_s", 2.0),
+                   "measurement.emonio.poll_interval_s",
+                   minimum=0.25, maximum=3600.0)
+    timeout = _finite(raw.get("timeout_s", 1.0),
+                      "measurement.emonio.timeout_s",
+                      minimum=0.05, maximum=60.0)
+    if timeout > poll:
+        raise ControllerConfigError(
+            "measurement.emonio.timeout_s must be <= poll_interval_s")
+    max_age = _finite(raw.get("max_age_s", max(6.0, poll * 3.0)),
+                      "measurement.emonio.max_age_s",
+                      minimum=poll, maximum=7200.0)
+    raw_backoff = raw.get("reconnect_backoff_s",
+                          [1.0, 2.0, 5.0, 10.0, 30.0])
+    if not isinstance(raw_backoff, list) or not raw_backoff or \
+            len(raw_backoff) > 8:
+        raise ControllerConfigError(
+            "measurement.emonio.reconnect_backoff_s must be a non-empty "
+            "list of at most 8 values")
+    backoff = tuple(
+        _finite(item, f"measurement.emonio.reconnect_backoff_s[{index}]",
+                minimum=0.05, maximum=300.0)
+        for index, item in enumerate(raw_backoff))
+    register_map = _string(raw.get("register_map", EMONIO_REGISTER_MAP_ID),
+                           "measurement.emonio.register_map")
+    if register_map != EMONIO_REGISTER_MAP_ID:
+        raise ControllerConfigError(
+            "measurement.emonio.register_map must be "
+            f"{EMONIO_REGISTER_MAP_ID!r}")
+    firmware_version = _string(
+        raw.get("firmware_version", "unknown"),
+        "measurement.emonio.firmware_version")
+    measurement_point = _string(
+        raw.get("measurement_point", "unspecified"),
+        "measurement.emonio.measurement_point")
+    phase_mapping = _string(
+        raw.get("phase_mapping", "unspecified"),
+        "measurement.emonio.phase_mapping")
+    sign_convention = _string(
+        raw.get("sign_convention", "meter_native"),
+        "measurement.emonio.sign_convention")
+    if sign_convention != "meter_native":
+        raise ControllerConfigError(
+            "measurement.emonio.sign_convention must be 'meter_native'; "
+            "meter-reported signs are preserved without automatic inversion")
+    return EmonioMeasurementConfig(
+        enabled=enabled, id=device_id, address=address.strip(), port=port,
+        unit_id=unit_id, poll_interval_s=poll, timeout_s=timeout,
+        max_age_s=max_age, reconnect_backoff_s=backoff,
+        register_map=register_map, firmware_version=firmware_version,
+        measurement_point=measurement_point, phase_mapping=phase_mapping,
+        sign_convention=sign_convention)
 
 
 def _load_api(data: Mapping[str, Any], config_path: Path) -> ApiConfig:
@@ -605,10 +737,10 @@ def load_controller_config(path: str | Path) -> EmsControllerConfig:
         raise ControllerConfigError("Controller configuration must be a TOML table")
     _reject_unknown(data, {
         "enabled", "device_id", "profile", "desired", "gateway", "api",
-        "state_dir", "source", "snapshot", "execution", "poll_interval_s",
-        "freshness_max_age_s", "mask_refresh_s", "mask_max_age_s",
-        "comm_backoff_s", "state_persist_interval_s", "event_log"},
-        "controller configuration")
+        "state_dir", "source", "snapshot", "measurement", "execution",
+        "poll_interval_s", "freshness_max_age_s", "mask_refresh_s",
+        "mask_max_age_s", "comm_backoff_s", "state_persist_interval_s",
+        "event_log"}, "controller configuration")
     enabled = _boolean(data.get("enabled", False), "enabled")
     source = _string(data.get("source", "gateway"), "source")
     if source not in ("gateway", "snapshot"):
@@ -639,6 +771,7 @@ def load_controller_config(path: str | Path) -> EmsControllerConfig:
             "Remove [snapshot] or set source='snapshot'; direct gateway "
             "rollback keeps source='gateway' explicitly")
     api = _load_api(data, config_path)
+    measurement_emonio = _load_emonio_measurement(data)
     state_dir = str(resolve_config_path(
         config_path,
         _string(data.get("state_dir",
@@ -672,7 +805,8 @@ def load_controller_config(path: str | Path) -> EmsControllerConfig:
     return EmsControllerConfig(
         enabled=enabled, device_id=device_id, profile=profile,
         desired=desired, gateway=gateway, api=api, state_dir=state_dir,
-        source=source, snapshot=snapshot, execution=execution,
+        source=source, snapshot=snapshot,
+        measurement_emonio=measurement_emonio, execution=execution,
         poll_interval_s=poll, freshness_max_age_s=freshness,
         mask_refresh_s=mask_refresh, mask_max_age_s=mask_max,
         comm_backoff_s=backoff, state_persist_interval_s=persist,

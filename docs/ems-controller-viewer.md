@@ -123,6 +123,9 @@ Viewer backend routes (same-origin, existing local security middleware):
   (controller `/v1/control`, status token) combining execution/ownership,
   active/desired profiles, pending change, named profiles, restoration preview,
   write-management limits and compact electrical/protection evidence;
+* `GET /api/v1/ems-controller/measurements/emonio` — read-only proxy for the
+  optional assigned Emonio P3 snapshot (`/v1/measurements/emonio`); see
+  [emonio-measurement-integration](emonio-measurement-integration.md);
 * `GET /api/v1/ems-controller/profiles` and `PUT /api/v1/ems-controller/profiles`
   / `DELETE /api/v1/ems-controller/profiles/{name}` — named Fixed Passive
   operating-profile presets. Saving/loading/deleting never activates or writes

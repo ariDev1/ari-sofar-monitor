@@ -66,6 +66,28 @@ token_file = "~/.config/ari-sofar-ems-controller/api.token"
 # Separate owner-only token for persistent desired-reference configuration.
 configuration_token_file = "~/.config/ari-sofar-ems-controller/configuration.token"
 
+# Optional single read-only Emonio P3 measurement source.  Disabled by
+# default; it is never used by fixed_passive regulation in Stage 1.  The
+# controller issues only Modbus/TCP FC03 reads for the four 16-register
+# measurement blocks and exposes the latest snapshot through
+# GET /v1/measurements/emonio.  Do not enable while another process owns the
+# same Emonio Modbus/TCP connection; see docs/emonio-measurement-integration.md.
+[measurement.emonio]
+enabled = false
+id = "emonio_ari_pcc"
+address = "emonio.example.invalid"
+port = 502
+unit_id = 1
+poll_interval_s = 2.0
+timeout_s = 1.0
+max_age_s = 6.0
+reconnect_backoff_s = [1.0, 2.0, 5.0, 10.0, 30.0]
+register_map = "P3-3.0.79-verified"
+firmware_version = "unknown"
+measurement_point = "pcc"
+phase_mapping = "A=L1,B=L2,C=L3"
+sign_convention = "meter_native"
+
 [event_log]
 max_bytes = 8388608
 max_files = 8

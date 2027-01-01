@@ -121,6 +121,9 @@ class _StatusHandler(BaseHTTPRequestHandler):
         if path == "/v1/configuration":
             self._json(200, controller.configuration_payload())
             return
+        if path in ("/v1/measurements/emonio", "/v1/measurement/emonio"):
+            self._json(200, controller.emonio_measurement_payload())
+            return
         if path == "/v1/execution":
             self._json(200, controller.published_execution_status())
             return

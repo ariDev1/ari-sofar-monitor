@@ -164,6 +164,14 @@ running or configured. The pre-existing generic CHINT meter API and offline
   desired and pending profiles, named profiles, restoration preview, write-
   management rolling window/cooldown and compact electrical/protection
   evidence.
+* `GET /api/v1/ems-controller/measurements/emonio` (alias
+  `/api/v1/ems-controller/measurement/emonio`, optional `?device_id=`) —
+  read-only proxy for the optional controller-assigned Emonio P3 measurement
+  snapshot (`GET /v1/measurements/emonio`, status token); returns
+  `ari_sofar_emonio_measurement_v1` inside `ems_controller_viewer_v1` with
+  signed per-phase/total values, raw register evidence, identity, quality,
+  timestamps, freshness/failure state and `read_only=true`; no write or control
+  route and no fallback to a second acquisition owner.
 * `GET/PUT /api/v1/ems-controller/profiles` and
   `DELETE /api/v1/ems-controller/profiles/{name}` — named Fixed Passive
   operating-profile presets. Mutations use the separate configuration token;

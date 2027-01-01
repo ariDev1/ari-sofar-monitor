@@ -24,6 +24,7 @@ from .snapshot_client import SnapshotReadClient
 from .config import EmsControllerConfig
 from .desired import (DesiredConfigError, DesiredConfigStore, EDITABLE_BOUNDS,
                       FIXED_FIELDS, validate_desired_payload)
+from .emonio import EmonioMeasurementService
 from .events import EventLog
 from .execution import AutonomousExecutionManager
 from .operating_profiles import (
@@ -68,7 +69,8 @@ class ShadowController:
                  execution_writer: Any | None = None,
                  execution_ownership: Any | None = None,
                  execution_transaction_reader: Any | None = None,
-                 execution_readiness_reader: Any | None = None):
+                 execution_readiness_reader: Any | None = None,
+                 emonio_client_factory: Callable[[Any], Any] | None = None):
         self.clock = clock
         self.desired_store = DesiredConfigStore(
             Path(config.state_dir).expanduser() / "desired.json",
@@ -113,6 +115,10 @@ class ShadowController:
             config.events_dir, max_bytes=config.event_log.max_bytes,
             max_files=config.event_log.max_files, fsync=config.event_log.fsync,
             wall_clock=self.wall_clock, monotonic_clock=self.clock)
+        self.emonio_measurement = EmonioMeasurementService(
+            config.measurement_emonio, emit=self._emit, clock=self.clock,
+            wall_clock=self.wall_clock,
+            client_factory=emonio_client_factory)
         if execution_manager is not None:
             self.execution = execution_manager
         else:
@@ -1891,6 +1897,10 @@ class ShadowController:
                     "error": f"{type(exc).__name__}: {exc}"[:300]})
             self._state_write_failed = True
 
+    def emonio_measurement_payload(self) -> dict[str, Any]:
+        """Return the latest read-only Emonio snapshot without network I/O."""
+        return self.emonio_measurement.snapshot()
+
     def events(self, *, limit: int = 200, after_sequence: int | None = None,
                before_sequence: int | None = None,
                newest_first: bool = False) -> dict[str, Any]:
@@ -1911,6 +1921,11 @@ class ShadowController:
                     max_cycles: int | None = None) -> None:
         cycles = 0
         refresh_interval = self.snapshot_publication_refresh_interval_s()
+        if not self.config.enabled:
+            return
+        if stop_event is not None and stop_event.is_set():
+            return
+        self.emonio_measurement.start()
         while not (stop_event is not None and stop_event.is_set()):
             if not self.config.enabled:
                 return
@@ -1946,6 +1961,10 @@ class ShadowController:
                         self.refresh_snapshot_publication()
 
     def close(self) -> None:
+        try:
+            self.emonio_measurement.close()
+        except Exception:
+            pass
         with self._lock:
             if self._closed:
                 return

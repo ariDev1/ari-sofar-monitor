@@ -25,8 +25,9 @@ from urllib.parse import quote, unquote, urlencode, urlparse
 
 from aiohttp import web
 
+from ..compatibility import (EMONIO_MEASUREMENT_CONTRACT,
+                             check_component_identity)
 from ..ems_controller.desired import DesiredConfigError, validate_desired_payload
-from ..compatibility import check_component_identity
 from ..devices import resolve_config_path
 from ..gateway.security import load_owner_only_token
 from ..transport.channel import is_loopback_host
@@ -322,6 +323,8 @@ class EmsControllerHttpClient:
             expected_contract = "ari_sofar_ems_controller_shadow_v1"
         elif path == "/v1/configuration":
             expected_contract = "ems_controller_configuration_v1"
+        elif path in ("/v1/measurements/emonio", "/v1/measurement/emonio"):
+            expected_contract = EMONIO_MEASUREMENT_CONTRACT
         elif path == "/v1/control":
             expected_contract = "ari_sofar_unified_control_v1"
         elif path == "/v1/profiles":
@@ -576,6 +579,27 @@ class EmsControllerProxy:
         except EmsControllerProxyError as exc:
             payload = self._offline_payload(exc)
             payload["configuration"] = None
+            return payload
+
+    def emonio_measurement_payload(self) -> dict[str, Any]:
+        try:
+            self._require_enabled()
+            result = self.client.request(
+                "GET", "/v1/measurements/emonio",
+                token_file=self.config.status_token_file)
+            return {
+                "contract": "ems_controller_viewer_v1",
+                "configured": True,
+                "online": True,
+                "error": None,
+                "measurement": result,
+                "physical_write_capability": False,
+                "read_only": True,
+            }
+        except EmsControllerProxyError as exc:
+            payload = self._offline_payload(exc)
+            payload["measurement"] = None
+            payload["read_only"] = True
             return payload
 
     def update_configuration(self, payload: Mapping[str, Any]
@@ -1026,6 +1050,11 @@ def register_ems_controller_routes(app: web.Application) -> None:
             }, status=status_code)
         return web.json_response(result)
 
+    async def emonio_measurement_get(request):
+        result = await asyncio.to_thread(
+            proxy(request).emonio_measurement_payload)
+        return web.json_response(result)
+
     async def control_get(request):
         result = await asyncio.to_thread(
             proxy(request).control_payload)
@@ -1076,6 +1105,10 @@ def register_ems_controller_routes(app: web.Application) -> None:
         return web.json_response(result)
 
     app.router.add_get("/api/v1/ems-controller/status", status)
+    app.router.add_get("/api/v1/ems-controller/measurements/emonio",
+                       emonio_measurement_get)
+    app.router.add_get("/api/v1/ems-controller/measurement/emonio",
+                       emonio_measurement_get)
     app.router.add_get("/api/v1/ems-controller/control", control_get)
     app.router.add_get("/api/v1/ems-controller/profiles", profiles_get)
     app.router.add_put("/api/v1/ems-controller/profiles", profiles_put)

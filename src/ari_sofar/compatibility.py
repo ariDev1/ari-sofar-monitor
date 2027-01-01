@@ -31,6 +31,7 @@ CURRENT_VERSION = __version__
 SNAPSHOT_CONTRACT = "ari_sofar_local_acquisition_snapshot_v1"
 HISTORY_CONTRACT = "ari_sofar_local_acquisition_history_v1"
 CONTROLLER_CONTRACT = "ari_sofar_ems_controller_shadow_v1"
+EMONIO_MEASUREMENT_CONTRACT = "ari_sofar_emonio_measurement_v1"
 GATEWAY_PROTOCOL = "ari-rtu-gateway/1"
 VIEWER_API_CONTRACT = "ari_sofar_viewer_api_v1"
 
@@ -67,6 +68,7 @@ COMPONENTS: dict[str, dict[str, Any]] = {
             "status": CONTROLLER_CONTRACT,
             "execution": "ems_controller_execution_v1",
             "configuration": "ems_controller_configuration_v1",
+            "measurement": EMONIO_MEASUREMENT_CONTRACT,
         },
     },
     "gateway": {

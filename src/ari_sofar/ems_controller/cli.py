@@ -75,8 +75,8 @@ def main(argv=None) -> int:
                 "desired": config.desired,
                 "source": config.source,
                 "gateway": config.gateway.public_dict(),
-                "snapshot": (config.snapshot.public_dict()
-                             if config.snapshot is not None else None),
+                "snapshot": public["snapshot"],
+                "measurement": public["measurement"],
                 "api": config.api.public_dict(),
                 "configuration_endpoint_authentication": (
                     "separate_owner_only_token"
