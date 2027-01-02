@@ -57,6 +57,14 @@ addresses, backup contents or hardware serial details are included.
 This record supersedes earlier inspection tables for current-state reporting;
 earlier deployments and verification notes remain in Git history.
 
+> **Pending reliability correction (2027-01-02, not deployed):** following the
+> verified overnight ARI autonomous EMS failure, corrective revisions for the
+> Omarchy/ARI local acquisition owner and EMS controller are implemented and
+> focused-tested; coordinated deployment, rollback targets and current
+> read-only pre-deployment state are documented in
+> [ems-overnight-reliability-20270102](ems-overnight-reliability-20270102.md).
+> No service was deployed or restarted for this correction yet.
+
 ## Current deployed state (verified 2027-01-01 UTC)
 
 | Component / host | User service | Executable / runtime snapshot | Verified Git revision | Deployment / process identity | Verification status |

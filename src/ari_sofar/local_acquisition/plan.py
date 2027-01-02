@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from collections import deque
 from dataclasses import dataclass
+import statistics
 import time
 
 from ..acquisition import (BLOCKS, LOAD_MASK_BLOCK, LOAD_REGISTERS,
@@ -158,6 +159,19 @@ PARTIAL_FAULT_BLOCK = LocalBlockSpec(
     PARTIAL_FAULT_1_18_SPEC.description)
 EXTRA_SPECS_BY_NAME = {PARTIAL_FAULT_BLOCK.name: PARTIAL_FAULT_BLOCK}
 
+# Mandatory protection/BMS/fault evidence blocks.  The local owner gives these
+# deadline-aware scheduling priority and never lets the soft cycle budget
+# silently exclude them from service until their freshness deadline.
+MANDATORY_PROTECTION_NAMES = frozenset({
+    "fault_words_1_18",
+    "fault_words_19_30",
+    "bms_realtime",
+    "bms_alarms",
+    "bms_version",
+    "battery_current_limits",
+    PARTIAL_FAULT_BLOCK.name,
+})
+
 # Reviewed mask gating for every non-essential gated block: (mask name, mask
 # base address).  A gated address is requested only when its fresh mask is a
 # valid four-word mask whose own self-bits are set and whose target bit is set.
@@ -235,17 +249,35 @@ def spec_for_range(address: int, count: int) -> LocalBlockSpec | None:
 
 
 class TimingEstimator:
-    """Bounded recent max latency per block with Phase 3A defaults."""
+    """Bounded robust recent latency per block with Phase 3A defaults.
+
+    A single slow successful read must not inflate the scheduling estimate for
+    the whole latency window and starve its block.  With enough samples the
+    estimate uses the median; with two samples it uses the lower value; with a
+    single sample it is capped at twice the Phase 3A default.  Repeated slow
+    successful reads still raise the estimate, while failed reads are never
+    recorded here and therefore never hide or fabricate freshness.
+    """
 
     def __init__(self):
         self._samples: dict[str, deque[tuple[float, float]]] = {}
+
+    @staticmethod
+    def _robust_estimate(spec: LocalBlockSpec,
+                         samples: list[float]) -> float:
+        default = max(default_latency_s(spec), FALLBACK_LATENCY_S / 5.0)
+        if len(samples) == 1:
+            return max(default, min(samples[0], default * 2.0))
+        if len(samples) == 2:
+            return min(samples)
+        return float(statistics.median(samples))
 
     def estimate(self, spec: LocalBlockSpec, now: float | None = None) -> float:
         current = time.monotonic() if now is None else float(now)
         samples = [latency for observed, latency in self._samples.get(spec.name, ())
                    if current - observed <= LATENCY_WINDOW_S]
         if samples:
-            return max(samples)
+            return self._robust_estimate(spec, samples)
         return max(default_latency_s(spec), FALLBACK_LATENCY_S / 5.0)
 
     def estimate_range(self, address: int, count: int,

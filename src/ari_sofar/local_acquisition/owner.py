@@ -40,7 +40,8 @@ from .ram_first import RamFirstRuntime
 from .plan import (
     ALL_SPECS, DC_BUS_SPEC, DEVICE_REFUSED_COOLDOWN_S,
     DEVICE_REFUSED_MODBUS_EXCEPTION_CODE, ESSENTIAL_NAMES, ESSENTIAL_SPECS,
-    EXTRA_SPECS_BY_NAME, GATED_BLOCK_MASKS, LOAD_REGISTER_NAMES, MASK_NAMES,
+    EXTRA_SPECS_BY_NAME, GATED_BLOCK_MASKS, LOAD_REGISTER_NAMES,
+    MANDATORY_PROTECTION_NAMES, MASK_NAMES,
     MASK_SPECS_ORDER, OPTIONAL_MASK_SPECS, PARTIAL_FAULT_BLOCK,
     PARTIAL_MASK_BLOCK_NAMES, CONTROL_SPECS_ORDER,
     PCU_POPULATION_SPEC, PCU_IDENTITY_SPEC, PCU_SPECS_ORDER, SPEC_BY_NAME,
@@ -2336,6 +2337,7 @@ class LocalAcquisitionOwner:
                 "last_cycle_estimated_s": state.last_cycle_est_s,
                 "last_control_blocks": state.last_control_blocks,
                 "timing_basis": "phase3a_measured_defaults_plus_recent_max",
+                "latency_estimator": "robust_median_bounded_single_sample",
                 "pcu_group_deferrals": state.pcu_group_deferrals,
                 "last_pcu_deferral_reason":
                     state.last_pcu_deferral_reason,
@@ -2686,7 +2688,8 @@ class LocalAcquisitionOwner:
                 advance_dual_actions(1)
 
             now = self.clock()
-            candidates: list[tuple[float, int, int, LocalBlockSpec | None]] = []
+            candidates: list[
+                tuple[float, int, float, int, LocalBlockSpec | None]] = []
             if not yielded:
                 partial_fault = self._partial_fault_block_spec(now)
                 control_specs = CONTROL_SPECS_ORDER + (
@@ -2694,6 +2697,16 @@ class LocalAcquisitionOwner:
                 mandatory_fresh = {
                     STATE_SPEC.name, DC_BUS_SPEC.name,
                     PARTIAL_FAULT_BLOCK.name}
+                # Safety-critical protection/BMS/fault blocks and state/DC-bus
+                # evidence form the first mandatory tier.  Required EMS
+                # control blocks remain mandatory for hard-budget purposes but
+                # yield to protection freshness deadlines.
+                critical_names = set(mandatory_fresh) | set(
+                    MANDATORY_PROTECTION_NAMES)
+                required_control_names = {
+                    spec.name for spec in CONTROL_SPECS_ORDER}
+                mandatory_deadline = (critical_names |
+                                      required_control_names)
                 for spec in ((STATE_SPEC, DC_BUS_SPEC) + OPTIONAL_MASK_SPECS +
                              control_specs):
                     last = self._last_attempt_mono.get(spec.name)
@@ -2713,17 +2726,31 @@ class LocalAcquisitionOwner:
                         # again after communication recovery.
                         due_at = -1.0
                     if now >= due_at:
+                        max_age = self._block_max_age_s(spec)
+                        deadline_at = (
+                            last + max_age if last is not None
+                            else now + max_age)
                         if spec.name in MASK_NAMES:
-                            priority = 0
-                        elif spec.name in mandatory_fresh:
-                            # State/DC-bus/partial-fault evidence must never be
-                            # starved by overdue control blocks.
-                            priority = 1
+                            tier = 0
+                            sort_deadline = due_at
+                        elif spec.name in critical_names:
+                            tier = 1
+                            sort_deadline = deadline_at
+                        elif spec.name in required_control_names:
+                            tier = 2
+                            sort_deadline = deadline_at
                         else:
-                            priority = 2
+                            tier = 2
+                            sort_deadline = deadline_at
+                        order = SPEC_ORDER.get(spec.name)
+                        if order is None and \
+                                spec.name == PARTIAL_FAULT_BLOCK.name:
+                            order = SPEC_ORDER.get(
+                                "fault_words_1_18", len(ALL_SPECS))
+                        if order is None:
+                            order = len(ALL_SPECS)
                         candidates.append((
-                            due_at, priority,
-                            SPEC_ORDER.get(spec.name, len(ALL_SPECS)), spec))
+                            due_at, tier, sort_deadline, order, spec))
                 if self.config.pcu_enabled:
                     pcu_attempts = [self._last_attempt_mono[spec.name]
                                     for spec in PCU_SPECS_ORDER
@@ -2733,13 +2760,18 @@ class LocalAcquisitionOwner:
                                if pcu_last is not None else 0.0)
                     if now >= pcu_due and self._pcu_investigation is None and \
                             self._pcu_dual is None:
-                        candidates.append((pcu_due, 1,
+                        # Optional PCU telemetry remains in the required-control
+                        # tier but after finite safety deadlines and before
+                        # slack-only work.
+                        candidates.append((pcu_due, 2, float("inf"),
                                            ALL_SPECS.index(PCU_SPECS_ORDER[0]), None))
                 # Due reviewed masks are evaluated first so a refreshed mask
-                # is never bypassed by a gated read in the same cycle; when no
-                # mask is due the normal due-time/protection ordering holds.
-                candidates.sort(key=lambda item: (item[1], item[0], item[2]))
-            for _due_at, _priority, _order, spec in candidates:
+                # is never bypassed by a gated read in the same cycle; then
+                # mandatory protection/state by earliest freshness deadline,
+                # then required control/PCU work.
+                candidates.sort(key=lambda item: (
+                    item[1], item[2], item[0], item[3]))
+            for _due_at, _priority, _deadline_at, _order, spec in candidates:
                 if connection_lost or control_reads >= max_control or yielded:
                     break
                 if not self._cycle_allows_local_acquisition():
@@ -2806,8 +2838,34 @@ class LocalAcquisitionOwner:
                     continue
                 estimate = self._timing.estimate(spec, self.clock())
                 elapsed = self.clock() - now_mono
-                if elapsed + estimate + self.config.on_demand_margin_s > \
-                        self.config.cycle_budget_s:
+                margin = self.config.on_demand_margin_s
+                soft_limit = self.config.cycle_budget_s
+                is_mandatory = spec.name in mandatory_deadline
+                if is_mandatory:
+                    # Mandatory evidence may exceed the soft target up to the
+                    # hard poll interval (still capped by max_control).  If a
+                    # genuinely slow read would not fit even there, allow it
+                    # once deadline pressure requires refresh so protection
+                    # freshness is never silently starved.
+                    hard_limit = max(soft_limit,
+                                     self.config.poll_interval_s)
+                    fits_soft = elapsed + estimate + margin <= soft_limit
+                    fits_hard = elapsed + estimate + margin <= hard_limit
+                    last_attempt = self._last_attempt_mono.get(spec.name)
+                    if last_attempt is None:
+                        # Never-acquired mandatory evidence is immediately
+                        # deadline-critical (no fabricated freshness).
+                        nearing_deadline = True
+                    else:
+                        deadline_at = (
+                            last_attempt + self._block_max_age_s(spec))
+                        nearing_deadline = (
+                            deadline_at - self.clock()
+                            <= max(self._interval_for(spec),
+                                   estimate + margin))
+                    if not (fits_soft or fits_hard or nearing_deadline):
+                        continue
+                elif elapsed + estimate + margin > soft_limit:
                     continue
                 estimated_total += estimate
                 result = self._read_spec(spec, sequence, self.clock())

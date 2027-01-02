@@ -246,6 +246,8 @@ class ExecutionConfig:
     write_window_s: float = 3600.0
     max_normal_writes_per_window: int = 60
     verify_interval_s: float = 10.0
+    recovery_retry_interval_s: float = 10.0
+    recovery_grace_s: float = 35.0
     startup_preflight_timeout_s: float = 60.0
     communication_loss_limit: int = 3
 
@@ -279,6 +281,8 @@ class ExecutionConfig:
             "max_normal_writes_per_window":
                 self.max_normal_writes_per_window,
             "verify_interval_s": self.verify_interval_s,
+            "recovery_retry_interval_s": self.recovery_retry_interval_s,
+            "recovery_grace_s": self.recovery_grace_s,
             "startup_preflight_timeout_s": self.startup_preflight_timeout_s,
             "communication_loss_limit": self.communication_loss_limit,
             "requires_separate_authorization": True,
@@ -625,8 +629,8 @@ def _load_execution(data: Mapping[str, Any], config_path: Path) -> ExecutionConf
         "restoration_write_reserve",
         "write_management_mode", "write_window_s",
         "max_normal_writes_per_window",
-        "verify_interval_s", "startup_preflight_timeout_s",
-        "communication_loss_limit"}, "execution")
+        "verify_interval_s", "recovery_retry_interval_s", "recovery_grace_s",
+        "startup_preflight_timeout_s", "communication_loss_limit"}, "execution")
     enabled = _boolean(raw.get("enabled", False), "execution.enabled")
     mode = _string(raw.get("mode", EXECUTION_MODE_PERMANENT),
                    "execution.mode")
@@ -692,6 +696,13 @@ def _load_execution(data: Mapping[str, Any], config_path: Path) -> ExecutionConf
     verify = _finite(
         raw.get("verify_interval_s", 10.0), "execution.verify_interval_s",
         minimum=1.0, maximum=3600.0)
+    recovery_retry = _finite(
+        raw.get("recovery_retry_interval_s", 10.0),
+        "execution.recovery_retry_interval_s",
+        minimum=1.0, maximum=3600.0)
+    recovery_grace = _finite(
+        raw.get("recovery_grace_s", 35.0), "execution.recovery_grace_s",
+        minimum=0.0, maximum=3600.0)
     preflight = _finite(
         raw.get("startup_preflight_timeout_s", 60.0),
         "execution.startup_preflight_timeout_s", minimum=1.0, maximum=600.0)
@@ -716,6 +727,8 @@ def _load_execution(data: Mapping[str, Any], config_path: Path) -> ExecutionConf
         write_window_s=write_window,
         max_normal_writes_per_window=max_normal_window,
         verify_interval_s=verify,
+        recovery_retry_interval_s=recovery_retry,
+        recovery_grace_s=recovery_grace,
         startup_preflight_timeout_s=preflight,
         communication_loss_limit=comm_limit)
 

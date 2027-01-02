@@ -38,6 +38,7 @@ unified Local / Manual / EMS operator workspace are documented in the
 
 - [AGENTS.md](../AGENTS.md) — concise agent entry point, rules and commands.
 - [System and engineering invariants](engineering/system-invariants.md) — permanent safety, ownership, restoration, recovery, measurement, firmware, energy, lightweight-operation and deployment rules.
+- [Overnight autonomous EMS failure reliability correction (2027-01-02)](ems-overnight-reliability-20270102.md) — verified root cause, local-acquisition deadline/robust-latency and bounded EMS recovery corrections, focused verification, and coordinated rollback-ready deployment plan (not deployed).
 - [Phase 9B manual control, ownership and recovery integrity](engineering/phase9b-manual-control-recovery.md) — shared-snapshot standalone recovery handover, integrated lifecycle verification, independent budget rules and remaining legacy SQLite dependency trace.
 - [Development and testing workflow](testing-workflow.md) — targeted-test default, change-to-check matrix, approval-gated component/full validation and research checks.
 - [Version-controlled research directory](../research/README.md) — methodology, reusable models/scripts, conclusions and ARI/Labor workstation sync procedure.

@@ -508,18 +508,26 @@ def test_bounded_degradation_limit_latches_fault_and_releases_ownership(
         source.degraded_blocks = set(INCIDENT_DEGRADED_BLOCKS)
         limit = controller.config.execution.communication_loss_limit
         assert limit == 3
-        for index in range(limit):
-            clock.advance(1.0)
+        retry = controller.config.execution.recovery_retry_interval_s
+        grace = controller.config.execution.recovery_grace_s
+        elapsed = 0.0
+        status = None
+        for _attempt in range(10):
+            clock.advance(retry)
+            elapsed += retry
             status = controller.execution.supervise()
-            if index < limit - 1:
-                assert status["state"] == STATE_COMMUNICATION_LOST
-                assert ownership.holder is not None
-            else:
-                assert status["state"] == STATE_FAULT
-                assert status["reason"] == \
-                    "evidence_degradation_limit_exceeded"
-                assert status["ownership"]["held"] is False
-                assert ownership.holder is None
+            if status["state"] == STATE_FAULT:
+                break
+            assert (status["communication_recovery"]["degraded_elapsed_s"]
+                    < grace)
+            assert status["state"] == STATE_COMMUNICATION_LOST
+            assert ownership.holder is not None
+        assert status is not None and status["state"] == STATE_FAULT
+        assert (status["communication_recovery"]["degraded_elapsed_s"]
+                >= grace)
+        assert status["reason"] == "evidence_degradation_limit_exceeded"
+        assert status["ownership"]["held"] is False
+        assert ownership.holder is None
         assert status["active_regulation"] is False
         assert status["regulation_confirmed"] is False
         assert status["restoration_required"] is True
@@ -1377,20 +1385,28 @@ def test_recovery_state_degradation_exhaustion_latches_terminal_fault(
             clock=clock.monotonic, wall_clock=clock.wall)
         try:
             limit = restarted.config.execution.communication_loss_limit
-            for index in range(limit):
-                clock.advance(1.0)
+            retry = restarted.config.execution.recovery_retry_interval_s
+            grace = restarted.config.execution.recovery_grace_s
+            elapsed = 0.0
+            status = None
+            for _attempt in range(10):
+                clock.advance(retry)
+                elapsed += retry
                 status = restarted.execution.supervise()
-                if index < limit - 1:
-                    assert status["state"] == STATE_RECOVERING
-                    assert status["reason"] == "recovery_evidence_degraded"
-                    assert status["ownership"]["held"] is True
-                    assert ownership2.holder is not None
-                else:
-                    assert status["state"] == STATE_FAULT
-                    assert status["reason"] == \
-                        "recovery_evidence_limit_exceeded"
-                    assert status["ownership"]["held"] is False
-                    assert ownership2.holder is None
+                if status["state"] == STATE_FAULT:
+                    break
+                assert (status["communication_recovery"]
+                        ["degraded_elapsed_s"] < grace)
+                assert status["state"] == STATE_RECOVERING
+                assert status["reason"] == "recovery_evidence_degraded"
+                assert status["ownership"]["held"] is True
+                assert ownership2.holder is not None
+            assert status is not None and status["state"] == STATE_FAULT
+            assert (status["communication_recovery"]["degraded_elapsed_s"]
+                    >= grace)
+            assert status["reason"] == "recovery_evidence_limit_exceeded"
+            assert status["ownership"]["held"] is False
+            assert ownership2.holder is None
             assert status["active_regulation"] is False
             assert status["regulation_confirmed"] is False
             assert status["write_count_boot"] == write_count_before
@@ -1591,17 +1607,24 @@ def test_prolonged_owner_outage_exhausts_limit_latches_terminal_fault(
         limit = controller.config.execution.communication_loss_limit
         assert limit == 3
         ownership.unavailable = True
+        retry = controller.config.execution.recovery_retry_interval_s
+        grace = controller.config.execution.recovery_grace_s
+        elapsed = 0.0
         status = None
-        for index in range(limit):
-            clock.advance(1.0)
+        for _attempt in range(10):
+            clock.advance(retry)
+            elapsed += retry
             status = controller.execution.supervise()
-            if index < limit - 1:
-                assert status["state"] == STATE_COMMUNICATION_LOST
-                assert status["active_regulation"] is False
-            else:
-                assert status["state"] == STATE_FAULT
-                assert status["reason"] == "communication_lost_limit_exceeded"
-        assert status is not None
+            if status["state"] == STATE_FAULT:
+                break
+            assert (status["communication_recovery"]["degraded_elapsed_s"]
+                    < grace)
+            assert status["state"] == STATE_COMMUNICATION_LOST
+            assert status["active_regulation"] is False
+        assert status is not None and status["state"] == STATE_FAULT
+        assert (status["communication_recovery"]["degraded_elapsed_s"]
+                >= grace)
+        assert status["reason"] == "communication_lost_limit_exceeded"
         assert status["active_regulation"] is False
         assert status["regulation_confirmed"] is False
         assert ownership.acquire_attempts >= limit
@@ -1817,8 +1840,10 @@ def test_comm_failure_counter_resets_only_on_final_recovery_active(
         writes_before = len(gateway.write_attempts)
         limit = controller.config.execution.communication_loss_limit
         assert limit == 3
+        retry = controller.config.execution.recovery_retry_interval_s
+        grace = controller.config.execution.recovery_grace_s
         ownership.unavailable = True
-        clock.advance(1.0)
+        clock.advance(retry)
         assert controller.execution.supervise()["state"] == \
             STATE_COMMUNICATION_LOST
         ownership.unavailable = False
@@ -1835,16 +1860,23 @@ def test_comm_failure_counter_resets_only_on_final_recovery_active(
             return original_events(**kwargs)
 
         ownership.ownership_events = fail_final_history
-        clock.advance(1.0)
-        still_degraded = controller.execution.supervise()
-        assert still_degraded["state"] == STATE_COMMUNICATION_LOST
-        assert still_degraded["active_regulation"] is False
-        assert len(gateway.write_attempts) == writes_before
-        # Failures 1 (initial outage) + 2 (final history verification) consume
-        # the bounded counter without an early reset; the next final failure
-        # exhausts the configured limit and latches terminal fault.
-        clock.advance(1.0)
-        exhausted = controller.execution.supervise()
+        elapsed = 0.0
+        exhausted = None
+        for _attempt in range(10):
+            clock.advance(retry)
+            elapsed += retry
+            still_degraded = controller.execution.supervise()
+            if still_degraded["state"] == STATE_FAULT:
+                exhausted = still_degraded
+                break
+            assert (still_degraded["communication_recovery"]
+                    ["degraded_elapsed_s"] < grace)
+            assert still_degraded["state"] == STATE_COMMUNICATION_LOST
+            assert still_degraded["active_regulation"] is False
+            assert len(gateway.write_attempts) == writes_before
+        assert exhausted is not None
+        assert (exhausted["communication_recovery"]["degraded_elapsed_s"]
+                >= grace)
         assert exhausted["state"] == STATE_FAULT
         assert exhausted["reason"] == "communication_lost_limit_exceeded"
         assert exhausted["active_regulation"] is False
@@ -2298,5 +2330,133 @@ def test_confirmed_protection_fault_during_outage_recovery_is_terminal(
         assert original_path.read_bytes() == original_bytes
         assert faulted["restoration_required"] is True
         assert faulted["restoration_verified"] is False
+    finally:
+        controller.close()
+
+
+def test_temporary_protection_staleness_20_to_30s_auto_recovers_no_write(
+        tmp_path):
+    """A realistic 20-30 s protection-evidence interruption must not fault."""
+    for hold_s in (20.0, 30.0):
+        name = f"temporary-stale-{int(hold_s)}"
+        controller, gateway, source, ownership, clock = _incident_controller(
+            tmp_path, name)
+        original_path = tmp_path / name / "state" / "original-snapshot.json"
+        original_bytes = original_path.read_bytes()
+        try:
+            writes_before = len(gateway.write_attempts)
+            write_count_before = \
+                controller.execution_status()["write_count_boot"]
+            retry = controller.config.execution.recovery_retry_interval_s
+            source.degraded_blocks = {"bms_alarms"}
+            clock.advance(1.0)
+            degraded = controller.execution.supervise()
+            assert degraded["state"] == STATE_COMMUNICATION_LOST
+            assert degraded["active_regulation"] is False
+            assert degraded["regulation_confirmed"] is False
+            assert degraded["write_count_boot"] == write_count_before
+            assert degraded["ownership"]["held"] is True
+            assert ownership.holder is not None
+            holder = ownership.holder
+            elapsed = 0.0
+            history_before = len(ownership.history)
+            while elapsed < hold_s:
+                step = min(retry, hold_s - elapsed)
+                clock.advance(step)
+                elapsed += step
+                status = controller.execution.supervise()
+                assert status["state"] == STATE_COMMUNICATION_LOST, status
+                assert status["active_regulation"] is False
+                assert status["ownership"]["held"] is True
+                assert ownership.holder == holder
+                assert len(gateway.write_attempts) == writes_before
+                assert original_path.read_bytes() == original_bytes
+            assert len(ownership.history) > history_before
+            assert any(item[0] == "acquire" for item in
+                       ownership.history[-4:])
+            source.degraded_blocks.clear()
+            clock.advance(1.0)
+            recovered = controller.execution.supervise()
+            assert recovered["state"] == STATE_ACTIVE, recovered
+            assert recovered["reason"] == \
+                "communication_recovered_verified_unchanged"
+            assert recovered["active_regulation"] is True
+            assert recovered["regulation_confirmed"] is True
+            assert recovered["ownership"]["held"] is True
+            assert ownership.holder == holder
+            assert recovered["write_count_boot"] == write_count_before
+            assert len(gateway.write_attempts) == writes_before
+            assert original_path.read_bytes() == original_bytes
+            assert recovered["restoration_required"] is True
+            assert recovered["restoration_verified"] is False
+            events = [event["event"] for event in controller.events(
+                limit=200)["events"]]
+            assert "autonomous_communication_recovered" in events
+            assert "autonomous_degradation_limit_exceeded" not in events
+        finally:
+            controller.close()
+
+
+def test_sustained_protection_staleness_faults_bounded_safe_state(tmp_path):
+    name = "sustained-stale"
+    controller, gateway, source, ownership, clock = _incident_controller(
+        tmp_path, name)
+    original_path = tmp_path / name / "state" / "original-snapshot.json"
+    original_bytes = original_path.read_bytes()
+    try:
+        writes_before = len(gateway.write_attempts)
+        source.degraded_blocks = {"bms_alarms"}
+        retry = controller.config.execution.recovery_retry_interval_s
+        grace = controller.config.execution.recovery_grace_s
+        clock.advance(1.0)
+        status = controller.execution.supervise()
+        assert status["state"] == STATE_COMMUNICATION_LOST
+        for _attempt in range(12):
+            if status["state"] == STATE_FAULT:
+                break
+            clock.advance(retry)
+            status = controller.execution.supervise()
+        assert status["state"] == STATE_FAULT
+        assert status["reason"] == "evidence_degradation_limit_exceeded"
+        elapsed = status["communication_recovery"]["degraded_elapsed_s"]
+        assert elapsed >= grace
+        assert elapsed <= grace + retry
+        assert status["active_regulation"] is False
+        assert status["regulation_confirmed"] is False
+        assert status["ownership"]["held"] is False
+        assert ownership.holder is None
+        assert len(gateway.write_attempts) == writes_before
+        assert original_path.read_bytes() == original_bytes
+        assert status["restoration_required"] is True
+        assert status["restoration_verified"] is False
+        events = [event["event"] for event in controller.events(
+            limit=200)["events"]]
+        assert "autonomous_degradation_limit_exceeded" in events
+    finally:
+        controller.close()
+
+
+def test_degraded_supervision_interval_decoupled_from_shadow_backoff(
+        tmp_path):
+    name = "loop-decoupling"
+    controller, gateway, source, ownership, clock = _incident_controller(
+        tmp_path, name)
+    try:
+        retry = controller.config.execution.recovery_retry_interval_s
+        source.degraded_blocks = {"bms_alarms"}
+        clock.advance(1.0)
+        degraded = controller.execution.supervise()
+        assert degraded["state"] == STATE_COMMUNICATION_LOST
+        # Simulate unrelated shadow polling failures producing short backoff.
+        controller.consecutive_comm_failures = 3
+        assert controller.next_poll_interval() == 5.0
+        assert controller.next_loop_interval() == retry
+        source.degraded_blocks.clear()
+        clock.advance(1.0)
+        recovered = controller.execution.supervise()
+        assert recovered["state"] == STATE_ACTIVE
+        assert controller.next_loop_interval() == min(
+            controller.config.execution.verify_interval_s,
+            max(1.0, controller.config.execution.ownership_ttl_s / 3.0))
     finally:
         controller.close()

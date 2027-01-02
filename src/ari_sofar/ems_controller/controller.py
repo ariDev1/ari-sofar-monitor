@@ -614,6 +614,20 @@ class ShadowController:
             index = min(self.consecutive_comm_failures - 1, len(backoff) - 1)
             return backoff[index]
 
+    def next_loop_interval(self) -> float:
+        """Return the bounded interval before the next controller cycle.
+
+        Active/recovering autonomous safety supervision uses its own bounded
+        verify/recovery interval and is never accelerated or delayed by the
+        unrelated shadow communication backoff.  Non-supervising states keep
+        the existing shadow polling/backoff behavior.
+        """
+        if self.config.execution.enabled:
+            supervision_delay = self.execution.supervision_loop_interval_s()
+            if supervision_delay is not None:
+                return float(supervision_delay)
+        return self.next_poll_interval()
+
     def _block_state(self, spec: BlockSpec, now_mono: float, *,
                      blocks: Mapping[str, Any] | None = None,
                      freshness_max_age_s: float | None = None
@@ -1933,7 +1947,7 @@ class ShadowController:
             cycles += 1
             if max_cycles is not None and cycles >= max_cycles:
                 return
-            delay = self.next_poll_interval()
+            delay = self.next_loop_interval()
             if refresh_interval is None or refresh_interval >= delay:
                 if stop_event is not None:
                     if stop_event.wait(delay):

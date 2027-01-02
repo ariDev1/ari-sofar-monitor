@@ -29,8 +29,10 @@ dc_bus_interval_s = 3.0
 mode_interval_s = 5.0
 battery_limits_interval_s = 5.0
 # BMS protection/alarms + fault words: read every 5 s, max snapshot age is
-# bounded to 10..15 s by the owner; cycle_budget_s and the per-cycle control
-# cap still bound RS-485 load.
+# bounded to 10..15 s by the owner.  Mandatory protection/fault/BMS/state
+# blocks are deadline-prioritised and may use the hard poll-interval budget
+# instead of being excluded by the soft cycle_budget_s; the per-cycle control
+# cap still bounds RS-485 load.
 passive_fault_bms_interval_s = 5.0
 # Selected PCU module telemetry 0x6044/1, 0x6020/3, 0x602C/4: optional slow
 # FC03 reads scheduled only in cycle slack; selector is read, never written.

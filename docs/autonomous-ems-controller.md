@@ -721,6 +721,18 @@ authorization failure or inverter safety fault had occurred.
   at snapshot, preflight, profile, final lease, final history/continuity or
   activation checks do not reset it, so consecutive recovery failures continue
   to consume `communication_loss_limit` and eventually latch terminal fault.
+* Safety-supervision recovery ticks are decoupled from the shadow controller's
+  unrelated `comm_backoff_s`: active/recovering cycles use
+  `recovery_retry_interval_s` (default 10 s, bounded by
+  `ownership_ttl_s / 3` so leases renew timely), failure increments occur at
+  most once per retry interval, and terminal fault requires both
+  `communication_loss_limit` consecutive counted failures **and** at least
+  `recovery_grace_s` (default 35 s) of continuous transient degradation.
+  Temporary 20–30 s protection-evidence staleness therefore recovers
+  automatically with writes suspended and ownership retained; sustained
+  failures still latch a bounded safe fault/release; confirmed safety,
+  configuration, ownership-conflict and uncertain-write failures bypass the
+  transient path and remain immediate.
 
 ### Focused synthetic regressions
 

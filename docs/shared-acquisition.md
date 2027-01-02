@@ -29,18 +29,27 @@ cycle **0.668 s** (0.594–0.782 s), avg inter-cycle gap **0.092 s**, AC
 state **50.6 ms**, DC bus **60.7 ms**. The local owner therefore:
 
 * keeps the existing essential AC/PV/battery + LOAD plan at a default 1 s target;
-* defaults estimates to those measured block values and updates with recent
-  maxima (bounded window from `scheduling.py`);
-* uses remaining slack under `cycle_budget_s = 0.90 s` for state/DC-bus and
-  control blocks (`mode`/Passive config/limits 5 s, safety-critical BMS
-  protection/alarms + inverter fault words 5 s, masks 300 s), with at most
-  `max_control_blocks_per_cycle = 3`; the existing cycle-budget check still
-  bounds every cycle's RS-485 work and no read bursts occur;
+* defaults estimates to those measured block values and updates with a robust
+  bounded recent latency statistic (median of the retained samples, lower of
+  two samples, and a twice-default cap for a single sample) so one slow
+  successful read cannot inflate the scheduling estimate for the whole
+  `scheduling.py` latency window and starve a block for 120 s; repeated slow
+  successful reads still raise the estimate, while failed reads are never
+  recorded as latency successes;
+* uses remaining slack under `cycle_budget_s = 0.90 s` for optional control
+  work, with at most `max_control_blocks_per_cycle = 3`; safety-critical
+  BMS/fault/protection blocks plus state/DC-bus and required EMS control
+  blocks are deadline-prioritised (critical protection/state first, required
+  control blocks next) and may use the bounded hard poll-interval budget
+  instead of being silently excluded by the soft cycle budget. Genuinely slow
+  reads are still attempted by their freshness deadline, bounded by the
+  per-cycle control cap; no read bursts or fabricated freshness occur;
 * bounds BMS/protection snapshot freshness to 10..15 s (`max(10, min(15,
   interval * 2.5))`), so older configurations cannot expose protection
   evidence longer than 15 s;
-* reports overrun, observed cycle duration and estimated duration in the
-  snapshot/status.
+* reports overrun, observed cycle duration, estimated duration and
+  `latency_estimator` in the snapshot/status; failed reads remain explicit
+  error/stale evidence with no current raw words.
 
 ## Snapshot and on-demand API
 
@@ -234,7 +243,9 @@ Focused synthetic coverage: `tests/test_shared_acquisition.py` and
 
 `tests/test_shared_acquisition.py` covers snapshot contract/provenance, stale
 and failed blocks never substituted, measured-timing budget/max-control
-spreading, duplicate request prevention, API auth/read-only rejection and
+spreading, the overnight 269 ms slow-success `bms_alarms` regression and
+deadline-priority rescue without fabricated freshness, duplicate request
+prevention, API auth/read-only rejection and
 on-demand read, controller snapshot consumption without gateway polling,
 monitor shared-block/timestamp/history preservation and on-demand diagnostic
 proxy, Workstation/API absence while local acquisition continues and

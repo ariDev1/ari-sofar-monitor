@@ -1863,6 +1863,8 @@ class AutonomousExecutionManager:
             (self._state.get("last_verified_actual") or {}).get(
                 "operating_state"))
         self._comm_failures = 0
+        self._last_counted_failure_mono: float | None = None
+        self._communication_degraded_since_mono: float | None = None
         self._unresolved_write = self._state.get("unresolved_write")
         self._last_successful_supervision_at: str | None = \
             self._state.get("last_successful_supervision_at")
@@ -2476,7 +2478,9 @@ class AutonomousExecutionManager:
     def _mark_supervision_success(self, *, execution_verified: bool = True
                                   ) -> None:
         self._comm_failures = 0
+        self._last_counted_failure_mono = None
         self._communication_degraded_since = None
+        self._communication_degraded_since_mono = None
         self._state["communication_degraded_since"] = None
         now_iso = _utc_iso(self.wall_clock)
         now_mono = self.clock()
@@ -2503,11 +2507,13 @@ class AutonomousExecutionManager:
 
     def _mark_communication_failure(self) -> None:
         now_iso = _utc_iso(self.wall_clock)
+        now_mono = self.clock()
         self._last_communication_failure_at = now_iso
-        self._last_communication_failure_mono = self.clock()
+        self._last_communication_failure_mono = now_mono
         self._state["last_communication_failure_at"] = now_iso
         if not self._communication_degraded_since:
             self._communication_degraded_since = now_iso
+            self._communication_degraded_since_mono = now_mono
             self._state["communication_degraded_since"] = now_iso
 
     def _restoration_obligation_present(self) -> bool:
@@ -10279,6 +10285,57 @@ class AutonomousExecutionManager:
             limit = 1
         return max(1, limit)
 
+    def _recovery_retry_interval_s(self) -> float:
+        configured = float(getattr(
+            self.execution_config, "recovery_retry_interval_s", 10.0))
+        # Keep recovery probes frequent enough to renew leases comfortably
+        # within the ownership TTL; this is a bounded interval independent of
+        # the shadow controller's unrelated communication backoff.
+        ttl = float(self.execution_config.ownership_ttl_s)
+        lease_safe = max(1.0, ttl / 3.0)
+        return max(1.0, min(configured, lease_safe))
+
+    def _recovery_grace_s(self) -> float:
+        try:
+            return max(0.0, float(getattr(
+                self.execution_config, "recovery_grace_s", 35.0)))
+        except (TypeError, ValueError):
+            return 35.0
+
+    def _communication_degraded_elapsed_s(self) -> float:
+        if self._communication_degraded_since_mono is not None:
+            return max(0.0, self.clock() -
+                       self._communication_degraded_since_mono)
+        parsed = _parse_iso(self._communication_degraded_since)
+        if parsed is None:
+            return 0.0
+        now = self.wall_clock()
+        if now.tzinfo is None:
+            now = now.replace(tzinfo=timezone.utc)
+        else:
+            now = now.astimezone(timezone.utc)
+        return max(0.0, (now - parsed).total_seconds())
+
+    def supervision_loop_interval_s(self) -> float | None:
+        """Bounded loop delay for active/recovering safety supervision.
+
+        Returns ``None`` when autonomous safety supervision is not active so
+        the caller retains the normal shadow polling/backoff cadence.
+        """
+        with self._lock:
+            if not self.execution_config.enabled:
+                return None
+            state = self._state.get("state")
+            if state == STATE_ACTIVE:
+                desired = float(self.execution_config.verify_interval_s)
+            elif state in (STATE_COMMUNICATION_LOST, STATE_RECOVERING):
+                desired = self._recovery_retry_interval_s()
+            else:
+                return None
+            ttl = float(self.execution_config.ownership_ttl_s)
+            lease_safe = max(1.0, ttl / 3.0)
+            return max(1.0, min(desired, lease_safe))
+
     def _enter_or_continue_degradation(
             self, *, reason: str, blockers: list[str],
             degraded_state: str, exhausted_reason: str,
@@ -10295,10 +10352,26 @@ class AutonomousExecutionManager:
         previous_reason = self._state.get("reason")
         normalized = list(dict.fromkeys(blockers))
         self._mark_communication_failure()
-        self._comm_failures += 1
+        now_mono = self.clock()
+        count_interval = self._recovery_retry_interval_s()
+        should_count = bool(
+            self._comm_failures == 0 or
+            self._last_counted_failure_mono is None or
+            now_mono - self._last_counted_failure_mono >=
+            count_interval - 1e-9)
+        if should_count:
+            self._comm_failures += 1
+            self._last_counted_failure_mono = now_mono
         limit = self._degradation_limit()
+        degraded_elapsed = self._communication_degraded_elapsed_s()
+        grace_s = self._recovery_grace_s()
+        limit_reached = self._comm_failures >= limit
         self._state["last_preflight_blockers"] = normalized
-        if self._comm_failures >= limit:
+        # A short transient staleness must be tolerated for at least the
+        # configured recovery grace window even if retries are observed faster
+        # than the bounded interval; confirmed safety/configuration faults
+        # never enter this transient path and still fail closed immediately.
+        if limit_reached and degraded_elapsed >= grace_s:
             self._state["state"] = STATE_FAULT
             self._state["reason"] = exhausted_reason
             self._ownership_release(exhausted_reason, best_effort=True)
@@ -10308,6 +10381,9 @@ class AutonomousExecutionManager:
                 "degradation_reason": reason,
                 "consecutive_failures": self._comm_failures,
                 "limit": limit,
+                "degraded_elapsed_s": round(degraded_elapsed, 3),
+                "recovery_retry_interval_s": count_interval,
+                "recovery_grace_s": grace_s,
                 "blockers": list(normalized),
                 "state": STATE_FAULT,
                 "ownership_released": not bool(
@@ -10339,6 +10415,9 @@ class AutonomousExecutionManager:
             details = {
                 "consecutive_failures": self._comm_failures,
                 "limit": limit,
+                "degraded_elapsed_s": round(degraded_elapsed, 3),
+                "recovery_retry_interval_s": count_interval,
+                "recovery_grace_s": grace_s,
                 "blockers": list(normalized),
                 "writes_sent": 0,
                 "writes_suspended": True,
@@ -13278,6 +13357,17 @@ class AutonomousExecutionManager:
             "regulation_confirmed": regulation_confirmed,
             "supervision": supervision,
             "supervision_max_age_s": self._supervision_max_age_s(),
+            "communication_recovery": {
+                "retry_interval_s": self._recovery_retry_interval_s(),
+                "grace_s": self._recovery_grace_s(),
+                "limit": self._degradation_limit(),
+                "consecutive_failures": self._comm_failures,
+                "limit_reached": bool(
+                    self._comm_failures >= self._degradation_limit()),
+                "degraded_since": self._communication_degraded_since,
+                "degraded_elapsed_s": round(
+                    self._communication_degraded_elapsed_s(), 3),
+            },
             "last_successful_supervision_at":
                 self._last_successful_supervision_at,
             "last_execution_verified_at": self._last_execution_verified_at,

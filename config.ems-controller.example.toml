@@ -44,6 +44,12 @@ timeout_action = 0
 # write_window_s = 3600.0
 # max_normal_writes_per_window = 60
 # write_cooldown_s = 30.0
+# Bounded transient-evidence recovery policy (independent of shadow polling
+# backoff): retry probes at most every recovery_retry_interval_s (clamped to a
+# third of ownership_ttl_s for timely lease renewal) and do not latch terminal
+# fault for at least recovery_grace_s of continuous degradation.
+# recovery_retry_interval_s = 10.0
+# recovery_grace_s = 35.0
 
 [gateway]
 # Existing local gateway read-only endpoint. This credential is the gateway

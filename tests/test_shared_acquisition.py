@@ -1832,3 +1832,192 @@ def test_local_owner_prioritises_state_and_dc_bus_before_control_backlog(
         assert state_spec["max_age_s"] >= 3.0
     finally:
         owner.close()
+
+
+def test_timing_estimator_robust_to_single_slow_success(tmp_path):
+    from ari_sofar.local_acquisition.plan import SPEC_BY_NAME, TimingEstimator
+
+    spec = SPEC_BY_NAME["bms_alarms"]
+    estimator = TimingEstimator()
+    for index in range(9):
+        estimator.record(spec, 62.0, now=float(index))
+    estimator.record(spec, 269.0, now=10.0)
+    robust = estimator.estimate(spec, now=10.0)
+    assert abs(robust - 0.062) < 1e-6
+    assert robust < 0.1
+
+    single = TimingEstimator()
+    single.record(spec, 269.0, now=0.0)
+    assert single.estimate(spec, now=0.0) <= 0.08 + 1e-9
+
+    repeated = TimingEstimator()
+    for index in range(3):
+        repeated.record(spec, 269.0, now=float(index))
+    assert repeated.estimate(spec, now=3.0) >= 0.25
+
+
+def test_single_269ms_success_does_not_starve_mandatory_bms_alarms(tmp_path):
+    """Reproduce the verified overnight 269 ms successful-read incident."""
+    from ari_sofar.local_acquisition.plan import spec_for_range
+
+    clock = FakeClock()
+    transport = FakeReadTransport()
+    latencies = dict(PHASE3A_MEASURED_LATENCY_S)
+    latencies["bms_alarms"] = 0.062
+    slow = {"done": False}
+    read_times: list[float] = []
+
+    def on_read(address, quantity):
+        spec = spec_for_range(address, quantity)
+        name = spec.name if spec is not None else ""
+        if (address, quantity) == (0x9016, 2):
+            read_times.append(clock.now)
+            if len(read_times) >= 4 and not slow["done"]:
+                slow["done"] = True
+                clock.advance(0.269)
+                return
+            clock.advance(0.062)
+            return
+        clock.advance(latencies.get(name, 0.055))
+
+    transport.on_read = on_read
+    owner, _ = _owner(
+        tmp_path, transport, clock,
+        poll_interval_s=1.0, cycle_budget_s=0.90,
+        max_control_blocks_per_cycle=3,
+        state_interval_s=3.0, dc_bus_interval_s=3.0,
+        mode_interval_s=5.0, battery_limits_interval_s=5.0,
+        passive_fault_bms_interval_s=5.0,
+        mask_refresh_s=300.0, snapshot_max_age_s=3.0)
+    try:
+        next_target = 0.0
+        acquired = False
+        stale_after_slow = False
+        max_duration = 0.0
+        for cycle in range(130):
+            if clock.now < next_target:
+                clock.advance(next_target - clock.now)
+            started = clock.now
+            snapshot = owner.run_cycle()
+            max_duration = max(max_duration, clock.now - started)
+            block = snapshot["blocks"]["bms_alarms"]
+            if block["outcome"] == "success" and block["fresh"]:
+                acquired = True
+            elif slow["done"] and acquired:
+                stale_after_slow = True
+            assert snapshot["scheduling"]["last_control_blocks"] <= 3
+            next_target = started + owner.config.poll_interval_s
+        assert slow["done"] is True
+        assert acquired is True
+        assert not stale_after_slow
+        gaps = [later - earlier
+                for earlier, later in zip(read_times, read_times[1:])]
+        assert gaps and max(gaps) <= 10.0
+        assert owner._timing.estimate(
+            ALL_SPECS[[spec.name for spec in ALL_SPECS].index("bms_alarms")],
+            clock.monotonic()) < 0.1
+        # Bounded acquisition cycle timing despite the one 269 ms success.
+        assert max_duration <= owner.config.poll_interval_s + 0.25
+    finally:
+        owner.close()
+
+
+def test_mandatory_protection_deadline_priority_survives_inflated_estimate(
+        tmp_path):
+    from ari_sofar.local_acquisition.plan import (
+        SPEC_BY_NAME, spec_for_range,
+    )
+
+    clock = FakeClock()
+    transport = FakeReadTransport()
+
+    class _InflatedProtectionTiming:
+        def estimate(self, spec, now=None):
+            if spec.name == "bms_alarms":
+                return 0.50
+            return PHASE3A_MEASURED_LATENCY_S.get(spec.name, 0.055)
+
+        def estimate_range(self, address, count, now=None):
+            return 0.060
+
+        def record(self, spec, latency_ms, now=None):
+            return None
+
+    def on_read(address, quantity):
+        spec = spec_for_range(address, quantity)
+        name = spec.name if spec is not None else ""
+        clock.advance(0.062 if (address, quantity) == (0x9016, 2)
+                      else PHASE3A_MEASURED_LATENCY_S.get(name, 0.055))
+
+    transport.on_read = on_read
+    owner, _ = _owner(
+        tmp_path, transport, clock,
+        poll_interval_s=1.0, cycle_budget_s=0.90,
+        max_control_blocks_per_cycle=3,
+        state_interval_s=3.0, dc_bus_interval_s=3.0,
+        mode_interval_s=5.0, battery_limits_interval_s=5.0,
+        passive_fault_bms_interval_s=5.0,
+        mask_refresh_s=300.0, snapshot_max_age_s=3.0)
+    owner._timing = _InflatedProtectionTiming()
+    bms_spec = SPEC_BY_NAME["bms_alarms"]
+    try:
+        next_target = 0.0
+        acquired = False
+        for cycle in range(60):
+            if clock.now < next_target:
+                clock.advance(next_target - clock.now)
+            started = clock.now
+            snapshot = owner.run_cycle()
+            block = snapshot["blocks"]["bms_alarms"]
+            if block["outcome"] == "success" and block["fresh"]:
+                acquired = True
+            elif acquired:
+                raise AssertionError((cycle, block))
+            if acquired:
+                assert block["outcome"] == "success", (cycle, block)
+                assert block["fresh"] is True, (cycle, block)
+                assert block["age_s"] <= owner._block_max_age_s(bms_spec)
+            next_target = started + owner.config.poll_interval_s
+        assert acquired is True
+    finally:
+        owner.close()
+
+
+def test_genuinely_failed_protection_read_is_not_concealed(tmp_path):
+    class FailingAlarmsTransport(FakeReadTransport):
+        def read_holding_registers(self, address, quantity):
+            if (address, quantity) == (0x9016, 2):
+                self.calls.append((address, quantity))
+                raise TimeoutError("synthetic bms_alarms timeout")
+            return super().read_holding_registers(address, quantity)
+
+    clock = FakeClock()
+    transport = FailingAlarmsTransport()
+    owner, _ = _owner(
+        tmp_path, transport, clock,
+        poll_interval_s=1.0, cycle_budget_s=0.90,
+        max_control_blocks_per_cycle=3,
+        state_interval_s=3.0, dc_bus_interval_s=3.0,
+        mode_interval_s=5.0, battery_limits_interval_s=5.0,
+        passive_fault_bms_interval_s=5.0,
+        mask_refresh_s=300.0, snapshot_max_age_s=3.0)
+    try:
+        next_target = 0.0
+        seen = None
+        for _ in range(10):
+            if clock.now < next_target:
+                clock.advance(next_target - clock.now)
+            started = clock.now
+            snapshot = owner.run_cycle()
+            block = snapshot["blocks"]["bms_alarms"]
+            if block["outcome"] != "not_acquired":
+                seen = block
+                break
+            next_target = started + owner.config.poll_interval_s
+        assert seen is not None
+        assert seen["outcome"] == "communication_error"
+        assert seen["fresh"] is False
+        assert seen["raw_words"] is None
+        assert seen["error_category"] == "timeout"
+    finally:
+        owner.close()

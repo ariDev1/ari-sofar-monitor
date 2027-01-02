@@ -197,6 +197,32 @@ def test_config_example_defaults_validation_and_no_command_credentials():
 
     assert example.desired["mode"] == 3
     assert example.desired["blo_w"] == 100
+    assert example.execution.recovery_retry_interval_s == 10.0
+    assert example.execution.recovery_grace_s == 35.0
+    assert example.public_dict()["execution"][
+        "recovery_retry_interval_s"] == 10.0
+    assert example.public_dict()["execution"]["recovery_grace_s"] == 35.0
+
+
+def test_execution_recovery_policy_config_parsing_and_bounds(tmp_path):
+    path = _write_config(tmp_path)
+    path.write_text(path.read_text() + (
+        "\n[execution]\n"
+        "recovery_retry_interval_s = 12.5\n"
+        "recovery_grace_s = 40.0\n"))
+    config = load_controller_config(path)
+    assert config.execution.recovery_retry_interval_s == 12.5
+    assert config.execution.recovery_grace_s == 40.0
+    for field, value in (("recovery_retry_interval_s", 0.5),
+                         ("recovery_grace_s", -1.0)):
+        bad_dir = tmp_path / field
+        bad_dir.mkdir()
+        bad = bad_dir / "bad.toml"
+        bad.write_text(_write_config(bad_dir).read_text() + (
+            "\n[execution]\n"
+            f"{field} = {value}\n"))
+        with pytest.raises(ControllerConfigError):
+            load_controller_config(bad)
 
 
 def test_config_rejects_non_fixed_profile_bad_targets_and_write_credentials(tmp_path):

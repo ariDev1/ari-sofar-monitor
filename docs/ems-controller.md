@@ -204,14 +204,23 @@ never compared as an inverter state transition. During degradation the
 controller enters `communication_lost` with writes suspended and
 `active_regulation=false`/`regulation_confirmed=false`, retains ownership,
 restoration obligations and write counters, and retries with the existing
-bounded `communication_loss_limit`. It returns automatically to
+bounded `communication_loss_limit`. Safety-supervision recovery runs on its
+own bounded `recovery_retry_interval_s` (default 10 s, clamped to a third of
+`ownership_ttl_s` for timely lease renewal) rather than the unrelated shadow
+communication backoff; failure counting advances at that interval and a
+transient degradation must persist for at least `recovery_grace_s` (default
+35 s, tolerating realistic 20–30 s stale protection evidence) before the
+failure limit can latch a terminal fault. It returns automatically to
 `active_regulation` only after complete, coherent, fresh, validated evidence
 matches the desired profile; confirmed safety failures, explicit
-configuration mismatches (for example nonzero timeout/action) and exhausted
-recovery limits remain terminal `fault` states and release ownership. During
-recovery, transient evidence degradation stays in bounded `recovering` and
-resumes the existing change-only recovery only after coherent preflight
-succeeds. Consumers must
+configuration mismatches (for example nonzero timeout/action), manual
+takeover/ownership conflicts, uncertain writes and genuinely exhausted
+recovery limits remain terminal or fail closed immediately and release
+ownership where required. During recovery, transient evidence degradation
+stays in bounded `recovering` and resumes the existing change-only recovery
+only after coherent preflight succeeds. Execution status exposes the active
+`communication_recovery` policy/counters (`retry_interval_s`, `grace_s`,
+`limit`, `consecutive_failures`, `degraded_since`, `degraded_elapsed_s`). Consumers must
 gate controls on `status_publication.fresh` and on live action validation; `Stop & Restore` remains the explicit emergency
 restoration path even when the displayed status is stale because the
 controller revalidates authorization, ownership and the captured restoration
