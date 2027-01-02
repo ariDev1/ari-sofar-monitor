@@ -1,7 +1,9 @@
 # Overnight autonomous EMS fault 2027-01-02 — reliability correction and deployment readiness
 
 Status: **implemented and focused-tested locally; not deployed; no physical
-inverter command or service restart performed.** Prepared from the verified
+inverter command or service restart performed.** Correction revision:
+`32406d0` on branch `fix/ems-overnight-reliability` (based on accepted
+`3b991a0`). Prepared from the verified
 read-only root-cause investigation in the owner-only evidence directory
 `.private-evidence/ems-overnight-autonomous-failure-20270102T0910Z/` (private
 evidence is intentionally outside Git).
