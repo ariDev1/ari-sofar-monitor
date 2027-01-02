@@ -1,9 +1,11 @@
 # Overnight autonomous EMS fault 2027-01-02 — reliability correction and deployment readiness
 
-Status: **implemented and focused-tested locally; not deployed; no physical
-inverter command or service restart performed.** Correction revision:
-`32406d0` on branch `fix/ems-overnight-reliability` (based on accepted
-`3b991a0`). Prepared from the verified
+Status: **implemented, focused-tested, deployed and immediately verified on
+Omarchy/ARI (local acquisition owner and EMS controller) on 2027-01-02
+10:11:51–10:12:12 UTC; no physical inverter command performed; operator Start
+EMS not executed.** Correction revision: `32406d0` on branch
+`fix/ems-overnight-reliability` (based on accepted `3b991a0`). Prepared from
+the verified
 read-only root-cause investigation in the owner-only evidence directory
 `.private-evidence/ems-overnight-autonomous-failure-20270102T0910Z/` (private
 evidence is intentionally outside Git).
@@ -127,10 +129,17 @@ production state touched):
 Focused results: `tests/test_shared_acquisition.py` + `tests/test_ems_controller.py`
 **52 passed**; `tests/test_ems_transient_resilience.py` **45 passed**;
 `tests/test_ems_autonomous_execution.py` **65 passed**;
-`tests/test_ems_recovery_integrity.py` passed. One unrelated pre-existing
-failure in `tests/test_ems_phase8_2a.py::test_final_restoration_readback_failure_is_durable_and_reconcilable`
-was reproduced identically on unmodified base `3b991a0` (synthetic final
-readback retry count mismatch) and is not caused by this correction.
+`tests/test_ems_recovery_integrity.py` passed. The inherited focused failure
+in `tests/test_ems_phase8_2a.py::test_final_restoration_readback_failure_is_durable_and_reconcilable`
+was assessed before deployment: it was an outdated test expectation, not a
+remaining restoration-safety defect. The injected single timeout at read
+count 3 occurs during a bounded read-only retry path (`_read_single` retries
+transient reads up to 3 attempts), so the retry succeeds and restoration
+completes. A persistent failure across all retry attempts was verified to
+still fail closed with `restoration_final_readback_failed`,
+`state=recovery_required`, `restoration_failed=true`, ownership released and
+no blind write retry. The focused test was updated to inject a persistent
+failure and a separate test covers the single-transient-timeout retry path.
 
 ### Synthetic performance/resource measurement
 
@@ -152,59 +161,104 @@ cycle time below the 1 s poll interval, max control reads at 3 and CPU/RSS at
 or below the baseline; no additional polling thread, serial owner or unbounded
 read burst is introduced.
 
-## Deployment readiness (NOT performed)
+## Deployment executed and verified (2027-01-02 UTC)
 
-Only the affected components are in scope for the ARI/Omarchy correction:
-**local acquisition owner** and **EMS controller**. Viewer, gateway,
-configuration files, authorization, tokens, production databases and Toshi/
-Labor remain unchanged. The Viewer already runs the accepted `3b991a0` and
-only observes the controller/owner APIs; gateway `73dc63c` is unchanged and
-must not be restarted. Emonio Stage 1 integration and mode-transition
-corrections from `3b991a0` are preserved in the new controller revision.
+Only the authorized ARI/Omarchy components were changed: the **local
+acquisition owner** first, then the **autonomous EMS controller**. Viewer,
+gateway, configuration files, authorization, tokens, production databases,
+Toshi/Labor and the Emonio Viewer were not restarted or modified. Emonio
+Stage 1 integration and the accepted `3b991a0` mode-transition corrections are
+preserved.
 
-### Verified current pre-deployment state (2027-01-02 read-only investigation)
+### Pre-deployment state and rollback preservation
 
-| Component / host | Current revision / process | Preserved rollback target | Deployment action |
-|---|---|---|---|
-| Workstation Viewer (`ari-sofar-monitor.service`) | `3b991a0a603014423822b44a561a80f2eb02bbb6`, deployment `20270101T232046Z-3b991a0a6030-2138475fe6d8-92aa6d`, PID 7800 verified during investigation | Previous deployment `20270101T221100Z-976dbb5e0d89-017d4556ad53-9219ac` (`976dbb5`) preserved; no Viewer code change in this correction | **No deployment/restart** |
-| Omarchy/ARI local acquisition owner (`ari-sofar-local-acquisition.service`) | `5e4c7f1802cdc5fd0abfa28f4bee316cb92e3326`, snapshot `/home/rene/Projects/ari-sofar-local-acquisition-5e4c7f1`, venv `/home/rene/.local/venvs/ari-sofar-local-acquisition-5e4c7f1`, PID `3053679`, NRestarts 0 | Preserve exact `5e4c7f1` snapshot/venv and unit/config backup `/home/rene/.config/ari-sofar-deployment-backups/history-5e4c7f1-20270101T133209Z/` as immediate rollback target; verify `--check` against live config | Stage exact new revision snapshot + revision venv; code-only unit `WorkingDirectory`/`ExecStartPre`/`ExecStart` update; controlled restart |
-| Omarchy/ARI EMS controller (`ari-sofar-ems-controller.service`) | `3b991a0a603014423822b44a561a80f2eb02bbb6`, snapshot `/home/rene/Projects/ari-sofar-ems-controller-3b991a0`, venv `/home/rene/.local/venvs/ari-sofar-ems-3b991a0`, PID `3285486`, NRestarts 0; persisted terminal `fault` / `communication_lost_limit_exceeded` with restoration obligation active | Preserve exact `3b991a0` snapshot/venv and unit/config backup `/home/rene/.config/ari-sofar-deployment-backups/ems-transition-correction-3b991a0-20270101T232140Z/` (`.bak-pre-3b991a0`) as immediate rollback target; verify `--check` against live config; do not alter `controller.toml` (new fields optional defaults) | Stage exact new revision snapshot + revision venv; code-only unit paths update; controlled restart; controller remains persisted fault/recovery-required until separate operator recovery action |
-| Omarchy gateway (`ari-sofar-gateway.service`) | `73dc63c`, PID `2231589`, command-write counters 36/36/0, ownership rejections 0 | Existing untouched snapshot/venv/config | **No deployment/restart** |
-| Toshi/Labor (owner `5e4c7f1`, controller `7d454ed`) | Not part of the ARI overnight incident; documented rollback targets `5e4c7f1` owner / `7d454ed` controller remain preserved | Same shared modules contain the fixes, but deploying the new controller revision to Toshi would also include the `3b991a0` mode-transition changes not yet recorded there; requires separate explicit operator approval and coordinated plan | **Deferred / out of scope** |
+- Verified controller state: terminal `fault` /
+  `communication_lost_limit_exceeded`, `active_regulation=false`,
+  `regulation_confirmed=false`, ownership released, restoration required
+  true/verified false/failed false, destination `-500/-150/400`, original
+  snapshot digest
+  `56c796d7ee0bbb81c2e8c0f7f2fccfe8d2ec982939ca79ff72352fac61e16a09`,
+  write counters `23`/`6`, unresolved/inflight writes null, authorization and
+  configuration valid.
+- Verified acquisition/ownership/Emonio: local owner `complete_success`/
+  `success` with advancing sequence; local acquisition lease active,
+  `control_reservation_active=false`; Emonio fresh/ONLINE; gateway PID
+  `2231589` and command-write counters `36/36/0`, ownership rejections `0`.
+- Preserved rollback targets and verified their existence/configuration:
+  local owner `5e4c7f1` snapshot `/home/rene/Projects/ari-sofar-local-acquisition-5e4c7f1`
+  + venv `/home/rene/.local/venvs/ari-sofar-local-acquisition-5e4c7f1` and
+  backup `history-5e4c7f1-20270101T133209Z`; controller `3b991a0` snapshot
+  `/home/rene/Projects/ari-sofar-ems-controller-3b991a0` + venv
+  `/home/rene/.local/venvs/ari-sofar-ems-3b991a0` and previous pre-3b backup
+  `ems-transition-correction-3b991a0-20270101T232140Z`. Both rollback targets
+  passed live-config `--check`.
+- Created pre-deployment backup
+  `/home/rene/.config/ari-sofar-deployment-backups/ems-reliability-32406d0-20270102T101125Z/`
+  containing current units, configs, authorization, desired/execution/original
+  snapshot/local ownership/local state evidence, exact Git archive
+  `ari-sofar-32406d0.tar.gz` (SHA-256
+  `334542cdf6f9a5764a1c10d9cf6560d2a0e24d5cbf1603f68fcae7bd0851147e`) and
+  verified `SHA256SUMS`.
 
-### Coordinated deployment sequence (requires explicit operator approval)
+### Executed sequence and results
 
-1. **Preserve rollback and evidence:** record current PIDs/revisions/config/
-   authorization/original-snapshot/gateway-counter hashes; verify rollback
-   snapshots/venvs and backup directories above exist and pass `--check`.
-2. **Stage new revision only (no switch):** create immutable exact-Git-archive
-   snapshot and per-revision venv for the new verified commit on Omarchy for
-   both local acquisition owner and EMS controller; leave active units and
-   gateway untouched; validate both `--check` commands against live configs.
-3. **Deploy local acquisition owner first (controller is already terminal
-   fault/released, so no active reliance on recovery):** update only its unit
-   `WorkingDirectory`/`ExecStartPre`/`ExecStart` paths after backup; restart
-   owner-only; verify fresh `success`/`complete_success` snapshots, sequence
-   advancing, new `latency_estimator`, protection block freshness/deadlines,
-   gateway PID/counters unchanged, no serial/write command.
-4. **Deploy EMS controller second:** update only its unit paths after backup;
-   restart controller-only; verify `service_version`, loaded revision, fault/
-   recovery-required state preserved, original snapshot digest
-   `56c796d7ee0bbb81c2e8c0f7f2fccfe8d2ec982939ca79ff72352fac61e16a09`,
-   restoration destination `-500/-150/400`, actual/stored desired `3/0/100/400`,
-   write counters `23`/`6`, unresolved write null, Emonio fresh, gateway
-   counters unchanged, no physical transmission.
-5. **Operator recovery (separate explicit action after deployment acceptance):**
-   execute one guarded Start EMS from the blocked state only after fresh
-   read-only prechecks; actual already matches desired so recovery requires
-   zero physical writes and leaves the original restoration obligation/digest
-   intact. Verify `active_regulation`/`regulation_confirmed` and no writes.
-6. **Rollback (if any acceptance check fails):** reverse order — restore
-   controller unit from `.bak-pre-3b991a0` and restart controller (`3b991a0`);
-   restore local owner unit from `history-5e4c7f1-...` and restart owner
-   (`5e4c7f1`); `daemon-reload`; verify revisions, original snapshot digest,
-   restoration state, gateway counters and PIDs; no inverter writes. Never
-   rollback/restart gateway, Viewer or Toshi/Labor as part of this scope.
+1. **Staged exact revision `32406d0`** in immutable snapshots
+   `/home/rene/Projects/ari-sofar-local-acquisition-32406d0` and
+   `/home/rene/Projects/ari-sofar-ems-controller-32406d0` with revision venvs
+   `/home/rene/.local/venvs/ari-sofar-local-acquisition-32406d0` and
+   `/home/rene/.local/venvs/ari-sofar-ems-32406d0`; source-file hashes matched
+   commit `32406d0`; `--check` passed against live configs.
+2. **Deployed local acquisition owner first** (2027-01-02 10:11:51 UTC):
+   unit paths updated only; PID `3053679→3487609`, service active, NRestarts
+   0. Verified `latency_estimator=robust_median_bounded_single_sample`, cycle
+   `complete_success`/`success`, ~1 Hz sequence advance, no overrun, and
+   mandatory blocks fresh (`bms_alarms`/`bms_realtime`/fault words/BMS
+   version/current limits/state/mode/schedule) within `max_age_s`.
+3. **Deployed EMS controller second** (2027-01-02 10:12:12 UTC): unit paths
+   updated only; PID `3285486→3487825`, service active, NRestarts 0. Verified
+   persisted fault state preserved (`fault` /
+   `communication_lost_limit_exceeded`, active/confirmed false, recovery
+   required true), original snapshot digest and restoration destination
+   unchanged, write counters `23`/`6`, unresolved/inflight null; API
+   `/v1/status`, `/v1/execution`, `/v1/control`, `/v1/measurements/emonio`
+   compatible and new `communication_recovery` policy visible
+   (`retry_interval_s=10.0`, `grace_s=35.0`, `limit=3`).
+4. **Immediate operational verification:** 10-second post-deployment sample
+   showed 10/10 `complete_success`/`success` cycles, sequence `753851→753860`,
+   zero overrun, all mandatory blocks fresh (max observed ages ~5.6–5.7 s
+   below 12.5/15 s limits), Emonio fresh/ONLINE with zero failed cycles, local
+   ownership lease renewed continuously, and controller status publication
+   fresh with configuration `matches` (`3/0/100/400`).
+5. **No physical command during deployment:** gateway PID `2231589` and
+   counters unchanged (`command_write_requests=36`,
+   `command_write_acknowledged=36`, `command_write_failed=0`,
+   `command_ownership_rejections=0`, `failed=135` unchanged); no gateway
+   command-write journal entry since before deployment; controller
+   `write_count_boot=23`; original snapshot digest, desired profile,
+   authorization, local config and controller config hashes unchanged.
+   Gateway and Viewer were not restarted; Toshi/Labor and Emonio Viewer were
+   not modified.
 
-No deployment has been executed; all deployment steps above remain pending
-explicit owner approval and completion of live post-deployment acceptance.
+### Current state and explicit operator Start EMS readiness
+
+- Local acquisition owner runs revision `32406d0` (PID `3487609`), controller
+  runs revision `32406d0` (PID `3487825`), gateway remains `73dc63c` (PID
+  `2231589`), Viewer remains `3b991a0`.
+- Controller is **still blocked/fault** (`recovery_required=true`,
+  `active_regulation=false`, ownership released); EMS was not activated,
+  recovery state was not cleared, and Stop & Restore was not executed.
+- Actual and stored desired inverter settings remain verified Passive
+  `3/0/100/400` timeout/action `0/0`; restoration obligation remains active to
+  `-500/-150/400` with digest
+  `56c796d7ee0bbb81c2e8c0f7f2fccfe8d2ec982939ca79ff72352fac61e16a09`.
+- **Ready for an explicit operator Start EMS.** The guarded action is
+  available; because actual already matches desired it should require zero
+  physical writes and preserve the restoration obligation/digest.
+
+### Rollback (preserved, not executed)
+
+If rollback is ever required, restore controller unit from the new pre-deploy
+backup/new backup units and restart controller (`3b991a0`), then restore local
+owner unit from new backup and restart owner (`5e4c7f1`); verify revisions,
+original snapshot digest, restoration state, gateway counters and PIDs; never
+restart gateway/Viewer or touch Toshi/Labor as part of this scope.

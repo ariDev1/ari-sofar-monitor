@@ -1144,16 +1144,20 @@ def test_final_restoration_readback_failure_is_durable_and_reconcilable(
         assert controller.start_ems()["request_status"] == "success"
         original_read = gateway.read
         mode0_reads = {"count": 0}
+        fail_final = {"active": True}
 
         def flaky_read(address, count):
-            if address == 0x1110 and gateway.blocks[0x1110] == [0]:
+            if fail_final["active"] and address == 0x1110 and \
+                    gateway.blocks[0x1110] == [0]:
                 mode0_reads["count"] += 1
                 # Count 1: dispatch fresh readback; count 2: step readback;
-                # count 3: final restoration verification readback.
-                if mode0_reads["count"] == 3:
+                # from count 3 onward fail every bounded read-only retry
+                # attempt during final restoration verification.
+                if mode0_reads["count"] >= 3:
                     return ReadOutcome(
                         False, None, "timeout",
-                        "synthetic final restoration readback failure",
+                        "synthetic persistent final restoration readback "
+                        "failure",
                         retryable_communication_error=True)
             return original_read(address, count)
 
@@ -1177,6 +1181,7 @@ def test_final_restoration_readback_failure_is_durable_and_reconcilable(
         assert controller.manual_control_ems()["request_status"] == "failure"
         writes_before = len(gateway.write_attempts)
         # Confirm required; read-only evidence matches captured original.
+        fail_final["active"] = False
         confirm = controller.reconcile_ems({})
         assert confirm["request_status"] == "failure"
         assert confirm["error_category"] == \
@@ -1194,6 +1199,39 @@ def test_final_restoration_readback_failure_is_durable_and_reconcilable(
         assert final["restoration_required"] is False
         assert final["restoration_verified"] is True
         assert final["last_restoration_verified_at"]
+    finally:
+        controller.close()
+
+
+def test_transient_final_restoration_readback_timeout_retries_read_only(
+        tmp_path, monkeypatch):
+    controller, gateway, ownership, clock = _controller(tmp_path / "ems06d")
+    try:
+        assert controller.start_ems()["request_status"] == "success"
+        original_read = gateway.read
+        mode0_reads = {"count": 0}
+
+        def flaky_read(address, count):
+            if address == 0x1110 and gateway.blocks[0x1110] == [0]:
+                mode0_reads["count"] += 1
+                # One transient timeout during final verification is bounded
+                # read-only retry, not a restoration failure or blind write.
+                if mode0_reads["count"] == 3:
+                    return ReadOutcome(
+                        False, None, "timeout",
+                        "synthetic single final restoration readback timeout",
+                        retryable_communication_error=True)
+            return original_read(address, count)
+
+        monkeypatch.setattr(gateway, "read", flaky_read)
+        result = controller.stop_and_restore_ems()
+        assert result["request_status"] == "success", result
+        final = controller.execution_status()
+        assert final["state"] == STATE_MONITORING
+        assert final["restoration_failed"] is False
+        assert final["restoration_required"] is False
+        assert final["restoration_verified"] is True
+        assert gateway.mode() == 0
     finally:
         controller.close()
 

@@ -57,13 +57,15 @@ addresses, backup contents or hardware serial details are included.
 This record supersedes earlier inspection tables for current-state reporting;
 earlier deployments and verification notes remain in Git history.
 
-> **Pending reliability correction (2027-01-02, not deployed):** following the
-> verified overnight ARI autonomous EMS failure, corrective revisions for the
-> Omarchy/ARI local acquisition owner and EMS controller are implemented and
-> focused-tested; coordinated deployment, rollback targets and current
-> read-only pre-deployment state are documented in
-> [ems-overnight-reliability-20270102](ems-overnight-reliability-20270102.md).
-> No service was deployed or restarted for this correction yet.
+> **Overnight reliability correction deployed (2027-01-02 UTC):** corrective
+> revision `32406d0` was deployed and immediately verified on the
+> Omarchy/ARI local acquisition owner (PID `3487609`) and EMS controller (PID
+> `3487825`); gateway `73dc63c` (PID `2231589`), Viewer `3b991a0`, Toshi/Labor
+> and Emonio Viewer were not changed or restarted. No physical command was
+> executed; controller remains persisted terminal fault/blocked with
+> restoration obligation active and is ready for explicit operator Start EMS.
+> See [ems-overnight-reliability-20270102](ems-overnight-reliability-20270102.md)
+> for root cause, verification, rollback targets and deployment evidence.
 
 ## Current deployed state (verified 2027-01-01 UTC)
 
